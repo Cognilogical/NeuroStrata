@@ -58298,6 +58298,52 @@ mod wal_zero_record {
         restore_model_env(previous_model);
     }
 
+    /// The strict default still refuses a WAL whose last commit lost part of
+    /// its checksum, and leaves the WAL as it was.
+    #[tokio::test]
+    async fn torn_commit_checksum_tail_is_refused_under_the_strict_default() {
+        let root = std::env::temp_dir().join(format!(
+            "lbug-wal-torn-strict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("torn-strict.lbug");
+        let previous_model = without_model_env();
+        let torn = torn_only_commit_fixture(&db, &root, 2).await;
+        assert_eq!(torn.tail, crate::store::wal_accounting::WalTail::TornTail);
+        let wal = wal_of(&db);
+        let before = file_len(&wal);
+
+        let _wal_env_serial = WAL_ENV_LOCK.lock().await;
+        let previous_wal = (
+            std::env::var("NEUROSTRATA_STRICT_WAL").ok(),
+            std::env::var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL").ok(),
+        );
+        std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL");
+        std::env::remove_var("NEUROSTRATA_STRICT_WAL");
+        let result = LadybugStore::for_testing(&db, 8);
+        restore_wal_env(previous_wal);
+        drop(_wal_env_serial);
+
+        assert!(
+            result.is_err(),
+            "the strict default must refuse a torn last commit"
+        );
+        assert_eq!(
+            file_len(&wal),
+            before,
+            "the refusal leaves the WAL as it was"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        restore_model_env(previous_model);
+    }
+
     /// Shared contract for both torn-COMMIT shapes: nothing committed was lost,
     /// so the store opens through the lenient arm and the torn row is absent.
     async fn assert_torn_commit_opens(result: Result<LadybugStore>, db: &std::path::Path) {

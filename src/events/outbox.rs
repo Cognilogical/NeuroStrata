@@ -139,9 +139,10 @@ fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
                 std::thread::sleep(INSTANCE_LOCK_RETRY);
             }
             Err(e) => {
-                return Err(EventOutboxError::Io(std::io::Error::other(format!(
-                    "outbox advisory lock: {e}"
-                ))))
+                return Err(EventOutboxError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("outbox advisory lock: {e}"),
+                )))
             }
         }
     }
@@ -1069,14 +1070,22 @@ impl EventOutbox {
             let rolled_back = target.truncate_to(prior_len).is_ok();
             if rolled_back {
                 let _ = target.sync();
+                tracing::error!(
+                    class = class.as_str(),
+                    seq,
+                    "event outbox: offsets persist failed after the entry write; append rolled back: {err}"
+                );
             } else {
+                // The line stays in the file, so every handle must stop, not
+                // only this one: the same marker as a failed line write.
                 inner.poisoned = true;
+                self.mark_poisoned_on_disk();
+                tracing::error!(
+                    class = class.as_str(),
+                    seq,
+                    "event outbox: offsets persist failed after the entry write and the append could not be rolled back; outbox poisoned: {err}"
+                );
             }
-            tracing::error!(
-                class = class.as_str(),
-                seq,
-                "event outbox: offsets persist failed after the entry write; append rolled back: {err}"
-            );
             return Err(err);
         }
         inner.entries.push(entry);
@@ -2030,6 +2039,39 @@ mod tests {
         for line in text.lines() {
             serde_json::from_str::<OutboxEntry>(line).expect("every line parses");
         }
+    }
+
+    /// The line landed but the offsets write failed, and the line cannot be
+    /// cut back: a second handle must refuse to append as well.
+    #[test]
+    fn a_failed_rollback_after_an_offsets_failure_poisons_every_handle() {
+        let dir = scratch("poison-offsets");
+        let path = dir.join(OUTBOX_FILE_NAME);
+        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
+        // A folder where the offsets write puts its temp file makes it fail.
+        std::fs::create_dir_all(dir.join(format!("{OFFSETS_FILE_NAME}.tmp"))).unwrap();
+        let mut failing = FailAfterFile {
+            file: std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("open failing target"),
+            budget: usize::MAX,
+            len_at_failure: None,
+            rollback_fails: true,
+        };
+        outbox
+            .append_with_target(EventClass::Mesh, &created("victim"), &mut failing)
+            .expect_err("the offsets write fails");
+        drop(failing);
+
+        let other = EventOutbox::open(&dir).expect("a second handle opens");
+        let refused = other
+            .append(EventClass::Mesh, &created("after"))
+            .expect_err("a second handle refuses to append");
+        assert!(
+            matches!(refused, EventOutboxError::Poisoned),
+            "the refusal is the documented Poisoned error: {refused:?}"
+        );
     }
 
     #[test]

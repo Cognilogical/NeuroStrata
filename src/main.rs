@@ -2319,7 +2319,7 @@ fn crash_dir() -> std::path::PathBuf {
             return parent.join("crash");
         }
     }
-    dirs::home_dir()
+    crate::util::home_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join(".config")
         .join("neurostrata")
@@ -4721,10 +4721,6 @@ mod tests {
     /// A valid config with no database yet and no usable embedder: the CLI's
     /// direct root registry must NOT mint a bare store, which would void the
     /// pending setup-time model choice before it is ever offered (#390).
-    /// Unix only: the test isolates the config by setting HOME, which
-    /// `dirs::home_dir` ignores on Windows, so there it would read the real
-    /// user config and could open the real store.
-    #[cfg(unix)]
     #[tokio::test]
     async fn cli_root_registry_refuses_a_pristine_store_without_an_embedder() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
