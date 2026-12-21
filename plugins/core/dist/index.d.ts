@@ -979,7 +979,11 @@ declare function giveBackKey(namespace: string, session: TouchSession): string;
 declare function appendBounded(map: Map<string, string[]>, key: string, requests: string[], options?: {
     collapseOnOverflow?: string;
     evictKeys?: boolean;
+    onKeyEvict?: () => void;
 }): void;
+/** Opens the wildcard-recovery window after a failed give-back key was
+ *  evicted at the session-key bound. */
+declare function noteGiveBackOverflow(now?: number): void;
 /** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
 export declare const __giveBackTest: {
     sessionKey: typeof boundedSessionKey;
@@ -990,6 +994,11 @@ export declare const __giveBackTest: {
     maxEntries: number;
     maxKeys: number;
     forgetAllMarker: string;
+    noteOverflow: typeof noteGiveBackOverflow;
+    overflowAt: () => number | null;
+    recovered: () => Map<string, number>;
+    resetOverflow: () => void;
+    recoveryWindowMs: number;
 };
 /** Key of one remembered memory: namespace, id and content revision. */
 declare function beforeHandledKey(namespace: string, memoryId: string, revision?: string): string;

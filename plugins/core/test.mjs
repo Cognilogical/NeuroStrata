@@ -3335,6 +3335,52 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('sends a wildcard recovery once for a session evicted by the failed give-back key bound', async () => {
+    __giveBackTest.failed().clear()
+    __giveBackTest.resetOverflow()
+    for (let i = 0; i <= __giveBackTest.maxKeys; i++) {
+      __giveBackTest.appendBounded(
+        __giveBackTest.failed(),
+        `k-${i}`,
+        [`r-${i}`],
+        {
+          collapseOnOverflow: __giveBackTest.forgetAllMarker,
+          onKeyEvict: () => __giveBackTest.noteOverflow()
+        }
+      )
+    }
+    assert.equal(__giveBackTest.failed().size, __giveBackTest.maxKeys)
+    assert.notEqual(__giveBackTest.overflowAt(), null)
+    const session = { session_id: 's-evicted' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    assert.equal(__giveBackTest.failed().has(key), false)
+    const { server, counters } = await touchDaemon({})
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/evicted.ts'], {
+        sessionId: session.session_id
+      })
+      assert.deepEqual(
+        counters.contextPlanArgs[0].forget_request,
+        ['*'],
+        'the evicted session recovers with a wildcard on its next touch'
+      )
+      assert.equal(__giveBackTest.recovered().has(key), true)
+      await prefetchMemoriesForFiles('pref-ns', ['src/after.ts'], {
+        sessionId: session.session_id
+      })
+      assert.equal(
+        counters.contextPlanArgs[1].forget_request,
+        undefined,
+        'the recovery wildcard is sent once per session'
+      )
+    } finally {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetOverflow()
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('names a file whose lookup failed', async () => {
     const { server } = await scriptedDaemon((args) => ({
       files: (args.files ?? []).map((path) => ({
@@ -18946,12 +18992,11 @@ describe('bounded give-back bookkeeping (F0377/F0382)', () => {
     assert.equal(bounded.at(-1), huge.at(-1), 'the newest survives the bound')
   })
 
-  it('collapses an overflowing give-back queue to a wildcard, never evicting a session key', () => {
+  it('collapses an overflowing give-back queue to a wildcard and bounds session keys', () => {
     const map = new Map()
     const huge = Array.from({ length: 5000 }, (_, i) => `${'x'.repeat(60)}${i}`)
     __giveBackTest.appendBounded(map, 'k', huge, {
-      collapseOnOverflow: __giveBackTest.forgetAllMarker,
-      evictKeys: false
+      collapseOnOverflow: __giveBackTest.forgetAllMarker
     })
     assert.deepEqual(
       map.get('k'),
@@ -18960,34 +19005,38 @@ describe('bounded give-back bookkeeping (F0377/F0382)', () => {
     )
     // A queued wildcard already covers every later failed give-back.
     __giveBackTest.appendBounded(map, 'k', ['late-request'], {
-      collapseOnOverflow: __giveBackTest.forgetAllMarker,
-      evictKeys: false
+      collapseOnOverflow: __giveBackTest.forgetAllMarker
     })
     assert.deepEqual(map.get('k'), ['*'])
     // Queuing a wildcard with older ids collapses them too.
     __giveBackTest.appendBounded(map, 'k2', ['old-request'], {
-      collapseOnOverflow: __giveBackTest.forgetAllMarker,
-      evictKeys: false
+      collapseOnOverflow: __giveBackTest.forgetAllMarker
     })
     __giveBackTest.appendBounded(map, 'k2', ['*', 'older'], {
-      collapseOnOverflow: __giveBackTest.forgetAllMarker,
-      evictKeys: false
+      collapseOnOverflow: __giveBackTest.forgetAllMarker
     })
     assert.deepEqual(map.get('k2'), ['*'])
-    // More session keys than the settled queue's cap all survive.
+    // The session-key cap bounds the map; eviction opens wildcard recovery.
     const keys = new Map()
+    let evictions = 0
     for (let i = 0; i <= __giveBackTest.maxKeys; i++) {
       __giveBackTest.appendBounded(keys, `k-${i}`, [`r-${i}`], {
         collapseOnOverflow: __giveBackTest.forgetAllMarker,
-        evictKeys: false
+        onKeyEvict: () => {
+          evictions++
+        }
       })
     }
-    assert.equal(keys.size, __giveBackTest.maxKeys + 1)
-    assert.deepEqual(
-      keys.get('k-0'),
-      ['r-0'],
-      'the oldest failed give-back is not evicted by session-key count'
+    assert.equal(keys.size, __giveBackTest.maxKeys)
+    assert.equal(
+      evictions,
+      1,
+      'one oldest key evicted at the session-key bound'
     )
+    assert.equal(keys.has('k-0'), false)
+    assert.deepEqual(keys.get(`k-${__giveBackTest.maxKeys}`), [
+      `r-${__giveBackTest.maxKeys}`
+    ])
   })
 
   it('keys a file-touch pair by memory id and revision, with a ttl', () => {

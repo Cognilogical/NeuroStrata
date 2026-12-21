@@ -8624,12 +8624,22 @@ const FAILED_GIVE_BACKS_MAX_BYTES = 64 * 1024
 const FAILED_GIVE_BACKS_MAX_ENTRIES = 4096
 /** The most keys the settled-pending queue keeps: one per live session,
  *  oldest evicted; the daemon's settle window releases its keys. Failed
- *  give-backs never evict a key, because a dropped key loses the only
- *  session association needed to send forget_request for its ids. */
+ *  give-backs keep the same key bound, and an eviction opens a recovery
+ *  window in which any session with no queued give-back sends a wildcard
+ *  `forget_request: "*"` on its next touch, so an evicted session still
+ *  forgets what it delivered instead of keeping memories suppressed. */
 const FAILED_GIVE_BACKS_MAX_KEYS = 1024
+/** How long an eviction opens wildcard recovery for sessions whose queue
+ *  was evicted: matches the daemon's request retention (one hour). */
+const FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS = 60 * 60 * 1000
 /** Recovery marker for a failed give-back queue that overflowed its per-key
  *  bound: the daemon forgets everything it recorded for that session. */
 const FORGET_ALL_MARKER = '*'
+/** When a key eviction opened wildcard recovery; `null` while none is open. */
+let giveBackOverflowAt: number | null = null
+/** Sessions that already sent their overflow wildcard, bounded like the
+ *  failed queue so one recovery send does not repeat every touch. */
+const giveBackRecovered = new Map<string, number>()
 
 function boundedSessionKey(session: TouchSession): string {
   // Bounded deterministic key (F0377/V15): never embed raw session strings.
@@ -8656,9 +8666,13 @@ function appendBounded(
   map: Map<string, string[]>,
   key: string,
   requests: string[],
-  options: { collapseOnOverflow?: string; evictKeys?: boolean } = {}
+  options: {
+    collapseOnOverflow?: string
+    evictKeys?: boolean
+    onKeyEvict?: () => void
+  } = {}
 ): void {
-  const { collapseOnOverflow, evictKeys = true } = options
+  const { collapseOnOverflow, evictKeys = true, onKeyEvict } = options
   // Merge and dedupe before the cap: a retried request moves to its newest
   // position instead of appearing twice or aging in place.
   let kept = [...(map.get(key) ?? [])]
@@ -8708,7 +8722,45 @@ function appendBounded(
       const oldest = map.keys().next().value
       if (oldest === undefined) break
       map.delete(oldest)
+      onKeyEvict?.()
     }
+  }
+}
+
+/** Opens the wildcard-recovery window after a failed give-back key was
+ *  evicted at the session-key bound. */
+function noteGiveBackOverflow(now: number = Date.now()): void {
+  giveBackOverflowAt = now
+}
+
+/** Whether `key` should send an overflow wildcard on this touch: the
+ *  recovery window is open, the session has no queued give-back, and it has
+ *  not already sent the recovery wildcard. Expires the window lazily. */
+function giveBackOverflowRecovery(
+  key: string,
+  hasQueuedGiveBack: boolean,
+  now: number = Date.now()
+): boolean {
+  if (giveBackOverflowAt === null) return false
+  if (now - giveBackOverflowAt > FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS) {
+    giveBackOverflowAt = null
+    giveBackRecovered.clear()
+    return false
+  }
+  return !hasQueuedGiveBack && !giveBackRecovered.has(key)
+}
+
+/** Remembers that `key` sent its overflow wildcard, bounded by key count. */
+function rememberGiveBackRecovered(
+  key: string,
+  now: number = Date.now()
+): void {
+  giveBackRecovered.delete(key)
+  giveBackRecovered.set(key, now)
+  while (giveBackRecovered.size > FAILED_GIVE_BACKS_MAX_KEYS) {
+    const oldest = giveBackRecovered.keys().next().value
+    if (oldest === undefined) break
+    giveBackRecovered.delete(oldest)
   }
 }
 
@@ -8721,7 +8773,15 @@ export const __giveBackTest = {
   maxBytes: FAILED_GIVE_BACKS_MAX_BYTES,
   maxEntries: FAILED_GIVE_BACKS_MAX_ENTRIES,
   maxKeys: FAILED_GIVE_BACKS_MAX_KEYS,
-  forgetAllMarker: FORGET_ALL_MARKER
+  forgetAllMarker: FORGET_ALL_MARKER,
+  noteOverflow: noteGiveBackOverflow,
+  overflowAt: (): number | null => giveBackOverflowAt,
+  recovered: (): Map<string, number> => giveBackRecovered,
+  resetOverflow: (): void => {
+    giveBackOverflowAt = null
+    giveBackRecovered.clear()
+  },
+  recoveryWindowMs: FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS
 }
 
 /** Gives `requests` back; on failure they are kept for the next call. */
@@ -8739,10 +8799,12 @@ async function giveBackRequests(
       ...session,
       forget_request: requests
     })
+    if (requests.includes(FORGET_ALL_MARKER))
+      rememberGiveBackRecovered(giveBackKey(namespace, session))
   } catch {
     appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests, {
       collapseOnOverflow: FORGET_ALL_MARKER,
-      evictKeys: false
+      onKeyEvict: noteGiveBackOverflow
     })
   }
 }
@@ -9223,7 +9285,11 @@ export async function prefetchMemoriesForFiles(
   }
   const requestId = randomUUID()
   const retryKey = giveBackKey(namespace, session)
-  const retry = sessionId ? (failedGiveBacks.get(retryKey) ?? []) : []
+  const queuedRetry = sessionId ? (failedGiveBacks.get(retryKey) ?? []) : []
+  const overflowRecovery = Boolean(
+    sessionId && giveBackOverflowRecovery(retryKey, queuedRetry.length > 0)
+  )
+  const retry = overflowRecovery ? [FORGET_ALL_MARKER] : queuedRetry
   const settled = sessionId ? (settledPending.get(retryKey) ?? []) : []
   const pending = Boolean(sessionId && opts?.pending)
   let body: Record<string, unknown>
@@ -9241,7 +9307,10 @@ export async function prefetchMemoriesForFiles(
         })
       )
     )
-    if (retry.length > 0) failedGiveBacks.delete(retryKey)
+    if (retry.length > 0) {
+      failedGiveBacks.delete(retryKey)
+      rememberGiveBackRecovered(retryKey)
+    }
     if (settled.length > 0) settledPending.delete(retryKey)
     // Adopt the daemon's epoch: the next touch compares against it, not
     // against this process's memory of an older one (F0373).
