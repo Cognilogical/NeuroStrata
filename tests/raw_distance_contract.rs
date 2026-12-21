@@ -58,67 +58,124 @@ fn check_trait_declarations(traits_text: &str) -> Result<(), String> {
 }
 
 #[test]
+fn cfg_test_item_stripper_removes_all_item_kinds() {
+    let source = "pub fn keep_production() {}\n\
+        #[cfg(test)] impl GoneImpl { fn gone_method() {} }\n\
+        #[cfg(test)] fn gone_fn() {}\n\
+        #[cfg(test)] const GONE_CONST: &str = \"gone\";\n\
+        #[cfg(test)] static GONE_STATIC: usize = 0;\n\
+        #[cfg(test)] struct GoneStruct;\n\
+        #[cfg(test)] enum GoneEnum { A }\n\
+        #[cfg(test)] type GoneType = usize;\n\
+        #[cfg(test)] trait GoneTrait { fn gone_trait_fn(); }\n\
+        #[cfg(test)] use std::fmt::Debug as GoneUse;\n\
+        #[cfg(test)] mod gone_module;\n";
+    let (code, external) = strip_cfg_test_modules(&lex_rust(source));
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("keep_production"),
+        "production item must remain"
+    );
+    for removed in [
+        "GoneImpl",
+        "gone_method",
+        "gone_fn",
+        "GONE_CONST",
+        "GONE_STATIC",
+        "GoneStruct",
+        "GoneEnum",
+        "GoneType",
+        "GoneTrait",
+        "gone_trait_fn",
+        "GoneUse",
+    ] {
+        assert!(
+            !text.contains(removed),
+            "cfg(test) item {removed} must be stripped: {text}"
+        );
+    }
+    assert_eq!(external, vec!["gone_module".to_string()]);
+}
+
+#[test]
 fn trait_source_declares_contract_names() {
     let traits_text = std::fs::read_to_string("src/traits.rs").expect("traits.rs readable");
     check_trait_declarations(&traits_text).unwrap_or_else(|error| panic!("{error}"));
 }
 
+fn valid_traits_fixture() -> &'static str {
+    "fn nearest_by_raw_distance();\nfn find_active_exact_content();\n\
+     pub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\n\
+     pub struct ExactContentCandidate;\n"
+}
+
 #[test]
 fn trait_declarations_reject_comment_and_string_mentions() {
-    let valid = "fn nearest_by_raw_distance();\nfn find_active_exact_content();\n\
-                 pub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\n\
-                 pub struct ExactContentCandidate;\n";
-    check_trait_declarations(valid).expect("control fixture must pass");
+    check_trait_declarations(valid_traits_fixture()).expect("control fixture must pass");
 
-    let comment_only = "// fn nearest_by_raw_distance();\n\
-                        // fn find_active_exact_content();\n\
-                        // pub struct RawDistanceQuery;\n\
-                        // pub struct RawDistanceCandidate;\n\
-                        // pub struct ExactContentCandidate;\n";
-    let error = check_trait_declarations(comment_only)
-        .expect_err("comment-only trait declarations must fail");
-    assert!(
-        error.contains("nearest_by_raw_distance"),
-        "error must name the missing method: {error}"
-    );
-
-    let block_comment_only = "/* fn nearest_by_raw_distance();\n\
-                              fn find_active_exact_content();\n\
-                              pub struct RawDistanceQuery;\n\
-                              pub struct RawDistanceCandidate;\n\
-                              pub struct ExactContentCandidate; */\n";
-    let error = check_trait_declarations(block_comment_only)
-        .expect_err("block-comment-only trait declarations must fail");
-    assert!(
-        error.contains("nearest_by_raw_distance"),
-        "error must name the missing method: {error}"
-    );
-
-    let string_only = "const FAKE: &str = \"fn nearest_by_raw_distance(); \
-                       fn find_active_exact_content(); \
-                       pub struct RawDistanceQuery;\
-                       pub struct RawDistanceCandidate;\
-                       pub struct ExactContentCandidate;\";\n";
-    let error = check_trait_declarations(string_only)
-        .expect_err("string-literal-only trait declarations must fail");
-    assert!(
-        error.contains("nearest_by_raw_distance"),
-        "error must name the missing method: {error}"
-    );
-
-    let test_module_only = "fn nearest_by_raw_distance();\n\
-        fn find_active_exact_content();\n\
-        #[cfg(test)] mod tests {\n\
-        pub struct RawDistanceQuery;\n\
-        pub struct RawDistanceCandidate;\n\
-        pub struct ExactContentCandidate;\n\
-    }\n";
-    let error = check_trait_declarations(test_module_only)
-        .expect_err("test-module-only trait declarations must fail");
-    assert!(
-        error.contains("RawDistanceQuery"),
-        "error must name the missing type: {error}"
-    );
+    let declarations = [
+        (
+            "fn nearest_by_raw_distance();",
+            "fn nearest_by_raw_distance() {}",
+            "fn nearest_by_raw_distance",
+        ),
+        (
+            "fn find_active_exact_content();",
+            "fn find_active_exact_content() {}",
+            "fn find_active_exact_content",
+        ),
+        (
+            "pub struct RawDistanceQuery;",
+            "pub struct RawDistanceQuery;",
+            "pub struct RawDistanceQuery",
+        ),
+        (
+            "pub struct RawDistanceCandidate;",
+            "pub struct RawDistanceCandidate;",
+            "pub struct RawDistanceCandidate",
+        ),
+        (
+            "pub struct ExactContentCandidate;",
+            "pub struct ExactContentCandidate;",
+            "pub struct ExactContentCandidate",
+        ),
+    ];
+    for (decl_line, item_decl, expected_decl) in declarations {
+        let production = valid_traits_fixture().replace(decl_line, "");
+        assert_ne!(
+            production,
+            *valid_traits_fixture(),
+            "fixture must remove {decl_line}"
+        );
+        let cases = [
+            ("line comment", format!("// {decl_line}")),
+            ("block comment", format!("/* {decl_line} */")),
+            (
+                "string literal",
+                format!("const FAKE: &str = \"{decl_line}\";"),
+            ),
+            ("cfg(test) item", format!("#[cfg(test)] {item_decl}")),
+            (
+                "cfg(test) module",
+                format!("#[cfg(test)] mod tests {{ {item_decl} }}"),
+            ),
+        ];
+        for (label, extra) in cases {
+            let fixture = format!("{production}\n{extra}\n");
+            let error = check_trait_declarations(&fixture).expect_err(
+                "declaration present only in a comment, string, or test-only item must fail",
+            );
+            let expected = format!("traits.rs must declare: {expected_decl}");
+            assert!(
+                error.contains(&expected),
+                "{expected_decl} via {label}: expected {expected:?}, got: {error}"
+            );
+        }
+    }
 }
 
 /// Reads the active Ladybug module tree: the root `ladybug.rs` plus every
@@ -563,7 +620,62 @@ fn parse_attribute(tokens: &[Tok], start: usize) -> Option<(usize, bool)> {
     None
 }
 
-fn parse_cfg_test_module(tokens: &[Tok], attr_end: usize) -> Option<(usize, String, bool)> {
+fn find_item_block_or_semi_end(tokens: &[Tok], start: usize) -> Option<usize> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    let mut j = start;
+    while j < tokens.len() {
+        if tokens[j].kind == TokKind::Punct {
+            match tokens[j].text.as_str() {
+                "(" => paren += 1,
+                ")" => paren = paren.saturating_sub(1),
+                "[" => bracket += 1,
+                "]" => bracket = bracket.saturating_sub(1),
+                "<" if paren == 0 && bracket == 0 => angle += 1,
+                ">" if paren == 0 && bracket == 0 => {
+                    let is_arrow =
+                        j > 0 && tokens[j - 1].kind == TokKind::Punct && tokens[j - 1].text == "-";
+                    if !is_arrow {
+                        angle = angle.saturating_sub(1);
+                    }
+                }
+                ";" if paren == 0 && bracket == 0 && angle == 0 => return Some(j + 1),
+                "{" if paren == 0 && bracket == 0 && angle == 0 => {
+                    return matching_delim_end(tokens, j, "{", "}");
+                }
+                _ => {}
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_item_semi_end(tokens: &[Tok], start: usize) -> Option<usize> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut j = start;
+    while j < tokens.len() {
+        if tokens[j].kind == TokKind::Punct {
+            match tokens[j].text.as_str() {
+                "(" => paren += 1,
+                ")" => paren = paren.saturating_sub(1),
+                "[" => bracket += 1,
+                "]" => bracket = bracket.saturating_sub(1),
+                "{" => brace += 1,
+                "}" => brace = brace.saturating_sub(1),
+                ";" if paren == 0 && bracket == 0 && brace == 0 => return Some(j + 1),
+                _ => {}
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn parse_cfg_test_item(tokens: &[Tok], attr_end: usize) -> Option<(usize, Option<String>)> {
     let mut j = attr_end;
     loop {
         if tokens_is(tokens, j, "#") && tokens_is(tokens, j + 1, "[") {
@@ -579,23 +691,67 @@ fn parse_cfg_test_module(tokens: &[Tok], attr_end: usize) -> Option<(usize, Stri
             j = matching_delim_end(tokens, j, "(", ")")?;
         }
     }
-    if !tokens_ident_is(tokens, j, "mod") {
+    loop {
+        if tokens_ident_is(tokens, j, "unsafe")
+            || tokens_ident_is(tokens, j, "async")
+            || tokens_ident_is(tokens, j, "default")
+        {
+            j += 1;
+            continue;
+        }
+        if tokens_ident_is(tokens, j, "extern") {
+            if tokens_ident_is(tokens, j + 1, "crate") {
+                break;
+            }
+            j += 1;
+            if matches!(tokens.get(j), Some(tok) if tok.kind == TokKind::Literal) {
+                j += 1;
+            }
+            continue;
+        }
+        if tokens_ident_is(tokens, j, "const") {
+            if tokens_ident_is(tokens, j + 1, "fn")
+                || tokens_ident_is(tokens, j + 1, "unsafe")
+                || tokens_ident_is(tokens, j + 1, "async")
+            {
+                j += 1;
+                continue;
+            }
+            break;
+        }
+        break;
+    }
+    if tokens_ident_is(tokens, j, "mod") {
+        j += 1;
+        let name = match tokens.get(j) {
+            Some(tok) if tok.kind == TokKind::Ident => tok.text.clone(),
+            _ => return None,
+        };
+        j += 1;
+        if tokens_is(tokens, j, ";") {
+            return Some((j + 1, Some(name)));
+        }
+        if tokens_is(tokens, j, "{") {
+            let end = matching_delim_end(tokens, j, "{", "}")?;
+            return Some((end, None));
+        }
         return None;
     }
-    j += 1;
-    let name = match tokens.get(j) {
-        Some(tok) if tok.kind == TokKind::Ident => tok.text.clone(),
+    let keyword = match tokens.get(j) {
+        Some(tok) if tok.kind == TokKind::Ident => tok.text.as_str(),
         _ => return None,
     };
-    j += 1;
-    if tokens_is(tokens, j, ";") {
-        return Some((j + 1, name, false));
+    match keyword {
+        "impl" | "fn" | "struct" | "enum" | "union" | "trait" | "macro_rules" => {
+            let end = find_item_block_or_semi_end(tokens, j + 1)?;
+            Some((end, None))
+        }
+        "const" | "static" | "type" | "use" | "extern" => {
+            let end = find_item_semi_end(tokens, j + 1)?;
+            Some((end, None))
+        }
+        _ => None,
     }
-    if tokens_is(tokens, j, "{") {
-        let end = matching_delim_end(tokens, j, "{", "}")?;
-        return Some((end, name, true));
-    }
-    None
 }
 
 fn strip_cfg_test_modules(tokens: &[Tok]) -> (Vec<Tok>, Vec<String>) {
@@ -603,11 +759,11 @@ fn strip_cfg_test_modules(tokens: &[Tok]) -> (Vec<Tok>, Vec<String>) {
     let mut external = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
-        if tokens_i_start_attribute(tokens, i) {
+        if tokens_is(tokens, i, "#") && tokens_is(tokens, i + 1, "[") {
             if let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, i) {
                 if is_cfg_test {
-                    if let Some((end, name, is_inline)) = parse_cfg_test_module(tokens, attr_end) {
-                        if !is_inline {
+                    if let Some((end, external_module)) = parse_cfg_test_item(tokens, attr_end) {
+                        if let Some(name) = external_module {
                             external.push(name);
                         }
                         i = end;
@@ -620,10 +776,6 @@ fn strip_cfg_test_modules(tokens: &[Tok]) -> (Vec<Tok>, Vec<String>) {
         i += 1;
     }
     (out, external)
-}
-
-fn tokens_i_start_attribute(tokens: &[Tok], i: usize) -> bool {
-    tokens_is(tokens, i, "#") && tokens_is(tokens, i + 1, "[")
 }
 
 fn is_nested_test_module_path(rel: &str) -> bool {
@@ -789,11 +941,15 @@ fn comment_only_or_string_only_impl_is_not_evidence() {
             "string literal",
             "pub struct LadybugStore;\nconst FAKE: &str = \"impl VectorStore for LadybugStore { async fn nearest_by_raw_distance(&self) {} async fn find_active_exact_content(&self) {} }\";\n",
         ),
+        (
+            "cfg(test) impl item",
+            "pub struct LadybugStore;\n#[cfg(test)] impl VectorStore for LadybugStore { async fn nearest_by_raw_distance(&self) {} async fn find_active_exact_content(&self) {} }\n",
+        ),
     ];
     for (label, source) in cases {
         let sources = [("ladybug.rs", source)];
         let error = check_contract_overrides(&sources)
-            .expect_err("comment/string-only impl must not satisfy the contract");
+            .expect_err("comment/string/test-only impl must not satisfy the contract");
         assert!(
             error.contains("impl VectorStore for LadybugStore"),
             "{label}: error must say the impl is missing: {error}"
@@ -803,23 +959,68 @@ fn comment_only_or_string_only_impl_is_not_evidence() {
 
 #[test]
 fn comment_only_method_inside_impl_is_not_an_override() {
-    let source = "impl VectorStore for LadybugStore {\n    // async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
-    let sources = [("ladybug.rs", source)];
-    let error = check_contract_overrides(&sources)
-        .expect_err("comment-only method inside a real impl must not count as an override");
-    assert!(
-        error.contains("nearest_by_raw_distance"),
-        "error must name the missing override: {error}"
-    );
-
-    let string_source = "impl VectorStore for LadybugStore {\n    const FAKE: &str = \"async fn nearest_by_raw_distance(&self) {}\";\n    async fn find_active_exact_content(&self) {}\n}\n";
-    let sources = [("ladybug.rs", string_source)];
-    let error = check_contract_overrides(&sources)
-        .expect_err("string-only method inside a real impl must not count as an override");
-    assert!(
-        error.contains("nearest_by_raw_distance"),
-        "error must name the missing override: {error}"
-    );
+    let cases = [
+        (
+            "nearest_by_raw_distance",
+            "find_active_exact_content",
+            [
+                (
+                    "line comment",
+                    "    // async fn nearest_by_raw_distance(&self) {}\n",
+                ),
+                (
+                    "block comment",
+                    "    /* async fn nearest_by_raw_distance(&self) {} */\n",
+                ),
+                (
+                    "string literal",
+                    "    const FAKE: &str = \"async fn nearest_by_raw_distance(&self) {}\";\n",
+                ),
+                (
+                    "cfg(test) method",
+                    "    #[cfg(test)]\n    async fn nearest_by_raw_distance(&self) {}\n",
+                ),
+            ],
+        ),
+        (
+            "find_active_exact_content",
+            "nearest_by_raw_distance",
+            [
+                (
+                    "line comment",
+                    "    // async fn find_active_exact_content(&self) {}\n",
+                ),
+                (
+                    "block comment",
+                    "    /* async fn find_active_exact_content(&self) {} */\n",
+                ),
+                (
+                    "string literal",
+                    "    const FAKE: &str = \"async fn find_active_exact_content(&self) {}\";\n",
+                ),
+                (
+                    "cfg(test) method",
+                    "    #[cfg(test)]\n    async fn find_active_exact_content(&self) {}\n",
+                ),
+            ],
+        ),
+    ];
+    for (missing, present, variants) in cases {
+        let present_line = format!("    async fn {present}(&self) {{}}\n");
+        for (label, fragment) in variants {
+            let source =
+                format!("impl VectorStore for LadybugStore {{\n{present_line}{fragment}}}\n");
+            let sources = [("ladybug.rs", source.as_str())];
+            let error = check_contract_overrides(&sources).expect_err(
+                "comment/string/test-only method inside a real impl must not count as an override",
+            );
+            let expected = format!("LadybugStore::impl VectorStore must override: fn {missing}");
+            assert!(
+                error.contains(&expected),
+                "{missing} via {label}: expected {expected:?}, got: {error}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -953,7 +1154,9 @@ fn symlinked_module_paths_are_rejected() {
     );
     let link_root = tree.join("linked-root.rs");
     symlink("ladybug.rs", &link_root).expect("symlink root fixture");
-    let error = read_module_tree(&link_root).expect_err("symlinked module root must fail");
+    let result = read_module_tree(&link_root);
+    let _ = std::fs::remove_dir_all(&tree);
+    let error = result.expect_err("symlinked module root must fail");
     assert!(
         error.contains("symlink"),
         "error must name the symlink root: {error}"
@@ -972,14 +1175,14 @@ fn symlinked_module_paths_are_rejected() {
     );
     symlink(real_dir.join("ladybug"), tree.join("ladybug"))
         .expect("symlink module directory fixture");
-    let error =
-        read_module_tree(&tree.join("ladybug.rs")).expect_err("symlinked module dir must fail");
+    let result = read_module_tree(&tree.join("ladybug.rs"));
+    let _ = std::fs::remove_dir_all(&tree);
+    let _ = std::fs::remove_dir_all(&real_dir);
+    let error = result.expect_err("symlinked module dir must fail");
     assert!(
         error.contains("symlink"),
         "error must name the symlink module directory: {error}"
     );
-    let _ = std::fs::remove_dir_all(&tree);
-    let _ = std::fs::remove_dir_all(&real_dir);
 
     let tree = write_temp_tree(
         "symlink-child",
@@ -992,14 +1195,13 @@ fn symlinked_module_paths_are_rejected() {
         ],
     );
     symlink("real.rs", tree.join("ladybug/linked.rs")).expect("symlink child module fixture");
-    let error =
-        read_module_tree(&tree.join("ladybug.rs")).expect_err("symlinked child module must fail");
+    let result = read_module_tree(&tree.join("ladybug.rs"));
+    let _ = std::fs::remove_dir_all(&tree);
+    let error = result.expect_err("symlinked child module must fail");
     assert!(
         error.contains("symlink"),
         "error must name the symlink child: {error}"
     );
-    let _ = std::fs::remove_dir_all(&tree);
-    let _ = std::fs::remove_dir_all(&real_dir);
 }
 
 #[test]

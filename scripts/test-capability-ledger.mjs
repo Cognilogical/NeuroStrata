@@ -289,7 +289,7 @@ test('directory anchor recursively resolves deeply nested rust files and fails o
   )
   fs.writeFileSync(
     path.join(repo.dir, 'src/module/deep/deeper/notes.txt'),
-    'pub fn deep_entry() {}\n'
+    'pub fn notes_only_entry() {}\n'
   )
   const ledger = baseLedger()
   ledger.capabilities[0].entrypoints[0] = {
@@ -303,6 +303,16 @@ test('directory anchor recursively resolves deeply nested rust files and fails o
     repo.dir
   )
   assert.equal(r.status, 0, r.stderr + r.stdout)
+
+  ledger.capabilities[0].entrypoints[0].symbol = 'notes_only_entry'
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /notes_only_entry/)
+  assert.match(r.stderr, /not found/)
 
   ledger.capabilities[0].entrypoints[0].symbol = 'missing_deep_entry'
   writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)

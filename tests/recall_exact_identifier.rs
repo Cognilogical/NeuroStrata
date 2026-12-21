@@ -221,14 +221,6 @@ fn walk_module_dir(
     Ok(())
 }
 
-fn combined_module_source(modules: &[(String, String)]) -> String {
-    modules
-        .iter()
-        .map(|(_, text)| text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn as_sources(modules: &[(String, String)]) -> Vec<(&str, &str)> {
     modules
         .iter()
@@ -541,7 +533,62 @@ fn parse_attribute(tokens: &[Tok], start: usize) -> Option<(usize, bool)> {
     None
 }
 
-fn parse_cfg_test_module(tokens: &[Tok], attr_end: usize) -> Option<(usize, String, bool)> {
+fn find_item_block_or_semi_end(tokens: &[Tok], start: usize) -> Option<usize> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    let mut j = start;
+    while j < tokens.len() {
+        if tokens[j].kind == TokKind::Punct {
+            match tokens[j].text.as_str() {
+                "(" => paren += 1,
+                ")" => paren = paren.saturating_sub(1),
+                "[" => bracket += 1,
+                "]" => bracket = bracket.saturating_sub(1),
+                "<" if paren == 0 && bracket == 0 => angle += 1,
+                ">" if paren == 0 && bracket == 0 => {
+                    let is_arrow =
+                        j > 0 && tokens[j - 1].kind == TokKind::Punct && tokens[j - 1].text == "-";
+                    if !is_arrow {
+                        angle = angle.saturating_sub(1);
+                    }
+                }
+                ";" if paren == 0 && bracket == 0 && angle == 0 => return Some(j + 1),
+                "{" if paren == 0 && bracket == 0 && angle == 0 => {
+                    return matching_delim_end(tokens, j, "{", "}");
+                }
+                _ => {}
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_item_semi_end(tokens: &[Tok], start: usize) -> Option<usize> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut j = start;
+    while j < tokens.len() {
+        if tokens[j].kind == TokKind::Punct {
+            match tokens[j].text.as_str() {
+                "(" => paren += 1,
+                ")" => paren = paren.saturating_sub(1),
+                "[" => bracket += 1,
+                "]" => bracket = bracket.saturating_sub(1),
+                "{" => brace += 1,
+                "}" => brace = brace.saturating_sub(1),
+                ";" if paren == 0 && bracket == 0 && brace == 0 => return Some(j + 1),
+                _ => {}
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn parse_cfg_test_item(tokens: &[Tok], attr_end: usize) -> Option<(usize, Option<String>)> {
     let mut j = attr_end;
     loop {
         if tokens_is(tokens, j, "#") && tokens_is(tokens, j + 1, "[") {
@@ -557,23 +604,67 @@ fn parse_cfg_test_module(tokens: &[Tok], attr_end: usize) -> Option<(usize, Stri
             j = matching_delim_end(tokens, j, "(", ")")?;
         }
     }
-    if !tokens_ident_is(tokens, j, "mod") {
+    loop {
+        if tokens_ident_is(tokens, j, "unsafe")
+            || tokens_ident_is(tokens, j, "async")
+            || tokens_ident_is(tokens, j, "default")
+        {
+            j += 1;
+            continue;
+        }
+        if tokens_ident_is(tokens, j, "extern") {
+            if tokens_ident_is(tokens, j + 1, "crate") {
+                break;
+            }
+            j += 1;
+            if matches!(tokens.get(j), Some(tok) if tok.kind == TokKind::Literal) {
+                j += 1;
+            }
+            continue;
+        }
+        if tokens_ident_is(tokens, j, "const") {
+            if tokens_ident_is(tokens, j + 1, "fn")
+                || tokens_ident_is(tokens, j + 1, "unsafe")
+                || tokens_ident_is(tokens, j + 1, "async")
+            {
+                j += 1;
+                continue;
+            }
+            break;
+        }
+        break;
+    }
+    if tokens_ident_is(tokens, j, "mod") {
+        j += 1;
+        let name = match tokens.get(j) {
+            Some(tok) if tok.kind == TokKind::Ident => tok.text.clone(),
+            _ => return None,
+        };
+        j += 1;
+        if tokens_is(tokens, j, ";") {
+            return Some((j + 1, Some(name)));
+        }
+        if tokens_is(tokens, j, "{") {
+            let end = matching_delim_end(tokens, j, "{", "}")?;
+            return Some((end, None));
+        }
         return None;
     }
-    j += 1;
-    let name = match tokens.get(j) {
-        Some(tok) if tok.kind == TokKind::Ident => tok.text.clone(),
+    let keyword = match tokens.get(j) {
+        Some(tok) if tok.kind == TokKind::Ident => tok.text.as_str(),
         _ => return None,
     };
-    j += 1;
-    if tokens_is(tokens, j, ";") {
-        return Some((j + 1, name, false));
+    match keyword {
+        "impl" | "fn" | "struct" | "enum" | "union" | "trait" | "macro_rules" => {
+            let end = find_item_block_or_semi_end(tokens, j + 1)?;
+            Some((end, None))
+        }
+        "const" | "static" | "type" | "use" | "extern" => {
+            let end = find_item_semi_end(tokens, j + 1)?;
+            Some((end, None))
+        }
+        _ => None,
     }
-    if tokens_is(tokens, j, "{") {
-        let end = matching_delim_end(tokens, j, "{", "}")?;
-        return Some((end, name, true));
-    }
-    None
 }
 
 fn strip_cfg_test_modules(tokens: &[Tok]) -> (Vec<Tok>, Vec<String>) {
@@ -584,8 +675,8 @@ fn strip_cfg_test_modules(tokens: &[Tok]) -> (Vec<Tok>, Vec<String>) {
         if tokens_is(tokens, i, "#") && tokens_is(tokens, i + 1, "[") {
             if let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, i) {
                 if is_cfg_test {
-                    if let Some((end, name, is_inline)) = parse_cfg_test_module(tokens, attr_end) {
-                        if !is_inline {
+                    if let Some((end, external_module)) = parse_cfg_test_item(tokens, attr_end) {
+                        if let Some(name) = external_module {
                             external.push(name);
                         }
                         i = end;
@@ -814,28 +905,137 @@ fn mutated_raw_distance_contracts_are_rejected() {
 }
 
 #[test]
+fn cfg_test_item_stripper_removes_all_item_kinds() {
+    let source = "pub fn keep_production() {}\n\
+        #[cfg(test)] impl GoneImpl { fn gone_method() {} }\n\
+        #[cfg(test)] fn gone_fn() {}\n\
+        #[cfg(test)] const GONE_CONST: &str = \"gone\";\n\
+        #[cfg(test)] static GONE_STATIC: usize = 0;\n\
+        #[cfg(test)] struct GoneStruct;\n\
+        #[cfg(test)] enum GoneEnum { A }\n\
+        #[cfg(test)] type GoneType = usize;\n\
+        #[cfg(test)] trait GoneTrait { fn gone_trait_fn(); }\n\
+        #[cfg(test)] use std::fmt::Debug as GoneUse;\n\
+        #[cfg(test)] mod gone_module;\n";
+    let (code, external) = strip_cfg_test_modules(&lex_rust(source));
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("keep_production"),
+        "production item must remain"
+    );
+    for removed in [
+        "GoneImpl",
+        "gone_method",
+        "gone_fn",
+        "GONE_CONST",
+        "GONE_STATIC",
+        "GoneStruct",
+        "GoneEnum",
+        "GoneType",
+        "GoneTrait",
+        "gone_trait_fn",
+        "GoneUse",
+    ] {
+        assert!(
+            !text.contains(removed),
+            "cfg(test) item {removed} must be stripped: {text}"
+        );
+    }
+    assert_eq!(external, vec!["gone_module".to_string()]);
+}
+
+#[test]
 fn comment_only_or_test_only_lane_does_not_satisfy_contract() {
     let traits = valid_traits_source();
 
-    let comment_only = "pub struct LadybugStore;\n\
-                        // AND m.content = '{}'\n\
-                        // ORDER BY dist ASC, m.id ASC\n\
-                        // array_distance(m.embedding, {})\n\
-                        // \"0.0\"\n";
-    let error = check_raw_distance_semantic_contract(&[("ladybug.rs", comment_only)], traits)
-        .expect_err("comment-only lane tokens must not satisfy the contract");
-    assert!(
-        error.contains("exact-content dedup must match content by equality"),
-        "error should name equality: {error}"
-    );
-
-    let inline_test_only = "pub struct LadybugStore;\n#[cfg(test)]\nmod tests {\n    fn lane() {\n        let a = \"AND m.content = '{}'\";\n        let b = \"ORDER BY dist ASC, m.id ASC\";\n        let c = \"array_distance(m.embedding, {})\";\n        let d = \"0.0\";\n    }\n}\n";
-    let error = check_raw_distance_semantic_contract(&[("ladybug.rs", inline_test_only)], traits)
-        .expect_err("inline #[cfg(test)] lane tokens must not satisfy the contract");
-    assert!(
-        error.contains("exact-content dedup must match content by equality"),
-        "error should name equality: {error}"
-    );
+    let lane_cases = [
+        (
+            "exact equality",
+            "const EXACT: &str = \"AND m.content = '{}'\";",
+            "const EXACT: &str = \"AND m.content = 'other'\";",
+            "AND m.content = '{}'",
+            "exact-content dedup must match content by equality",
+        ),
+        (
+            "raw-distance ordering",
+            "const ORDER: &str = \"ORDER BY dist ASC, m.id ASC\";",
+            "const ORDER: &str = \"ORDER BY id\";",
+            "ORDER BY dist ASC, m.id ASC",
+            "ordered by raw distance ASC",
+        ),
+        (
+            "array_distance",
+            "const DIST: &str = \"array_distance(m.embedding, {})\";",
+            "const DIST: &str = \"dot_product(m.embedding, {})\";",
+            "array_distance(m.embedding, ",
+            "array_distance",
+        ),
+        (
+            "R16 decimalization",
+            "const DECIMAL: &str = \"0.0\";",
+            "const DECIMAL: &str = \"0\";",
+            "\"0.0\"",
+            "R16 decimalization",
+        ),
+    ];
+    for (assertion, production_line, mutated_line, needle, expected_error) in lane_cases {
+        let production = valid_lane_source().replace(production_line, mutated_line);
+        assert_ne!(
+            production,
+            *valid_lane_source(),
+            "{assertion}: fixture must remove the production marker"
+        );
+        let fixtures = [
+            ("line comment", format!("// {needle}")),
+            ("block comment", format!("/* {needle} */")),
+            (
+                "cfg(test) const",
+                format!("#[cfg(test)] const FAKE: &str = r#\"{needle}\"#;"),
+            ),
+            (
+                "cfg(test) module",
+                format!("#[cfg(test)] mod tests {{ const FAKE: &str = r#\"{needle}\"#; }}"),
+            ),
+        ];
+        for (label, extra) in fixtures {
+            let fixture = format!("{production}\n{extra}\n");
+            let error = check_raw_distance_semantic_contract(&[("ladybug.rs", &fixture)], traits)
+                .expect_err(
+                "marker present only in a comment or test-only item must not satisfy the lane contract",
+            );
+            assert!(
+                error.contains(expected_error),
+                "{assertion} via {label}: expected {expected_error:?}, got: {error}"
+            );
+        }
+        let path_source = format!("fn lane() {{ let _ = r#\"{needle}\"#; }}\n");
+        let path_modules = [
+            ("ladybug.rs", production.as_str()),
+            ("ladybug/tests/vector_store.rs", path_source.as_str()),
+        ];
+        let error = check_raw_distance_semantic_contract(&path_modules, traits)
+            .expect_err("marker under a tests module path must not satisfy the lane contract");
+        assert!(
+            error.contains(expected_error),
+            "{assertion} via tests path: expected {expected_error:?}, got: {error}"
+        );
+        let external_root = format!("{production}\n#[cfg(test)]\nmod tests;\n");
+        let external_modules = [
+            ("ladybug.rs", external_root.as_str()),
+            ("ladybug/tests.rs", path_source.as_str()),
+        ];
+        let error = check_raw_distance_semantic_contract(&external_modules, traits).expect_err(
+            "marker in an external cfg(test) module must not satisfy the lane contract",
+        );
+        assert!(
+            error.contains(expected_error),
+            "{assertion} via external cfg(test) module: expected {expected_error:?}, got: {error}"
+        );
+    }
 
     let path_only = [
         ("ladybug.rs", "pub struct LadybugStore;\n"),
@@ -867,31 +1067,81 @@ fn comment_only_or_test_only_lane_does_not_satisfy_contract() {
         error.contains("exact-content dedup must match content by equality"),
         "error should name equality: {error}"
     );
+}
 
-    let comment_only_traits = "// fn nearest_by_raw_distance();\n\
-                               // fn find_active_exact_content();\n\
-                               // pub struct RawDistanceQuery;\n\
-                               // pub struct RawDistanceCandidate;\n\
-                               // pub struct ExactContentCandidate;\n";
-    let error = check_raw_distance_semantic_contract(
-        &[("ladybug.rs", valid_lane_source())],
-        comment_only_traits,
-    )
-    .expect_err("comment-only trait mentions must not satisfy the trait surface");
-    assert!(
-        error.contains("nearest_by_raw_distance"),
-        "error should name the missing trait name: {error}"
-    );
+#[test]
+fn trait_contract_each_name_is_production_only() {
+    let names = [
+        "nearest_by_raw_distance",
+        "find_active_exact_content",
+        "RawDistanceQuery",
+        "RawDistanceCandidate",
+        "ExactContentCandidate",
+    ];
+    for name in names {
+        let production = valid_traits_source().replace(name, "removed_name");
+        assert_ne!(
+            production,
+            *valid_traits_source(),
+            "fixture must remove {name} from production traits"
+        );
+        let fixtures = [
+            ("line comment", format!("// {name}")),
+            ("block comment", format!("/* {name} */")),
+            ("string literal", format!("const FAKE: &str = \"{name}\";")),
+            (
+                "cfg(test) const item",
+                format!("#[cfg(test)] const {name}: usize = 1;"),
+            ),
+            (
+                "cfg(test) module",
+                format!("#[cfg(test)] mod tests {{ const {name}: usize = 1; }}"),
+            ),
+        ];
+        for (label, extra) in fixtures {
+            let fixture = format!("{production}\n{extra}\n");
+            let error = check_raw_distance_semantic_contract(
+                &[("ladybug.rs", valid_lane_source())],
+                &fixture,
+            )
+            .expect_err("trait name present only in a comment or test-only item must fail");
+            let expected = format!("traits.rs must declare the contract name: {name}");
+            assert!(
+                error.contains(&expected),
+                "{name} via {label}: expected {expected:?}, got: {error}"
+            );
+        }
+    }
 }
 
 #[test]
 fn comment_mentioning_forbidden_like_is_not_degradation() {
-    let with_comment = format!(
-        "{}\n// The dedup lane must never contain m.content LIKE\n",
+    let production_like = format!(
+        "{}\nconst LIKE: &str = \"AND m.content LIKE '{{}}'\";\n",
         valid_lane_source()
     );
-    check_raw_distance_semantic_contract(&[("ladybug.rs", &with_comment)], valid_traits_source())
-        .expect("a comment mentioning LIKE is not production SQL");
+    let error = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", &production_like)],
+        valid_traits_source(),
+    )
+    .expect_err("production LIKE SQL must fail");
+    assert!(
+        error.contains("must never degrade to LIKE"),
+        "error must name LIKE degradation: {error}"
+    );
+
+    let non_production_like = [
+        "// comment mentioning m.content LIKE".to_string(),
+        "#[cfg(test)] const LIKE: &str = \"AND m.content LIKE '{}'\";".to_string(),
+        "#[cfg(test)] mod tests { const LIKE: &str = \"AND m.content LIKE '{}'\"; }".to_string(),
+    ];
+    for extra in non_production_like {
+        let fixture = format!("{}\n{extra}\n", valid_lane_source());
+        check_raw_distance_semantic_contract(&[("ladybug.rs", &fixture)], valid_traits_source())
+            .unwrap_or_else(|error| {
+                panic!("comment/test-only LIKE is not production SQL: {error}")
+            });
+    }
 }
 
 #[test]
@@ -937,8 +1187,10 @@ fn symlinked_module_paths_are_rejected_by_recall_reader() {
     );
     symlink(real_dir.join("ladybug"), tree.join("ladybug"))
         .expect("symlink module directory fixture");
-    let error =
-        read_module_tree(&tree.join("ladybug.rs")).expect_err("symlinked module dir must fail");
+    let result = read_module_tree(&tree.join("ladybug.rs"));
+    let _ = std::fs::remove_dir_all(&tree);
+    let _ = std::fs::remove_dir_all(&real_dir);
+    let error = result.expect_err("symlinked module dir must fail");
     assert!(
         error.contains("symlink"),
         "error must name the symlink module directory: {error}"
@@ -952,14 +1204,13 @@ fn symlinked_module_paths_are_rejected_by_recall_reader() {
         ],
     );
     symlink("real.rs", tree.join("ladybug/linked.rs")).expect("symlink child fixture");
-    let error =
-        read_module_tree(&tree.join("ladybug.rs")).expect_err("symlinked child module must fail");
+    let result = read_module_tree(&tree.join("ladybug.rs"));
+    let _ = std::fs::remove_dir_all(&tree);
+    let error = result.expect_err("symlinked child module must fail");
     assert!(
         error.contains("symlink"),
         "error must name the symlink child: {error}"
     );
-    let _ = std::fs::remove_dir_all(&tree);
-    let _ = std::fs::remove_dir_all(&real_dir);
 }
 
 // ── 3. exact-identifier / exact-match behavioral lane ───────────────────────

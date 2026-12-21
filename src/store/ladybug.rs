@@ -41679,9 +41679,12 @@ eurostrata\src\daemon.rs",
         Some(j + 1)
     }
 
-    enum CfgTestModule {
-        Inline { end: usize },
-        External { end: usize, name: String },
+    fn keyword_at(bytes: &[u8], at: usize, keyword: &[u8]) -> bool {
+        if !starts_with_bytes_at(bytes, at, keyword) {
+            return false;
+        }
+        let after = at + keyword.len();
+        after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_')
     }
 
     fn matching_delim_end(bytes: &[u8], open: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
@@ -41705,7 +41708,64 @@ eurostrata\src\daemon.rs",
         None
     }
 
-    fn parse_cfg_test_module(bytes: &[u8], attr_end: usize) -> Option<CfgTestModule> {
+    fn find_item_block_or_semi_end(bytes: &[u8], start: usize) -> Option<usize> {
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut angle = 0usize;
+        let mut j = start;
+        while j < bytes.len() {
+            if let Some(lit_end) = rust_literal_end(bytes, j) {
+                j = lit_end;
+                continue;
+            }
+            match bytes[j] {
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                b'<' if paren == 0 && bracket == 0 => angle += 1,
+                b'>' if paren == 0 && bracket == 0 => {
+                    if j == 0 || bytes[j - 1] != b'-' {
+                        angle = angle.saturating_sub(1);
+                    }
+                }
+                b';' if paren == 0 && bracket == 0 && angle == 0 => return Some(j + 1),
+                b'{' if paren == 0 && bracket == 0 && angle == 0 => {
+                    return matching_delim_end(bytes, j, b'{', b'}');
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        None
+    }
+
+    fn find_item_semi_end(bytes: &[u8], start: usize) -> Option<usize> {
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
+        let mut j = start;
+        while j < bytes.len() {
+            if let Some(lit_end) = rust_literal_end(bytes, j) {
+                j = lit_end;
+                continue;
+            }
+            match bytes[j] {
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                b'{' => brace += 1,
+                b'}' => brace = brace.saturating_sub(1),
+                b';' if paren == 0 && bracket == 0 && brace == 0 => return Some(j + 1),
+                _ => {}
+            }
+            j += 1;
+        }
+        None
+    }
+
+    fn parse_cfg_test_item(bytes: &[u8], attr_end: usize) -> Option<(usize, Option<String>)> {
         let mut j = attr_end;
         loop {
             j = skip_rust_ws(bytes, j);
@@ -41715,46 +41775,104 @@ eurostrata\src\daemon.rs",
             }
             break;
         }
-        j = skip_rust_ws(bytes, j);
-        if starts_with_bytes_at(bytes, j, b"pub") {
-            j += 3;
+        loop {
             j = skip_rust_ws(bytes, j);
-            if bytes.get(j) == Some(&b'(') {
-                j = matching_delim_end(bytes, j, b'(', b')')?;
-                j = skip_rust_ws(bytes, j);
+            if keyword_at(bytes, j, b"pub") {
+                j = skip_rust_ws(bytes, j + 3);
+                if bytes.get(j) == Some(&b'(') {
+                    j = matching_delim_end(bytes, j, b'(', b')')?;
+                }
+                continue;
+            }
+            break;
+        }
+        loop {
+            j = skip_rust_ws(bytes, j);
+            if keyword_at(bytes, j, b"unsafe") {
+                j += 6;
+                continue;
+            }
+            if keyword_at(bytes, j, b"async") {
+                j += 5;
+                continue;
+            }
+            if keyword_at(bytes, j, b"default") {
+                j += 7;
+                continue;
+            }
+            if keyword_at(bytes, j, b"extern") {
+                let after = skip_rust_ws(bytes, j + 6);
+                if keyword_at(bytes, after, b"crate") {
+                    break;
+                }
+                j = after;
+                if bytes.get(j) == Some(&b'"') {
+                    j = rust_literal_end(bytes, j)?;
+                }
+                continue;
+            }
+            if keyword_at(bytes, j, b"const") {
+                let after = skip_rust_ws(bytes, j + 5);
+                if keyword_at(bytes, after, b"fn")
+                    || keyword_at(bytes, after, b"unsafe")
+                    || keyword_at(bytes, after, b"async")
+                {
+                    j = after;
+                    continue;
+                }
+                break;
+            }
+            break;
+        }
+        j = skip_rust_ws(bytes, j);
+        if keyword_at(bytes, j, b"mod") {
+            j = skip_rust_ws(bytes, j + 3);
+            let name_start = j;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j == name_start {
+                return None;
+            }
+            let name = String::from_utf8_lossy(&bytes[name_start..j]).into_owned();
+            j = skip_rust_ws(bytes, j);
+            if bytes.get(j) == Some(&b';') {
+                return Some((j + 1, Some(name)));
+            }
+            if bytes.get(j) == Some(&b'{') {
+                let end = matching_delim_end(bytes, j, b'{', b'}')?;
+                return Some((end, None));
+            }
+            return None;
+        }
+        let block_items: &[&[u8]] = &[
+            b"impl",
+            b"fn",
+            b"struct",
+            b"enum",
+            b"union",
+            b"trait",
+            b"macro_rules",
+        ];
+        for keyword in block_items {
+            if keyword_at(bytes, j, keyword) {
+                let end = find_item_block_or_semi_end(bytes, j + keyword.len())?;
+                return Some((end, None));
             }
         }
-        if !starts_with_bytes_at(bytes, j, b"mod") {
-            return None;
-        }
-        let after_mod = j + 3;
-        if after_mod < bytes.len()
-            && (bytes[after_mod].is_ascii_alphanumeric() || bytes[after_mod] == b'_')
-        {
-            return None;
-        }
-        j = skip_rust_ws(bytes, after_mod);
-        let name_start = j;
-        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-            j += 1;
-        }
-        if j == name_start {
-            return None;
-        }
-        let name = String::from_utf8_lossy(&bytes[name_start..j]).into_owned();
-        j = skip_rust_ws(bytes, j);
-        if bytes.get(j) == Some(&b';') {
-            return Some(CfgTestModule::External { end: j + 1, name });
-        }
-        if bytes.get(j) == Some(&b'{') {
-            let end = matching_delim_end(bytes, j, b'{', b'}')?;
-            return Some(CfgTestModule::Inline { end });
+        let semi_items: &[&[u8]] = &[b"const", b"static", b"type", b"use", b"extern"];
+        for keyword in semi_items {
+            if keyword_at(bytes, j, keyword) {
+                let end = find_item_semi_end(bytes, j + keyword.len())?;
+                return Some((end, None));
+            }
         }
         None
     }
 
-    /// Removes `#[cfg(test)]` module items (inline or external declaration)
-    /// from comment-stripped Rust code, returning the remaining code and the
+    /// Removes every `#[cfg(test)]`-annotated item (modules, impls, fns,
+    /// consts, statics, structs, enums, traits, types, uses, ...) from
+    /// comment-stripped Rust code, returning the remaining code and the
     /// externally declared test-module names.
     fn strip_cfg_test_modules_from_code(code: &str) -> (String, Vec<String>) {
         let bytes = code.as_bytes();
@@ -41769,18 +41887,12 @@ eurostrata\src\daemon.rs",
             }
             if bytes[i] == b'#' {
                 if let Some(attr_end) = cfg_test_attr_end(bytes, i) {
-                    if let Some(module) = parse_cfg_test_module(bytes, attr_end) {
-                        match module {
-                            CfgTestModule::Inline { end } => {
-                                i = end;
-                                continue;
-                            }
-                            CfgTestModule::External { end, name } => {
-                                external.push(name);
-                                i = end;
-                                continue;
-                            }
+                    if let Some((end, external_module)) = parse_cfg_test_item(bytes, attr_end) {
+                        if let Some(name) = external_module {
+                            external.push(name);
                         }
+                        i = end;
+                        continue;
                     }
                 }
             }
@@ -41807,8 +41919,8 @@ eurostrata\src\daemon.rs",
     }
 
     /// Filters a Ladybug module tree down to comment-stripped production
-    /// sources: nested `tests` directories and `#[cfg(test)]` modules
-    /// (inline or external declarations) are excluded.
+    /// sources: nested `tests` directories and every `#[cfg(test)]`-annotated
+    /// item (modules, impls, fns, consts, statics, structs, ...) are excluded.
     fn production_ladybug_sources(
         modules: &[(String, String)],
     ) -> Result<Vec<(String, String)>, String> {
@@ -42093,6 +42205,113 @@ eurostrata\src\daemon.rs",
         let _ = std::fs::remove_dir_all(&tree);
     }
 
+    #[test]
+    fn cfg_test_non_module_items_do_not_satisfy_inline_guards() {
+        let all_kinds = "pub fn keep_production() {}\n\
+            #[cfg(test)] impl GoneImpl { fn gone_method() {} }\n\
+            #[cfg(test)] fn gone_fn() {}\n\
+            #[cfg(test)] const GONE_CONST: &str = \"gone\";\n\
+            #[cfg(test)] static GONE_STATIC: usize = 0;\n\
+            #[cfg(test)] struct GoneStruct;\n\
+            #[cfg(test)] enum GoneEnum { A }\n\
+            #[cfg(test)] type GoneType = usize;\n\
+            #[cfg(test)] trait GoneTrait { fn gone_trait_fn(); }\n\
+            #[cfg(test)] use std::fmt::Debug as GoneUse;\n\
+            #[cfg(test)] mod gone_module;\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), all_kinds.to_string())])
+                .expect("production item remains after stripping every cfg(test) item kind");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("keep_production"),
+            "production item must remain"
+        );
+        for removed in [
+            "GoneImpl",
+            "gone_method",
+            "gone_fn",
+            "GONE_CONST",
+            "GONE_STATIC",
+            "GoneStruct",
+            "GoneEnum",
+            "GoneType",
+            "GoneTrait",
+            "gone_trait_fn",
+            "GoneUse",
+            "gone_module",
+        ] {
+            assert!(
+                !text.contains(removed),
+                "cfg(test) item {removed} must be stripped: {text}"
+            );
+        }
+
+        let tree = write_temp_ladybug_tree(
+            "cfg-test-fn-for-testing",
+            &[(
+                "ladybug.rs",
+                "pub fn other() {}\n#[cfg(test)]\nfn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
+            )],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_for_testing_uses_small_max_db_size(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("for_testing"),
+            "cfg(test) fn must be removed from production source: {production}"
+        );
+        let error = result.expect_err("cfg(test) fn for_testing must not satisfy the guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+
+        let tree = write_temp_ladybug_tree(
+            "cfg-test-const-for-testing",
+            &[(
+                "ladybug.rs",
+                "pub fn other() {}\n#[cfg(test)]\nconst FOR_TESTING: &str = \"pub fn for_testing() { Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); }\";\n",
+            )],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_for_testing_uses_small_max_db_size(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        let error = result.expect_err("cfg(test) const must not satisfy the for_testing guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+
+        let fake_wal = format!(
+            "pub fn other() {{}}\n#[cfg(test)]\nfn fake_wal_contract() {{\n{}\n}}\n#[cfg(test)]\nconst RENAME: &str = \"std::fs::rename\";\n",
+            wal_recovery_source_fixture()
+        );
+        let tree = write_temp_ladybug_tree("cfg-test-fn-wal", &[("ladybug.rs", &fake_wal)]);
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_wal_recovery_source_contract(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("Database::new"),
+            "cfg(test) fn must not leak WAL opens into production source: {production}"
+        );
+        assert!(
+            !production.contains("std::fs::rename"),
+            "cfg(test) const must not leak WAL needles into production source: {production}"
+        );
+        let error = result.expect_err("cfg(test) fn/const must not satisfy the WAL census");
+        assert!(
+            error.contains("the shared opener is defined"),
+            "error must say the production opener is missing: {error}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn module_tree_reader_fails_closed_on_symlinks_and_non_directory_child() {
@@ -42102,10 +42321,11 @@ eurostrata\src\daemon.rs",
             "reader-root-only",
             &[("ladybug.rs", "pub struct LadybugStore;\n")],
         );
-        let modules = read_ladybug_module_tree(&root_only.join("ladybug.rs"))
-            .expect("missing optional child directory is allowed only when NotFound");
-        assert_eq!(modules.len(), 1);
+        let root_result = read_ladybug_module_tree(&root_only.join("ladybug.rs"));
         let _ = std::fs::remove_dir_all(&root_only);
+        let modules =
+            root_result.expect("missing optional child directory is allowed only when NotFound");
+        assert_eq!(modules.len(), 1);
 
         let link_root_tree = write_temp_ladybug_tree(
             "reader-link-root",
@@ -42113,7 +42333,9 @@ eurostrata\src\daemon.rs",
         );
         let linked_root = link_root_tree.join("linked.rs");
         symlink("ladybug.rs", &linked_root).expect("symlink root fixture");
-        let error = read_ladybug_module_tree(&linked_root).expect_err("symlinked root must fail");
+        let result = read_ladybug_module_tree(&linked_root);
+        let _ = std::fs::remove_dir_all(&link_root_tree);
+        let error = result.expect_err("symlinked root must fail");
         assert!(
             error.contains("symlink"),
             "error must name the symlink root: {error}"
@@ -42129,8 +42351,10 @@ eurostrata\src\daemon.rs",
         );
         symlink(real_dir.join("ladybug"), link_dir_tree.join("ladybug"))
             .expect("symlink module directory fixture");
-        let error = read_ladybug_module_tree(&link_dir_tree.join("ladybug.rs"))
-            .expect_err("symlinked module directory must fail");
+        let result = read_ladybug_module_tree(&link_dir_tree.join("ladybug.rs"));
+        let _ = std::fs::remove_dir_all(&link_dir_tree);
+        let _ = std::fs::remove_dir_all(&real_dir);
+        let error = result.expect_err("symlinked module directory must fail");
         assert!(
             error.contains("symlink"),
             "error must name the symlink module directory: {error}"
@@ -42145,8 +42369,9 @@ eurostrata\src\daemon.rs",
         );
         symlink("real.rs", link_child_tree.join("ladybug/linked.rs"))
             .expect("symlink child fixture");
-        let error = read_ladybug_module_tree(&link_child_tree.join("ladybug.rs"))
-            .expect_err("symlinked child file must fail");
+        let result = read_ladybug_module_tree(&link_child_tree.join("ladybug.rs"));
+        let _ = std::fs::remove_dir_all(&link_child_tree);
+        let error = result.expect_err("symlinked child file must fail");
         assert!(
             error.contains("symlink"),
             "error must name the symlink child file: {error}"
@@ -42159,12 +42384,19 @@ eurostrata\src\daemon.rs",
                 ("ladybug/real.rs", "fn real() {}\n"),
             ],
         );
-        fs_symlink_dir_fixture(
-            real_dir.join("ladybug"),
-            link_subdir_tree.join("ladybug/linked"),
+        let subdir_target = write_temp_ladybug_tree(
+            "reader-link-subdir-target",
+            &[("ladybug/child.rs", "fn child() {}\n")],
         );
-        let error = read_ladybug_module_tree(&link_subdir_tree.join("ladybug.rs"))
-            .expect_err("symlinked child directory must fail");
+        symlink(
+            subdir_target.join("ladybug"),
+            link_subdir_tree.join("ladybug/linked"),
+        )
+        .expect("symlink directory fixture");
+        let result = read_ladybug_module_tree(&link_subdir_tree.join("ladybug.rs"));
+        let _ = std::fs::remove_dir_all(&link_subdir_tree);
+        let _ = std::fs::remove_dir_all(&subdir_target);
+        let error = result.expect_err("symlinked child directory must fail");
         assert!(
             error.contains("symlink"),
             "error must name the symlink child directory: {error}"
@@ -42177,24 +42409,13 @@ eurostrata\src\daemon.rs",
                 ("ladybug", "not a directory\n"),
             ],
         );
-        let error = read_ladybug_module_tree(&non_dir_tree.join("ladybug.rs"))
-            .expect_err("a non-directory sibling ladybug path must fail closed");
+        let result = read_ladybug_module_tree(&non_dir_tree.join("ladybug.rs"));
+        let _ = std::fs::remove_dir_all(&non_dir_tree);
+        let error = result.expect_err("a non-directory sibling ladybug path must fail closed");
         assert!(
             error.contains("not a directory"),
             "error must explain the non-directory module path: {error}"
         );
-
-        let _ = std::fs::remove_dir_all(&link_root_tree);
-        let _ = std::fs::remove_dir_all(&link_dir_tree);
-        let _ = std::fs::remove_dir_all(&link_child_tree);
-        let _ = std::fs::remove_dir_all(&link_subdir_tree);
-        let _ = std::fs::remove_dir_all(&non_dir_tree);
-        let _ = std::fs::remove_dir_all(&real_dir);
-    }
-
-    #[cfg(unix)]
-    fn fs_symlink_dir_fixture(target: std::path::PathBuf, link: std::path::PathBuf) {
-        std::os::unix::fs::symlink(target, link).expect("symlink directory fixture");
     }
 
     #[test]

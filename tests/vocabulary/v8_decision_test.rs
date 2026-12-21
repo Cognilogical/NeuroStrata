@@ -350,7 +350,9 @@ fn symlinked_module_paths_are_rejected_by_vocabulary_reader() {
     );
     let link_root = tree.join("linked-root.rs");
     symlink("ladybug.rs", &link_root).expect("symlink root fixture");
-    let error = read_module_tree(&link_root).expect_err("symlinked module root must fail");
+    let result = read_module_tree(&link_root);
+    let _ = fs::remove_dir_all(&tree);
+    let error = result.expect_err("symlinked module root must fail");
     assert!(
         error.contains("symlink"),
         "error must name the symlink root: {error}"
@@ -366,8 +368,10 @@ fn symlinked_module_paths_are_rejected_by_vocabulary_reader() {
     );
     symlink(real_dir.join("ladybug"), tree.join("ladybug"))
         .expect("symlink module directory fixture");
-    let error =
-        read_module_tree(&tree.join("ladybug.rs")).expect_err("symlinked module dir must fail");
+    let result = read_module_tree(&tree.join("ladybug.rs"));
+    let _ = fs::remove_dir_all(&tree);
+    let _ = fs::remove_dir_all(&real_dir);
+    let error = result.expect_err("symlinked module dir must fail");
     assert!(
         error.contains("symlink"),
         "error must name the symlink module directory: {error}"
@@ -381,8 +385,9 @@ fn symlinked_module_paths_are_rejected_by_vocabulary_reader() {
         ],
     );
     symlink("real.rs", tree.join("ladybug/linked.rs")).expect("symlink child fixture");
-    let error =
-        read_module_tree(&tree.join("ladybug.rs")).expect_err("symlinked child module must fail");
+    let result = read_module_tree(&tree.join("ladybug.rs"));
+    let _ = fs::remove_dir_all(&tree);
+    let error = result.expect_err("symlinked child module must fail");
     assert!(
         error.contains("symlink"),
         "error must name the symlink child: {error}"
@@ -395,13 +400,11 @@ fn symlinked_module_paths_are_rejected_by_vocabulary_reader() {
             ("ladybug", "not a directory\n"),
         ],
     );
-    let error = read_module_tree(&non_dir.join("ladybug.rs"))
-        .expect_err("a non-directory sibling ladybug path must fail closed");
+    let result = read_module_tree(&non_dir.join("ladybug.rs"));
+    let _ = fs::remove_dir_all(&non_dir);
+    let error = result.expect_err("a non-directory sibling ladybug path must fail closed");
     assert!(
         error.contains("not a directory"),
         "error must explain the non-directory module path: {error}"
     );
-    let _ = fs::remove_dir_all(&tree);
-    let _ = fs::remove_dir_all(&real_dir);
-    let _ = fs::remove_dir_all(&non_dir);
 }

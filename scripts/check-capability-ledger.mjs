@@ -549,13 +549,7 @@ export function validateAnchor(anchor, root, ctx) {
     )
     return errors
   }
-  if (kind === 'rust_fn') {
-    const before = errors.length
-    const found = hasRustFnSymbol([abs], symbol, `${ctx}.file`, errors)
-    if (errors.length > before) return errors
-    if (!found)
-      errors.push(err(CAPABILITIES_FILE, `${ctx}.symbol not found: ${symbol}`))
-  } else if (kind === 'ts_fn') {
+  if (kind === 'ts_fn') {
     const re = new RegExp(
       `(^|\\n)\\s*(export\\s+)?(async\\s+)?function\\s+${escapeRegExp(symbol)}\\b|(^|\\n)\\s*(export\\s+)?const\\s+${escapeRegExp(symbol)}\\b`,
       'm'
