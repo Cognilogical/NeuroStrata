@@ -2576,6 +2576,11 @@ const BUSY_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5
 struct TurnSlot {
     holder: std::sync::Mutex<Option<TurnHolder>>,
     last_busy_warn: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Test-only: each released holder's operation and measured hold time.
+    /// Lets migration tests measure the actual writer-turn hold instead of
+    /// inferring it from the surrounding call's wall clock.
+    #[cfg(test)]
+    released_holds: std::sync::Mutex<Vec<(String, std::time::Duration)>>,
 }
 
 type HolderSlot = Arc<TurnSlot>;
@@ -2629,7 +2634,16 @@ impl HolderMark {
         }
         let mut slot = self.slot.holder.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|h| h.token == token) {
-            slot.take()
+            let holder = slot.take();
+            #[cfg(test)]
+            if let Some(released) = &holder {
+                self.slot
+                    .released_holds
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((released.what.to_string(), released.since.elapsed()));
+            }
+            holder
         } else {
             None
         }
@@ -8022,6 +8036,15 @@ impl LadybugStore {
                 // a race where a concurrent upsert sees recovered namespaces but
                 // a stale complete alias ledger and caches a missing alias.
                 //
+                // Owner decision F0583 keeps this one-turn shape as an
+                // accepted trade: the longest continuous writer-turn hold
+                // covers both legs when both are heavy. Splitting the legs
+                // would require ledger invalidation to preserve the same
+                // no-stale-observation guarantee, so both legs stay in one
+                // turn; the held-turn watcher warns on long holds, and
+                // `one_turn_migration_holds_writer_turn_for_both_heavy_legs`
+                // measures the combined hold.
+                //
                 // No explicit BEGIN/COMMIT spans this work: both legs may run
                 // DDL (ALTER TABLE / CREATE NODE TABLE), which the engine does
                 // not roll back as one transaction, and a 600 s transaction
@@ -9130,9 +9153,10 @@ impl LadybugStore {
         let dirty = Arc::clone(&self.dirty);
 
         // Split queue wait from execution. The queue wait uses a short,
-        // independent bound so a writer queued behind a stuck holder reports
-        // store-busy promptly instead of consuming the full migration budget
-        // (600s). The execution phase gets a FRESH deadline after turn
+        // independent bound for EVERY admitted write (owner decision F0568):
+        // a writer queued behind a stuck holder reports store-busy promptly
+        // instead of consuming its full execution budget (30s default, 600s
+        // migration). The execution phase gets a FRESH deadline after turn
         // acquisition so queue wait does not consume execution budget.
         // The turn guard stays alive across both phases; no statement is
         // started before the turn is acquired.
@@ -11278,28 +11302,45 @@ pub struct KnownIds<'a> {
     /// that namespace. A path held by two nodes of one namespace (two
     /// generations) is ambiguous and resolves to neither.
     by_ns_path: std::collections::HashMap<(&'a str, &'a str), Option<&'a str>>,
-    /// The generation scope the caller asked for. One enum, so "active" and
-    /// "pinned" can never disagree: the shapes are mutually exclusive by
-    /// construction rather than by a debug assertion.
-    pinned_generations: GenerationPin<'a>,
+    /// The generation scope the caller asked for. One scope enum built through
+    /// [`KnownIds::for_scope`], so consumers share construction while stating
+    /// their policy explicitly instead of ad-hoc filtering.
+    generation_scope: GenerationScope<'a>,
     /// The mention candidate map, derived once on first use. Rebuilding it
     /// per memory was O(memories x ids) on the edge-replay pass.
     candidates_cache: std::sync::OnceLock<std::collections::HashMap<String, String>>,
 }
 
 /// How [`KnownIds`] scopes generation numbers.
+///
+/// Generation numbers are per source (#746 F0160), so the two consumers
+/// deliberately use different scopes:
+///
+/// - Relink uses [`GenerationScope::SourceActive`] over one source's rows: a
+///   declaration relinked for a source must attach only to that source's
+///   published generation, never to another source's row at another generation.
+/// - Doctor/AC4 classification uses [`GenerationScope::NamespacePinned`] over
+///   the namespace's live generation set: it classifies targets across every
+///   source in the namespace, and pins still-live generations so a declaration
+///   is not rebound onto another source's newer row.
+///
+/// Both scopes are built through [`KnownIds::for_scope`], the single shared
+/// construction point; callers choose the scope that matches their ownership
+/// boundary.
 #[derive(Clone, Copy)]
-enum GenerationPin<'a> {
+pub enum GenerationScope<'a> {
     /// No filter: tests and callers that already narrowed their ids.
     Unpinned,
-    /// Only this published generation is reachable; unscoped ids are not.
-    Active(u64),
-    /// Only generations in the set are reachable. `settled` says the set is
-    /// the complete truth: an empty settled set filters every
-    /// generation-scoped id, while an empty unsettled set keeps the legacy
-    /// no-filter behavior (the caller had no pin to give).
-    Pinned {
-        generations: &'a std::collections::HashSet<u64>,
+    /// Only one source's active published generation is reachable; unscoped
+    /// ids and rows from other sources or generations are not. Callers pass
+    /// the ids already filtered to that source (see relink).
+    SourceActive(u64),
+    /// Only generations in the namespace-wide live set are reachable.
+    /// `settled` says the set is the complete truth: an empty settled set
+    /// filters every generation-scoped id, while an empty unsettled set keeps
+    /// the legacy no-filter behavior (the caller had no pin to give).
+    NamespacePinned {
+        active_generations: &'a std::collections::HashSet<u64>,
         settled: bool,
     },
 }
@@ -11317,15 +11358,17 @@ impl<'a> KnownIds<'a> {
     /// generation-scoped id is reachable by its logical path. No generation
     /// filter: used by tests and by callers that have already narrowed the set.
     pub fn new(ids: impl IntoIterator<Item = &'a str>) -> Self {
-        Self::build(ids, GenerationPin::Unpinned)
+        Self::for_scope(ids, GenerationScope::Unpinned)
     }
 
-    /// Index only the active generation's nodes. A generation-scoped id whose
-    /// generation is not `active_gen` is left out, and so is any id that is not
+    /// Index only one source's active generation nodes. Callers must pass the
+    /// rows scoped to that source; a generation-scoped id whose generation is
+    /// not `active_gen` is left out, and so is any id that is not
     /// generation-scoped at all (a rule/task UUID, or a pre-generation
-    /// qualified id) -- only the published generation is reachable.
+    /// qualified id) -- only that source's published generation is reachable.
+    /// This is relink's `GenerationScope::SourceActive` policy (#746 F0160).
     pub fn active(ids: impl IntoIterator<Item = &'a str>, active_gen: u64) -> Self {
-        Self::build(ids, GenerationPin::Active(active_gen))
+        Self::for_scope(ids, GenerationScope::SourceActive(active_gen))
     }
 
     /// Index every id except a generation-scoped id whose generation is not in
@@ -11336,7 +11379,8 @@ impl<'a> KnownIds<'a> {
     /// unreachable through edge resolution, so they must not count as live
     /// targets. Pinning also keeps `resolve` from rebinding a declaration that
     /// is *not* superseded onto another source's newer row: generation numbers
-    /// are per source, so a higher number alone proves nothing (#632).
+    /// are per source, so a higher number alone proves nothing (#632). This is
+    /// classification's `GenerationScope::NamespacePinned` policy (#746 F0160).
     ///
     /// Non-scoped ids (rules, tasks, UUIDs, legacy qualified ids) are indexed
     /// exactly as [`KnownIds::new`] indexes them. This is the settled form, so
@@ -11348,16 +11392,24 @@ impl<'a> KnownIds<'a> {
         ids: impl IntoIterator<Item = &'a str>,
         active_generations: &'a std::collections::HashSet<u64>,
     ) -> Self {
-        Self::build(
+        Self::for_scope(
             ids,
-            GenerationPin::Pinned {
-                generations: active_generations,
+            GenerationScope::NamespacePinned {
+                active_generations,
                 settled: true,
             },
         )
     }
 
-    fn build(ids: impl IntoIterator<Item = &'a str>, pin: GenerationPin<'a>) -> Self {
+    /// Shared construction point for every [`KnownIds`] scope. Relink passes
+    /// [`GenerationScope::SourceActive`] and classification passes
+    /// [`GenerationScope::NamespacePinned`]; see [`GenerationScope`] for why
+    /// their policies deliberately differ.
+    pub fn for_scope(ids: impl IntoIterator<Item = &'a str>, scope: GenerationScope<'a>) -> Self {
+        Self::build(ids, scope)
+    }
+
+    fn build(ids: impl IntoIterator<Item = &'a str>, scope: GenerationScope<'a>) -> Self {
         let mut id_set: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
         let mut by_path: std::collections::HashMap<&'a str, Option<&'a str>> =
             std::collections::HashMap::new();
@@ -11365,18 +11417,20 @@ impl<'a> KnownIds<'a> {
             std::collections::HashMap::new();
 
         for id in ids.into_iter().filter(|id| !id.is_empty()) {
-            match pin {
-                GenerationPin::Active(active) => match crate::parser::ingest::split_scoped_id(id) {
-                    Some((_, gen, _)) => {
-                        if gen != active {
-                            continue; // a stale generation is not reachable
+            match scope {
+                GenerationScope::SourceActive(active) => {
+                    match crate::parser::ingest::split_scoped_id(id) {
+                        Some((_, gen, _)) => {
+                            if gen != active {
+                                continue; // a stale generation is not reachable
+                            }
                         }
+                        // Not generation-scoped: not part of any active generation.
+                        None => continue,
                     }
-                    // Not generation-scoped: not part of any active generation.
-                    None => continue,
-                },
-                GenerationPin::Pinned {
-                    generations,
+                }
+                GenerationScope::NamespacePinned {
+                    active_generations: generations,
                     settled,
                 } => {
                     if settled || !generations.is_empty() {
@@ -11387,7 +11441,7 @@ impl<'a> KnownIds<'a> {
                         }
                     }
                 }
-                GenerationPin::Unpinned => {}
+                GenerationScope::Unpinned => {}
             }
 
             id_set.insert(id);
@@ -11426,7 +11480,7 @@ impl<'a> KnownIds<'a> {
             ids: id_set,
             by_path,
             by_ns_path,
-            pinned_generations: pin,
+            generation_scope: scope,
             candidates_cache: std::sync::OnceLock::new(),
         }
     }
@@ -11493,11 +11547,14 @@ impl<'a> KnownIds<'a> {
                             // source, so a higher one may belong to another
                             // source entirely. Rebinding would point this
                             // source's edge at that source's row (#632).
-                            let declaration_is_pinned = match self.pinned_generations {
-                                GenerationPin::Pinned { generations, .. } => {
-                                    generations.contains(&declared_gen)
+                            let declaration_is_pinned = match self.generation_scope {
+                                GenerationScope::NamespacePinned {
+                                    active_generations: generations,
+                                    ..
+                                } => generations.contains(&declared_gen),
+                                GenerationScope::SourceActive(_) | GenerationScope::Unpinned => {
+                                    false
                                 }
-                                _ => false,
                             };
                             if declaration_is_pinned {
                                 return None;
@@ -23809,6 +23866,16 @@ impl VectorStore for LadybugStore {
         // at the same generation number satisfy this source's declarations.
         // Legacy unscoped rows stay in scope, as they always were -- a store
         // written before rows carried a source key still relinks.
+        //
+        // F0160: relink deliberately stays source-scoped
+        // (`GenerationScope::SourceActive`) over rows filtered to this source
+        // (plus legacy unscoped rows). Generation pointers are per source, so
+        // a citation or declaration relinked for one source must bind only to
+        // that source's published generation, never to another source's row
+        // that happens to share the namespace or a generation number. Doctor
+        // classification deliberately pins namespace-wide live generations
+        // (`GenerationScope::NamespacePinned`); both scopes share construction
+        // through `KnownIds::for_scope`.
         let known = KnownIds::active(
             memories
                 .iter()
@@ -29379,8 +29446,15 @@ fn parse_write_queue_wait_ms(raw: Option<&str>) -> u64 {
 /// full 600 s migration budget. Any configured value is capped at 60 s, so one
 /// admitted write waits at most 60 s for the turn plus its own execution
 /// budget -- up to 660 s for a migration, since the two phases are budgeted
-/// separately on purpose (F0578). The same short bound applies to every
-/// admitted write, not only migrations (F0568: an owner decision still open).
+/// separately on purpose (F0578).
+///
+/// Owner decision F0568 keeps this short fail-fast queue wait global for ALL
+/// admitted writes, not only migrations: ordinary writes, recovery writes and
+/// migrations all report store-busy within the same queue bound while leaving
+/// the execution deadline to start fresh after turn acquisition. A caller
+/// queued behind a stuck holder therefore cannot consume its whole execution
+/// budget waiting for the turn; the bound is configurable through
+/// `NEUROSTRATA_WRITE_QUEUE_WAIT_MS` and capped at 60 s.
 fn write_queue_wait_budget() -> std::time::Duration {
     #[cfg(test)]
     if let Ok(wait) = TURN_WAIT.try_with(|wait| *wait) {
@@ -38766,13 +38840,26 @@ eurostrata\src\daemon.rs",
             Some("ns::4::src/hello.rs")
         );
 
-        // Two generations hold the path (two worktrees): ambiguous, no target.
+        // Two generations hold the path (two worktrees): F0181 keeps a
+        // deterministic candidate instead of collapsing the collision to None,
+        // so a pointer-less plain target still resolves (Declared, not
+        // Orphaned).
         let both = KnownIds::new(["ns::4::src/hello.rs", "ns::5::src/hello.rs"]);
-        assert_eq!(both.resolve("ns::src/hello.rs"), None);
-        assert_eq!(both.resolve("src/hello.rs"), None);
-        // A superseded declaration against two live generations stays ambiguous:
-        // there is no single active row to remap onto (#556).
-        assert_eq!(both.resolve("ns::3::src/hello.rs"), None);
+        assert_eq!(
+            both.resolve("ns::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        assert_eq!(
+            both.resolve("src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        // A superseded declaration remaps onto the same deterministic candidate
+        // (#556 + F0181). The pinned scope still refuses that remap (see
+        // `known_ids_pinned_scopes_generations_and_settled_empty_filters_all`).
+        assert_eq!(
+            both.resolve("ns::3::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
 
         // `ns::path` never leaves its namespace.
         let two_ns = KnownIds::new(["a::1::x.rs", "b::1::y.rs", "b::1::x.rs"]);
@@ -38780,7 +38867,7 @@ eurostrata\src\daemon.rs",
         assert_eq!(two_ns.resolve("a::x.rs").as_deref(), Some("a::1::x.rs"));
         assert_eq!(two_ns.resolve("b::x.rs").as_deref(), Some("b::1::x.rs"));
         let two_gens = KnownIds::new(["a::1::x.rs", "a::2::x.rs", "b::1::x.rs"]);
-        assert_eq!(two_gens.resolve("a::x.rs"), None);
+        assert_eq!(two_gens.resolve("a::x.rs").as_deref(), Some("a::1::x.rs"));
     }
 
     /// A pinned set drops superseded generation rows; the settled form also
@@ -39984,6 +40071,123 @@ eurostrata\src\daemon.rs",
                 .await
                 .unwrap(),
             "the out-of-scope src-b symbol must not resolve"
+        );
+    }
+
+    /// #746 F0160: relink and classification deliberately use different
+    /// generation scopes. Generation numbers are per source, so a
+    /// namespace-wide pinned set (classification) resolves a source-b target
+    /// at its active generation, while relink for src-a stays source-scoped
+    /// (`KnownIds::active`) over src-a's rows and never binds another
+    /// source's row.
+    #[tokio::test]
+    async fn relink_source_scope_and_classification_namespace_pin_disagree_across_sources() {
+        let store = retired_test_store().await;
+
+        // Both sources own their own active generation 1; generation numbers
+        // are per source, so each symbol is live for its own source.
+        let sym_b = crate::parser::ingest::generation_scoped_id("probe", 1, "src/b.rs");
+        store
+            .upsert(
+                "probe",
+                &sym_b,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-b" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-b", 1).await.unwrap();
+
+        let sym_a = crate::parser::ingest::generation_scoped_id("probe", 1, "src/a.rs");
+        store
+            .upsert(
+                "probe",
+                &sym_a,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-a" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-a", 1).await.unwrap();
+
+        // A src-a rule declares the plain target `probe::src/b.rs`, which only
+        // src-b's active generation holds. Seed the declaration raw after
+        // upsert so the write path's namespace-wide canonicalization cannot
+        // materialize the cross-source edge before relink runs.
+        store
+            .upsert(
+                "probe",
+                "rule-a",
+                vec![0.0; 4],
+                retired_test_payload("rule", "agent", json!({ "source_key": "src-a" })),
+            )
+            .await
+            .unwrap();
+        store
+            .overwrite_row_metadata_for_test(
+                "probe",
+                "rule-a",
+                json!({ "source_key": "src-a", "governs": ["probe::src/b.rs"] }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .has_edge("probe", "rule-a", "GOVERNS", &sym_b)
+                .await
+                .unwrap(),
+            "the seeded rule must start with no materialized edge"
+        );
+
+        let memories = store.list("probe", None, None).await.unwrap();
+        let active_generations = store.active_generations_public("probe").await.unwrap();
+        let target = "probe::src/b.rs";
+
+        // Namespace-wide pinned (classification) resolves src-b's live row.
+        let pinned =
+            KnownIds::pinned_settled(memories.iter().map(|m| m.id.as_str()), &active_generations);
+        assert_eq!(
+            pinned.resolve(target).as_deref(),
+            Some(sym_b.as_str()),
+            "namespace-wide pinned scope resolves another source's active row"
+        );
+
+        // Source-scoped active (relink) over src-a's rows cannot reach it.
+        let source_a_ids: Vec<&str> = memories
+            .iter()
+            .filter(|m| row_source_key(&m.payload.metadata).is_none_or(|sk| sk == "src-a"))
+            .map(|m| m.id.as_str())
+            .collect();
+        let source_scoped = KnownIds::active(source_a_ids, 1);
+        assert_eq!(
+            source_scoped.resolve(target),
+            None,
+            "source-scoped active scope must not resolve another source's row"
+        );
+
+        // Classification (namespace-wide pinned) treats the declaration as
+        // materialized against src-b's live row...
+        let summary = crate::diagnostic::classify::classify_namespace_targets(
+            "probe",
+            &memories,
+            &active_generations,
+        );
+        assert_eq!(summary.materialized, 1, "{summary:?}");
+        assert_eq!(summary.declared, 0, "{summary:?}");
+        assert_eq!(summary.orphaned, 0, "{summary:?}");
+
+        // ...while the chosen policy keeps relink source-scoped: relinking
+        // src-a creates no edge into src-b's row.
+        store
+            .relink_edges("probe", "src-a")
+            .await
+            .expect("relink src-a");
+        assert!(
+            !store
+                .has_edge("probe", "rule-a", "GOVERNS", &sym_b)
+                .await
+                .unwrap(),
+            "src-a relink must not bind its declaration to src-b's row"
         );
     }
 
@@ -63325,6 +63529,24 @@ mod store_migration {
             .expect("edge count query")
     }
 
+    async fn alias_count(store: &LadybugStore) -> i64 {
+        store
+            .with_conn(|conn| {
+                let mut rows = conn.query("MATCH (a:LegacyIdAlias) RETURN count(a)")?;
+                Ok(rows
+                    .next()
+                    .map(|row| row.row_result())
+                    .transpose()?
+                    .and_then(|row| match row.first() {
+                        Some(lbug::Value::Int64(n)) => Some(*n),
+                        _ => None,
+                    })
+                    .unwrap_or(-1))
+            })
+            .await
+            .expect("alias count query")
+    }
+
     async fn alias_target(store: &LadybugStore, canonical_id: &str) -> Option<String> {
         let canonical_id = canonical_id.to_string();
         store
@@ -68642,6 +68864,107 @@ mod store_migration {
         );
     }
 
+    /// F0583 owner decision: one-turn migration is accepted, so the writer
+    /// turn is held through BOTH heavy legs (NULL-namespace recovery and alias
+    /// refresh). Seed many rows so both legs do real work, assert the single
+    /// migration turn and both legs' effects, and record the measured hold of
+    /// that writer turn.
+    #[tokio::test]
+    async fn one_turn_migration_holds_writer_turn_for_both_heavy_legs() {
+        const ROWS: usize = 250;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let statements: Vec<String> = (0..ROWS)
+            .map(|index| {
+                insert_row(
+                    &format!("legacy/file-{index:03}.rs"),
+                    None,
+                    r#"{"namespace":"alpha"}"#,
+                )
+            })
+            .collect();
+        let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &refs);
+        let store = open(&db);
+
+        let started = std::time::Instant::now();
+        store
+            .load_legacy_aliases()
+            .await
+            .expect("both migration legs run in one writer turn");
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            store
+                .migration_write_deadline_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "recovery and alias refresh share one migration writer turn"
+        );
+        assert!(
+            store
+                .legacy_aliases_loaded
+                .load(std::sync::atomic::Ordering::Acquire),
+            "alias map is published after the combined migration turn"
+        );
+
+        // Both heavy legs took effect: every row recovered its namespace and
+        // every bare row gained a qualified alias.
+        assert_eq!(
+            count_memory(&store, "m.namespace = 'alpha'").await,
+            ROWS as i64,
+            "namespace recovery leg must recover every seeded legacy row"
+        );
+        assert_eq!(
+            alias_count(&store).await,
+            ROWS as i64,
+            "alias refresh leg must record an alias for every recovered row"
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::legacy/file-000.rs")
+                .await
+                .as_deref(),
+            Some("legacy/file-000.rs")
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::legacy/file-249.rs")
+                .await
+                .as_deref(),
+            Some("legacy/file-249.rs")
+        );
+
+        // Measure the actual writer-turn hold recorded when the single
+        // migration turn released.
+        let holds = store
+            .turn_holder
+            .released_holds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let migration_holds: Vec<std::time::Duration> = holds
+            .iter()
+            .filter(|(what, _)| what == "migrate_legacy_aliases_and_namespaces")
+            .map(|(_, held)| *held)
+            .collect();
+        assert_eq!(
+            migration_holds.len(),
+            1,
+            "the one-turn migration must hold the writer turn exactly once: {holds:?}"
+        );
+        let held = migration_holds[0];
+        assert!(
+            held > std::time::Duration::ZERO,
+            "the measured writer-turn hold must be positive; elapsed={elapsed:?}"
+        );
+        assert!(
+            held <= elapsed,
+            "the turn hold cannot exceed the whole migration call: held={held:?}, elapsed={elapsed:?}"
+        );
+        eprintln!(
+            "F0583 measured one-turn migration writer hold: {held:?} for {ROWS} heavy rows (whole call {elapsed:?})"
+        );
+    }
+
     /// Finding 2 (#590): a writer queued behind a held turn must report busy
     /// within the short queue-wait bound, not the full migration budget.
     #[tokio::test]
@@ -68683,6 +69006,59 @@ mod store_migration {
             .write_with_deadline_migration("after release", |_conn| Ok(()))
             .await
             .expect("migration write should succeed after holder releases");
+    }
+
+    /// F0568 owner decision: the short queue-wait bound is global for every
+    /// admitted write, independent of that write's execution budget. A
+    /// long-budget ordinary write queued behind a held turn reports store-busy
+    /// at the queue-wait bound, not after its 30 s execution budget.
+    #[tokio::test]
+    async fn long_budget_admitted_write_queue_wait_uses_the_global_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("busy.lbug");
+        let store = open(&db);
+        store.init("ns").await.expect("init store");
+
+        let held = store.write_lock.clone().lock_owned().await;
+        let start = std::time::Instant::now();
+        let err = store
+            .write_with_deadline_admitted(
+                "long-budget held write",
+                None,
+                false,
+                std::time::Duration::from_secs(30),
+                std::panic::Location::caller(),
+                |_conn| Ok(()),
+            )
+            .await
+            .expect_err("queued long-budget write must report busy while turn is held");
+        let elapsed = start.elapsed();
+
+        assert!(
+            is_store_busy(&err),
+            "expected store-busy error, got: {err:#}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(200),
+            "the writer must really wait for the held turn; elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "queue wait must stay near the global 250ms bound, not the 30s execution budget; elapsed={elapsed:?}"
+        );
+
+        drop(held);
+        store
+            .write_with_deadline_admitted(
+                "after release",
+                None,
+                false,
+                std::time::Duration::from_secs(30),
+                std::panic::Location::caller(),
+                |_conn| Ok(()),
+            )
+            .await
+            .expect("long-budget write should succeed after holder releases");
     }
 
     /// Finding 2 (#741 P2): queue wait must not consume the execution budget.
