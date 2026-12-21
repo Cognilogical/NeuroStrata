@@ -4372,6 +4372,20 @@ mod tests {
             assert_eq!(ev.path, old);
             let ev = recv_for(&source, &[WatchEventKind::Create], &new).await;
             assert_eq!(ev.path, new);
+        } else if cfg!(target_os = "macos") {
+            // FSEvents reports both sides of a rename as unlabelled
+            // `Name(Any)`: the gone old path translates to Remove and the
+            // existing new path translates to Modify (Create if the backend
+            // labels it as a creation).
+            let ev = recv_for(&source, &[WatchEventKind::Remove], &old).await;
+            assert_eq!(ev.path, old);
+            let ev = recv_for(
+                &source,
+                &[WatchEventKind::Create, WatchEventKind::Modify],
+                &new,
+            )
+            .await;
+            assert_eq!(ev.path, new);
         } else {
             let ev = recv_for(&source, &[WatchEventKind::Rename], &old).await;
             assert_eq!(ev.kind, WatchEventKind::Rename);
