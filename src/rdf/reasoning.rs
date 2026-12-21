@@ -2040,6 +2040,20 @@ fn audit_owl_universe(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationSte
 /// chains, which would otherwise form cycles (e.g. eq-sym deriving
 /// x sameAs z from z sameAs x while eq-trans has a base-grounded proof).
 fn audit_step(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
+    audit_step_outcome(g, t).step
+}
+
+/// Outcome of reconstructing one derivation step.
+///
+/// `exhausted` is true when a bounded rule search (the cls-oo RDF list walk)
+/// hit its fuel cap. With no step, exhaustion means "unknown", not "no proof
+/// exists": callers must not read it as a definitive negative (F0073).
+struct AuditStepOutcome {
+    step: Option<DerivationStep>,
+    exhausted: bool,
+}
+
+fn audit_step_outcome(g: &AuditGraph, t: &oxrdf::Triple) -> AuditStepOutcome {
     let mut steps: Vec<(usize, DerivationStep)> = Vec::new();
     let mut push = |priority: usize, st: Option<DerivationStep>| {
         if let Some(s) = st {
@@ -2074,15 +2088,14 @@ fn audit_step(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
     push(24, audit_scm_spo(g, t));
     push(25, audit_scm_eqp1(g, t));
     let (cls_oo_step, cls_oo_exhausted) = audit_cls_oo(g, t);
-    // #746 F0073: exhaustion signal surfaced to caller; fail-closed (no step).
-    let _ = cls_oo_exhausted;
+    // #746 F0073: exhaustion is reported, not discarded; fail-closed (no step).
     push(26, cls_oo_step);
     push(27, audit_prp_fp(g, t));
     push(28, audit_prp_ifp(g, t));
     // Universe is axiomatically last: a genuine rule derivation wins on ties.
     push(29, audit_owl_universe(g, t));
 
-    steps
+    let step = steps
         .into_iter()
         .min_by(|(pa, a), (pb, b)| {
             let na = a.premises.iter().filter(|p| !g.is_base(p)).count();
@@ -2091,7 +2104,11 @@ fn audit_step(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
                 .then(pa.cmp(pb))
                 .then(a.conclusion.cmp(&b.conclusion))
         })
-        .map(|(_, s)| s)
+        .map(|(_, s)| s);
+    AuditStepOutcome {
+        step,
+        exhausted: cls_oo_exhausted,
+    }
 }
 
 /// Detect owl:disjointWith inconsistencies (same individual typed by both
@@ -3419,18 +3436,26 @@ pub fn verify_persisted_certificate(
                 })
             }
         };
-        let reconstructed = audit_step(&graph, conclusion);
-        let matches = reconstructed.as_ref().is_some_and(|r| {
+        let outcome = audit_step_outcome(&graph, conclusion);
+        let matches = outcome.step.as_ref().is_some_and(|r| {
             r.rule == st.rule
                 && r.premises.iter().cloned().collect::<BTreeSet<_>>()
                     == st.premises.iter().cloned().collect::<BTreeSet<_>>()
         });
         if !matches {
+            // F0073: name fuel exhaustion so a bounded search is not read as a
+            // definitive "no rule derives this".
+            let exhaustion = if outcome.exhausted {
+                " (cls-oo list search exhausted its fuel budget)"
+            } else {
+                ""
+            };
             return Err(ReasoningMaterializeError::KernelVerificationFailed {
                 reason: format!(
-                    "step for {} is not derivable by {} from its premises",
+                    "step for {} is not derivable by {} from its premises{}",
                     st.conclusion,
-                    st.rule.as_str()
+                    st.rule.as_str(),
+                    exhaustion
                 ),
             });
         }
@@ -4379,8 +4404,19 @@ impl ReasoningAdapter {
         // Deterministic reconstruction audit for every inferred triple.
         let mut audited: Vec<DerivationStep> = Vec::with_capacity(inferred.len());
         for t in &inferred {
-            match audit_step(&graph, t) {
+            let outcome = audit_step_outcome(&graph, t);
+            match outcome.step {
                 Some(st) => audited.push(st),
+                // F0073: exhaustion with no proof is "unknown", not "no rule
+                // applies"; saying so keeps a truncated search from being
+                // reported as an unsupported entailment.
+                None if outcome.exhausted => {
+                    return Err(ReasoningMaterializeError::ProofUnavailable {
+                        triple: nt_triple(t),
+                        reason: "cls-oo list search exhausted its fuel budget before a proof could be reconstructed"
+                            .to_string(),
+                    })
+                }
                 None => {
                     return Err(ReasoningMaterializeError::ProofUnavailable {
                         triple: nt_triple(t),
@@ -8725,6 +8761,62 @@ mod tests {
             !exhausted_empty,
             "complete empty result must not be reported as exhausted"
         );
+    }
+
+    /// #746 F0073: cls-oo fuel exhaustion is part of the audit result, not a
+    /// discarded side channel. A caller must be able to tell a truncated search
+    /// from a complete one that found no proof, and materialization names it.
+    #[test]
+    fn audit_step_surfaces_cls_oo_fuel_exhaustion() {
+        // Same multi-arc cell shape as the fuel-charging test: 20 firsts and
+        // 20 rests force 400 expansion pairs against a budget below 200. The
+        // shared tail makes every branch a complete list, so the upstream
+        // reasoner actually derives the late member types the audit must chase.
+        let mut base = vec![ex_tb("http://ex.org/C", OWL_ONE_OF, "http://ex.org/L0")];
+        base.push(ex_tb("http://ex.org/L1", EX_FIRST, "http://ex.org/m-tail"));
+        base.push(ex_tb("http://ex.org/L1", EX_REST, EX_NIL));
+        for i in 0..20 {
+            base.push(ex_tb(
+                "http://ex.org/L0",
+                EX_FIRST,
+                &format!("http://ex.org/m{i}"),
+            ));
+            base.push(ex_tb("http://ex.org/L0", EX_REST, "http://ex.org/L1"));
+        }
+        let g = AuditGraph::new(base.clone());
+        // m19 is beyond the fuel budget: no proof is reachable, and the search
+        // says it was truncated instead of claiming there is no proof.
+        let target = ex_tb("http://ex.org/m19", RDF_TYPE, "http://ex.org/C");
+        let truncated = audit_step_outcome(&g, &target);
+        assert!(truncated.step.is_none());
+        assert!(
+            truncated.exhausted,
+            "cls-oo fuel exhaustion must not be discarded by audit_step"
+        );
+
+        // A complete search reports the same absence without exhaustion.
+        let empty = AuditGraph::new(vec![ex_tb("http://ex.org/s", RDF_TYPE, "http://ex.org/X")]);
+        let complete = audit_step_outcome(
+            &empty,
+            &ex_tb("http://ex.org/s", RDF_TYPE, "http://ex.org/X"),
+        );
+        assert!(complete.step.is_none());
+        assert!(
+            !complete.exhausted,
+            "a complete empty search is not exhaustion"
+        );
+
+        // Materialization propagates exhaustion as an explicit reason.
+        let err = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 200_000, ReasoningProfile::OwlRl)
+            .expect_err("fuel exhaustion must fail closed");
+        match err {
+            ReasoningMaterializeError::ProofUnavailable { reason, .. } => assert!(
+                reason.contains("exhausted"),
+                "the reason must name exhaustion, got: {reason}"
+            ),
+            other => panic!("expected ProofUnavailable, got {other:?}"),
+        }
     }
 
     #[test]

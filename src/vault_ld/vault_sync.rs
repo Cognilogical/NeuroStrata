@@ -2235,7 +2235,7 @@ mod tests {
                 vec![0.0; 4],
                 seed_payload(
                     "default",
-                    serde_json::json!({"vault_source": true, "canonical_sha256": "old-hash"}),
+                    serde_json::json!({"vault_source": true, "_ns_trusted_vault_import": true, "canonical_sha256": "old-hash"}),
                 ),
             )
             .await
@@ -2365,6 +2365,7 @@ mod tests {
                     location_lines: String::new(),
                     metadata: serde_json::json!({
                         "vault_source": true,
+                        "_ns_trusted_vault_import": true,
                         "related": note.related,
                         "canonical_sha256": note.fingerprint()
                     }),
@@ -6546,6 +6547,7 @@ mod tests {
                     location_lines: String::new(),
                     metadata: serde_json::json!({
                         "vault_source": true,
+                        "_ns_trusted_vault_import": true,
                         "stub": false,
                         "canonical_sha256": legacy_hash,
                         "related": [],
@@ -6796,7 +6798,7 @@ mod tests {
                             agent_name: None,
                             location: String::new(),
                             location_lines: String::new(),
-                            metadata: serde_json::json!({"vault_source": true}),
+                            metadata: serde_json::json!({"vault_source": true, "_ns_trusted_vault_import": true}),
                         },
                     )
                     .await

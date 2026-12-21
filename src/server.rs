@@ -13133,6 +13133,18 @@ async fn handle_supersede_memory(
     let nothing_to_merge = old_payload.memory_type == "task"
         || crate::attempt::is_failed_attempt(&new_payload.metadata);
     let old_memory_type = old_payload.memory_type.clone();
+    // The store accepts vault provenance only from a write that carries the
+    // internal importer capability marker, and strips the marker itself before
+    // persisting. Re-attach it for the preserved-provenance successor so the
+    // stamps this branch deliberately kept survive the store boundary.
+    if preserve_exact_edge_targets {
+        if let Some(obj) = new_payload.metadata.as_object_mut() {
+            obj.insert(
+                crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER.to_string(),
+                serde_json::json!(true),
+            );
+        }
+    }
     let replacement_report = match store.upsert(namespace, &new_id, vector, new_payload).await {
         Ok(report) => report,
         Err(e) => {
@@ -20121,15 +20133,18 @@ mod tests {
 
         // The target is absent when the head is written, so both declarations
         // defer to replay.
+        let mut trusted_metadata = serde_json::json!({
+            "exact_edge_targets": true,
+            "vault_source": true,
+            "related_to": ["shared-target"],
+            "depends_on": ["shared-target"]
+        });
+        trusted_metadata[crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER] =
+            serde_json::json!(true);
         upsert(
             "multi-relation",
             "multirelationprobe head body",
-            serde_json::json!({
-                "exact_edge_targets": true,
-                "vault_source": true,
-                "related_to": ["shared-target"],
-                "depends_on": ["shared-target"]
-            }),
+            trusted_metadata,
         )
         .await;
         upsert("shared-target", "shared target body", serde_json::json!({})).await;
@@ -25486,6 +25501,8 @@ mod tests {
         seeded.metadata["exact_edge_targets"] = serde_json::json!(true);
         // Promotion is a vault write: only the trusted importer keeps its
         // stamps past the store boundary.
+        seeded.metadata[crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER] =
+            serde_json::json!(true);
         seeded.agent_name = Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string());
         store
             .upsert("probe", &old_id, vector, seeded)
@@ -25636,7 +25653,8 @@ mod tests {
                 "metadata": {
                     "governs": ["probe::src/lib.rs"],
                     "exact_edge_targets": true,
-                    "vault_source": true
+                    "vault_source": true,
+                    "_ns_trusted_vault_import": true
                 }
             }),
             Arc::new(StubEmbedder),
@@ -25662,6 +25680,14 @@ mod tests {
         assert!(
             saved.metadata.get("vault_source").is_none(),
             "caller-supplied vault_source must be stripped: {:?}",
+            saved.metadata
+        );
+        assert!(
+            saved
+                .metadata
+                .get(crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER)
+                .is_none(),
+            "caller-supplied trusted-vault marker must be stripped: {:?}",
             saved.metadata
         );
 

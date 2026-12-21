@@ -4170,13 +4170,7 @@ async fn run_migrate_taxonomy_ids(
             if dry_run { " (dry-run)" } else { "" }
         );
         for detail in &report.details {
-            // F0451: details may contain raw ids/errors; flatten control chars
-            // before printing to terminal/log surfaces.
-            let safe: String = detail
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            println!("  - {safe}");
+            println!("  - {}", flatten_detail_for_display(detail));
         }
         summary.namespaces.push(report);
     }
@@ -4192,6 +4186,22 @@ async fn run_migrate_taxonomy_ids(
         Ok(None) => {}
     }
     Ok(())
+}
+
+/// F0451: report details may contain raw ids/errors. Flatten every character
+/// that could break a single-line terminal/log record -- control characters
+/// plus the Unicode line and paragraph separators -- before printing.
+fn flatten_detail_for_display(detail: &str) -> String {
+    detail
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// F0456: exit policy for `migrate-taxonomy-ids`. Pure conflicts are reported
@@ -4514,6 +4524,17 @@ mod tests {
         // A command that writes must still be allowed to open (and create)
         // the store; only read/report arms take the #390 guard.
         assert!(!fallback_read_only_command(&Commands::Status));
+    }
+
+    /// F0451: a report detail is flattened to one display line: control
+    /// characters and U+2028/U+2029 line/paragraph separators become spaces.
+    #[test]
+    fn migrate_taxonomy_detail_display_flattens_line_separators() {
+        assert_eq!(
+            flatten_detail_for_display("a\u{2028}b\u{2029}c\nd\re\tf"),
+            "a b c d e f"
+        );
+        assert_eq!(flatten_detail_for_display("plain detail"), "plain detail");
     }
 
     /// F0456: a pure conflict is reported, not a nonzero exit; any hard

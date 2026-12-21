@@ -5420,9 +5420,7 @@ async fn migrate_legacy_taxonomy_row_ids_with_store<S: TaxonomyMigrationStore + 
             || (payload.memory_type == "thesis" && is_pre_namespace_thesis_row_id(&id));
         if !is_legacy_row {
             report.skipped += 1;
-            report
-                .details
-                .push(format!("skip {id}: not a legacy taxonomy id"));
+            report.push_detail(format!("skip {id}: not a legacy taxonomy id"));
             continue;
         }
 
@@ -5466,18 +5464,14 @@ async fn migrate_legacy_taxonomy_row_ids_with_store<S: TaxonomyMigrationStore + 
             }
             other => {
                 report.skipped += 1;
-                report
-                    .details
-                    .push(format!("skip {id}: unexpected memory_type {other}"));
+                report.push_detail(format!("skip {id}: unexpected memory_type {other}"));
                 continue;
             }
         };
 
         if canonical_id == id {
             report.skipped += 1;
-            report
-                .details
-                .push(format!("skip {id}: canonical id already matches"));
+            report.push_detail(format!("skip {id}: canonical id already matches"));
             continue;
         }
 
@@ -5564,8 +5558,8 @@ async fn migrate_legacy_taxonomy_row_ids_with_store<S: TaxonomyMigrationStore + 
                             continue;
                         }
                         Err(e) => {
-                            report.record_conflict(format!(
-                                "conflict {id}: get legacy for vector failed: {e:#}"
+                            report.record_fail(format!(
+                                "fail {id}: get legacy for vector failed: {e:#}"
                             ));
                             continue;
                         }
@@ -5658,8 +5652,8 @@ async fn migrate_legacy_taxonomy_row_ids_with_store<S: TaxonomyMigrationStore + 
             }
             Ok(None) => {}
             Err(e) => {
-                report.record_conflict(format!(
-                    "conflict {id}: get canonical {canonical_id} failed: {e:#}"
+                report.record_fail(format!(
+                    "fail {id}: get canonical {canonical_id} failed: {e:#}"
                 ));
                 continue;
             }
@@ -5679,8 +5673,7 @@ async fn migrate_legacy_taxonomy_row_ids_with_store<S: TaxonomyMigrationStore + 
                     continue;
                 }
                 Err(e) => {
-                    report
-                        .record_conflict(format!("conflict {id}: reload legacy row failed: {e:#}"));
+                    report.record_fail(format!("fail {id}: reload legacy row failed: {e:#}"));
                     continue;
                 }
             };
@@ -5778,9 +5771,7 @@ async fn migrate_legacy_taxonomy_row_ids_with_store<S: TaxonomyMigrationStore + 
             apply_staged_writes_to_row_state(&mut row_state, &writes, &ontology, now_ts);
             report.migrated += 1;
             migrated_legacy_ids.insert(id.clone());
-            report
-                .details
-                .push(format!("dry-run {id} -> {canonical_id}"));
+            report.push_detail(format!("dry-run {id} -> {canonical_id}"));
         } else {
             #[cfg(test)]
             migration_commit_hook::pause_if_armed(namespace, &id);
@@ -5800,9 +5791,7 @@ async fn migrate_legacy_taxonomy_row_ids_with_store<S: TaxonomyMigrationStore + 
                     .await;
                     report.migrated += 1;
                     migrated_legacy_ids.insert(id.clone());
-                    report
-                        .details
-                        .push(format!("migrated {id} -> {canonical_id}"));
+                    report.push_detail(format!("migrated {id} -> {canonical_id}"));
                 }
                 Err(ActionError::ConflictWithNewerVersion { .. }) => {
                     report.record_conflict(format!("conflict {id}: CAS/conflict during migration"));
@@ -5824,8 +5813,8 @@ async fn migrate_legacy_taxonomy_row_ids_with_store<S: TaxonomyMigrationStore + 
             let canonical_exists = match store.get_for_migration(namespace, canonical).await {
                 Ok(r) => r.is_some(),
                 Err(e) => {
-                    report.record_conflict(format!(
-                        "conflict: get canonical {canonical} for metadata ref rewrite failed: {e:#}"
+                    report.record_fail(format!(
+                        "fail: get canonical {canonical} for metadata ref rewrite failed: {e:#}"
                     ));
                     false
                 }
@@ -5838,8 +5827,8 @@ async fn migrate_legacy_taxonomy_row_ids_with_store<S: TaxonomyMigrationStore + 
                         .map(|(_, p)| !is_active_payload(&p, now_ts))
                         .unwrap_or(true),
                     Err(e) => {
-                        report.record_conflict(format!(
-                            "conflict: get legacy {legacy} for metadata ref rewrite failed: {e:#}"
+                        report.record_fail(format!(
+                            "fail: get legacy {legacy} for metadata ref rewrite failed: {e:#}"
                         ));
                         false
                     }
@@ -5854,8 +5843,8 @@ async fn migrate_legacy_taxonomy_row_ids_with_store<S: TaxonomyMigrationStore + 
             let rows_after = match store.list_for_migration(namespace, None, None).await {
                 Ok(rows) => rows,
                 Err(e) => {
-                    report.record_conflict(format!(
-                        "conflict: list rows for metadata ref rewrite failed: {e:#}"
+                    report.record_fail(format!(
+                        "fail: list rows for metadata ref rewrite failed: {e:#}"
                     ));
                     Vec::new()
                 }
@@ -5878,8 +5867,8 @@ async fn migrate_legacy_taxonomy_row_ids_with_store<S: TaxonomyMigrationStore + 
                     (match store.get_for_migration(namespace, &row.id).await {
                         Ok(v) => v,
                         Err(e) => {
-                            report.record_conflict(format!(
-                                "conflict: get row {} for metadata ref rewrite failed: {e:#}",
+                            report.record_fail(format!(
+                                "fail: get row {} for metadata ref rewrite failed: {e:#}",
                                 row.id
                             ));
                             continue;
@@ -5936,14 +5925,13 @@ async fn migrate_legacy_taxonomy_row_ids_with_store<S: TaxonomyMigrationStore + 
                     Err(e) => {
                         report.failed += ref_changed_ids.len();
                         report
-                            .details
-                            .push(format!("fail: metadata ref rewrite batch failed: {e:#}"));
+                            .push_detail(format!("fail: metadata ref rewrite batch failed: {e:#}"));
                     }
                 }
             } else if !ref_writes.is_empty() && dry_run {
-                report
-                    .details
-                    .push("dry-run: would rewrite metadata refs on non-legacy rows".to_string());
+                report.push_detail(
+                    "dry-run: would rewrite metadata refs on non-legacy rows".to_string(),
+                );
             }
         }
     }
@@ -13673,12 +13661,12 @@ mod tests {
                 let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
                     .await
                     .expect("migrate");
-                assert_eq!(report.conflicts, 1, "{:?}", report.details);
-                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.failed, 1, "{:?}", report.details);
                 assert_eq!(
                     failure_detail_lines(&report),
                     vec![format!(
-                        "conflict {legacy}: get legacy for vector failed: outer-active-legacy-get: inner-active-legacy-get"
+                        "fail {legacy}: get legacy for vector failed: outer-active-legacy-get: inner-active-legacy-get"
                     )]
                 );
                 assert_fault_stats(&faults, 1, 0, 0);
@@ -13918,12 +13906,12 @@ mod tests {
                 let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
                     .await
                     .expect("migrate");
-                assert_eq!(report.conflicts, 1, "{:?}", report.details);
-                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.failed, 1, "{:?}", report.details);
                 assert_eq!(
                     failure_detail_lines(&report),
                     vec![format!(
-                        "conflict {legacy}: get canonical {canon} failed: outer-canonical-get: inner-canonical-get"
+                        "fail {legacy}: get canonical {canon} failed: outer-canonical-get: inner-canonical-get"
                     )]
                 );
                 assert_fault_stats(&faults, 1, 0, 0);
@@ -13975,12 +13963,12 @@ mod tests {
                 let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
                     .await
                     .expect("migrate");
-                assert_eq!(report.conflicts, 1, "{:?}", report.details);
-                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.failed, 1, "{:?}", report.details);
                 assert_eq!(
                     failure_detail_lines(&report),
                     vec![format!(
-                        "conflict {legacy}: reload legacy row failed: outer-reload-legacy: inner-reload-legacy"
+                        "fail {legacy}: reload legacy row failed: outer-reload-legacy: inner-reload-legacy"
                     )]
                 );
                 assert_fault_stats(&faults, 1, 0, 0);
@@ -14278,12 +14266,12 @@ mod tests {
                     .await
                     .expect("migrate");
                 assert_eq!(report.migrated, 1, "{:?}", report.details);
-                assert_eq!(report.conflicts, 1, "{:?}", report.details);
-                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.failed, 1, "{:?}", report.details);
                 assert_eq!(
                     failure_detail_lines(&report),
                     vec![format!(
-                        "conflict: get canonical {canon} for metadata ref rewrite failed: outer-ref-canonical-get: inner-ref-canonical-get"
+                        "fail: get canonical {canon} for metadata ref rewrite failed: outer-ref-canonical-get: inner-ref-canonical-get"
                     )]
                 );
                 assert_fault_stats(&faults, 1, 1, 1);
@@ -14326,8 +14314,8 @@ mod tests {
                     .expect("migrate");
                 assert_eq!(report.migrated, 1, "{:?}", report.details);
                 assert_eq!(report.skipped, 1, "{:?}", report.details);
-                assert_eq!(report.conflicts, 1, "{:?}", report.details);
-                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.failed, 1, "{:?}", report.details);
                 assert_eq!(
                     failure_detail_lines(&report),
                     vec![
@@ -14335,7 +14323,7 @@ mod tests {
                             "skip {inactive}: legacy row is inactive (retained/readable)"
                         ),
                         format!(
-                            "conflict: get legacy {inactive} for metadata ref rewrite failed: outer-ref-legacy-get: inner-ref-legacy-get"
+                            "fail: get legacy {inactive} for metadata ref rewrite failed: outer-ref-legacy-get: inner-ref-legacy-get"
                         ),
                     ]
                 );
@@ -14359,11 +14347,11 @@ mod tests {
                     .await
                     .expect("migrate");
                 assert_eq!(report.migrated, 1, "{:?}", report.details);
-                assert_eq!(report.conflicts, 1, "{:?}", report.details);
-                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.failed, 1, "{:?}", report.details);
                 assert_eq!(
                     failure_detail_lines(&report),
-                    vec!["conflict: list rows for metadata ref rewrite failed: outer-ref-rows-list: inner-ref-rows-list".to_string()]
+                    vec!["fail: list rows for metadata ref rewrite failed: outer-ref-rows-list: inner-ref-rows-list".to_string()]
                 );
                 assert_fault_stats(&faults, 1, 1, 1);
                 assert!(store.get(ns, &canon).await.unwrap().is_some());
@@ -14395,12 +14383,12 @@ mod tests {
                     .await
                     .expect("migrate");
                 assert_eq!(report.migrated, 1, "{:?}", report.details);
-                assert_eq!(report.conflicts, 1, "{:?}", report.details);
-                assert_eq!(report.failed, 0, "{:?}", report.details);
+                assert_eq!(report.conflicts, 0, "{:?}", report.details);
+                assert_eq!(report.failed, 1, "{:?}", report.details);
                 assert_eq!(
                     failure_detail_lines(&report),
                     vec![format!(
-                        "conflict: get row {fact} for metadata ref rewrite failed: outer-ref-row-get: inner-ref-row-get"
+                        "fail: get row {fact} for metadata ref rewrite failed: outer-ref-row-get: inner-ref-row-get"
                     )]
                 );
                 assert_fault_stats(&faults, 1, 1, 1);
