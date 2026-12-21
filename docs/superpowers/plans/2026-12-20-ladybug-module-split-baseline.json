@@ -150,8 +150,8 @@
     "command": "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list",
     "commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
     "exit_code": 0,
-    "test_count": 5181,
-    "manifest_sha256": "d9632276553f8f84edbf1873ac5b5215e6070decaec62a64349527a85f2fcea0",
+    "test_count": 5174,
+    "manifest_sha256": "c839197963bc8e1bbf4f8ff7659feae520fcdbd5605668d9c09e580dd60a9755",
     "hash_rule": "Parse stdout lines ending in ': test', strip that suffix, sort names lexicographically, join with '\\n' plus trailing '\\n', and SHA-256 the UTF-8 bytes.",
     "toolchain": {
       "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)",

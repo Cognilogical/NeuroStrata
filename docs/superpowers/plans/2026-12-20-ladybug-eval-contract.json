@@ -6,6 +6,10 @@
   "spec": "docs/superpowers/specs/2026-12-20-ladybug-module-split-design.md",
   "baseline_artifact": "docs/superpowers/plans/2026-12-20-ladybug-module-split-baseline.json",
   "status": "frozen_for_m0_review",
+  "per_shard_timing": {
+    "status": "unavailable_local_environment",
+    "detail": "cargo test --list emits no per-test timing and cargo-nextest is not installed locally; timings are recorded only when available in the execution workflow."
+  },
   "layout": {
     "root_max_lines": 500,
     "module_max_lines": 2000,
@@ -70,7 +74,8 @@
     "Do not replace metrics post hoc or make claims for unmeasured dimensions such as context burden or compile-time improvement."
   ],
   "commands": {
-    "inventory": "python3 scripts/verify-store-split.py inventory --root . --out \"$TMPDIR/ladybug-module-split-inventory.json\"",
+    "baseline_inventory": "mkdir -p \"$TMPDIR/ladybug-module-split-base-45b91cbd\" && git archive 45b91cbd16069b11cb723de87dffb5e02c0c6165 | tar -x -C \"$TMPDIR/ladybug-module-split-base-45b91cbd\" && python3 scripts/verify-store-split.py inventory --root \"$TMPDIR/ladybug-module-split-base-45b91cbd\" --out \"$TMPDIR/ladybug-module-split-baseline-inventory.json\"",
+    "current_inventory": "python3 scripts/verify-store-split.py inventory --root . --out \"$TMPDIR/ladybug-module-split-current-inventory.json\"",
     "verify": "python3 scripts/verify-store-split.py verify --base \"$TMPDIR/ladybug-module-split-baseline-inventory.json\" --root .",
     "layout": "python3 scripts/verify-store-split.py layout --root . --enforce",
     "format": ["cargo fmt --all", "git diff --exit-code"],

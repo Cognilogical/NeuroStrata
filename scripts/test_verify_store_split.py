@@ -21,6 +21,7 @@ EVAL_CONTRACT_ARTIFACT = (
     REPO_ROOT
     / "docs/superpowers/plans/2026-12-20-ladybug-eval-contract.json"
 )
+BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
 )
@@ -31,11 +32,11 @@ AUTHORITATIVE_TEST_HASH_RULE = (
 )
 EXPECTED_AUTHORITATIVE_TEST_MANIFEST = {
     "command": AUTHORITATIVE_TEST_LIST_COMMAND,
-    "commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+    "commit": BASELINE_COMMIT,
     "exit_code": 0,
-    "test_count": 5181,
+    "test_count": 5174,
     "manifest_sha256": (
-        "d9632276553f8f84edbf1873ac5b5215e6070decaec62a64349527a85f2fcea0"
+        "c839197963bc8e1bbf4f8ff7659feae520fcdbd5605668d9c09e580dd60a9755"
     ),
     "hash_rule": AUTHORITATIVE_TEST_HASH_RULE,
     "toolchain": {
@@ -67,12 +68,20 @@ EXPECTED_EVAL_CONTRACT = {
     "schema_version": 1,
     "issue": 858,
     "milestone": "M0: Spec, baseline, and red-first guardrails",
-    "baseline_commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+    "baseline_commit": BASELINE_COMMIT,
     "spec": "docs/superpowers/specs/2026-12-20-ladybug-module-split-design.md",
     "baseline_artifact": (
         "docs/superpowers/plans/2026-12-20-ladybug-module-split-baseline.json"
     ),
     "status": "frozen_for_m0_review",
+    "per_shard_timing": {
+        "status": "unavailable_local_environment",
+        "detail": (
+            "cargo test --list emits no per-test timing and cargo-nextest is "
+            "not installed locally; timings are recorded only when available "
+            "in the execution workflow."
+        ),
+    },
     "layout": {
         "root_max_lines": 500,
         "module_max_lines": 2000,
@@ -138,13 +147,22 @@ EXPECTED_EVAL_CONTRACT = {
         "dimensions such as context burden or compile-time improvement.",
     ],
     "commands": {
-        "inventory": (
-            'python3 scripts/verify-store-split.py inventory --root . --out '
-            '"$TMPDIR/ladybug-module-split-inventory.json"'
+        "baseline_inventory": (
+            'mkdir -p "$TMPDIR/ladybug-module-split-base-45b91cbd" && '
+            "git archive 45b91cbd16069b11cb723de87dffb5e02c0c6165 | "
+            'tar -x -C "$TMPDIR/ladybug-module-split-base-45b91cbd" && '
+            "python3 scripts/verify-store-split.py inventory "
+            '--root "$TMPDIR/ladybug-module-split-base-45b91cbd" '
+            '--out "$TMPDIR/ladybug-module-split-baseline-inventory.json"'
+        ),
+        "current_inventory": (
+            "python3 scripts/verify-store-split.py inventory --root . "
+            '--out "$TMPDIR/ladybug-module-split-current-inventory.json"'
         ),
         "verify": (
-            "python3 scripts/verify-store-split.py verify --base "
-            '"$TMPDIR/ladybug-module-split-baseline-inventory.json" --root .'
+            "python3 scripts/verify-store-split.py verify "
+            '--base "$TMPDIR/ladybug-module-split-baseline-inventory.json" '
+            "--root ."
         ),
         "layout": (
             "python3 scripts/verify-store-split.py layout --root . --enforce"
@@ -177,19 +195,37 @@ TESTS_REFS_RULE = (
     "tests_refs_non_migration_unique (138) deduplicates non-migration names; "
     "duplicate_test_names lists repeated names."
 )
-_VERIFIER_TOKENIZE = None
+_VERIFIER_NAMESPACE = None
 
 
-def rust_tokenize(source_text: str):
-    global _VERIFIER_TOKENIZE
-    if _VERIFIER_TOKENIZE is None:
-        namespace = {"__name__": "verify_store_split_test_tokenizer"}
+def load_verifier_namespace() -> dict:
+    global _VERIFIER_NAMESPACE
+    if _VERIFIER_NAMESPACE is None:
+        namespace = {"__name__": "verify_store_split_test_verifier"}
         exec(
             compile(SCRIPT.read_text(encoding="utf-8"), str(SCRIPT), "exec"),
             namespace,
         )
-        _VERIFIER_TOKENIZE = namespace["tokenize"]
-    return _VERIFIER_TOKENIZE(source_text)
+        _VERIFIER_NAMESPACE = namespace
+    return _VERIFIER_NAMESPACE
+
+
+def rust_tokenize(source_text: str):
+    return load_verifier_namespace()["tokenize"](source_text)
+
+
+def git_show_bytes(commit: str, path: str) -> bytes:
+    result = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "show", f"{commit}:{path}"],
+        capture_output=True,
+        timeout=20,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            f"git show {commit}:{path} failed: "
+            f"{result.stderr.decode('utf-8', errors='replace')}"
+        )
+    return result.stdout
 
 
 def simple_attribute_lines(tokens, expected: tuple[str, ...]) -> list[int]:
@@ -927,17 +963,25 @@ class LayoutGuardTests(unittest.TestCase):
         self.assert_layout_schema(doc)
         return doc
 
-    def test_layout_defaults_report_only_and_baseline_tree_green(self) -> None:
-        doc = self.parse_layout(run_layout(REPO_ROOT), 0)
+    def test_layout_defaults_report_only_and_clean_baseline_tree_metrics(
+        self,
+    ) -> None:
+        baseline_root = self.root / "clean-base"
+        baseline_source = baseline_root / "src/store/ladybug.rs"
+        baseline_source.parent.mkdir(parents=True, exist_ok=True)
+        baseline_source.write_bytes(
+            git_show_bytes(BASELINE_COMMIT, "src/store/ladybug.rs")
+        )
+        doc = self.parse_layout(run_layout(baseline_root), 0)
         self.assertEqual(doc["mode"], "report")
-        self.assertEqual(doc["root"], str(REPO_ROOT))
+        self.assertEqual(doc["root"], str(baseline_root))
         self.assertEqual(
             doc["files"],
             [
                 {
                     "path": "src/store/ladybug.rs",
-                    "lines": 78242,
-                    "bytes": 3258319,
+                    "lines": 77595,
+                    "bytes": 3232918,
                 }
             ],
         )
@@ -957,6 +1001,14 @@ class LayoutGuardTests(unittest.TestCase):
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 0)
         self.assertEqual(doc["violations"], [])
         self.assertEqual(doc["files"][0]["lines"], 500)
+
+    def test_layout_current_repo_defaults_report_only(self) -> None:
+        doc = self.parse_layout(run_layout(REPO_ROOT), 0)
+        self.assertEqual(doc["mode"], "report")
+        self.assertEqual(doc["root"], str(REPO_ROOT))
+        self.assertIn(
+            "src/store/ladybug.rs", [entry["path"] for entry in doc["files"]]
+        )
 
     def test_layout_oversize_module_and_vector_store_exception(self) -> None:
         write(self.root, "src/store/ladybug.rs", "mod big;\nmod vector_store;\n")
@@ -1322,24 +1374,12 @@ class EvalContractArtifactTests(unittest.TestCase):
         )
         baseline = load_strict_json(BASELINE_ARTIFACT)
         metadata = baseline["authoritative_test_manifests"]
-        self.assertIsInstance(metadata, dict)
-        self.assertEqual(set(metadata), set(EXPECTED_AUTHORITATIVE_TEST_MANIFEST))
+        # Frozen literal manifest metadata, plus independent shape/provenance checks.
         self.assertEqual(metadata, EXPECTED_AUTHORITATIVE_TEST_MANIFEST)
         self.assertEqual(metadata["commit"], baseline["commit"])
-        self.assertEqual(
-            metadata["command"],
-            "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list",
-        )
-        self.assertIsInstance(metadata["exit_code"], int)
-        self.assertEqual(metadata["exit_code"], 0)
         self.assertIsInstance(metadata["test_count"], int)
         self.assertGreater(metadata["test_count"], 0)
         self.assertRegex(metadata["manifest_sha256"], r"\A[0-9a-f]{64}\Z")
-        self.assertIn("sha-256", metadata["hash_rule"].lower())
-        self.assertEqual(set(metadata["toolchain"]), {"rustc", "cargo"})
-        for tool in ("rustc", "cargo"):
-            self.assertRegex(metadata["toolchain"][tool], rf"\A{tool} 1\.100\.1 ")
-        self.assertEqual(metadata["captured"], "2026-12-20")
 
     def test_eval_contract_artifact_is_frozen(self) -> None:
         self.assertTrue(
@@ -1347,34 +1387,11 @@ class EvalContractArtifactTests(unittest.TestCase):
             f"missing eval contract: {EVAL_CONTRACT_ARTIFACT}",
         )
         contract = load_strict_json(EVAL_CONTRACT_ARTIFACT)
-        self.assertIsInstance(contract, dict)
-        self.assertEqual(set(contract), set(EXPECTED_EVAL_CONTRACT))
-        for key in (
-            "schema_version",
-            "issue",
-            "milestone",
-            "baseline_commit",
-            "spec",
-            "baseline_artifact",
-            "status",
-        ):
-            self.assertEqual(contract[key], EXPECTED_EVAL_CONTRACT[key], key)
-        self.assertEqual(contract["layout"], EXPECTED_EVAL_CONTRACT["layout"])
-        self.assertEqual(
-            contract["code_acceptance"], EXPECTED_EVAL_CONTRACT["code_acceptance"]
-        )
-        self.assertEqual(
-            contract["refactor_outcome"], EXPECTED_EVAL_CONTRACT["refactor_outcome"]
-        )
-        self.assertEqual(contract["anti_gaming"], EXPECTED_EVAL_CONTRACT["anti_gaming"])
-        self.assertEqual(contract["commands"], EXPECTED_EVAL_CONTRACT["commands"])
+        # Frozen literal contract: exact equality covers schema/required fields,
+        # thresholds, anti-gaming rules, statuses, and command text.
+        self.assertEqual(contract, EXPECTED_EVAL_CONTRACT)
 
-        self.assertIsInstance(contract["anti_gaming"], list)
-        self.assertEqual(len(contract["anti_gaming"]), 9)
-        for rule in contract["anti_gaming"]:
-            self.assertIsInstance(rule, str)
-            self.assertGreater(len(rule), 20)
-
+        # Independent invariants beyond the frozen literal.
         for key in ("spec", "baseline_artifact"):
             rel_path = contract[key]
             self.assertIsInstance(rel_path, str)
@@ -1387,7 +1404,7 @@ class EvalContractArtifactTests(unittest.TestCase):
         self.assertEqual(contract["milestone"], baseline["milestone"])
 
         eval_registry = json.loads(
-            (REPO_ROOT / "eval/registry.json").read_text(encoding="utf-8")
+            git_show_bytes(contract["baseline_commit"], "eval/registry.json")
         )
         affected_suites = sorted(
             name
@@ -1397,43 +1414,40 @@ class EvalContractArtifactTests(unittest.TestCase):
         self.assertEqual(
             contract["commands"]["affected_eval_suites"], affected_suites
         )
-        self.assertIn("--root .", contract["commands"]["inventory"])
-        self.assertIn("verify --base", contract["commands"]["verify"])
-        self.assertIn("layout --root . --enforce", contract["commands"]["layout"])
+
+        verifier_defaults = load_verifier_namespace()["DEFAULT_LAYOUT_CONFIG"]
         self.assertEqual(
-            contract["commands"]["format"],
-            ["cargo fmt --all", "git diff --exit-code"],
+            contract["layout"]["root_max_lines"],
+            verifier_defaults["root_max_lines"],
         )
         self.assertEqual(
-            contract["commands"]["nextest_shard_template"],
-            "cargo nextest run --locked --bin neurostrata-mcp "
-            "--partition hash:<index>/<total>",
+            contract["layout"]["module_max_lines"],
+            verifier_defaults["module_max_lines"],
         )
-        self.assertIn(
-            "scripts/remediation-eval.sh --suite <suite>",
-            contract["commands"]["remediation_eval_template"],
-        )
-        self.assertIn(
-            "node scripts/check-capability-ledger.mjs validate --root .",
-            contract["commands"]["capability_ledger"],
-        )
-        self.assertIn(
-            "node --test scripts/test-capability-ledger.mjs",
-            contract["commands"]["capability_ledger"],
+        self.assertEqual(
+            contract["layout"]["exceptions"], verifier_defaults["exceptions"]
         )
 
-        outcome = contract["refactor_outcome"]
-        self.assertEqual(
-            outcome["historical_merge_conflict_replay"]["status"],
-            "declared_not_measured_until_after_slices",
+        commands = contract["commands"]
+        base_root = "$TMPDIR/ladybug-module-split-base-45b91cbd"
+        self.assertIn(f'mkdir -p "{base_root}"', commands["baseline_inventory"])
+        self.assertIn(f"tar -x -C \"{base_root}\"", commands["baseline_inventory"])
+        self.assertIn(f'--root "{base_root}"', commands["baseline_inventory"])
+        self.assertIn(contract["baseline_commit"], commands["baseline_inventory"])
+        baseline_out = re.search(
+            r'--out "([^"]+)"', commands["baseline_inventory"]
         )
-        self.assertEqual(
-            outcome["context_burden"]["status"], "unmeasured_no_claim"
+        current_out = re.search(
+            r'--out "([^"]+)"', commands["current_inventory"]
         )
-        self.assertEqual(
-            outcome["compile_time"],
-            {"claim": "no_improvement_claimed", "mode": "report_only"},
-        )
+        verify_base = re.search(r'--base "([^"]+)"', commands["verify"])
+        self.assertIsNotNone(baseline_out)
+        self.assertIsNotNone(current_out)
+        self.assertIsNotNone(verify_base)
+        self.assertEqual(verify_base.group(1), baseline_out.group(1))
+        self.assertNotEqual(baseline_out.group(1), current_out.group(1))
+        self.assertIn("--root .", commands["current_inventory"])
+        self.assertIn("--root .", commands["verify"])
 
 
 class BaselineArtifactTests(unittest.TestCase):
@@ -1477,26 +1491,7 @@ class BaselineArtifactTests(unittest.TestCase):
             EXPECTED_AUTHORITATIVE_TEST_MANIFEST,
         )
 
-        def git_show_bytes(path: str) -> bytes:
-            result = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(REPO_ROOT),
-                    "show",
-                    f"{baseline['commit']}:{path}",
-                ],
-                capture_output=True,
-                timeout=20,
-            )
-            self.assertEqual(
-                result.returncode,
-                0,
-                result.stderr.decode("utf-8", errors="replace"),
-            )
-            return result.stdout
-
-        source_bytes = git_show_bytes(baseline["source_file"])
+        source_bytes = git_show_bytes(baseline["commit"], baseline["source_file"])
         source_text = source_bytes.decode("utf-8")
         lines = source_text.splitlines()
         self.assertEqual(
@@ -1591,9 +1586,9 @@ class BaselineArtifactTests(unittest.TestCase):
             expected_commit_history["count"],
         )
 
-        eval_registry_raw = (REPO_ROOT / "eval" / "registry.json").read_text(
-            encoding="utf-8"
-        )
+        eval_registry_raw = git_show_bytes(
+            baseline["commit"], "eval/registry.json"
+        ).decode("utf-8")
         eval_registry = json.loads(eval_registry_raw)
         suites = eval_registry["suites"]
         ladybug_path_re = re.compile(
@@ -1793,7 +1788,9 @@ class BaselineArtifactTests(unittest.TestCase):
             guard_path = REPO_ROOT / guard["path"]
             self.assertTrue(guard_path.is_file(), guard["path"])
             if guard["kind"] == "source_guard_test":
-                guard_text = git_show_bytes(guard["path"]).decode("utf-8")
+                guard_text = git_show_bytes(
+                    baseline["commit"], guard["path"]
+                ).decode("utf-8")
                 guard_tokens = rust_tokenize(guard_text)
                 expected_lines = {anchor["line"] for anchor in guard["anchors"]}
                 self.assertTrue(
@@ -1814,7 +1811,9 @@ class BaselineArtifactTests(unittest.TestCase):
                 anchor_line = lines[guard["line"] - 1]
                 self.assertEqual(anchor_line.strip(), guard["anchor"])
                 self.assertIn(guard["symbol"], anchor_line)
-        capabilities_text = git_show_bytes("docs/capabilities.json").decode("utf-8")
+        capabilities_text = git_show_bytes(
+            baseline["commit"], "docs/capabilities.json"
+        ).decode("utf-8")
         capabilities = json.loads(capabilities_text)
         capability_lines = capabilities_text.splitlines()
         capability_anchor = expected_guards[-1]
