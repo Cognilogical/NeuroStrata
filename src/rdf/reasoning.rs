@@ -398,297 +398,7 @@ impl ReasoningProfile {
     }
 }
 
-/// Identifies the W3C OWL 2 RL rule that fired to produce an inferred triple.
-/// Serde tags match `crate::formal_kernel::KernelOwl2RlRuleId::as_str` exactly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Owl2RlRuleId {
-    /// prp-dom: (?p rdfs:domain ?c) ^ (?x ?p ?y) => (?x rdf:type ?c)
-    #[serde(rename = "prp-dom")]
-    PrpDom,
-    /// prp-rng: (?p rdfs:range ?c) ^ (?x ?p ?y) => (?y rdf:type ?c)
-    #[serde(rename = "prp-rng")]
-    PrpRng,
-    /// prp-trp: (?p rdf:type owl:TransitiveProperty) ^ (?x ?p ?y) ^ (?y ?p ?z) => (?x ?p ?z)
-    #[serde(rename = "prp-trp")]
-    PrpTrp,
-    /// prp-symp: (?p rdf:type owl:SymmetricProperty) ^ (?x ?p ?y) => (?y ?p ?x)
-    #[serde(rename = "prp-symp")]
-    PrpSymp,
-    /// prp-inv: (?p1 owl:inverseOf ?p2) ^ (?x ?p1 ?y) => (?y ?p2 ?x)
-    #[serde(rename = "prp-inv")]
-    PrpInv,
-    /// prp-spo1: (?p1 rdfs:subPropertyOf ?p2) ^ (?x ?p1 ?y) => (?x ?p2 ?y)
-    #[serde(rename = "prp-spo1")]
-    PrpSpo1,
-    /// prp-spo2: (?p owl:propertyChainAxiom ?chain) ^ chain => (?x ?p ?z)
-    #[serde(rename = "prp-spo2")]
-    PrpSpo2,
-    /// prp-eqp: (?p1 owl:equivalentProperty ?p2) ^ (?x ?p1 ?y) => (?x ?p2 ?y)
-    #[serde(rename = "prp-eqp")]
-    PrpEqp,
-    /// cax-sco: (?c1 rdfs:subClassOf ?c2) ^ (?x rdf:type ?c1) => (?x rdf:type ?c2)
-    #[serde(rename = "cax-sco")]
-    CaxSco,
-    /// cax-eqc: (?c1 owl:equivalentClass ?c2) ^ (?x rdf:type ?c1) => (?x rdf:type ?c2)
-    #[serde(rename = "cax-eqc")]
-    CaxEqc,
-    /// cls-hv: owl:hasValue/owl:onProperty restriction inference
-    #[serde(rename = "cls-hv")]
-    ClsHv,
-    /// cls-svf: owl:someValuesFrom/owl:onProperty restriction inference
-    #[serde(rename = "cls-svf")]
-    ClsSvf,
-    /// cls-avf: owl:allValuesFrom/owl:onProperty restriction inference
-    #[serde(rename = "cls-avf")]
-    ClsAvf,
-    /// cax-dw: (?c1 owl:disjointWith ?c2) ^ membership in both => inconsistency
-    #[serde(rename = "cax-dw")]
-    CaxDwViolation,
-    /// owl-universe: adapter extension for the zero-premise OWL 2 universe axioms
-    /// the engine injects (T(owl:Thing rdf:type owl:Thing), T(owl:Thing rdf:type
-    /// owl:Class), T(owl:Nothing rdf:type owl:Thing), T(owl:Nothing rdf:type
-    /// owl:Class)) and the universal T(?x rdf:type owl:Thing) for every node that
-    /// appears as the subject of some triple. Spec §2.4 item 5 requires every
-    /// returned triple to be certified; these carry deterministic zero-premise
-    /// proofs rather than failing the whole call closed.
-    #[serde(rename = "owl-universe")]
-    OwlUniverse,
-    /// scm-eqc: adapter extension; reasonable derives T(?c1 rdfs:subClassOf ?c2)
-    /// and the reverse from owl:equivalentClass. One premise.
-    #[serde(rename = "scm-eqc")]
-    ScmEqc,
-    /// rdfs11-subClassOf: adapter extension (RDFS closure); transitive
-    /// subClassOf chains. Two premises; ?c1 == ?c3 allowed (SCO cycles).
-    #[serde(rename = "rdfs11-subClassOf")]
-    RdfsScoTrans,
-    /// eq-sym: adapter extension; owl:sameAs is symmetric. One premise.
-    #[serde(rename = "eq-sym")]
-    EqSym,
-    /// eq-trans: adapter extension; owl:sameAs is transitive. Two premises.
-    #[serde(rename = "eq-trans")]
-    EqTrans,
-    /// eq-rep-s: adapter extension; replace triple subjects via owl:sameAs.
-    #[serde(rename = "eq-rep-s")]
-    EqRepS,
-    /// eq-rep-p: adapter extension; replace triple predicates via owl:sameAs.
-    #[serde(rename = "eq-rep-p")]
-    EqRepP,
-    /// eq-rep-o: adapter extension; replace triple objects via owl:sameAs.
-    #[serde(rename = "eq-rep-o")]
-    EqRepO,
-    /// cls-int1: adapter extension; instance of every intersectionOf part
-    /// is an instance of the intersection class. List-walk premises.
-    #[serde(rename = "cls-int1")]
-    ClsInt1,
-    /// cls-int2: adapter extension; instance of an intersectionOf class is an
-    /// instance of every listed part. List-walk premises.
-    #[serde(rename = "cls-int2")]
-    ClsInt2,
-    /// cls-uni: adapter extension; instance of a unionOf part is an instance
-    /// of the union class. List-walk premises.
-    #[serde(rename = "cls-uni")]
-    ClsUni,
-    /// rdfs-container-membership: reasonable injects the axiomatic consequences
-    /// of using an `rdf:_n` predicate (rdf:Property / ContainerMembershipProperty
-    /// typing plus subPropertyOf rdfs:member). One premise: the usage triple.
-    #[serde(rename = "rdfs-container-membership")]
-    RdfsContainer,
-    /// scm-spo: transitive rdfs:subPropertyOf closure.
-    /// (?p1 rdfs:subPropertyOf ?p2) ^ (?p2 rdfs:subPropertyOf ?p3)
-    /// => (?p1 rdfs:subPropertyOf ?p3)
-    #[serde(rename = "scm-spo")]
-    ScmSpo,
-    /// scm-eqp1: equivalentProperty implies mutual subPropertyOf links.
-    /// (?p1 owl:equivalentProperty ?p2)
-    /// => (?p1 rdfs:subPropertyOf ?p2), (?p2 rdfs:subPropertyOf ?p1)
-    #[serde(rename = "scm-eqp1")]
-    ScmEqp1,
-    /// scm-eqp2: reverse equivalentProperty link implies subPropertyOf.
-    /// (?p2 owl:equivalentProperty ?p1) => (?p1 rdfs:subPropertyOf ?p2)
-    #[serde(rename = "scm-eqp2")]
-    ScmEqp2,
-    /// cls-oo: oneOf enumeration member is an instance of the enumeration class.
-    /// (?c owl:oneOf ?list) ^ LIST[?list, ..., ?y, ...] => (?y rdf:type ?c)
-    #[serde(rename = "cls-oo")]
-    ClsOo,
-    /// prp-fp: functional property entailment.
-    /// (?p rdf:type owl:FunctionalProperty) ^ (?x ?p ?y1) ^ (?x ?p ?y2),
-    /// y1 != y2 => (?y1 owl:sameAs ?y2)
-    #[serde(rename = "prp-fp")]
-    PrpFp,
-    /// prp-ifp: inverse-functional property entailment.
-    /// (?p rdf:type owl:InverseFunctionalProperty) ^ (?x1 ?p ?y) ^ (?x2 ?p ?y),
-    /// x1 != x2 => (?x1 owl:sameAs ?x2)
-    #[serde(rename = "prp-ifp")]
-    PrpIfp,
-    /// prp-irp: irreflexive property inconsistency.
-    /// (?p rdf:type owl:IrreflexiveProperty) ^ (?x ?p ?x) => inconsistency
-    #[serde(rename = "prp-irp")]
-    PrpIrp,
-    /// prp-asyp: asymmetric property inconsistency.
-    /// (?p rdf:type owl:AsymmetricProperty) ^ (?x ?p ?y) ^ (?y ?p ?x)
-    /// => inconsistency
-    #[serde(rename = "prp-asyp")]
-    PrpAsyp,
-    /// prp-pdw: disjoint properties inconsistency.
-    /// (?p1 owl:propertyDisjointWith ?p2) ^ (?x ?p1 ?y) ^ (?x ?p2 ?y)
-    /// => inconsistency
-    #[serde(rename = "prp-pdw")]
-    PrpPdw,
-    /// cls-com: complementary classes inconsistency.
-    /// (?c1 owl:complementOf ?c2) ^ (?x rdf:type ?c1) ^ (?x rdf:type ?c2)
-    /// => inconsistency
-    #[serde(rename = "cls-com")]
-    ClsCom,
-}
-
-impl Owl2RlRuleId {
-    // Complete rule inventory is public API for parity checks; only tests
-    // enumerate it, so the binary build reports it as unused.
-    #[allow(dead_code)]
-    pub const ALL: [Owl2RlRuleId; 36] = [
-        Self::PrpDom,
-        Self::PrpRng,
-        Self::PrpTrp,
-        Self::PrpSymp,
-        Self::PrpInv,
-        Self::PrpSpo1,
-        Self::PrpSpo2,
-        Self::PrpEqp,
-        Self::CaxSco,
-        Self::CaxEqc,
-        Self::ClsHv,
-        Self::ClsSvf,
-        Self::ClsAvf,
-        Self::CaxDwViolation,
-        Self::OwlUniverse,
-        Self::ScmEqc,
-        Self::RdfsScoTrans,
-        Self::EqSym,
-        Self::EqTrans,
-        Self::EqRepS,
-        Self::EqRepP,
-        Self::EqRepO,
-        Self::ClsInt1,
-        Self::ClsInt2,
-        Self::ClsUni,
-        Self::RdfsContainer,
-        Self::ScmSpo,
-        Self::ScmEqp1,
-        Self::ScmEqp2,
-        Self::ClsOo,
-        Self::PrpFp,
-        Self::PrpIfp,
-        Self::PrpIrp,
-        Self::PrpAsyp,
-        Self::PrpPdw,
-        Self::ClsCom,
-    ];
-
-    #[allow(dead_code)]
-    pub fn from_kernel_tag(tag: u8) -> Option<Self> {
-        Self::ALL.get(tag as usize).copied()
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::PrpDom => "prp-dom",
-            Self::PrpRng => "prp-rng",
-            Self::PrpTrp => "prp-trp",
-            Self::PrpSymp => "prp-symp",
-            Self::PrpInv => "prp-inv",
-            Self::PrpSpo1 => "prp-spo1",
-            Self::PrpSpo2 => "prp-spo2",
-            Self::PrpEqp => "prp-eqp",
-            Self::CaxSco => "cax-sco",
-            Self::CaxEqc => "cax-eqc",
-            Self::ClsHv => "cls-hv",
-            Self::ClsSvf => "cls-svf",
-            Self::ClsAvf => "cls-avf",
-            Self::CaxDwViolation => "cax-dw",
-            Self::OwlUniverse => "owl-universe",
-            Self::ScmEqc => "scm-eqc",
-            Self::RdfsScoTrans => "rdfs11-subClassOf",
-            Self::EqSym => "eq-sym",
-            Self::EqTrans => "eq-trans",
-            Self::EqRepS => "eq-rep-s",
-            Self::EqRepP => "eq-rep-p",
-            Self::EqRepO => "eq-rep-o",
-            Self::ClsInt1 => "cls-int1",
-            Self::ClsInt2 => "cls-int2",
-            Self::ClsUni => "cls-uni",
-            Self::RdfsContainer => "rdfs-container-membership",
-            Self::ScmSpo => "scm-spo",
-            Self::ScmEqp1 => "scm-eqp1",
-            Self::ScmEqp2 => "scm-eqp2",
-            Self::ClsOo => "cls-oo",
-            Self::PrpFp => "prp-fp",
-            Self::PrpIfp => "prp-ifp",
-            Self::PrpIrp => "prp-irp",
-            Self::PrpAsyp => "prp-asyp",
-            Self::PrpPdw => "prp-pdw",
-            Self::ClsCom => "cls-com",
-        }
-    }
-
-    /// Minimum premises the deterministic audit requires for this rule.
-    /// Variable-arity rules (prp-spo2, cls-int*) may carry more.
-    pub fn min_premise_count(&self) -> usize {
-        match self {
-            Self::OwlUniverse => 0,
-            Self::ScmEqc | Self::EqSym | Self::ScmEqp1 | Self::ScmEqp2 => 1,
-            Self::PrpTrp | Self::PrpSpo2 | Self::ClsHv | Self::ClsSvf | Self::ClsOo => 3,
-            Self::CaxDwViolation => 3,
-            Self::ClsAvf | Self::ClsInt1 | Self::ClsInt2 | Self::ClsUni => 4,
-            Self::RdfsContainer => 1,
-            Self::PrpFp | Self::PrpIfp | Self::PrpAsyp | Self::PrpPdw | Self::ClsCom => 3,
-            Self::PrpIrp => 2,
-            _ => 2,
-        }
-    }
-
-    /// Numeric tag matching `formal_kernel::kernel_rule_tag`.
-    pub fn to_kernel_tag(self) -> u8 {
-        match self {
-            Self::PrpDom => 0,
-            Self::PrpRng => 1,
-            Self::PrpTrp => 2,
-            Self::PrpSymp => 3,
-            Self::PrpInv => 4,
-            Self::PrpSpo1 => 5,
-            Self::PrpSpo2 => 6,
-            Self::PrpEqp => 7,
-            Self::CaxSco => 8,
-            Self::CaxEqc => 9,
-            Self::ClsHv => 10,
-            Self::ClsSvf => 11,
-            Self::ClsAvf => 12,
-            Self::CaxDwViolation => 13,
-            Self::OwlUniverse => 14,
-            Self::ScmEqc => 15,
-            Self::RdfsScoTrans => 16,
-            Self::EqSym => 17,
-            Self::EqTrans => 18,
-            Self::EqRepS => 19,
-            Self::EqRepP => 20,
-            Self::EqRepO => 21,
-            Self::ClsInt1 => 22,
-            Self::ClsInt2 => 23,
-            Self::ClsUni => 24,
-            Self::RdfsContainer => 25,
-            Self::ScmSpo => 26,
-            Self::ScmEqp1 => 27,
-            Self::ScmEqp2 => 28,
-            Self::ClsOo => 29,
-            Self::PrpFp => 30,
-            Self::PrpIfp => 31,
-            Self::PrpIrp => 32,
-            Self::PrpAsyp => 33,
-            Self::PrpPdw => 34,
-            Self::ClsCom => 35,
-        }
-    }
-}
+include!("owl2rl_rules_generated.rs");
 
 /// A single derivation step in a proof-carrying inference DAG.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -886,8 +596,25 @@ fn nt_subject(subject: &oxrdf::NamedOrBlankNode) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static NT_TRIPLE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_nt_calls() {
+    NT_TRIPLE_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn nt_calls() -> usize {
+    NT_TRIPLE_CALLS.with(|c| c.get())
+}
+
 /// Canonical, single-line N-Triples rendering used for digests and premises.
 pub fn nt_triple(triple: &oxrdf::Triple) -> String {
+    #[cfg(test)]
+    NT_TRIPLE_CALLS.with(|c| c.set(c.get() + 1));
     format!(
         "{} <{}> {} .",
         nt_subject(&triple.subject),
@@ -2620,93 +2347,200 @@ fn trans_intermediate_is_between(
     (s < m && m < o) || (o < m && m < s)
 }
 
+/// Insertion-ordered candidate collector with structural membership.
+/// Deterministic output order comes from the N-Triples key while existence
+/// checks compare `oxrdf::Triple` values directly, so an already-present
+/// candidate never pays N-Triples formatting (#746 F0022).
+#[derive(Default)]
+struct CandidateOut {
+    ordered: BTreeMap<String, oxrdf::Triple>,
+    structural: HashSet<oxrdf::Triple>,
+}
+
+impl CandidateOut {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn contains(&self, triple: &oxrdf::Triple) -> bool {
+        self.structural.contains(triple)
+    }
+
+    fn len(&self) -> usize {
+        self.ordered.len()
+    }
+
+    fn insert(&mut self, nt: String, triple: oxrdf::Triple) -> bool {
+        if !self.structural.insert(triple.clone()) {
+            return false;
+        }
+        self.ordered.insert(nt, triple);
+        true
+    }
+
+    fn into_values(self) -> std::collections::btree_map::IntoValues<String, oxrdf::Triple> {
+        self.ordered.into_values()
+    }
+}
+
+/// Reflexive `owl:sameAs` carries no information and feeds cyclic eq-rep
+/// proofs that fail schema verification. Structural comparison avoids
+/// formatting either term (#746 F0022).
+fn is_reflexive_same_as(triple: &oxrdf::Triple) -> bool {
+    if triple.predicate.as_str() != OWL_SAME_AS {
+        return false;
+    }
+    match (&triple.subject, &triple.object) {
+        (oxrdf::NamedOrBlankNode::NamedNode(s), oxrdf::Term::NamedNode(o)) => s == o,
+        (oxrdf::NamedOrBlankNode::BlankNode(s), oxrdf::Term::BlankNode(o)) => s == o,
+        _ => false,
+    }
+}
+
+/// Canonicalize a symmetric `owl:sameAs` triple to subject < object
+/// orientation so equality closure emits one direction per pair regardless of
+/// input edge order (#746 F0422). Non-sameAs triples pass through unchanged.
+fn canonicalize_same_as(triple: oxrdf::Triple) -> oxrdf::Triple {
+    if triple.predicate.as_str() != OWL_SAME_AS {
+        return triple;
+    }
+    let swap = match (&triple.subject, &triple.object) {
+        (oxrdf::NamedOrBlankNode::NamedNode(s), oxrdf::Term::NamedNode(o)) => {
+            o.as_str() < s.as_str()
+        }
+        (oxrdf::NamedOrBlankNode::BlankNode(s), oxrdf::Term::BlankNode(o)) => {
+            o.as_str() < s.as_str()
+        }
+        _ => false,
+    };
+    if !swap {
+        return triple;
+    }
+    let new_subject = match &triple.object {
+        oxrdf::Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n.clone()),
+        oxrdf::Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b.clone()),
+        _ => return triple,
+    };
+    let new_object = nb_to_term(&triple.subject);
+    oxrdf::Triple::new(new_subject, triple.predicate, new_object)
+}
+
 /// Record one candidate inferred triple unless it already exists, truncating
 /// (not failing) as soon as the remaining inferred budget is spent. Returns
 /// `false` when the budget is exhausted so callers keep the in-budget results.
 fn push_bounded_candidate(
-    out: &mut BTreeMap<String, oxrdf::Triple>,
-    existing: &HashSet<String>,
+    out: &mut CandidateOut,
+    existing: &HashSet<oxrdf::Triple>,
     triple: oxrdf::Triple,
     remaining_budget: usize,
 ) -> bool {
-    // Reflexive sameAs carries no information and feeds cyclic eq-rep proofs
-    // that fail schema verification.
-    if triple.predicate.as_str() == OWL_SAME_AS
-        && nt_subject(&triple.subject) == nt_term(&triple.object)
-    {
+    if is_reflexive_same_as(&triple) {
         return true;
     }
-    // #746 F0022: structural out check before NT formatting.
-    if out.values().any(|t| t == &triple) {
-        return true;
-    }
-    let nt = nt_triple(&triple);
-    if existing.contains(&nt) || out.contains_key(&nt) {
+    // #746 F0022: structural existence checks before NT formatting.
+    if out.contains(&triple) || existing.contains(&triple) {
         return true;
     }
     if out.len() >= remaining_budget {
         return false;
     }
+    let nt = nt_triple(&triple);
     out.insert(nt, triple);
     true
 }
 
-/// One named policy for every `owl:sameAs`/equality work bound (#746 F0016).
+/// Named work units charged against the single reasoning work counter
+/// (#746 F0033/F0056). Every charge site names what it spends so the global
+/// budget covers scans, rebuilds, pair generation and equality replacement
+/// alike; the local structural caps remain policy limits checked before a
+/// charge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkUnit {
+    Scan,
+    Dedup,
+    Pair,
+    EqualityPair,
+    Replacement,
+    IndexBuild,
+    Rebuild,
+    Clone,
+}
+
+impl WorkUnit {
+    #[cfg(test)]
+    const ALL: [WorkUnit; 8] = [
+        WorkUnit::Scan,
+        WorkUnit::Dedup,
+        WorkUnit::Pair,
+        WorkUnit::EqualityPair,
+        WorkUnit::Replacement,
+        WorkUnit::IndexBuild,
+        WorkUnit::Rebuild,
+        WorkUnit::Clone,
+    ];
+
+    fn charge(
+        self,
+        limits: &ReasoningLimits,
+        work: &mut usize,
+        ops: usize,
+    ) -> Result<(), ReasoningMaterializeError> {
+        // The unit label is documentation at each call site; the budget itself
+        // is one counter shared by every unit (#746 F0056).
+        let _ = self;
+        *work = work.saturating_add(ops);
+        if *work > limits.max_work_ops {
+            return Err(ReasoningMaterializeError::WorkBudgetExceeded {
+                max_ops: limits.max_work_ops,
+                actual_ops: *work,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// One named policy for every reasoning cap (#746 F0016/F0033).
 ///
 /// `max_work_ops` is the global budget across ALL fixpoint rounds (including
 /// re-paid scans). It bounds time-axis DoS (#648 P1-2 / #672): pair generation
 /// is O(V^2) and eq-rep scans are O(K^2*N); without a global cap a pathological
 /// graph can force many rounds that each re-pay scan/generation cost even when
 /// few triples are emitted. The remaining fields are the local per-pass caps
-/// that truncate in-budget results per #686.
+/// that truncate in-budget results per #686; `max_audit_work_per_inferred` and
+/// `min_audit_work` size the audit prefix-selector work bound.
 #[derive(Debug, Clone, Copy)]
-struct SameAsWorkPolicy {
+struct ReasoningLimits {
     max_work_ops: usize,
     max_group_values: usize,
     max_pairs_per_property: usize,
     max_class_size: usize,
     max_pairs_per_class: usize,
+    max_audit_work_per_inferred: usize,
+    min_audit_work: usize,
 }
 
-const SAME_AS_WORK_POLICY: SameAsWorkPolicy = SameAsWorkPolicy {
+const REASONING_LIMITS: ReasoningLimits = ReasoningLimits {
     max_work_ops: 250_000,
     max_group_values: 4_096,
     max_pairs_per_property: 65_536,
     max_class_size: 256,
     max_pairs_per_class: 16_384,
+    max_audit_work_per_inferred: 256,
+    min_audit_work: 4_096,
 };
-
-fn charge_same_as_work_n(work: &mut usize, ops: usize) -> Result<(), ReasoningMaterializeError> {
-    *work = work.saturating_add(ops);
-    if *work > SAME_AS_WORK_POLICY.max_work_ops {
-        return Err(ReasoningMaterializeError::WorkBudgetExceeded {
-            max_ops: SAME_AS_WORK_POLICY.max_work_ops,
-            actual_ops: *work,
-        });
-    }
-    Ok(())
-}
-
-fn charge_same_as_work(work: &mut usize) -> Result<(), ReasoningMaterializeError> {
-    charge_same_as_work_n(work, 1)
-}
 
 /// Number of not-yet-known `owl:sameAs` triples an unordered pair would add.
 /// Reflexive pairs carry no information (and feed cyclic eq-rep proofs), so
 /// they count as no work, matching `push_bounded_candidate`.
 fn same_as_pair_adds_new(
-    out: &BTreeMap<String, oxrdf::Triple>,
-    existing: &HashSet<String>,
+    out: &CandidateOut,
+    existing: &HashSet<oxrdf::Triple>,
     a: &oxrdf::NamedOrBlankNode,
     b: &oxrdf::NamedOrBlankNode,
 ) -> bool {
     [(a, b), (b, a)].into_iter().any(|(s, o)| {
         let t = oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o));
-        if nt_subject(&t.subject) == nt_term(&t.object) || out.values().any(|x| x == &t) {
-            return false;
-        }
-        let nt = nt_triple(&t);
-        !existing.contains(&nt)
+        !is_reflexive_same_as(&t) && !out.contains(&t) && !existing.contains(&t)
     })
 }
 
@@ -2716,8 +2550,8 @@ fn same_as_pair_adds_new(
 /// direction is directionally biased. Reserving capacity for the whole pair
 /// keeps the returned prefix pair-complete (#746 F0031).
 fn push_same_as_pair_bounded(
-    out: &mut BTreeMap<String, oxrdf::Triple>,
-    existing: &HashSet<String>,
+    out: &mut CandidateOut,
+    existing: &HashSet<oxrdf::Triple>,
     a: &oxrdf::NamedOrBlankNode,
     b: &oxrdf::NamedOrBlankNode,
     remaining_budget: usize,
@@ -2726,12 +2560,7 @@ fn push_same_as_pair_bounded(
     let rev = oxrdf::Triple::new(b.clone(), iri(OWL_SAME_AS), nb_to_term(a));
     let need = [&fwd, &rev]
         .into_iter()
-        .filter(|t| {
-            let nt = nt_triple(t);
-            nt_subject(&t.subject) != nt_term(&t.object)
-                && !existing.contains(&nt)
-                && !out.contains_key(&nt)
-        })
+        .filter(|t| !is_reflexive_same_as(t) && !existing.contains(*t) && !out.contains(t))
         .count();
     if out.len() + need > remaining_budget {
         return false;
@@ -2761,17 +2590,17 @@ fn push_same_as_pair_bounded(
 /// a partial closure as complete.
 fn same_as_post_pass(
     g: &AuditGraph,
-    existing: &HashSet<String>,
+    existing: &HashSet<oxrdf::Triple>,
     remaining_budget: usize,
-    policy: &SameAsWorkPolicy,
+    policy: &ReasoningLimits,
     work: &mut usize,
 ) -> Result<(Vec<oxrdf::Triple>, bool), ReasoningMaterializeError> {
-    let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
+    let mut out = CandidateOut::new();
     let mut truncated = false;
 
     // prp-fp: a functional property maps one subject to at most one value.
     for ax in g.triples_with_pred(RDF_TYPE) {
-        charge_same_as_work(work)?;
+        WorkUnit::Scan.charge(policy, work, 1)?;
         if ax.object != named_term(OWL_FUNCTIONAL_PROPERTY) {
             continue;
         }
@@ -2784,7 +2613,7 @@ fn same_as_post_pass(
             (oxrdf::NamedOrBlankNode, Vec<oxrdf::NamedOrBlankNode>),
         > = BTreeMap::new();
         for t in g.triples_with_pred(p) {
-            charge_same_as_work(work)?;
+            WorkUnit::Scan.charge(policy, work, 1)?;
             let Some(y) = term_to_nb(&t.object) else {
                 continue;
             };
@@ -2794,7 +2623,7 @@ fn same_as_post_pass(
                 .or_insert_with(|| (t.subject.clone(), Vec::new()));
             let mut seen = false;
             for v in &entry.1 {
-                charge_same_as_work(work)?;
+                WorkUnit::Dedup.charge(policy, work, 1)?;
                 if v == &y {
                     seen = true;
                     break;
@@ -2830,7 +2659,7 @@ fn same_as_post_pass(
             }
             for (i, y1) in values.iter().enumerate() {
                 for y2 in &values[i + 1..] {
-                    charge_same_as_work(work)?;
+                    WorkUnit::Pair.charge(policy, work, 1)?;
                     if same_as_pair_adds_new(&out, existing, y1, y2) {
                         property_pairs += 1;
                     }
@@ -2851,7 +2680,7 @@ fn same_as_post_pass(
 
     // prp-ifp: an inverse-functional property maps at most one subject to a value.
     for ax in g.triples_with_pred(RDF_TYPE) {
-        charge_same_as_work(work)?;
+        WorkUnit::Scan.charge(policy, work, 1)?;
         if ax.object != named_term(OWL_INVERSE_FUNCTIONAL_PROPERTY) {
             continue;
         }
@@ -2862,14 +2691,14 @@ fn same_as_post_pass(
         let mut by_object: BTreeMap<String, (oxrdf::Term, Vec<oxrdf::NamedOrBlankNode>)> =
             BTreeMap::new();
         for t in g.triples_with_pred(p) {
-            charge_same_as_work(work)?;
+            WorkUnit::Scan.charge(policy, work, 1)?;
             let key = nt_term(&t.object);
             let entry = by_object
                 .entry(key)
                 .or_insert_with(|| (t.object.clone(), Vec::new()));
             let mut seen = false;
             for v in &entry.1 {
-                charge_same_as_work(work)?;
+                WorkUnit::Dedup.charge(policy, work, 1)?;
                 if v == &t.subject {
                     seen = true;
                     break;
@@ -2902,7 +2731,7 @@ fn same_as_post_pass(
             }
             for (i, s1) in subjects.iter().enumerate() {
                 for s2 in &subjects[i + 1..] {
-                    charge_same_as_work(work)?;
+                    WorkUnit::Pair.charge(policy, work, 1)?;
                     if same_as_pair_adds_new(&out, existing, s1, s2) {
                         property_pairs += 1;
                     }
@@ -2959,12 +2788,12 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
 /// in-budget prefix is returned together with `truncated=true`.
 fn equality_closure_post_pass(
     g: &AuditGraph,
-    existing: &HashSet<String>,
+    existing: &HashSet<oxrdf::Triple>,
     remaining_budget: usize,
-    policy: &SameAsWorkPolicy,
+    policy: &ReasoningLimits,
     work: &mut usize,
 ) -> Result<(Vec<oxrdf::Triple>, bool), ReasoningMaterializeError> {
-    let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
+    let mut out = CandidateOut::new();
     let mut truncated = false;
 
     // Index every owl:sameAs participant deterministically and union the edges.
@@ -2973,7 +2802,7 @@ fn equality_closure_post_pass(
     let mut parent: Vec<usize> = Vec::new();
     let mut edges: Vec<(usize, usize, bool)> = Vec::new();
     for t in g.triples_with_pred(OWL_SAME_AS) {
-        charge_same_as_work(work)?;
+        WorkUnit::Scan.charge(policy, work, 1)?;
         let s_term = nb_to_term(&t.subject);
         let Some(o_nb) = term_to_nb(&t.object) else {
             continue;
@@ -3044,7 +2873,11 @@ fn equality_closure_post_pass(
                     continue;
                 };
                 let o = terms[members[j]].clone();
-                let triple = oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), o.clone());
+                let triple = canonicalize_same_as(oxrdf::Triple::new(
+                    s.clone(),
+                    iri(OWL_SAME_AS),
+                    o.clone(),
+                ));
                 let rev = oxrdf::Triple::new(
                     match &o {
                         oxrdf::Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n.clone()),
@@ -3059,17 +2892,19 @@ fn equality_closure_post_pass(
                 // Only genuinely new pairs count against the per-class cap:
                 // an already-closed class joined by one member must not be
                 // rejected for pairs that are already present.
-                // #746 F0022/F0422: treat either direction as already present.
-                if out.values().any(|t| t == &triple || t == &rev) {
+                // #746 F0022/F0422: treat either direction as already present
+                // structurally, before formatting any N-Triples key.
+                if out.contains(&triple) || out.contains(&rev) {
                     // #746 F0059: skipped candidates still consume work budget.
-                    charge_same_as_work(work)?;
+                    WorkUnit::EqualityPair.charge(policy, work, 1)?;
                     continue;
                 }
-                let nt = nt_triple(&triple);
-                let rev_nt = nt_triple(&rev);
-                if existing.contains(&nt) || existing.contains(&rev_nt) {
+                // Canonical direction only: if the reverse orientation is
+                // already known, emit the missing canonical direction (#746
+                // F0022/F0422); the audit accepts either orientation.
+                if existing.contains(&triple) {
                     // #746 F0059: skipped candidates still consume work budget.
-                    charge_same_as_work(work)?;
+                    WorkUnit::EqualityPair.charge(policy, work, 1)?;
                     continue;
                 }
                 class_pairs += 1;
@@ -3081,11 +2916,12 @@ fn equality_closure_post_pass(
                     class_pair_capped = true;
                     break 'eq_pairs;
                 }
-                charge_same_as_work(work)?;
+                WorkUnit::EqualityPair.charge(policy, work, 1)?;
                 if out.len() >= remaining_budget {
                     truncated = true;
                     return Ok((out.into_values().collect(), truncated));
                 }
+                let nt = nt_triple(&triple);
                 out.insert(nt, triple);
             }
         }
@@ -3110,16 +2946,13 @@ fn equality_closure_post_pass(
                 };
                 let emitted_before = out.len();
                 for (from, to) in [(&ni, &nj), (&nj, &ni)] {
-                    charge_same_as_work(work)?;
+                    WorkUnit::Replacement.charge(policy, work, 1)?;
                     let from_term = nb_to_term(from);
-                    let emit = |triple: oxrdf::Triple,
-                                out: &mut BTreeMap<String, oxrdf::Triple>|
-                     -> bool {
+                    let emit = |triple: oxrdf::Triple, out: &mut CandidateOut| -> bool {
+                        let triple = canonicalize_same_as(triple);
                         // Reflexive sameAs carries no information and only
                         // feeds cyclic equality proofs.
-                        let reflexive_same_as = triple.predicate.as_str() == OWL_SAME_AS
-                            && nt_subject(&triple.subject) == nt_term(&triple.object);
-                        if reflexive_same_as {
+                        if is_reflexive_same_as(&triple) {
                             return true;
                         }
                         push_bounded_candidate(out, existing, triple, remaining_budget)
@@ -3128,7 +2961,7 @@ fn equality_closure_post_pass(
                     let subject_triples: Vec<oxrdf::Triple> =
                         g.triples_with_subject(from).cloned().collect();
                     for m in subject_triples {
-                        charge_same_as_work(work)?;
+                        WorkUnit::Scan.charge(policy, work, 1)?;
                         if !emit(
                             oxrdf::Triple::new(to.clone(), m.predicate, m.object),
                             &mut out,
@@ -3145,13 +2978,13 @@ fn equality_closure_post_pass(
                         for m in &g.all {
                             idx.entry(&m.object).or_default().push(m);
                         }
-                        charge_same_as_work_n(work, g.all.len())?;
+                        WorkUnit::IndexBuild.charge(policy, work, g.all.len())?;
                         object_index = Some(idx);
                     }
                     if let Some(matches) = object_index.as_ref().and_then(|idx| idx.get(&from_term))
                     {
                         for m in matches {
-                            charge_same_as_work(work)?;
+                            WorkUnit::Scan.charge(policy, work, 1)?;
                             if !emit(
                                 oxrdf::Triple::new(
                                     m.subject.clone(),
@@ -3176,7 +3009,7 @@ fn equality_closure_post_pass(
                         let predicate_triples: Vec<oxrdf::Triple> =
                             g.triples_with_pred(pf.as_str()).cloned().collect();
                         for m in predicate_triples {
-                            charge_same_as_work(work)?;
+                            WorkUnit::Scan.charge(policy, work, 1)?;
                             if !emit(
                                 oxrdf::Triple::new(m.subject, pt.clone(), m.object),
                                 &mut out,
@@ -3194,7 +3027,7 @@ fn equality_closure_post_pass(
                 // already present is not new work.
                 if out.len() > emitted_before {
                     rep_pairs += 1;
-                    charge_same_as_work(work)?;
+                    WorkUnit::Replacement.charge(policy, work, 1)?;
                     if rep_pairs > policy.max_pairs_per_class {
                         // Work cap, not a caller budget: truncate, never error.
                         return Ok((out.into_values().collect(), {
@@ -3319,6 +3152,9 @@ fn verify_step_schema(step: &DerivationStep) -> bool {
         for p in &premises {
             premise_terms.insert(nt_subject(&p.subject));
             premise_terms.insert(nt_term(&p.object));
+            // rdfs-container-membership binds the conclusion subject to the
+            // premise predicate (rdf:_n), so predicate terms participate.
+            premise_terms.insert(format!("<{}>", escape_nt(p.predicate.as_str())));
         }
         if !concl_terms.iter().any(|t| premise_terms.contains(t)) {
             return false;
@@ -4322,7 +4158,9 @@ impl ReasoningAdapter {
     /// allows overriding the greedy prefix-selector audit-work budget.
     ///
     /// `max_audit_work_override` is in audit-step units (one candidate audit per
-    /// unit). `None` preserves the production default
+    /// unit). `None` preserves the production default sized by
+    /// [`ReasoningLimits::max_audit_work_per_inferred`] and
+    /// [`ReasoningLimits::min_audit_work`]:
     /// `max_inferred_triples.saturating_mul(256).max(4096)`.
     pub fn materialize_owl2_rl_with_proofs_with_audit_budget(
         &self,
@@ -4330,6 +4168,27 @@ impl ReasoningAdapter {
         namespace: &str,
         max_inferred_triples: usize,
         profile: ReasoningProfile,
+        max_audit_work_override: Option<usize>,
+    ) -> Result<MaterializationCertificate, ReasoningMaterializeError> {
+        self.materialize_owl2_rl_with_proofs_with_limits(
+            base_triples,
+            namespace,
+            max_inferred_triples,
+            profile,
+            REASONING_LIMITS,
+            max_audit_work_override,
+        )
+    }
+
+    /// Core materialization entry point; every cap site reads `limits` so a
+    /// policy override is observed uniformly (#746 F0033).
+    fn materialize_owl2_rl_with_proofs_with_limits(
+        &self,
+        base_triples: &[oxrdf::Triple],
+        namespace: &str,
+        max_inferred_triples: usize,
+        profile: ReasoningProfile,
+        limits: ReasoningLimits,
         max_audit_work_override: Option<usize>,
     ) -> Result<MaterializationCertificate, ReasoningMaterializeError> {
         // Fail before allocating the base set or constructing a reasoner. The
@@ -4359,6 +4218,7 @@ impl ReasoningAdapter {
         let inferred_len = reasoner
             .view_output()
             .iter()
+            .filter(|t| !is_reflexive_same_as(t))
             .filter(|t| !base_nt.contains(&nt_triple(t)))
             .count();
         let main_phase_truncated = inferred_len > max_inferred_triples;
@@ -4367,6 +4227,10 @@ impl ReasoningAdapter {
         let full = reasoner.view_output().to_vec();
         let mut inferred: Vec<oxrdf::Triple> = full
             .into_iter()
+            // Reflexive `owl:sameAs` carries no information and its eq-rep
+            // reconstruction reuses one premise twice, which the distinct-
+            // premise schema gate rejects. Drop it from the upstream closure.
+            .filter(|t| !is_reflexive_same_as(t))
             .filter(|t| !base_nt.contains(&nt_triple(t)))
             .collect();
         inferred.sort_by_key(nt_triple);
@@ -4391,8 +4255,11 @@ impl ReasoningAdapter {
             // prefix. When the budget is exhausted we stop selecting and mark the
             // result truncated (fail-closed).
             let mut audit_work: usize = 0;
-            let max_audit_work: usize = max_audit_work_override
-                .unwrap_or_else(|| max_inferred_triples.saturating_mul(256).max(4096));
+            let max_audit_work: usize = max_audit_work_override.unwrap_or_else(|| {
+                max_inferred_triples
+                    .saturating_mul(limits.max_audit_work_per_inferred)
+                    .max(limits.min_audit_work)
+            });
             let mut progress = true;
             while progress && kept.len() < max_inferred_triples && !audit_work_budget_exhausted {
                 progress = false;
@@ -4451,34 +4318,31 @@ impl ReasoningAdapter {
             loop {
                 let mut all = base_triples.to_vec();
                 all.extend(inferred.iter().cloned());
-                charge_same_as_work_n(&mut same_as_work, all.len())?;
+                WorkUnit::Clone.charge(&limits, &mut same_as_work, all.len())?;
                 let graph = AuditGraph::new_with_base(all, base_triples.to_vec());
-                charge_same_as_work_n(
+                WorkUnit::Rebuild.charge(
+                    &limits,
                     &mut same_as_work,
                     graph.all.len().saturating_add(base_triples.len()),
                 )?;
-                let existing: HashSet<String> = graph.all.iter().map(nt_triple).collect();
-                charge_same_as_work_n(&mut same_as_work, graph.all.len())?;
+                let existing: HashSet<oxrdf::Triple> = graph.all.iter().cloned().collect();
+                WorkUnit::IndexBuild.charge(&limits, &mut same_as_work, graph.all.len())?;
                 let remaining = max_inferred_triples.saturating_sub(inferred.len());
-                let (same_as, same_as_truncated) = same_as_post_pass(
-                    &graph,
-                    &existing,
-                    remaining,
-                    &SAME_AS_WORK_POLICY,
-                    &mut same_as_work,
-                )?;
+                let (same_as, same_as_truncated) =
+                    same_as_post_pass(&graph, &existing, remaining, &limits, &mut same_as_work)?;
 
                 let mut closure_all = graph.all.clone();
                 closure_all.extend(same_as.iter().cloned());
-                charge_same_as_work_n(&mut same_as_work, closure_all.len())?;
+                WorkUnit::Clone.charge(&limits, &mut same_as_work, closure_all.len())?;
                 let closure_graph = AuditGraph::new_with_base(closure_all, base_triples.to_vec());
-                charge_same_as_work_n(
+                WorkUnit::Rebuild.charge(
+                    &limits,
                     &mut same_as_work,
                     closure_graph.all.len().saturating_add(base_triples.len()),
                 )?;
                 let mut closure_existing = existing;
-                closure_existing.extend(same_as.iter().map(nt_triple));
-                charge_same_as_work_n(&mut same_as_work, same_as.len())?;
+                closure_existing.extend(same_as.iter().cloned());
+                WorkUnit::IndexBuild.charge(&limits, &mut same_as_work, same_as.len())?;
                 let remaining = max_inferred_triples
                     .saturating_sub(inferred.len())
                     .saturating_sub(same_as.len());
@@ -4486,7 +4350,7 @@ impl ReasoningAdapter {
                     &closure_graph,
                     &closure_existing,
                     remaining,
-                    &SAME_AS_WORK_POLICY,
+                    &limits,
                     &mut same_as_work,
                 )?;
 
@@ -4836,17 +4700,12 @@ mod tests {
             ex_tb(c, OWL_SAME_AS, b),
             ex_tb(a, p, "http://ex.org/v"),
         ];
-        let graph1 = AuditGraph::new_with_base(base1.clone(), base1.clone());
-        let existing1: HashSet<String> = base1.iter().map(nt_triple).collect();
+        let graph1 = AuditGraph::new_with_base(base1.clone(), vec![]);
+        let existing1: HashSet<oxrdf::Triple> = HashSet::new();
         let mut work = 0usize;
-        let (out1, trunc1) = equality_closure_post_pass(
-            &graph1,
-            &existing1,
-            50_000,
-            &SAME_AS_WORK_POLICY,
-            &mut work,
-        )
-        .expect("closure");
+        let (out1, trunc1) =
+            equality_closure_post_pass(&graph1, &existing1, 50_000, &REASONING_LIMITS, &mut work)
+                .expect("closure");
         assert!(!trunc1);
         // Case 2: reverse-ordered edges a->b, b->c
         let base2 = vec![
@@ -4854,17 +4713,12 @@ mod tests {
             ex_tb(b, OWL_SAME_AS, c),
             ex_tb(a, p, "http://ex.org/v"),
         ];
-        let graph2 = AuditGraph::new_with_base(base2.clone(), base2.clone());
-        let existing2: HashSet<String> = base2.iter().map(nt_triple).collect();
+        let graph2 = AuditGraph::new_with_base(base2.clone(), vec![]);
+        let existing2: HashSet<oxrdf::Triple> = HashSet::new();
         let mut work2 = 0usize;
-        let (out2, trunc2) = equality_closure_post_pass(
-            &graph2,
-            &existing2,
-            50_000,
-            &SAME_AS_WORK_POLICY,
-            &mut work2,
-        )
-        .expect("closure");
+        let (out2, trunc2) =
+            equality_closure_post_pass(&graph2, &existing2, 50_000, &REASONING_LIMITS, &mut work2)
+                .expect("closure");
         assert!(!trunc2);
         let norm = |v: &[oxrdf::Triple]| {
             let mut s: Vec<String> = v
@@ -4875,11 +4729,48 @@ mod tests {
             s.sort();
             s
         };
+        // Emitted pairs are canonical (subject < object) and never include
+        // the reverse of an emitted pair; existing reverse edges are not
+        // re-emitted, while the missing canonical direction is.
         assert_eq!(
             norm(&out1),
             norm(&out2),
-            "reverse-ordered edges must yield same emitted pair set"
+            "reverse-ordered edges must yield the same canonical emitted pair set"
         );
+        assert_eq!(
+            norm(&out1),
+            vec![
+                nt_triple(&ex_tb(a, OWL_SAME_AS, b)),
+                nt_triple(&ex_tb(a, OWL_SAME_AS, c)),
+                nt_triple(&ex_tb(b, OWL_SAME_AS, c)),
+            ],
+            "emitted sameAs pairs must be the exact canonical set"
+        );
+        // The union of existing and emitted is the same complete closure in
+        // both orientations.
+        let full = |existing: &HashSet<oxrdf::Triple>, out: &[oxrdf::Triple]| {
+            let mut pairs: Vec<String> = existing
+                .iter()
+                .chain(out.iter())
+                .filter(|t| t.predicate.as_str() == OWL_SAME_AS)
+                .map(|t| {
+                    let (oxrdf::NamedOrBlankNode::NamedNode(s), oxrdf::Term::NamedNode(o)) =
+                        (&t.subject, &t.object)
+                    else {
+                        return nt_triple(t);
+                    };
+                    if s.as_str() < o.as_str() {
+                        nt_triple(&ex_tb(s.as_str(), OWL_SAME_AS, o.as_str()))
+                    } else {
+                        nt_triple(&ex_tb(o.as_str(), OWL_SAME_AS, s.as_str()))
+                    }
+                })
+                .collect();
+            pairs.sort();
+            pairs.dedup();
+            pairs
+        };
+        assert_eq!(full(&existing1, &out1), full(&existing2, &out2));
         // no emitted pair has its reverse emitted
         for t in out1
             .iter()
@@ -4889,6 +4780,11 @@ mod tests {
             if let (oxrdf::Term::NamedNode(o), oxrdf::NamedOrBlankNode::NamedNode(s)) =
                 (&t.object, &t.subject)
             {
+                assert!(
+                    s.as_str() < o.as_str(),
+                    "emitted sameAs must use canonical orientation: {}",
+                    nt_triple(t)
+                );
                 let rev = ex_tb(o.as_str(), OWL_SAME_AS, s.as_str());
                 assert!(
                     !out1.contains(&rev) && !out2.contains(&rev),
@@ -5022,12 +4918,12 @@ mod tests {
             ex_tb(x, p, w),
         ];
         let sa_graph = AuditGraph::new_with_base(sa_base.clone(), sa_base.clone());
-        let sa_existing: HashSet<String> = sa_base.iter().map(nt_triple).collect();
+        let sa_existing: HashSet<oxrdf::Triple> = sa_base.iter().cloned().collect();
         let mut work = 0usize;
         // Two unordered pairs need four triples; a budget of three fits one
         // whole pair, so the second pair is deferred rather than half-emitted.
         let (same_as, same_as_truncated) =
-            same_as_post_pass(&sa_graph, &sa_existing, 3, &SAME_AS_WORK_POLICY, &mut work)
+            same_as_post_pass(&sa_graph, &sa_existing, 3, &REASONING_LIMITS, &mut work)
                 .expect("budgeted sameAs post-pass should truncate, not error");
         assert!(
             same_as_truncated,
@@ -5049,10 +4945,10 @@ mod tests {
         // Empty base set: every sameAs edge is a generated (non-base) edge, so
         // the equivalence class is active for the closure.
         let eq_graph = AuditGraph::new_with_base(eq_triples.clone(), vec![]);
-        let eq_existing: HashSet<String> = eq_triples.iter().map(nt_triple).collect();
+        let eq_existing: HashSet<oxrdf::Triple> = eq_triples.iter().cloned().collect();
         let mut work = 0usize;
         let (equality, equality_truncated) =
-            equality_closure_post_pass(&eq_graph, &eq_existing, 1, &SAME_AS_WORK_POLICY, &mut work)
+            equality_closure_post_pass(&eq_graph, &eq_existing, 1, &REASONING_LIMITS, &mut work)
                 .expect("budgeted equality post-pass should truncate, not error");
         assert!(
             equality_truncated,
@@ -6249,10 +6145,10 @@ mod tests {
         // not collect every pair and reject afterwards.
         let base = triples.clone();
         let graph = AuditGraph::new_with_base(triples, base);
-        let existing: HashSet<String> = HashSet::new();
+        let existing: HashSet<oxrdf::Triple> = HashSet::new();
         let mut work = 0usize;
         let (out, truncated) =
-            same_as_post_pass(&graph, &existing, 10, &SAME_AS_WORK_POLICY, &mut work)
+            same_as_post_pass(&graph, &existing, 10, &REASONING_LIMITS, &mut work)
                 .expect("sameAs post-pass should truncate, not error");
         assert!(
             truncated,
@@ -6315,10 +6211,10 @@ mod tests {
         let mut triples = base.clone();
         triples.push(reverse);
         let graph = AuditGraph::new_with_base(triples.clone(), base.clone());
-        let existing: HashSet<String> = triples.iter().map(nt_triple).collect();
+        let existing: HashSet<oxrdf::Triple> = triples.iter().cloned().collect();
         let mut work = 0usize;
         let (closed, truncated) =
-            equality_closure_post_pass(&graph, &existing, 50_000, &SAME_AS_WORK_POLICY, &mut work)
+            equality_closure_post_pass(&graph, &existing, 50_000, &REASONING_LIMITS, &mut work)
                 .expect("equality closure should not error at generous budget");
         assert!(
             !truncated,
@@ -6369,17 +6265,17 @@ mod tests {
 
         // Every pair among the closed members is already present, in both
         // directions, exactly as a completed reasoner fixpoint would leave it.
-        let mut existing: HashSet<String> = HashSet::new();
+        let mut existing: HashSet<oxrdf::Triple> = HashSet::new();
         for i in 0..closed {
             for j in i + 1..closed {
-                existing.insert(nt_triple(&ex_tb(&iri(i), OWL_SAME_AS, &iri(j))));
-                existing.insert(nt_triple(&ex_tb(&iri(j), OWL_SAME_AS, &iri(i))));
+                existing.insert(ex_tb(&iri(i), OWL_SAME_AS, &iri(j)));
+                existing.insert(ex_tb(&iri(j), OWL_SAME_AS, &iri(i)));
             }
         }
 
         let mut work = 0usize;
         let (closed_out, truncated) =
-            equality_closure_post_pass(&graph, &existing, 50_000, &SAME_AS_WORK_POLICY, &mut work)
+            equality_closure_post_pass(&graph, &existing, 50_000, &REASONING_LIMITS, &mut work)
                 .expect("only the new member's pairs are new work; the cap must not trip");
         assert!(
             !truncated,
@@ -6417,10 +6313,10 @@ mod tests {
         let mut triples = base.clone();
         triples.push(ex_tb(&iri(3), OWL_SAME_AS, &iri(0)));
         let graph = AuditGraph::new_with_base(triples.clone(), base.clone());
-        let existing: HashSet<String> = triples.iter().map(nt_triple).collect();
-        let policy = SameAsWorkPolicy {
+        let existing: HashSet<oxrdf::Triple> = triples.iter().cloned().collect();
+        let policy = ReasoningLimits {
             max_pairs_per_class: 1,
-            ..SAME_AS_WORK_POLICY
+            ..REASONING_LIMITS
         };
         let mut work = 0usize;
         let (out, truncated) =
@@ -6459,17 +6355,17 @@ mod tests {
         }
         let base = triples.clone();
         let graph = AuditGraph::new_with_base(triples, base);
-        let mut existing: HashSet<String> = graph.all.iter().map(nt_triple).collect();
+        let mut existing: HashSet<oxrdf::Triple> = graph.all.iter().cloned().collect();
         for i in 0..values.len() {
             for j in i + 1..values.len() {
-                existing.insert(nt_triple(&ex_tb(values[i], OWL_SAME_AS, values[j])));
-                existing.insert(nt_triple(&ex_tb(values[j], OWL_SAME_AS, values[i])));
+                existing.insert(ex_tb(values[i], OWL_SAME_AS, values[j]));
+                existing.insert(ex_tb(values[j], OWL_SAME_AS, values[i]));
             }
         }
         // Three pairs, all already present, against a cap of one.
-        let policy = SameAsWorkPolicy {
+        let policy = ReasoningLimits {
             max_pairs_per_property: 1,
-            ..SAME_AS_WORK_POLICY
+            ..REASONING_LIMITS
         };
         let mut work = 0usize;
         let (out, truncated) = same_as_post_pass(&graph, &existing, 50_000, &policy, &mut work)
@@ -6495,9 +6391,9 @@ mod tests {
             let base = triples.clone();
             AuditGraph::new_with_base(triples, base)
         };
-        let policy = SameAsWorkPolicy {
+        let policy = ReasoningLimits {
             max_group_values: 2,
-            ..SAME_AS_WORK_POLICY
+            ..REASONING_LIMITS
         };
         let existing = HashSet::new();
         let mut work = 0usize;
@@ -6522,9 +6418,9 @@ mod tests {
             }
             AuditGraph::new_with_base(triples, vec![])
         };
-        let policy = SameAsWorkPolicy {
+        let policy = ReasoningLimits {
             max_class_size: 2,
-            ..SAME_AS_WORK_POLICY
+            ..REASONING_LIMITS
         };
         let existing = HashSet::new();
         let (out, truncated) =
@@ -6543,11 +6439,13 @@ mod tests {
     #[test]
     fn same_as_work_policy_default_boundaries_are_pinned() {
         // F0014: pin named policy defaults so boundary changes are explicit.
-        assert_eq!(SAME_AS_WORK_POLICY.max_work_ops, 250_000);
-        assert_eq!(SAME_AS_WORK_POLICY.max_group_values, 4_096);
-        assert_eq!(SAME_AS_WORK_POLICY.max_pairs_per_property, 65_536);
-        assert_eq!(SAME_AS_WORK_POLICY.max_class_size, 256);
-        assert_eq!(SAME_AS_WORK_POLICY.max_pairs_per_class, 16_384);
+        assert_eq!(REASONING_LIMITS.max_work_ops, 250_000);
+        assert_eq!(REASONING_LIMITS.max_group_values, 4_096);
+        assert_eq!(REASONING_LIMITS.max_pairs_per_property, 65_536);
+        assert_eq!(REASONING_LIMITS.max_class_size, 256);
+        assert_eq!(REASONING_LIMITS.max_pairs_per_class, 16_384);
+        assert_eq!(REASONING_LIMITS.max_audit_work_per_inferred, 256);
+        assert_eq!(REASONING_LIMITS.min_audit_work, 4_096);
     }
 
     /// #746 F0037: one capped rule/group must not suppress independent derivations.
@@ -6566,10 +6464,10 @@ mod tests {
             ex_tb("http://ex.org/s2", ifp, "http://ex.org/o"),
         ];
         let graph = AuditGraph::new_with_base(base.clone(), base.clone());
-        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
-        let policy = SameAsWorkPolicy {
+        let existing: HashSet<oxrdf::Triple> = base.iter().cloned().collect();
+        let policy = ReasoningLimits {
             max_group_values: 2,
-            ..SAME_AS_WORK_POLICY
+            ..REASONING_LIMITS
         };
         let mut work = 0usize;
         let (out, truncated) = same_as_post_pass(&graph, &existing, 50_000, &policy, &mut work)
@@ -6598,10 +6496,10 @@ mod tests {
         triples.push(ex_tb("http://ex.org/s1", p, "http://ex.org/c"));
         triples.push(ex_tb("http://ex.org/s1", p, "http://ex.org/d"));
         let graph = AuditGraph::new_with_base(triples.clone(), triples.clone());
-        let existing: HashSet<String> = triples.iter().map(nt_triple).collect();
-        let policy = SameAsWorkPolicy {
+        let existing: HashSet<oxrdf::Triple> = triples.iter().cloned().collect();
+        let policy = ReasoningLimits {
             max_pairs_per_property: 1,
-            ..SAME_AS_WORK_POLICY
+            ..REASONING_LIMITS
         };
         let mut work = 0usize;
         let (out, truncated) = same_as_post_pass(&graph, &existing, 50_000, &policy, &mut work)
@@ -6628,10 +6526,10 @@ mod tests {
         }
         let base = triples.clone();
         let graph = AuditGraph::new_with_base(triples, base);
-        let existing: HashSet<String> = graph.all.iter().map(nt_triple).collect();
-        let policy = SameAsWorkPolicy {
+        let existing: HashSet<oxrdf::Triple> = graph.all.iter().cloned().collect();
+        let policy = ReasoningLimits {
             max_pairs_per_property: 1,
-            ..SAME_AS_WORK_POLICY
+            ..REASONING_LIMITS
         };
         let mut work = 0usize;
         let (out, truncated) = same_as_post_pass(&graph, &existing, 50_000, &policy, &mut work)
@@ -6690,10 +6588,10 @@ mod tests {
         }
         let base = triples.clone();
         let graph = AuditGraph::new_with_base(triples, base);
-        let existing: HashSet<String> = HashSet::new();
+        let existing: HashSet<oxrdf::Triple> = HashSet::new();
         let mut work = 0usize;
         let (out, truncated) =
-            same_as_post_pass(&graph, &existing, 10, &SAME_AS_WORK_POLICY, &mut work)
+            same_as_post_pass(&graph, &existing, 10, &REASONING_LIMITS, &mut work)
                 .expect("ifp post-pass should truncate, not error");
         assert!(
             truncated,
@@ -6734,10 +6632,10 @@ mod tests {
         // A generated edge (not in base) activates the class for the post-pass.
         triples.push(ex_tb(c, OWL_SAME_AS, a));
         let graph = AuditGraph::new_with_base(triples.clone(), base);
-        let existing: HashSet<String> = triples.iter().map(nt_triple).collect();
+        let existing: HashSet<oxrdf::Triple> = triples.iter().cloned().collect();
         let mut work = 0usize;
         let (closed, truncated) =
-            equality_closure_post_pass(&graph, &existing, 50_000, &SAME_AS_WORK_POLICY, &mut work)
+            equality_closure_post_pass(&graph, &existing, 50_000, &REASONING_LIMITS, &mut work)
                 .expect("closure must not error at a generous budget");
         assert!(!truncated, "generous budget must not truncate");
         assert!(
@@ -7651,93 +7549,234 @@ mod tests {
         );
     }
 
-    /// #746 F0053: grouped OR arms (PrpEqp/CaxSco/CaxEqc share one arm) must
-    /// have one fixture per alternative; neutering one alternative flips it red.
+    /// #746 F0053: every grouped OR arm in the schema table must have one
+    /// fixture per alternative, and neutering that alternative must flip the
+    /// fixture to rejected.
     #[test]
     fn verify_step_schema_grouped_or_arm_alternatives_are_individually_exercised() {
         let nt = |s: &str, p: &str, o: &str| nt_triple(&ex_tb(s, p, o));
-        let fill = || {
+        let check = |rule: Owl2RlRuleId,
+                     accepted: Vec<String>,
+                     accepted_concl: String,
+                     rejected: Vec<(Vec<String>, String, &str)>| {
+            let step = DerivationStep {
+                rule,
+                premises: accepted,
+                conclusion: accepted_concl,
+            };
+            assert!(
+                verify_step_schema(&step),
+                "{rule:?} fixture must be accepted"
+            );
+            for (premises, conclusion, label) in rejected {
+                let bad = DerivationStep {
+                    rule,
+                    premises,
+                    conclusion,
+                };
+                assert!(
+                    !verify_step_schema(&bad),
+                    "{rule:?} neutered alternative {label} must reject"
+                );
+            }
+        };
+        let bind = |suffix: &str| {
             nt(
-                "http://ex.org/fill",
-                "http://ex.org/fillp",
-                "http://ex.org/fill",
+                "http://ex.org/x",
+                &format!("http://ex.org/bindp{suffix}"),
+                "http://ex.org/y",
             )
         };
         let other = "http://ex.org/other";
-        // The shared arm accepts when: has_pred(pred) OR has_pred(OWL_EQUIV_PROP)
-        // OR has_pred(RDFS_SUBCLASS_OF) OR has_pred(OWL_EQUIV_CLASS).
-        // For each alternative, build an accepted step that relies on ONLY that
-        // alternative, then break that alternative and assert rejection.
+
+        // Group 1: PrpEqp | CaxSco | CaxEqc. Alternatives:
+        // has_pred(pred) OR OWL_EQUIV_PROP OR RDFS_SUBCLASS_OF OR OWL_EQUIV_CLASS.
         for rule in [
             Owl2RlRuleId::PrpEqp,
             Owl2RlRuleId::CaxSco,
             Owl2RlRuleId::CaxEqc,
         ] {
-            // alt 1: conclusion predicate matches a premise predicate
-            let step_pred = DerivationStep {
+            let concl = nt("http://ex.org/x", other, "http://ex.org/y");
+            let alt_pred = vec![nt("http://ex.org/x", other, "http://ex.org/y"), bind("a")];
+            let bad_pred = vec![bind("b"), bind("a")];
+            check(
                 rule,
-                premises: vec![nt("http://ex.org/x", other, "http://ex.org/y"), fill()],
-                conclusion: nt("http://ex.org/x", other, "http://ex.org/y"),
-            };
-            assert!(verify_step_schema(&step_pred), "{rule:?} alt pred");
-            let mut broken = step_pred.clone();
-            broken.premises[0] = fill();
-            assert!(
-                !verify_step_schema(&broken),
-                "{rule:?} alt pred neutered must reject"
+                alt_pred,
+                concl.clone(),
+                vec![(bad_pred, concl.clone(), "pred")],
             );
 
-            // alt 2: OWL_EQUIV_PROP premise (bound to conclusion subject)
-            let step_eqp = DerivationStep {
-                rule,
-                premises: vec![
-                    nt("http://ex.org/x", OWL_EQUIV_PROP, "http://ex.org/b"),
-                    fill(),
-                ],
-                conclusion: nt("http://ex.org/x", other, "http://ex.org/y"),
-            };
-            assert!(verify_step_schema(&step_eqp), "{rule:?} alt equivProp");
-            let mut broken = step_eqp.clone();
-            broken.premises[0] = fill();
-            assert!(
-                !verify_step_schema(&broken),
-                "{rule:?} alt equivProp neutered must reject"
-            );
+            for (vocab, label) in [
+                (OWL_EQUIV_PROP, "equivProp"),
+                (RDFS_SUBCLASS_OF, "subClassOf"),
+                (OWL_EQUIV_CLASS, "equivClass"),
+            ] {
+                let accepted = vec![nt("http://ex.org/x", vocab, "http://ex.org/b"), bind("c")];
+                let broken = vec![
+                    nt(
+                        "http://ex.org/x",
+                        "http://ex.org/neutralp",
+                        "http://ex.org/b",
+                    ),
+                    bind("c"),
+                ];
+                check(
+                    rule,
+                    accepted,
+                    concl.clone(),
+                    vec![(broken, concl.clone(), label)],
+                );
+            }
+        }
 
-            // alt 3: RDFS_SUBCLASS_OF premise (bound to conclusion subject)
-            let step_sco = DerivationStep {
-                rule,
-                premises: vec![
-                    nt("http://ex.org/x", RDFS_SUBCLASS_OF, "http://ex.org/b"),
-                    fill(),
-                ],
-                conclusion: nt("http://ex.org/x", other, "http://ex.org/y"),
-            };
-            assert!(verify_step_schema(&step_sco), "{rule:?} alt subClassOf");
-            let mut broken = step_sco.clone();
-            broken.premises[0] = fill();
-            assert!(
-                !verify_step_schema(&broken),
-                "{rule:?} alt subClassOf neutered must reject"
-            );
+        // Group 2: RdfsScoTrans | ScmSpo. Alternatives:
+        // conclusion predicate RDFS_SUBPROP_OF OR RDFS_SUBCLASS_OF.
+        for rule in [Owl2RlRuleId::RdfsScoTrans, Owl2RlRuleId::ScmSpo] {
+            for pred in [RDFS_SUBPROP_OF, RDFS_SUBCLASS_OF] {
+                let accepted = vec![
+                    nt("http://ex.org/a", pred, "http://ex.org/b"),
+                    nt("http://ex.org/b", pred, "http://ex.org/c"),
+                ];
+                let concl = nt("http://ex.org/a", pred, "http://ex.org/c");
+                let bad_concl = nt("http://ex.org/a", other, "http://ex.org/c");
+                check(
+                    rule,
+                    accepted.clone(),
+                    concl,
+                    vec![(accepted, bad_concl, "conclusion-pred")],
+                );
+            }
+        }
 
-            // alt 4: OWL_EQUIV_CLASS premise (bound to conclusion subject)
-            let step_eqc = DerivationStep {
+        // Group 3: EqSym | EqTrans. Alternative: conclusion predicate OWL_SAME_AS.
+        let same_ab = nt("http://ex.org/a", OWL_SAME_AS, "http://ex.org/b");
+        let same_bc = nt("http://ex.org/b", OWL_SAME_AS, "http://ex.org/c");
+        for (rule, premises, concl) in [
+            (
+                Owl2RlRuleId::EqSym,
+                vec![same_ab.clone()],
+                nt("http://ex.org/a", OWL_SAME_AS, "http://ex.org/b"),
+            ),
+            (
+                Owl2RlRuleId::EqTrans,
+                vec![same_ab.clone(), same_bc.clone()],
+                nt("http://ex.org/a", OWL_SAME_AS, "http://ex.org/c"),
+            ),
+        ] {
+            let bad_concl = nt("http://ex.org/a", other, "http://ex.org/c");
+            check(
                 rule,
-                premises: vec![
-                    nt("http://ex.org/x", OWL_EQUIV_CLASS, "http://ex.org/b"),
-                    fill(),
-                ],
-                conclusion: nt("http://ex.org/x", other, "http://ex.org/y"),
-            };
-            assert!(verify_step_schema(&step_eqc), "{rule:?} alt equivClass");
-            let mut broken = step_eqc.clone();
-            broken.premises[0] = fill();
-            assert!(
-                !verify_step_schema(&broken),
-                "{rule:?} alt equivClass neutered must reject"
+                premises.clone(),
+                concl,
+                vec![(premises, bad_concl, "sameAs-pred")],
             );
         }
+
+        // Group 4: EqRepS | EqRepP | EqRepO. Alternative: premise has OWL_SAME_AS.
+        let eq_premises = vec![
+            same_ab.clone(),
+            nt("http://ex.org/a", "http://ex.org/p", "http://ex.org/v"),
+        ];
+        let rep_concl = nt("http://ex.org/b", "http://ex.org/p", "http://ex.org/v");
+        let rep_bad = vec![
+            nt("http://ex.org/a", "http://ex.org/q", "http://ex.org/b"),
+            nt("http://ex.org/a", "http://ex.org/q2", "http://ex.org/v"),
+        ];
+        for rule in [
+            Owl2RlRuleId::EqRepS,
+            Owl2RlRuleId::EqRepP,
+            Owl2RlRuleId::EqRepO,
+        ] {
+            check(
+                rule,
+                eq_premises.clone(),
+                rep_concl.clone(),
+                vec![(rep_bad.clone(), rep_concl.clone(), "has-sameAs")],
+            );
+        }
+
+        // Group 5: ClsInt1 | ClsInt2. Conditions: conclusion RDF_TYPE AND
+        // premise OWL_INTERSECTION_OF.
+        let int_premises = vec![
+            nt("http://ex.org/C", OWL_INTERSECTION_OF, "http://ex.org/L"),
+            nt("http://ex.org/L", RDF_FIRST, "http://ex.org/A"),
+            nt("http://ex.org/L", RDF_REST, "http://ex.org/nil"),
+            nt("http://ex.org/x", "http://ex.org/fillp", "http://ex.org/A"),
+        ];
+        let int_concl = nt("http://ex.org/x", RDF_TYPE, "http://ex.org/C");
+        let mut int_no_vocab = int_premises.clone();
+        int_no_vocab[0] = nt("http://ex.org/C", "http://ex.org/q", "http://ex.org/L");
+        let int_bad_concl = nt("http://ex.org/x", other, "http://ex.org/C");
+        for rule in [Owl2RlRuleId::ClsInt1, Owl2RlRuleId::ClsInt2] {
+            check(
+                rule,
+                int_premises.clone(),
+                int_concl.clone(),
+                vec![
+                    (int_no_vocab.clone(), int_concl.clone(), "intersectionOf"),
+                    (int_premises.clone(), int_bad_concl.clone(), "rdf:type"),
+                ],
+            );
+        }
+
+        // Group 6: ScmEqp1 | ScmEqp2. Conditions: conclusion RDFS_SUBPROP_OF AND
+        // premise OWL_EQUIV_PROP.
+        let eqp_premise = vec![nt("http://ex.org/p1", OWL_EQUIV_PROP, "http://ex.org/p2")];
+        let eqp_concl = nt("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p2");
+        let eqp_no_vocab = vec![nt(
+            "http://ex.org/p1",
+            "http://ex.org/q",
+            "http://ex.org/p2",
+        )];
+        let eqp_bad_concl = nt("http://ex.org/p1", other, "http://ex.org/p2");
+        for rule in [Owl2RlRuleId::ScmEqp1, Owl2RlRuleId::ScmEqp2] {
+            check(
+                rule,
+                eqp_premise.clone(),
+                eqp_concl.clone(),
+                vec![
+                    (eqp_no_vocab.clone(), eqp_concl.clone(), "equivProp"),
+                    (eqp_premise.clone(), eqp_bad_concl.clone(), "subPropertyOf"),
+                ],
+            );
+        }
+
+        // Group 7: RdfsContainer. Alternatives: has_pred(conclusion predicate)
+        // OR a premise uses a container-membership IRI (rdf:_n).
+        let container_concl = nt("http://ex.org/x", "http://ex.org/cp", "http://ex.org/y");
+        let container_same_pred = vec![container_concl.clone()];
+        let container_bad_pred = vec![nt(
+            "http://ex.org/x",
+            "http://ex.org/otherp",
+            "http://ex.org/y",
+        )];
+        check(
+            Owl2RlRuleId::RdfsContainer,
+            container_same_pred,
+            container_concl.clone(),
+            vec![(
+                container_bad_pred.clone(),
+                container_concl.clone(),
+                "same-pred",
+            )],
+        );
+        let rdf_1 = "http://www.w3.org/1999/02/22-rdf-syntax-ns#_1";
+        let container_premise = vec![nt("http://ex.org/x", rdf_1, "http://ex.org/y")];
+        let container_not_membership = vec![nt(
+            "http://ex.org/x",
+            "http://ex.org/not_membership",
+            "http://ex.org/y",
+        )];
+        check(
+            Owl2RlRuleId::RdfsContainer,
+            container_premise,
+            container_concl.clone(),
+            vec![(
+                container_not_membership,
+                container_concl,
+                "container-membership-iri",
+            )],
+        );
     }
 
     #[test]
@@ -7785,18 +7824,18 @@ mod tests {
         // once the shared global budget charges driver rebuild/clone work,
         // eq-rep scans, and fixpoint rounds (#707 P1-2).
         let graph = AuditGraph::new_with_base(base.clone(), base.clone());
-        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
+        let existing: HashSet<oxrdf::Triple> = base.iter().cloned().collect();
         let mut first_pass_work = 0usize;
         same_as_post_pass(
             &graph,
             &existing,
             500_000,
-            &SAME_AS_WORK_POLICY,
+            &REASONING_LIMITS,
             &mut first_pass_work,
         )
         .expect("one sameAs pass over the fixture stays in budget");
         assert!(
-            0 < first_pass_work && first_pass_work <= SAME_AS_WORK_POLICY.max_work_ops,
+            0 < first_pass_work && first_pass_work <= REASONING_LIMITS.max_work_ops,
             "first pass work {first_pass_work}"
         );
         let err = ReasoningAdapter::new()
@@ -7807,8 +7846,8 @@ mod tests {
                 max_ops,
                 actual_ops,
             } => {
-                assert_eq!(max_ops, SAME_AS_WORK_POLICY.max_work_ops);
-                assert!(actual_ops > SAME_AS_WORK_POLICY.max_work_ops);
+                assert_eq!(max_ops, REASONING_LIMITS.max_work_ops);
+                assert!(actual_ops > REASONING_LIMITS.max_work_ops);
             }
             other => panic!("expected WorkBudgetExceeded, got {other:?}"),
         }
@@ -7839,9 +7878,9 @@ mod tests {
             .collect();
         let run = |base: &[oxrdf::Triple]| -> usize {
             let graph = AuditGraph::new_with_base(base.to_vec(), base.to_vec());
-            let existing: HashSet<String> = base.iter().map(nt_triple).collect();
+            let existing: HashSet<oxrdf::Triple> = base.iter().cloned().collect();
             let mut work = 0usize;
-            same_as_post_pass(&graph, &existing, 500_000, &SAME_AS_WORK_POLICY, &mut work)
+            same_as_post_pass(&graph, &existing, 500_000, &REASONING_LIMITS, &mut work)
                 .expect("small graph is in budget");
             work
         };
@@ -7862,22 +7901,22 @@ mod tests {
         // measured total leaves work exactly at the cap, one more fails at the
         // first over-budget charge. No assumed slack is involved.
         let graph = AuditGraph::new_with_base(duplicates.clone(), duplicates.clone());
-        let existing: HashSet<String> = duplicates.iter().map(nt_triple).collect();
-        let mut work = SAME_AS_WORK_POLICY.max_work_ops - duplicate_work;
-        same_as_post_pass(&graph, &existing, 500_000, &SAME_AS_WORK_POLICY, &mut work)
+        let existing: HashSet<oxrdf::Triple> = duplicates.iter().cloned().collect();
+        let mut work = REASONING_LIMITS.max_work_ops - duplicate_work;
+        same_as_post_pass(&graph, &existing, 500_000, &REASONING_LIMITS, &mut work)
             .expect("the exact measured work fits the budget");
-        assert_eq!(work, SAME_AS_WORK_POLICY.max_work_ops);
+        assert_eq!(work, REASONING_LIMITS.max_work_ops);
 
-        let mut work = SAME_AS_WORK_POLICY.max_work_ops - duplicate_work + 1;
-        let err = same_as_post_pass(&graph, &existing, 500_000, &SAME_AS_WORK_POLICY, &mut work)
+        let mut work = REASONING_LIMITS.max_work_ops - duplicate_work + 1;
+        let err = same_as_post_pass(&graph, &existing, 500_000, &REASONING_LIMITS, &mut work)
             .expect_err("dedup scan work must be charged and fail closed at budget");
         match err {
             ReasoningMaterializeError::WorkBudgetExceeded {
                 max_ops,
                 actual_ops,
             } => {
-                assert_eq!(max_ops, SAME_AS_WORK_POLICY.max_work_ops);
-                assert_eq!(actual_ops, SAME_AS_WORK_POLICY.max_work_ops + 1);
+                assert_eq!(max_ops, REASONING_LIMITS.max_work_ops);
+                assert_eq!(actual_ops, REASONING_LIMITS.max_work_ops + 1);
             }
             other => panic!("expected WorkBudgetExceeded, got {other:?}"),
         }
@@ -7909,18 +7948,18 @@ mod tests {
         let mut all = base.clone();
         all.extend(same);
         let graph = AuditGraph::new_with_base(all, base.clone());
-        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
+        let existing: HashSet<oxrdf::Triple> = base.iter().cloned().collect();
         let mut work = 0usize;
         let err =
-            equality_closure_post_pass(&graph, &existing, 500_000, &SAME_AS_WORK_POLICY, &mut work)
+            equality_closure_post_pass(&graph, &existing, 500_000, &REASONING_LIMITS, &mut work)
                 .expect_err("eq-rep-o heavy scans must exhaust the global budget");
         match err {
             ReasoningMaterializeError::WorkBudgetExceeded {
                 max_ops,
                 actual_ops,
             } => {
-                assert_eq!(max_ops, SAME_AS_WORK_POLICY.max_work_ops);
-                assert!(actual_ops > SAME_AS_WORK_POLICY.max_work_ops);
+                assert_eq!(max_ops, REASONING_LIMITS.max_work_ops);
+                assert!(actual_ops > REASONING_LIMITS.max_work_ops);
             }
             other => panic!("expected WorkBudgetExceeded, got {other:?}"),
         }
@@ -7941,9 +7980,9 @@ mod tests {
             ));
         }
         let graph = AuditGraph::new_with_base(base.clone(), base.clone());
-        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
+        let existing: HashSet<oxrdf::Triple> = base.iter().cloned().collect();
         let mut work = 0usize;
-        same_as_post_pass(&graph, &existing, 50_000, &SAME_AS_WORK_POLICY, &mut work)
+        same_as_post_pass(&graph, &existing, 50_000, &REASONING_LIMITS, &mut work)
             .expect("no sameAs rules apply to this graph");
         assert_eq!(work, 0, "post-pass itself does no sameAs work here");
         let err = ReasoningAdapter::new()
@@ -7954,8 +7993,8 @@ mod tests {
                 max_ops,
                 actual_ops,
             } => {
-                assert_eq!(max_ops, SAME_AS_WORK_POLICY.max_work_ops);
-                assert!(actual_ops > SAME_AS_WORK_POLICY.max_work_ops);
+                assert_eq!(max_ops, REASONING_LIMITS.max_work_ops);
+                assert!(actual_ops > REASONING_LIMITS.max_work_ops);
             }
             other => panic!("expected WorkBudgetExceeded, got {other:?}"),
         }
@@ -8914,6 +8953,593 @@ mod tests {
         assert!(
             elapsed.as_secs() < 10,
             "bounded work must terminate promptly, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn reasoning_limit_boundary_table_covers_each_default_cap_at_and_above() {
+        // #746 F0014: boundary table per ReasoningLimits cap at the actual
+        // default value and default+1.
+        let fp_group = |values: usize| {
+            let p = "http://ex.org/p";
+            let mut triples = vec![ex_tb(p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY)];
+            for i in 0..values {
+                triples.push(ex_tb(
+                    "http://ex.org/x",
+                    p,
+                    &format!("http://ex.org/v{i:04}"),
+                ));
+            }
+            let graph = AuditGraph::new_with_base(triples.clone(), triples.clone());
+            let existing: HashSet<oxrdf::Triple> = triples.into_iter().collect();
+            (graph, existing)
+        };
+
+        // max_group_values: 4096 at cap is processed, 4097 is skipped.
+        // Override only the global work budget: the default group cap still
+        // applies, and the tiny remaining output budget keeps the fixture small.
+        let group_policy = ReasoningLimits {
+            max_work_ops: usize::MAX,
+            ..REASONING_LIMITS
+        };
+        let (graph, existing) = fp_group(REASONING_LIMITS.max_group_values);
+        let mut work = 0usize;
+        let (out, truncated) = same_as_post_pass(&graph, &existing, 2, &group_policy, &mut work)
+            .expect("group at cap must be processed");
+        assert!(
+            truncated,
+            "remaining output budget truncates after first pair"
+        );
+        assert_eq!(out.len(), 2, "at-cap group must emit the in-budget prefix");
+        let (graph, existing) = fp_group(REASONING_LIMITS.max_group_values + 1);
+        let mut work = 0usize;
+        let (out, truncated) = same_as_post_pass(&graph, &existing, 2, &group_policy, &mut work)
+            .expect("group above cap is a truncation, not an error");
+        assert!(truncated, "over-cap group must flag truncation");
+        assert!(out.is_empty(), "over-cap group must be skipped: {out:?}");
+
+        // max_pairs_per_property: 65_536 pairs fit, 65_537 truncate. Use groups
+        // whose cumulative pair count is exactly the cap and cap+1.
+        let fp_groups = |group_sizes: &[usize]| {
+            let p = "http://ex.org/p";
+            let mut triples = vec![ex_tb(p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY)];
+            for (g, &size) in group_sizes.iter().enumerate() {
+                for i in 0..size {
+                    triples.push(ex_tb(
+                        &format!("http://ex.org/s{g}"),
+                        p,
+                        &format!("http://ex.org/g{g}v{i}"),
+                    ));
+                }
+            }
+            let graph = AuditGraph::new_with_base(triples.clone(), triples.clone());
+            let existing: HashSet<oxrdf::Triple> = triples.into_iter().collect();
+            (graph, existing)
+        };
+        let sizes = [362usize, 20, 3, 2, 2];
+        let pairs: usize = sizes.iter().map(|n| n * (n - 1) / 2).sum();
+        assert_eq!(pairs, REASONING_LIMITS.max_pairs_per_property);
+        let (graph, existing) = fp_groups(&sizes);
+        let mut work = 0usize;
+        let (out, truncated) =
+            same_as_post_pass(&graph, &existing, 500_000, &REASONING_LIMITS, &mut work)
+                .expect("pair count at cap is in budget");
+        assert!(!truncated, "pairs exactly at cap must not truncate");
+        assert_eq!(
+            out.len(),
+            2 * REASONING_LIMITS.max_pairs_per_property,
+            "at-cap property must emit every directed pair"
+        );
+        let mut sizes_over = sizes.to_vec();
+        sizes_over.push(2);
+        let (graph, existing) = fp_groups(&sizes_over);
+        let mut work = 0usize;
+        let (out, truncated) =
+            same_as_post_pass(&graph, &existing, 500_000, &REASONING_LIMITS, &mut work)
+                .expect("pair count above cap truncates, not errors");
+        assert!(truncated, "cap+1 pairs must truncate the property");
+        assert_eq!(
+            out.len(),
+            2 * REASONING_LIMITS.max_pairs_per_property,
+            "truncated property keeps the in-cap pairs"
+        );
+
+        // max_class_size: 256-member active class is processed, 257 is skipped.
+        let class_graph = |members: usize| {
+            let mut triples = Vec::new();
+            for i in 0..members - 1 {
+                triples.push(ex_tb(
+                    &format!("http://ex.org/m{i:03}"),
+                    OWL_SAME_AS,
+                    &format!("http://ex.org/m{:03}", i + 1),
+                ));
+            }
+            // Generated (non-base) reverse edge activates the class.
+            triples.push(ex_tb(
+                &format!("http://ex.org/m{:03}", members - 1),
+                OWL_SAME_AS,
+                "http://ex.org/m000",
+            ));
+            let base = triples[..members - 1].to_vec();
+            let graph = AuditGraph::new_with_base(triples.clone(), base);
+            let existing: HashSet<oxrdf::Triple> = triples.into_iter().collect();
+            (graph, existing)
+        };
+        let (graph, existing) = class_graph(REASONING_LIMITS.max_class_size);
+        let mut work = 0usize;
+        let (out, truncated) =
+            equality_closure_post_pass(&graph, &existing, 2, &REASONING_LIMITS, &mut work)
+                .expect("class at cap must be processed");
+        assert!(truncated, "remaining output budget truncates the class");
+        assert_eq!(out.len(), 2, "at-cap class emits the in-budget prefix");
+        let (graph, existing) = class_graph(REASONING_LIMITS.max_class_size + 1);
+        let mut work = 0usize;
+        let (out, truncated) =
+            equality_closure_post_pass(&graph, &existing, 2, &REASONING_LIMITS, &mut work)
+                .expect("class above cap is a truncation, not an error");
+        assert!(truncated, "over-cap class must flag truncation");
+        assert!(out.is_empty(), "over-cap class must be skipped: {out:?}");
+
+        // max_pairs_per_class: exactly 16_384 missing canonical pairs fit;
+        // 16_385 truncate. The 183-member class has C(183,2)=16_653 pairs;
+        // existing canonical pairs are chosen so the missing count is exact.
+        let class_with_missing = |missing: usize| {
+            let members = 183usize;
+            let mut triples = Vec::new();
+            for i in 0..members - 1 {
+                triples.push(ex_tb(
+                    &format!("http://ex.org/m{i:03}"),
+                    OWL_SAME_AS,
+                    &format!("http://ex.org/m{:03}", i + 1),
+                ));
+            }
+            triples.push(ex_tb(
+                &format!("http://ex.org/m{:03}", members - 1),
+                OWL_SAME_AS,
+                "http://ex.org/m000",
+            ));
+            let base = triples[..members - 1].to_vec();
+            let graph = AuditGraph::new_with_base(triples.clone(), base);
+            let mut existing: HashSet<oxrdf::Triple> = triples.into_iter().collect();
+            let total = members * (members - 1) / 2;
+            let present_canonical = (0..members - 1).count();
+            let mut to_add = total - present_canonical - missing;
+            'add: for i in 0..members {
+                for j in i + 1..members {
+                    let t = ex_tb(
+                        &format!("http://ex.org/m{i:03}"),
+                        OWL_SAME_AS,
+                        &format!("http://ex.org/m{j:03}"),
+                    );
+                    if !existing.contains(&t) {
+                        existing.insert(t);
+                        to_add -= 1;
+                        if to_add == 0 {
+                            break 'add;
+                        }
+                    }
+                }
+            }
+            assert_eq!(to_add, 0, "fixture must add exactly the planned pairs");
+            (graph, existing)
+        };
+        let (graph, existing) = class_with_missing(REASONING_LIMITS.max_pairs_per_class);
+        let mut work = 0usize;
+        let (out, truncated) =
+            equality_closure_post_pass(&graph, &existing, 500_000, &REASONING_LIMITS, &mut work)
+                .expect("pairs at class cap are in budget");
+        assert!(!truncated, "pairs exactly at class cap must not truncate");
+        let same_as = out
+            .iter()
+            .filter(|t| t.predicate.as_str() == OWL_SAME_AS)
+            .count();
+        assert_eq!(same_as, REASONING_LIMITS.max_pairs_per_class);
+        let (graph, existing) = class_with_missing(REASONING_LIMITS.max_pairs_per_class + 1);
+        let mut work = 0usize;
+        let (out, truncated) =
+            equality_closure_post_pass(&graph, &existing, 500_000, &REASONING_LIMITS, &mut work)
+                .expect("pairs above class cap truncate, not error");
+        assert!(truncated, "cap+1 class pairs must truncate");
+        let same_as = out
+            .iter()
+            .filter(|t| t.predicate.as_str() == OWL_SAME_AS)
+            .count();
+        assert_eq!(same_as, REASONING_LIMITS.max_pairs_per_class);
+
+        // max_work_ops: exact cap succeeds, one more fails with the real cap.
+        let mut work = 0usize;
+        WorkUnit::Scan
+            .charge(&REASONING_LIMITS, &mut work, REASONING_LIMITS.max_work_ops)
+            .expect("exactly max_work_ops must succeed");
+        let err = WorkUnit::Scan
+            .charge(&REASONING_LIMITS, &mut work, 1)
+            .expect_err("max_work_ops + 1 must fail closed");
+        match err {
+            ReasoningMaterializeError::WorkBudgetExceeded {
+                max_ops,
+                actual_ops,
+            } => {
+                assert_eq!(max_ops, REASONING_LIMITS.max_work_ops);
+                assert_eq!(actual_ops, REASONING_LIMITS.max_work_ops + 1);
+            }
+            other => panic!("expected WorkBudgetExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn already_present_triple_performs_no_nt_formatting() {
+        // #746 F0022: existing/out hits are checked structurally before any
+        // N-Triples formatting.
+        let triple = ex_tb("http://ex.org/a", OWL_SAME_AS, "http://ex.org/b");
+        let existing: HashSet<oxrdf::Triple> = [triple.clone()].into_iter().collect();
+        reset_nt_calls();
+        let mut out = CandidateOut::new();
+        assert!(push_bounded_candidate(
+            &mut out,
+            &existing,
+            triple.clone(),
+            10
+        ));
+        assert_eq!(nt_calls(), 0, "existing hit must not format N-Triples");
+        assert!(out.len() == 0);
+        let mut out = CandidateOut::new();
+        out.insert("preformatted".to_string(), triple.clone());
+        reset_nt_calls();
+        assert!(push_bounded_candidate(
+            &mut out,
+            &HashSet::new(),
+            triple.clone(),
+            10
+        ));
+        assert_eq!(nt_calls(), 0, "out hit must not format N-Triples");
+        assert_eq!(out.len(), 1);
+
+        // Equality closure: a fully closed class formats N-Triples only for the
+        // edge scan, never per skipped pair.
+        let members = [
+            "http://ex.org/m0",
+            "http://ex.org/m1",
+            "http://ex.org/m2",
+            "http://ex.org/m3",
+        ];
+        let mut triples = Vec::new();
+        for pair in members.windows(2) {
+            triples.push(ex_tb(pair[0], OWL_SAME_AS, pair[1]));
+        }
+        triples.push(ex_tb(members[3], OWL_SAME_AS, members[0]));
+        let base = triples[..3].to_vec();
+        let graph = AuditGraph::new_with_base(triples, base);
+        let mut existing: HashSet<oxrdf::Triple> = HashSet::new();
+        for i in 0..members.len() {
+            for j in i + 1..members.len() {
+                existing.insert(ex_tb(members[i], OWL_SAME_AS, members[j]));
+                existing.insert(ex_tb(members[j], OWL_SAME_AS, members[i]));
+            }
+        }
+        let edge_count = graph.triples_with_pred(OWL_SAME_AS).count();
+        reset_nt_calls();
+        let mut work = 0usize;
+        let (out, truncated) =
+            equality_closure_post_pass(&graph, &existing, 50_000, &REASONING_LIMITS, &mut work)
+                .expect("closed class is in budget");
+        assert!(!truncated);
+        assert!(out.is_empty(), "closed class must emit nothing: {out:?}");
+        assert_eq!(
+            nt_calls(),
+            edge_count,
+            "closed class must format only one NT string per scanned edge, not per skipped pair"
+        );
+    }
+
+    #[test]
+    fn every_work_unit_charges_the_single_shared_budget() {
+        // #746 F0056: every named unit charges one shared work counter.
+        assert_eq!(WorkUnit::ALL.len(), 8);
+        let limits = ReasoningLimits {
+            max_work_ops: 5,
+            ..REASONING_LIMITS
+        };
+        for unit in WorkUnit::ALL {
+            let mut work = 0usize;
+            unit.charge(&limits, &mut work, 5)
+                .expect("charge exactly at cap");
+            assert_eq!(work, 5, "{unit:?}");
+            let err = unit
+                .charge(&limits, &mut work, 1)
+                .expect_err("one over cap must fail");
+            match err {
+                ReasoningMaterializeError::WorkBudgetExceeded {
+                    max_ops,
+                    actual_ops,
+                } => {
+                    assert_eq!(max_ops, 5);
+                    assert_eq!(actual_ops, 6);
+                }
+                other => panic!("expected WorkBudgetExceeded, got {other:?}"),
+            }
+        }
+        let mut work = 0usize;
+        WorkUnit::Scan.charge(&limits, &mut work, 2).unwrap();
+        WorkUnit::Pair.charge(&limits, &mut work, 2).unwrap();
+        let err = WorkUnit::Clone
+            .charge(&limits, &mut work, 2)
+            .expect_err("mixed units share the same counter");
+        match err {
+            ReasoningMaterializeError::WorkBudgetExceeded {
+                max_ops,
+                actual_ops,
+            } => {
+                assert_eq!(max_ops, 5);
+                assert_eq!(actual_ops, 6);
+            }
+            other => panic!("expected WorkBudgetExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn materialize_reads_every_reasoning_limits_field() {
+        // #746 F0033: every cap site reads the configured ReasoningLimits.
+        let adapter = ReasoningAdapter::new();
+        let fp_base = |values: &[&str]| {
+            let p = "http://ex.org/p";
+            let mut triples = vec![ex_tb(p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY)];
+            for value in values {
+                triples.push(ex_tb("http://ex.org/x", p, value));
+            }
+            triples
+        };
+        let base2 = fp_base(&["http://ex.org/a", "http://ex.org/b"]);
+        let base3 = fp_base(&["http://ex.org/a", "http://ex.org/b", "http://ex.org/c"]);
+        let default_out = adapter
+            .materialize_owl2_rl_with_proofs(&base3, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("default limits materialize");
+        assert!(!default_out.truncated);
+
+        // max_work_ops is read by the materialization driver.
+        let err = adapter
+            .materialize_owl2_rl_with_proofs_with_limits(
+                &base2,
+                "test/ns",
+                50_000,
+                ReasoningProfile::OwlRl,
+                ReasoningLimits {
+                    max_work_ops: 1,
+                    ..REASONING_LIMITS
+                },
+                None,
+            )
+            .expect_err("tiny work budget must fail closed");
+        match err {
+            ReasoningMaterializeError::WorkBudgetExceeded {
+                max_ops,
+                actual_ops,
+            } => {
+                assert_eq!(max_ops, 1);
+                assert!(actual_ops > 1);
+            }
+            other => panic!("expected WorkBudgetExceeded, got {other:?}"),
+        }
+
+        // The materializer threads the overridden policy into the post-pass:
+        // a small budget fails inside the post-pass reporting the overridden
+        // cap, not the default.
+        let err = adapter
+            .materialize_owl2_rl_with_proofs_with_limits(
+                &base2,
+                "test/ns",
+                50_000,
+                ReasoningProfile::OwlRl,
+                ReasoningLimits {
+                    max_work_ops: 5,
+                    ..REASONING_LIMITS
+                },
+                None,
+            )
+            .expect_err("post-pass must observe the overridden work cap");
+        match err {
+            ReasoningMaterializeError::WorkBudgetExceeded { max_ops, .. } => {
+                assert_eq!(max_ops, 5, "post-pass must use overridden max_work_ops");
+            }
+            other => panic!("expected WorkBudgetExceeded, got {other:?}"),
+        }
+
+        // max_group_values is read by same_as_post_pass.
+        let p = "http://ex.org/p";
+        let base3 = vec![
+            ex_tb(p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+            ex_tb("http://ex.org/x", p, "http://ex.org/a"),
+            ex_tb("http://ex.org/x", p, "http://ex.org/b"),
+            ex_tb("http://ex.org/x", p, "http://ex.org/c"),
+        ];
+        let graph = AuditGraph::new_with_base(base3.clone(), base3.clone());
+        let existing: HashSet<oxrdf::Triple> = base3.iter().cloned().collect();
+        let mut work = 0usize;
+        let policy = ReasoningLimits {
+            max_work_ops: usize::MAX,
+            max_group_values: 2,
+            ..REASONING_LIMITS
+        };
+        let (out, truncated) = same_as_post_pass(&graph, &existing, 50_000, &policy, &mut work)
+            .expect("group cap truncates, not errors");
+        assert!(truncated, "overridden group cap must be observed");
+        assert!(out.is_empty(), "over-cap group must be skipped: {out:?}");
+
+        // max_pairs_per_property is read by same_as_post_pass.
+        let mut work = 0usize;
+        let policy = ReasoningLimits {
+            max_work_ops: usize::MAX,
+            max_pairs_per_property: 1,
+            ..REASONING_LIMITS
+        };
+        let (out, truncated) = same_as_post_pass(&graph, &existing, 50_000, &policy, &mut work)
+            .expect("property pair cap truncates, not errors");
+        assert!(truncated, "overridden property pair cap must be observed");
+        assert_eq!(out.len(), 2, "one pair (two directions) fits cap 1");
+
+        // max_class_size is read by equality_closure_post_pass.
+        let active_graph = |members: usize| {
+            let mut triples = Vec::new();
+            for i in 0..members - 1 {
+                triples.push(ex_tb(
+                    &format!("http://ex.org/m{i:03}"),
+                    OWL_SAME_AS,
+                    &format!("http://ex.org/m{:03}", i + 1),
+                ));
+            }
+            triples.push(ex_tb(
+                &format!("http://ex.org/m{:03}", members - 1),
+                OWL_SAME_AS,
+                "http://ex.org/m000",
+            ));
+            let base = triples[..members - 1].to_vec();
+            let graph = AuditGraph::new_with_base(triples.clone(), base);
+            let existing: HashSet<oxrdf::Triple> = triples.into_iter().collect();
+            (graph, existing)
+        };
+        let (graph, existing) = active_graph(2);
+        let mut work = 0usize;
+        let policy = ReasoningLimits {
+            max_work_ops: usize::MAX,
+            max_class_size: 1,
+            ..REASONING_LIMITS
+        };
+        let (out, truncated) =
+            equality_closure_post_pass(&graph, &existing, 50_000, &policy, &mut work)
+                .expect("class size cap truncates, not errors");
+        assert!(truncated, "overridden class size cap must be observed");
+        assert!(out.is_empty(), "over-cap class must be skipped: {out:?}");
+
+        // max_pairs_per_class is read by equality_closure_post_pass.
+        let (graph, existing) = active_graph(4);
+        let mut work = 0usize;
+        let policy = ReasoningLimits {
+            max_work_ops: usize::MAX,
+            max_pairs_per_class: 1,
+            ..REASONING_LIMITS
+        };
+        let (out, truncated) =
+            equality_closure_post_pass(&graph, &existing, 50_000, &policy, &mut work)
+                .expect("class pair cap truncates, not errors");
+        assert!(truncated, "overridden class pair cap must be observed");
+        let same_as: Vec<_> = out
+            .iter()
+            .filter(|t| t.predicate.as_str() == OWL_SAME_AS)
+            .collect();
+        assert_eq!(same_as.len(), 1, "cap 1 keeps only the first missing pair");
+        assert!(same_as.contains(&&ex_tb(
+            "http://ex.org/m000",
+            OWL_SAME_AS,
+            "http://ex.org/m002"
+        )));
+        assert!(!out.contains(&ex_tb(
+            "http://ex.org/m000",
+            OWL_SAME_AS,
+            "http://ex.org/m003"
+        )));
+
+        // max_audit_work_per_inferred and min_audit_work size the audit budget.
+        let p = "http://ex.org/p";
+        let mut sym = vec![ex_tb(p, RDF_TYPE, OWL_SYMMETRIC)];
+        for i in 0..120 {
+            sym.push(ex_tb(
+                &format!("http://ex.org/s{i}"),
+                p,
+                &format!("http://ex.org/o{i}"),
+            ));
+        }
+        let default_audit = adapter
+            .materialize_owl2_rl_with_proofs(&sym, "test/ns", 32, ReasoningProfile::OwlRl)
+            .expect("default audit budget materializes truncated prefix");
+        assert!(default_audit.truncated);
+        assert!(
+            !default_audit.audit_work_budget_exhausted,
+            "default audit budget is large enough for the capped prefix"
+        );
+        let min_read = adapter
+            .materialize_owl2_rl_with_proofs_with_limits(
+                &sym,
+                "test/ns",
+                32,
+                ReasoningProfile::OwlRl,
+                ReasoningLimits {
+                    max_audit_work_per_inferred: 0,
+                    min_audit_work: 10,
+                    ..REASONING_LIMITS
+                },
+                None,
+            )
+            .expect("small audit budget returns truncated prefix");
+        assert!(min_read.audit_work_budget_exhausted, "min_audit_work read");
+        let per_read = adapter
+            .materialize_owl2_rl_with_proofs_with_limits(
+                &sym,
+                "test/ns",
+                32,
+                ReasoningProfile::OwlRl,
+                ReasoningLimits {
+                    max_audit_work_per_inferred: 0,
+                    min_audit_work: 0,
+                    ..REASONING_LIMITS
+                },
+                None,
+            )
+            .expect("zero audit budget returns empty truncated prefix");
+        assert!(
+            per_read.audit_work_budget_exhausted,
+            "max_audit_work_per_inferred read"
+        );
+    }
+
+    #[test]
+    fn owl2rl_rule_table_matches_canonical_source_and_mutation_fails() {
+        // #746 F0426: src/schemas/owl2rl-rules.v1.json is the single source;
+        // the generated Rust table must match it exactly.
+        let source: serde_json::Value =
+            serde_json::from_str(include_str!("../schemas/owl2rl-rules.v1.json"))
+                .expect("canonical rule table JSON parses");
+        let rows: Vec<(u8, String, String, usize)> = source["rules"]
+            .as_array()
+            .expect("rules array")
+            .iter()
+            .map(|r| {
+                (
+                    r["tag"].as_u64().expect("tag") as u8,
+                    r["variant"].as_str().expect("variant").to_string(),
+                    r["name"].as_str().expect("name").to_string(),
+                    r["minPremises"].as_u64().expect("minPremises") as usize,
+                )
+            })
+            .collect();
+        let actual: Vec<(u8, String, String, usize)> = Owl2RlRuleId::ALL
+            .iter()
+            .map(|rule| {
+                (
+                    rule.to_kernel_tag(),
+                    format!("{rule:?}"),
+                    rule.as_str().to_string(),
+                    rule.min_premise_count(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual, rows,
+            "generated Owl2RlRuleId table drifted from source"
+        );
+        for rule in Owl2RlRuleId::ALL {
+            assert_eq!(
+                Owl2RlRuleId::from_kernel_tag(rule.to_kernel_tag()),
+                Some(rule)
+            );
+        }
+        // Mutation sensitivity: changing one source entry must break parity.
+        let mut mutated = rows.clone();
+        mutated[0].2.push_str("-mutated");
+        assert_ne!(actual, mutated, "mutated table entry must fail comparison");
+        let mut mutated = rows.clone();
+        mutated[3].3 += 1;
+        assert_ne!(
+            actual, mutated,
+            "mutated premise count must fail comparison"
         );
     }
 }
