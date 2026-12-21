@@ -1840,9 +1840,13 @@ pub fn stage_task_transition_at(
 
     // The action clock is seconds since the epoch, but every other task writer
     // stores RFC 3339 strings, and claim liveness reads only the string form:
-    // a numeric stamp here makes a fresh claim read stale (#825). An
-    // out-of-range clock keeps the wall-clock stamps the machine wrote.
-    let at = chrono::DateTime::from_timestamp(now_ts, 0)
+    // a numeric stamp here makes a fresh claim read stale (#825). It also
+    // advances ahead of wall time when actions run faster than one per second,
+    // and a future stamp would extend a legacy claim's lease (#894 P2), so the
+    // stamp never runs ahead of wall time. An out-of-range clock keeps the
+    // wall-clock stamps the machine wrote.
+    let wall = chrono::Utc::now().timestamp();
+    let at = chrono::DateTime::from_timestamp(now_ts.min(wall), 0)
         .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     if let (Some(at), Some(task_obj)) = (
         at,
@@ -27815,6 +27819,73 @@ exit 0
             live(task),
             crate::formal_kernel::KernelClaimState::Live,
             "fresh claim stays live after the note: {task}"
+        );
+    }
+
+    /// #894 P2: the action clock can run ahead of wall time when actions apply
+    /// faster than one per second. The task stamp must never be in the future,
+    /// or a legacy claim's age reads as zero and its lease stretches by the
+    /// skew.
+    #[test]
+    fn an_action_note_never_stamps_updated_at_ahead_of_wall_time() {
+        let wall = chrono::Utc::now().timestamp();
+        let at = |ts: i64| {
+            chrono::DateTime::from_timestamp(ts, 0)
+                .expect("timestamp in range")
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        let payload = MemoryPayload {
+            content: "the work".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "task": {
+                "status": "in_progress",
+                "assignee": "agent-a",
+                "session_id": "ses_a",
+                "created_at": at(wall - 30 * 24 * 60 * 60),
+                "updated_at": at(wall - 60),
+                "history": [],
+            }}),
+        };
+        let by = TransitionBy {
+            actor: "op",
+            session: "ses_a",
+            caller_session: None,
+        };
+        let (_, _, staged) = stage_task_transition_at(
+            "ns-x7q2",
+            &payload,
+            "in_progress",
+            "a note",
+            &by,
+            wall + 3600,
+        )
+        .expect("note");
+        let task = &staged.metadata["task"];
+        let updated = task["updated_at"]
+            .as_str()
+            .expect("updated_at is an RFC 3339 string");
+        let parsed = chrono::DateTime::parse_from_rfc3339(updated)
+            .expect("updated_at parses")
+            .timestamp();
+        assert!(
+            parsed <= chrono::Utc::now().timestamp() + 2,
+            "updated_at must not be ahead of wall time: {updated}"
+        );
+        let last_at = task["history"]
+            .as_array()
+            .and_then(|h| h.last())
+            .and_then(|e| e["at"].as_str())
+            .expect("the history entry carries at");
+        let parsed_last = chrono::DateTime::parse_from_rfc3339(last_at)
+            .expect("history at parses")
+            .timestamp();
+        assert!(
+            parsed_last <= chrono::Utc::now().timestamp() + 2,
+            "history at must not be ahead of wall time: {last_at}"
         );
     }
 
