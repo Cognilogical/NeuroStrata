@@ -10977,6 +10977,8 @@ pub async fn handle_task_complete(
     let namespace = crate::server::resolve_namespace(&store, namespace_arg).await;
     check_namespace(&namespace)?;
     crate::domain::validate_id_for_namespace(&id, &namespace).map_err(|e| e.to_string())?;
+    let principal =
+        crate::server::resolve_request_principal(args.get("principal").and_then(|v| v.as_str()));
 
     let reason = arg_str(&args, "reason")
         .or_else(|| arg_str(&args, "close_reason"))
@@ -11268,7 +11270,22 @@ pub async fn handle_task_complete(
             let (effective_link_id, existing_vector, mut payload) =
                 match crate::server::lookup_effective_row(store.as_ref(), &namespace, link_id).await
                 {
-                    Ok(Some((effective, vector, payload))) => (effective, vector, payload),
+                    Ok(Some((effective, vector, payload))) => {
+                        // Linking is a read-then-modify: a caller who cannot
+                        // read the row gets the same answer a missing row does,
+                        // before any provenance or retirement check can leak it.
+                        if !crate::rebac::can_read_memory(
+                            &principal,
+                            &payload.user_id,
+                            &payload.metadata,
+                        ) {
+                            return Err(format!(
+                                "ERROR: no memory with id '{}' in namespace '{}' to link.",
+                                link_id, namespace
+                            ));
+                        }
+                        (effective, vector, payload)
+                    }
                     Ok(None) => {
                         return Err(format!(
                             "ERROR: no memory with id '{}' in namespace '{}' to link.",
@@ -11573,6 +11590,16 @@ pub async fn handle_task_complete(
                     // hard-blocks and names the superseded_by successor so the caller
                     // can deliberately relink to the active row they asked for.
                     if gate::is_retired(&ec.payload.metadata, now_ts) {
+                        continue;
+                    }
+                    // A row the caller cannot read must neither be linked nor
+                    // named by the BlockedExact error: skip it exactly as if it
+                    // did not exist, so the caller writes a fresh lesson.
+                    if !crate::rebac::can_read_memory(
+                        &principal,
+                        &ec.payload.user_id,
+                        &ec.payload.metadata,
+                    ) {
                         continue;
                     }
                     // Reuse only a candidate whose canonical identity matches;
@@ -34069,6 +34096,97 @@ exit 0
             kept.metadata["access_count"],
             json!(3),
             "everything else is untouched"
+        );
+    }
+
+    /// A link target the caller may not read is refused in exactly the words
+    /// a missing id gets, and the target is left untouched: its existence,
+    /// content and lineage must not leak through an error or a stamp.
+    #[tokio::test]
+    async fn path_2_link_memory_id_refuses_a_row_the_caller_may_not_read() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let hidden = put_decision(
+            &store,
+            "fact",
+            "the hidden lesson",
+            json!({ "visible_to": ["owner-team"] }),
+        )
+        .await;
+
+        let err = crate::server::with_authenticated_principal(
+            "stranger",
+            handle_task_complete(
+                json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                        "link_memory_id": hidden }),
+                emb(),
+                store.clone(),
+                None,
+                quiet_bus(),
+            ),
+        )
+        .await
+        .expect_err("a link to a row the caller cannot read is refused");
+        assert_eq!(
+            err,
+            format!(
+                "ERROR: no memory with id '{}' in namespace 'MyProj' to link.",
+                hidden
+            ),
+            "the refusal must be the missing-row sentence"
+        );
+        let (_, kept) = store.get("MyProj", &hidden).await.unwrap().unwrap();
+        assert!(
+            kept.metadata.get("extracted_from").is_none(),
+            "a refused link must not stamp the hidden row: {:?}",
+            kept.metadata
+        );
+    }
+
+    /// The exact-content dedup path treats a row the caller may not read as
+    /// absent: no BlockedExact error naming it, no reuse of it -- a fresh
+    /// lesson is written instead.
+    #[tokio::test]
+    async fn completing_with_content_matching_a_hidden_row_writes_a_fresh_lesson() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let hidden = put_decision(
+            &store,
+            "fact",
+            "the lesson of this work",
+            json!({ "visible_to": ["owner-team"] }),
+        )
+        .await;
+
+        let parsed = crate::server::with_authenticated_principal(
+            "stranger",
+            complete_with_lesson(&store, &id),
+        )
+        .await;
+        let extracted = parsed["extracted_memory_ids"].as_array().unwrap();
+        assert_eq!(extracted.len(), 1, "{parsed}");
+        assert_ne!(
+            extracted[0].as_str(),
+            Some(hidden.as_str()),
+            "the hidden row must not be reused"
+        );
+
+        let (_, kept) = store.get("MyProj", &hidden).await.unwrap().unwrap();
+        assert!(
+            kept.metadata.get("extracted_from").is_none(),
+            "the hidden row is untouched: {:?}",
+            kept.metadata
+        );
+        let facts = store.list("MyProj", None, Some("fact")).await.unwrap();
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|m| m.payload.content == "the lesson of this work")
+                .count(),
+            2,
+            "the hidden row stays and the lesson is written fresh"
         );
     }
 

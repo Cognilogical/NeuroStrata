@@ -7856,6 +7856,56 @@ mod tests {
         );
     }
 
+    /// The CLI archive path has no request scope, so it must run as the
+    /// trusted local principal the config names -- otherwise a visible_to row
+    /// its principal may write is refused as `anonymous`. Strict ReBAC still
+    /// wins: it forces `anonymous`, and the same row is then refused.
+    #[tokio::test]
+    async fn cli_archive_runs_as_the_configured_principal_and_strict_rebac_still_denies() {
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        for id in ["row-1", "row-2"] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1, 0.2, 0.3, 0.4],
+                    crate::traits::MemoryPayload {
+                        content: format!("restricted row {id}"),
+                        user_id: "owner-user".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({
+                            "visible_to": [{ "principal": "alice", "role": "editor" }]
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let outcome = archive_from_cli("probe", "row-1", store.clone()).await;
+        assert!(
+            outcome.is_archived(),
+            "the configured principal may archive its own visible_to row: {outcome:?}"
+        );
+
+        let _strict_mode = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+        let outcome = archive_from_cli("probe", "row-2", store.clone()).await;
+        assert_eq!(
+            outcome.to_string(),
+            "No memory with id row-2 in namespace probe.",
+            "strict REBAC forces anonymous, which may not write the row"
+        );
+    }
+
     /// The SynapticMesh surface parses under its brand and its alias, and
     /// `init` carries every field the spec's onboarding needs. A rename that
     /// silently drops the alias orphans teammate docs the same way a tool
@@ -12788,6 +12838,28 @@ where
     serve().await
 }
 
+/// Archives through the same handler the tool surface calls, as the trusted
+/// local principal: the CLI has no request scope of its own, and an unscoped
+/// handler would resolve `anonymous` and refuse rows the configured principal
+/// may write. Strict ReBAC still wins -- `current_authenticated_principal`
+/// answers `anonymous` there, so the handler keeps failing closed.
+async fn archive_from_cli(
+    namespace: &str,
+    id: &str,
+    vector_store: Arc<dyn VectorStore>,
+) -> crate::handlers::archive_memory::ArchiveOutcome {
+    // A CLI archive only runs with no daemon (a running one holds the
+    // database), so this bus has no subscribers and the pulse is counted by
+    // nobody. The write is what was asked for.
+    let bus = Arc::new(crate::events::ThalamicBus::new(daemon::BUS_CAPACITY));
+    let arguments = serde_json::json!({ "namespace": namespace, "id": id });
+    crate::server::with_authenticated_principal(
+        &crate::rebac::current_authenticated_principal(),
+        crate::handlers::archive_memory::archive_memory(arguments, vector_store, bus),
+    )
+    .await
+}
+
 async fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cli = Cli::parse();
@@ -15560,19 +15632,11 @@ async fn run() -> anyhow::Result<()> {
                             .await?;
                         // The same handler `neurostrata_archive_memory` calls,
                         // so the CLI and the tool cannot disagree about what
-                        // "archived" means. It needs a bus to announce the
-                        // tombstone on, and a CLI archive only runs with no
-                        // daemon (a running one holds the database, above) --
-                        // so this bus has no subscribers and the pulse is
-                        // counted by nobody. The write is what was asked for.
-                        let bus = Arc::new(crate::events::ThalamicBus::new(daemon::BUS_CAPACITY));
-                        let arguments = serde_json::json!({ "namespace": namespace, "id": id });
-                        let outcome = crate::handlers::archive_memory::archive_memory(
-                            arguments,
-                            vector_store.clone(),
-                            bus,
-                        )
-                        .await;
+                        // "archived" means -- and as the trusted local
+                        // principal, so the handler's access-list gate sees
+                        // the configured identity rather than `anonymous`.
+                        let outcome =
+                            archive_from_cli(&namespace, &id, vector_store.clone()).await;
                         // The exit code comes from the variant, not from
                         // reading the handler's sentence for a prefix: a
                         // refusal printed on stderr must not report success to
