@@ -146,5 +146,17 @@
     "bash scripts/test-verify-store-split.sh"
   ],
   "status": "frozen",
-  "authoritative_test_manifests": "captured in approved execution workflow (Task 4)"
+  "authoritative_test_manifests": {
+    "command": "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list",
+    "commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+    "exit_code": 0,
+    "test_count": 5181,
+    "manifest_sha256": "d9632276553f8f84edbf1873ac5b5215e6070decaec62a64349527a85f2fcea0",
+    "hash_rule": "Parse stdout lines ending in ': test', strip that suffix, sort names lexicographically, join with '\\n' plus trailing '\\n', and SHA-256 the UTF-8 bytes.",
+    "toolchain": {
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)",
+      "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05) (Homebrew)"
+    },
+    "captured": "2026-12-20"
+  }
 }

@@ -17,6 +17,158 @@ BASELINE_ARTIFACT = (
     REPO_ROOT
     / "docs/superpowers/plans/2026-12-20-ladybug-module-split-baseline.json"
 )
+EVAL_CONTRACT_ARTIFACT = (
+    REPO_ROOT
+    / "docs/superpowers/plans/2026-12-20-ladybug-eval-contract.json"
+)
+AUTHORITATIVE_TEST_LIST_COMMAND = (
+    "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
+)
+AUTHORITATIVE_TEST_HASH_RULE = (
+    "Parse stdout lines ending in ': test', strip that suffix, sort names "
+    "lexicographically, join with '\\n' plus trailing '\\n', and SHA-256 "
+    "the UTF-8 bytes."
+)
+EXPECTED_AUTHORITATIVE_TEST_MANIFEST = {
+    "command": AUTHORITATIVE_TEST_LIST_COMMAND,
+    "commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+    "exit_code": 0,
+    "test_count": 5181,
+    "manifest_sha256": (
+        "d9632276553f8f84edbf1873ac5b5215e6070decaec62a64349527a85f2fcea0"
+    ),
+    "hash_rule": AUTHORITATIVE_TEST_HASH_RULE,
+    "toolchain": {
+        "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05) (Homebrew)",
+        "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)",
+    },
+    "captured": "2026-12-20",
+}
+EXPECTED_AFFECTED_EVAL_SUITES = [
+    "backup-no-open",
+    "checkpoint-latch",
+    "generation-retention",
+    "hygiene-repair",
+    "ingest-correctness",
+    "ingest-hardening",
+    "lexical-generation",
+    "lexical-visibility",
+    "metadata-owner",
+    "namespace-id-validation",
+    "paths-main-hygiene",
+    "recall-census-boundary",
+    "recovery-provenance",
+    "store-open-migration",
+    "store-size-cap",
+    "store-write-turn",
+    "wal-zero-record",
+]
+EXPECTED_EVAL_CONTRACT = {
+    "schema_version": 1,
+    "issue": 858,
+    "milestone": "M0: Spec, baseline, and red-first guardrails",
+    "baseline_commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+    "spec": "docs/superpowers/specs/2026-12-20-ladybug-module-split-design.md",
+    "baseline_artifact": (
+        "docs/superpowers/plans/2026-12-20-ladybug-module-split-baseline.json"
+    ),
+    "status": "frozen_for_m0_review",
+    "layout": {
+        "root_max_lines": 500,
+        "module_max_lines": 2000,
+        "exceptions": {"src/store/ladybug/vector_store.rs": 4985},
+        "forbidden": ["include!", "src/store/ladybug/mod.rs"],
+    },
+    "code_acceptance": {
+        "item_manifest_coverage_percent_min": 100,
+        "unapproved_item_hash_deltas_max": 0,
+        "unapproved_visibility_deltas_max": 0,
+        "unapproved_test_path_changes_max": 0,
+        "ignored_test_count_max": 0,
+        "source_guard_mutation_catch_percent_min": 100,
+        "guard_negative_controls_pass_percent_min": 100,
+        "affected_eval_suite_failures_max": 0,
+        "format_diff_lines_max": 0,
+    },
+    "refactor_outcome": {
+        "root_file_lines": {"baseline": 77595, "target_max": 500},
+        "largest_file_lines": {
+            "baseline": 77595,
+            "target_max": 2000,
+            "exception": "src/store/ladybug/vector_store.rs",
+        },
+        "item_manifest_coverage_percent": {"target_min": 100},
+        "source_guard_mutation_catch_percent": {"target_min": 100},
+        "reviewability_changed_lines_per_slice": {
+            "baseline": "one 77,595-line file",
+            "target_max": 1500,
+            "measurement": (
+                "handwritten metadata and edits after verified mechanical "
+                "moves; raw diff also reported"
+            ),
+        },
+        "historical_merge_conflict_replay": {
+            "status": "declared_not_measured_until_after_slices",
+            "window_days": 30,
+        },
+        "context_burden": {"status": "unmeasured_no_claim"},
+        "compile_time": {
+            "claim": "no_improvement_claimed",
+            "mode": "report_only",
+        },
+    },
+    "anti_gaming": [
+        "Freeze baseline artifacts and source/item hashes from the clean base "
+        "commit; never regenerate them from a candidate branch.",
+        "Do not edit thresholds, expected test names, or frozen hashes after "
+        "measurement or after seeing results.",
+        "Include at least one failing negative control for every structural "
+        "guard and source guard.",
+        "Scan the module root plus all child module files under the declared "
+        "allowlist; reject unscanned or unlisted files.",
+        "Reject comment-only, empty, or zero-match results as passing "
+        "evidence.",
+        "Never use include! or a second src/store/ladybug/mod.rs to split or "
+        "duplicate the module.",
+        "Treat remediation-eval receipts from a dirty tree as invalid "
+        "evidence.",
+        "Report the code-acceptance verdict separately from the refactor-"
+        "outcome metrics.",
+        "Do not replace metrics post hoc or make claims for unmeasured "
+        "dimensions such as context burden or compile-time improvement.",
+    ],
+    "commands": {
+        "inventory": (
+            'python3 scripts/verify-store-split.py inventory --root . --out '
+            '"$TMPDIR/ladybug-module-split-inventory.json"'
+        ),
+        "verify": (
+            "python3 scripts/verify-store-split.py verify --base "
+            '"$TMPDIR/ladybug-module-split-baseline-inventory.json" --root .'
+        ),
+        "layout": (
+            "python3 scripts/verify-store-split.py layout --root . --enforce"
+        ),
+        "format": ["cargo fmt --all", "git diff --exit-code"],
+        "nextest_shard_template": (
+            "cargo nextest run --locked --bin neurostrata-mcp "
+            "--partition hash:<index>/<total>"
+        ),
+        "remediation_eval_template": (
+            "bash scripts/remediation-eval.sh --suite <suite> "
+            "--receipt <receipt-path>"
+        ),
+        "affected_eval_suites": EXPECTED_AFFECTED_EVAL_SUITES,
+        "capability_ledger": [
+            "node scripts/check-capability-ledger.mjs validate --root .",
+            "node --test scripts/test-capability-ledger.mjs",
+        ],
+        "guardrail_tests": [
+            "python3 scripts/test_verify_store_split.py",
+            "bash scripts/test-verify-store-split.sh",
+        ],
+    },
+}
 TESTS_REFS_RULE = (
     "Counts entries in every suite's tests array whose name starts with "
     "store::ladybug::; duplicates across suites are retained. tests_refs is "
@@ -104,6 +256,25 @@ def write_layout_config(root: Path, data: dict) -> Path:
 def keys(manifest_path: Path) -> set[str]:
     doc = json.loads(manifest_path.read_text(encoding="utf-8"))
     return {item["key"] for item in doc["items"]}
+
+
+def load_strict_json(path: Path):
+    def reject_duplicate_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key: {key}")
+            obj[key] = value
+        return obj
+
+    def reject_non_json_constant(value):
+        raise ValueError(f"non-JSON constant: {value}")
+
+    return json.loads(
+        path.read_text(encoding="utf-8"),
+        object_pairs_hook=reject_duplicate_keys,
+        parse_constant=reject_non_json_constant,
+    )
 
 
 class VerifierFixtureTests(unittest.TestCase):
@@ -765,8 +936,8 @@ class LayoutGuardTests(unittest.TestCase):
             [
                 {
                     "path": "src/store/ladybug.rs",
-                    "lines": 77595,
-                    "bytes": 3232918,
+                    "lines": 78242,
+                    "bytes": 3258319,
                 }
             ],
         )
@@ -1143,6 +1314,128 @@ const B: &[u8] = include_bytes!("b.bin");
             self.assertEqual(doc["counts"]["by_rule"][rule], 1)
 
 
+class EvalContractArtifactTests(unittest.TestCase):
+    def test_authoritative_test_manifest_metadata_is_frozen(self) -> None:
+        self.assertTrue(
+            BASELINE_ARTIFACT.is_file(),
+            f"missing baseline artifact: {BASELINE_ARTIFACT}",
+        )
+        baseline = load_strict_json(BASELINE_ARTIFACT)
+        metadata = baseline["authoritative_test_manifests"]
+        self.assertIsInstance(metadata, dict)
+        self.assertEqual(set(metadata), set(EXPECTED_AUTHORITATIVE_TEST_MANIFEST))
+        self.assertEqual(metadata, EXPECTED_AUTHORITATIVE_TEST_MANIFEST)
+        self.assertEqual(metadata["commit"], baseline["commit"])
+        self.assertEqual(
+            metadata["command"],
+            "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list",
+        )
+        self.assertIsInstance(metadata["exit_code"], int)
+        self.assertEqual(metadata["exit_code"], 0)
+        self.assertIsInstance(metadata["test_count"], int)
+        self.assertGreater(metadata["test_count"], 0)
+        self.assertRegex(metadata["manifest_sha256"], r"\A[0-9a-f]{64}\Z")
+        self.assertIn("sha-256", metadata["hash_rule"].lower())
+        self.assertEqual(set(metadata["toolchain"]), {"rustc", "cargo"})
+        for tool in ("rustc", "cargo"):
+            self.assertRegex(metadata["toolchain"][tool], rf"\A{tool} 1\.100\.1 ")
+        self.assertEqual(metadata["captured"], "2026-12-20")
+
+    def test_eval_contract_artifact_is_frozen(self) -> None:
+        self.assertTrue(
+            EVAL_CONTRACT_ARTIFACT.is_file(),
+            f"missing eval contract: {EVAL_CONTRACT_ARTIFACT}",
+        )
+        contract = load_strict_json(EVAL_CONTRACT_ARTIFACT)
+        self.assertIsInstance(contract, dict)
+        self.assertEqual(set(contract), set(EXPECTED_EVAL_CONTRACT))
+        for key in (
+            "schema_version",
+            "issue",
+            "milestone",
+            "baseline_commit",
+            "spec",
+            "baseline_artifact",
+            "status",
+        ):
+            self.assertEqual(contract[key], EXPECTED_EVAL_CONTRACT[key], key)
+        self.assertEqual(contract["layout"], EXPECTED_EVAL_CONTRACT["layout"])
+        self.assertEqual(
+            contract["code_acceptance"], EXPECTED_EVAL_CONTRACT["code_acceptance"]
+        )
+        self.assertEqual(
+            contract["refactor_outcome"], EXPECTED_EVAL_CONTRACT["refactor_outcome"]
+        )
+        self.assertEqual(contract["anti_gaming"], EXPECTED_EVAL_CONTRACT["anti_gaming"])
+        self.assertEqual(contract["commands"], EXPECTED_EVAL_CONTRACT["commands"])
+
+        self.assertIsInstance(contract["anti_gaming"], list)
+        self.assertEqual(len(contract["anti_gaming"]), 9)
+        for rule in contract["anti_gaming"]:
+            self.assertIsInstance(rule, str)
+            self.assertGreater(len(rule), 20)
+
+        for key in ("spec", "baseline_artifact"):
+            rel_path = contract[key]
+            self.assertIsInstance(rel_path, str)
+            self.assertFalse(rel_path.startswith("/"))
+            self.assertNotIn("..", Path(rel_path).parts)
+            self.assertTrue((REPO_ROOT / rel_path).is_file(), rel_path)
+        baseline = load_strict_json(REPO_ROOT / contract["baseline_artifact"])
+        self.assertEqual(contract["baseline_commit"], baseline["commit"])
+        self.assertEqual(contract["issue"], baseline["issue"])
+        self.assertEqual(contract["milestone"], baseline["milestone"])
+
+        eval_registry = json.loads(
+            (REPO_ROOT / "eval/registry.json").read_text(encoding="utf-8")
+        )
+        affected_suites = sorted(
+            name
+            for name, suite in eval_registry["suites"].items()
+            if "ladybug" in json.dumps(suite)
+        )
+        self.assertEqual(
+            contract["commands"]["affected_eval_suites"], affected_suites
+        )
+        self.assertIn("--root .", contract["commands"]["inventory"])
+        self.assertIn("verify --base", contract["commands"]["verify"])
+        self.assertIn("layout --root . --enforce", contract["commands"]["layout"])
+        self.assertEqual(
+            contract["commands"]["format"],
+            ["cargo fmt --all", "git diff --exit-code"],
+        )
+        self.assertEqual(
+            contract["commands"]["nextest_shard_template"],
+            "cargo nextest run --locked --bin neurostrata-mcp "
+            "--partition hash:<index>/<total>",
+        )
+        self.assertIn(
+            "scripts/remediation-eval.sh --suite <suite>",
+            contract["commands"]["remediation_eval_template"],
+        )
+        self.assertIn(
+            "node scripts/check-capability-ledger.mjs validate --root .",
+            contract["commands"]["capability_ledger"],
+        )
+        self.assertIn(
+            "node --test scripts/test-capability-ledger.mjs",
+            contract["commands"]["capability_ledger"],
+        )
+
+        outcome = contract["refactor_outcome"]
+        self.assertEqual(
+            outcome["historical_merge_conflict_replay"]["status"],
+            "declared_not_measured_until_after_slices",
+        )
+        self.assertEqual(
+            outcome["context_burden"]["status"], "unmeasured_no_claim"
+        )
+        self.assertEqual(
+            outcome["compile_time"],
+            {"claim": "no_improvement_claimed", "mode": "report_only"},
+        )
+
+
 class BaselineArtifactTests(unittest.TestCase):
     def test_baseline_artifact_matches_clean_tree(self) -> None:
         self.assertTrue(
@@ -1181,11 +1474,29 @@ class BaselineArtifactTests(unittest.TestCase):
         self.assertEqual(baseline["status"], "frozen")
         self.assertEqual(
             baseline["authoritative_test_manifests"],
-            "captured in approved execution workflow (Task 4)",
+            EXPECTED_AUTHORITATIVE_TEST_MANIFEST,
         )
 
-        source_path = REPO_ROOT / baseline["source_file"]
-        source_bytes = source_path.read_bytes()
+        def git_show_bytes(path: str) -> bytes:
+            result = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(REPO_ROOT),
+                    "show",
+                    f"{baseline['commit']}:{path}",
+                ],
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                result.returncode,
+                0,
+                result.stderr.decode("utf-8", errors="replace"),
+            )
+            return result.stdout
+
+        source_bytes = git_show_bytes(baseline["source_file"])
         source_text = source_bytes.decode("utf-8")
         lines = source_text.splitlines()
         self.assertEqual(
@@ -1381,8 +1692,10 @@ class BaselineArtifactTests(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "baseline-inventory.json"
-            result = inventory(REPO_ROOT, out)
+            clean_root = Path(tmp)
+            write(clean_root, baseline["source_file"], source_text)
+            out = clean_root / "baseline-inventory.json"
+            result = inventory(clean_root, out)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stderr, "")
             manifest = json.loads(out.read_text(encoding="utf-8"))
@@ -1480,7 +1793,7 @@ class BaselineArtifactTests(unittest.TestCase):
             guard_path = REPO_ROOT / guard["path"]
             self.assertTrue(guard_path.is_file(), guard["path"])
             if guard["kind"] == "source_guard_test":
-                guard_text = guard_path.read_text(encoding="utf-8")
+                guard_text = git_show_bytes(guard["path"]).decode("utf-8")
                 guard_tokens = rust_tokenize(guard_text)
                 expected_lines = {anchor["line"] for anchor in guard["anchors"]}
                 self.assertTrue(
@@ -1501,9 +1814,7 @@ class BaselineArtifactTests(unittest.TestCase):
                 anchor_line = lines[guard["line"] - 1]
                 self.assertEqual(anchor_line.strip(), guard["anchor"])
                 self.assertIn(guard["symbol"], anchor_line)
-        capabilities_text = (REPO_ROOT / "docs/capabilities.json").read_text(
-            encoding="utf-8"
-        )
+        capabilities_text = git_show_bytes("docs/capabilities.json").decode("utf-8")
         capabilities = json.loads(capabilities_text)
         capability_lines = capabilities_text.splitlines()
         capability_anchor = expected_guards[-1]
