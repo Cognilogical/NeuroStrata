@@ -1675,6 +1675,7 @@ LAYOUT_CHILD_DIR_REL = "src/store/ladybug"
 LAYOUT_RULES = (
     "empty_root",
     "include_macro",
+    "invalid_module_dir",
     "missing_root",
     "orphan_file",
     "oversize_module",
@@ -1822,6 +1823,13 @@ def _walk_ladybug_children(root: Path, violations: list[dict]) -> list[Path]:
         )
         return children
     if not stat.S_ISDIR(st.st_mode):
+        violations.append(
+            _layout_violation(
+                "invalid_module_dir",
+                LAYOUT_CHILD_DIR_REL,
+                f"module child path is not a directory: {LAYOUT_CHILD_DIR_REL}",
+            )
+        )
         return children
 
     def visit(dir_path: Path) -> None:

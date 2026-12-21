@@ -891,10 +891,182 @@ fn cfg_test_non_item_start(tokens: &[Tok], j: usize) -> bool {
     tok.kind == TokKind::Literal
 }
 
+fn collect_test_subtree_external_modules(
+    tokens: &[Tok],
+    start: usize,
+    end: usize,
+    prefix: &[String],
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut i = start;
+    while i < end {
+        if tokens_ident_is(tokens, i, "mod")
+            && matches!(tokens.get(i + 1), Some(tok) if tok.kind == TokKind::Ident)
+        {
+            let name = tokens[i + 1].text.clone();
+            if tokens_is(tokens, i + 2, ";") {
+                let mut parts = prefix.to_vec();
+                parts.push(name);
+                out.push(parts.join("/"));
+                i += 3;
+                continue;
+            }
+            if tokens_is(tokens, i + 2, "{") {
+                let close = matching_delim_end(tokens, i + 2, "{", "}")
+                    .ok_or_else(|| format!("unclosed inline mod at token {i}"))?;
+                if close > end {
+                    return Err(format!("inline mod at token {i} escapes its module range"));
+                }
+                let mut child_prefix = prefix.to_vec();
+                child_prefix.push(name);
+                collect_test_subtree_external_modules(
+                    tokens,
+                    i + 3,
+                    close - 1,
+                    &child_prefix,
+                    out,
+                )?;
+                i = close;
+                continue;
+            }
+        }
+        if tokens_is(tokens, i, "(") {
+            i = matching_delim_end(tokens, i, "(", ")")
+                .ok_or_else(|| format!("unclosed attributed #[cfg(test)] item at token {i}"))?;
+            continue;
+        }
+        if tokens_is(tokens, i, "[") {
+            i = matching_delim_end(tokens, i, "[", "]")
+                .ok_or_else(|| format!("unclosed attributed #[cfg(test)] item at token {i}"))?;
+            continue;
+        }
+        if tokens_is(tokens, i, "{") {
+            i = matching_delim_end(tokens, i, "{", "}")
+                .ok_or_else(|| format!("unclosed attributed #[cfg(test)] item at token {i}"))?;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn cfg_test_statement_start(tokens: &[Tok], j: usize) -> bool {
+    let Some(tok) = tokens.get(j) else {
+        return false;
+    };
+    if tok.kind != TokKind::Ident {
+        return false;
+    }
+    if matches!(
+        tok.text.as_str(),
+        "let"
+            | "if"
+            | "match"
+            | "for"
+            | "while"
+            | "loop"
+            | "return"
+            | "break"
+            | "continue"
+            | "move"
+    ) {
+        return true;
+    }
+    if matches!(
+        tokens.get(j + 1),
+        Some(next) if next.kind == TokKind::Punct && (next.text == "." || next.text == "(")
+    ) {
+        return true;
+    }
+    tokens_is(tokens, j + 1, ":") && tokens_is(tokens, j + 2, ":")
+}
+
+fn find_cfg_test_statement_end(
+    tokens: &[Tok],
+    start: usize,
+    end: usize,
+) -> Result<Option<usize>, String> {
+    if !cfg_test_statement_start(tokens, start) {
+        return Ok(None);
+    }
+    let first = tokens[start].text.as_str();
+    let control = matches!(first, "if" | "match" | "for" | "while" | "loop");
+    let unclosed = || format!("unclosed attributed #[cfg(test)] statement at token {start}");
+    let mut j = start;
+    while j < end {
+        let text = tokens[j].text.as_str();
+        if text == "(" {
+            j = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
+            continue;
+        }
+        if text == "[" {
+            j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
+            continue;
+        }
+        if text == "{" {
+            j = matching_delim_end(tokens, j, "{", "}").ok_or_else(unclosed)?;
+            if control {
+                if first == "if" {
+                    while tokens_ident_is(tokens, j, "else") {
+                        j += 1;
+                        if tokens_ident_is(tokens, j, "if") {
+                            j += 1;
+                            let mut found_block = false;
+                            while j < end {
+                                if tokens_is(tokens, j, "(") {
+                                    j = matching_delim_end(tokens, j, "(", ")")
+                                        .ok_or_else(unclosed)?;
+                                    continue;
+                                }
+                                if tokens_is(tokens, j, "[") {
+                                    j = matching_delim_end(tokens, j, "[", "]")
+                                        .ok_or_else(unclosed)?;
+                                    continue;
+                                }
+                                if tokens_is(tokens, j, "{") {
+                                    j = matching_delim_end(tokens, j, "{", "}")
+                                        .ok_or_else(unclosed)?;
+                                    found_block = true;
+                                    break;
+                                }
+                                if tokens_is(tokens, j, ";") || tokens_is(tokens, j, "}") {
+                                    return Ok(None);
+                                }
+                                j += 1;
+                            }
+                            if !found_block {
+                                return Ok(None);
+                            }
+                        } else if tokens_is(tokens, j, "{") {
+                            j = matching_delim_end(tokens, j, "{", "}").ok_or_else(unclosed)?;
+                            break;
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                }
+                if tokens_is(tokens, j, ";") {
+                    j += 1;
+                }
+                return Ok(Some(j));
+            }
+            continue;
+        }
+        if text == "}" || text == ")" || text == "]" {
+            return Err(unclosed());
+        }
+        if text == ";" {
+            return Ok(Some(j + 1));
+        }
+        j += 1;
+    }
+    Err(unclosed())
+}
+
 fn parse_cfg_test_item(
     tokens: &[Tok],
     attr_end: usize,
-) -> Result<Option<(usize, Option<String>)>, String> {
+) -> Result<Option<(usize, Vec<String>)>, String> {
     let mut j = attr_end;
     loop {
         if tokens_is(tokens, j, "#") && tokens_is(tokens, j + 1, "[") {
@@ -951,12 +1123,15 @@ fn parse_cfg_test_item(
     if tokens_is(tokens, j, "{") {
         let end = matching_delim_end(tokens, j, "{", "}")
             .ok_or_else(|| "unclosed #[cfg(test)] block item".to_string())?;
-        return Ok(Some((end, None)));
+        return Ok(Some((end, Vec::new())));
     }
     let keyword = match tokens.get(j) {
         Some(tok) if tok.kind == TokKind::Ident => tok.text.as_str(),
         _ => {
             if cfg_test_non_item_start(tokens, j) {
+                if let Some(end) = find_cfg_test_statement_end(tokens, j, tokens.len())? {
+                    return Ok(Some((end, Vec::new())));
+                }
                 return Ok(None);
             }
             return Err(format!(
@@ -967,8 +1142,7 @@ fn parse_cfg_test_item(
     };
     if matches!(
         keyword,
-        "if" | "else"
-            | "let"
+        "if" | "let"
             | "match"
             | "for"
             | "while"
@@ -977,12 +1151,14 @@ fn parse_cfg_test_item(
             | "break"
             | "continue"
             | "move"
-            | "in"
-            | "as"
-            | "where"
-            | "true"
-            | "false"
-            | "await"
+    ) {
+        let end = find_cfg_test_statement_end(tokens, j, tokens.len())?
+            .ok_or_else(|| format!("malformed #[cfg(test)] attributed statement at token {j}"))?;
+        return Ok(Some((end, Vec::new())));
+    }
+    if matches!(
+        keyword,
+        "else" | "in" | "as" | "where" | "true" | "false" | "await"
     ) {
         return Ok(None);
     }
@@ -996,12 +1172,15 @@ fn parse_cfg_test_item(
         };
         j += 1;
         if tokens_is(tokens, j, ";") {
-            return Ok(Some((j + 1, Some(name))));
+            return Ok(Some((j + 1, vec![name])));
         }
         if tokens_is(tokens, j, "{") {
-            let end = matching_delim_end(tokens, j, "{", "}")
+            let close = matching_delim_end(tokens, j, "{", "}")
                 .ok_or_else(|| "unclosed #[cfg(test)] mod item".to_string())?;
-            return Ok(Some((end, None)));
+            let mut nested = Vec::new();
+            let prefix = vec![name];
+            collect_test_subtree_external_modules(tokens, j + 1, close - 1, &prefix, &mut nested)?;
+            return Ok(Some((close, nested)));
         }
         return Err(format!("malformed #[cfg(test)] mod item at token {j}"));
     }
@@ -1009,12 +1188,12 @@ fn parse_cfg_test_item(
         "impl" | "fn" | "struct" | "enum" | "union" | "trait" | "macro_rules" => {
             let end = find_item_block_or_semi_end(tokens, j + 1)
                 .ok_or_else(|| format!("malformed #[cfg(test)] {keyword} item at token {j}"))?;
-            return Ok(Some((end, None)));
+            return Ok(Some((end, Vec::new())));
         }
         "const" | "static" | "type" | "use" | "extern" => {
             let end = find_item_semi_end(tokens, j + 1)
                 .ok_or_else(|| format!("malformed #[cfg(test)] {keyword} item at token {j}"))?;
-            return Ok(Some((end, None)));
+            return Ok(Some((end, Vec::new())));
         }
         "macro" => {
             return Err(format!(
@@ -1024,9 +1203,12 @@ fn parse_cfg_test_item(
         _ => {}
     }
     if let Some(end) = cfg_test_macro_invocation_end(tokens, j)? {
-        return Ok(Some((end, None)));
+        return Ok(Some((end, Vec::new())));
     }
     if cfg_test_non_item_start(tokens, j) {
+        if let Some(end) = find_cfg_test_statement_end(tokens, j, tokens.len())? {
+            return Ok(Some((end, Vec::new())));
+        }
         return Ok(None);
     }
     Err(format!(
@@ -1047,7 +1229,7 @@ fn strip_cfg_test_range(
         if tokens_is(tokens, i, "#") && tokens_is(tokens, i + 1, "[") {
             if let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, i)? {
                 if is_cfg_test {
-                    if let Some((item_end, external_module)) =
+                    if let Some((item_end, external_modules)) =
                         parse_cfg_test_item(tokens, attr_end)?
                     {
                         if item_end > end {
@@ -1055,7 +1237,7 @@ fn strip_cfg_test_range(
                                 "cfg(test) item at token {i} escapes its module range"
                             ));
                         }
-                        if let Some(name) = external_module {
+                        for name in external_modules {
                             let mut parts = module_path.clone();
                             parts.push(name);
                             external.push(parts.join("/"));
@@ -1467,6 +1649,10 @@ fn comment_only_or_test_only_lane_does_not_satisfy_contract() {
                 "path-qualified cfg(test) macro invocation",
                 format!("#[cfg(test)] std::thread_local! {{ static FAKE: () = r#\"{needle}\"#; }}"),
             ),
+            (
+                "cfg(test) attributed let",
+                format!("#[cfg(test)] let _ = r#\"{needle}\"#;"),
+            ),
         ];
         for (label, extra) in fixtures {
             let fixture = format!("{production}\n{extra}\n");
@@ -1587,6 +1773,68 @@ fn nested_external_cfg_test_module_does_not_supply_lane_evidence() {
     ];
     check_raw_distance_semantic_contract(&positive, traits)
         .expect("lane markers in a real nested production module must satisfy the contract");
+}
+
+#[test]
+fn cfg_test_inline_parent_subtree_is_excluded_by_recall_guard() {
+    let traits = valid_traits_source();
+    let cases = [
+        (
+            "test-inline-parent-fake",
+            "pub struct LadybugStore;\n#[cfg(test)]\nmod cfg_tests {\n    mod fake;\n}\n",
+            "ladybug/cfg_tests/fake.rs",
+        ),
+        (
+            "test-inline-parent-nested-fake",
+            "pub struct LadybugStore;\n#[cfg(test)]\nmod cfg_tests {\n    mod fake;\n}\n",
+            "ladybug/cfg_tests/fake/deeper.rs",
+        ),
+        (
+            "test-inline-parent-deep-inline",
+            "pub struct LadybugStore;\n#[cfg(test)]\nmod outer {\n    mod inner {\n        mod fake;\n    }\n}\n",
+            "ladybug/outer/inner/fake.rs",
+        ),
+    ];
+    for (label, root_source, child_rel) in cases {
+        let modules = [
+            ("ladybug.rs", root_source),
+            (child_rel, valid_lane_source()),
+        ];
+        let error = check_raw_distance_semantic_contract(&modules, traits).expect_err(
+            "lane evidence inside a test-only inline module child must not satisfy the contract",
+        );
+        assert!(
+            error.contains("exact-content dedup must match content by equality"),
+            "{label}: error should name equality: {error}"
+        );
+    }
+}
+
+#[test]
+fn attributed_cfg_test_let_statements_do_not_supply_recall_guard_evidence() {
+    let production_without_exact =
+        valid_lane_source().replace("AND m.content = '{}'", "AND m.content = 'other'");
+    let attributed_only = format!(
+        "{production_without_exact}\nfn holder() {{\n    #[cfg(test)]\n    let _ = \"AND m.content = '{{}}'\";\n}}\n"
+    );
+    let error = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", attributed_only.as_str())],
+        valid_traits_source(),
+    )
+    .expect_err("an attributed cfg(test) let statement must not supply lane evidence");
+    assert!(
+        error.contains("exact-content dedup must match content by equality"),
+        "error should name equality: {error}"
+    );
+
+    let production_statement = format!(
+        "{production_without_exact}\nfn holder() {{\n    #[cfg(not(test))]\n    let _ = \"AND m.content = '{{}}'\";\n}}\n"
+    );
+    check_raw_distance_semantic_contract(
+        &[("ladybug.rs", production_statement.as_str())],
+        valid_traits_source(),
+    )
+    .expect("a non-test attributed statement must stay production evidence");
 }
 
 #[test]
@@ -1711,6 +1959,10 @@ fn trait_contract_each_name_is_production_only() {
                 "cfg(test) macro invocation",
                 format!("#[cfg(test)] tokio::task_local! {{ static FAKE: () = {name}; }}"),
             ),
+            (
+                "cfg(test) attributed let",
+                format!("#[cfg(test)] let _ = {name};"),
+            ),
         ];
         for (label, extra) in fixtures {
             let fixture = format!("{production}\n{extra}\n");
@@ -1749,6 +2001,7 @@ fn comment_mentioning_forbidden_like_is_not_degradation() {
         "#[cfg(test)] const LIKE: &str = \"AND m.content LIKE '{}'\";".to_string(),
         "#[cfg(test)] mod tests { const LIKE: &str = \"AND m.content LIKE '{}'\"; }".to_string(),
         "#[cfg(test)] thread_local! { static LIKE: () = \"AND m.content LIKE '{}'\"; }".to_string(),
+        "#[cfg(test)] let _ = \"AND m.content LIKE '{}'\";".to_string(),
     ];
     for extra in non_production_like {
         let fixture = format!("{}\n{extra}\n", valid_lane_source());

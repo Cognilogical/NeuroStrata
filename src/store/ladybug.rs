@@ -42151,10 +42151,202 @@ eurostrata\src\daemon.rs",
             || byte.is_ascii_digit())
     }
 
+    fn collect_test_subtree_external_modules(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+        prefix: &[String],
+        out: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let mut i = start;
+        while i < end {
+            if let Some(lit_end) = rust_literal_end(bytes, i)? {
+                i = lit_end.min(end);
+                continue;
+            }
+            if inline_mod_keyword_at(bytes, i) {
+                let after_mod = skip_rust_ws(bytes, i + 3);
+                if let Some(name_end) = rust_ident_end(bytes, after_mod) {
+                    let name = String::from_utf8_lossy(&bytes[after_mod..name_end]).into_owned();
+                    let after_name = skip_rust_ws(bytes, name_end);
+                    if bytes.get(after_name) == Some(&b';') {
+                        let mut parts = prefix.to_vec();
+                        parts.push(name);
+                        out.push(parts.join("/"));
+                        i = after_name + 1;
+                        continue;
+                    }
+                    if bytes.get(after_name) == Some(&b'{') {
+                        let close = matching_delim_end(bytes, after_name, b'{', b'}')?
+                            .ok_or_else(|| format!("unclosed inline mod at byte {i}"))?;
+                        if close > end {
+                            return Err(format!("inline mod at byte {i} escapes its module range"));
+                        }
+                        let mut child_prefix = prefix.to_vec();
+                        child_prefix.push(name);
+                        collect_test_subtree_external_modules(
+                            bytes,
+                            after_name + 1,
+                            close - 1,
+                            &child_prefix,
+                            out,
+                        )?;
+                        i = close;
+                        continue;
+                    }
+                }
+            }
+            if bytes[i] == b'(' {
+                i = matching_delim_end(bytes, i, b'(', b')')?
+                    .ok_or_else(|| format!("unclosed attributed #[cfg(test)] item at byte {i}"))?;
+                continue;
+            }
+            if bytes[i] == b'[' {
+                i = matching_delim_end(bytes, i, b'[', b']')?
+                    .ok_or_else(|| format!("unclosed attributed #[cfg(test)] item at byte {i}"))?;
+                continue;
+            }
+            if bytes[i] == b'{' {
+                i = matching_delim_end(bytes, i, b'{', b'}')?
+                    .ok_or_else(|| format!("unclosed attributed #[cfg(test)] item at byte {i}"))?;
+                continue;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn cfg_test_statement_start(bytes: &[u8], j: usize) -> bool {
+        for keyword in [
+            b"let".as_slice(),
+            b"if",
+            b"match",
+            b"for",
+            b"while",
+            b"loop",
+            b"return",
+            b"break",
+            b"continue",
+            b"move",
+        ] {
+            if keyword_at(bytes, j, keyword) {
+                return true;
+            }
+        }
+        let Some(ident_end) = rust_ident_end(bytes, j) else {
+            return false;
+        };
+        let next = skip_rust_ws(bytes, ident_end);
+        match bytes.get(next) {
+            Some(&b'.') | Some(&b'(') => true,
+            Some(&b':') => {
+                let after = skip_rust_ws(bytes, next + 1);
+                bytes.get(after) == Some(&b':')
+            }
+            _ => false,
+        }
+    }
+
+    fn find_cfg_test_statement_end(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+    ) -> Result<Option<usize>, String> {
+        if !cfg_test_statement_start(bytes, start) {
+            return Ok(None);
+        }
+        let Some(first_end) = rust_ident_end(bytes, start) else {
+            return Err(format!(
+                "unclosed attributed #[cfg(test)] statement at byte {start}"
+            ));
+        };
+        let first = &bytes[start..first_end];
+        let is_if = first == b"if";
+        let control =
+            is_if || first == b"match" || first == b"for" || first == b"while" || first == b"loop";
+        let unclosed = || format!("unclosed attributed #[cfg(test)] statement at byte {start}");
+        let mut j = start;
+        while j < end {
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
+                j = lit_end.min(end);
+                continue;
+            }
+            match bytes[j] {
+                b'(' => {
+                    j = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
+                    continue;
+                }
+                b'[' => {
+                    j = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
+                    continue;
+                }
+                b'{' => {
+                    j = matching_delim_end(bytes, j, b'{', b'}')?.ok_or_else(unclosed)?;
+                    if control {
+                        if is_if {
+                            loop {
+                                let k = skip_rust_ws(bytes, j);
+                                if !keyword_at(bytes, k, b"else") {
+                                    break;
+                                }
+                                let after_else = skip_rust_ws(bytes, k + 4);
+                                if keyword_at(bytes, after_else, b"if") {
+                                    let mut m = skip_rust_ws(bytes, after_else + 2);
+                                    let mut found_block = false;
+                                    while m < end {
+                                        if bytes[m] == b'(' {
+                                            m = matching_delim_end(bytes, m, b'(', b')')?
+                                                .ok_or_else(unclosed)?;
+                                            continue;
+                                        }
+                                        if bytes[m] == b'[' {
+                                            m = matching_delim_end(bytes, m, b'[', b']')?
+                                                .ok_or_else(unclosed)?;
+                                            continue;
+                                        }
+                                        if bytes[m] == b'{' {
+                                            j = matching_delim_end(bytes, m, b'{', b'}')?
+                                                .ok_or_else(unclosed)?;
+                                            found_block = true;
+                                            break;
+                                        }
+                                        if bytes[m] == b';' || bytes[m] == b'}' {
+                                            return Ok(None);
+                                        }
+                                        m += 1;
+                                    }
+                                    if !found_block {
+                                        return Ok(None);
+                                    }
+                                } else if bytes.get(after_else) == Some(&b'{') {
+                                    j = matching_delim_end(bytes, after_else, b'{', b'}')?
+                                        .ok_or_else(unclosed)?;
+                                    break;
+                                } else {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                        if bytes.get(j) == Some(&b';') {
+                            j += 1;
+                        }
+                        return Ok(Some(j));
+                    }
+                    continue;
+                }
+                b'}' | b')' | b']' => return Err(unclosed()),
+                b';' => return Ok(Some(j + 1)),
+                _ => {}
+            }
+            j += 1;
+        }
+        Err(unclosed())
+    }
+
     fn parse_cfg_test_item(
         bytes: &[u8],
         attr_end: usize,
-    ) -> Result<Option<(usize, Option<String>)>, String> {
+    ) -> Result<Option<(usize, Vec<String>)>, String> {
         let mut j = skip_rust_ws(bytes, attr_end);
         loop {
             j = skip_rust_ws(bytes, j);
@@ -42227,12 +42419,11 @@ eurostrata\src\daemon.rs",
         if bytes.get(j) == Some(&b'{') {
             let end = matching_delim_end(bytes, j, b'{', b'}')?
                 .ok_or_else(|| "unclosed #[cfg(test)] block item".to_string())?;
-            return Ok(Some((end, None)));
+            return Ok(Some((end, Vec::new())));
         }
         for keyword in [
-            b"if".as_slice(),
-            b"else",
-            b"let",
+            b"let".as_slice(),
+            b"if",
             b"match",
             b"for",
             b"while",
@@ -42241,6 +42432,16 @@ eurostrata\src\daemon.rs",
             b"break",
             b"continue",
             b"move",
+        ] {
+            if keyword_at(bytes, j, keyword) {
+                let end = find_cfg_test_statement_end(bytes, j, bytes.len())?.ok_or_else(|| {
+                    format!("malformed #[cfg(test)] attributed statement at byte {j}")
+                })?;
+                return Ok(Some((end, Vec::new())));
+            }
+        }
+        for keyword in [
+            b"else".as_slice(),
             b"in",
             b"as",
             b"where",
@@ -42266,12 +42467,21 @@ eurostrata\src\daemon.rs",
             let name = String::from_utf8_lossy(&bytes[name_start..j]).into_owned();
             j = skip_rust_ws(bytes, j);
             if bytes.get(j) == Some(&b';') {
-                return Ok(Some((j + 1, Some(name))));
+                return Ok(Some((j + 1, vec![name])));
             }
             if bytes.get(j) == Some(&b'{') {
-                let end = matching_delim_end(bytes, j, b'{', b'}')?
+                let close = matching_delim_end(bytes, j, b'{', b'}')?
                     .ok_or_else(|| "unclosed #[cfg(test)] mod item".to_string())?;
-                return Ok(Some((end, None)));
+                let mut nested = Vec::new();
+                let prefix = vec![name];
+                collect_test_subtree_external_modules(
+                    bytes,
+                    j + 1,
+                    close - 1,
+                    &prefix,
+                    &mut nested,
+                )?;
+                return Ok(Some((close, nested)));
             }
             return Err(format!("malformed #[cfg(test)] mod item at byte {j}"));
         }
@@ -42293,7 +42503,7 @@ eurostrata\src\daemon.rs",
                             String::from_utf8_lossy(keyword)
                         )
                     })?;
-                return Ok(Some((end, None)));
+                return Ok(Some((end, Vec::new())));
             }
         }
         let semi_items: &[&[u8]] = &[b"const", b"static", b"type", b"use", b"extern"];
@@ -42305,16 +42515,19 @@ eurostrata\src\daemon.rs",
                         String::from_utf8_lossy(keyword)
                     )
                 })?;
-                return Ok(Some((end, None)));
+                return Ok(Some((end, Vec::new())));
             }
         }
         if keyword_at(bytes, j, b"macro") {
             return Err(format!("unsupported #[cfg(test)] item 'macro' at byte {j}"));
         }
         if let Some(end) = cfg_test_macro_invocation_end(bytes, j)? {
-            return Ok(Some((end, None)));
+            return Ok(Some((end, Vec::new())));
         }
         if cfg_test_non_item_start(bytes, j)? {
+            if let Some(end) = find_cfg_test_statement_end(bytes, j, bytes.len())? {
+                return Ok(Some((end, Vec::new())));
+            }
             return Ok(None);
         }
         Err(format!("unsupported #[cfg(test)] item at byte {j}"))
@@ -42359,7 +42572,7 @@ eurostrata\src\daemon.rs",
             if bytes[i] == b'#' {
                 if let Some((attr_end, is_cfg_test)) = parse_cfg_attribute_end(bytes, i)? {
                     if is_cfg_test {
-                        if let Some((item_end, external_module)) =
+                        if let Some((item_end, external_modules)) =
                             parse_cfg_test_item(bytes, attr_end)?
                         {
                             if item_end > end {
@@ -42367,7 +42580,7 @@ eurostrata\src\daemon.rs",
                                     "cfg(test) item at byte {i} escapes its module range"
                                 ));
                             }
-                            if let Some(name) = external_module {
+                            for name in external_modules {
                                 let mut parts = module_path.clone();
                                 parts.push(name);
                                 external.push(parts.join("/"));
@@ -43179,6 +43392,170 @@ eurostrata\src\daemon.rs",
         check_for_testing_uses_small_max_db_size(&production)
             .expect("nested production module must satisfy the for_testing guard");
         let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    #[test]
+    fn cfg_test_inline_parent_subtree_does_not_supply_inline_guards() {
+        let for_testing_child = "pub fn for_testing() {\n\
+            let cfg = SystemConfig::default()\n\
+                .max_db_size(max_db_size)\n\
+                .buffer_pool_size(buffer_pool_size);\n\
+            Self::with_system_config();\n\
+        }\n";
+        let cases = [
+            (
+                "cfg-tests-inline-fake",
+                "#[cfg(test)]\nmod cfg_tests {\n    mod fake;\n}\npub fn keep_production() {}\n",
+                "ladybug/cfg_tests/fake.rs",
+            ),
+            (
+                "cfg-tests-inline-dir-fake",
+                "#[cfg(test)]\nmod cfg_tests {\n    mod fake;\n}\npub fn keep_production() {}\n",
+                "ladybug/cfg_tests/fake/deeper.rs",
+            ),
+            (
+                "cfg-tests-deep-inline",
+                "#[cfg(test)]\nmod outer {\n    mod inner {\n        mod fake;\n    }\n}\npub fn keep_production() {}\n",
+                "ladybug/outer/inner/fake.rs",
+            ),
+        ];
+        for (label, root_source, child_rel) in cases {
+            let tree = write_temp_ladybug_tree(
+                label,
+                &[("ladybug.rs", root_source), (child_rel, for_testing_child)],
+            );
+            let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+                .expect("production module tree readable");
+            let result = check_for_testing_uses_small_max_db_size(&production);
+            let _ = std::fs::remove_dir_all(&tree);
+            assert!(
+                !production.contains("max_db_size(max_db_size)"),
+                "{label}: test-only inline-module subtree must be excluded: {production}"
+            );
+            let error = result.expect_err(&format!(
+                "{label}: test-only subtree must not satisfy for_testing guard"
+            ));
+            assert!(
+                error.contains("for_testing exists"),
+                "{label}: error must say production for_testing is missing: {error}"
+            );
+        }
+
+        let tree = write_temp_ladybug_tree(
+            "cfg-tests-inline-wal-fake",
+            &[
+                (
+                    "ladybug.rs",
+                    "#[cfg(test)]\nmod cfg_tests {\n    mod fake;\n}\npub fn keep_production() {}\n",
+                ),
+                ("ladybug/cfg_tests/fake.rs", &wal_recovery_source_fixture()),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_wal_recovery_source_contract(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("Database::new"),
+            "test-only inline-module subtree must not leak WAL opens: {production}"
+        );
+        let error = result.expect_err("test-only inline subtree must not satisfy WAL guard");
+        assert!(
+            error.contains("the shared opener is defined"),
+            "error must say the production opener is missing: {error}"
+        );
+    }
+
+    #[test]
+    fn attributed_cfg_test_statements_do_not_supply_inline_guards() {
+        let attributed_for_testing = "pub fn for_testing() {\n\
+            #[cfg(test)]\n\
+            let _ = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n\
+            Self::with_system_config();\n\
+        }\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            attributed_for_testing.to_string(),
+        )])
+        .expect("attributed cfg(test) statement should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("max_db_size(max_db_size)"),
+            "attributed cfg(test) let must not leak override tokens: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text)
+            .expect_err("attributed cfg(test) let must not satisfy for_testing guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        let valid_wal = wal_recovery_source_fixture();
+        let attributed_wal = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#[cfg(test)]\n    let _ = Database::new(request.local_path, config);\n    Ok(missing_open(request)?)",
+        );
+        assert_ne!(attributed_wal, valid_wal);
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)])
+            .expect("attributed cfg(test) WAL statement should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("Database::new"),
+            "attributed cfg(test) let must not leak WAL opens: {text}"
+        );
+        let error = check_wal_recovery_source_contract(&text)
+            .expect_err("attributed cfg(test) let must not satisfy WAL guard");
+        assert!(
+            error.contains("every production open"),
+            "error must name the shared-opener invariant: {error}"
+        );
+        assert!(
+            error.contains("inside open_in_mode"),
+            "error must show the opener has no real open: {error}"
+        );
+
+        let production_for_testing =
+            attributed_for_testing.replace("#[cfg(test)]", "#[cfg(not(test))]");
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), production_for_testing)])
+                .expect("non-test attributed statement should remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("max_db_size(max_db_size)"),
+            "non-test attributed statement must remain production code: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("non-test attributed statement must satisfy for_testing guard");
+
+        let production_wal = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#[cfg(not(test))]\n    let _ = Database::new(request.local_path, config);\n    Ok(missing_open(request)?)",
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), production_wal)])
+            .expect("non-test attributed WAL statement should remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Database::new"),
+            "non-test attributed statement must remain production WAL evidence: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("non-test attributed statement must stay production WAL evidence");
     }
 
     #[test]

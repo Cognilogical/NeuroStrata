@@ -26,10 +26,10 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
-EXPECTED_M0_GUARD_DELTA_ADDITIONS = 66
+EXPECTED_M0_GUARD_DELTA_ADDITIONS = 71
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "354be31dcf60124e77c24562d3e3bf2301e3f28f1ca42816302061ca625befd7"
+    "69c07a393bd4942242bacce4f690d6eb511d5e68fd8709a4ceea815433f9d356"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -1985,6 +1985,7 @@ class LayoutGuardTests(unittest.TestCase):
     clustered_rules = (
         "empty_root",
         "include_macro",
+        "invalid_module_dir",
         "missing_root",
         "orphan_file",
         "oversize_module",
@@ -2486,6 +2487,25 @@ const B: &[u8] = include_bytes!("b.bin");
                 [("symlink", "src")],
             )
             self.assertEqual(doc["files"], [])
+
+    def test_layout_invalid_module_dir_file_is_rejected(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "fn root() {}\n")
+        write(self.root, "src/store/ladybug", "not a directory\n")
+        result = run_layout(self.root, "--enforce")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+        doc = json.loads(result.stdout)
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [("invalid_module_dir", "src/store/ladybug")],
+        )
+        report = run_layout(self.root)
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        report_doc = json.loads(report.stdout)
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in report_doc["violations"]],
+            [("invalid_module_dir", "src/store/ladybug")],
+        )
 
     def test_inventory_and_verify_reject_symlinked_ancestors(self) -> None:
         write(self.root, "external/store/ladybug.rs", "fn root() {}\n")
