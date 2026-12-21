@@ -1743,6 +1743,10 @@ test_cache_falls_back_when_sha256_unavailable() {
             [ -e "$rbin/$name" ] || ln -sf "$p" "$rbin/$name" 2>/dev/null || true
         done
     done
+    # CI runners keep node outside /usr/bin; the Clippy NDJSON filter needs it.
+    local node_bin
+    node_bin=$(command -v node || true)
+    [ -n "$node_bin" ] && ln -sf "$node_bin" "$rbin/node"
 
     cat > "$rbin/cargo" <<'CARGO_EOF'
 #!/usr/bin/env bash
