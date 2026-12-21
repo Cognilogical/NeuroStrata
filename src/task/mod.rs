@@ -20270,6 +20270,26 @@ exit 0
         assert_eq!(capped_note("short note"), "short note");
     }
 
+    #[test]
+    fn ruling_excerpt_windows_map_spans_across_curly_apostrophes() {
+        let prefix = "I haven\u{2019}t decided yet. ".repeat(200);
+        let note = format!("{prefix}Owner ruled: keep the late clause.");
+        let capped = capped_ruling_note(&note);
+        assert!(
+            capped.contains("Owner ruled: keep the late clause."),
+            "bounded note must keep the late ruling clause: {capped:?}"
+        );
+        assert!(capped.chars().count() <= RULING_NOTE_MAX_CHARS);
+
+        let (preview, cut) = truncate_ruling_preview(&note, RELATED_RULINGS_TEXT_MAX_BYTES);
+        assert!(cut, "long note must be flagged as truncated");
+        assert!(
+            preview.contains("Owner ruled: keep the late clause."),
+            "bounded preview must keep the late ruling clause: {preview:?}"
+        );
+        assert!(preview.len() <= RELATED_RULINGS_TEXT_MAX_BYTES);
+    }
+
     /// Records every text handed to the embedder.
     struct RecordingEmbedder {
         seen: Arc<std::sync::Mutex<Vec<String>>>,

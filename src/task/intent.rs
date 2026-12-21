@@ -326,13 +326,33 @@ fn ruling_clause_start(text: &str, idx: usize) -> usize {
 /// `text` with every apostrophe form written as ASCII `'`: text pasted from
 /// chat, GitHub or a word processor writes "haven't" with a typographic,
 /// modifier-letter or full-width apostrophe, and markers are ASCII.
+fn plain_apostrophe(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{02BC}' | '\u{FF07}' => '\'',
+        c => c,
+    }
+}
+
 fn plain_apostrophes(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{02BC}' | '\u{FF07}' => '\'',
-            c => c,
-        })
-        .collect()
+    text.chars().map(plain_apostrophe).collect()
+}
+
+/// Normalized text plus, for each normalized byte offset at a char boundary,
+/// the matching byte offset in the original `text`. Normalization only
+/// replaces a multi-byte apostrophe with one ASCII byte, so the offsets shift
+/// and callers that slice the original note must translate through this map.
+fn plain_apostrophes_with_map(text: &str) -> (String, Vec<usize>) {
+    let mut normalized = String::with_capacity(text.len());
+    let mut map = Vec::with_capacity(text.len() + 1);
+    for (orig_off, c) in text.char_indices() {
+        let plain = plain_apostrophe(c);
+        for _ in 0..plain.len_utf8() {
+            map.push(orig_off);
+        }
+        normalized.push(plain);
+    }
+    map.push(text.len());
+    (normalized, map)
 }
 
 /// Detect a recorded decision in `text`: the same scan as
@@ -341,21 +361,22 @@ fn plain_apostrophes(text: &str) -> String {
 /// when no negation word stands before it in its clause; a negated mention
 /// does not hide a later one. Every apostrophe form reads as `'`.
 pub fn detect_ruling_signals(text: &str) -> Vec<TaskIntentSignal> {
-    let text = &plain_apostrophes(text);
+    let (plain, map) = plain_apostrophes_with_map(text);
+    let plain = plain.as_str();
     let mut out = Vec::new();
     for &marker in RULING_MARKERS {
         let mut from = 0;
-        while let Some(rel) = find_ascii_ci(&text[from..], marker) {
+        while let Some(rel) = find_ascii_ci(&plain[from..], marker) {
             let idx = from + rel;
             // Markers start with an ASCII byte, so idx + 1 is a char boundary.
             from = idx + 1;
             let end = idx + marker.len();
-            let mid_word = text[..idx]
+            let mid_word = plain[..idx]
                 .chars()
                 .next_back()
                 .is_some_and(char::is_alphanumeric)
                 || (marker.ends_with(|c: char| c.is_ascii_alphanumeric())
-                    && text[end..]
+                    && plain[end..]
                         .chars()
                         .next()
                         .is_some_and(char::is_alphanumeric));
@@ -363,11 +384,11 @@ pub fn detect_ruling_signals(text: &str) -> Vec<TaskIntentSignal> {
                 continue;
             }
             if RULING_MARKERS_NEEDING_ACTION.contains(&marker)
-                && !starts_with_action_verb(&text[end..])
+                && !starts_with_action_verb(&plain[end..])
             {
                 continue;
             }
-            let clause = text[ruling_clause_start(text, idx)..idx].to_lowercase();
+            let clause = plain[ruling_clause_start(plain, idx)..idx].to_lowercase();
             let negated = clause.split_whitespace().any(|w| {
                 RULING_NEGATIONS
                     .contains(&w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
@@ -375,12 +396,14 @@ pub fn detect_ruling_signals(text: &str) -> Vec<TaskIntentSignal> {
             if negated {
                 continue;
             }
-            let (excerpt, end) = excerpt_at(text, idx);
+            let (_, excerpt_end) = excerpt_at(plain, idx);
+            let orig_start = map[idx];
+            let orig_end = map[excerpt_end];
             out.push(TaskIntentSignal {
                 marker,
-                excerpt,
-                start: idx,
-                end,
+                excerpt: text[orig_start..orig_end].to_string(),
+                start: orig_start,
+                end: orig_end,
             });
             break;
         }
@@ -556,6 +579,23 @@ mod tests {
         let sigs = detect_ruling_signals("Won\u{2019}t fix: the race stays");
         assert_eq!(sigs.len(), 1);
         assert_eq!(sigs[0].marker, "won't fix");
+    }
+
+    #[test]
+    fn ruling_spans_map_to_original_text_across_curly_apostrophes() {
+        let prefix = "I haven\u{2019}t decided yet. ".repeat(20);
+        let text = format!("{prefix}Owner ruled: keep the index.");
+        let sigs = detect_ruling_signals(&text);
+        let sig = sigs
+            .iter()
+            .find(|s| s.marker == "owner ruled")
+            .expect("late ruling");
+        let expected_start = text.find("Owner ruled").expect("marker");
+        assert_eq!(
+            sig.start, expected_start,
+            "span must point into the original note, not the apostrophe-normalized copy"
+        );
+        assert_eq!(&text[sig.start..sig.end], sig.excerpt);
     }
 
     #[test]
