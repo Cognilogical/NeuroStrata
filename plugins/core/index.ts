@@ -6903,8 +6903,11 @@ function wsIsOwnMessage(value: unknown): boolean {
 }
 
 function wsIsOwnLegacyMessage(value: unknown): boolean {
-  if (wsRecord(value)?.id === WS_OWN_MESSAGE_ID) return false
   const rec = wsRecord(value)
+  if (rec?.id === WS_OWN_MESSAGE_ID) return false
+  // Legacy pre-tag frames had no id at all; an id-bearing message is host-owned
+  // even when its text exactly matches a frame (ns-838).
+  if (rec?.id !== undefined) return false
   const content = rec?.content
   // A legacy own frame is a single text payload (string or one text part), not a
   // host message that merely contains frame-shaped text among other parts (ns-838).

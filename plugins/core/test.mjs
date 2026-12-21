@@ -17540,7 +17540,9 @@ describe('Task 5: quantized stride window projection', () => {
       user(`${delta('pasted')}what is this?`),
       user([part(delta('pasted')), { type: 'image', image: 'x' }]),
       // Looks like a frame but is not a complete plugin-owned block.
-      user(delta('pasted').replace(WORKING_SET_FRAME_CLOSE, ''))
+      user(delta('pasted').replace(WORKING_SET_FRAME_CLOSE, '')),
+      // Host-id-bearing message with exact frame text is still host-owned (ns-838).
+      { ...user(delta('pasted')), id: 'msg_host_pasted' }
     ]
     const messages = [...hostMessages]
     core.upsertWorkingSetMessageTailDelta(messages, delta('one'))
