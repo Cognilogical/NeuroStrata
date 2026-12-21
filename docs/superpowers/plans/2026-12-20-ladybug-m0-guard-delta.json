@@ -30,6 +30,10 @@
       "hash": "a7c0e56a055ca8505fa3c60562e6656c78983441a707aedbc930e4ce19bf689c"
     },
     {
+      "key": "fn:store::ladybug::tests::attributed_cfg_test_macro_tail_expressions_do_not_supply_inline_guard_evidence",
+      "hash": "0ff833480d6a026faf1ec97df41d9f70737145f796beb94803da732711c3dc42"
+    },
+    {
       "key": "fn:store::ladybug::tests::attributed_cfg_test_statements_do_not_supply_inline_guards",
       "hash": "4bf583031597ee0e097f3fa299c86c13043b61eacf48866e6e2e90c736fa4b33"
     },
@@ -51,7 +55,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::cfg_test_macro_invocation_end",
-      "hash": "8e4ef963b044fa2102a951ce96fc43e636480b5f1ac1b58e69916ec2765a40b4"
+      "hash": "90b1aaef50b3212c5f905d363d2696c8317d78aca9ddd9c4ab8aece0b841bc59"
     },
     {
       "key": "fn:store::ladybug::tests::cfg_test_macro_items_do_not_satisfy_inline_guards",
@@ -70,6 +74,10 @@
       "hash": "4f9f44338d5e7f2c0d404e50ae3057b1cc37fd7e69c8ff81fb4c326dd688c6ec"
     },
     {
+      "key": "fn:store::ladybug::tests::cfg_test_tail_continuation_start",
+      "hash": "4e4329400fb4369ca70d151a664e0664dc0113c6f4c3801fadb9aed792a7b47f"
+    },
+    {
       "key": "fn:store::ladybug::tests::char_literal_end",
       "hash": "3bb5cf70e318a52b81b8a720db0cf43f4ea4a2f2a8f5bee4b54bbb6d7c28054e"
     },
@@ -79,11 +87,11 @@
     },
     {
       "key": "fn:store::ladybug::tests::check_for_testing_uses_small_max_db_size",
-      "hash": "207cd43ef92187bbff8cb21df59dab3d677b90baa2add4d9cf26fae31e257f7c"
+      "hash": "e1b78230b31e1ca8ad5cab00d2afb9c65fcbc26c0be5e5af273ce94509c695d0"
     },
     {
       "key": "fn:store::ladybug::tests::check_module_path_components",
-      "hash": "08a6334f63addd7789076ae0b31872849596fc0ce75b689c2643752b608b1601"
+      "hash": "4f300edbe9afcc14c0acbd45137008436913979daf972d81e2c18971e2639151"
     },
     {
       "key": "fn:store::ladybug::tests::check_wal_recovery_source_contract",
@@ -136,6 +144,10 @@
     {
       "key": "fn:store::ladybug::tests::for_testing_guard_rejects_overrides_outside_function_body",
       "hash": "2710b99be5f27fcf62422b15f800ba7e64b2e2b67111c8219798ca5b91cb5ab9"
+    },
+    {
+      "key": "fn:store::ladybug::tests::for_testing_guard_requires_exact_function_identifier",
+      "hash": "63a6211ba2e4d377262efc7c0aef4a29fbc690377d74131a0462985c80fa6765"
     },
     {
       "key": "fn:store::ladybug::tests::guard_count_sequence",
@@ -195,7 +207,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::module_tree_reader_fails_closed_on_symlinks_and_non_directory_child",
-      "hash": "760a9de1ee38ab5654685ad6342568827ab68a9b1899d02b37180af8e8df7a55"
+      "hash": "a3e899538b5a328f406062a86ff64efe021792037b1bf4261b4a421ff80b4bdd"
     },
     {
       "key": "fn:store::ladybug::tests::nested_external_cfg_test_modules_do_not_supply_inline_guards",

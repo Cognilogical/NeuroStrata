@@ -25,7 +25,10 @@ fn check_module_path_components(path: &Path) -> Result<(), String> {
         Some(value) => value,
         None => {
             if path.is_absolute() {
-                return Ok(());
+                return Err(format!(
+                    "module path is an unanchored absolute path and cannot be checked for symlinks: {}",
+                    path.display()
+                ));
             }
             (PathBuf::new(), path.to_path_buf())
         }
@@ -466,5 +469,33 @@ fn symlinked_module_paths_are_rejected_by_vocabulary_reader() {
     assert!(
         error.contains("symlink"),
         "error must name the symlinked parent component: {error}"
+    );
+
+    let outside_base = ["/private/var/tmp", "/var/tmp"]
+        .into_iter()
+        .map(Path::new)
+        .find(|path| path.is_dir())
+        .map(|path| {
+            path.join(format!(
+                "ns-v8-unanchored-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ))
+        })
+        .expect("outside-anchor temp directory");
+    fs::create_dir_all(&outside_base).expect("create outside-anchor fixture directory");
+    fs::write(outside_base.join("real.rs"), "fn real() {}\n")
+        .expect("write outside-anchor fixture");
+    symlink("real.rs", outside_base.join("linked.rs")).expect("outside-anchor symlink fixture");
+    let error = check_module_path_components(&outside_base.join("linked.rs"))
+        .expect_err("unanchored absolute symlink path must fail closed");
+    let _ = fs::remove_dir_all(&outside_base);
+    assert!(
+        error.to_ascii_lowercase().contains("unanchor")
+            || error.to_ascii_lowercase().contains("symlink"),
+        "error must name unanchored or symlink rejection: {error}"
     );
 }

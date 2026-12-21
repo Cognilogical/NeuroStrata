@@ -26,10 +26,10 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
-EXPECTED_M0_GUARD_DELTA_ADDITIONS = 80
+EXPECTED_M0_GUARD_DELTA_ADDITIONS = 83
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "205c089ff34d4b0aa4f11142fd1749651406edb2d99a8a3ef69702e30d441670"
+    "c4c52036575949af8744376d24a1c3fee757e737c502f75c742e6b39603e863d"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -1980,6 +1980,30 @@ fn b() {}
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_scanner_rejects_malformed_impl_declarations_without_bodies(self) -> None:
+        for label, body in [
+            ("semicolon", "fn keeps() {}\nimpl Foo;\n"),
+            ("no braces at EOF", "fn keeps() {}\nimpl Foo\n"),
+        ]:
+            with self.subTest(label=label):
+                write(self.root, "src/store/ladybug.rs", body)
+                result = inventory(self.root, self.root / "manifest.json")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("malformed impl", result.stderr.lower())
+                self.assertNotIn("Traceback", result.stderr)
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "fn keeps() {}\nimpl Foo {\n    fn one(&self) -> usize { 1 }\n}\n",
+        )
+        out = self.root / "manifest.json"
+        result = inventory(self.root, out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            keys(out),
+            {"fn:store::ladybug::keeps", "impl:store::ladybug::Foo::one"},
+        )
+
 
 class LayoutGuardTests(unittest.TestCase):
     clustered_rules = (
@@ -2393,6 +2417,46 @@ const B: &[u8] = include_bytes!("b.bin");
                 "src/store/ladybug.rs",
                 "src/store/ladybug/child.rs",
                 "src/store/ladybug/safe.rs",
+            ],
+        )
+
+    def test_layout_raw_identifier_include_macro_is_forbidden(self) -> None:
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            r'''const _: () = r#include!("raw.rs");
+fn raw_include() { r#include ! ("raw2.rs"); }
+const A: &str = r#include_str!("allowed.txt");
+const B: &[u8] = r#include_bytes!("allowed.bin");
+const C: &str = include_str!("plain.txt");
+const D: &[u8] = include_bytes!("plain.bin");
+const r#include: usize = 1;
+''',
+        )
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"], v["message"]) for v in doc["violations"]],
+            [
+                (
+                    "include_macro",
+                    "src/store/ladybug.rs",
+                    "include! macro invocation at line 1 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug.rs",
+                    "include! macro invocation at line 2 is forbidden",
+                ),
+            ],
+        )
+        report = run_layout(self.root)
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        report_doc = json.loads(report.stdout)
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in report_doc["violations"]],
+            [
+                ("include_macro", "src/store/ladybug.rs"),
+                ("include_macro", "src/store/ladybug.rs"),
             ],
         )
 

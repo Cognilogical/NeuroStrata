@@ -252,7 +252,10 @@ fn check_module_path_components(path: &Path) -> Result<(), String> {
         Some(value) => value,
         None => {
             if path.is_absolute() {
-                return Ok(());
+                return Err(format!(
+                    "module path is an unanchored absolute path and cannot be checked for symlinks: {}",
+                    path.display()
+                ));
             }
             (PathBuf::new(), path.to_path_buf())
         }
@@ -966,21 +969,29 @@ fn cfg_test_macro_invocation_end(tokens: &[Tok], start: usize) -> Result<Option<
             ));
         }
     };
-    let mut end = matching_delim_end(tokens, j, open, close)
+    let close_end = matching_delim_end(tokens, j, open, close)
         .ok_or_else(|| format!("unclosed #[cfg(test)] macro invocation starting at token {j}"))?;
     if open == "{" {
-        if tokens_is(tokens, end, ";") {
-            end += 1;
-        }
-    } else {
-        if !tokens_is(tokens, end, ";") {
-            return Err(format!(
-                "malformed #[cfg(test)] macro invocation missing semicolon at token {end}"
-            ));
-        }
-        end += 1;
+        return consume_cfg_test_block_tail(tokens, close_end, tokens.len(), start).map(Some);
     }
-    Ok(Some(end))
+    if tokens_is(tokens, close_end, ";") {
+        return Ok(Some(close_end + 1));
+    }
+    if cfg_test_tail_continuation_start(tokens, close_end) {
+        return consume_cfg_test_block_tail(tokens, close_end, tokens.len(), start).map(Some);
+    }
+    Err(format!(
+        "malformed #[cfg(test)] macro invocation missing semicolon at token {close_end}"
+    ))
+}
+
+fn cfg_test_tail_continuation_start(tokens: &[Tok], j: usize) -> bool {
+    tokens_is(tokens, j, ".")
+        || tokens_is(tokens, j, "?")
+        || tokens_is(tokens, j, "(")
+        || tokens_is(tokens, j, "[")
+        || tokens_ident_is(tokens, j, "as")
+        || cfg_test_binary_op_len(tokens, j).is_some()
 }
 
 fn collect_test_subtree_external_modules(
@@ -2460,6 +2471,114 @@ fn attributed_cfg_test_generic_cast_statements_fail_closed_without_leaking_raw_g
 }
 
 #[test]
+fn attributed_cfg_test_macro_tail_expressions_do_not_supply_raw_guard_evidence() {
+    let impl_body = "impl VectorStore for LadybugStore { async fn nearest_by_raw_distance(&self) {} async fn find_active_exact_content(&self) {} }";
+    for (label, expression) in [
+        (
+            "brace method chain",
+            format!("mac! {{}}.method({{ {impl_body} 0 }});"),
+        ),
+        (
+            "brace operator chain",
+            format!("mac! {{}} + {{ {impl_body} 0 }};"),
+        ),
+        (
+            "paren method chain",
+            format!("mac!(1).method({{ {impl_body} 0 }});"),
+        ),
+        (
+            "paren operator chain",
+            format!("mac!(1) + {{ {impl_body} 0 }};"),
+        ),
+        (
+            "bracket method chain",
+            format!("mac![1].method({{ {impl_body} 0 }});"),
+        ),
+        (
+            "bracket operator chain",
+            format!("mac![1] + {{ {impl_body} 0 }};"),
+        ),
+    ] {
+        let source = format!(
+            "pub struct LadybugStore;\nfn holder() {{\n    #[cfg(test)]\n    {expression}\n}}\n"
+        );
+        match production_tokens_from_modules(&[("ladybug.rs", source.as_str())]) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label}: fail-closed error must name cfg(test): {error}"
+            ),
+            Ok(production) => {
+                let text = production
+                    .iter()
+                    .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    !text.contains("nearest_by_raw_distance")
+                        && !text.contains("find_active_exact_content")
+                        && !text.contains("impl VectorStore"),
+                    "{label}: macro tail leaked into production: {text}"
+                );
+                let error = check_contract_overrides(&[("ladybug.rs", source.as_str())])
+                    .expect_err("macro tail must not supply impl evidence");
+                assert!(
+                    error.contains("impl VectorStore for LadybugStore"),
+                    "{label}: error must say the production impl is missing: {error}"
+                );
+            }
+        }
+    }
+
+    for (label, source) in [
+        (
+            "brace method missing terminator",
+            "pub fn keep() {}\n#[cfg(test)]\nmac! {}.method(\"FORBIDDEN_LITERAL\") let x = 1;\n",
+        ),
+        (
+            "brace operator missing terminator",
+            "pub fn keep() {}\n#[cfg(test)]\nmac! {} + \"FORBIDDEN_LITERAL\" let x = 1;\n",
+        ),
+    ] {
+        let tokens = lex_rust(source).unwrap_or_else(|error| panic!("{label}: must lex: {error}"));
+        match strip_cfg_test_modules(&tokens) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label}: fail-closed error must name cfg(test): {error}"
+            ),
+            Ok((code, _)) => {
+                let text = code
+                    .iter()
+                    .map(|tok| tok.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    !text.contains("FORBIDDEN_LITERAL"),
+                    "{label}: macro tail leaked into production: {text}"
+                );
+            }
+        }
+    }
+
+    let positive = "pub struct LadybugStore;\n#[cfg(test)]\ntokio::task_local! { static MAC_TAIL_A: i32; }\n#[cfg(test)]\nparen_mac!(MAC_TAIL_B);\n#[cfg(test)]\nbracket_mac![MAC_TAIL_C];\nimpl VectorStore for LadybugStore { async fn nearest_by_raw_distance(&self) {} async fn find_active_exact_content(&self) {} }\n";
+    let production = production_tokens_from_modules(&[("ladybug.rs", positive)])
+        .expect("valid macro positives must strip");
+    let text = production
+        .iter()
+        .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("MAC_TAIL")
+            && !text.contains("paren_mac")
+            && !text.contains("bracket_mac")
+            && !text.contains("task_local"),
+        "valid macro invocations must be stripped: {text}"
+    );
+    check_contract_overrides(&[("ladybug.rs", positive)])
+        .expect("production impl must remain after stripping valid macros");
+}
+
+#[test]
 fn unterminated_rust_lexemes_are_rejected_by_raw_guard() {
     let cases = [
         (
@@ -2672,6 +2791,34 @@ fn symlinked_module_paths_are_rejected() {
     assert!(
         error.contains("symlink"),
         "error must name the symlinked parent component: {error}"
+    );
+
+    let outside_base = ["/private/var/tmp", "/var/tmp"]
+        .into_iter()
+        .map(Path::new)
+        .find(|path| path.is_dir())
+        .map(|path| {
+            path.join(format!(
+                "ns-raw-unanchored-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ))
+        })
+        .expect("outside-anchor temp directory");
+    std::fs::create_dir_all(&outside_base).expect("create outside-anchor fixture directory");
+    std::fs::write(outside_base.join("real.rs"), "fn real() {}\n")
+        .expect("write outside-anchor fixture");
+    symlink("real.rs", outside_base.join("linked.rs")).expect("outside-anchor symlink fixture");
+    let error = check_module_path_components(&outside_base.join("linked.rs"))
+        .expect_err("unanchored absolute symlink path must fail closed");
+    let _ = std::fs::remove_dir_all(&outside_base);
+    assert!(
+        error.to_ascii_lowercase().contains("unanchor")
+            || error.to_ascii_lowercase().contains("symlink"),
+        "error must name unanchored or symlink rejection: {error}"
     );
 }
 

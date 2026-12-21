@@ -936,7 +936,10 @@ def _parse_items(
                     header.append(tokens[i])
                     i += 1
             if body_start is None or body_close is None:
-                continue
+                line = tokens[i - 1].line if i > 0 else tokens[0].line
+                raise VerifierError(
+                    f"malformed impl declaration at {file_rel}:{line} (missing body)"
+                )
             header_text = " ".join(tok.text for tok in header).strip()
             head_text = " ".join(tok.text for tok in head).strip()
             method_entries = _extract_impl_methods(tokens, body_start + 1, body_close - 1)
@@ -1950,11 +1953,15 @@ def _reachable_layout_files(
     return reachable
 
 
+def _normalized_ident_text(text: str) -> str:
+    return text[2:] if text.startswith("r#") else text
+
+
 def _find_include_macros(tokens: list[Token]) -> list[int]:
     lines: list[int] = []
     for idx in range(len(tokens) - 2):
         tok = tokens[idx]
-        if tok.kind == "ident" and tok.text == "include":
+        if tok.kind == "ident" and _normalized_ident_text(tok.text) == "include":
             nxt = tokens[idx + 1]
             delim = tokens[idx + 2]
             if nxt.text == "!" and delim.text in ("(", "[", "{"):
