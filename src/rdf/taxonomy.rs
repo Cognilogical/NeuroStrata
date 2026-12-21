@@ -13277,6 +13277,62 @@ mod tests {
         F0438Site::CensusListErr,
     ];
 
+    /// #746 F0457: after the first write has landed, a per-row write failure is
+    /// recorded in the report and the run continues with the remaining rows.
+    #[tokio::test]
+    async fn migrate_legacy_ids_continues_after_a_row_write_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+        let first = "thesis-team~2eproj--v1";
+        let second = "thesis-team~2eproj--v2";
+        seed_raw_taxonomy_row(&store, ns, first, "thesis", None).await;
+        seed_raw_taxonomy_row(&store, ns, second, "thesis", None).await;
+        let first_canon = thesis_row_id(ns, 1);
+        let second_canon = thesis_row_id(ns, 2);
+        let faults = FaultStore::new(
+            &store,
+            vec![
+                MigrationFaultRule::ListReorder {
+                    occurrence: 1,
+                    ids: vec![first.to_string(), second.to_string()],
+                },
+                MigrationFaultRule::CommitStorage {
+                    occurrence: 2,
+                    message: "second-row-disk-fault",
+                },
+            ],
+        );
+        let report = migrate_legacy_taxonomy_row_ids_with_store(&faults, ns, false)
+            .await
+            .expect("a per-row failure is reported, not fatal");
+        assert_eq!(report.migrated, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 1, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+        assert_eq!(
+            failure_detail_lines(&report),
+            vec![format!(
+                "fail {second}: storage error: second-row-disk-fault"
+            )]
+        );
+        assert_fault_stats(&faults, 1, 2, 1);
+        assert!(store.get(ns, &first_canon).await.unwrap().is_some());
+        assert!(store.get(ns, &second_canon).await.unwrap().is_none());
+        let (_, retired) = store
+            .get(ns, first)
+            .await
+            .unwrap()
+            .expect("first legacy row stays readable");
+        assert_eq!(retired.metadata["superseded_by"], json!(first_canon));
+        let (_, kept) = store
+            .get(ns, second)
+            .await
+            .unwrap()
+            .expect("second legacy row stays readable");
+        assert!(kept.metadata.get("superseded_by").is_none());
+    }
+
     /// #746 F0438: every migration conflict/failure arm is pinned through the
     /// fault-injectable store seam. Each table entry asserts the exact detail
     /// text, conflict/fail/skip counters, commit attempt stats, and that

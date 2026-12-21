@@ -4186,15 +4186,28 @@ async fn run_migrate_taxonomy_ids(
     );
     // F0456: pure read/census conflicts are reported but do not make a
     // read-only/partial run exit non-zero; only hard write/runtime failures do.
-    if summary.failed > 0 {
-        anyhow::bail!("taxonomy id migration completed with failures");
-    }
-    if summary.conflicts > 0 {
-        eprintln!(
-            "taxonomy id migration completed with conflicts (review details above); no hard failures"
-        );
+    match migrate_taxonomy_outcome(&summary) {
+        Err(msg) => anyhow::bail!("{msg}"),
+        Ok(Some(msg)) => eprintln!("{msg}"),
+        Ok(None) => {}
     }
     Ok(())
+}
+
+/// F0456: exit policy for `migrate-taxonomy-ids`. Pure conflicts are reported
+/// on stderr and exit zero; any hard failure exits nonzero.
+fn migrate_taxonomy_outcome(
+    summary: &crate::rdf::taxonomy::LegacyTaxonomyMigrationSummary,
+) -> Result<Option<&'static str>, &'static str> {
+    if summary.failed > 0 {
+        Err("taxonomy id migration completed with failures")
+    } else if summary.conflicts > 0 {
+        Ok(Some(
+            "taxonomy id migration completed with conflicts (review details above); no hard failures",
+        ))
+    } else {
+        Ok(None)
+    }
 }
 
 /// The doctor's pinned-list gate: `None` means the namespace is skipped and
@@ -4501,6 +4514,65 @@ mod tests {
         // A command that writes must still be allowed to open (and create)
         // the store; only read/report arms take the #390 guard.
         assert!(!fallback_read_only_command(&Commands::Status));
+    }
+
+    /// F0456: a pure conflict is reported, not a nonzero exit; any hard
+    /// failure dominates and exits nonzero.
+    #[test]
+    fn migrate_taxonomy_outcome_reports_conflicts_without_failing() {
+        use crate::rdf::taxonomy::LegacyTaxonomyMigrationSummary;
+        let summary = |conflicts, failed| LegacyTaxonomyMigrationSummary {
+            conflicts,
+            failed,
+            ..Default::default()
+        };
+        assert_eq!(migrate_taxonomy_outcome(&summary(0, 0)), Ok(None));
+        assert_eq!(
+            migrate_taxonomy_outcome(&summary(2, 0)),
+            Ok(Some(
+                "taxonomy id migration completed with conflicts (review details above); no hard failures"
+            ))
+        );
+        assert_eq!(
+            migrate_taxonomy_outcome(&summary(0, 1)),
+            Err("taxonomy id migration completed with failures")
+        );
+        assert_eq!(
+            migrate_taxonomy_outcome(&summary(2, 1)),
+            Err("taxonomy id migration completed with failures")
+        );
+    }
+
+    /// F0456: a real read-only conflict run (duplicate legacy rows competing
+    /// for one canonical id) returns Ok from the CLI entry point instead of
+    /// bailing, leaving both rows untouched for review.
+    #[tokio::test]
+    async fn run_migrate_taxonomy_ids_succeeds_on_a_pure_conflict() {
+        use crate::traits::VectorStore as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4)
+            .expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+        for id in ["thesis-team~2eproj--v1", "thesis-v1"] {
+            let metadata = serde_json::json!({"thesis_version": 1, "valid_from": 0});
+            let query = format!(
+                "CREATE (:Memory {{id: '{}', namespace: '{}', content: 'seeded thesis', user_id: 'alice', memory_type: 'thesis', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+                crate::store::ladybug::escape_ladybug_string(id),
+                crate::store::ladybug::escape_ladybug_string(ns),
+                crate::store::ladybug::escape_ladybug_string(&metadata.to_string()),
+            );
+            store
+                .with_conn(move |conn| {
+                    conn.query(&query)?;
+                    Ok(())
+                })
+                .await
+                .expect("seed the legacy thesis row");
+        }
+        run_migrate_taxonomy_ids(Arc::new(store), Some(ns), false)
+            .await
+            .expect("pure conflicts are reported, not fatal");
     }
 
     /// The dry-run arm must refuse a reserved destination before it reads any
