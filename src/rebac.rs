@@ -295,6 +295,14 @@ pub fn can_write_memory(principal: &str, user_id: &str, metadata: &Value) -> boo
     )
 }
 
+/// True when a row carries an access list: `metadata.visible_to` is present
+/// and not JSON null. An empty or malformed list still counts -- callers that
+/// gate writes on this must fail closed rather than fall back to the
+/// no-access-list behavior.
+pub fn has_access_list(metadata: &Value) -> bool {
+    metadata.get("visible_to").is_some_and(|v| !v.is_null())
+}
+
 /// §5.4 / §5.6 — namespace write permission via ReBAC.
 ///
 /// The namespace-level write gate:
@@ -678,6 +686,16 @@ pub(crate) mod tests {
         let meta = serde_json::json!({"user_id":"alice"});
         assert!(!can_write_memory("bob", "alice", &meta)); // editor restricted to owner/admin
         assert!(can_write_memory("alice", "alice", &meta));
+    }
+
+    #[test]
+    fn has_access_list_is_presence_not_permissiveness() {
+        assert!(!has_access_list(&serde_json::json!({})));
+        assert!(!has_access_list(&serde_json::json!({ "visible_to": null })));
+        assert!(has_access_list(&serde_json::json!({ "visible_to": [] })));
+        assert!(has_access_list(
+            &serde_json::json!({ "visible_to": "alice" })
+        ));
     }
 
     #[test]

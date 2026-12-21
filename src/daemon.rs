@@ -2353,12 +2353,19 @@ async fn handle_delete(
 /// a mutating endpoint reporting success for a row it did not touch.
 async fn handle_memory_archive(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<ArchiveReq>,
 ) -> (axum::http::StatusCode, String) {
-    let outcome = crate::handlers::archive_memory::archive_memory(
-        serde_json::json!({ "namespace": req.namespace, "id": req.id }),
-        state.vector_store.clone(),
-        state.bus.clone(),
+    // The handler gates writes on the access list, so it must run as the
+    // request's principal, not the daemon process's default one.
+    let principal = request_authenticated_principal(&headers);
+    let outcome = crate::server::with_authenticated_principal(
+        &principal,
+        crate::handlers::archive_memory::archive_memory(
+            serde_json::json!({ "namespace": req.namespace, "id": req.id }),
+            state.vector_store.clone(),
+            state.bus.clone(),
+        ),
     )
     .await;
     let status = match &outcome {
@@ -5043,6 +5050,99 @@ mod tests {
             .await
             .unwrap();
         daemon.await.unwrap().unwrap();
+    }
+
+    /// The archive route runs the handler as the request's principal, so the
+    /// `visible_to` write gate sees the caller and not the daemon process. A
+    /// viewer may read the row but not archive it: the route answers exactly
+    /// what a missing row gets, and nothing is written. An editor entry
+    /// admits the same request.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // current-thread runtime; nothing here re-takes it
+    async fn the_archive_route_gates_on_the_request_principal() {
+        use tower::ServiceExt;
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let root = scratch_root("archive-acl-route");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let store = Arc::new(RecordingStore::default());
+        for (id, visible_to) in [
+            ("viewer-row", serde_json::json!(["viewer-user"])),
+            (
+                "editor-row",
+                serde_json::json!([{ "principal": "editor-user", "role": "editor" }]),
+            ),
+        ] {
+            store.seeded.lock().unwrap().push((
+                "acl-test".to_string(),
+                id.to_string(),
+                vec![0.0; 8],
+                MemoryPayload {
+                    content: format!("row {id}"),
+                    memory_type: "fact".to_string(),
+                    location: String::new(),
+                    user_id: "owner-user".to_string(),
+                    agent_name: None,
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({ "visible_to": visible_to }),
+                },
+            ));
+        }
+        let state = state_with_store(&root, vec![], store.clone()).await;
+        let app = Router::new()
+            .route("/memory/archive", post(handle_memory_archive))
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+        let request = |id: &'static str, as_principal: &'static str| {
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/memory/archive")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    "Bearer test-daemon-token",
+                )
+                .header("x-neurostrata-principal", as_principal)
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "namespace": "acl-test", "id": id }).to_string(),
+                ))
+                .unwrap()
+        };
+
+        let response = app
+            .clone()
+            .oneshot(request("viewer-row", "viewer-user"))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "a viewer may read the row but not archive it"
+        );
+        let body = response_body(response).await;
+        assert!(body.contains("No memory with id viewer-row"), "{body}");
+        assert!(
+            store.upserts().is_empty(),
+            "a refused archive through the route writes nothing: {:?}",
+            store.upserts()
+        );
+
+        let response = app
+            .oneshot(request("editor-row", "editor-user"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert!(
+            store
+                .upserts()
+                .iter()
+                .any(|(ns, id, _, _)| ns == "acl-test" && id == "editor-row"),
+            "an editor entry admits the archive: {:?}",
+            store.upserts()
+        );
     }
 
     /// `POST /bus/metrics` and `neurostrata-mcp bus-metrics` must be the same
