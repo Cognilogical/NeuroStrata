@@ -13216,8 +13216,16 @@ async fn run() -> anyhow::Result<()> {
             Commands::Laya { model, out_dir } => {
                 let model_id = model.unwrap_or_else(|| "v1.11.1".to_string());
                 let target_dir = out_dir.unwrap_or_else(|| "artifacts/laya-bundle".to_string());
-                crate::judgment::laya_onnx::LayaOnnxProvider::fetch_model(&model_id, &target_dir)
-                    .await?;
+                let config = Config::load()?;
+                let anchor = crate::judgment::laya_onnx::LayaTrustAnchor::from_config(
+                    &config.deduplication,
+                )?;
+                crate::judgment::laya_onnx::LayaOnnxProvider::fetch_model_with_anchor(
+                    &model_id,
+                    &target_dir,
+                    &anchor,
+                )
+                .await?;
                 println!(
                     "Laya model '{}' fetched and verified to '{}'",
                     model_id, target_dir
