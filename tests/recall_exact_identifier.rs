@@ -1625,6 +1625,110 @@ fn parse_cfg_test_item(
     ))
 }
 
+fn normalize_macro_ident(text: &str) -> String {
+    text.strip_prefix("r#").unwrap_or(text).to_string()
+}
+
+fn is_validated_macro_path(segments: &[String]) -> bool {
+    let Some(last) = segments.last().map(String::as_str) else {
+        return false;
+    };
+    if !matches!(
+        last,
+        "format"
+            | "format_args"
+            | "vec"
+            | "concat"
+            | "println"
+            | "print"
+            | "eprintln"
+            | "eprint"
+            | "write"
+            | "writeln"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "matches"
+            | "panic"
+            | "unreachable"
+            | "todo"
+            | "dbg"
+    ) {
+        return false;
+    }
+    segments.len() == 1 || segments[0] == "std" || segments[0] == "core"
+}
+
+fn skip_production_macro_rules_definition(
+    tokens: &[Tok],
+    start: usize,
+) -> Result<Option<usize>, String> {
+    if !tokens_ident_is(tokens, start, "macro_rules") || !tokens_is(tokens, start + 1, "!") {
+        return Ok(None);
+    }
+    match tokens.get(start + 2) {
+        Some(tok) if tok.kind == TokKind::Ident => {}
+        _ => return Ok(None),
+    }
+    let delim = start + 3;
+    let (open, close) = match tokens.get(delim) {
+        Some(tok) if tok.text == "{" => ("{", "}"),
+        Some(tok) if tok.text == "(" => ("(", ")"),
+        Some(tok) if tok.text == "[" => ("[", "]"),
+        _ => {
+            return Err(format!("malformed macro_rules definition at token {start}"));
+        }
+    };
+    let mut end = matching_delim_end(tokens, delim, open, close)
+        .ok_or_else(|| format!("unclosed macro_rules definition at token {start}"))?;
+    if tokens_is(tokens, end, ";") {
+        end += 1;
+    }
+    Ok(Some(end))
+}
+
+fn production_macro_invocation_end(
+    tokens: &[Tok],
+    start: usize,
+) -> Result<Option<(usize, Vec<String>)>, String> {
+    let Some(first) = tokens.get(start) else {
+        return Ok(None);
+    };
+    if first.kind != TokKind::Ident {
+        return Ok(None);
+    }
+    let mut segments = vec![normalize_macro_ident(&first.text)];
+    let mut j = start + 1;
+    while tokens_is(tokens, j, ":") && tokens_is(tokens, j + 1, ":") {
+        match tokens.get(j + 2) {
+            Some(tok) if tok.kind == TokKind::Ident => {
+                segments.push(normalize_macro_ident(&tok.text));
+                j += 3;
+            }
+            _ => return Ok(None),
+        }
+    }
+    if !tokens_is(tokens, j, "!") {
+        return Ok(None);
+    }
+    j += 1;
+    let (open, close) = match tokens.get(j) {
+        Some(tok) if tok.text == "{" => ("{", "}"),
+        Some(tok) if tok.text == "(" => ("(", ")"),
+        Some(tok) if tok.text == "[" => ("[", "]"),
+        _ => return Ok(None),
+    };
+    let mut end = matching_delim_end(tokens, j, open, close)
+        .ok_or_else(|| format!("unclosed macro invocation at token {start}"))?;
+    if tokens_is(tokens, end, ";") {
+        end += 1;
+    }
+    Ok(Some((end, segments)))
+}
+
 fn strip_cfg_test_range(
     tokens: &[Tok],
     start: usize,
@@ -1711,6 +1815,16 @@ fn strip_cfg_test_range(
             i = close;
             continue;
         }
+        if let Some(def_end) = skip_production_macro_rules_definition(tokens, i)? {
+            i = def_end;
+            continue;
+        }
+        if let Some((macro_end, segments)) = production_macro_invocation_end(tokens, i)? {
+            if !is_validated_macro_path(&segments) {
+                i = macro_end;
+                continue;
+            }
+        }
         out.push(tokens[i].clone());
         i += 1;
     }
@@ -1787,6 +1901,134 @@ fn production_tokens_from_modules(
     Ok(out)
 }
 
+fn find_trait_body(tokens: &[Tok], trait_name: &str) -> Option<(usize, usize)> {
+    let mut i = 0usize;
+    while i + 1 < tokens.len() {
+        if tokens_ident_is(tokens, i, "trait") && tokens_ident_is(tokens, i + 1, trait_name) {
+            let mut j = i + 2;
+            while j < tokens.len() {
+                if tokens[j].kind == TokKind::Punct {
+                    match tokens[j].text.as_str() {
+                        "{" => {
+                            let close = matching_delim_end(tokens, j, "{", "}")?;
+                            return Some((j + 1, close - 1));
+                        }
+                        ";" => break,
+                        "(" => {
+                            j = matching_delim_end(tokens, j, "(", ")")?;
+                            continue;
+                        }
+                        "[" => {
+                            j = matching_delim_end(tokens, j, "[", "]")?;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn tokens_contain_trait_method_declaration(tokens: &[Tok], trait_name: &str, name: &str) -> bool {
+    let Some((body_start, body_end)) = find_trait_body(tokens, trait_name) else {
+        return false;
+    };
+    let mut i = body_start;
+    let mut depth = 0usize;
+    while i < body_end {
+        if tokens[i].kind == TokKind::Punct {
+            match tokens[i].text.as_str() {
+                "{" => {
+                    depth += 1;
+                    i += 1;
+                    continue;
+                }
+                "}" => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    continue;
+                }
+                "(" => {
+                    let Some(end) = matching_delim_end(tokens, i, "(", ")") else {
+                        return false;
+                    };
+                    i = end;
+                    continue;
+                }
+                "[" => {
+                    let Some(end) = matching_delim_end(tokens, i, "[", "]") else {
+                        return false;
+                    };
+                    i = end;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if depth == 0
+            && tokens_ident_is(tokens, i, "fn")
+            && tokens_ident_is(tokens, i + 1, name)
+            && matches!(
+                tokens.get(i + 2),
+                Some(tok) if tok.kind == TokKind::Punct && (tok.text == "(" || tok.text == "<")
+            )
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn tokens_contain_top_level_pub_struct(tokens: &[Tok], name: &str) -> bool {
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < tokens.len() {
+        if tokens[i].kind == TokKind::Punct {
+            match tokens[i].text.as_str() {
+                "{" => {
+                    depth += 1;
+                    i += 1;
+                    continue;
+                }
+                "}" => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    continue;
+                }
+                "(" => {
+                    let Some(end) = matching_delim_end(tokens, i, "(", ")") else {
+                        return false;
+                    };
+                    i = end;
+                    continue;
+                }
+                "[" => {
+                    let Some(end) = matching_delim_end(tokens, i, "[", "]") else {
+                        return false;
+                    };
+                    i = end;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if depth == 0
+            && tokens_ident_is(tokens, i, "pub")
+            && tokens_ident_is(tokens, i + 1, "struct")
+            && tokens_ident_is(tokens, i + 2, name)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn check_raw_distance_semantic_contract(
     modules: &[(&str, &str)],
     traits: &str,
@@ -1836,17 +2078,17 @@ fn check_raw_distance_semantic_contract(
     // comments, doc comments, and string literals cannot satisfy it.
     let trait_tokens = lex_rust(traits)?;
     let (trait_code, _) = strip_cfg_test_modules(&trait_tokens)?;
+    for name in ["nearest_by_raw_distance", "find_active_exact_content"] {
+        if !tokens_contain_trait_method_declaration(&trait_code, "VectorStore", name) {
+            return Err(format!("traits.rs must declare the contract name: {name}"));
+        }
+    }
     for name in [
-        "nearest_by_raw_distance",
-        "find_active_exact_content",
         "RawDistanceQuery",
         "RawDistanceCandidate",
         "ExactContentCandidate",
     ] {
-        if !trait_code
-            .iter()
-            .any(|tok| tok.kind == TokKind::Ident && tok.text == name)
-        {
+        if !tokens_contain_top_level_pub_struct(&trait_code, name) {
             return Err(format!("traits.rs must declare the contract name: {name}"));
         }
     }
@@ -1875,7 +2117,10 @@ fn valid_lane_source() -> &'static str {
 }
 
 fn valid_traits_source() -> &'static str {
-    "fn nearest_by_raw_distance();\nfn find_active_exact_content();\n\
+    "pub trait VectorStore {\n\
+         fn nearest_by_raw_distance();\n\
+         fn find_active_exact_content();\n\
+     }\n\
      pub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\n\
      pub struct ExactContentCandidate;\n"
 }
@@ -2341,7 +2586,7 @@ fn attributed_cfg_test_expression_statements_do_not_supply_recall_guard_evidence
 fn attributed_cfg_test_generics_and_block_expressions_do_not_supply_recall_guard_evidence() {
     let production_without_exact =
         valid_lane_source().replace("AND m.content = '{}'", "AND m.content = 'other'");
-    let trait_fixture = "fn nearest_by_raw_distance();\nfn find_active_exact_content();\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\nstruct Holder {\n    #[cfg(test)]\n    field: HashMap<String, Vec<HashMap<u8, RawDistanceQuery>>>,\n}\n";
+    let trait_fixture = "pub trait VectorStore {\n    fn nearest_by_raw_distance();\n    fn find_active_exact_content();\n}\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\nstruct Holder {\n    #[cfg(test)]\n    field: HashMap<String, Vec<HashMap<u8, RawDistanceQuery>>>,\n}\n";
     let error =
         check_raw_distance_semantic_contract(&[("ladybug.rs", valid_lane_source())], trait_fixture)
             .expect_err(
@@ -2922,7 +3167,7 @@ fn non_test_attribute_evidence_does_not_supply_recall_guard_evidence() {
         "error should name R16 decimalization: {error}"
     );
 
-    let trait_attr = "fn nearest_by_raw_distance();\nfn find_active_exact_content();\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n#[allow(RawDistanceQuery)]\nconst DOC: &str = \"\";\n";
+    let trait_attr = "pub trait VectorStore {\n    fn nearest_by_raw_distance();\n    fn find_active_exact_content();\n}\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n#[allow(RawDistanceQuery)]\nconst DOC: &str = \"\";\n";
     let trait_tokens = lex_rust(trait_attr).expect("trait attr fixture lexes");
     let (trait_code, _) = strip_cfg_test_modules(&trait_tokens).expect("trait attr fixture strips");
     let trait_text = trait_code
@@ -3060,7 +3305,7 @@ fn inner_attribute_evidence_does_not_supply_recall_guard_evidence() {
         "error should name a missing lane marker: {error}"
     );
 
-    let trait_attribute = "#![allow(RawDistanceQuery)]\nfn nearest_by_raw_distance();\nfn find_active_exact_content();\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\nstruct DOC;\n";
+    let trait_attribute = "#![allow(RawDistanceQuery)]\npub trait VectorStore {\n    fn nearest_by_raw_distance();\n    fn find_active_exact_content();\n}\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\nstruct DOC;\n";
     let trait_tokens = lex_rust(trait_attribute).expect("inner trait fixture lexes");
     let (trait_code, _) =
         strip_cfg_test_modules(&trait_tokens).expect("inner trait fixture strips");
@@ -3276,6 +3521,181 @@ fn spaced_attribute_syntax_does_not_supply_recall_guard_evidence() {
         valid_traits_source(),
     )
     .expect("production lane after spaced attributes must satisfy the contract");
+}
+
+#[test]
+fn raw_module_identifiers_are_normalized_for_recall_cfg_test_exclusion() {
+    let root_source =
+        "pub struct LadybugStore;\nmod r#type {\n    #[cfg(test)]\n    mod fake;\n}\n";
+    for (label, child_rel) in [
+        ("file", "ladybug/type/fake.rs"),
+        ("directory", "ladybug/type/fake/deeper.rs"),
+    ] {
+        let modules = [
+            ("ladybug.rs", root_source),
+            (child_rel, valid_lane_source()),
+        ];
+        let error = check_raw_distance_semantic_contract(&modules, valid_traits_source())
+            .expect_err("cfg(test) child under raw-ident module must be excluded");
+        assert!(
+            error.contains("exact-content dedup must match content by equality"),
+            "{label}: excluded child must leave equality missing: {error}"
+        );
+    }
+    let nested_root = "pub struct LadybugStore;\nmod r#type {\n    mod inner {\n        #[cfg(test)]\n        mod fake;\n    }\n}\n";
+    let nested_modules = [
+        ("ladybug.rs", nested_root),
+        ("ladybug/type/inner/fake.rs", valid_lane_source()),
+    ];
+    let error = check_raw_distance_semantic_contract(&nested_modules, valid_traits_source())
+        .expect_err("nested cfg(test) child under raw-ident inline modules must be excluded");
+    assert!(
+        error.contains("exact-content dedup must match content by equality"),
+        "nested: excluded child must leave equality missing: {error}"
+    );
+    let production_root = "pub struct LadybugStore;\nmod r#type {\n    pub mod real;\n}\n";
+    let production_modules = [
+        ("ladybug.rs", production_root),
+        ("ladybug/type/real.rs", valid_lane_source()),
+    ];
+    check_raw_distance_semantic_contract(&production_modules, valid_traits_source())
+        .expect("production child under raw-ident module must remain evidence");
+}
+
+#[test]
+fn macro_bodies_and_invocations_do_not_supply_recall_guard_evidence() {
+    let traits = valid_traits_source();
+    let production_without_exact =
+        valid_lane_source().replace("AND m.content = '{}'", "AND m.content = 'other'");
+    for (label, prefix, suffix) in [
+        (
+            "macro_rules equality decoy",
+            "macro_rules! decoy { () => { ",
+            " }; }\n",
+        ),
+        ("macro call equality decoy", "decoy! { ", " }\n"),
+    ] {
+        let fixture = format!(
+            "{production_without_exact}\n{prefix}const EXACT: &str = \"AND m.content = '{{}}'\";\n{suffix}"
+        );
+        let error =
+            check_raw_distance_semantic_contract(&[("ladybug.rs", fixture.as_str())], traits)
+                .expect_err("macro decoy must not supply equality evidence");
+        assert!(
+            error.contains("exact-content dedup must match content by equality"),
+            "{label}: error should name equality: {error}"
+        );
+    }
+
+    let trait_macro_decoy = "pub trait VectorStore { fn nearest_by_raw_distance(); fn find_active_exact_content(); }\nmacro_rules! decoy { () => { pub struct RawDistanceQuery; pub struct RawDistanceCandidate; pub struct ExactContentCandidate; }; }\n";
+    let error = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", valid_lane_source())],
+        trait_macro_decoy,
+    )
+    .expect_err("macro_rules body must not declare trait types");
+    assert!(
+        error.contains("RawDistanceQuery")
+            || error.contains("RawDistanceCandidate")
+            || error.contains("ExactContentCandidate"),
+        "error must name the missing pub struct type: {error}"
+    );
+    let trait_macro_call = "pub trait VectorStore { fn nearest_by_raw_distance(); fn find_active_exact_content(); }\ndecoy! { pub struct RawDistanceQuery; pub struct RawDistanceCandidate; pub struct ExactContentCandidate; }\n";
+    let error = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", valid_lane_source())],
+        trait_macro_call,
+    )
+    .expect_err("macro invocation must not declare trait types");
+    assert!(
+        error.contains("RawDistanceQuery")
+            || error.contains("RawDistanceCandidate")
+            || error.contains("ExactContentCandidate"),
+        "error must name the missing pub struct type: {error}"
+    );
+
+    let formatted_real_code = "fn lane(dim: usize) {\n    let q = format!(\"AND m.content = '{}' ORDER BY dist ASC, m.id ASC array_distance(m.embedding, {}) {}\", vec![\"0.0\"; dim].join(\",\"));\n    let _ = q;\n}\n";
+    check_raw_distance_semantic_contract(&[("ladybug.rs", formatted_real_code)], traits)
+        .expect("legitimate format!/vec! real code must remain guard evidence");
+}
+
+#[test]
+fn trait_contract_requires_vector_store_body_and_exact_declaration_kinds() {
+    let structs = "pub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n";
+    let wrong_scopes = [
+        (
+            "other trait",
+            format!(
+                "{structs}pub trait Other {{ fn nearest_by_raw_distance(); fn find_active_exact_content(); }}\n"
+            ),
+        ),
+        (
+            "free functions",
+            format!(
+                "{structs}fn nearest_by_raw_distance() {{}} fn find_active_exact_content() {{}}\n"
+            ),
+        ),
+        (
+            "const and type method names",
+            format!(
+                "{structs}const nearest_by_raw_distance: usize = 0; type find_active_exact_content = ();\n"
+            ),
+        ),
+        (
+            "wrong kind inside VectorStore",
+            format!(
+                "{structs}pub trait VectorStore {{ const nearest_by_raw_distance: usize; type find_active_exact_content; }}\n"
+            ),
+        ),
+        (
+            "nested functions in default method",
+            format!(
+                "{structs}pub trait VectorStore {{ fn other() {{ fn nearest_by_raw_distance() {{}} fn find_active_exact_content() {{}} }} }}\n"
+            ),
+        ),
+    ];
+    for (label, source) in wrong_scopes {
+        let error =
+            check_raw_distance_semantic_contract(&[("ladybug.rs", valid_lane_source())], &source)
+                .expect_err("wrong-scope trait methods must fail");
+        assert!(
+            error.contains("nearest_by_raw_distance")
+                || error.contains("find_active_exact_content"),
+            "{label}: error must name the missing VectorStore method: {error}"
+        );
+    }
+
+    let methods =
+        "pub trait VectorStore { fn nearest_by_raw_distance(); fn find_active_exact_content(); }\n";
+    for (label, source) in [
+        (
+            "const and type instead of pub struct",
+            format!("{methods}pub const RawDistanceQuery: usize = 0; pub type RawDistanceCandidate = (); pub enum ExactContentCandidate {{ A }}\n"),
+        ),
+        (
+            "non-pub struct",
+            format!("{methods}struct RawDistanceQuery; pub struct RawDistanceCandidate; pub struct ExactContentCandidate;\n"),
+        ),
+        (
+            "nested pub struct",
+            format!("{methods}fn holder() {{ pub struct RawDistanceQuery; }} pub struct RawDistanceCandidate; pub struct ExactContentCandidate;\n"),
+        ),
+    ] {
+        let error = check_raw_distance_semantic_contract(
+            &[("ladybug.rs", valid_lane_source())],
+            &source,
+        )
+        .expect_err("wrong-scope or wrong-kind type declarations must fail");
+        assert!(
+            error.contains("RawDistanceQuery") || error.contains("RawDistanceCandidate") || error.contains("ExactContentCandidate"),
+            "{label}: error must name the missing pub struct: {error}"
+        );
+    }
+
+    let valid_with_macro_decoy_like = valid_traits_source();
+    check_raw_distance_semantic_contract(
+        &[("ladybug.rs", valid_lane_source())],
+        valid_with_macro_decoy_like,
+    )
+    .expect("valid VectorStore and pub struct fixture must pass");
 }
 
 #[test]

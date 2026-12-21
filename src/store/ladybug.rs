@@ -42219,7 +42219,7 @@ eurostrata\src\daemon.rs",
             if inline_mod_keyword_at(bytes, i) {
                 let after_mod = skip_rust_ws(bytes, i + 3);
                 if let Some(name_end) = rust_ident_end(bytes, after_mod) {
-                    let name = String::from_utf8_lossy(&bytes[after_mod..name_end]).into_owned();
+                    let name = normalized_raw_ident(&bytes[after_mod..name_end]);
                     let after_name = skip_rust_ws(bytes, name_end);
                     if bytes.get(after_name) == Some(&b';') {
                         let mut parts = prefix.to_vec();
@@ -43024,7 +43024,7 @@ eurostrata\src\daemon.rs",
                     "malformed #[cfg(test)] mod item at byte {name_start}"
                 ));
             }
-            let name = String::from_utf8_lossy(&bytes[name_start..j]).into_owned();
+            let name = normalized_raw_ident(&bytes[name_start..j]);
             j = skip_rust_ws(bytes, j);
             if bytes.get(j) == Some(&b';') {
                 return Ok(Some((j + 1, vec![name])));
@@ -43093,6 +43093,15 @@ eurostrata\src\daemon.rs",
         Err(format!("unsupported #[cfg(test)] item at byte {j}"))
     }
 
+    fn normalized_raw_ident(bytes: &[u8]) -> String {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        if let Some(stripped) = text.strip_prefix("r#") {
+            stripped.to_string()
+        } else {
+            text
+        }
+    }
+
     fn inline_mod_keyword_at(bytes: &[u8], at: usize) -> bool {
         if !keyword_at(bytes, at, b"mod") {
             return false;
@@ -43111,6 +43120,137 @@ eurostrata\src\daemon.rs",
             }
         }
         true
+    }
+
+    fn bare_keyword_at(bytes: &[u8], at: usize, keyword: &[u8]) -> bool {
+        if !keyword_at(bytes, at, keyword) {
+            return false;
+        }
+        if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_') {
+            return false;
+        }
+        if at >= 2
+            && bytes[at - 1] == b'#'
+            && bytes[at - 2] == b'r'
+            && (at == 2 || !(bytes[at - 3].is_ascii_alphanumeric() || bytes[at - 3] == b'_'))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn is_validated_macro_path(segments: &[String]) -> bool {
+        let Some(last) = segments.last().map(String::as_str) else {
+            return false;
+        };
+        if !matches!(
+            last,
+            "format"
+                | "format_args"
+                | "vec"
+                | "concat"
+                | "println"
+                | "print"
+                | "eprintln"
+                | "eprint"
+                | "write"
+                | "writeln"
+                | "assert"
+                | "assert_eq"
+                | "assert_ne"
+                | "debug_assert"
+                | "debug_assert_eq"
+                | "debug_assert_ne"
+                | "matches"
+                | "panic"
+                | "unreachable"
+                | "todo"
+                | "dbg"
+        ) {
+            return false;
+        }
+        segments.len() == 1 || segments[0] == "std" || segments[0] == "core"
+    }
+
+    fn skip_production_macro_rules_definition(
+        bytes: &[u8],
+        start: usize,
+    ) -> Result<Option<usize>, String> {
+        if !bare_keyword_at(bytes, start, b"macro_rules") {
+            return Ok(None);
+        }
+        let mut j = skip_rust_trivia(bytes, start + "macro_rules".len())?;
+        if bytes.get(j) != Some(&b'!') {
+            return Ok(None);
+        }
+        j = skip_rust_trivia(bytes, j + 1)?;
+        let Some(name_end) = rust_ident_end(bytes, j) else {
+            return Err(format!(
+                "malformed macro_rules definition missing name at byte {start}"
+            ));
+        };
+        j = skip_rust_trivia(bytes, name_end)?;
+        let (open, close) = match bytes.get(j) {
+            Some(b'{') => (b'{', b'}'),
+            Some(b'(') => (b'(', b')'),
+            Some(b'[') => (b'[', b']'),
+            _ => {
+                return Err(format!(
+                    "malformed macro_rules definition missing delimiter at byte {start}"
+                ));
+            }
+        };
+        let mut end = matching_delim_end(bytes, j, open, close)?
+            .ok_or_else(|| format!("unclosed macro_rules definition at byte {start}"))?;
+        let after = skip_rust_ws(bytes, end);
+        if bytes.get(after) == Some(&b';') {
+            end = after + 1;
+        }
+        Ok(Some(end))
+    }
+
+    fn production_macro_invocation_end(
+        bytes: &[u8],
+        start: usize,
+    ) -> Result<Option<(usize, Vec<String>)>, String> {
+        if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            return Ok(None);
+        }
+        let Some(ident_end) = rust_ident_end(bytes, start) else {
+            return Ok(None);
+        };
+        let mut segments = vec![normalized_raw_ident(&bytes[start..ident_end])];
+        let mut j = ident_end;
+        loop {
+            let sep = skip_rust_trivia(bytes, j)?;
+            if let Some(next) = cfg_path_sep_end(bytes, sep) {
+                if let Some(end) = rust_ident_end(bytes, next) {
+                    segments.push(normalized_raw_ident(&bytes[next..end]));
+                    j = end;
+                    continue;
+                }
+            }
+            j = sep;
+            break;
+        }
+        let bang = skip_rust_trivia(bytes, j)?;
+        if bytes.get(bang) != Some(&b'!') {
+            return Ok(None);
+        }
+        let delim = skip_rust_trivia(bytes, bang + 1)?;
+        let (open, close) = match bytes.get(delim) {
+            Some(b'{') => (b'{', b'}'),
+            Some(b'(') => (b'(', b')'),
+            Some(b'[') => (b'[', b']'),
+            _ => return Ok(None),
+        };
+        let mut end = matching_delim_end(bytes, delim, open, close)?
+            .ok_or_else(|| format!("unclosed macro invocation at byte {start}"))?;
+        let after = skip_rust_ws(bytes, end);
+        if bytes.get(after) == Some(&b';') {
+            end = after + 1;
+        }
+        Ok(Some((end, segments)))
     }
 
     fn strip_cfg_test_range(
@@ -43186,7 +43326,7 @@ eurostrata\src\daemon.rs",
             if inline_mod_keyword_at(bytes, i) {
                 let after_mod = skip_rust_ws(bytes, i + 3);
                 if let Some(name_end) = rust_ident_end(bytes, after_mod) {
-                    let name = String::from_utf8_lossy(&bytes[after_mod..name_end]).into_owned();
+                    let name = normalized_raw_ident(&bytes[after_mod..name_end]);
                     let after_name = skip_rust_ws(bytes, name_end);
                     if bytes.get(after_name) == Some(&b'{') {
                         let close = matching_delim_end(bytes, after_name, b'{', b'}')?
@@ -43209,6 +43349,16 @@ eurostrata\src\daemon.rs",
                         i = close;
                         continue;
                     }
+                }
+            }
+            if let Some(def_end) = skip_production_macro_rules_definition(bytes, i)? {
+                i = def_end;
+                continue;
+            }
+            if let Some((macro_end, segments)) = production_macro_invocation_end(bytes, i)? {
+                if !is_validated_macro_path(&segments) {
+                    i = macro_end;
+                    continue;
                 }
             }
             out.push(bytes[i]);
@@ -45712,6 +45862,212 @@ eurostrata\src\daemon.rs",
         );
         check_wal_recovery_source_contract(&text)
             .expect("production WAL after spaced attributes must pass");
+    }
+
+    #[test]
+    fn raw_module_identifiers_are_normalized_for_inline_guard_exclusion() {
+        let for_testing_child = "pub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let wal_child = wal_recovery_source_fixture();
+        for (label, child_rel) in [
+            ("file", "ladybug/type/fake.rs"),
+            ("directory", "ladybug/type/fake/deeper.rs"),
+        ] {
+            let tree = write_temp_ladybug_tree(
+                "raw-ident-for-testing",
+                &[
+                    (
+                        "ladybug.rs",
+                        "mod r#type {\n    #[cfg(test)]\n    mod fake;\n}\npub fn other() {}\n",
+                    ),
+                    (child_rel, for_testing_child),
+                ],
+            );
+            let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+                .expect("production module tree readable");
+            let result = check_for_testing_uses_small_max_db_size(&production);
+            let _ = std::fs::remove_dir_all(&tree);
+            assert!(
+                !production.contains("max_db_size(max_db_size)"),
+                "{label}: raw-ident cfg(test) child must be excluded: {production}"
+            );
+            let error =
+                result.expect_err("raw-ident cfg(test) child must not satisfy for_testing guard");
+            assert!(
+                error.contains("for_testing exists"),
+                "{label}: error must say production for_testing is missing: {error}"
+            );
+
+            let tree = write_temp_ladybug_tree(
+                "raw-ident-wal",
+                &[
+                    (
+                        "ladybug.rs",
+                        "mod r#type {\n    #[cfg(test)]\n    mod fake;\n}\npub fn other() {}\n",
+                    ),
+                    (child_rel, wal_child.as_str()),
+                ],
+            );
+            let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+                .expect("production module tree readable");
+            let result = check_wal_recovery_source_contract(&production);
+            let _ = std::fs::remove_dir_all(&tree);
+            assert!(
+                !production.contains("Database::new"),
+                "{label}: raw-ident cfg(test) WAL child must be excluded: {production}"
+            );
+            let error = result.expect_err("raw-ident cfg(test) child must not satisfy WAL guard");
+            assert!(
+                error.contains("the shared opener is defined"),
+                "{label}: error must say production opener is missing: {error}"
+            );
+        }
+
+        let nested_root = "mod r#type {\n    mod inner {\n        #[cfg(test)]\n        mod fake;\n    }\n}\npub fn other() {}\n";
+        let nested_tree = write_temp_ladybug_tree(
+            "raw-ident-nested",
+            &[
+                ("ladybug.rs", nested_root),
+                ("ladybug/type/inner/fake.rs", for_testing_child),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&nested_tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_for_testing_uses_small_max_db_size(&production);
+        let _ = std::fs::remove_dir_all(&nested_tree);
+        assert!(
+            !production.contains("max_db_size(max_db_size)"),
+            "nested raw-ident cfg(test) child must be excluded: {production}"
+        );
+        let error = result.expect_err("nested raw-ident cfg(test) child must not satisfy guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "nested: error must say production for_testing is missing: {error}"
+        );
+
+        let production_root = "mod r#type {\n    pub mod real;\n}\npub fn other() {}\n";
+        let positive_tree = write_temp_ladybug_tree(
+            "raw-ident-positive",
+            &[
+                ("ladybug.rs", production_root),
+                ("ladybug/type/real.rs", for_testing_child),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&positive_tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let _ = std::fs::remove_dir_all(&positive_tree);
+        assert!(
+            production.contains("max_db_size(max_db_size)"),
+            "production child under raw-ident module must remain evidence: {production}"
+        );
+        check_for_testing_uses_small_max_db_size(&production)
+            .expect("production child under raw-ident module must satisfy guard");
+
+        let positive_wal_tree = write_temp_ladybug_tree(
+            "raw-ident-positive-wal",
+            &[
+                ("ladybug.rs", production_root),
+                ("ladybug/type/real.rs", wal_child.as_str()),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&positive_wal_tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let _ = std::fs::remove_dir_all(&positive_wal_tree);
+        assert!(
+            production.contains("Database::new"),
+            "production WAL child under raw-ident module must remain evidence: {production}"
+        );
+        check_wal_recovery_source_contract(&production)
+            .expect("production WAL child under raw-ident module must satisfy guard");
+    }
+
+    #[test]
+    fn macro_bodies_and_invocations_do_not_supply_inline_guard_evidence() {
+        let for_testing_body = "pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }";
+        for (label, source) in [
+            (
+                "for_testing macro_rules decoy",
+                format!("macro_rules! decoy {{ () => {{ {for_testing_body} }}; }}\npub fn other() {{}}\n"),
+            ),
+            (
+                "for_testing macro invocation decoy",
+                format!("decoy! {{ {for_testing_body} }}\npub fn other() {{}}\n"),
+            ),
+        ] {
+            let production = production_ladybug_sources(&[(
+                "ladybug.rs".to_string(),
+                source,
+            )])
+            .expect("macro decoy fixture strips to other production item");
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("for_testing") && !text.contains("max_db_size"),
+                "{label}: macro decoy leaked into production: {text}"
+            );
+            let error = check_for_testing_uses_small_max_db_size(&text)
+                .expect_err("macro decoy must not satisfy for_testing guard");
+            assert!(
+                error.contains("for_testing exists"),
+                "{label}: error must say production for_testing is missing: {error}"
+            );
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, source) in [
+            (
+                "WAL macro_rules decoy",
+                format!("macro_rules! decoy {{ () => {{ {valid_wal} }}; }}\npub fn other() {{}}\n"),
+            ),
+            (
+                "WAL macro invocation decoy",
+                format!("decoy! {{ {valid_wal} }}\npub fn other() {{}}\n"),
+            ),
+        ] {
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .expect("WAL macro decoy fixture strips to other production item");
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("Database::new") && !text.contains("open_in_mode"),
+                "{label}: WAL macro decoy leaked into production: {text}"
+            );
+            let error = check_wal_recovery_source_contract(&text)
+                .expect_err("macro decoy must not satisfy WAL guard");
+            assert!(
+                error.contains("the shared opener is defined"),
+                "{label}: error must say production opener is missing: {error}"
+            );
+        }
+
+        let positive_for_testing = "pub fn other() {}\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            positive_for_testing.to_string(),
+        )])
+        .expect("normal for_testing code must remain production");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("normal for_testing code must satisfy the guard");
+
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), valid_wal.clone())])
+                .expect("normal WAL code must remain production");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        check_wal_recovery_source_contract(&text).expect("normal WAL code must satisfy the guard");
     }
 
     #[test]
