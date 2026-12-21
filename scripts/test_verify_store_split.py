@@ -21,6 +21,10 @@ EVAL_CONTRACT_ARTIFACT = (
     REPO_ROOT
     / "docs/superpowers/plans/2026-12-20-ladybug-eval-contract.json"
 )
+M0_GUARD_DELTA_ARTIFACT = (
+    REPO_ROOT
+    / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
+)
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -73,6 +77,25 @@ EXPECTED_EVAL_CONTRACT = {
     "baseline_artifact": (
         "docs/superpowers/plans/2026-12-20-ladybug-module-split-baseline.json"
     ),
+    "m0_guard_delta": (
+        "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
+    ),
+    "baseline_policy": {
+        "clean_base_baseline": (
+            "Retained frozen at 45b91cbd16069b11cb723de87dffb5e02c0c6165 as "
+            "historical provenance and clean-tree reference; never regenerated "
+            "from a candidate branch."
+        ),
+        "m0_guard_delta": (
+            "Exact-hash approved M0 guard additions and changes only; verify "
+            "without it rejects drift and no entry can authorize a drop."
+        ),
+        "first_production_slice": (
+            "Capture a fresh item manifest from the merged M0 head before the "
+            "first production-code move; the clean-base baseline remains "
+            "provenance only."
+        ),
+    },
     "status": "frozen_for_m0_review",
     "per_shard_timing": {
         "status": "unavailable_local_environment",
@@ -294,6 +317,15 @@ def keys(manifest_path: Path) -> set[str]:
     return {item["key"] for item in doc["items"]}
 
 
+def item_hashes(manifest_path: Path) -> dict[str, str]:
+    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    return {item["key"]: item["hash"] for item in doc["items"]}
+
+
+def write_delta(path: Path, doc: dict) -> None:
+    path.write_text(json.dumps(doc), encoding="utf-8")
+
+
 def load_strict_json(path: Path):
     def reject_duplicate_keys(pairs):
         obj = {}
@@ -365,6 +397,7 @@ tokio::task_local! { static T: i32; }
         self.assertEqual(doc["schema_version"], 1)
         found = {item["key"] for item in doc["items"]}
         expected = {
+            "mod:store::ladybug::tests",
             "struct:store::ladybug::Thing",
             "impl:store::ladybug::Thing::one,two",
             "fn:store::ladybug::tests::works",
@@ -596,7 +629,9 @@ pub(crate) mod tests {
         write(self.root, "src/store/ladybug.rs", base_source)
         base = self.root / "base.json"
         self.assertEqual(inventory(self.root, base).returncode, 0)
-        self.assertEqual(keys(base), {"fn:store::ladybug::tests::works"})
+        self.assertEqual(
+            keys(base), {"mod:store::ladybug::tests", "fn:store::ladybug::tests::works"}
+        )
         variants = [
             base_source.replace("#[cfg(test)]\n", ""),
             base_source.replace("pub(crate) mod tests", "mod tests"),
@@ -610,6 +645,219 @@ pub(crate) mod tests {
         write(self.root, "src/store/ladybug.rs", "fn works() { 1 }\n")
         result = verify(base, self.root)
         self.assertNotEqual(result.returncode, 0)
+
+    def test_inline_module_extraction_preserves_item_hashes_without_move_map(self) -> None:
+        inline_source = """/// Test module docs.
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    const LIMIT: usize = 2;
+
+    #[test]
+    fn works() {
+        assert_eq!(LIMIT, 2);
+    }
+}
+"""
+        write(self.root, "src/store/ladybug.rs", inline_source)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        expected_hashes = item_hashes(base)
+        self.assertEqual(
+            set(expected_hashes),
+            {
+                "mod:store::ladybug::tests",
+                "const:store::ladybug::tests::LIMIT",
+                "fn:store::ladybug::tests::works",
+            },
+        )
+
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            """/// Test module docs.
+#[cfg(test)]
+pub(crate) mod tests;
+""",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            """use super::*;
+
+const LIMIT: usize = 2;
+
+#[test]
+fn works() {
+    assert_eq!(LIMIT, 2);
+}
+""",
+        )
+        current = self.root / "current.json"
+        self.assertEqual(inventory(self.root, current).returncode, 0)
+        self.assertEqual(item_hashes(current), expected_hashes)
+        result = verify(base, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+
+    def test_inline_zero_descendant_module_extraction_and_metadata_mutation(self) -> None:
+        inline_source = """/// Empty module docs.
+#[cfg(test)]
+mod empty {}
+"""
+        write(self.root, "src/store/ladybug.rs", inline_source)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        self.assertEqual(keys(base), {"mod:store::ladybug::empty"})
+
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            """/// Empty module docs.
+#[cfg(test)]
+mod empty;
+""",
+        )
+        write(self.root, "src/store/ladybug/empty.rs", "")
+        result = verify(base, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        variants = [
+            inline_source.replace("#[cfg(test)]\n", ""),
+            inline_source.replace("#[cfg(test)]", '#[cfg(any(test, feature = "extra"))]'),
+            inline_source.replace("/// Empty module docs.", "/// Changed docs."),
+        ]
+        for variant in variants:
+            with self.subTest(variant=variant):
+                write(self.root, "src/store/ladybug.rs", variant)
+                result = verify(base, self.root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("changed", (result.stdout + result.stderr).lower())
+
+    def test_inline_module_cfg_attrs_visibility_and_body_mutations_detected(self) -> None:
+        source = """/// Module docs.
+#[cfg(test)]
+pub(crate) mod tests {
+    fn works() {
+        1
+    }
+}
+"""
+        write(self.root, "src/store/ladybug.rs", source)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        variants = [
+            source.replace("#[cfg(test)]\n", ""),
+            source.replace("#[cfg(test)]", '#[cfg(any(test, feature = "extra"))]'),
+            source.replace("/// Module docs.\n", ""),
+            source.replace("pub(crate) mod tests", "mod tests"),
+            source.replace(
+                "#[cfg(test)]\n", "#[cfg(test)]\n#[allow(dead_code)]\n"
+            ),
+            source.replace("fn works() {\n        1", "fn works() {\n        2"),
+        ]
+        for variant in variants:
+            with self.subTest(variant=variant):
+                write(self.root, "src/store/ladybug.rs", variant)
+                result = verify(base, self.root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("changed", (result.stdout + result.stderr).lower())
+
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            """/// Module docs.
+#[cfg(test)]
+pub(crate) mod tests;
+""",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            """    fn works() {
+        1
+    }
+""",
+        )
+        result = verify(base, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            """    fn works() {
+        2
+    }
+""",
+        )
+        result = verify(base, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed", (result.stdout + result.stderr).lower())
+
+    def test_const_generic_function_and_type_headers_keep_body_boundaries(self) -> None:
+        source = """struct Foo<const N: usize = { 1 }> {
+    value: u8,
+}
+
+enum Choice<const N: usize = { 1 }> {
+    One,
+}
+
+struct Wrap<const N: usize>;
+
+fn make<const N: usize>() -> Foo<{ N }> {
+    let x = 1;
+    Foo { value: x }
+}
+
+fn nested<const N: usize>() -> Wrap<{ N }> {
+    let y = 2;
+    Wrap::<{ N }>
+}
+"""
+        write(self.root, "src/store/ladybug.rs", source)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        self.assertEqual(
+            keys(base),
+            {
+                "struct:store::ladybug::Foo",
+                "enum:store::ladybug::Choice",
+                "struct:store::ladybug::Wrap",
+                "fn:store::ladybug::make",
+                "fn:store::ladybug::nested",
+            },
+        )
+        variants = [
+            source.replace("let x = 1;", "let x = 2;"),
+            source.replace("Foo<{ N }>", "Foo<{ N + 1 }>"),
+            source.replace("let y = 2;", "let y = 3;"),
+            source.replace("value: u8,", "value: u16,"),
+            source.replace("const N: usize = { 1 }> {\n    value", "const N: usize = { 2 }> {\n    value"),
+            source.replace("const N: usize = { 1 }> {\n    One", "const N: usize = { 2 }> {\n    One"),
+        ]
+        for variant in variants:
+            with self.subTest(variant=variant[:48]):
+                write(self.root, "src/store/ladybug.rs", variant)
+                result = verify(base, self.root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("changed", (result.stdout + result.stderr).lower())
+
+        write(self.root, "src/store/ladybug.rs", source)
+        make_start = source.index("fn make")
+        make_end = source.index("fn nested")
+        write(
+            self.root,
+            "src/store/ladybug/helpers.rs",
+            source[make_start:make_end],
+        )
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            source[:make_start] + source[make_end:],
+        )
+        result = verify(base, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_inventory_captures_traits_and_type_aliases(self) -> None:
         source = """pub trait RowResult {
@@ -755,6 +1003,357 @@ pub(crate) type Alias<T> = Vec<T>;
         result = verify(base, self.root, "--move-map", str(move_map))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("duplicate", (result.stdout + result.stderr).lower())
+
+    def test_approved_delta_allows_exact_declared_changes_and_additions(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "fn a() { 1 }\nfn b() { 2 }\n")
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        base_hashes = item_hashes(base)
+
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "fn a() { 1 }\nfn b() { 3 }\nfn c() { 4 }\n",
+        )
+        current = self.root / "current.json"
+        self.assertEqual(inventory(self.root, current).returncode, 0)
+        current_hashes = item_hashes(current)
+        delta = self.root / "delta.json"
+        write_delta(
+            delta,
+            {
+                "schema_version": 1,
+                "additions": [
+                    {
+                        "key": "fn:store::ladybug::c",
+                        "hash": current_hashes["fn:store::ladybug::c"],
+                    }
+                ],
+                "changes": [
+                    {
+                        "key": "fn:store::ladybug::b",
+                        "base_hash": base_hashes["fn:store::ladybug::b"],
+                        "head_hash": current_hashes["fn:store::ladybug::b"],
+                    }
+                ],
+            },
+        )
+        result = verify(base, self.root, "--approved-delta", str(delta))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+
+        result = verify(base, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        combined = (result.stdout + result.stderr).lower()
+        self.assertIn("changed", combined)
+        self.assertIn("unexpected", combined)
+
+    def test_approved_delta_rejects_undeclared_stale_and_mismatched_entries(
+        self,
+    ) -> None:
+        base_source = "fn a() { 1 }\nfn b() { 2 }\n"
+        write(self.root, "src/store/ladybug.rs", base_source)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        base_hashes = item_hashes(base)
+
+        def write_current(text: str) -> dict[str, str]:
+            write(self.root, "src/store/ladybug.rs", text)
+            current = self.root / "current.json"
+            self.assertEqual(inventory(self.root, current).returncode, 0)
+            return item_hashes(current)
+
+        delta = self.root / "delta.json"
+        current_hashes = write_current(
+            "fn a() { 1 }\nfn b() { 3 }\nfn c() { 4 }\nfn d() { 5 }\n"
+        )
+        change_b = {
+            "key": "fn:store::ladybug::b",
+            "base_hash": base_hashes["fn:store::ladybug::b"],
+            "head_hash": current_hashes["fn:store::ladybug::b"],
+        }
+        addition_c = {
+            "key": "fn:store::ladybug::c",
+            "hash": current_hashes["fn:store::ladybug::c"],
+        }
+        write_delta(
+            delta,
+            {"schema_version": 1, "additions": [addition_c], "changes": [change_b]},
+        )
+        result = verify(base, self.root, "--approved-delta", str(delta))
+        self.assertNotEqual(result.returncode, 0)
+        combined = (result.stdout + result.stderr).lower()
+        self.assertIn("unexpected", combined)
+        self.assertIn("fn:store::ladybug::d", combined)
+
+        current_hashes = write_current("fn a() { 1 }\nfn b() { 3 }\nfn c() { 4 }\n")
+        cases = [
+            (
+                "addition-hash-mismatch",
+                {
+                    "schema_version": 1,
+                    "additions": [
+                        {"key": "fn:store::ladybug::c", "hash": "0" * 64}
+                    ],
+                    "changes": [change_b],
+                },
+                "hash mismatch",
+            ),
+            (
+                "change-base-hash-mismatch",
+                {
+                    "schema_version": 1,
+                    "additions": [addition_c],
+                    "changes": [
+                        {
+                            "key": "fn:store::ladybug::b",
+                            "base_hash": "0" * 64,
+                            "head_hash": change_b["head_hash"],
+                        }
+                    ],
+                },
+                "base hash mismatch",
+            ),
+            (
+                "change-head-hash-mismatch",
+                {
+                    "schema_version": 1,
+                    "additions": [addition_c],
+                    "changes": [
+                        {
+                            "key": "fn:store::ladybug::b",
+                            "base_hash": change_b["base_hash"],
+                            "head_hash": "0" * 64,
+                        }
+                    ],
+                },
+                "head hash mismatch",
+            ),
+            (
+                "unmatched-addition",
+                {
+                    "schema_version": 1,
+                    "additions": [
+                        {"key": "fn:store::ladybug::missing", "hash": "0" * 64}
+                    ],
+                    "changes": [change_b],
+                },
+                "unmatched approved-delta addition",
+            ),
+            (
+                "unmatched-change",
+                {
+                    "schema_version": 1,
+                    "additions": [addition_c],
+                    "changes": [
+                        {
+                            "key": "fn:store::ladybug::missing",
+                            "base_hash": "0" * 64,
+                            "head_hash": "0" * 64,
+                        }
+                    ],
+                },
+                "not in base manifest",
+            ),
+            (
+                "addition-targets-base-item",
+                {
+                    "schema_version": 1,
+                    "additions": [
+                        {
+                            "key": "fn:store::ladybug::a",
+                            "hash": current_hashes["fn:store::ladybug::a"],
+                        }
+                    ],
+                    "changes": [change_b],
+                },
+                "already in base",
+            ),
+            (
+                "duplicate-addition",
+                {
+                    "schema_version": 1,
+                    "additions": [addition_c, addition_c],
+                    "changes": [change_b],
+                },
+                "duplicate approved-delta",
+            ),
+            (
+                "duplicate-change",
+                {
+                    "schema_version": 1,
+                    "additions": [addition_c],
+                    "changes": [change_b, change_b],
+                },
+                "duplicate approved-delta",
+            ),
+            (
+                "overlapping-addition-and-change",
+                {
+                    "schema_version": 1,
+                    "additions": [
+                        {
+                            "key": "fn:store::ladybug::b",
+                            "hash": change_b["head_hash"],
+                        }
+                    ],
+                    "changes": [change_b],
+                },
+                "duplicate approved-delta",
+            ),
+            (
+                "removals-field-rejected",
+                {
+                    "schema_version": 1,
+                    "additions": [addition_c],
+                    "changes": [change_b],
+                    "removals": [{"key": "fn:store::ladybug::a"}],
+                },
+                "unknown fields",
+            ),
+            (
+                "invalid-hash-format",
+                {
+                    "schema_version": 1,
+                    "additions": [{"key": "fn:store::ladybug::c", "hash": "abc"}],
+                    "changes": [change_b],
+                },
+                "invalid",
+            ),
+            (
+                "missing-additions-field",
+                {"schema_version": 1, "changes": [change_b]},
+                "malformed approved-delta",
+            ),
+        ]
+        for label, doc, expected in cases:
+            with self.subTest(case=label):
+                write_delta(delta, doc)
+                result = verify(base, self.root, "--approved-delta", str(delta))
+                self.assertNotEqual(result.returncode, 0)
+                combined = (result.stdout + result.stderr).lower()
+                self.assertIn(expected, combined)
+                self.assertNotIn("traceback", combined)
+
+        stale_hashes = write_current("fn a() { 1 }\nfn b() { 2 }\nfn c() { 4 }\n")
+        write_delta(
+            delta,
+            {
+                "schema_version": 1,
+                "additions": [
+                    {
+                        "key": "fn:store::ladybug::c",
+                        "hash": stale_hashes["fn:store::ladybug::c"],
+                    }
+                ],
+                "changes": [change_b],
+            },
+        )
+        result = verify(base, self.root, "--approved-delta", str(delta))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stale", (result.stdout + result.stderr).lower())
+
+        dropped_hashes = write_current("fn a() { 1 }\nfn c() { 4 }\n")
+        write_delta(
+            delta,
+            {
+                "schema_version": 1,
+                "additions": [
+                    {
+                        "key": "fn:store::ladybug::c",
+                        "hash": dropped_hashes["fn:store::ladybug::c"],
+                    }
+                ],
+                "changes": [
+                    {
+                        "key": "fn:store::ladybug::b",
+                        "base_hash": base_hashes["fn:store::ladybug::b"],
+                        "head_hash": change_b["head_hash"],
+                    }
+                ],
+            },
+        )
+        result = verify(base, self.root, "--approved-delta", str(delta))
+        self.assertNotEqual(result.returncode, 0)
+        combined = (result.stdout + result.stderr).lower()
+        self.assertIn("missing", combined)
+        self.assertIn("fn:store::ladybug::b", combined)
+
+        delta.write_text("{not json", encoding="utf-8")
+        result = verify(base, self.root, "--approved-delta", str(delta))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("error:", result.stderr)
+        self.assertNotIn("traceback", result.stderr.lower())
+        result = verify(
+            base, self.root, "--approved-delta", str(self.root / "missing-delta.json")
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("error:", result.stderr)
+
+    def test_verify_clean_base_with_m0_guard_delta_passes_at_current_tree(self) -> None:
+        delta_path = M0_GUARD_DELTA_ARTIFACT
+        self.assertTrue(delta_path.is_file(), f"missing M0 guard delta: {delta_path}")
+        delta = load_strict_json(delta_path)
+        self.assertEqual(delta["schema_version"], 1)
+        self.assertEqual(delta["issue"], 858)
+        self.assertEqual(delta["base_commit"], BASELINE_COMMIT)
+        self.assertIsInstance(delta["additions"], list)
+        self.assertIsInstance(delta["changes"], list)
+        self.assertTrue(delta["additions"])
+        self.assertTrue(delta["changes"])
+        self.assertEqual(
+            set(delta) - {"issue", "milestone", "base_commit", "description"},
+            {"schema_version", "additions", "changes"},
+        )
+        for entry in delta["additions"]:
+            self.assertEqual(set(entry), {"key", "hash"})
+            self.assertRegex(entry["hash"], r"\A[0-9a-f]{64}\Z")
+        for entry in delta["changes"]:
+            self.assertEqual(set(entry), {"key", "base_hash", "head_hash"})
+            self.assertRegex(entry["base_hash"], r"\A[0-9a-f]{64}\Z")
+            self.assertRegex(entry["head_hash"], r"\A[0-9a-f]{64}\Z")
+            self.assertNotEqual(entry["base_hash"], entry["head_hash"])
+        self.assertEqual(
+            [entry["key"] for entry in delta["additions"]],
+            sorted(entry["key"] for entry in delta["additions"]),
+        )
+        self.assertEqual(
+            [entry["key"] for entry in delta["changes"]],
+            sorted(entry["key"] for entry in delta["changes"]),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_root = Path(tmp)
+            write(
+                clean_root,
+                "src/store/ladybug.rs",
+                git_show_bytes(BASELINE_COMMIT, "src/store/ladybug.rs").decode(
+                    "utf-8"
+                ),
+            )
+            base = clean_root / "base.json"
+            self.assertEqual(inventory(clean_root, base).returncode, 0)
+            result = verify(
+                base, REPO_ROOT, "--approved-delta", str(delta_path)
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stderr, "")
+
+            result = verify(base, REPO_ROOT)
+            self.assertNotEqual(result.returncode, 0)
+            combined = (result.stdout + result.stderr).lower()
+            self.assertIn("changed", combined)
+            self.assertIn("unexpected", combined)
+
+            tampered = json.loads(delta_path.read_text(encoding="utf-8"))
+            tampered["additions"][0]["hash"] = "0" * 64
+            bad_delta = clean_root / "tampered-delta.json"
+            write_delta(bad_delta, tampered)
+            result = verify(
+                base, REPO_ROOT, "--approved-delta", str(bad_delta)
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("hash", (result.stdout + result.stderr).lower())
 
     def test_move_map_allows_declared_impl_method_rename(self) -> None:
         write(
@@ -1392,7 +1991,7 @@ class EvalContractArtifactTests(unittest.TestCase):
         self.assertEqual(contract, EXPECTED_EVAL_CONTRACT)
 
         # Independent invariants beyond the frozen literal.
-        for key in ("spec", "baseline_artifact"):
+        for key in ("spec", "baseline_artifact", "m0_guard_delta"):
             rel_path = contract[key]
             self.assertIsInstance(rel_path, str)
             self.assertFalse(rel_path.startswith("/"))
@@ -1402,6 +2001,20 @@ class EvalContractArtifactTests(unittest.TestCase):
         self.assertEqual(contract["baseline_commit"], baseline["commit"])
         self.assertEqual(contract["issue"], baseline["issue"])
         self.assertEqual(contract["milestone"], baseline["milestone"])
+        self.assertEqual(
+            contract["commands"]["baseline_inventory"], baseline["commands"][0]
+        )
+        guard_delta = load_strict_json(REPO_ROOT / contract["m0_guard_delta"])
+        self.assertEqual(guard_delta["base_commit"], contract["baseline_commit"])
+        self.assertEqual(guard_delta["issue"], contract["issue"])
+        self.assertIn(
+            "merged m0 head",
+            contract["baseline_policy"]["first_production_slice"].lower(),
+        )
+        self.assertIn(
+            "provenance",
+            contract["baseline_policy"]["first_production_slice"].lower(),
+        )
 
         eval_registry = json.loads(
             git_show_bytes(contract["baseline_commit"], "eval/registry.json")
@@ -1842,8 +2455,12 @@ class BaselineArtifactTests(unittest.TestCase):
 
         expected_commands = [
             (
-                "python3 scripts/verify-store-split.py inventory --root . "
-                '--out "$TMPDIR/ladybug-module-split-inventory.json"'
+                'mkdir -p "$TMPDIR/ladybug-module-split-base-45b91cbd" && '
+                "git archive 45b91cbd16069b11cb723de87dffb5e02c0c6165 | "
+                'tar -x -C "$TMPDIR/ladybug-module-split-base-45b91cbd" && '
+                "python3 scripts/verify-store-split.py inventory "
+                '--root "$TMPDIR/ladybug-module-split-base-45b91cbd" '
+                '--out "$TMPDIR/ladybug-module-split-baseline-inventory.json"'
             ),
             "wc -l -c src/store/ladybug.rs",
             "shasum -a 256 src/store/ladybug.rs",

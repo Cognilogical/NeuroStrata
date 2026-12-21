@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "issue": 858,
+  "milestone": "M0: approved exact-hash guard-item delta from clean base",
+  "base_commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+  "description": "Exact-hash approved additions and changes for M0 guard/test helper items added after the clean-base baseline; drops are not authorized. The first production slice captures a fresh manifest from the merged M0 head; the clean-base baseline remains provenance.",
+  "additions": [
+    {
+      "key": "const:store::ladybug::tests::WAL_RECOVERY_NEEDLES",
+      "hash": "73d768a6dc0635a6da722580a7b120e7a9ba31a13d5be0b1e48534f5b12bf91e"
+    },
+    {
+      "key": "enum:store::ladybug::tests::CfgTestModule",
+      "hash": "7ff92a6305312d7d29fc0270c7d6eb4a7e52267b0ef8d60cca520dccbcb07675"
+    },
+    {
+      "key": "fn:store::ladybug::tests::cfg_test_attr_end",
+      "hash": "2a81da5b226488b8b2f3a579339ac0790e0b78823d775860bd6c82bf6aaeb74c"
+    },
+    {
+      "key": "fn:store::ladybug::tests::char_literal_end",
+      "hash": "01c17422774743d548793cb0e6b69bba8af6201fca45ae54e0a79c5147659732"
+    },
+    {
+      "key": "fn:store::ladybug::tests::check_for_testing_uses_small_max_db_size",
+      "hash": "a9d55e7f32e0dc3c69c024208156008cf3297bb4c03f3d7888c71dd065101115"
+    },
+    {
+      "key": "fn:store::ladybug::tests::check_wal_recovery_source_contract",
+      "hash": "95fa3bff012b8cae78009af24883e19a1d8b73c77c0cf370702414f676d1fdff"
+    },
+    {
+      "key": "fn:store::ladybug::tests::for_testing_guard_excludes_test_modules_and_finds_moved_production",
+      "hash": "03f3deafec94bff7e1660227935fad9aac20203d09c61af6e28e784536aa769c"
+    },
+    {
+      "key": "fn:store::ladybug::tests::for_testing_guard_ignores_test_only_tokens",
+      "hash": "202cb6b4eca3ca560eeab7ab2f0da1ff122aed2b384218cf1dabe5baee6e695f"
+    },
+    {
+      "key": "fn:store::ladybug::tests::for_testing_guard_rejects_missing_size_overrides",
+      "hash": "44682e371cc73f7584e29870bb981509e2646ad593a7dbfba869caa0d080b5f3"
+    },
+    {
+      "key": "fn:store::ladybug::tests::is_nested_test_module_path",
+      "hash": "824bb8ced33bcc10e02d779948a60783c006cd728e9997cb0341aed37ce89d2c"
+    },
+    {
+      "key": "fn:store::ladybug::tests::matching_delim_end",
+      "hash": "945151e6a32d2563e4548d8f2a121ccc07a3174d17dd871247a66464e334d223"
+    },
+    {
+      "key": "fn:store::ladybug::tests::module_child_base",
+      "hash": "fabd496fec9cf2bb56fecb0c46d36e36f9430ffe7a0dc67166266a2ec24cf836"
+    },
+    {
+      "key": "fn:store::ladybug::tests::normal_string_end",
+      "hash": "d7e811b099aded77975e4bed6eb2f797b233c8a71ec6381d17995b271b342f07"
+    },
+    {
+      "key": "fn:store::ladybug::tests::parse_cfg_test_module",
+      "hash": "3c2b9b0ce55989f6aefdf4a7d994bc67f914d5b126026b9b44cb5d3f3a16514a"
+    },
+    {
+      "key": "fn:store::ladybug::tests::production_ladybug_source_from_tree",
+      "hash": "83bac72dc01f5b3d7a9498790bf0971c7c8e64b128995496cbebd3a00efc091e"
+    },
+    {
+      "key": "fn:store::ladybug::tests::production_ladybug_sources",
+      "hash": "bd8ba84a8a16c92577af869b5d6afd51cfaf4b1709eff5fb91ea2e094059d3bb"
+    },
+    {
+      "key": "fn:store::ladybug::tests::raw_string_end",
+      "hash": "fa9f484b1ea7cc3d429571d3a8d02feba78ce634a38e16402d90c1a5a7dcf974"
+    },
+    {
+      "key": "fn:store::ladybug::tests::read_ladybug_module_tree",
+      "hash": "f91cbee183d4bce79e66a585e1cda1b388f501368b5babf3eabc06c03ea05a63"
+    },
+    {
+      "key": "fn:store::ladybug::tests::rust_literal_end",
+      "hash": "b4450c863603e49335b7990359ba92caf7e9a2e955c5d9efe7c1901c53ebfe09"
+    },
+    {
+      "key": "fn:store::ladybug::tests::skip_rust_ws",
+      "hash": "f6cd587ae42d89a9d0c75a23723c222949e0b476fb7154b7a2067e9565b0e010"
+    },
+    {
+      "key": "fn:store::ladybug::tests::starts_with_bytes_at",
+      "hash": "50bd8620a7b3b0af91e2a39fb8da57b44dd62cb060d39507d985f51efc3dd660"
+    },
+    {
+      "key": "fn:store::ladybug::tests::strip_cfg_test_modules_from_code",
+      "hash": "8ab5c518535890bdd9e24fb1518e31fc0ecc312cd229dfb6ee1cf03105bc337f"
+    },
+    {
+      "key": "fn:store::ladybug::tests::wal_recovery_census_finds_relocated_child_and_excludes_test_modules",
+      "hash": "0cc851cbd0e4430bce2d1a5da7782566af73afe5dce6bcaa3780168423f97f52"
+    },
+    {
+      "key": "fn:store::ladybug::tests::wal_recovery_census_rejects_each_missing_needle",
+      "hash": "8eb7c9ffb85e35a9e21ccaf2318c9274a1039a0ebb4de90437c791c2053fbcce"
+    },
+    {
+      "key": "fn:store::ladybug::tests::wal_recovery_census_rejects_mutations",
+      "hash": "5c29a59e8f217635f50a49bb39dabf54fc20728ff362b955b5aaad0b7d347589"
+    },
+    {
+      "key": "fn:store::ladybug::tests::wal_recovery_census_strips_comments_before_checks",
+      "hash": "5ff3594efa6990c776053f44a4e26681eeb693a803f41d1ea36a7305068b63f3"
+    },
+    {
+      "key": "fn:store::ladybug::tests::wal_recovery_source_fixture",
+      "hash": "6d7c7a08691fd40d326a31160aaaf488037a98568882066a7eebb9bf694ef04d"
+    },
+    {
+      "key": "fn:store::ladybug::tests::walk_ladybug_module_dir",
+      "hash": "52d280da9b3f58504e661fc491b3a19eab1b65b5c0386153e509632debb28c70"
+    },
+    {
+      "key": "fn:store::ladybug::tests::write_temp_ladybug_tree",
+      "hash": "45618ff2101ef7add5655e1803d861fb3513518be96c8b6606bb58ffbc56606f"
+    }
+  ],
+  "changes": [
+    {
+      "key": "fn:store::ladybug::tests::for_testing_uses_small_max_db_size",
+      "base_hash": "9af8a48be266d6bf12bb53c62ee10abd085af52807065302bb96f54dd60b9ae2",
+      "head_hash": "8c18a677d480e45970a5bd83182aaa0fde88cdb88a69d4f28b22c918b29becbc"
+    },
+    {
+      "key": "fn:store::ladybug::tests::wal_recovery_arms_census_and_corrupted_rename",
+      "base_hash": "0ecacfe8d68364f07f60eb577e2a78ddbcaeca5cdd9d3cbedecdeb80a5fbe6a0",
+      "head_hash": "252200be46f5afbc139f13566a9663a63293675f528434e8d8a5a9d2324d9617"
+    }
+  ]
+}

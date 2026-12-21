@@ -5,6 +5,12 @@
   "baseline_commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
   "spec": "docs/superpowers/specs/2026-12-20-ladybug-module-split-design.md",
   "baseline_artifact": "docs/superpowers/plans/2026-12-20-ladybug-module-split-baseline.json",
+  "m0_guard_delta": "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json",
+  "baseline_policy": {
+    "clean_base_baseline": "Retained frozen at 45b91cbd16069b11cb723de87dffb5e02c0c6165 as historical provenance and clean-tree reference; never regenerated from a candidate branch.",
+    "m0_guard_delta": "Exact-hash approved M0 guard additions and changes only; verify without it rejects drift and no entry can authorize a drop.",
+    "first_production_slice": "Capture a fresh item manifest from the merged M0 head before the first production-code move; the clean-base baseline remains provenance only."
+  },
   "status": "frozen_for_m0_review",
   "per_shard_timing": {
     "status": "unavailable_local_environment",

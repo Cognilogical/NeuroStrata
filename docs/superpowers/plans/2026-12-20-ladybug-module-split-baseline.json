@@ -52,8 +52,8 @@
   },
   "inventory": {
     "schema_version": 1,
-    "item_count": 1668,
-    "inventory_sha256": "8cb63d815f3d1888c398fcff739aad6ce7874ef7bcdf5de89f526d7b6ba03240",
+    "item_count": 1685,
+    "inventory_sha256": "9ef7e3165db9a2d60c144c5d95614fc85b3cf053430c230eb7e9d57c2926e3a8",
     "files": ["src/store/ladybug.rs"]
   },
   "guards": [
@@ -138,7 +138,7 @@
     "count": 70
   },
   "commands": [
-    "python3 scripts/verify-store-split.py inventory --root . --out \"$TMPDIR/ladybug-module-split-inventory.json\"",
+    "mkdir -p \"$TMPDIR/ladybug-module-split-base-45b91cbd\" && git archive 45b91cbd16069b11cb723de87dffb5e02c0c6165 | tar -x -C \"$TMPDIR/ladybug-module-split-base-45b91cbd\" && python3 scripts/verify-store-split.py inventory --root \"$TMPDIR/ladybug-module-split-base-45b91cbd\" --out \"$TMPDIR/ladybug-module-split-baseline-inventory.json\"",
     "wc -l -c src/store/ladybug.rs",
     "shasum -a 256 src/store/ladybug.rs",
     "git rev-list --count --since=2026-11-20T18:12:41-05:00 --until=2026-12-20T18:12:41-05:00 45b91cbd16069b11cb723de87dffb5e02c0c6165 -- src/store/ladybug.rs",

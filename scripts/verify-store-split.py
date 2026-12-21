@@ -665,18 +665,28 @@ def _parse_items(
             name = tokens[i].text
             item_tokens.append(tokens[i])
             i += 1
+            angle_depth = 0
             while i < end:
                 text = tokens[i].text
                 if text in ("(", "["):
                     close = match_delim(tokens, i)
                     _append_tokens(item_tokens, tokens, i, close)
                     i = close
+                elif text == "<":
+                    angle_depth += 1
+                    item_tokens.append(tokens[i])
+                    i += 1
+                elif text == ">" and angle_depth > 0:
+                    angle_depth -= 1
+                    item_tokens.append(tokens[i])
+                    i += 1
                 elif text == "{":
                     close = match_delim(tokens, i)
                     _append_tokens(item_tokens, tokens, i, close)
                     i = close
-                    break
-                elif text == ";":
+                    if angle_depth == 0:
+                        break
+                elif text == ";" and angle_depth == 0:
                     item_tokens.append(tokens[i])
                     i += 1
                     break
@@ -696,18 +706,28 @@ def _parse_items(
             name = tokens[i].text
             item_tokens.append(tokens[i])
             i += 1
+            angle_depth = 0
             while i < end:
                 text = tokens[i].text
                 if text in ("(", "["):
                     close = match_delim(tokens, i)
                     _append_tokens(item_tokens, tokens, i, close)
                     i = close
+                elif text == "<":
+                    angle_depth += 1
+                    item_tokens.append(tokens[i])
+                    i += 1
+                elif text == ">" and angle_depth > 0:
+                    angle_depth -= 1
+                    item_tokens.append(tokens[i])
+                    i += 1
                 elif text == "{":
                     close = match_delim(tokens, i)
                     _append_tokens(item_tokens, tokens, i, close)
                     i = close
-                    break
-                elif text == ";":
+                    if angle_depth == 0:
+                        break
+                elif text == ";" and angle_depth == 0:
                     item_tokens.append(tokens[i])
                     i += 1
                     break
@@ -783,28 +803,25 @@ def _parse_items(
             item_tokens.append(tokens[i])
             i += 1
             if i < end and tokens[i].text == ";":
-                item_tokens.append(tokens[i])
-                i += 1
                 record("mod", name, item_tokens, name_idx)
+                i += 1
                 continue
             if i < end and tokens[i].text == "{":
+                record("mod", name, item_tokens, name_idx)
                 close = match_delim(tokens, i)
-                body_start = i + 1
-                body_end = close - 1
-                child_context = context + tuple(prefix) + tuple(head)
                 _parse_items(
                     tokens,
-                    body_start,
-                    body_end,
+                    i + 1,
+                    close - 1,
                     module + [name],
                     file_rel,
                     items,
                     seen,
-                    child_context,
+                    context,
                 )
                 i = close
                 continue
-            raise VerifierError(f"malformed mod declaration at {file_rel}:{item_tokens[-1].line}")
+            raise VerifierError(f"malformed mod declaration at {file_rel}: {item_tokens[-1].line}")
 
         if kw == "macro_rules":
             item_tokens = list(prefix) + list(head)
@@ -1058,18 +1075,196 @@ def load_move_map(path_arg: str | None) -> dict[str, str]:
     return renames
 
 
+def _is_sha256_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
+def _strict_json_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise VerifierError(f"duplicate JSON key: {key}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(value):
+    raise VerifierError(f"non-JSON constant: {value}")
+
+
+def load_approved_delta(path_arg: str) -> dict:
+    path = Path(path_arg)
+    if not path.is_file():
+        raise VerifierError(f"missing approved-delta: {path}")
+    try:
+        doc = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_strict_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except VerifierError as exc:
+        raise VerifierError(f"malformed approved-delta JSON in {path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise VerifierError(f"malformed approved-delta JSON in {path}: {exc}") from exc
+    except OSError as exc:
+        raise VerifierError(f"cannot read approved-delta {path}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise VerifierError("malformed approved-delta: top level must be a JSON object")
+    allowed = {
+        "schema_version",
+        "issue",
+        "milestone",
+        "base_commit",
+        "description",
+        "additions",
+        "changes",
+    }
+    unknown = sorted(set(doc) - allowed)
+    if unknown:
+        raise VerifierError(f"malformed approved-delta: unknown fields {unknown}")
+    missing = {"schema_version", "additions", "changes"} - set(doc)
+    if missing:
+        raise VerifierError(
+            f"malformed approved-delta: missing fields {sorted(missing)}"
+        )
+    if isinstance(doc["schema_version"], bool) or doc["schema_version"] != 1:
+        raise VerifierError("malformed approved-delta: schema_version must be 1")
+    if "issue" in doc and (
+        isinstance(doc["issue"], bool)
+        or not isinstance(doc["issue"], int)
+        or doc["issue"] <= 0
+    ):
+        raise VerifierError("malformed approved-delta: issue must be a positive integer")
+    for key in ("milestone", "base_commit", "description"):
+        if key in doc and (not isinstance(doc[key], str) or not doc[key]):
+            raise VerifierError(
+                f"malformed approved-delta: {key} must be a non-empty string"
+            )
+    additions_raw = doc["additions"]
+    changes_raw = doc["changes"]
+    if not isinstance(additions_raw, list):
+        raise VerifierError("malformed approved-delta: additions must be a list")
+    if not isinstance(changes_raw, list):
+        raise VerifierError("malformed approved-delta: changes must be a list")
+    additions: dict[str, str] = {}
+    changes: dict[str, tuple[str, str]] = {}
+    seen: set[str] = set()
+    for idx, entry in enumerate(additions_raw):
+        if not isinstance(entry, dict) or set(entry) != {"key", "hash"}:
+            raise VerifierError(
+                f"malformed approved-delta addition {idx}: expected key and hash"
+            )
+        key = entry["key"]
+        digest = entry["hash"]
+        if not isinstance(key, str) or not key:
+            raise VerifierError(
+                f"malformed approved-delta addition {idx}: invalid key"
+            )
+        if not _is_sha256_hex(digest):
+            raise VerifierError(
+                f"malformed approved-delta addition {idx}: invalid hash for {key}"
+            )
+        if key in seen:
+            raise VerifierError(f"duplicate approved-delta key: {key}")
+        seen.add(key)
+        additions[key] = digest
+    for idx, entry in enumerate(changes_raw):
+        if not isinstance(entry, dict) or set(entry) != {
+            "key",
+            "base_hash",
+            "head_hash",
+        }:
+            raise VerifierError(
+                f"malformed approved-delta change {idx}: expected key, base_hash, head_hash"
+            )
+        key = entry["key"]
+        base_hash = entry["base_hash"]
+        head_hash = entry["head_hash"]
+        if not isinstance(key, str) or not key:
+            raise VerifierError(
+                f"malformed approved-delta change {idx}: invalid key"
+            )
+        if not _is_sha256_hex(base_hash) or not _is_sha256_hex(head_hash):
+            raise VerifierError(
+                f"malformed approved-delta change {idx}: invalid hash for {key}"
+            )
+        if key in seen:
+            raise VerifierError(f"duplicate approved-delta key: {key}")
+        seen.add(key)
+        changes[key] = (base_hash, head_hash)
+    return {"additions": additions, "changes": changes}
+
+
 def _leaf_name(key: str) -> str:
     return key.rsplit("::", 1)[-1]
 
 
-def verify_tree(base_items: list[dict], root_arg: str, renames: dict[str, str]) -> list[str]:
+def verify_tree(
+    base_items: list[dict],
+    root_arg: str,
+    renames: dict[str, str],
+    approved_delta: dict | None = None,
+) -> list[str]:
     current_items = scan_root(root_arg)
     current_by_key = {item["key"]: item for item in current_items}
     base_by_key = {item["key"]: item for item in base_items}
     failures: list[str] = []
+    valid_additions: dict[str, str] = {}
+    valid_changes: dict[str, tuple[str, str]] = {}
+    if approved_delta is not None:
+        for key in sorted(approved_delta["additions"]):
+            expected_hash = approved_delta["additions"][key]
+            if key in base_by_key:
+                failures.append(
+                    f"invalid approved-delta addition: {key} is already in base manifest"
+                )
+            elif key not in current_by_key:
+                failures.append(
+                    f"unmatched approved-delta addition: {key} (not found in current tree)"
+                )
+            elif current_by_key[key]["hash"] != expected_hash:
+                failures.append(
+                    f"approved-delta addition hash mismatch: {key} "
+                    f"(expected {expected_hash}, got {current_by_key[key]['hash']})"
+                )
+            else:
+                valid_additions[key] = expected_hash
+        for key in sorted(approved_delta["changes"]):
+            expected_base, expected_head = approved_delta["changes"][key]
+            base_item = base_by_key.get(key)
+            current_item = current_by_key.get(key)
+            if base_item is None:
+                failures.append(
+                    f"invalid approved-delta change: {key} is not in base manifest"
+                )
+            elif current_item is None:
+                failures.append(
+                    f"unmatched approved-delta change: {key} (not found in current tree)"
+                )
+            elif base_item["hash"] != expected_base:
+                failures.append(
+                    f"approved-delta base hash mismatch: {key} "
+                    f"(expected {expected_base}, base has {base_item['hash']})"
+                )
+            elif current_item["hash"] == base_item["hash"]:
+                failures.append(
+                    f"stale approved-delta change: {key} is unchanged from base hash"
+                )
+            elif current_item["hash"] != expected_head:
+                failures.append(
+                    f"approved-delta head hash mismatch: {key} "
+                    f"(expected {expected_head}, got {current_item['hash']})"
+                )
+            else:
+                valid_changes[key] = (expected_base, expected_head)
     remaining = dict(current_by_key)
     claimed: set[str] = set()
     used_renames: set[str] = set()
+    used_changes: set[str] = set()
     unmatched_base: list[dict] = []
 
     for base_key in sorted(base_by_key):
@@ -1078,10 +1273,13 @@ def verify_tree(base_items: list[dict], root_arg: str, renames: dict[str, str]) 
             current_item = remaining.pop(base_key)
             claimed.add(base_key)
             if current_item["hash"] != base_item["hash"]:
-                failures.append(
-                    f"changed: {base_key} ({base_item['file']}:{base_item['line']} -> "
-                    f"{current_item['file']}:{current_item['line']})"
-                )
+                if base_key in valid_changes:
+                    used_changes.add(base_key)
+                else:
+                    failures.append(
+                        f"changed: {base_key} ({base_item['file']}:{base_item['line']} -> "
+                        f"{current_item['file']}:{current_item['line']})"
+                    )
         else:
             unmatched_base.append(base_item)
 
@@ -1147,9 +1345,23 @@ def verify_tree(base_items: list[dict], root_arg: str, renames: dict[str, str]) 
             else:
                 failures.append(f"unused move-map entry: {old}")
 
+    used_additions: set[str] = set()
     for key in sorted(remaining):
         item = remaining[key]
+        if key in valid_additions:
+            used_additions.add(key)
+            continue
         failures.append(f"unexpected: {key} ({item['file']}:{item['line']})")
+    for key in sorted(valid_additions):
+        if key not in used_additions:
+            failures.append(
+                f"unmatched approved-delta addition: {key} (matched as a base relocation)"
+            )
+    for key in sorted(valid_changes):
+        if key not in used_changes:
+            failures.append(
+                f"unmatched approved-delta change: {key} (not applied to current tree)"
+            )
     return failures
 
 
@@ -1554,7 +1766,12 @@ def cmd_inventory(args: argparse.Namespace) -> int:
 def cmd_verify(args: argparse.Namespace) -> int:
     base_items = load_base_manifest(args.base)
     renames = load_move_map(args.move_map)
-    failures = verify_tree(base_items, args.root, renames)
+    approved_delta = (
+        load_approved_delta(args.approved_delta)
+        if args.approved_delta is not None
+        else None
+    )
+    failures = verify_tree(base_items, args.root, renames, approved_delta)
     if failures:
         for line in failures:
             print(f"error: {line}", file=sys.stderr)
@@ -1584,6 +1801,11 @@ def build_parser() -> argparse.ArgumentParser:
     ver.add_argument("--base", required=True, help="base manifest path")
     ver.add_argument("--root", required=True, help="repository root")
     ver.add_argument("--move-map", default=None, help="optional declared-rename map")
+    ver.add_argument(
+        "--approved-delta",
+        default=None,
+        help="optional exact-hash approved additions/changes delta JSON",
+    )
     ver.set_defaults(func=cmd_verify)
     lay = subparsers.add_parser(
         "layout", help="report ladybug store layout budget and hygiene violations"
