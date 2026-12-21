@@ -865,13 +865,18 @@ fn parse_cfg_expr(
     Ok(CfgValue::Unknown)
 }
 
-fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool)>, String> {
-    if !tokens_is(tokens, start, "#") || !tokens_is(tokens, start + 1, "[") {
+fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool, bool)>, String> {
+    if !tokens_is(tokens, start, "#") {
         return Ok(None);
     }
-    let close = matching_delim_end(tokens, start + 1, "[", "]")
+    let is_inner = tokens_is(tokens, start + 1, "!");
+    let bracket = if is_inner { start + 2 } else { start + 1 };
+    if !tokens_is(tokens, bracket, "[") {
+        return Ok(None);
+    }
+    let close = matching_delim_end(tokens, bracket, "[", "]")
         .ok_or_else(|| format!("unclosed attribute at token {start}"))?;
-    let inner_start = start + 2;
+    let inner_start = bracket + 1;
     let inner_end = close - 1;
     let is_cfg = tokens
         .get(inner_start)
@@ -883,14 +888,14 @@ fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool)>
         if is_cfg_attr && tokens_contain_ident(tokens, inner_start + 1, inner_end, "test") {
             return Err("unsupported cfg_attr attribute containing test".to_string());
         }
-        return Ok(Some((close, false)));
+        return Ok(Some((close, false, is_inner)));
     }
     let mut pos = inner_start + 1;
     if !tokens_is(tokens, pos, "(") {
         if tokens_contain_ident(tokens, inner_start, inner_end, "test") {
             return Err("malformed cfg attribute containing test".to_string());
         }
-        return Ok(Some((close, false)));
+        return Ok(Some((close, false, is_inner)));
     }
     pos += 1;
     let mut contains_test = false;
@@ -901,22 +906,22 @@ fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool)>
                 if contains_test || tokens_contain_ident(tokens, inner_start, inner_end, "test") {
                     return Err("malformed cfg attribute containing test".to_string());
                 }
-                return Ok(Some((close, false)));
+                return Ok(Some((close, false, is_inner)));
             }
             pos += 1;
             if pos != inner_end {
                 if contains_test || tokens_contain_ident(tokens, inner_start, inner_end, "test") {
                     return Err("malformed cfg attribute containing test".to_string());
                 }
-                return Ok(Some((close, false)));
+                return Ok(Some((close, false, is_inner)));
             }
-            Ok(Some((close, value == CfgValue::False)))
+            Ok(Some((close, value == CfgValue::False, is_inner)))
         }
         Err(error) => {
             if contains_test || tokens_contain_ident(tokens, inner_start, inner_end, "test") {
                 Err(format!("unsupported cfg(test) predicate: {error}"))
             } else {
-                Ok(Some((close, false)))
+                Ok(Some((close, false, is_inner)))
             }
         }
     }
@@ -1615,7 +1620,7 @@ fn parse_cfg_test_item(
     let mut j = attr_end;
     loop {
         if tokens_is(tokens, j, "#") && tokens_is(tokens, j + 1, "[") {
-            let (end, _) = parse_attribute(tokens, j)?
+            let (end, _, _) = parse_attribute(tokens, j)?
                 .ok_or_else(|| format!("malformed #[cfg(test)] attribute at token {j}"))?;
             j = end;
             continue;
@@ -1767,21 +1772,33 @@ fn strip_cfg_test_range(
 ) -> Result<(), String> {
     let mut i = start;
     while i < end {
-        if tokens_is(tokens, i, "#") && tokens_is(tokens, i + 1, "[") {
+        let attr_start = tokens_is(tokens, i, "#")
+            && (tokens_is(tokens, i + 1, "[")
+                || (tokens_is(tokens, i + 1, "!") && tokens_is(tokens, i + 2, "[")));
+        if attr_start {
             let chain_start = i;
             let mut cursor = i;
             let mut saw_cfg_test = false;
-            while let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, cursor)? {
+            while let Some((attr_end, is_cfg_test, is_inner)) = parse_attribute(tokens, cursor)? {
                 if attr_end > end {
                     return Err(format!(
                         "attribute at token {cursor} escapes its module range"
                     ));
                 }
                 if is_cfg_test {
+                    if is_inner {
+                        return Err(format!(
+                            "unsupported inner #[cfg(test)] attribute at token {cursor}"
+                        ));
+                    }
                     saw_cfg_test = true;
                 }
                 cursor = attr_end;
-                if tokens_is(tokens, cursor, "#") && tokens_is(tokens, cursor + 1, "[") {
+                let next_attr = tokens_is(tokens, cursor, "#")
+                    && (tokens_is(tokens, cursor + 1, "[")
+                        || (tokens_is(tokens, cursor + 1, "!")
+                            && tokens_is(tokens, cursor + 2, "[")));
+                if next_attr {
                     continue;
                 }
                 break;
@@ -2838,6 +2855,133 @@ fn non_test_attribute_evidence_does_not_supply_raw_guard_evidence() {
     );
     check_trait_declarations(positive_trait)
         .expect("attributed production trait items must satisfy declarations");
+}
+
+#[test]
+fn inner_attribute_evidence_does_not_supply_raw_guard_evidence() {
+    let trait_source = "#![allow(fn nearest_by_raw_distance, fn find_active_exact_content)]\npub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n";
+    let tokens = lex_rust(trait_source).expect("inner trait fixture lexes");
+    match strip_cfg_test_modules(&tokens) {
+        Err(error) => assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "inner attribute fail-closed error must name cfg(test): {error}"
+        ),
+        Ok((code, _)) => {
+            let text = code
+                .iter()
+                .map(|tok| tok.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                !text.contains("nearest_by_raw_distance")
+                    && !text.contains("find_active_exact_content"),
+                "inner attribute token evidence leaked into production: {text}"
+            );
+            assert!(
+                text.contains("RawDistanceQuery")
+                    && text.contains("RawDistanceCandidate")
+                    && text.contains("ExactContentCandidate"),
+                "production items after inner attribute must remain evidence: {text}"
+            );
+            let error = check_trait_declarations(trait_source)
+                .expect_err("inner attribute tokens must not satisfy trait declarations");
+            assert!(
+                error.contains("nearest_by_raw_distance")
+                    || error.contains("find_active_exact_content"),
+                "error must name the missing trait declaration: {error}"
+            );
+        }
+    }
+
+    let impl_attribute = "#![allow(impl VectorStore for LadybugStore { async fn nearest_by_raw_distance(&self) {} async fn find_active_exact_content(&self) {} })]\npub struct LadybugStore;\n";
+    let tokens = lex_rust(impl_attribute).expect("inner impl fixture lexes");
+    match strip_cfg_test_modules(&tokens) {
+        Err(error) => assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "inner impl attribute fail-closed error must name cfg(test): {error}"
+        ),
+        Ok((code, _)) => {
+            let text = code
+                .iter()
+                .map(|tok| tok.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                !text.contains("impl VectorStore") && text.contains("LadybugStore"),
+                "inner impl attribute evidence leaked or item dropped: {text}"
+            );
+            let error = check_contract_overrides(&[("ladybug.rs", impl_attribute)])
+                .expect_err("inner attribute tokens must not supply impl evidence");
+            assert!(
+                error.contains("impl VectorStore for LadybugStore"),
+                "error must say production impl is missing: {error}"
+            );
+        }
+    }
+
+    let doc_attribute =
+        "#![doc = \"impl VectorStore for LadybugStore\"]\npub struct LadybugStore;\n";
+    let tokens = lex_rust(doc_attribute).expect("inner doc fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("inner doc fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("impl VectorStore for LadybugStore") && text.contains("LadybugStore"),
+        "inner doc attribute literal leaked into production: {text}"
+    );
+
+    for (label, source) in [
+        (
+            "inner cfg(test) attribute",
+            "#![cfg(test)]\npub fn keep_production() {}\n",
+        ),
+        (
+            "inner cfg_attr test attribute",
+            "#![cfg_attr(test, doc = \"FORBIDDEN_INNER\")]\npub fn keep_production() {}\n",
+        ),
+    ] {
+        match strip_cfg_test_modules(&lex_rust(source).expect("inner cfg fixture lexes")) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg"),
+                "{label}: error must name cfg: {error}"
+            ),
+            Ok((code, _)) => {
+                let text = code
+                    .iter()
+                    .map(|tok| tok.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    !text.contains("FORBIDDEN_INNER") && !text.contains("test"),
+                    "{label}: inner test cfg attribute leaked into production: {text}"
+                );
+            }
+        }
+    }
+
+    let positive = "#![doc = \"kept inner attr\"]\n#![allow(dead_code)]\npub struct LadybugStore;\nimpl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
+    let tokens = lex_rust(positive).expect("inner positive fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("inner positive fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("kept inner attr") && !text.contains("allow") && !text.contains("dead_code"),
+        "inner non-test attributes must be stripped from production evidence: {text}"
+    );
+    assert!(
+        text.contains("impl VectorStore")
+            && text.contains("nearest_by_raw_distance")
+            && text.contains("find_active_exact_content"),
+        "production item body after inner attributes must remain evidence: {text}"
+    );
+    check_contract_overrides(&[("ladybug.rs", positive)])
+        .expect("production impl after inner attributes must remain evidence");
 }
 
 #[test]

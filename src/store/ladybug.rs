@@ -41913,15 +41913,20 @@ eurostrata\src\daemon.rs",
     fn parse_cfg_attribute_end(
         bytes: &[u8],
         start: usize,
-    ) -> Result<Option<(usize, bool)>, String> {
-        if bytes.get(start) != Some(&b'#') || bytes.get(start + 1) != Some(&b'[') {
+    ) -> Result<Option<(usize, bool, bool)>, String> {
+        if bytes.get(start) != Some(&b'#') {
             return Ok(None);
         }
-        let close = matching_delim_end(bytes, start + 1, b'[', b']')?
+        let is_inner = bytes.get(start + 1) == Some(&b'!');
+        let bracket = if is_inner { start + 2 } else { start + 1 };
+        if bytes.get(bracket) != Some(&b'[') {
+            return Ok(None);
+        }
+        let close = matching_delim_end(bytes, bracket, b'[', b']')?
             .ok_or_else(|| format!("unclosed attribute at byte {start}"))?;
-        let inner_start = skip_rust_ws(bytes, start + 2);
+        let inner_start = skip_rust_ws(bytes, bracket + 1);
         let Some(ident_end) = rust_ident_end(bytes, inner_start) else {
-            return Ok(Some((close, false)));
+            return Ok(Some((close, false, is_inner)));
         };
         let inner_end = close - 1;
         if &bytes[inner_start..ident_end] != b"cfg" {
@@ -41930,14 +41935,14 @@ eurostrata\src\daemon.rs",
             {
                 return Err("unsupported cfg_attr attribute containing test".to_string());
             }
-            return Ok(Some((close, false)));
+            return Ok(Some((close, false, is_inner)));
         }
         let mut pos = skip_rust_ws(bytes, ident_end);
         if bytes.get(pos) != Some(&b'(') {
-            if bytes_contain_ident(bytes, start + 2, inner_end, b"test")? {
+            if bytes_contain_ident(bytes, bracket + 1, inner_end, b"test")? {
                 return Err("malformed cfg attribute containing test".to_string());
             }
-            return Ok(Some((close, false)));
+            return Ok(Some((close, false, is_inner)));
         }
         pos = skip_rust_ws(bytes, pos + 1);
         let mut contains_test = false;
@@ -41946,25 +41951,27 @@ eurostrata\src\daemon.rs",
             Ok(value) => {
                 pos = skip_rust_ws(bytes, pos);
                 if bytes.get(pos) != Some(&b')') {
-                    if contains_test || bytes_contain_ident(bytes, start + 2, inner_end, b"test")? {
+                    if contains_test || bytes_contain_ident(bytes, bracket + 1, inner_end, b"test")?
+                    {
                         return Err("malformed cfg attribute containing test".to_string());
                     }
-                    return Ok(Some((close, false)));
+                    return Ok(Some((close, false, is_inner)));
                 }
                 pos = skip_rust_ws(bytes, pos + 1);
                 if pos != inner_end {
-                    if contains_test || bytes_contain_ident(bytes, start + 2, inner_end, b"test")? {
+                    if contains_test || bytes_contain_ident(bytes, bracket + 1, inner_end, b"test")?
+                    {
                         return Err("malformed cfg attribute containing test".to_string());
                     }
-                    return Ok(Some((close, false)));
+                    return Ok(Some((close, false, is_inner)));
                 }
-                Ok(Some((close, value == CfgValue::False)))
+                Ok(Some((close, value == CfgValue::False, is_inner)))
             }
             Err(error) => {
-                if contains_test || bytes_contain_ident(bytes, start + 2, inner_end, b"test")? {
+                if contains_test || bytes_contain_ident(bytes, bracket + 1, inner_end, b"test")? {
                     Err(format!("unsupported cfg(test) predicate: {error}"))
                 } else {
-                    Ok(Some((close, false)))
+                    Ok(Some((close, false, is_inner)))
                 }
             }
         }
@@ -42864,7 +42871,7 @@ eurostrata\src\daemon.rs",
         loop {
             j = skip_rust_ws(bytes, j);
             if bytes.get(j) == Some(&b'#') && bytes.get(j + 1) == Some(&b'[') {
-                let (end, _) = parse_cfg_attribute_end(bytes, j)?
+                let (end, _, _) = parse_cfg_attribute_end(bytes, j)?
                     .ok_or_else(|| format!("malformed #[cfg(test)] attribute at byte {j}"))?;
                 j = end;
                 continue;
@@ -43074,22 +43081,36 @@ eurostrata\src\daemon.rs",
                 i = capped;
                 continue;
             }
-            if bytes.get(i) == Some(&b'#') && bytes.get(i + 1) == Some(&b'[') {
+            let attr_start = bytes.get(i) == Some(&b'#')
+                && (bytes.get(i + 1) == Some(&b'[')
+                    || (bytes.get(i + 1) == Some(&b'!') && bytes.get(i + 2) == Some(&b'[')));
+            if attr_start {
                 let chain_start = i;
                 let mut cursor = i;
                 let mut saw_cfg_test = false;
-                while let Some((attr_end, is_cfg_test)) = parse_cfg_attribute_end(bytes, cursor)? {
+                while let Some((attr_end, is_cfg_test, is_inner)) =
+                    parse_cfg_attribute_end(bytes, cursor)?
+                {
                     if attr_end > end {
                         return Err(format!(
                             "attribute at byte {cursor} escapes its module range"
                         ));
                     }
                     if is_cfg_test {
+                        if is_inner {
+                            return Err(format!(
+                                "unsupported inner #[cfg(test)] attribute at byte {cursor}"
+                            ));
+                        }
                         saw_cfg_test = true;
                     }
                     cursor = attr_end;
                     let next = skip_rust_ws(bytes, cursor);
-                    if bytes.get(next) == Some(&b'#') && bytes.get(next + 1) == Some(&b'[') {
+                    let next_attr = bytes.get(next) == Some(&b'#')
+                        && (bytes.get(next + 1) == Some(&b'[')
+                            || (bytes.get(next + 1) == Some(&b'!')
+                                && bytes.get(next + 2) == Some(&b'[')));
+                    if next_attr {
                         cursor = next;
                         continue;
                     }
@@ -45207,6 +45228,208 @@ eurostrata\src\daemon.rs",
         );
         check_wal_recovery_source_contract(&text)
             .expect("attributed production WAL item body must pass");
+    }
+
+    #[test]
+    fn inner_attribute_evidence_does_not_supply_inline_guard_evidence() {
+        let inner_for_testing = "#![allow(pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); })]\npub fn other() {}\n";
+        match production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            inner_for_testing.to_string(),
+        )]) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "inner attribute fail-closed error must name cfg(test): {error}"
+            ),
+            Ok(production) => {
+                let text = production
+                    .iter()
+                    .map(|(_, code)| code.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    !text.contains("max_db_size")
+                        && !text.contains("for_testing")
+                        && !text.contains("allow")
+                        && text.contains("other"),
+                    "inner attribute tokens must not leak but production item must remain: {text}"
+                );
+                let error = check_for_testing_uses_small_max_db_size(&text)
+                    .expect_err("inner attribute code must not satisfy for_testing guard");
+                assert!(
+                    error.contains("for_testing exists"),
+                    "error must say production for_testing is missing: {error}"
+                );
+            }
+        }
+
+        let inner_doc = "#![doc = \"SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size)\"]\npub fn other() {}\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), inner_doc.to_string())])
+                .expect("inner doc fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("max_db_size") && text.contains("other"),
+            "inner doc attribute needles leaked into production: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text)
+            .expect_err("inner doc needles must not satisfy for_testing guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+
+        let inner_body = "pub fn for_testing() {\n    #![allow(.max_db_size(max_db_size), .buffer_pool_size(buffer_pool_size))]\n    const DOC: i32 = 0;\n    Self::with_system_config();\n}\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), inner_body.to_string())])
+                .expect("inner body attribute fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains(".max_db_size(max_db_size)")
+                && !text.contains(".buffer_pool_size(buffer_pool_size)")
+                && text.contains("DOC"),
+            "inner body attribute override tokens leaked: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text)
+            .expect_err("inner body attribute overrides must not satisfy for_testing guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        let valid_wal = wal_recovery_source_fixture();
+        let wal_inner_attribute = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#![allow(Database::new)]\n    const DOC: i32 = 0;\n    Ok(missing_open(request)?)",
+        );
+        assert_ne!(wal_inner_attribute, valid_wal);
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), wal_inner_attribute)])
+                .expect("inner WAL attribute fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("Database::new") && !text.contains("allow") && text.contains("DOC"),
+            "inner WAL attribute tokens must not leak but production item must remain: {text}"
+        );
+        let error = check_wal_recovery_source_contract(&text)
+            .expect_err("inner attribute WAL opens must not satisfy WAL guard");
+        assert!(
+            error.contains("every production open") && error.contains("inside open_in_mode"),
+            "error must name shared-opener invariant: {error}"
+        );
+
+        let wal_inner_doc = format!(
+            "#![doc = \"FORBIDDEN_WAL_INNER Database::new\"]\n{}",
+            valid_wal
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_inner_doc)])
+            .expect("inner WAL doc attribute fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("FORBIDDEN_WAL_INNER")
+                && !text.contains("#![")
+                && text.contains("open_in_mode"),
+            "inner WAL doc attribute leaked into production: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("production WAL after inner doc attribute must pass");
+
+        for (label, source) in [
+            (
+                "inner cfg(test) attribute",
+                "#![cfg(test)]\npub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }\n",
+            ),
+            (
+                "inner cfg_attr test attribute",
+                "#![cfg_attr(test, doc = \"FORBIDDEN_INNER\")]\npub fn other() {}\n",
+            ),
+        ] {
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("FORBIDDEN_INNER")
+                            && !text.contains("#![cfg")
+                            && !text.contains("for_testing"),
+                        "{label}: inner test cfg attribute leaked into production: {text}"
+                    );
+                    check_for_testing_uses_small_max_db_size(&text)
+                        .expect_err("inner cfg(test) attribute must not supply production");
+                }
+            }
+        }
+
+        let positive_for_testing = "#![doc = \"kept inner attr\"]\n#![allow(dead_code)]\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            positive_for_testing.to_string(),
+        )])
+        .expect("inner positive for_testing fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept inner attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "inner non-test attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+            "production for_testing body after inner attributes must remain evidence: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("production for_testing after inner attributes must pass");
+
+        let positive_wal = format!(
+            "#![doc = \"kept inner wal attr\"]\n#![allow(dead_code)]\n{}",
+            valid_wal
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), positive_wal)])
+            .expect("inner positive WAL fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept inner wal attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "inner non-test WAL attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("open_in_mode"),
+            "production WAL body after inner attributes must remain evidence: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("production WAL after inner attributes must pass");
     }
 
     #[test]

@@ -728,13 +728,18 @@ fn parse_cfg_expr(
     Ok(CfgValue::Unknown)
 }
 
-fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool)>, String> {
-    if !tokens_is(tokens, start, "#") || !tokens_is(tokens, start + 1, "[") {
+fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool, bool)>, String> {
+    if !tokens_is(tokens, start, "#") {
         return Ok(None);
     }
-    let close = matching_delim_end(tokens, start + 1, "[", "]")
+    let is_inner = tokens_is(tokens, start + 1, "!");
+    let bracket = if is_inner { start + 2 } else { start + 1 };
+    if !tokens_is(tokens, bracket, "[") {
+        return Ok(None);
+    }
+    let close = matching_delim_end(tokens, bracket, "[", "]")
         .ok_or_else(|| format!("unclosed attribute at token {start}"))?;
-    let inner_start = start + 2;
+    let inner_start = bracket + 1;
     let inner_end = close - 1;
     let is_cfg = tokens
         .get(inner_start)
@@ -746,14 +751,14 @@ fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool)>
         if is_cfg_attr && tokens_contain_ident(tokens, inner_start + 1, inner_end, "test") {
             return Err("unsupported cfg_attr attribute containing test".to_string());
         }
-        return Ok(Some((close, false)));
+        return Ok(Some((close, false, is_inner)));
     }
     let mut pos = inner_start + 1;
     if !tokens_is(tokens, pos, "(") {
         if tokens_contain_ident(tokens, inner_start, inner_end, "test") {
             return Err("malformed cfg attribute containing test".to_string());
         }
-        return Ok(Some((close, false)));
+        return Ok(Some((close, false, is_inner)));
     }
     pos += 1;
     let mut contains_test = false;
@@ -764,22 +769,22 @@ fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool)>
                 if contains_test || tokens_contain_ident(tokens, inner_start, inner_end, "test") {
                     return Err("malformed cfg attribute containing test".to_string());
                 }
-                return Ok(Some((close, false)));
+                return Ok(Some((close, false, is_inner)));
             }
             pos += 1;
             if pos != inner_end {
                 if contains_test || tokens_contain_ident(tokens, inner_start, inner_end, "test") {
                     return Err("malformed cfg attribute containing test".to_string());
                 }
-                return Ok(Some((close, false)));
+                return Ok(Some((close, false, is_inner)));
             }
-            Ok(Some((close, value == CfgValue::False)))
+            Ok(Some((close, value == CfgValue::False, is_inner)))
         }
         Err(error) => {
             if contains_test || tokens_contain_ident(tokens, inner_start, inner_end, "test") {
                 Err(format!("unsupported cfg(test) predicate: {error}"))
             } else {
-                Ok(Some((close, false)))
+                Ok(Some((close, false, is_inner)))
             }
         }
     }
@@ -1478,7 +1483,7 @@ fn parse_cfg_test_item(
     let mut j = attr_end;
     loop {
         if tokens_is(tokens, j, "#") && tokens_is(tokens, j + 1, "[") {
-            let (end, _) = parse_attribute(tokens, j)?
+            let (end, _, _) = parse_attribute(tokens, j)?
                 .ok_or_else(|| format!("malformed #[cfg(test)] attribute at token {j}"))?;
             j = end;
             continue;
@@ -1630,21 +1635,33 @@ fn strip_cfg_test_range(
 ) -> Result<(), String> {
     let mut i = start;
     while i < end {
-        if tokens_is(tokens, i, "#") && tokens_is(tokens, i + 1, "[") {
+        let attr_start = tokens_is(tokens, i, "#")
+            && (tokens_is(tokens, i + 1, "[")
+                || (tokens_is(tokens, i + 1, "!") && tokens_is(tokens, i + 2, "[")));
+        if attr_start {
             let chain_start = i;
             let mut cursor = i;
             let mut saw_cfg_test = false;
-            while let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, cursor)? {
+            while let Some((attr_end, is_cfg_test, is_inner)) = parse_attribute(tokens, cursor)? {
                 if attr_end > end {
                     return Err(format!(
                         "attribute at token {cursor} escapes its module range"
                     ));
                 }
                 if is_cfg_test {
+                    if is_inner {
+                        return Err(format!(
+                            "unsupported inner #[cfg(test)] attribute at token {cursor}"
+                        ));
+                    }
                     saw_cfg_test = true;
                 }
                 cursor = attr_end;
-                if tokens_is(tokens, cursor, "#") && tokens_is(tokens, cursor + 1, "[") {
+                let next_attr = tokens_is(tokens, cursor, "#")
+                    && (tokens_is(tokens, cursor + 1, "[")
+                        || (tokens_is(tokens, cursor + 1, "!")
+                            && tokens_is(tokens, cursor + 2, "[")));
+                if next_attr {
                     continue;
                 }
                 break;
@@ -2952,6 +2969,173 @@ fn non_test_attribute_evidence_does_not_supply_recall_guard_evidence() {
         valid_traits_source(),
     )
     .expect("attributed production item body must satisfy the recall contract");
+}
+
+#[test]
+fn inner_attribute_evidence_does_not_supply_recall_guard_evidence() {
+    let production_without_exact =
+        valid_lane_source().replace("AND m.content = '{}'", "AND m.content = 'other'");
+    let inner_equality =
+        format!("#![doc = \"AND m.content = '{{}}'\"]\n{production_without_exact}\n");
+    let tokens = lex_rust(&inner_equality).expect("inner equality fixture lexes");
+    match strip_cfg_test_modules(&tokens) {
+        Err(error) => assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "inner attribute fail-closed error must name cfg(test): {error}"
+        ),
+        Ok((code, _)) => {
+            let text = code
+                .iter()
+                .map(|tok| tok.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                !text.contains("AND m.content = '{}'") && text.contains("const"),
+                "inner doc attribute equality marker leaked: {text}"
+            );
+            let error = check_raw_distance_semantic_contract(
+                &[("ladybug.rs", inner_equality.as_str())],
+                valid_traits_source(),
+            )
+            .expect_err("inner attribute equality marker must not satisfy lane evidence");
+            assert!(
+                error.contains("exact-content dedup must match content by equality"),
+                "error should name equality: {error}"
+            );
+        }
+    }
+
+    let inner_like = format!(
+        "#![allow(\"AND m.content LIKE '{{}}'\")]\n{}\n",
+        valid_lane_source()
+    );
+    let tokens = lex_rust(&inner_like).expect("inner like fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("inner like fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("m.content LIKE"),
+        "inner attribute LIKE marker leaked into production: {text}"
+    );
+    check_raw_distance_semantic_contract(
+        &[("ladybug.rs", inner_like.as_str())],
+        valid_traits_source(),
+    )
+    .expect("inner attribute LIKE marker must not degrade the recall guard");
+
+    let without_needles = valid_lane_source()
+        .replace("const ORDER: &str = \"ORDER BY dist ASC, m.id ASC\";\n", "")
+        .replace(
+            "const DIST: &str = \"array_distance(m.embedding, {})\";\n",
+            "",
+        )
+        .replace("const DECIMAL: &str = \"0.0\";\n", "");
+    assert_ne!(without_needles, valid_lane_source());
+    let inner_needles = format!(
+        "#![allow(\"ORDER BY dist ASC, m.id ASC\", \"array_distance(m.embedding, {{}})\", \"0.0\")]\n{without_needles}\n"
+    );
+    let tokens = lex_rust(&inner_needles).expect("inner needles fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("inner needles fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("ORDER BY") && !text.contains("array_distance") && !text.contains("\"0.0\""),
+        "inner attribute mutates/needles leaked into production: {text}"
+    );
+    let error = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", inner_needles.as_str())],
+        valid_traits_source(),
+    )
+    .expect_err("inner attribute ordering/distance/decimal markers must not satisfy lane evidence");
+    assert!(
+        error.contains("ordered by raw distance")
+            || error.contains("array_distance")
+            || error.contains("R16"),
+        "error should name a missing lane marker: {error}"
+    );
+
+    let trait_attribute = "#![allow(RawDistanceQuery)]\nfn nearest_by_raw_distance();\nfn find_active_exact_content();\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\nstruct DOC;\n";
+    let trait_tokens = lex_rust(trait_attribute).expect("inner trait fixture lexes");
+    let (trait_code, _) =
+        strip_cfg_test_modules(&trait_tokens).expect("inner trait fixture strips");
+    let trait_text = trait_code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !trait_text.contains("RawDistanceQuery"),
+        "inner attribute trait name leaked: {trait_text}"
+    );
+    let error = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", valid_lane_source())],
+        trait_attribute,
+    )
+    .expect_err("inner attribute trait name must not satisfy trait declarations");
+    assert!(
+        error.contains("RawDistanceQuery"),
+        "error should name RawDistanceQuery: {error}"
+    );
+
+    for (label, source) in [
+        (
+            "inner cfg(test) attribute",
+            "#![cfg(test)]\nconst KEEP: &str = \"ORDER BY dist ASC, m.id ASC\";\n",
+        ),
+        (
+            "inner cfg_attr test attribute",
+            "#![cfg_attr(test, doc = \"FORBIDDEN_INNER\")]\nconst KEEP: &str = \"ORDER BY dist ASC, m.id ASC\";\n",
+        ),
+    ] {
+        match strip_cfg_test_modules(&lex_rust(source).expect("inner cfg fixture lexes")) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg"),
+                "{label}: error must name cfg: {error}"
+            ),
+            Ok((code, _)) => {
+                let text = code
+                    .iter()
+                    .map(|tok| tok.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    !text.contains("FORBIDDEN_INNER") && !text.contains("test"),
+                    "{label}: inner test cfg attribute leaked into production: {text}"
+                );
+            }
+        }
+    }
+
+    let positive = format!(
+        "#![doc = \"kept inner attr\"]\n#![allow(dead_code)]\n{}\n",
+        valid_lane_source()
+    );
+    let tokens = lex_rust(&positive).expect("inner positive fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("inner positive fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("kept inner attr") && !text.contains("allow") && !text.contains("dead_code"),
+        "inner non-test attributes must be stripped from production evidence: {text}"
+    );
+    assert!(
+        text.contains("AND m.content = '{}'") && text.contains("ORDER BY dist ASC, m.id ASC"),
+        "production lane items after inner attributes must remain evidence: {text}"
+    );
+    check_raw_distance_semantic_contract(
+        &[("ladybug.rs", positive.as_str())],
+        valid_traits_source(),
+    )
+    .expect("production lane after inner attributes must satisfy the contract");
 }
 
 #[test]
