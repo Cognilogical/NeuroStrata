@@ -41792,13 +41792,21 @@ eurostrata\src\daemon.rs",
             }
             if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
                 let ident_start = i;
-                i += 1;
-                while i < end && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                let Some(ident_end) = rust_ident_end(bytes, ident_start) else {
                     i += 1;
+                    continue;
+                };
+                if ident_end > end {
+                    i = end;
+                    continue;
                 }
-                if &bytes[ident_start..i] == name {
+                let ident = bytes[ident_start..ident_end]
+                    .strip_prefix(b"r#")
+                    .unwrap_or(&bytes[ident_start..ident_end]);
+                if ident == name {
                     return Ok(true);
                 }
+                i = ident_end;
                 continue;
             }
             i += 1;
@@ -41820,7 +41828,8 @@ eurostrata\src\daemon.rs",
         if ident_end > end {
             return Err("malformed cfg predicate".to_string());
         }
-        let ident = &bytes[ident_start..ident_end];
+        let raw_ident = &bytes[ident_start..ident_end];
+        let ident = raw_ident.strip_prefix(b"r#").unwrap_or(raw_ident);
         *pos = skip_rust_ws(bytes, ident_end);
         if ident == b"test" {
             *contains_test = true;
@@ -41974,47 +41983,98 @@ eurostrata\src\daemon.rs",
         mut pos: usize,
         outer_close: usize,
     ) -> Result<usize, String> {
-        let mut stack: Vec<u8> = Vec::new();
-        loop {
-            pos = skip_rust_trivia(bytes, pos)?;
-            if pos > outer_close {
-                return Err("malformed cfg_attr attribute containing test".to_string());
+        let malformed = || "malformed cfg_attr attribute".to_string();
+        pos = skip_rust_trivia(bytes, pos)?;
+        if pos > outer_close {
+            return Err(malformed());
+        }
+        if pos == outer_close || bytes.get(pos) == Some(&b',') {
+            return Ok(pos);
+        }
+        match bytes.get(pos) {
+            Some(b'(') | Some(b'[') | Some(b'{') => {
+                let (open, close) = match bytes[pos] {
+                    b'(' => (b'(', b')'),
+                    b'[' => (b'[', b']'),
+                    _ => (b'{', b'}'),
+                };
+                let end = matching_delim_end(bytes, pos, open, close)?.ok_or_else(malformed)?;
+                if end > outer_close {
+                    return Err(malformed());
+                }
+                pos = skip_rust_trivia(bytes, end)?;
+                if pos > outer_close {
+                    return Err(malformed());
+                }
+                if pos == outer_close || bytes.get(pos) == Some(&b',') {
+                    return Ok(pos);
+                }
+                Err(malformed())
             }
-            if pos == outer_close {
-                if !stack.is_empty() {
-                    return Err("malformed cfg_attr attribute containing test".to_string());
+            Some(b'=') => {
+                pos = skip_rust_trivia(bytes, pos + 1)?;
+                if pos >= outer_close {
+                    return Err(malformed());
                 }
-                return Ok(pos);
-            }
-            if let Some(lit_end) = rust_literal_end(bytes, pos)? {
-                if lit_end > outer_close {
-                    return Err("malformed cfg_attr attribute containing test".to_string());
-                }
-                pos = lit_end;
-                continue;
-            }
-            match bytes[pos] {
-                b'(' => {
-                    stack.push(b')');
-                    pos += 1;
-                }
-                b'[' => {
-                    stack.push(b']');
-                    pos += 1;
-                }
-                b'{' => {
-                    stack.push(b'}');
-                    pos += 1;
-                }
-                b')' | b']' | b'}' => {
-                    if stack.pop() != Some(bytes[pos]) {
-                        return Err("malformed cfg_attr attribute containing test".to_string());
+                if let Some(lit_end) = rust_literal_end(bytes, pos)? {
+                    if lit_end > outer_close {
+                        return Err(malformed());
                     }
-                    pos += 1;
+                    pos = skip_rust_trivia(bytes, lit_end)?;
+                } else if bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_' {
+                    let Some(mut ident_end) = rust_ident_end(bytes, pos) else {
+                        return Err(malformed());
+                    };
+                    if ident_end > outer_close {
+                        return Err(malformed());
+                    }
+                    loop {
+                        let next = skip_rust_trivia(bytes, ident_end)?;
+                        if bytes.get(next) == Some(&b':') && bytes.get(next + 1) == Some(&b':') {
+                            let seg_start = skip_rust_trivia(bytes, next + 2)?;
+                            let Some(seg_end) = rust_ident_end(bytes, seg_start) else {
+                                return Err(malformed());
+                            };
+                            if seg_end > outer_close {
+                                return Err(malformed());
+                            }
+                            ident_end = seg_end;
+                            continue;
+                        }
+                        break;
+                    }
+                    let mut after_path = skip_rust_trivia(bytes, ident_end)?;
+                    if bytes.get(after_path) == Some(&b'!') {
+                        after_path = skip_rust_trivia(bytes, after_path + 1)?;
+                    }
+                    match bytes.get(after_path) {
+                        Some(b'(') | Some(b'[') | Some(b'{') => {
+                            let (open, close) = match bytes[after_path] {
+                                b'(' => (b'(', b')'),
+                                b'[' => (b'[', b']'),
+                                _ => (b'{', b'}'),
+                            };
+                            let delimiter_end = matching_delim_end(bytes, after_path, open, close)?
+                                .ok_or_else(malformed)?;
+                            if delimiter_end > outer_close {
+                                return Err(malformed());
+                            }
+                            pos = skip_rust_trivia(bytes, delimiter_end)?;
+                        }
+                        _ => pos = after_path,
+                    }
+                } else {
+                    return Err(malformed());
                 }
-                b',' if stack.is_empty() => return Ok(pos),
-                _ => pos += 1,
+                if pos > outer_close {
+                    return Err(malformed());
+                }
+                if pos == outer_close || bytes.get(pos) == Some(&b',') {
+                    return Ok(pos);
+                }
+                Err(malformed())
             }
+            _ => Err(malformed()),
         }
     }
 
@@ -42107,8 +42167,10 @@ eurostrata\src\daemon.rs",
             return Ok(Some((close, false, is_inner)));
         };
         let inner_end = close - 1;
-        if &bytes[inner_start..ident_end] != b"cfg" {
-            if &bytes[inner_start..ident_end] == b"cfg_attr"
+        let raw_attr_name = &bytes[inner_start..ident_end];
+        let attr_name = raw_attr_name.strip_prefix(b"r#").unwrap_or(raw_attr_name);
+        if attr_name != b"cfg" {
+            if attr_name == b"cfg_attr"
                 && bytes_contain_ident(bytes, ident_end, inner_end, b"test")?
                 && !parse_benign_non_test_cfg_attr(bytes, ident_end, inner_end)?
             {
@@ -42790,6 +42852,9 @@ eurostrata\src\daemon.rs",
             };
             if byte == b'.' {
                 let m = skip_rust_ws(bytes, j + 1);
+                if !allow_statement_start_tail && !continued && bytes.get(m) == Some(&b'.') {
+                    break;
+                }
                 if let Some(ident_end) = rust_ident_end(bytes, m) {
                     j = ident_end;
                 } else if matches!(bytes.get(m), Some(b) if b.is_ascii_digit()) {
@@ -45449,6 +45514,178 @@ eurostrata\src\daemon.rs",
             let modules = [("ladybug.rs".to_string(), fixture)];
             check_wal_recovery_modules_contract(&modules)
                 .unwrap_or_else(|error| panic!("{label}: control must strip cleanly: {error}"));
+        }
+    }
+
+    #[test]
+    fn raw_ident_cfg_cfg_attr_and_range_tails_are_normalized_and_tightened() {
+        let for_testing_body = "pub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        for (label, attr) in [
+            ("raw cfg attribute name", "#[r#cfg(test)]"),
+            ("raw test predicate", "#[cfg(r#test)]"),
+            ("raw all test predicate", "#[cfg(r#all(r#test))]"),
+        ] {
+            let wal_source = format!(
+                "pub fn other() {{}}\n{attr}\n{}",
+                wal_recovery_source_fixture()
+            );
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_source)])
+                .unwrap_or_else(|error| panic!("{label}: raw test-only cfg must strip: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("Database::new")
+                    && !text.contains("open_in_mode")
+                    && !text.contains("r#cfg")
+                    && !text.contains("r#test"),
+                "{label}: raw test-only cfg leaked into production evidence: {text}"
+            );
+            let error = check_wal_recovery_source_contract(&text)
+                .expect_err("raw test-only cfg must not satisfy the WAL guard");
+            assert!(
+                error.contains("the shared opener is defined"),
+                "{label}: error must say production opener is missing: {error}"
+            );
+
+            let source = format!("pub fn other() {{}}\n{attr}\n{for_testing_body}");
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .unwrap_or_else(|error| {
+                    panic!("{label}: raw test-only cfg on for_testing must strip: {error}")
+                });
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("for_testing") && !text.contains("max_db_size"),
+                "{label}: raw test-only cfg let for_testing leak into production evidence: {text}"
+            );
+            let error = check_for_testing_uses_small_max_db_size(&text)
+                .expect_err("raw test-only cfg must not satisfy the for_testing guard");
+            assert!(
+                error.contains("for_testing exists"),
+                "{label}: error must say production for_testing is missing: {error}"
+            );
+        }
+
+        for (label, attr) in [
+            ("raw not test predicate", "#[cfg(r#not(r#test))]"),
+            (
+                "raw cfg_attr attribute name",
+                "#[r#cfg_attr(not(test), allow(dead_code))]",
+            ),
+        ] {
+            let source = format!("{attr}\n{for_testing_body}");
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .unwrap_or_else(|error| panic!("{label}: non-test raw cfg must strip: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("r#")
+                    && !text.contains("#[cfg")
+                    && !text.contains("allow")
+                    && !text.contains("dead_code")
+                    && !text.contains("not(test)"),
+                "{label}: non-test raw cfg attribute tokens leaked: {text}"
+            );
+            assert!(
+                text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+                "{label}: production for_testing must remain evidence: {text}"
+            );
+            check_for_testing_uses_small_max_db_size(&text)
+                .unwrap_or_else(|error| panic!("{label}: production guard must pass: {error}"));
+
+            let wal_source = format!("{attr}\n{}", wal_recovery_source_fixture());
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_source)])
+                .unwrap_or_else(|error| {
+                    panic!("{label}: non-test raw cfg on WAL must strip: {error}")
+                });
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("#[cfg") && !text.contains("allow") && !text.contains("dead_code"),
+                "{label}: non-test raw cfg on WAL leaked attribute tokens: {text}"
+            );
+            assert!(
+                text.contains("Database::new"),
+                "{label}: production WAL opener must remain evidence: {text}"
+            );
+            check_wal_recovery_source_contract(&text)
+                .unwrap_or_else(|error| panic!("{label}: WAL guard must pass: {error}"));
+        }
+
+        for (label, attr) in [
+            (
+                "raw cfg_attr emitted path",
+                "#[r#cfg_attr(not(test), path = \"other.rs\")]\n",
+            ),
+            (
+                "raw test predicate cfg_attr",
+                "#[cfg_attr(r#test, allow(dead_code))]\n",
+            ),
+            (
+                "raw test predicate cfg_attr path",
+                "#[cfg_attr(r#test, path = \"other.rs\")]\n",
+            ),
+            (
+                "missing comma between emitted meta items",
+                "#[cfg_attr(not(test), allow(dead_code) cfg(test))]\n",
+            ),
+        ] {
+            let source = format!("{attr}pub fn keep_production() {{}}\n");
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source)]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg/cfg_attr: {error}"
+                ),
+                Ok(production) => panic!(
+                    "{label}: dangerous or malformed cfg_attr must fail closed, got: {production:?}"
+                ),
+            }
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, statement, needle) in [
+            (
+                "range tail",
+                "#[cfg(test)] if true {} ..Database::new(path, config);",
+                "..Database::new(path, config);",
+            ),
+            (
+                "inclusive range tail",
+                "#[cfg(test)] if true {} ..=Database::new(path, config);",
+                "..=Database::new(path, config);",
+            ),
+        ] {
+            let fixture = format!("{valid_wal}\nfn production_extra() {{\n    {statement}\n}}\n");
+            let modules = [("ladybug.rs".to_string(), fixture)];
+            let production = production_ladybug_sources(&modules)
+                .unwrap_or_else(|error| panic!("{label}: range tail must strip cleanly: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains(needle),
+                "{label}: range statement must remain production evidence: {text}"
+            );
+            let error = check_wal_recovery_modules_contract(&modules)
+                .expect_err("range tail must leave the extra production open visible");
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name the shared opener invariant: {error}"
+            );
         }
     }
 

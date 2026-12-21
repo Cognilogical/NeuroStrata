@@ -886,9 +886,10 @@ enum CfgValue {
 }
 
 fn tokens_contain_ident(tokens: &[Tok], start: usize, end: usize, name: &str) -> bool {
-    tokens[start..end]
-        .iter()
-        .any(|tok| tok.kind == TokKind::Ident && tok.text == name)
+    tokens[start..end].iter().any(|tok| {
+        tok.kind == TokKind::Ident
+            && tok.text.strip_prefix("r#").unwrap_or(tok.text.as_str()) == name
+    })
 }
 
 fn parse_cfg_expr(
@@ -903,7 +904,10 @@ fn parse_cfg_expr(
     let ident = match tokens.get(*pos) {
         Some(tok) if tok.kind == TokKind::Ident => {
             *pos += 1;
-            tok.text.clone()
+            tok.text
+                .strip_prefix("r#")
+                .unwrap_or(tok.text.as_str())
+                .to_string()
         }
         _ => return Err("expected cfg predicate name".to_string()),
     };
@@ -994,51 +998,79 @@ fn parse_cfg_attr_emitted_item_end(
     mut pos: usize,
     outer_close: usize,
 ) -> Result<usize, String> {
-    loop {
+    let malformed = || "malformed cfg_attr attribute".to_string();
+    if pos > outer_close {
+        return Err(malformed());
+    }
+    if pos == outer_close || tokens_is(tokens, pos, ",") {
+        return Ok(pos);
+    }
+    if tokens_is(tokens, pos, "(") || tokens_is(tokens, pos, "[") || tokens_is(tokens, pos, "{") {
+        let (open, close) = if tokens_is(tokens, pos, "(") {
+            ("(", ")")
+        } else if tokens_is(tokens, pos, "[") {
+            ("[", "]")
+        } else {
+            ("{", "}")
+        };
+        let end = matching_delim_end(tokens, pos, open, close).ok_or_else(malformed)?;
+        if end > outer_close {
+            return Err(malformed());
+        }
+        if end == outer_close || tokens_is(tokens, end, ",") {
+            return Ok(end);
+        }
+        return Err(malformed());
+    }
+    if tokens_is(tokens, pos, "=") {
+        pos += 1;
+        if pos >= outer_close {
+            return Err(malformed());
+        }
+        match tokens.get(pos) {
+            Some(tok) if tok.kind == TokKind::Literal => {
+                pos += 1;
+            }
+            Some(tok) if tok.kind == TokKind::Ident => {
+                pos += 1;
+                while tokens_is(tokens, pos, ":") && tokens_is(tokens, pos + 1, ":") {
+                    match tokens.get(pos + 2) {
+                        Some(segment) if segment.kind == TokKind::Ident => pos += 3,
+                        _ => return Err(malformed()),
+                    }
+                }
+                if tokens_is(tokens, pos, "!") {
+                    pos += 1;
+                }
+                if tokens_is(tokens, pos, "(")
+                    || tokens_is(tokens, pos, "[")
+                    || tokens_is(tokens, pos, "{")
+                {
+                    let (open, close) = if tokens_is(tokens, pos, "(") {
+                        ("(", ")")
+                    } else if tokens_is(tokens, pos, "[") {
+                        ("[", "]")
+                    } else {
+                        ("{", "}")
+                    };
+                    let end = matching_delim_end(tokens, pos, open, close).ok_or_else(malformed)?;
+                    if end > outer_close {
+                        return Err(malformed());
+                    }
+                    pos = end;
+                }
+            }
+            _ => return Err(malformed()),
+        }
         if pos > outer_close {
-            return Err("malformed cfg_attr attribute containing test".to_string());
+            return Err(malformed());
         }
         if pos == outer_close || tokens_is(tokens, pos, ",") {
             return Ok(pos);
         }
-        if tokens[pos].kind == TokKind::Punct {
-            match tokens[pos].text.as_str() {
-                "(" => {
-                    let end = matching_delim_end(tokens, pos, "(", ")").ok_or_else(|| {
-                        "malformed cfg_attr attribute containing test".to_string()
-                    })?;
-                    if end > outer_close {
-                        return Err("malformed cfg_attr attribute containing test".to_string());
-                    }
-                    pos = end;
-                }
-                "[" => {
-                    let end = matching_delim_end(tokens, pos, "[", "]").ok_or_else(|| {
-                        "malformed cfg_attr attribute containing test".to_string()
-                    })?;
-                    if end > outer_close {
-                        return Err("malformed cfg_attr attribute containing test".to_string());
-                    }
-                    pos = end;
-                }
-                "{" => {
-                    let end = matching_delim_end(tokens, pos, "{", "}").ok_or_else(|| {
-                        "malformed cfg_attr attribute containing test".to_string()
-                    })?;
-                    if end > outer_close {
-                        return Err("malformed cfg_attr attribute containing test".to_string());
-                    }
-                    pos = end;
-                }
-                ")" | "]" | "}" => {
-                    return Err("malformed cfg_attr attribute containing test".to_string());
-                }
-                _ => pos += 1,
-            }
-        } else {
-            pos += 1;
-        }
+        return Err(malformed());
     }
+    Err(malformed())
 }
 
 fn parse_benign_non_test_cfg_attr(
@@ -1119,13 +1151,16 @@ fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool, 
         .ok_or_else(|| format!("unclosed attribute at token {start}"))?;
     let inner_start = bracket + 1;
     let inner_end = close - 1;
-    let is_cfg = tokens
-        .get(inner_start)
-        .is_some_and(|tok| tok.kind == TokKind::Ident && tok.text == "cfg");
+    let attr_name = tokens.get(inner_start).and_then(|tok| {
+        if tok.kind == TokKind::Ident {
+            Some(tok.text.strip_prefix("r#").unwrap_or(tok.text.as_str()))
+        } else {
+            None
+        }
+    });
+    let is_cfg = attr_name == Some("cfg");
     if !is_cfg {
-        let is_cfg_attr = tokens
-            .get(inner_start)
-            .is_some_and(|tok| tok.kind == TokKind::Ident && tok.text == "cfg_attr");
+        let is_cfg_attr = attr_name == Some("cfg_attr");
         if is_cfg_attr
             && tokens_contain_ident(tokens, inner_start + 1, inner_end, "test")
             && !parse_benign_non_test_cfg_attr(tokens, inner_start + 1, inner_end)?
@@ -1674,6 +1709,9 @@ fn consume_cfg_test_block_tail(
     let mut continued = false;
     loop {
         if tokens_is(tokens, j, ".") {
+            if !allow_statement_start_tail && !continued && tokens_is(tokens, j + 1, ".") {
+                break;
+            }
             j += 1;
             match tokens.get(j) {
                 Some(tok) if tok.kind == TokKind::Ident || tok.kind == TokKind::Literal => {
@@ -4423,4 +4461,136 @@ fn malformed_macro_rules_definition_missing_name_fails_closed() {
         error.contains("malformed macro_rules"),
         "error must name the malformed macro_rules definition: {error}"
     );
+}
+
+#[test]
+fn raw_ident_cfg_cfg_attr_and_range_tails_are_normalized_and_tightened_in_raw_guard() {
+    let structs = "pub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n";
+    let impl_body = "impl VectorStore for LadybugStore { async fn nearest_by_raw_distance(&self) {} async fn find_active_exact_content(&self) {} }\n";
+    for (label, attr) in [
+        ("raw cfg attribute name", "#[r#cfg(test)]\n"),
+        ("raw test predicate", "#[cfg(r#test)]\n"),
+        ("raw all test predicate", "#[cfg(r#all(r#test))]\n"),
+    ] {
+        let source = format!("{structs}{attr}{impl_body}");
+        let tokens = lex_rust(&source)
+            .unwrap_or_else(|error| panic!("{label}: raw cfg fixture must lex: {error}"));
+        let (code, _) = strip_cfg_test_modules(&tokens)
+            .unwrap_or_else(|error| panic!("{label}: raw test-only cfg must strip: {error}"));
+        let text = code
+            .iter()
+            .map(|tok| tok.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !text.contains("nearest_by_raw_distance")
+                && !text.contains("find_active_exact_content")
+                && !text.contains("VectorStore"),
+            "{label}: raw test-only cfg leaked impl evidence: {text}"
+        );
+        let error = check_contract_overrides(&[("ladybug.rs", source.as_str())])
+            .expect_err("raw test-only cfg must not satisfy the override contract");
+        assert!(
+            error.contains("impl VectorStore for LadybugStore"),
+            "{label}: error must say production impl is missing: {error}"
+        );
+    }
+
+    for (label, attr) in [
+        ("raw not test predicate", "#[cfg(r#not(r#test))]\n"),
+        (
+            "raw cfg_attr attribute name",
+            "#[r#cfg_attr(not(test), allow(dead_code))]\n",
+        ),
+    ] {
+        let source = format!("{structs}{attr}{impl_body}");
+        let tokens = lex_rust(&source)
+            .unwrap_or_else(|error| panic!("{label}: non-test raw cfg fixture must lex: {error}"));
+        let (code, _) = strip_cfg_test_modules(&tokens)
+            .unwrap_or_else(|error| panic!("{label}: non-test raw cfg must strip: {error}"));
+        let text = code
+            .iter()
+            .map(|tok| tok.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !text.contains("r#")
+                && !text.contains("cfg")
+                && !text.contains("allow")
+                && !text.contains("dead_code")
+                && !text.contains("not ( test )"),
+            "{label}: non-test raw cfg attribute tokens leaked: {text}"
+        );
+        assert!(
+            text.contains("impl VectorStore")
+                && text.contains("nearest_by_raw_distance")
+                && text.contains("find_active_exact_content"),
+            "{label}: production impl must remain evidence: {text}"
+        );
+        check_contract_overrides(&[("ladybug.rs", source.as_str())])
+            .unwrap_or_else(|error| panic!("{label}: production impl must pass contract: {error}"));
+    }
+
+    for (label, attr) in [
+        (
+            "raw cfg_attr emitted path",
+            "#[r#cfg_attr(not(test), path = \"other.rs\")]\n",
+        ),
+        (
+            "raw test predicate cfg_attr",
+            "#[cfg_attr(r#test, allow(dead_code))]\n",
+        ),
+        (
+            "raw test predicate cfg_attr path",
+            "#[cfg_attr(r#test, path = \"other.rs\")]\n",
+        ),
+        (
+            "missing comma between emitted meta items",
+            "#[cfg_attr(not(test), allow(dead_code) cfg(test))]\n",
+        ),
+    ] {
+        let source = format!("{structs}{attr}const KEEP: &str = \"\";\n");
+        let tokens = lex_rust(&source).unwrap_or_else(|error| {
+            panic!("{label}: dangerous cfg_attr fixture must lex: {error}")
+        });
+        match strip_cfg_test_modules(&tokens) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg"),
+                "{label}: fail-closed error must name cfg/cfg_attr: {error}"
+            ),
+            Ok((code, _)) => {
+                let text = code
+                    .iter()
+                    .map(|tok| tok.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                panic!("{label}: dangerous or malformed cfg_attr must fail closed, got: {text}");
+            }
+        }
+    }
+
+    for (label, statement) in [
+        (
+            "range tail",
+            "fn f() { #[cfg(test)] if true {} ..KEEP_EXPR; }",
+        ),
+        (
+            "inclusive range tail",
+            "fn f() { #[cfg(test)] if true {} ..=KEEP_EXPR; }",
+        ),
+    ] {
+        let tokens = lex_rust(statement)
+            .unwrap_or_else(|error| panic!("{label}: range tail fixture must lex: {error}"));
+        let (code, _) = strip_cfg_test_modules(&tokens)
+            .unwrap_or_else(|error| panic!("{label}: range tail must strip cleanly: {error}"));
+        let text = code
+            .iter()
+            .map(|tok| tok.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("KEEP_EXPR"),
+            "{label}: range statement must remain production evidence: {text}"
+        );
+    }
 }

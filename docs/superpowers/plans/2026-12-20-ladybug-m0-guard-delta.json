@@ -55,7 +55,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::bytes_contain_ident",
-      "hash": "abdfe9c35aa2b5247921470a2e1e1d60f291e6d60e4b3026e436ccb2cdd3c9e5"
+      "hash": "ebc8de67d500cd43abe37868504bca2c9fac370e20f86e5e8559813b2fd769c6"
     },
     {
       "key": "fn:store::ladybug::tests::cfg_attribute_bracket",
@@ -139,7 +139,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::consume_cfg_test_block_tail",
-      "hash": "a1d6feb3e189b781121138b938435cf68bf2787d4121ad309a7c281eaed41a78"
+      "hash": "ae32f28054f0d5e334902bb474cefb9e18f36414241ecc2e8faa84ae1aef23dd"
     },
     {
       "key": "fn:store::ladybug::tests::control_flow_macro_path_controls",
@@ -307,11 +307,11 @@
     },
     {
       "key": "fn:store::ladybug::tests::parse_cfg_attribute_end",
-      "hash": "b6d502dc1a1e48215f35e8ca0f6d7cebefec4b6f9eee8f452671b0e31d566154"
+      "hash": "48ab4ec181cd775eb58fef16e5b280e052ef5e06ea665c8ecd1b5e1e39134cc6"
     },
     {
       "key": "fn:store::ladybug::tests::parse_cfg_byte_expr",
-      "hash": "f78be029c4b1f8fa05368e985eb0f4e3912e275c7aefcb051ab27e60db1a58ff"
+      "hash": "4bcfe8d761552f5a4f6b3374386ff0690271b5e9547f29fbfb303b207303fb6e"
     },
     {
       "key": "fn:store::ladybug::tests::parse_cfg_test_item",
@@ -354,6 +354,10 @@
       "hash": "5f936092e2f24a5c45711cc30f7ccb7a5633e1607c1b3e66d38df479fd6e5d90"
     },
     {
+      "key": "fn:store::ladybug::tests::raw_ident_cfg_cfg_attr_and_range_tails_are_normalized_and_tightened",
+      "hash": "ed8f7633a1efff0d23dbde23a1d91dd947806b663e8480013493371a76adcb60"
+    },
+    {
       "key": "fn:store::ladybug::tests::raw_module_identifiers_are_normalized_for_inline_guard_exclusion",
       "hash": "eb663a722e7827b72167db3c7a80840d706da1de4a36a7a0c4984f0c117be32c"
     },
@@ -375,7 +379,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::scan_cfg_attr_emitted_attr_end",
-      "hash": "6c437c925a78a5b3b1f395e4fef19367b536cf6a823e3271724c8641625e6ea4"
+      "hash": "831b852a99245cbfb1b4b540a723d74e56fe56e2971bab13fa20f8053d16edf8"
     },
     {
       "key": "fn:store::ladybug::tests::skip_cfg_test_angle_group",
