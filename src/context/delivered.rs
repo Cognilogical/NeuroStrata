@@ -30,7 +30,8 @@ impl EpochStart {
     }
 }
 
-/// Outcome of [`DeliveredLedger::record`].
+/// Outcome of [`DeliveredLedger::record`] and
+/// [`DeliveredLedger::record_with_generation`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum RecordOutcome {
@@ -38,6 +39,8 @@ pub enum RecordOutcome {
     Recorded,
     /// The planned epoch no longer matches the scope's current epoch.
     StaleEpoch,
+    /// A wildcard recovery landed after the reply began planning.
+    StaleGeneration,
     /// The request was already given up by its caller.
     GivenUp,
 }
@@ -136,6 +139,10 @@ pub struct OnceOnlyPlanIndexed {
 pub struct ReplyContext {
     pub scope: SessionScope,
     pub epoch: u64,
+    /// The scope's wildcard-recovery generation when this reply was opened:
+    /// [`DeliveredLedger::record_with_generation`] refuses the record if a
+    /// `forget_request: "*"` landed while the reply was being planned.
+    pub generation: u64,
     pub request: Option<String>,
     pub pending: bool,
 }
@@ -271,6 +278,10 @@ struct RequestRecord {
 #[derive(Default)]
 struct ScopeState {
     epoch: u64,
+    /// Bumped by wildcard recovery (`forget_all`), which keeps the epoch but
+    /// invalidates every reply that was already being planned: its record
+    /// must not re-add keys the recovery just released.
+    forget_generation: u64,
     /// Each delivered key with the requests that recorded it; `None` is a
     /// record with no request, settled at once.
     delivered: HashMap<String, HashSet<Option<String>>>,
@@ -658,7 +669,8 @@ impl DeliveredLedger {
     /// the session or it has ended: the reply then leaves nothing out and records nothing.
     /// Lifecycle reports name no agent, so a subagent's own compaction can
     /// go unheard.
-    /// Call it when the request begins and pass the epoch to [`Self::record`]:
+    /// Call it when the request begins and pass the epoch and generation to
+    /// [`Self::record_with_generation`]:
     /// a clear or compact in between then records nothing.
     pub fn open_reply(
         &self,
@@ -736,9 +748,11 @@ impl DeliveredLedger {
             }
             _ => {}
         }
+        let generation = self.forget_generation(&scope);
         Ok(Some(ReplyContext {
             scope,
             epoch,
+            generation,
             request,
             pending,
         }))
@@ -746,6 +760,16 @@ impl DeliveredLedger {
 
     pub fn epoch(&self, scope: &SessionScope) -> u64 {
         self.lock().scopes.get(scope).map_or(0, |s| s.epoch)
+    }
+
+    /// The scope's wildcard-recovery generation: a reply captures it before
+    /// planning and passes it to [`Self::record_with_generation`], so a
+    /// `forget_all` that lands while it is in flight refuses its record.
+    pub fn forget_generation(&self, scope: &SessionScope) -> u64 {
+        self.lock()
+            .scopes
+            .get(scope)
+            .map_or(0, |s| s.forget_generation)
     }
 
     /// Whether `key` went out to this scope's context and counts now: a
@@ -794,14 +818,33 @@ impl DeliveredLedger {
     /// new context never got these keys, so the caller must restore what it
     /// left out. Returns [`RecordOutcome::GivenUp`] when the request was
     /// already given up: the request is forgotten and nothing is recorded.
+    /// Returns [`RecordOutcome::StaleGeneration`] when a wildcard recovery
+    /// landed after planning began.
     ///
     /// A `pending` request (the guard may still deny the call) never counts as
     /// delivered until [`Self::settle`]; if settlement does not arrive within
     /// [`SETTLE_AFTER`], the request expires and its keys are resent.
+    #[cfg(test)]
     pub fn record(
         &self,
         scope: &SessionScope,
         epoch: Option<u64>,
+        request: Option<&str>,
+        pending: bool,
+        keys: &[String],
+    ) -> RecordOutcome {
+        self.record_with_generation(scope, epoch, None, request, pending, keys)
+    }
+
+    /// Like `record` for a reply that began planning at `generation`: a
+    /// wildcard recovery (`forget_request: "*"`) that landed in between
+    /// refuses the record ([`RecordOutcome::StaleGeneration`]), so the late
+    /// reply cannot suppress keys the recovery released.
+    pub fn record_with_generation(
+        &self,
+        scope: &SessionScope,
+        epoch: Option<u64>,
+        generation: Option<u64>,
         request: Option<&str>,
         pending: bool,
         keys: &[String],
@@ -811,6 +854,9 @@ impl DeliveredLedger {
         let state = inner.touch(scope);
         if epoch.is_some_and(|e| e != state.epoch) {
             return RecordOutcome::StaleEpoch;
+        }
+        if generation.is_some_and(|g| g != state.forget_generation) {
+            return RecordOutcome::StaleGeneration;
         }
         if let Some(request) = request {
             match state.requests.get(request).map(|record| &record.what) {
@@ -841,6 +887,18 @@ impl DeliveredLedger {
                 .insert(holder.clone());
         }
         RecordOutcome::Recorded
+    }
+
+    /// Forget everything recorded for this scope in its current epoch (the
+    /// `forget_request: "*"` recovery path when a caller lost a request id):
+    /// the next touch sends its memories again. Keeps the epoch and lifecycle
+    /// state.
+    pub fn forget_all(&self, scope: &SessionScope) {
+        if let Some(state) = self.lock().scopes.get_mut(scope) {
+            state.delivered.clear();
+            state.requests.clear();
+            state.forget_generation = state.forget_generation.wrapping_add(1);
+        }
     }
 
     /// The caller gave up waiting for `request`, or the agent never got its
@@ -2010,6 +2068,54 @@ mod tests {
         assert!(
             !l.is_delivered(&s, "q#1"),
             "a key held only by a dropped pending request is released"
+        );
+    }
+
+    /// `forget_all` (the plugin's wildcard recovery give-back) clears the
+    /// delivered set and request bookkeeping but keeps the epoch.
+    #[test]
+    fn forget_all_clears_delivered_and_requests_but_keeps_epoch() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        let _ = l.record(&s, Some(e), Some("r1"), false, &keys("m#a"));
+        let _ = l.record(&s, Some(e), Some("p1"), true, &keys("p#b"));
+        assert!(l.suppresses_delivery(&s, "m#a"));
+        l.forget_all(&s);
+        assert_eq!(l.epoch(&s), e);
+        assert!(!l.suppresses_delivery(&s, "m#a"));
+        l.settle(&s, "p1");
+        assert!(
+            !l.is_delivered(&s, "p#b"),
+            "a forgotten pending request records nothing when settled"
+        );
+    }
+
+    /// A wildcard recovery that lands while a request is still being planned
+    /// invalidates that request: its late `record` must not re-add keys the
+    /// recovery just released.
+    #[test]
+    fn forget_all_invalidates_a_request_that_began_before_it() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        let before = l.forget_generation(&s);
+        l.forget_all(&s);
+        assert_eq!(
+            l.record_with_generation(&s, Some(e), Some(before), Some("r1"), false, &keys("m#a")),
+            RecordOutcome::StaleGeneration
+        );
+        assert!(
+            !l.is_delivered(&s, "m#a"),
+            "a late record after wildcard recovery records nothing"
+        );
+        let after = l.forget_generation(&s);
+        assert_ne!(before, after, "the wildcard bumped the generation");
+        assert_eq!(
+            l.record_with_generation(&s, Some(e), Some(after), Some("r2"), false, &keys("m#b")),
+            RecordOutcome::Recorded
+        );
+        assert!(
+            l.suppresses_delivery(&s, "m#b"),
+            "a request begun after the wildcard records normally"
         );
     }
 }

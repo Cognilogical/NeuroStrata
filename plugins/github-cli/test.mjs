@@ -613,6 +613,36 @@ test('working-set GC postToolUse normalizes camelCase and leaves the result whol
   }
 })
 
+test('working-set GC postToolUse parses JSON-string toolArgs (#830)', () => {
+  const root = canonicalTempDir('ns-github-ws-json-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const { reply } = runGithubReply(
+      {
+        sessionId: 'ses-github-gc',
+        toolCallId: 'tool-github-json',
+        toolName: 'read',
+        toolArgs: JSON.stringify({ path: 'src/json-args.ts' }),
+        toolResult: { resultType: 'success', textResultForLlm: 'ok' }
+      },
+      'postToolUse',
+      root
+    )
+    assert.deepEqual(Object.keys(reply), ['additionalContext'])
+    const state = JSON.parse(
+      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    ).working_set
+    const nodes = [...(state.roots ?? []), ...(state.young_gen ?? [])]
+    // The parsed path reaches the cycle: a raw string would be discarded.
+    assert.ok(
+      nodes.some((node) => String(node.path ?? '').endsWith('src/json-args.ts'))
+    )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('Golden Rules go out once per session start, not on every tool call', () => {
   const root = canonicalTempDir('ns-github-gr-once-')
   try {
@@ -704,6 +734,151 @@ test('working-set GC sessionStart preToolUse and agentStop preserve native shape
       ).reply,
       {}
     )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a subagent PostToolUse gets a changed rule and never marks the frame sent (F0588)', () => {
+  const root = canonicalTempDir('ns-github-gr-sub-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const path = join(root, '.NeuroStrata', 'active_session.json')
+    const read = () => JSON.parse(readFileSync(path, 'utf8')).working_set
+    const start = runGithubReply(
+      { sessionId: 'ses-github-gc' },
+      'sessionStart',
+      root
+    ).reply
+    assert.match(start.additionalContext, /claim before editing/)
+    const parent = JSON.parse(readFileSync(path, 'utf8'))
+    parent.golden_rules = ['subagent-visible rule']
+    writeFileSync(path, JSON.stringify(parent))
+    const before = read()
+    const touch = (id, extra = {}) =>
+      runGithubReply(
+        {
+          sessionId: 'ses-github-gc',
+          toolCallId: id,
+          toolName: 'read',
+          toolArgs: { path: `src/${id}.ts` },
+          toolResult: { resultType: 'success', textResultForLlm: 'ok' },
+          ...extra
+        },
+        'postToolUse',
+        root
+      ).reply
+    // Copilot names the parent call, not an agent id: still a subagent.
+    const sub = touch('s1', { parentToolUseId: 'call-9' })
+    assert.match(sub.additionalContext, /subagent-visible rule/)
+    const after = read()
+    assert.equal(
+      after.golden_injected_fingerprint,
+      before.golden_injected_fingerprint
+    )
+    assert.equal(
+      after.last_injected_fingerprint,
+      before.last_injected_fingerprint
+    )
+    // The main agent still owes the rule the subagent took.
+    const main = touch('m1')
+    assert.match(main.additionalContext, /subagent-visible rule/)
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('preToolUse keeps JSON-string tool arguments and sends only changed input (#830)', () => {
+  const root = canonicalTempDir('ns-github-830-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const cases = [
+      {
+        tool: 'neurostrata_task_claim',
+        args: { id: 'task-github-gc', project_root: root }
+      },
+      {
+        tool: 'neurostrata_action',
+        args: {
+          operation: 'validate',
+          action_type: 'deploy',
+          parameters: { env: 'prod' }
+        }
+      },
+      {
+        tool: 'neurostrata_scenario',
+        args: { operation: 'list', namespace: 'gc-github' }
+      }
+    ]
+    for (const { tool, args } of cases) {
+      for (const form of ['string', 'object']) {
+        const toolArgs = form === 'string' ? JSON.stringify(args) : args
+        const pre = runGithubReply(
+          { sessionId: 'ses-github-gc', toolName: tool, toolArgs },
+          'preToolUse',
+          root
+        ).reply
+        assert.equal(pre.permissionDecision, 'allow', `${tool} ${form}`)
+        // Every argument survives; the stamp is the only addition.
+        assert.deepEqual(
+          pre.modifiedArgs,
+          { ...args, session_id: 'ses-github-gc' },
+          `${tool} ${form}`
+        )
+      }
+    }
+    // Nothing stamped or scoped: the host's input is unchanged, so no
+    // modifiedArgs replaces it, whatever form it arrived in.
+    for (const form of ['string', 'object']) {
+      const toolArgs =
+        form === 'string'
+          ? JSON.stringify({ path: 'src/a.ts' })
+          : { path: 'src/a.ts' }
+      const unchanged = runGithubReply(
+        { sessionId: 'ses-github-gc', toolName: 'read', toolArgs },
+        'preToolUse',
+        root
+      ).reply
+      assert.equal(unchanged.permissionDecision, 'allow', form)
+      assert.equal(unchanged.modifiedArgs, undefined, form)
+    }
+    // The capital PreToolUse path keeps its Claude-shaped reply: JSON-string
+    // args are parsed and stamped, and an unchanged input leaves updatedInput
+    // out.
+    const capitalArgs = {
+      operation: 'apply',
+      action_type: 'deploy',
+      parameters: { env: 'prod' }
+    }
+    const capital = runGithubReply(
+      {
+        hook_event_name: 'PreToolUse',
+        sessionId: 'ses-github-gc',
+        toolName: 'neurostrata_action',
+        toolArgs: JSON.stringify(capitalArgs)
+      },
+      'PreToolUse',
+      root
+    ).reply
+    assert.equal(capital.hookSpecificOutput.permissionDecision, 'allow')
+    assert.deepEqual(capital.hookSpecificOutput.updatedInput, {
+      ...capitalArgs,
+      session_id: 'ses-github-gc'
+    })
+    const capitalRead = runGithubReply(
+      {
+        hook_event_name: 'PreToolUse',
+        sessionId: 'ses-github-gc',
+        toolName: 'read',
+        toolArgs: JSON.stringify({ path: 'src/b.ts' })
+      },
+      'PreToolUse',
+      root
+    ).reply
+    assert.equal(capitalRead.hookSpecificOutput.permissionDecision, 'allow')
+    assert.equal(capitalRead.hookSpecificOutput.updatedInput, undefined)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })

@@ -33,6 +33,16 @@ pub struct ScenarioState {
     pub owner_principal: String,
     pub created_at: i64,
     pub expires_at: i64,
+    /// Monotonic revision, bumped by every published stage. A stage only
+    /// publishes at the revision it read, and a commit only removes the
+    /// scenario at the revision it read.
+    #[serde(default)]
+    pub revision: u64,
+    /// Set when a stage landed while a commit of this scenario was running.
+    /// The overlay is kept but its next commit is refused: its staged rows
+    /// were computed against a live state the commit has since changed.
+    #[serde(default)]
+    pub commit_conflict: bool,
     pub base_fingerprints: BTreeMap<String, String>,
     pub staged_upserts: BTreeMap<String, MemoryPayload>,
     pub staged_retirements: BTreeSet<String>,
@@ -117,6 +127,11 @@ pub enum ScenarioCommitOutcome {
         committed_upserts: Vec<String>,
         committed_retirements: Vec<String>,
         committed_edges: usize,
+        /// True when a stage landed during the commit: the writes landed but
+        /// the scenario was kept, and its next commit is refused as a
+        /// conflict.
+        #[serde(default)]
+        scenario_kept: bool,
     },
     Rejected {
         scenario_id: String,
@@ -125,6 +140,18 @@ pub enum ScenarioCommitOutcome {
         shacl_violations: Vec<ShaclViolation>,
         message: String,
     },
+}
+
+/// How a finished commit left its scenario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScenarioCommitFinish {
+    /// Removed at the revision the commit read.
+    Removed,
+    /// Kept because a stage landed meanwhile; marked so its next commit is
+    /// refused as a conflict.
+    KeptForConflict,
+    /// Already gone (expired or dropped).
+    Gone,
 }
 
 #[derive(Debug)]
@@ -213,6 +240,10 @@ impl ScenarioRegistry {
         Ok(summary)
     }
 
+    /// Unconditional overlay mutation, kept for tests that inject rows as a
+    /// daemon from before revision CAS could have staged them. Production
+    /// staging goes through [`Self::update_if_revision`].
+    #[cfg(test)]
     pub fn update<F, R>(
         &self,
         namespace: &str,
@@ -252,6 +283,134 @@ impl ScenarioRegistry {
             self.by_namespace.store(Arc::new(next));
         }
         removed
+    }
+
+    /// Compare-and-swap publish for a stage: applies `f` and bumps the
+    /// revision only when the scenario still sits at `expected_revision`.
+    /// A stage that read an older revision is refused and changes nothing,
+    /// so two stages that read the same revision cannot both publish.
+    ///
+    /// `f` runs under the registry write guard and must stay synchronous and
+    /// in-memory; the caller does every store or SPARQL read before calling.
+    pub fn update_if_revision<F, R>(
+        &self,
+        namespace: &str,
+        scenario_id: &str,
+        now_ts: i64,
+        expected_revision: u64,
+        f: F,
+    ) -> Result<R, String>
+    where
+        F: FnOnce(&mut ScenarioState) -> Result<R, String>,
+    {
+        self.evict_expired(namespace, now_ts);
+        let _guard = self.write_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.by_namespace.load();
+        let mut next = (**cur).clone();
+        let ns_map = next.get_mut(namespace).ok_or_else(|| {
+            format!("scenario '{scenario_id}' not found or expired in namespace '{namespace}'")
+        })?;
+        let arc_state = ns_map.get_mut(scenario_id).ok_or_else(|| {
+            format!("scenario '{scenario_id}' not found or expired in namespace '{namespace}'")
+        })?;
+        let mut cloned = (**arc_state).clone();
+        if cloned.revision != expected_revision {
+            return Err(format!(
+                "scenario '{scenario_id}' changed concurrently (expected revision {expected_revision}, found {}); the stage was refused",
+                cloned.revision
+            ));
+        }
+        let res = f(&mut cloned)?;
+        cloned.revision = cloned.revision.wrapping_add(1);
+        *arc_state = Arc::new(cloned);
+        self.by_namespace.store(Arc::new(next));
+        Ok(res)
+    }
+
+    /// Finishes a commit that has already written its batch: removes the
+    /// scenario when it still sits at `expected_revision`, otherwise keeps it
+    /// and marks it so its next commit is refused as a conflict. Both the
+    /// check and the mutation run under one write guard, so a stage cannot
+    /// slip between them.
+    pub fn finish_commit(
+        &self,
+        namespace: &str,
+        scenario_id: &str,
+        expected_revision: u64,
+    ) -> ScenarioCommitFinish {
+        let _guard = self.write_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.by_namespace.load();
+        let mut next = (**cur).clone();
+        let Some(ns_map) = next.get_mut(namespace) else {
+            return ScenarioCommitFinish::Gone;
+        };
+        let Some(revision) = ns_map.get(scenario_id).map(|state| state.revision) else {
+            return ScenarioCommitFinish::Gone;
+        };
+        if revision == expected_revision {
+            ns_map.remove(scenario_id);
+            self.by_namespace.store(Arc::new(next));
+            return ScenarioCommitFinish::Removed;
+        }
+        let state = ns_map
+            .get_mut(scenario_id)
+            .expect("the scenario was read above under the same guard");
+        let mut kept = (**state).clone();
+        kept.commit_conflict = true;
+        *state = Arc::new(kept);
+        self.by_namespace.store(Arc::new(next));
+        ScenarioCommitFinish::KeptForConflict
+    }
+}
+
+#[cfg(test)]
+mod stage_gate {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use tokio::sync::Barrier;
+
+    struct Gate {
+        scenario_id: String,
+        barrier: Arc<Barrier>,
+        remaining: AtomicUsize,
+    }
+
+    fn cell() -> &'static Mutex<Option<Gate>> {
+        static CELL: OnceLock<Mutex<Option<Gate>>> = OnceLock::new();
+        CELL.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Makes the next `parties` stages of `scenario_id` block after reading the
+    /// scenario, so a test can force them onto the same revision.
+    pub fn arm(scenario_id: &str, parties: usize) {
+        *cell().lock().expect("gate lock") = Some(Gate {
+            scenario_id: scenario_id.to_string(),
+            barrier: Arc::new(Barrier::new(parties)),
+            remaining: AtomicUsize::new(parties),
+        });
+    }
+
+    pub fn disarm() {
+        *cell().lock().expect("gate lock") = None;
+    }
+
+    pub async fn wait_after_read(scenario_id: &str) {
+        let barrier = {
+            let guard = cell().lock().expect("gate lock");
+            match guard.as_ref() {
+                Some(gate)
+                    if gate.scenario_id == scenario_id
+                        && gate.remaining.load(Ordering::SeqCst) > 0 =>
+                {
+                    gate.remaining.fetch_sub(1, Ordering::SeqCst);
+                    Some(gate.barrier.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
     }
 }
 
@@ -592,6 +751,8 @@ pub fn create_scenario(
         owner_principal: owner,
         created_at: now_ts,
         expires_at: now_ts.saturating_add(ttl),
+        revision: 0,
+        commit_conflict: false,
         base_fingerprints: BTreeMap::new(),
         staged_upserts: BTreeMap::new(),
         staged_retirements: BTreeSet::new(),
@@ -641,6 +802,7 @@ pub async fn stage_scenario_memory(
         });
 
     let current_state = store.scenarios().get(namespace, scenario_id, now_ts)?;
+    let read_revision = current_state.revision;
     if !current_state.staged_upserts.contains_key(&target_id)
         && current_state.staged_upserts.len() >= MAX_STAGED_ROWS_PER_SCENARIO
     {
@@ -693,9 +855,12 @@ pub async fn stage_scenario_memory(
     refuse_task_rows(store, namespace, proposed, ScenarioStep::Stage).await?;
 
     let mut retired_row_ids = Vec::new();
-    let updated_state = store
-        .scenarios()
-        .update(namespace, scenario_id, now_ts, |scen| {
+    let updated_state = store.scenarios().update_if_revision(
+        namespace,
+        scenario_id,
+        now_ts,
+        read_revision,
+        |scen| {
             for (k, v) in new_fps {
                 scen.base_fingerprints.entry(k).or_insert(v);
             }
@@ -713,7 +878,8 @@ pub async fn stage_scenario_memory(
                 }
             }
             Ok(scen.clone())
-        })?;
+        },
+    )?;
 
     let (merged_rows, merged_edges) =
         collect_merged_scenario_rows_and_edges(store, namespace, &updated_state, now_ts).await?;
@@ -838,6 +1004,9 @@ pub async fn stage_scenario_twin(
 
     let now_ts = chrono::Utc::now().timestamp();
     let current_state = store.scenarios().get(namespace, scenario_id, now_ts)?;
+    let read_revision = current_state.revision;
+    #[cfg(test)]
+    stage_gate::wait_after_read(scenario_id).await;
 
     let existing =
         resolve_scenario_or_live_twin_row(store, namespace, &current_state, twin_id, now_ts)
@@ -938,9 +1107,12 @@ pub async fn stage_scenario_twin(
     )
     .await?;
 
-    let updated_state = store
-        .scenarios()
-        .update(namespace, scenario_id, now_ts, |scen| {
+    let updated_state = store.scenarios().update_if_revision(
+        namespace,
+        scenario_id,
+        now_ts,
+        read_revision,
+        |scen| {
             if let Some(fp) = live_fp {
                 scen.base_fingerprints
                     .entry(target_row_id.clone())
@@ -949,7 +1121,8 @@ pub async fn stage_scenario_twin(
             scen.staged_upserts
                 .insert(target_row_id.clone(), next_payload);
             Ok(scen.clone())
-        })?;
+        },
+    )?;
 
     let (merged_rows, merged_edges) =
         collect_merged_scenario_rows_and_edges(store, namespace, &updated_state, now_ts).await?;
@@ -1018,6 +1191,7 @@ pub async fn apply_action_in_scenario(
         .scenarios()
         .get(namespace, scenario_id, now_ts)
         .map_err(ActionError::Storage)?;
+    let read_revision = scenario.revision;
 
     let mut ont = store.get_ontology(namespace);
     if !ont.action_types.contains_key(action_slug) {
@@ -1523,11 +1697,28 @@ pub async fn apply_action_in_scenario(
             }])
         })?;
 
+    // Every row the action writes gets a base fingerprint, a brand-new row
+    // included (the absent sentinel), so commit CAS refuses when a live edit
+    // lands after staging instead of overwriting it.
+    let mut action_base_fps = touched_live_fps;
+    for uid in staged_upserts_patch
+        .keys()
+        .chain(staged_retirements_patch.iter())
+    {
+        if scenario.base_fingerprints.contains_key(uid) || action_base_fps.contains_key(uid) {
+            continue;
+        }
+        let fp = current_live_fingerprint(store, namespace, uid, now_ts)
+            .await
+            .map_err(ActionError::Storage)?;
+        action_base_fps.insert(uid.clone(), fp);
+    }
+
     let retired_row_ids: Vec<String> = staged_retirements_patch.iter().cloned().collect();
     let updated_state = store
         .scenarios()
-        .update(namespace, scenario_id, now_ts, |scen| {
-            for (k, v) in touched_live_fps {
+        .update_if_revision(namespace, scenario_id, now_ts, read_revision, |scen| {
+            for (k, v) in action_base_fps {
                 scen.base_fingerprints.entry(k).or_insert(v);
             }
             for rid in staged_retirements_patch {
@@ -1859,7 +2050,22 @@ pub async fn commit_scenario(
     use crate::traits::VectorStore;
     let now_ts = chrono::Utc::now().timestamp();
     let scenario = store.scenarios().get(namespace, scenario_id, now_ts)?;
+    let read_revision = scenario.revision;
     let expired = now_ts >= scenario.expires_at;
+
+    if scenario.commit_conflict {
+        return Ok(ScenarioCommitOutcome::Rejected {
+            scenario_id: scenario_id.to_string(),
+            decision: ScenarioCommitDecision::RejectedBaseConflict
+                .as_tag()
+                .to_string(),
+            base_conflicts: Vec::new(),
+            shacl_violations: Vec::new(),
+            message: format!(
+                "scenario '{scenario_id}' was staged during an earlier commit; its staged rows may no longer match live state, so drop it and stage again"
+            ),
+        });
+    }
 
     // Staging refuses task and receipt rows, but the commit checks the whole
     // overlay again before any write: a row may have become a task since it
@@ -2063,13 +2269,19 @@ pub async fn commit_scenario(
         store.refresh_ontology(namespace).await;
     }
 
-    store.scenarios().remove(namespace, scenario_id);
+    // Remove the scenario only at the revision this commit read: a stage that
+    // landed meanwhile keeps it, and its next commit is refused as a conflict.
+    let scenario_kept = store
+        .scenarios()
+        .finish_commit(namespace, scenario_id, read_revision)
+        == ScenarioCommitFinish::KeptForConflict;
 
     Ok(ScenarioCommitOutcome::Committed {
         scenario_id: scenario_id.to_string(),
         committed_upserts,
         committed_retirements,
         committed_edges,
+        scenario_kept,
     })
 }
 
@@ -2782,6 +2994,409 @@ mod tests {
                     && c.contains("urn:neurostrata:memory:vis-c")
             }),
             "authorized transitive entailment missing: {conclusions:?}"
+        );
+    }
+
+    fn test_payload(id: &str, content: &str) -> MemoryPayload {
+        MemoryPayload {
+            content: content.to_string(),
+            user_id: "bosun".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "id": id }),
+        }
+    }
+
+    fn test_scenario_state(namespace: &str, scenario_id: &str) -> ScenarioState {
+        ScenarioState {
+            scenario_id: scenario_id.to_string(),
+            namespace: namespace.to_string(),
+            title: scenario_id.to_string(),
+            owner_principal: "bosun".to_string(),
+            created_at: 0,
+            expires_at: i64::MAX,
+            revision: 0,
+            commit_conflict: false,
+            base_fingerprints: BTreeMap::new(),
+            staged_upserts: BTreeMap::new(),
+            staged_retirements: BTreeSet::new(),
+            staged_edges: Vec::new(),
+            applied_actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn registry_revision_cas_refuses_a_second_publish_at_the_same_revision() {
+        let registry = ScenarioRegistry::new();
+        registry
+            .insert_new(test_scenario_state("ns-cas", "scen-cas"), 0)
+            .expect("insert scenario");
+        let snapshot = registry.get("ns-cas", "scen-cas", 0).expect("read");
+
+        registry
+            .update_if_revision("ns-cas", "scen-cas", 0, snapshot.revision, |scen| {
+                scen.staged_upserts
+                    .insert("first".to_string(), test_payload("first", "first"));
+                Ok(())
+            })
+            .expect("the first publish at the read revision succeeds");
+
+        let err = registry
+            .update_if_revision("ns-cas", "scen-cas", 0, snapshot.revision, |scen| {
+                scen.staged_upserts
+                    .insert("second".to_string(), test_payload("second", "second"));
+                Ok(())
+            })
+            .expect_err("the second publish at the same revision must be refused");
+        assert!(err.contains("changed concurrently"), "{err}");
+
+        let after = registry.get("ns-cas", "scen-cas", 0).expect("read after");
+        assert_eq!(after.revision, snapshot.revision + 1);
+        assert!(after.staged_upserts.contains_key("first"));
+        assert!(
+            !after.staged_upserts.contains_key("second"),
+            "a refused publish changes nothing"
+        );
+    }
+
+    struct StagingEmbedder<'a> {
+        store: &'a LadybugStore,
+        security: &'a ActionSecurityContext,
+        namespace: &'a str,
+        scenario_id: &'a str,
+        fired: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl Embedder for StagingEmbedder<'_> {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                stage_scenario_memory(
+                    self.store,
+                    self.security,
+                    ScenarioMemoryStage {
+                        namespace: self.namespace,
+                        scenario_id: self.scenario_id,
+                        memory_id: Some("late-row".to_string()),
+                        memory_type: "rule",
+                        content: "staged while the commit ran",
+                        metadata: serde_json::json!({}),
+                        retire_id: None,
+                        edges: Vec::new(),
+                    },
+                )
+                .await
+                .expect("stage during commit");
+            }
+            Ok(vec![0.1; 4])
+        }
+
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_during_commit_is_kept_and_the_next_commit_conflicts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");
+        let ns = "scen-commit-race";
+        store.init(ns).await.expect("init");
+        let sec = admin_sec();
+        create_scenario(
+            &store,
+            ns,
+            Some("scen-race".to_string()),
+            Some("Commit race".to_string()),
+            Some(1800),
+            &sec,
+        )
+        .expect("create scenario");
+        stage_scenario_memory(
+            &store,
+            &sec,
+            ScenarioMemoryStage {
+                namespace: ns,
+                scenario_id: "scen-race",
+                memory_id: Some("commit-row".to_string()),
+                memory_type: "rule",
+                content: "committed by the racing commit",
+                metadata: serde_json::json!({}),
+                retire_id: None,
+                edges: Vec::new(),
+            },
+        )
+        .await
+        .expect("stage commit row");
+
+        let embedder = StagingEmbedder {
+            store: &store,
+            security: &sec,
+            namespace: ns,
+            scenario_id: "scen-race",
+            fired: std::sync::atomic::AtomicBool::new(false),
+        };
+        let outcome = commit_scenario(&store, &embedder, ns, "scen-race", false, &sec)
+            .await
+            .expect("commit outcome");
+        match outcome {
+            ScenarioCommitOutcome::Committed {
+                committed_upserts,
+                scenario_kept,
+                ..
+            } => {
+                assert!(
+                    scenario_kept,
+                    "the commit must keep a scenario staged during it"
+                );
+                assert_eq!(committed_upserts, vec!["commit-row".to_string()]);
+            }
+            other => panic!("expected Committed, got {other:?}"),
+        }
+
+        let now_ts = chrono::Utc::now().timestamp();
+        let kept = store
+            .scenarios()
+            .get(ns, "scen-race", now_ts)
+            .expect("scenario is kept");
+        assert!(
+            kept.staged_upserts.contains_key("late-row"),
+            "the stage made during the commit is not lost"
+        );
+        assert!(store
+            .get(ns, "commit-row")
+            .await
+            .expect("read committed row")
+            .is_some());
+
+        let next = commit_scenario(&store, &DummyEmbedder(4), ns, "scen-race", false, &sec)
+            .await
+            .expect("next commit outcome");
+        match next {
+            ScenarioCommitOutcome::Rejected {
+                decision, message, ..
+            } => {
+                assert_eq!(decision, "REJECTED_BASE_CONFLICT");
+                assert!(message.contains("staged during"), "{message}");
+            }
+            other => panic!("expected Rejected conflict, got {other:?}"),
+        }
+        assert!(store.scenarios().get(ns, "scen-race", now_ts).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_twin_stages_at_one_revision_are_serialized() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");
+        let ns = "scen-stage-race";
+        store.init(ns).await.expect("init");
+        let sec = admin_sec();
+        let twin_payload = MemoryPayload {
+            content: "Pump-1 twin".to_string(),
+            user_id: "bosun".to_string(),
+            memory_type: "digital_twin".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({
+                "twin": {
+                    "id": "pump-1",
+                    "version": 1,
+                    "variables": { "temperature": 72.0 },
+                    "last_updated": 1000
+                }
+            }),
+        };
+        store
+            .upsert(ns, "pump-1", vec![0.1; 4], twin_payload)
+            .await
+            .expect("seed twin");
+        create_scenario(
+            &store,
+            ns,
+            Some("scen-race".to_string()),
+            Some("Stage race".to_string()),
+            Some(1800),
+            &sec,
+        )
+        .expect("create scenario");
+
+        let stage = |variables: BTreeMap<String, f64>| {
+            let store = &store;
+            let sec = &sec;
+            async move {
+                stage_scenario_twin(
+                    store,
+                    sec,
+                    ScenarioTwinStage {
+                        namespace: "scen-stage-race",
+                        scenario_id: "scen-race",
+                        twin_id: "pump-1",
+                        variables,
+                        attributes: None,
+                        merge: true,
+                        schema_id: None,
+                        source: None,
+                    },
+                )
+                .await
+            }
+        };
+        let mut a_vars = BTreeMap::new();
+        a_vars.insert("temperature".to_string(), 90.0);
+        let mut b_vars = BTreeMap::new();
+        b_vars.insert("pressure".to_string(), 5.0);
+
+        stage_gate::arm("scen-race", 2);
+        let (a, b) = tokio::join!(stage(a_vars), stage(b_vars));
+        stage_gate::disarm();
+
+        assert_ne!(a.is_ok(), b.is_ok(), "exactly one stage publishes");
+        let a_ok = a.is_ok();
+        let loser = if a_ok { b } else { a };
+        let loser_err = loser.expect_err("the loser is refused");
+        assert!(loser_err.contains("changed concurrently"), "{loser_err}");
+
+        let now_ts = chrono::Utc::now().timestamp();
+        let state = store
+            .scenarios()
+            .get(ns, "scen-race", now_ts)
+            .expect("scenario");
+        assert_eq!(state.revision, 1);
+        let vars = extract_twin_variables_map(&state.staged_upserts["pump-1"]);
+        if a_ok {
+            assert_eq!(vars.get("temperature"), Some(&90.0));
+            assert!(
+                !vars.contains_key("pressure"),
+                "the refused stage must not overwrite the merged variables: {vars:?}"
+            );
+        } else {
+            assert_eq!(vars.get("temperature"), Some(&72.0));
+            assert_eq!(vars.get("pressure"), Some(&5.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn action_upsert_of_a_new_row_records_an_absent_base_fingerprint() {
+        use crate::rdf::action::ActionParamSpec;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");
+        let ns = "scen-action-base";
+        store.init(ns).await.expect("init");
+        let sec = admin_sec();
+        create_scenario(
+            &store,
+            ns,
+            Some("scen-action".to_string()),
+            Some("Action base".to_string()),
+            Some(1800),
+            &sec,
+        )
+        .expect("create scenario");
+
+        let definition = ActionTypeDefinition {
+            slug: "seed-plant".to_string(),
+            title: "Seed Plant".to_string(),
+            description: "Seeds a plant fact".to_string(),
+            required_role: "editor".to_string(),
+            parameters: BTreeMap::from([(
+                "amount".to_string(),
+                ActionParamSpec {
+                    param_type: "f64".to_string(),
+                    required: true,
+                    target_memory_type: None,
+                    target_schema_id: None,
+                    min: None,
+                    max: None,
+                    in_values: None,
+                },
+            )]),
+            submission_criteria: Vec::new(),
+            effects: vec![ActionEffectTemplate::UpsertMemory {
+                memory_type: "fact".to_string(),
+                content_template: "seeded {{amount}}".to_string(),
+                metadata_template: serde_json::json!({ "domain": "garden" }),
+            }],
+        };
+        stage_scenario_memory(
+            &store,
+            &sec,
+            ScenarioMemoryStage {
+                namespace: ns,
+                scenario_id: "scen-action",
+                memory_id: Some("action-seed-plant".to_string()),
+                memory_type: "action_type",
+                content: "Seed plant action",
+                metadata: serde_json::json!({ "action_type": definition }),
+                retire_id: None,
+                edges: Vec::new(),
+            },
+        )
+        .await
+        .expect("stage action type");
+
+        let params = BTreeMap::from([("amount".to_string(), serde_json::json!(3.0))]);
+        apply_action_in_scenario(&store, ns, "scen-action", "seed-plant", params, &sec)
+            .await
+            .expect("apply action in scenario");
+
+        let now_ts = chrono::Utc::now().timestamp();
+        let state = store
+            .scenarios()
+            .get(ns, "scen-action", now_ts)
+            .expect("scenario");
+        let upsert_id = state
+            .staged_upserts
+            .keys()
+            .find(|k| k.as_str() != "action-seed-plant")
+            .cloned()
+            .expect("the action staged a new row");
+        assert_eq!(
+            state.base_fingerprints.get(&upsert_id),
+            Some(&ABSENT_FINGERPRINT.to_string()),
+            "a new row written by an action gets the absent base fingerprint"
+        );
+        assert_eq!(
+            state.staged_upserts[&upsert_id].content, "seeded 3",
+            "the staged value is kept in the overlay"
+        );
+
+        // A live edit to the row after staging must not be overwritten.
+        store
+            .upsert(
+                ns,
+                &upsert_id,
+                vec![0.1; 4],
+                test_payload(&upsert_id, "live edit after staging"),
+            )
+            .await
+            .expect("live edit after staging");
+
+        let outcome = commit_scenario(&store, &DummyEmbedder(4), ns, "scen-action", false, &sec)
+            .await
+            .expect("commit outcome");
+        match outcome {
+            ScenarioCommitOutcome::Rejected {
+                decision,
+                base_conflicts,
+                ..
+            } => {
+                assert_eq!(decision, "REJECTED_BASE_CONFLICT");
+                assert!(base_conflicts.contains(&upsert_id), "{base_conflicts:?}");
+            }
+            other => panic!("expected base conflict, got {other:?}"),
+        }
+        let (_v, live) = store
+            .get(ns, &upsert_id)
+            .await
+            .expect("read live row")
+            .expect("live row survives");
+        assert_eq!(
+            live.content, "live edit after staging",
+            "the commit must not write over the live edit"
         );
     }
 }

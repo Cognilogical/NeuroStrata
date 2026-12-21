@@ -85,14 +85,14 @@ Expected: 4 pass, 0 fail.
 
 **Interfaces:**
 
-- Consumes: `plan_once`, `DeliveryItem`, `OnceOnlyPlan`, `mark_delivered`, `begin_epoch`, `EpochStart::Resume` from Task 1 and existing ledger API.
+- Consumes: `plan_once`, `DeliveryItem`, `OnceOnlyPlan`, `begin_epoch`, `EpochStart::Resume`, `ReplyContext` from Task 1 and existing ledger API.
 - Produces:
 
   - `async fn get_snapshot_with_delivery(arguments: Value, store: Arc<dyn VectorStore>, delivered: crate::context::delivered::DeliveredLedger) -> Result<String, String>`
   - `handle_get_snapshot(arguments, store)` kept as stateless wrapper.
-  - Delivery is recorded via `DeliveredLedger::record(...)` (epoch/pending/
-    give-back semantics); the test-only `mark_delivered` wrapper stays in
-    tests only.
+  - Delivery is recorded via `DeliveredLedger::record_with_generation(...)`
+    (epoch/generation/pending/give-back semantics); the test-only
+    `mark_delivered` wrapper stays in tests only.
 
 - [ ] **Step 1: Write failing tests** in `src/server.rs` `#[cfg(test)]` module
 
@@ -112,10 +112,11 @@ Expected: compile error — `get_snapshot_with_delivery` not defined.
 - [ ] **Step 3: Implement the entry point and dispatcher change**
 
 Add `get_snapshot_with_delivery`; keep `handle_get_snapshot` delegating statelessly. Add `agent_id` to the snapshot input schema with the same wording as `file_touch`'s. Resolve scope only for a non-blank session id; call `begin_epoch(scope, EpochStart::Resume)` for scoped calls. After `snapshot_row_live` and the `access_count` sort, remove community summaries (moved earlier from `:8047`), build `DeliveryItem`s, call `plan_once(..., 5)`, use `plan.show` ids as the strap de-dup set (replacing `top5_ids`), and retain only `plan.show` rows for the body. Append `### Already delivered (N): ...` before `body` when omitted is non-empty. After the full string (migration notice + root hint) is built, call
-`DeliveredLedger::record(scope, epoch, request, pending, &plan.keys)` and, on
-`RecordOutcome::StaleEpoch` or `RecordOutcome::GivenUp` (non-`Recorded`),
-restore the left-out keys so the next reply can resend them. Dispatcher passes
-`delivered` to the new entry point.
+`DeliveredLedger::record_with_generation(scope, epoch, generation, request, pending, &plan.keys)`
+and, on `RecordOutcome::StaleEpoch`, `RecordOutcome::StaleGeneration`, or
+`RecordOutcome::GivenUp` (non-`Recorded`), restore the left-out keys so the
+next reply can resend them. Dispatcher passes `delivered` to the new entry
+point.
 
 - [ ] **Step 4: Run tests to verify pass**
 
