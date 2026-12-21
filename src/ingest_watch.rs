@@ -141,19 +141,19 @@ fn is_not_found_like(error: &std::io::Error) -> bool {
 /// this, moving `scripts/build` into `target/` would leave its node: the old
 /// path would count as a folder and the new one is skipped.
 ///
-/// A destination that is already gone says nothing, so the host's default
-/// decides. A symlink destination is classified as an entry by
-/// `symlink_metadata`, never by what it points at: a dangling link still
-/// exists, and counting it as a file is the safe side (a stale node is
-/// dropped, and a still-present path is re-ingested by its next event).
+/// The answer must agree with the ingest walk, which never ingests a
+/// symlink (`is_regular_file` reads `symlink_metadata`): a symlink at the
+/// destination means the moved object was a symlink, so there is no node to
+/// drop and the old path keeps the folder rule. Classifying a link as an
+/// entry would instead let a skipped-directory name through the removal
+/// filter for a path the walk never ingested. A destination that is already
+/// gone says nothing, so the host's default decides.
 ///
 /// Inherent TOCTOU: the destination may be recreated/retyped between the
 /// native event and this stat; we classify from observed state at translation.
 fn rename_source_was_file(destination: &Path) -> bool {
     match std::fs::symlink_metadata(destination) {
-        // A file or any symlink (even dangling) is an entry: the old path had
-        // something to move, so its node must drop.
-        Ok(meta) => meta.is_file() || meta.file_type().is_symlink(),
+        Ok(meta) => meta.is_file(),
         Err(error) if is_not_found_like(&error) => UNLABELLED_GONE_PATH_IS_A_FILE,
         // Unreadable for another reason (permissions, ELOOP, race): the answer
         // is unknown. Do not claim "file" — unknown is not proof of
@@ -747,7 +747,7 @@ pub struct WatchEvent {
     /// True when the old path should be treated as a removed file (not a
     /// folder): a `Remove` labelled as a file; an unlabelled remove/rename
     /// side on non-Windows hosts (host default heuristic); a `Rename` whose
-    /// destination is a regular file/symlink; or a raced Modify->NotFound.
+    /// destination is a regular file; or a raced Modify->NotFound.
     /// False for folder removals, unknown stat errors (not proof), and
     /// Windows unlabelled removals. This is intentionally a narrow bool
     /// (known-file vs unknown/folder), not a full epistemic enum.
@@ -2834,9 +2834,10 @@ mod tests {
         }
     }
 
-    /// A symlink destination is an entry, not a folder and not a hole: the
-    /// classification reads `symlink_metadata`, so a link to a directory or a
-    /// dangling link still marks the rename's old path as a file.
+    /// A symlink destination is not an entry: the ingest walk never ingests a
+    /// symlink (`is_regular_file` reads `symlink_metadata`), so a rename whose
+    /// destination is a link moved a link and there is no node to drop. A
+    /// link to a directory and a dangling link both keep the folder rule.
     ///
     /// Both unified call sites are covered (C18): `RenameMode::Both` (the
     /// destination is known) and the paired `From`/`To` path (the destination
@@ -2845,7 +2846,7 @@ mod tests {
     /// passing an empty set (N-Q1).
     #[cfg(unix)]
     #[test]
-    fn translate_native_rename_classifies_a_symlink_destination_as_an_entry() {
+    fn translate_native_rename_classifies_a_symlink_destination_as_not_an_entry() {
         let dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();
         let old_dir = root.join("scripts");
@@ -2863,10 +2864,19 @@ mod tests {
         let absent = target_dir.join("absent");
         let roots = Mutex::new(HashSet::from([root.clone()]));
         for (dest, expected) in [
-            (&link_to_dir, true),
-            (&dangling, true),
+            (&link_to_dir, false),
+            (&dangling, false),
             (&absent, cfg!(not(windows))),
         ] {
+            // The classification agrees with the walk's own rule for the
+            // destination: a symlink is never a regular file, so it is never
+            // an ingestible entry.
+            if dest != &absent {
+                assert!(
+                    !crate::parser::ingest::is_regular_file(dest),
+                    "the walk never ingests a symlink: {dest:?}"
+                );
+            }
             let both = Event {
                 kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
                 paths: vec![old.clone(), dest.clone()],
@@ -2878,7 +2888,7 @@ mod tests {
             assert_eq!(translated.new_path, Some(dest.clone()));
             assert_eq!(
                 translated.removed_file, expected,
-                "destination entry classification (Both): {dest:?}"
+                "destination file classification (Both): {dest:?}"
             );
 
             let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
@@ -2896,7 +2906,7 @@ mod tests {
             assert_eq!(paired.new_path, Some(dest.clone()));
             assert_eq!(
                 paired.removed_file, expected,
-                "destination entry classification (paired): {dest:?}"
+                "destination file classification (paired): {dest:?}"
             );
         }
     }
