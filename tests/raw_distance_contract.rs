@@ -846,6 +846,12 @@ fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool)>
         .get(inner_start)
         .is_some_and(|tok| tok.kind == TokKind::Ident && tok.text == "cfg");
     if !is_cfg {
+        let is_cfg_attr = tokens
+            .get(inner_start)
+            .is_some_and(|tok| tok.kind == TokKind::Ident && tok.text == "cfg_attr");
+        if is_cfg_attr && tokens_contain_ident(tokens, inner_start + 1, inner_end, "test") {
+            return Err("unsupported cfg_attr attribute containing test".to_string());
+        }
         return Ok(Some((close, false)));
     }
     let mut pos = inner_start + 1;
@@ -1731,25 +1737,50 @@ fn strip_cfg_test_range(
     let mut i = start;
     while i < end {
         if tokens_is(tokens, i, "#") && tokens_is(tokens, i + 1, "[") {
-            if let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, i)? {
-                if is_cfg_test {
-                    if let Some((item_end, external_modules)) =
-                        parse_cfg_test_item(tokens, attr_end)?
-                    {
-                        if item_end > end {
-                            return Err(format!(
-                                "cfg(test) item at token {i} escapes its module range"
-                            ));
-                        }
-                        for name in external_modules {
-                            let mut parts = module_path.clone();
-                            parts.push(name);
-                            external.push(parts.join("/"));
-                        }
-                        i = item_end;
-                        continue;
-                    }
+            let chain_start = i;
+            let mut cursor = i;
+            let mut saw_cfg_test = false;
+            while let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, cursor)? {
+                if attr_end > end {
+                    return Err(format!(
+                        "attribute at token {cursor} escapes its module range"
+                    ));
                 }
+                if is_cfg_test {
+                    saw_cfg_test = true;
+                }
+                cursor = attr_end;
+                if tokens_is(tokens, cursor, "#") && tokens_is(tokens, cursor + 1, "[") {
+                    continue;
+                }
+                break;
+            }
+            if cursor > chain_start {
+                if saw_cfg_test {
+                    let (item_end, external_modules) = parse_cfg_test_item(tokens, cursor)?
+                        .ok_or_else(|| {
+                            format!(
+                                "malformed #[cfg(test)] item after attributes at token {chain_start}"
+                            )
+                        })?;
+                    if item_end > end {
+                        return Err(format!(
+                            "cfg(test) item at token {chain_start} escapes its module range"
+                        ));
+                    }
+                    for name in external_modules {
+                        let mut parts = module_path.clone();
+                        parts.push(name);
+                        external.push(parts.join("/"));
+                    }
+                    i = item_end;
+                    continue;
+                }
+                for token in &tokens[chain_start..cursor] {
+                    out.push(token.clone());
+                }
+                i = cursor;
+                continue;
             }
         }
         if tokens_ident_is(tokens, i, "mod")
@@ -2576,6 +2607,124 @@ fn attributed_cfg_test_macro_tail_expressions_do_not_supply_raw_guard_evidence()
     );
     check_contract_overrides(&[("ladybug.rs", positive)])
         .expect("production impl must remain after stripping valid macros");
+}
+
+#[test]
+fn attributed_cfg_test_preceding_attributes_do_not_leak_raw_guard_evidence() {
+    let cases = [
+        (
+            "doc before cfg(test)",
+            "#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n#[cfg(test)]\nconst FAKE: &str = \"test-only\";\n",
+        ),
+        (
+            "allow and doc before cfg(test)",
+            "#[allow(fn nearest_by_raw_distance, fn find_active_exact_content)]\n#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n#[cfg(test)]\nconst FAKE: &str = \"test-only\";\n",
+        ),
+    ];
+    for (label, leaked_attribute) in cases {
+        let source = format!(
+            "pub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n{leaked_attribute}"
+        );
+        let tokens = lex_rust(&source).unwrap_or_else(|error| panic!("{label}: must lex: {error}"));
+        match strip_cfg_test_modules(&tokens) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label}: fail-closed error must name cfg(test): {error}"
+            ),
+            Ok((code, _)) => {
+                let text = code
+                    .iter()
+                    .map(|tok| tok.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    !text.contains("FORBIDDEN_ATTR_LITERAL")
+                        && !text.contains("nearest_by_raw_distance")
+                        && !text.contains("find_active_exact_content")
+                        && !text.contains("FAKE"),
+                    "{label}: preceding attributes leaked from cfg(test) item: {text}"
+                );
+                let error = check_trait_declarations(&source)
+                    .expect_err("preceding attributes must not satisfy trait declarations");
+                assert!(
+                    error.contains("nearest_by_raw_distance")
+                        || error.contains("find_active_exact_content"),
+                    "{label}: error must name the missing trait declaration: {error}"
+                );
+            }
+        }
+    }
+
+    for (label, mixed) in [
+        (
+            "mixed non-test cfg before cfg(test)",
+            "#[cfg(not(test))]\n#[cfg(test)]\nconst FAKE: &str = \"FORBIDDEN_ATTR_LITERAL\";\n",
+        ),
+        (
+            "cfg_attr test mixed chain",
+            "#[cfg_attr(test, doc = \"FORBIDDEN_ATTR_LITERAL\")]\nconst FAKE: &str = \"test-only\";\n",
+        ),
+    ] {
+        let source = format!(
+            "pub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n{mixed}"
+        );
+        let tokens = lex_rust(&source).unwrap_or_else(|error| panic!("{label}: must lex: {error}"));
+        match strip_cfg_test_modules(&tokens) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg"),
+                "{label}: fail-closed error must name cfg: {error}"
+            ),
+            Ok((code, _)) => {
+                let text = code
+                    .iter()
+                    .map(|tok| tok.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    !text.contains("FORBIDDEN_ATTR_LITERAL")
+                        && !text.contains("cfg_attr")
+                        && !text.contains("not ( test )"),
+                    "{label}: mixed cfg chain leaked into production: {text}"
+                );
+            }
+        }
+    }
+
+    let positive = "pub struct LadybugStore;\n#[doc = \"kept production attr\"]\n#[allow(dead_code)]\nimpl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
+    let tokens = lex_rust(positive).expect("positive attribute fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("positive attribute fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("kept production attr")
+            && text.contains("allow")
+            && text.contains("dead_code")
+            && text.contains("impl VectorStore"),
+        "non-test preceding attributes must remain production: {text}"
+    );
+    check_contract_overrides(&[("ladybug.rs", positive)])
+        .expect("production impl with non-test attributes must remain evidence");
+
+    let mixed_positive = "pub struct LadybugStore;\n#[cfg(not(test))]\n#[allow(dead_code)]\n#[doc = \"kept mixed attr\"]\nimpl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
+    let tokens = lex_rust(mixed_positive).expect("mixed positive fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("mixed positive fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("kept mixed attr")
+            && text.contains("allow")
+            && text.contains("dead_code")
+            && text.contains("cfg"),
+        "non-test cfg mixed attribute chain must remain production: {text}"
+    );
+    check_contract_overrides(&[("ladybug.rs", mixed_positive)])
+        .expect("production impl with non-test cfg chain must remain evidence");
 }
 
 #[test]

@@ -709,6 +709,12 @@ fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool)>
         .get(inner_start)
         .is_some_and(|tok| tok.kind == TokKind::Ident && tok.text == "cfg");
     if !is_cfg {
+        let is_cfg_attr = tokens
+            .get(inner_start)
+            .is_some_and(|tok| tok.kind == TokKind::Ident && tok.text == "cfg_attr");
+        if is_cfg_attr && tokens_contain_ident(tokens, inner_start + 1, inner_end, "test") {
+            return Err("unsupported cfg_attr attribute containing test".to_string());
+        }
         return Ok(Some((close, false)));
     }
     let mut pos = inner_start + 1;
@@ -1594,25 +1600,50 @@ fn strip_cfg_test_range(
     let mut i = start;
     while i < end {
         if tokens_is(tokens, i, "#") && tokens_is(tokens, i + 1, "[") {
-            if let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, i)? {
-                if is_cfg_test {
-                    if let Some((item_end, external_modules)) =
-                        parse_cfg_test_item(tokens, attr_end)?
-                    {
-                        if item_end > end {
-                            return Err(format!(
-                                "cfg(test) item at token {i} escapes its module range"
-                            ));
-                        }
-                        for name in external_modules {
-                            let mut parts = module_path.clone();
-                            parts.push(name);
-                            external.push(parts.join("/"));
-                        }
-                        i = item_end;
-                        continue;
-                    }
+            let chain_start = i;
+            let mut cursor = i;
+            let mut saw_cfg_test = false;
+            while let Some((attr_end, is_cfg_test)) = parse_attribute(tokens, cursor)? {
+                if attr_end > end {
+                    return Err(format!(
+                        "attribute at token {cursor} escapes its module range"
+                    ));
                 }
+                if is_cfg_test {
+                    saw_cfg_test = true;
+                }
+                cursor = attr_end;
+                if tokens_is(tokens, cursor, "#") && tokens_is(tokens, cursor + 1, "[") {
+                    continue;
+                }
+                break;
+            }
+            if cursor > chain_start {
+                if saw_cfg_test {
+                    let (item_end, external_modules) = parse_cfg_test_item(tokens, cursor)?
+                        .ok_or_else(|| {
+                            format!(
+                                "malformed #[cfg(test)] item after attributes at token {chain_start}"
+                            )
+                        })?;
+                    if item_end > end {
+                        return Err(format!(
+                            "cfg(test) item at token {chain_start} escapes its module range"
+                        ));
+                    }
+                    for name in external_modules {
+                        let mut parts = module_path.clone();
+                        parts.push(name);
+                        external.push(parts.join("/"));
+                    }
+                    i = item_end;
+                    continue;
+                }
+                for token in &tokens[chain_start..cursor] {
+                    out.push(token.clone());
+                }
+                i = cursor;
+                continue;
             }
         }
         if tokens_ident_is(tokens, i, "mod")
@@ -2607,6 +2638,133 @@ fn attributed_cfg_test_macro_tail_expressions_do_not_supply_recall_guard_evidenc
         valid_traits_source(),
     )
     .expect("production lane must remain after stripping valid macros");
+}
+
+#[test]
+fn attributed_cfg_test_preceding_attributes_do_not_leak_recall_guard_evidence() {
+    let production_without_exact =
+        valid_lane_source().replace("AND m.content = '{}'", "AND m.content = 'other'");
+    for (label, attributes) in [
+        (
+            "doc before cfg(test)",
+            "#[doc = \"AND m.content = '{}'\"]\n#[cfg(test)]\nconst FAKE: &str = \"test-only\";\n",
+        ),
+        (
+            "allow and doc before cfg(test)",
+            "#[allow(dead_code)]\n#[doc = \"AND m.content = '{}'\"]\n#[cfg(test)]\nconst FAKE: &str = \"test-only\";\n",
+        ),
+    ] {
+        let fixture = format!("{production_without_exact}\n{attributes}");
+        match production_tokens_from_modules(&[("ladybug.rs", fixture.as_str())]) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label}: fail-closed error must name cfg(test): {error}"
+            ),
+            Ok(production) => {
+                let text = production
+                    .iter()
+                    .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    !text.contains("AND m.content = '{}'")
+                        && !text.contains("dead_code")
+                        && !text.contains("FAKE")
+                        && !text.contains("allow"),
+                    "{label}: preceding attributes leaked from cfg(test) item: {text}"
+                );
+                let error = check_raw_distance_semantic_contract(
+                    &[("ladybug.rs", fixture.as_str())],
+                    valid_traits_source(),
+                )
+                .expect_err("preceding attributes must not satisfy lane evidence");
+                assert!(
+                    error.contains("exact-content dedup must match content by equality"),
+                    "{label}: error should name equality: {error}"
+                );
+            }
+        }
+    }
+
+    for (label, mixed) in [
+        (
+            "mixed non-test cfg before cfg(test)",
+            "#[cfg(not(test))]\n#[cfg(test)]\nconst FAKE: &str = \"AND m.content = '{}'\";\n",
+        ),
+        (
+            "cfg_attr test mixed chain",
+            "#[cfg_attr(test, doc = \"AND m.content = '{}'\")]\nconst FAKE: &str = \"test-only\";\n",
+        ),
+    ] {
+        let fixture = format!("{production_without_exact}\n{mixed}");
+        match production_tokens_from_modules(&[("ladybug.rs", fixture.as_str())]) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg"),
+                "{label}: fail-closed error must name cfg: {error}"
+            ),
+            Ok(production) => {
+                let text = production
+                    .iter()
+                    .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    !text.contains("AND m.content = '{}'")
+                        && !text.contains("cfg_attr")
+                        && !text.contains("not ( test )"),
+                    "{label}: mixed cfg chain leaked into production: {text}"
+                );
+            }
+        }
+    }
+
+    let positive = format!(
+        "{}\n#[doc = \"kept production doc\"]\n#[allow(dead_code)]\nconst KEPT: &str = \"ORDER BY dist ASC, m.id ASC\";\n",
+        valid_lane_source()
+    );
+    let production = production_tokens_from_modules(&[("ladybug.rs", positive.as_str())])
+        .expect("positive attribute fixture strips");
+    let text = production
+        .iter()
+        .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("kept production doc")
+            && text.contains("allow")
+            && text.contains("dead_code")
+            && text.contains("KEPT"),
+        "non-test preceding attributes must remain production: {text}"
+    );
+    check_raw_distance_semantic_contract(
+        &[("ladybug.rs", positive.as_str())],
+        valid_traits_source(),
+    )
+    .expect("production lane with non-test attributes must remain evidence");
+
+    let mixed_positive = format!(
+        "{}\n#[cfg(not(test))]\n#[allow(dead_code)]\n#[doc = \"kept mixed doc\"]\nconst KEPT_MIXED: &str = \"ORDER BY dist ASC, m.id ASC\";\n",
+        valid_lane_source()
+    );
+    let production = production_tokens_from_modules(&[("ladybug.rs", mixed_positive.as_str())])
+        .expect("mixed positive fixture strips");
+    let text = production
+        .iter()
+        .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("kept mixed doc")
+            && text.contains("allow")
+            && text.contains("dead_code")
+            && text.contains("cfg"),
+        "non-test cfg mixed attribute chain must remain production: {text}"
+    );
+    check_raw_distance_semantic_contract(
+        &[("ladybug.rs", mixed_positive.as_str())],
+        valid_traits_source(),
+    )
+    .expect("production lane with non-test cfg chain must remain evidence");
 }
 
 #[test]

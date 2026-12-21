@@ -41892,10 +41892,15 @@ eurostrata\src\daemon.rs",
         let Some(ident_end) = rust_ident_end(bytes, inner_start) else {
             return Ok(Some((close, false)));
         };
+        let inner_end = close - 1;
         if &bytes[inner_start..ident_end] != b"cfg" {
+            if &bytes[inner_start..ident_end] == b"cfg_attr"
+                && bytes_contain_ident(bytes, ident_end, inner_end, b"test")?
+            {
+                return Err("unsupported cfg_attr attribute containing test".to_string());
+            }
             return Ok(Some((close, false)));
         }
-        let inner_end = close - 1;
         let mut pos = skip_rust_ws(bytes, ident_end);
         if bytes.get(pos) != Some(&b'(') {
             if bytes_contain_ident(bytes, start + 2, inner_end, b"test")? {
@@ -43038,26 +43043,51 @@ eurostrata\src\daemon.rs",
                 i = capped;
                 continue;
             }
-            if bytes[i] == b'#' {
-                if let Some((attr_end, is_cfg_test)) = parse_cfg_attribute_end(bytes, i)? {
-                    if is_cfg_test {
-                        if let Some((item_end, external_modules)) =
-                            parse_cfg_test_item(bytes, attr_end)?
-                        {
-                            if item_end > end {
-                                return Err(format!(
-                                    "cfg(test) item at byte {i} escapes its module range"
-                                ));
-                            }
-                            for name in external_modules {
-                                let mut parts = module_path.clone();
-                                parts.push(name);
-                                external.push(parts.join("/"));
-                            }
-                            i = item_end;
-                            continue;
-                        }
+            if bytes.get(i) == Some(&b'#') && bytes.get(i + 1) == Some(&b'[') {
+                let chain_start = i;
+                let mut cursor = i;
+                let mut saw_cfg_test = false;
+                while let Some((attr_end, is_cfg_test)) = parse_cfg_attribute_end(bytes, cursor)? {
+                    if attr_end > end {
+                        return Err(format!(
+                            "attribute at byte {cursor} escapes its module range"
+                        ));
                     }
+                    if is_cfg_test {
+                        saw_cfg_test = true;
+                    }
+                    cursor = attr_end;
+                    let next = skip_rust_ws(bytes, cursor);
+                    if bytes.get(next) == Some(&b'#') && bytes.get(next + 1) == Some(&b'[') {
+                        cursor = next;
+                        continue;
+                    }
+                    break;
+                }
+                if cursor > chain_start {
+                    if saw_cfg_test {
+                        let (item_end, external_modules) = parse_cfg_test_item(bytes, cursor)?
+                            .ok_or_else(|| {
+                                format!(
+                                    "malformed #[cfg(test)] item after attributes at byte {chain_start}"
+                                )
+                            })?;
+                        if item_end > end {
+                            return Err(format!(
+                                "cfg(test) item at byte {chain_start} escapes its module range"
+                            ));
+                        }
+                        for name in external_modules {
+                            let mut parts = module_path.clone();
+                            parts.push(name);
+                            external.push(parts.join("/"));
+                        }
+                        i = item_end;
+                        continue;
+                    }
+                    out.extend_from_slice(&bytes[chain_start..cursor]);
+                    i = cursor;
+                    continue;
                 }
             }
             if inline_mod_keyword_at(bytes, i) {
@@ -44826,6 +44856,180 @@ eurostrata\src\daemon.rs",
         let real_positive = "pub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
         check_for_testing_uses_small_max_db_size(real_positive)
             .expect("exact for_testing positive must pass");
+    }
+
+    #[test]
+    fn attributed_cfg_test_preceding_attributes_do_not_leak_inline_guard_evidence() {
+        for (label, source) in [
+            (
+                "for_testing doc before cfg(test)",
+                "#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+            ),
+            (
+                "for_testing allow and doc before cfg(test)",
+                "#[allow(dead_code)]\n#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+            ),
+            (
+                "for_testing allow code attr before cfg(test)",
+                "#[allow(pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); })]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+            ),
+            (
+                "for_testing mixed non-test cfg before cfg(test)",
+                "#[cfg(not(test))]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+            ),
+            (
+                "for_testing cfg_attr test mixed chain",
+                "#[cfg_attr(test, doc = \"FORBIDDEN_ATTR_LITERAL\")]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+            ),
+        ] {
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("FORBIDDEN_ATTR_LITERAL")
+                            && !text.contains("dead_code")
+                            && !text.contains("max_db_size(max_db_size)")
+                            && !text.contains("FAKE")
+                            && !text.contains("allow")
+                            && !text.contains("cfg_attr")
+                            && !text.contains("not ( test )"),
+                        "{label}: preceding or mixed attributes leaked: {text}"
+                    );
+                    let error = check_for_testing_uses_small_max_db_size(&text)
+                        .expect_err("preceding attributes must not satisfy for_testing guard");
+                    assert!(
+                        error.contains("for_testing exists"),
+                        "{label}: error must say production for_testing is missing: {error}"
+                    );
+                }
+            }
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, replacement) in [
+            (
+                "wal doc before cfg(test)",
+                "#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n    #[cfg(test)]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+            (
+                "wal allow Database before cfg(test)",
+                "#[allow(Database::new)]\n    #[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n    #[cfg(test)]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+            (
+                "wal mixed non-test cfg before cfg(test)",
+                "#[cfg(not(test))]\n    #[cfg(test)]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+            (
+                "wal cfg_attr test mixed chain",
+                "#[cfg_attr(test, doc = \"Database::new\")]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+        ] {
+            let attributed_wal = valid_wal.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                replacement,
+            );
+            assert_ne!(attributed_wal, valid_wal);
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("Database::new")
+                            && !text.contains("FORBIDDEN_ATTR_LITERAL")
+                            && !text.contains("FAKE")
+                            && !text.contains("dead_code")
+                            && !text.contains("allow")
+                            && !text.contains("cfg_attr")
+                            && !text.contains("not ( test )"),
+                        "{label}: preceding or mixed attributes leaked: {text}"
+                    );
+                    let error = check_wal_recovery_source_contract(&text)
+                        .expect_err("preceding attributes must not satisfy WAL guard");
+                    assert!(
+                        error.contains("every production open")
+                            && error.contains("inside open_in_mode"),
+                        "{label}: error must name the shared-opener invariant: {error}"
+                    );
+                }
+            }
+        }
+
+        let positive_for_testing = "#[doc = \"kept production attr\"]\n#[allow(dead_code)]\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            positive_for_testing.to_string(),
+        )])
+        .expect("non-test preceding attributes must remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("kept production attr")
+                && text.contains("allow")
+                && text.contains("dead_code")
+                && text.contains("for_testing"),
+            "non-test preceding attributes must remain production: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("production for_testing with non-test attributes must pass");
+
+        let mixed_positive = "#[cfg(not(test))]\n#[allow(dead_code)]\n#[doc = \"kept mixed attr\"]\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), mixed_positive.to_string())])
+                .expect("non-test mixed cfg attribute chain must remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("kept mixed attr")
+                && text.contains("allow")
+                && text.contains("dead_code")
+                && text.contains("cfg")
+                && text.contains("for_testing"),
+            "non-test cfg mixed attribute chain must remain production: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("production for_testing with non-test cfg chain must pass");
+
+        let wal_positive = format!(
+            "#[doc = \"kept wal attr\"]\n#[allow(dead_code)]\n{}",
+            valid_wal
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_positive)])
+            .expect("non-test WAL attributes must remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("kept wal attr")
+                && text.contains("allow")
+                && text.contains("dead_code")
+                && text.contains("open_in_mode"),
+            "non-test WAL attributes must remain production: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("production WAL with non-test attributes must pass");
     }
 
     #[test]
