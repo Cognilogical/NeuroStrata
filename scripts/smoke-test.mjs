@@ -123,7 +123,13 @@ if (await portOpen(DAEMON_PORT))
   refuse(`port ${DAEMON_PORT} is in use: a NeuroStrata daemon is running here`)
 await new Promise((ok) => {
   const lock = net.createServer()
-  lock.once('error', () => refuse('another smoke test is running here'))
+  lock.once('error', (e) =>
+    refuse(
+      e.code === 'EADDRINUSE'
+        ? 'another smoke test is running here'
+        : `cannot hold port ${LOCK_PORT}: ${e.message}`
+    )
+  )
   lock.listen(LOCK_PORT, '127.0.0.1', ok)
   lock.unref()
 })
@@ -357,7 +363,7 @@ const daemon = {
       `shutdown exited ${stop.code}: ${lastLines(stop.tail)}`
     )
     need(
-      await poll(() => !fs.existsSync(`/proc/${id.pid}`), 10_000),
+      await poll(() => !alive(id.pid), 10_000),
       'the daemon process is still there after shutdown'
     )
     need(
@@ -372,33 +378,47 @@ const daemon = {
   }
 }
 
-const daemonRunning = (bin) =>
-  ownProcesses(bin).some((pid) =>
-    fs
-      .readFileSync(`/proc/${pid}/cmdline`, 'utf8')
-      .split('\0')
-      .includes('daemon')
-  )
+/** Whether a process runs; a zombie, which nobody reaped, does not. */
+function alive(pid) {
+  try {
+    return !/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8'))
+  } catch {
+    return false
+  }
+}
 
-/** Rejects once the daemon an MCP program started has exited without ever
- *  answering, with the daemon's own reason. A slow first start, which is
- *  still running, is left to wait. */
+function daemonRunning(bin) {
+  return ownProcesses(bin).some((pid) => {
+    try {
+      const args = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')
+      return args.includes('daemon') && alive(pid)
+    } catch {
+      return false
+    }
+  })
+}
+
+/** Rejects when the MCP program starts no daemon, or the daemon it started
+ *  exits without ever answering, with the reason. A slow first start, whose
+ *  daemon is still running, is left to wait. */
 async function daemonDied(home, bin, handshake, client) {
   let settled = false
   handshake.then(
     () => (settled = true),
     () => (settled = true)
   )
-  await sleep(5000)
-  const dead = await poll(
-    async () =>
-      settled || (!daemonRunning(bin) && !(await portOpen(DAEMON_PORT))),
-    Infinity,
-    1000
-  )
-  if (settled || !dead) return
+  const up = async () => daemonRunning(bin) || (await portOpen(DAEMON_PORT))
+  const started = await poll(async () => settled || (await up()), MINUTE, 1000)
+  if (settled) return
   // Finding the reason stops the MCP program too; its own error must not
   // win over this one.
+  if (!started) {
+    client.dying = true
+    const said = lastLines(client.process.tail)
+    throw new Error(`the MCP program started no daemon in 60s: ${said}`)
+  }
+  await poll(async () => settled || !(await up()), Infinity, 1000)
+  if (settled) return
   client.dying = true
   throw new Error(`its daemon exited: ${await whyNoStart(home, bin)}`)
 }
@@ -417,6 +437,8 @@ class Mcp {
       } catch {
         return
       }
+      // A request from the server is not an answer to one of ours.
+      if (reply.method !== undefined) return
       m.waiting.get(reply.id)?.(reply)
       m.waiting.delete(reply.id)
     })
@@ -945,6 +967,7 @@ const claude = {
         }
       }
     )
+    session.process = c
     let answered = 0
     createInterface({ input: c.stdout }).on('line', (line) => {
       try {
@@ -1030,6 +1053,7 @@ trust_level = "trusted"
       ['exec', '--json', '--dangerously-bypass-hook-trust', 'Please start.'],
       { home: HOME, cwd: p.dir, log: 'codex.log', env: { SMOKE_KEY: 'smoke' } }
     )
+    session.process = c
     c.stdin.end()
     createInterface({ input: c.stdout }).on('line', (line) => {
       try {
@@ -1176,6 +1200,15 @@ async function runSession(a, p, turns, whole) {
   }
   if (model.failure)
     session.trouble = `${model.failure.message}${session.trouble ? ` (${session.trouble})` : ''}`
+  // A program that hung past its limit is still running: stop its whole
+  // process group, which also holds node-based programs and the MCP program
+  // it started, so nothing of it can restart a daemon later.
+  if (session.process) {
+    killGroup(session.process, 'SIGTERM')
+    await within(session.process.done, 5000, '').catch(() =>
+      killGroup(session.process, 'SIGKILL')
+    )
+  }
   await stopAll(path.join(root, 'agents', a.name))
   model.stop()
   return session
@@ -1398,7 +1431,9 @@ const nextChecks = {
 
 async function agentChecks(a, session, checks) {
   for (const [name, needs] of checks)
-    await check(`${a.name} ${name}`, needs, 8 * MINUTE, async () => {
+    // The first check of an agent also waits for its install and runs its
+    // session; the later ones only read what that session recorded.
+    await check(`${a.name} ${name}`, needs, 13 * MINUTE, async () => {
       const s = await session()
       await (firstChecks[name] ?? nextChecks[name])(s, a, a.project)
     })

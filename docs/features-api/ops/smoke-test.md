@@ -39,10 +39,11 @@ runner, and it refuses when port 34343 is in use, so it cannot touch your own
 store or daemon.
 
 The published Linux builds need glibc 2.43, so use Ubuntu 26.04. Build a
-small image once:
+small image once. The build needs no files from the checkout, so it reads
+the Containerfile from standard input with no build folder:
 
 ```sh
-podman build -t neurostrata-smoke -f - . <<'EOF'
+podman build -t neurostrata-smoke - <<'EOF'
 FROM docker.io/library/ubuntu:26.04
 COPY --from=docker.io/library/node:22 /usr/local /usr/local
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
@@ -68,10 +69,11 @@ A program you built yourself works too: pass `target/release/neurostrata-mcp`
 as `--binary`.
 
 Then run the script in a container. The named volume keeps the 547 MB search
-model between runs. Use one volume per run at a time.
+model between runs. Do not let two runs share one volume at the same time.
+`--init` makes sure the daemons the test stops are reaped.
 
 ```sh
-podman run --rm --memory 3g --cpus 2 \
+podman run --rm --init --memory 3g --cpus 2 \
   -v "$PWD/scripts:/scripts:ro" -v "$PWD/smoke:/smoke:ro" \
   -v neurostrata-smoke-models:/models \
   neurostrata-smoke node /scripts/smoke-test.mjs \
@@ -83,13 +85,13 @@ podman run --rm --memory 3g --cpus 2 \
 The first run with a new volume downloads the model, so it is also the only
 run that covers a slow first start.
 
-| Flag                 | Meaning                                                                                             |
-| -------------------- | --------------------------------------------------------------------------------------------------- |
-| `--binary PATH`      | The program to test. Required.                                                                      |
-| `--old-binary PATH`  | An older release, which writes the store for `upgrade`. Required, and must not be the same file.    |
-| `--model-cache DIR`  | A folder only this test uses, for the search model. Without it, the model is downloaded each run.   |
-| `--skip NAME[,NAME]` | Leaves out `claude`, `codex`, `opencode`, `handoff` (claims, notes and next sessions) or `upgrade`. |
-| `--keep`             | Keeps the temporary folder after a pass. After a failure it is always kept.                         |
+| Flag                 | Meaning                                                                                                                                        |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--binary PATH`      | The program to test. Required.                                                                                                                 |
+| `--old-binary PATH`  | An older release, which writes the store for `upgrade`. Required, and must not be the same file.                                               |
+| `--model-cache DIR`  | A folder only this test uses, for the search model. Without it, the model is downloaded each run.                                              |
+| `--skip NAME[,NAME]` | Leaves out `claude`, `codex`, `opencode`, `handoff` (claims, notes, next sessions, and Codex's file memory, which needs a claim) or `upgrade`. |
+| `--keep`             | Keeps the temporary folder after a pass. After a failure it is always kept.                                                                    |
 
 Exit codes: 0 when nothing failed, 1 when a check failed, 2 when the script
 refused to run. After a failure the last line names the folder with the logs:
@@ -98,9 +100,11 @@ model received.
 
 ## What a run costs
 
-With the model already in the volume, a full run takes about TIME and the
-container peaks at about MEMORY. The three agent programs are installed from
-npm on each run.
+With the model already in the volume, a full run took about two minutes on a
+two-core container. The first run with a new volume adds about a minute for
+the model download. The daemon peaked at about 1.1 GB, and the container
+reached a 2 GB limit with the system's file cache included, so give it 3 GB.
+The three agent programs are installed from npm on each run.
 
 ## Known results
 
