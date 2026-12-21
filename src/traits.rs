@@ -687,6 +687,25 @@ pub trait VectorStore: Send + Sync + AsAny {
         Ok(Vec::new())
     }
 
+    /// Delete the `CONTAINS` edge from one parent row to one child row, with
+    /// both endpoints scoped to `namespace`, and retire the child's stale
+    /// `edge_sources` citation for that declaration.
+    ///
+    /// A task move rewrites the child's `contained_by`, so the old parent's
+    /// edge is no longer declared anywhere and must be removed explicitly.
+    /// Scoping both endpoints keeps the old parent's other edges -- including
+    /// ones declared by rows in another namespace -- untouched. Returns the
+    /// number of edges deleted; stores without a graph projection keep the
+    /// no-op default.
+    async fn remove_contains_edge(
+        &self,
+        _namespace: &str,
+        _parent: &str,
+        _child: &str,
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Reconcile the edges materialised from a previous declaration of
     /// `rel_type` against the caller's current declared target set.
     ///

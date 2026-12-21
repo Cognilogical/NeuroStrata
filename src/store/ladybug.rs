@@ -27,7 +27,7 @@ use crate::traits::{
 /// shapes through this trait lets every row-consumption site compile
 /// unchanged against either version; an already-materialized row (from a
 /// collected `Vec`) passes through untouched.
-trait RowResult {
+pub(crate) trait RowResult {
     fn row_result(self) -> Result<Vec<lbug::Value>>;
 }
 
@@ -12180,6 +12180,79 @@ fn reconcile_declared_edges_on(
     Ok(stale.len())
 }
 
+/// Removes one parent -> child `CONTAINS` edge, with both endpoints scoped to
+/// `namespace`, and retires the child's `edge_sources` citation for it.
+///
+/// A task move rewrites the child's `contained_by`, and `upsert` only replaces
+/// `edge_sources` for a nonempty declaration -- so clearing a parent would
+/// leave both the edge and its provenance behind. The delete names the old
+/// parent and the child together, so the parent's other edges (and another
+/// namespace's rows) are never touched.
+fn remove_contains_edge_on(
+    conn: &Connection,
+    namespace: &str,
+    parent: &str,
+    child: &str,
+) -> Result<usize> {
+    let safe_ns = escape_ladybug_string(namespace);
+    let safe_parent = escape_ladybug_string(parent);
+    let safe_child = escape_ladybug_string(child);
+    let endpoints = format!(
+        "(a:Memory {{id: '{safe_parent}', namespace: '{safe_ns}'}})-[r:CONTAINS]->(b:Memory {{id: '{safe_child}', namespace: '{safe_ns}'}})"
+    );
+    let mut rows = conn.query(&format!("MATCH {endpoints} RETURN count(r)"))?;
+    let removed = rows
+        .next()
+        .map(|row| row.row_result())
+        .transpose()?
+        .map(|row| format!("{}", row[0]).parse::<usize>().unwrap_or(0))
+        .unwrap_or(0);
+    if removed == 0 {
+        return Ok(0);
+    }
+    conn.query(&format!("MATCH {endpoints} DELETE r"))?;
+
+    // The entry `upsert` writes for a `contained_by` declaration lives on the
+    // declaring (child) row: CONTAINS, upsert, target_to_self, resolved to the
+    // parent. Retire exactly that entry, leaving every other citation alone.
+    let meta_query = format!(
+        "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_child}' RETURN m.metadata"
+    );
+    let mut rows = conn.query(&meta_query)?;
+    if let Some(row) = rows.next().map(|r| r.row_result()).transpose()? {
+        if let lbug::Value::String(meta_str) = &row[0] {
+            if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str) {
+                let mut changed = false;
+                if let Some(sources) = meta.get_mut("edge_sources").and_then(|v| v.as_array_mut()) {
+                    let before = sources.len();
+                    sources.retain(|source| {
+                        let owns_edge = source.get("rel_type").and_then(Value::as_str)
+                            == Some("CONTAINS")
+                            && source.get("extractor").and_then(Value::as_str) == Some("upsert")
+                            && source.get("orientation").and_then(Value::as_str)
+                                == Some("target_to_self");
+                        if !owns_edge {
+                            return true;
+                        }
+                        source.get("resolved_target").and_then(Value::as_str) != Some(parent)
+                    });
+                    changed = sources.len() != before;
+                }
+                if changed {
+                    if let Ok(new_meta) = serde_json::to_string(&meta) {
+                        let update_query = format!(
+                            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_child}' SET m.metadata = '{}'",
+                            escape_ladybug_string(&new_meta)
+                        );
+                        conn.query(&update_query)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
 impl LadybugStore {
     /// Public wrapper for internal list — used by SPARQL projection.
     pub async fn list_memories(
@@ -23474,6 +23547,26 @@ impl VectorStore for LadybugStore {
 
     async fn list_edges(&self, namespace: &str) -> Result<Vec<ProvenancedEdge>> {
         LadybugStore::list_edges(self, namespace).await
+    }
+
+    async fn remove_contains_edge(
+        &self,
+        namespace: &str,
+        parent: &str,
+        child: &str,
+    ) -> Result<usize> {
+        reject_quarantine_namespace(namespace, "containment edge removal")?;
+        reject_embedded_namespace(namespace, "containment edge removal")?;
+        let namespace = namespace.to_string();
+        let parent = parent.to_string();
+        let child = child.to_string();
+        let incoming = estimate_maintenance_wal_bytes(&[&namespace, &parent, &child], 2);
+        self.write_with_deadline_within_cap(
+            "removing a containment edge",
+            Some(incoming),
+            move |conn| remove_contains_edge_on(conn, &namespace, &parent, &child),
+        )
+        .await
     }
 
     async fn reconcile_declared_edges(
