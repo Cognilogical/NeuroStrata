@@ -7977,7 +7977,7 @@ async fn get_snapshot_reading_with_delivery(
     // The ingested code graph and event log are left out unless a row of
     // theirs carries a key the snapshot reads; `global` is read whole because
     // its Golden Rules take any row whose content opens with a rule prefix.
-    let mut full_read = read == SnapshotRead::Full || namespace == "global";
+    let full_read = read == SnapshotRead::Full || namespace == "global";
     let mut unreadable = std::collections::HashSet::new();
     let mut all_memories = if namespace == "global" {
         // The Golden Rules below come from these rows and must leave out the
@@ -8086,12 +8086,13 @@ async fn get_snapshot_reading_with_delivery(
         )
         .await?;
         all_memories.sort_by(|a, b| a.id.cmp(&b.id));
-        full_read = true;
     }
 
     // Unqualified ids are only on ingested rows, which the narrow read leaves
     // out; ask for them directly (none on a migrated namespace), and read the
-    // ingested rows for the total only when there are some.
+    // ingested rows for the total only when there are some. The whole-namespace
+    // fallback above asks the store too: its rows are already access-checked,
+    // and the notice counts every row.
     let migration = if let Some(notice) = whole_read_migration {
         notice
     } else {
@@ -20741,6 +20742,43 @@ mod tests {
             let mut got: Vec<&str> = hidden.iter().map(String::as_str).collect();
             got.sort();
             assert_eq!(got, expected, "{principal}");
+        }
+    }
+
+    /// The migration notice counts every ingested row, also one the caller may
+    /// not read, and says the same on the narrow and the whole read.
+    #[tokio::test]
+    async fn the_migration_notice_counts_rows_the_caller_may_not_read() {
+        let (store, _) = store_with_one_rule("MigNs").await;
+        let payload = crate::traits::MemoryPayload {
+            content: "fn secret()".to_string(),
+            user_id: "auto-ingestor".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "visible_to": ["bob"], "access_count": 1 }),
+        };
+        store
+            .upsert("MigNs", "legacy-secret", vec![0.1f32; 4], payload)
+            .await
+            .expect("seed the ingested row");
+        for read in [SnapshotRead::Narrow, SnapshotRead::Full] {
+            let text = with_authenticated_principal_for_test(
+                "mallory",
+                get_snapshot_reading(
+                    serde_json::json!({ "namespace": "MigNs" }),
+                    store.clone(),
+                    read,
+                ),
+            )
+            .await
+            .expect("snapshot");
+            assert!(
+                text.contains("MIGRATION NEEDED -- 1 of 1"),
+                "{read:?}: {text}"
+            );
+            assert!(!text.contains("fn secret()"), "{read:?}: {text}");
         }
     }
 

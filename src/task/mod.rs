@@ -45737,6 +45737,42 @@ exit 0
             .expect("overwrite the stored metadata");
     }
 
+    /// A global community summary whose metadata cannot be read is left out of
+    /// the snapshot's communities too, not shown as a community without an id.
+    #[test]
+    fn an_unreadable_global_community_is_not_shown() {
+        holding_env_lock(async {
+            let store = store_with_namespace("MyProj").await;
+            store.init("global").await.expect("create the schema");
+            let payload = MemoryPayload {
+                content: "BROKEN-COMMUNITY".to_string(),
+                user_id: "alice".to_string(),
+                memory_type: "community_summary".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "community_id": 9, "size": 1 }),
+            };
+            store
+                .upsert("global", "BROKEN-COMMUNITY", vec![0.1f32; 4], payload)
+                .await
+                .expect("seed the summary");
+            set_raw_global_metadata(&store, "BROKEN-COMMUNITY", "not json").await;
+            let root = git_checkout();
+            as_caller("admin", async {
+                let args = json!({
+                    "namespace": "global", "project_root": root.path().to_string_lossy(),
+                });
+                let text = crate::server::handle_get_snapshot(args, store.clone())
+                    .await
+                    .expect("snapshot");
+                assert!(!text.contains("BROKEN-COMMUNITY"), "{text}");
+                assert!(!text.contains("- [0] ("), "{text}");
+            })
+            .await;
+        });
+    }
+
     /// Metadata that cannot be read may hide an access list, so the rule is
     /// shown to nobody; absent metadata is an ordinary public rule.
     #[test]

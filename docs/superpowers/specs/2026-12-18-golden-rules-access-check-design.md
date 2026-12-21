@@ -37,8 +37,8 @@ such a row are listed under Not covered.
   from them; in `global`, rows with unreadable metadata go too (the store
   reports them only there). A hidden row is in no section: rules block,
   memory list, communities and their hubs, domain strap, registered domains.
-  The folder whose hooks are checked comes only from a registry or directory
-  row the caller may read, and the narrow-read decision uses readable rows.
+  When the caller names no folder, the one whose hooks are checked comes only
+  from a registry or directory row the caller may read, and the narrow-read decision uses readable rows.
   The migration notice and the doctor still count every row.
 - Saved copies use `Public`: `active_session.json` (claim, update, session
   events, snapshot), the rules in the task's `subagent_prompt_injection`, and
