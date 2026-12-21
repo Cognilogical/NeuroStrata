@@ -56302,6 +56302,77 @@ eurostrata\src\daemon.rs",
                 2
             );
 
+            // The same for each search path that reads hits: both engines'
+            // hydration and the final recheck.
+            let active = store
+                .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+                .await
+                .unwrap();
+            let turns = |store: &LadybugStore| {
+                store
+                    .read_attempts
+                    .swap(0, std::sync::atomic::Ordering::Relaxed)
+            };
+            turns(&store);
+            let tantivy_hits: Vec<crate::lexical::TantivyHit> = stored
+                .iter()
+                .map(|id| crate::lexical::TantivyHit {
+                    id: id.clone(),
+                    namespace: "probe".to_string(),
+                    score: 1.0,
+                    raw_bm25: 1.0,
+                })
+                .collect();
+            let options = LexicalHydrationOptions {
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                principal: "admin",
+            };
+            let found = store
+                .hydrate_lexical_hits("probe", &tantivy_hits, &active, &options)
+                .await
+                .unwrap();
+            assert_eq!((found.len(), turns(&store)), (stored.len(), 2));
+            let hits = stored
+                .iter()
+                .map(|id| crate::fts::LexicalHit {
+                    id: id.clone(),
+                    score: 1.0,
+                })
+                .collect();
+            let (kept, _, _) = hydrate_lexical_hits(
+                &store,
+                "probe",
+                hits,
+                &crate::fts::SearchOptions::default(),
+                &active,
+                false,
+                &HashSet::new(),
+                &mut HashSet::new(),
+                stored.len(),
+            )
+            .await
+            .unwrap();
+            assert_eq!((kept.len(), turns(&store)), (stored.len(), 2));
+            let rechecked = revalidate_lexical_results(
+                &store,
+                RevalidateRequest {
+                    namespace: "probe",
+                    results: kept,
+                    active: &active,
+                    principal: "admin",
+                    include_tasks: false,
+                    include_archived: false,
+                    include_code_ast: true,
+                    domains: &[],
+                    check_domain: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!((rechecked.len(), turns(&store)), (stored.len(), 2));
+
             // A writer waiting since the first batch gets in before the second.
             let held = store.hold_turn_for_tests().await;
             let finished = std::sync::Mutex::new(Vec::new());
