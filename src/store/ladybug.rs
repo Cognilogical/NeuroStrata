@@ -2392,10 +2392,10 @@ pub(crate) struct StoreCaller {
 impl StoreCaller {
     /// The full tag, for the daemon log only.
     pub(crate) fn full(&self) -> String {
-        one_line(match &self.namespace {
-            Some(ns) => format!("{} ns={ns}", self.label),
-            None => self.label.clone(),
-        })
+        match &self.namespace {
+            None => one_line(self.label.clone()),
+            Some(ns) => one_line_compose(&self.label, " ns=", ns),
+        }
     }
 
     /// The tag as told to `viewer`, the caller that is waiting. A busy error
@@ -2403,15 +2403,15 @@ impl StoreCaller {
     /// it names someone else's project, not anything the waiter asked about.
     fn as_seen_by(&self, viewer: Option<&StoreCaller>) -> String {
         let viewer_ns = viewer.and_then(|v| v.namespace.as_deref());
-        one_line(match &self.namespace {
-            None => self.label.clone(),
+        match &self.namespace {
+            None => one_line(self.label.clone()),
             Some(ns)
                 if viewer_ns.is_some_and(|v| crate::context::source::same_namespace(v, ns)) =>
             {
-                format!("{} ns={ns}", self.label)
+                one_line_compose(&self.label, " ns=", ns)
             }
-            Some(_) => format!("{}, another namespace", self.label),
-        })
+            Some(_) => one_line_compose(&self.label, ", another namespace", ""),
+        }
     }
 }
 
@@ -2419,11 +2419,20 @@ impl StoreCaller {
 const MAX_TAG_CHARS: usize = 200;
 
 /// Escapes control characters, Unicode line separators, direction/format marks,
-/// invisible zero-width characters, non-ASCII whitespace, and the backslash
-/// that marks an escape, and cuts an overlong tag. The namespace is the
-/// request's raw argument, tagged before any handler validates it, so a crafted
-/// value could otherwise forge a log line or spoof field structure.
+/// invisible zero-width characters, non-ASCII whitespace, the backslash that
+/// marks an escape, and field-structure characters (ASCII space, `(`, `)`, `=`),
+/// and cuts an overlong tag. The namespace is the request's raw argument,
+/// tagged before any handler validates it, so a crafted value could otherwise
+/// forge a log line or spoof field structure. Structural characters render as
+/// `\u{..}` so the output stays unambiguous and printable ASCII is never left
+/// to look like field punctuation.
 fn one_line(tag: String) -> String {
+    one_line_compose(&tag, "", "")
+}
+
+/// Escapes user-controlled components (`left`, `right`) while keeping `frame`
+/// literal, cutting the whole composed tag at `MAX_TAG_CHARS` input chars.
+fn one_line_compose(left: &str, frame: &str, right: &str) -> String {
     let escaped = |c: char| {
         c.is_control()
             || matches!(c, '\\')
@@ -2454,19 +2463,53 @@ fn one_line(tag: String) -> String {
                     | '\u{e0000}'..='\u{e0fff}'
             )
     };
-    if !tag.contains(escaped) && tag.chars().nth(MAX_TAG_CHARS).is_none() {
-        return tag;
+    let structural = |c: char| matches!(c, ' ' | '(' | ')' | '=');
+    let needs_escape = |c: char| escaped(c) || structural(c);
+    let total = left.chars().count() + frame.chars().count() + right.chars().count();
+    let has_any = left.chars().any(needs_escape) || right.chars().any(needs_escape);
+    if !has_any && total <= MAX_TAG_CHARS {
+        let mut s = String::with_capacity(left.len() + frame.len() + right.len());
+        s.push_str(left);
+        s.push_str(frame);
+        s.push_str(right);
+        return s;
     }
-    let mut line = String::with_capacity(tag.len());
-    for (i, c) in tag.chars().enumerate() {
-        if i == MAX_TAG_CHARS {
+    let mut line = String::new();
+    let mut i = 0usize;
+    let push = |c: char, line: &mut String, i: &mut usize, esc: bool| -> bool {
+        if *i == MAX_TAG_CHARS {
             line.push_str("...");
-            break;
+            return true;
         }
-        if escaped(c) {
+        if esc && escaped(c) {
             line.extend(c.escape_default());
+        } else if esc && structural(c) {
+            match c {
+                ' ' => line.push_str("\\u{20}"),
+                '(' => line.push_str("\\u{28}"),
+                ')' => line.push_str("\\u{29}"),
+                '=' => line.push_str("\\u{3d}"),
+                _ => line.push(c),
+            }
         } else {
             line.push(c);
+        }
+        *i += 1;
+        false
+    };
+    for c in left.chars() {
+        if push(c, &mut line, &mut i, true) {
+            return line;
+        }
+    }
+    for c in frame.chars() {
+        if push(c, &mut line, &mut i, false) {
+            return line;
+        }
+    }
+    for c in right.chars() {
+        if push(c, &mut line, &mut i, true) {
+            return line;
         }
     }
     line
@@ -57152,11 +57195,12 @@ mod turn_holder_tests {
         assert_eq!(logged.lines().count(), 1, "{logged}");
         let told = store_busy_message(&err).expect("still a busy error");
         for text in [&logged, &told] {
-            assert!(text.contains(r"ns=a\nWARN forged\r)"), "{text}");
+            // The fixed frame stays literal; only user-controlled components are escaped.
+            assert!(text.contains(r"ns=a\nWARN\u{20}forged\r)"), "{text}");
         }
         // Ordinary names, accented ones included, print unchanged.
         let plain = caller("mcp:x", Some("caf\u{e9} \"p\"")).expect("a caller");
-        assert_eq!(plain.full(), "mcp:x ns=caf\u{e9} \"p\"");
+        assert_eq!(plain.full(), "mcp:x ns=caf\u{e9}\\u{20}\"p\"");
         // So do other line breaks, direction marks and a literal backslash.
         let odd = caller("mcp:x", Some("a\u{2028}b\u{202e}c\\n")).expect("a caller");
         assert_eq!(odd.full(), r"mcp:x ns=a\u{2028}b\u{202e}c\\n");
@@ -57178,8 +57222,18 @@ mod turn_holder_tests {
             invis_ranges.full(),
             r"mcp:x ns=a\u{180b}b\u{fe0f}c\u{fff0}d\u{1bca0}e\u{1d173}f\u{e0001}g\u{e0100}h\u{e0fff}"
         );
+        // Field-structure chars (parens, equals) in the namespace value must
+        // not survive raw, or a crafted namespace can spoof the frame.
+        let field = caller("mcp:x", Some("a (b)=c")).expect("a caller");
+        assert_eq!(field.full(), r"mcp:x ns=a\u{20}\u{28}b\u{29}\u{3d}c");
+        // Raw label is user-controlled too.
+        let crafted_label = caller("mcp:x y", Some("ns")).expect("a caller");
+        assert_eq!(crafted_label.full(), "mcp:x\\u{20}y ns=ns");
         let long = caller("mcp:x", Some(&"n".repeat(5_000))).expect("a caller");
-        assert_eq!(long.full().chars().count(), MAX_TAG_CHARS + 3);
+        let long_full = long.full();
+        assert!(long_full.ends_with("..."), "{long_full}");
+        // 200 input chars are kept; frame stays literal.
+        assert_eq!(long_full.chars().count(), MAX_TAG_CHARS + 3);
     }
 
     /// The error names the turn the caller waited on from the start, and a
