@@ -129,14 +129,6 @@ fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
     lock_instance_until(lock, std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT)
 }
 
-/// The instance lock still held when `deadline` passes.
-fn instance_lock_timeout() -> EventOutboxError {
-    EventOutboxError::Io(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        format!("outbox advisory lock: still held after {INSTANCE_LOCK_TIMEOUT:?}"),
-    ))
-}
-
 /// Take the outbox instance lock, waiting until `deadline` at most.
 fn lock_instance_until(
     lock: &std::fs::File,
@@ -148,7 +140,10 @@ fn lock_instance_until(
             Ok(()) => return Ok(()),
             Err(e) if crate::util::is_lock_contention(&e) => {
                 if std::time::Instant::now() >= deadline {
-                    return Err(instance_lock_timeout());
+                    return Err(EventOutboxError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("outbox advisory lock: still held after {INSTANCE_LOCK_TIMEOUT:?}"),
+                    )));
                 }
                 std::thread::sleep(INSTANCE_LOCK_RETRY);
             }
@@ -910,7 +905,12 @@ impl EventOutbox {
                 Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
-                        return Err(instance_lock_timeout());
+                        return Err(EventOutboxError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "outbox: another thread on this handle still busy after {INSTANCE_LOCK_TIMEOUT:?}"
+                            ),
+                        )));
                     }
                     std::thread::sleep(INSTANCE_LOCK_RETRY);
                 }
@@ -932,22 +932,31 @@ impl EventOutbox {
         // A read that fails fails the operation: going on with the stale
         // in-memory entries would let compaction rewrite the file without
         // another handle's newer entries, and let this handle reuse their
-        // sequences.
-        let raw = std::fs::read(&path).map_err(|e| {
-            std::io::Error::new(e.kind(), format!("reading {}: {e}", path.display()))
-        })?;
-        let (entries, corrupt, corrupt_high_seq, opaque_lines, opaque_markers) =
-            parse_entries(&raw, &path);
-        // As at open: never hand out a sequence an entry on disk holds, even
-        // if the offsets file below cannot be read.
-        let max_entry = entries.iter().map(|entry| entry.seq).max().unwrap_or(0);
-        let on_disk = max_entry.max(corrupt_high_seq);
-        inner.next_seq = inner.next_seq.max(on_disk.saturating_add(1));
-        inner.base_seq = inner.base_seq.max(on_disk);
-        inner.entries = entries;
-        inner.corrupt_skipped = corrupt;
-        inner.opaque_lines = opaque_lines;
-        inner.opaque_markers = opaque_markers;
+        // sequences. A missing file is the exception, as before: the
+        // in-memory state stands and the next append creates the file.
+        match std::fs::read(&path) {
+            Ok(raw) => {
+                let (entries, corrupt, corrupt_high_seq, opaque_lines, opaque_markers) =
+                    parse_entries(&raw, &path);
+                // As at open: never hand out a sequence an entry on disk
+                // holds, even if the offsets file below cannot be read.
+                let max_entry = entries.iter().map(|entry| entry.seq).max().unwrap_or(0);
+                let on_disk = max_entry.max(corrupt_high_seq);
+                inner.next_seq = inner.next_seq.max(on_disk.saturating_add(1));
+                inner.base_seq = inner.base_seq.max(on_disk);
+                inner.entries = entries;
+                inner.corrupt_skipped = corrupt;
+                inner.opaque_lines = opaque_lines;
+                inner.opaque_markers = opaque_markers;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(EventOutboxError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("reading {}: {e}", path.display()),
+                )))
+            }
+        }
         let disk = read_offsets(&self.dir);
         inner.offsets.base_seq = inner.offsets.base_seq.max(disk.base_seq);
         if inner.offsets.generation == 0 {
@@ -2029,6 +2038,61 @@ mod tests {
             pending.iter().any(|entry| entry.seq == kept),
             "the second handle's entry survives"
         );
+    }
+
+    /// Append itself refuses while the entries file cannot be read, even
+    /// when the file could still be opened for appending.
+    #[cfg(unix)]
+    #[test]
+    fn append_refuses_while_the_entries_file_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("refresh-write-only");
+        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
+        let path = dir.join(OUTBOX_FILE_NAME);
+        let readable = std::fs::metadata(&path).expect("the file").permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200))
+            .expect("make the file write-only");
+        if std::fs::read(&path).is_ok() {
+            // Running as root: permissions do not stop the read.
+            std::fs::set_permissions(&path, readable).expect("restore");
+            eprintln!(
+                "SKIPPED append_refuses_while_the_entries_file_cannot_be_read: root reads any file"
+            );
+            return;
+        }
+        let appended = outbox.append(EventClass::Mesh, &created("refused"));
+        std::fs::set_permissions(&path, readable).expect("restore");
+        assert!(
+            matches!(&appended, Err(EventOutboxError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+            "{appended:?}"
+        );
+        assert!(
+            std::fs::read(&path).expect("read").is_empty(),
+            "nothing was written"
+        );
+    }
+
+    /// A missing entries file is no error: as before, the handle keeps its
+    /// state and the next append creates the file, without reusing a
+    /// sequence.
+    #[test]
+    fn a_missing_entries_file_is_created_again_by_the_next_append() {
+        let dir = scratch("refresh-missing");
+        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
+        let first = outbox
+            .append(EventClass::Mesh, &created("first"))
+            .expect("the first append");
+        std::fs::remove_file(dir.join(OUTBOX_FILE_NAME)).expect("remove the file");
+        let second = outbox
+            .append(EventClass::Mesh, &created("second"))
+            .expect("the append creates the file again");
+        assert!(
+            second > first,
+            "sequence {second} reused or went back past {first}"
+        );
+        outbox
+            .advance(EventClass::Mesh, second)
+            .expect("the acknowledgment works");
     }
 
     /// A refresh never hands out a sequence an entry on disk holds, even
