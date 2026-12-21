@@ -2233,13 +2233,17 @@ mod tests {
     #[test]
     fn earlier_end_does_not_overwrite_a_later_stored_end() {
         let mut c = claim(100); // claimed_at = ts(100)
-        let stored = Ended {
-            reason: EndReason::Released,
-            at: ts(10), // later than the incoming end
-            by: Some(holder("A")),
-            note: Some("first".into()),
-        };
-        c.ended = Some(stored.clone());
+        assert_eq!(
+            end_claim(
+                &mut c,
+                EndReason::Released,
+                &ts(10), // released 10s ago; the incoming end is older
+                Some(holder("A")),
+                Some("first".into()),
+            ),
+            EndOutcome::Recorded
+        );
+        let stored = c.ended.clone();
         let outcome = end_claim(
             &mut c,
             EndReason::Stale,
@@ -2248,18 +2252,25 @@ mod tests {
             Some("late call".into()),
         );
         assert_eq!(outcome, EndOutcome::Suppressed);
-        assert_eq!(c.ended.as_ref(), Some(&stored));
+        assert_eq!(c.ended, stored);
+        let ended = c.ended.as_ref().unwrap();
+        assert_eq!(ended.reason, EndReason::Released);
+        assert_eq!(ended.by.as_ref().unwrap().session_id, "A");
     }
 
     #[test]
     fn later_end_still_replaces_an_earlier_stored_end() {
         let mut c = claim(100); // claimed_at = ts(100)
-        c.ended = Some(Ended {
-            reason: EndReason::Released,
-            at: ts(50),
-            by: Some(holder("A")),
-            note: None,
-        });
+        assert_eq!(
+            end_claim(
+                &mut c,
+                EndReason::Released,
+                &ts(50),
+                Some(holder("A")),
+                None,
+            ),
+            EndOutcome::Recorded
+        );
         let outcome = end_claim(&mut c, EndReason::Stale, &ts(10), Some(holder("B")), None);
         assert_eq!(outcome, EndOutcome::Recorded);
         let ended = c.ended.as_ref().unwrap();
