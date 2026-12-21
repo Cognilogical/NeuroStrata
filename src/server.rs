@@ -134,7 +134,19 @@ tokio::task_local! {
 pub(crate) fn current_authenticated_principal() -> String {
     REQUEST_AUTHENTICATED_PRINCIPAL
         .try_with(|p| p.clone())
-        .unwrap_or_else(|_| crate::rebac::current_authenticated_principal())
+        .unwrap_or_else(|_| {
+            // F0104 (#746): no request scope means no authenticated request
+            // principal. Fail closed instead of inheriting an ambient
+            // config/env principal. Trusted local/CLI contexts that
+            // intentionally run without a request scope must opt in.
+            if std::env::var_os("NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                crate::rebac::current_authenticated_principal()
+            } else {
+                "anonymous".to_string()
+            }
+        })
 }
 
 /// The principal the current request runs as, `None` outside a request.
@@ -16231,19 +16243,41 @@ mod tests {
         let _lock = crate::test_support::env_test_lock();
         let _home = crate::rebac::tests::HomeGuard::empty();
         {
+            // F0104 (#746): no request scope => no ambient env principal leaks.
             let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
             let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            let _a = crate::rebac::tests::EnvGuard::unset(
+                "NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL",
+            );
+            assert_eq!(resolve_request_principal(Some("admin")), "anonymous");
+            assert_eq!(resolve_request_principal(None), "anonymous");
+        }
+        {
+            // Explicit opt-in restores the ambient principal for trusted local
+            // CLI/dev contexts only.
+            let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+            let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            let _a = crate::rebac::tests::EnvGuard::set(
+                "NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL",
+                "1",
+            );
             assert_eq!(resolve_request_principal(Some("admin")), "alice");
             assert_eq!(resolve_request_principal(None), "alice");
         }
         {
             let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
             let _s = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+            let _a = crate::rebac::tests::EnvGuard::unset(
+                "NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL",
+            );
             assert_eq!(resolve_request_principal(None), "anonymous");
         }
         {
             let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
             let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            let _a = crate::rebac::tests::EnvGuard::unset(
+                "NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL",
+            );
             let principal = resolve_request_principal(None);
             assert_ne!(
                 principal, "admin",
@@ -16251,6 +16285,19 @@ mod tests {
             );
             assert_eq!(principal, "anonymous");
         }
+    }
+
+    /// F0104 (#746): a production path with no request scope must not inherit an
+    /// env principal. The ambient principal is available only via explicit opt-in.
+    #[test]
+    fn no_request_scope_does_not_inherit_env_principal() {
+        let _lock = crate::test_support::env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+        let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let _a =
+            crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL");
+        assert_eq!(current_authenticated_principal(), "anonymous");
     }
 
     /// #746 N-P3-B: the request-scoped identity installed by the production

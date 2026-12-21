@@ -50,13 +50,16 @@ pub enum EndReason {
 
 /// How a claim ended. `by` names who ended it: set for `TakenOver`, `HandedOver`
 /// and a `Stale` takeover; `note` for `HandedOver` and the reason of an
-/// explicit `TakenOver`.
+/// explicit `TakenOver`. `by_principal` records the authenticated principal
+/// that authorized the end/takeover when known (F0120, #746).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ended {
     pub reason: EndReason,
     pub at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<Holder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_principal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -186,6 +189,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
                                 session_id: s.to_string(),
                                 agent_id: None,
                             }),
+                            by_principal: None,
                             note: None,
                         })
                     });
@@ -267,6 +271,7 @@ fn ended_since(task: &Value, mut claim: Claim) -> Claim {
             reason,
             at: at.into(),
             by: None,
+            by_principal: None,
             note: None,
         };
         // Tie policy for equal stamps: history is append-only, so the later
@@ -360,10 +365,15 @@ pub fn revive_due(claim: &Claim, now: i64) -> bool {
     })
 }
 
-/// Whether `session` names a session: absent, empty and `"unknown"` do not,
-/// and such a caller keeps main's code path.
+/// The reserved sentinel for an absent/unknown identity (session or assignee).
+/// It is never a real session/assignee; callers must omit the field instead of
+/// passing it explicitly.
+pub const ABSENT_IDENTITY_SENTINEL: &str = "unknown";
+
+/// Whether `session` names a session: absent, empty and the absent sentinel do
+/// not, and such a caller keeps main's code path.
 pub fn is_session(session: Option<&str>) -> bool {
-    session.is_some_and(|s| !s.is_empty() && s != "unknown")
+    session.is_some_and(|s| !s.is_empty() && s != ABSENT_IDENTITY_SENTINEL)
 }
 
 /// Whether a compatibility value is missing or only whitespace.
@@ -592,6 +602,10 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
         // rewrites the stamp to the daemon clock, after which the stamp ages
         // normally and can go stale. The effective bound is therefore
         // STALE_AFTER_SECS from the repair point (not from the future stamp).
+        // F0503 (#746): this intentionally differs from outbox freshness
+        // (task/mod.rs replay path), which DISTRUSTS a future staged_at (not
+        // fresh) because an outbox row has no holder to repair it and a forged
+        // future stamp would pin it fresh forever.
         Some(a) if a.max(0) <= STALE_AFTER_SECS => KernelClaimState::Live,
         _ => KernelClaimState::Stale,
     }
@@ -781,6 +795,19 @@ pub fn end_claim(
     by: Option<Holder>,
     note: Option<String>,
 ) -> EndOutcome {
+    end_claim_with_principal(claim, reason, at, by, None, note)
+}
+
+/// Like `end_claim` but records the authenticated authorising principal
+/// (F0120, #746).
+pub fn end_claim_with_principal(
+    claim: &mut Claim,
+    reason: EndReason,
+    at: &str,
+    by: Option<Holder>,
+    by_principal: Option<String>,
+    note: Option<String>,
+) -> EndOutcome {
     let claimed = claim.claimed_at.as_deref().and_then(parse_rfc3339_instant);
     let incoming = parse_rfc3339_instant(at);
 
@@ -821,6 +848,7 @@ pub fn end_claim(
         reason,
         at: at.into(),
         by,
+        by_principal,
         note,
     });
     EndOutcome::Recorded
@@ -842,6 +870,7 @@ pub fn hand_over(claim: &mut Claim, to: Holder, at: &str, note: String) {
         reason: EndReason::HandedOver,
         at: at.into(),
         by: Some(to.clone()),
+        by_principal: None,
         note: Some(note),
     };
     archive(claim, ended);
@@ -855,6 +884,7 @@ pub fn replace_holder(claim: &mut Claim, new: Holder, at: &str, reason: EndReaso
         reason,
         at: at.into(),
         by: Some(new.clone()),
+        by_principal: None,
         note: None,
     });
     archive(claim, ended);
@@ -1108,6 +1138,25 @@ mod tests {
         assert_eq!(state(&c, None, NOW), KernelClaimState::EndedOther);
         let _ = end_claim(&mut c, EndReason::Released, &ts(5), None, None);
         assert_eq!(state(&c, None, NOW), KernelClaimState::EndedOther);
+    }
+
+    /// F0120 (#746): takeover/end history records the authenticated principal.
+    #[test]
+    fn end_claim_records_authorizing_principal() {
+        let mut c = claim(10);
+        let _ = end_claim_with_principal(
+            &mut c,
+            EndReason::TakenOver,
+            &ts(5),
+            Some(holder("B")),
+            Some("admin:alice".into()),
+            Some("gone".into()),
+        );
+        let e = c.ended.as_ref().expect("ended");
+        assert_eq!(e.reason, EndReason::TakenOver);
+        assert_eq!(e.by, Some(holder("B")));
+        assert_eq!(e.by_principal.as_deref(), Some("admin:alice"));
+        assert_eq!(e.note.as_deref(), Some("gone"));
     }
 
     /// P2-1: one compat field present must not discard the ended claim's
@@ -1400,6 +1449,7 @@ mod tests {
                 reason: EndReason::Stale,
                 at: ts(500),
                 by: None,
+                by_principal: None,
                 note: None,
             },
         });
@@ -2189,6 +2239,7 @@ mod tests {
             reason: EndReason::SessionEnded,
             at: ts(100), // older than claimed_at
             by: None,
+            by_principal: None,
             note: None,
         });
         // Current cycle end must be recorded; stale previous-cycle end must not block it (F16).
@@ -2204,6 +2255,7 @@ mod tests {
             reason: EndReason::Completed,
             at: ts(100), // older than claimed_at
             by: None,
+            by_principal: None,
             note: None,
         });
         // Current cycle end must still be recordable.
@@ -2218,6 +2270,7 @@ mod tests {
             reason: EndReason::SessionEnded,
             at: ts(10), // current-cycle end (after claimed_at)
             by: None,
+            by_principal: None,
             note: None,
         });
         // An incoming end stamped before this cycle started is stale and must not overwrite.
@@ -2230,6 +2283,7 @@ mod tests {
             reason,
             at,
             by: None,
+            by_principal: None,
             note: None,
         });
         c
@@ -2290,6 +2344,7 @@ mod tests {
             reason: EndReason::Completed,
             at: at_millis(100),
             by: None,
+            by_principal: None,
             note: None,
         });
         let incoming = at_millis(950);
@@ -2309,6 +2364,7 @@ mod tests {
             reason: EndReason::Completed,
             at: stamp.clone(),
             by: None,
+            by_principal: None,
             note: None,
         });
         // Equal instants are the current cycle: Completed stays terminal. The
@@ -2529,6 +2585,7 @@ mod tests {
             reason: EndReason::Released,
             at: ts(0),
             by: None,
+            by_principal: None,
             note: None,
         });
         let mut task = Map::new();

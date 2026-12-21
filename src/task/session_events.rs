@@ -30,6 +30,12 @@ pub const EXCERPT_MAX_CHARS: usize = 600;
 /// (REF-2): shorter than the intake cap, because this text crosses a session
 /// boundary and is read as context, not as a message.
 pub const HANDOFF_EXCERPT_MAX_CHARS: usize = 240;
+
+/// Canonical on-disk location of the session file for a worktree root.
+/// F0117 (#746): one shared layout constant so readers/writers do not drift.
+pub(crate) fn active_session_path(root: &Path) -> std::path::PathBuf {
+    root.join(".NeuroStrata").join("active_session.json")
+}
 /// The most looked-up paths a handoff note lists.
 pub const HANDOFF_MAX_PATHS: usize = 20;
 /// The longest single looked-up path a handoff note lists (#672 PR #631
@@ -247,7 +253,7 @@ fn session_file_evidence(
     expected_namespace: &str,
     session: &str,
 ) -> SessionFileEvidence {
-    let path = root.join(".NeuroStrata").join("active_session.json");
+    let path = active_session_path(root);
     let raw = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SessionFileEvidence::Absent,
@@ -467,12 +473,18 @@ pub(crate) async fn handle_session_event_at(
     // to that session's identity, not to the caller's principal (#723 P1).
     // Compact is bound the same way (#746 D-P2-4): it writes a handoff note
     // onto the session's claims, so evidence alone is not enough.
+    //
+    // Both gates share the same parsed `evidence` snapshot (one read). Gate 1
+    // (`session_authorized_for_mutation`) already proved the named session holds
+    // an in-progress claim in this namespace; this identity gate must not
+    // contradict that decision. The cross-worktree case has no session file in
+    // the reporting folder (`Absent`) but gate 1 accepted it via the held-claim
+    // DB path — that is the one consistent decision for the same session.
     if matches!(kind, SessionEventKind::End | SessionEventKind::Compact) {
         let p = principal.trim();
-        if !is_admin_or_owner(p)
-            && p != session
-            && !matches!(evidence, SessionFileEvidence::Evidenced)
-        {
+        let evidenced = matches!(evidence, SessionFileEvidence::Evidenced);
+        let cross_worktree_held_claim = matches!(evidence, SessionFileEvidence::Absent);
+        if !is_admin_or_owner(p) && p != session && !evidenced && !cross_worktree_held_claim {
             return reply(
                 vec![],
                 Some("caller is not authorized for this session event"),
@@ -600,11 +612,7 @@ async fn replace_session(
     let homes = super::session_home_dirs();
     for folder in &elsewhere {
         let other = Path::new(folder);
-        if !other
-            .join(".NeuroStrata")
-            .join("active_session.json")
-            .is_file()
-        {
+        if !active_session_path(other).is_file() {
             continue;
         }
         let denied = super::session_root_denied(other, namespace, registry_root.as_deref(), &homes);
@@ -3927,6 +3935,35 @@ mod tests {
         assert!(
             !notes(&task).iter().any(|n| n.starts_with("handoff")),
             "a refused compact writes no handoff note: {task}"
+        );
+    }
+
+    /// F0103 (#746): cross-worktree end has no session file in the reporting
+    /// folder (`Absent`) but the session holds an in-progress claim. Gate 1
+    /// (held-claim) and the identity gate must agree: the same parsed evidence
+    /// snapshot authorizes the end once, not refuse it as "not authorized".
+    #[tokio::test]
+    async fn cross_worktree_end_gets_one_consistent_decision() {
+        let f = fixture().await;
+        // Claim is held in this namespace; reporting folder has no session file
+        // (Absent = cross-worktree case). Principal is anonymous and not the
+        // session, so only the held-claim DB path can authorize.
+        seed(&f.store, "t-xwt", ("ses-xwt", None), &f.root(), NOW).await;
+        // No active_session.json in root => evidence is Absent.
+        let body = event("end", "ses-xwt", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["skipped"], json!(null), "{reply}");
+        let task = task_of(&f.store, "t-xwt").await;
+        assert!(
+            claim_of(&f.store, "t-xwt").await.ended.is_some(),
+            "cross-worktree held-claim end must be applied: {task}"
         );
     }
 

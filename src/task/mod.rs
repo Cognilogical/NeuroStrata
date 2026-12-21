@@ -2443,6 +2443,9 @@ const RELATED_RULINGS_TEXT_MAX_BYTES: usize = 2048;
 /// How long `related_rulings` may spend on one stage (the store listing and
 /// the assembly) before the reply gives up on it.
 const RELATED_RULINGS_TIMEOUT_SECS: u64 = 5;
+/// F0342 (#746): accepted bound for the full-namespace scan (no index).
+/// The scan is capped to avoid unbounded work on large namespaces.
+const RELATED_RULINGS_MAX_SCAN_ROWS: usize = 2048;
 
 /// Whether a principal is one of the trusted administrative identities. One
 /// predicate so the gates that exempt admin/owner cannot drift apart (#746).
@@ -2739,6 +2742,32 @@ async fn related_rulings(
         .await
         .map_err(|_| format!("timed out after {budget:?} listing tasks for related_rulings"))?
         .map_err(|e| format!("could not list tasks for related_rulings: {e}"))?;
+    // F0294 (#746): do not disclose another task's notes to a caller that
+    // cannot read that task. Same ReBAC read check as direct task access.
+    // Only enforce when a request scope is present; unscoped internal callers
+    // keep existing behavior.
+    let mut rows: Vec<_> = if let Some(principal) = crate::server::request_principal() {
+        rows.into_iter()
+            .filter(|r| {
+                crate::rebac::can_read_memory(&principal, &r.payload.user_id, &r.payload.metadata)
+            })
+            .collect()
+    } else {
+        rows
+    };
+    // F0342 (#746): bound the scan; keep the target task row so missing-task
+    // detection remains correct.
+    if rows.len() > RELATED_RULINGS_MAX_SCAN_ROWS {
+        let mut kept: Vec<_> = rows.iter().filter(|r| r.id == task_id).cloned().collect();
+        for r in rows
+            .into_iter()
+            .filter(|r| r.id != task_id)
+            .take(RELATED_RULINGS_MAX_SCAN_ROWS.saturating_sub(kept.len()))
+        {
+            kept.push(r);
+        }
+        rows = kept;
+    }
     let namespace = namespace.to_string();
     let task_id = task_id.to_string();
     bounded_blocking(budget, "assembling related_rulings", move || {
@@ -8330,6 +8359,13 @@ pub async fn replay_pending_completion_events(
                         crate::store::ladybug::extract_row_updated_at_epoch(&parent.metadata)
                     })
                 })
+                // F0503 (#746): future stamps are distrusted here (ts > now => not
+                // fresh) because a forged future staged_at would keep an outbox row
+                // fresh forever. This differs from claim seen_at liveness
+                // (claim.rs::state) which clamps a future seen_at to Live but marks
+                // it due for repair: a live-claim stamp is repaired on the holder's
+                // next call, while an outbox row has no holder to repair it, so
+                // distrust is the safer policy.
                 .map(|ts| ts <= now && now.saturating_sub(ts) < OUTBOX_FRESHNESS_SECS)
                 .unwrap_or(false);
             // Anchor 4: the lesson row exists and names this task as its
@@ -8399,8 +8435,19 @@ pub async fn replay_pending_completion_events(
                 // returned Ok(None): retain it for retry rather than
                 // destroying the only pulse record (#672 F8). Retention is
                 // for trusted rows only -- an untrusted row was handled
-                // before this branch.
-                pending = true;
+                // before this branch. Bound retention by outbox freshness so
+                // an ancient missing-lesson row cannot pin the pulse forever
+                // (F0501, #746).
+                if fresh {
+                    pending = true;
+                } else {
+                    tracing::warn!(
+                        "completion outbox replay: lesson missing for stale trusted outbox row {} (task {}); dropping bounded-retention row",
+                        row.id,
+                        task_id
+                    );
+                    pending |= store.delete(&namespace, &row.id).await.is_err();
+                }
                 continue;
             }
             if !lesson_committed {
@@ -8519,6 +8566,8 @@ pub(crate) enum ClaimOutcome {
 pub(crate) struct Takeover<'a> {
     pub reason: &'a str,
     pub holder: Option<&'a str>,
+    /// Authenticated principal authorizing this takeover (F0120, #746).
+    pub principal: Option<&'a str>,
 }
 
 /// The only place a claim is decided (task_claim, and task_update's
@@ -8832,11 +8881,12 @@ pub(crate) async fn claim_into(
             };
             // The history records who took the claim and why.
             if decision == KernelClaimDecision::ExplicitTakeover {
-                let outcome = claim::end_claim(
+                let outcome = claim::end_claim_with_principal(
                     &mut c,
                     claim::EndReason::TakenOver,
                     &at,
                     Some(holder.clone()),
+                    takeover.and_then(|t| t.principal.map(|p| p.to_string())),
                     takeover.map(|t| t.reason.to_string()),
                 );
                 if outcome == claim::EndOutcome::Suppressed {
@@ -9057,7 +9107,16 @@ pub async fn task_claim_with_delivery(
         return e.to_string();
     }
 
-    let assignee = arg_str(&args, "assignee").unwrap_or("unknown").to_string();
+    // F0107 (#746): "unknown" is the internal absent-assignee sentinel (see
+    // claim::is_session for the session equivalent). An explicit "unknown"
+    // is rejected so callers cannot confuse the sentinel with a real identity.
+    let assignee = match arg_str(&args, "assignee") {
+        Some("unknown") => {
+            return serde_json::json!({"error":{"type":"invalid_request","message":"ERROR: 'assignee' value 'unknown' is reserved as the absent sentinel; omit assignee or pass a real identity."},"content":[]}).to_string();
+        }
+        Some(a) => a.to_string(),
+        None => claim::ABSENT_IDENTITY_SENTINEL.to_string(),
+    };
     let takeover = match args.get("takeover") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -9138,6 +9197,7 @@ pub async fn task_claim_with_delivery(
     let now = chrono::Utc::now().timestamp();
     // The worktree a stale holder claimed in; its session file still names
     // the task under the old session until it is cleared after this claim.
+    let takeover_principal = crate::server::request_principal();
     let scope = judged_scope(&args, &store, &namespace, "task_claim");
     let (taken_over_worktree, scope_root, scope) = match claim_into(
         &mut task,
@@ -9149,6 +9209,7 @@ pub async fn task_claim_with_delivery(
         takeover_reason.as_deref().map(|reason| Takeover {
             reason,
             holder: arg_str(&args, "holder_session_id"),
+            principal: takeover_principal.as_deref(),
         }),
     )
     .await
@@ -28249,6 +28310,34 @@ exit 0
         assert_eq!(task["session_id"], "unknown", "{task}");
         assert_eq!(task["assignee"], "agent-a");
         assert!(task.get("claim").is_none(), "{task}");
+    }
+
+    /// F0107 (#746): explicit "unknown" assignee is the absent sentinel, not a
+    /// real identity. Reject it so it is distinguishable from a real assignee.
+    #[tokio::test]
+    async fn explicit_unknown_assignee_is_rejected_as_reserved_sentinel() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let out = handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "assignee": "unknown",
+                "session_id": "ses-real"
+            }),
+            store.clone(),
+        )
+        .await;
+        let v: Value = serde_json::from_str(&out).expect("json");
+        assert!(
+            v["error"].is_string() || out.contains("reserved as the absent sentinel"),
+            "explicit unknown assignee must be rejected: {out}"
+        );
+        let task = stored_task(&store, &id).await;
+        assert!(
+            task.get("assignee").is_none() || task["assignee"].is_null(),
+            "rejected claim must not write the sentinel assignee: {task}"
+        );
     }
 
     /// A caller without a session is judged by the same clock as any other:
