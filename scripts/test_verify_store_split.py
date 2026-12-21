@@ -2307,6 +2307,31 @@ pub(crate) type Alias<T> = Vec<T>;
         result = verify(impl_base, impl_root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+        for idx, (label, literal) in enumerate(
+            [
+                ("bare \\u", r"b'\u'"),
+                ("invalid escape \\q", r"b'\q'"),
+                ("escaped newline", "b'\\\n'"),
+                ("physical tab", "b'\t'"),
+                ("unicode escape in byte-char", r"b'\u{41}'"),
+                ("non-ASCII byte-char", "b'é'"),
+                ("empty byte-char", "b''"),
+                ("unterminated byte-char", "b'a"),
+            ]
+        ):
+            bad_root = self.root / f"malformed-byte-char-{idx}"
+            write(bad_root, "src/store/ladybug.rs", f"fn f() {{ let _ = {literal}; }}\n")
+            bad_out = self.root / f"malformed-byte-char-{idx}.json"
+            result = inventory(bad_root, bad_out)
+            self.assertNotEqual(
+                result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+            )
+            self.assertIn(
+                "malformed byte literal",
+                (result.stdout + result.stderr).lower(),
+                label,
+            )
+
     def test_macro_call_macro_sensitive_order_changes_fail(self) -> None:
         root = self.root / "macro-call-swap"
         write(
@@ -2480,6 +2505,35 @@ pub(crate) type Alias<T> = Vec<T>;
         legacy.write_text(json.dumps(legacy_doc), encoding="utf-8")
         result = verify(legacy, self.root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        for label, source in [
+            (
+                "legacy qualified macro_call",
+                "tokio::task_local! { static T: i32; }\nfn answer() -> i32 { 1 }\n",
+            ),
+            (
+                "legacy impl",
+                "struct S;\nimpl S { fn selected() -> i32 { 1 } }\n",
+            ),
+        ]:
+            case_root = self.root / label.replace(" ", "-")
+            write(case_root, "src/store/ladybug.rs", source)
+            case_base = self.root / f"{label.replace(' ', '-')}.json"
+            self.assertEqual(inventory(case_root, case_base).returncode, 0, label)
+            case_doc = json.loads(case_base.read_text(encoding="utf-8"))
+            for item in case_doc["items"]:
+                item.pop("module", None)
+            case_legacy = self.root / f"{label.replace(' ', '-')}-legacy.json"
+            case_legacy.write_text(json.dumps(case_doc), encoding="utf-8")
+            result = verify(case_legacy, case_root)
+            self.assertNotEqual(
+                result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+            )
+            self.assertIn(
+                "explicit module",
+                (result.stdout + result.stderr).lower(),
+                label,
+            )
 
     def test_move_map_stale_and_duplicate_targets_rejected(self) -> None:
         write(self.root, "src/store/ladybug.rs", "fn a() { 1 }\nfn b() { 2 }\n")

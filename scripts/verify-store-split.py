@@ -114,6 +114,8 @@ def _match_char_literal(src: str, i: int, *, is_byte: bool = False) -> int | Non
     n = len(src)
     if i + 1 >= n or src[i + 1] in ("'", "\n", "\r"):
         return None
+    if is_byte and src[i + 1] == "\t":
+        return None
     if src[i + 1] == "\\":
         j = i + 2
         if j >= n:
@@ -123,15 +125,28 @@ def _match_char_literal(src: str, i: int, *, is_byte: bool = False) -> int | Non
             close = src.find("}", j + 2)
             if close == -1:
                 return None
+            body = src[j + 2 : close]
+            if not body or body[0] not in "0123456789abcdefABCDEF":
+                return None
+            hex_digits = [c for c in body if c != "_"]
+            if (
+                not (1 <= len(hex_digits) <= 6)
+                or not all(c in "0123456789abcdefABCDEF" for c in hex_digits)
+            ):
+                return None
             j = close + 1
         elif esc == "x":
             if j + 2 >= n:
                 return None
             if not all(c in "0123456789abcdefABCDEF" for c in (src[j + 1], src[j + 2])):
                 return None
+            if not is_byte and src[j + 1] not in "01234567":
+                return None
             j += 3
-        else:
+        elif esc in ("n", "r", "t", "\\", "0", "'", '"'):
             j += 1
+        else:
+            return None
         if j < n and src[j] == "'":
             return j + 1
         return None
@@ -275,13 +290,14 @@ def tokenize(src: str) -> list[Token]:
             continue
         if ch == "b" and i + 1 < n and src[i + 1] == "'":
             char_end = _match_char_literal(src, i + 1, is_byte=True)
-            if char_end is not None:
-                char_end = _scan_literal_suffix(src, char_end)
-                text = src[i:char_end]
-                emit(text, line, "char", i, char_end)
-                line += text.count("\n")
-                i = char_end
-                continue
+            if char_end is None:
+                raise VerifierError(f"malformed byte literal at line {line}")
+            char_end = _scan_literal_suffix(src, char_end)
+            text = src[i:char_end]
+            emit(text, line, "char", i, char_end)
+            line += text.count("\n")
+            i = char_end
+            continue
         if ch == '"':
             j = _scan_quoted(src, i, i, line)
             j = _scan_literal_suffix(src, j)
@@ -375,6 +391,8 @@ def hash_tokens(
     excluded = exclude_indices or set()
     parts: list[str] = []
     ctx_len = len(context)
+    # Context slices always carry complete `#![...]` inner attributes ending
+    # in `]`, so the final context token never carries jointness into `tokens`.
     for idx, tok in enumerate(context):
         next_ctx = context[idx + 1] if idx + 1 < ctx_len else None
         keep_joint = next_ctx is not None and (
@@ -1273,6 +1291,10 @@ def load_base_manifest(path_arg: str) -> list[dict]:
             raise VerifierError(f"malformed manifest item {idx}: invalid tokens")
         if "module" in item and not isinstance(item["module"], str):
             raise VerifierError(f"malformed manifest item {idx}: invalid module")
+        if "module" not in item and item["kind"] in ("impl", "macro_call"):
+            raise VerifierError(
+                f"malformed manifest item {idx}: legacy {item['kind']} item {item['key']} requires explicit module"
+            )
         if item["key"] in seen:
             raise VerifierError(f"duplicate key in base manifest: {item['key']}")
         seen.add(item["key"])
@@ -1452,6 +1474,10 @@ def _item_module(key: str) -> str:
 def _item_enclosing_module(item: dict) -> str:
     if "module" in item:
         return item["module"]
+    if item.get("kind") in ("impl", "macro_call"):
+        raise VerifierError(
+            f"malformed manifest item: legacy {item['kind']} item {item['key']} requires explicit module"
+        )
     return _item_module(item["key"])
 
 
