@@ -1,0 +1,119 @@
+# Ladybug Module Split M0 Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Establish the frozen baseline and red-first mechanical verifier for the #858 module split before moving production code.
+
+**Architecture:** Add a dependency-free Python verifier for Rust top-level item inventory and equivalence checks, with shell/Python fixture tests. Generate the baseline receipt from the clean main tree, then keep the verifier and report-only layout checks as the gate for later slices.
+
+**Tech Stack:** Python 3 standard library, POSIX shell, Node/Python test tooling, Markdown spec and JSON baseline artifacts.
+
+**Spec:** `docs/superpowers/specs/2026-12-20-ladybug-module-split-design.md`
+
+## Global Constraints
+
+- Mechanical moves only for this milestone; no production Rust files move here.
+- No `include!`-based splitting and no dual `ladybug.rs`/`ladybug/mod.rs` layout.
+- No weakened guards, no skipped tests, no `#[allow]`, no raw-Cargo fallback.
+- Baselines are generated from the clean base and frozen; thresholds and expected names never change to make a slice pass.
+- Every structural assertion must be mutation-proven with negative controls.
+- Do not claim compile-time or context-burden gains without pre-registered measurement.
+
+## Review Focus
+
+- A Rust scanner that misses a brace or string literal can silently assign an item to the wrong chunk; fixtures must cover raw strings, comments, attributes, and nested braces.
+- Relocation must be allowed while body changes, drops, duplicates, and unmapped renames must fail for the intended reason.
+- Source-guarded files and comments must not be silently omitted by the manifest.
+- A layout check that scans only the root file would let the root evade its budget; checks must scan root plus children.
+- Baseline data must distinguish static discovery counts from authoritative test-run manifests.
+
+---
+
+### Task 1: Mechanical verifier core (TDD)
+
+**Files:**
+
+- Create: `scripts/verify-store-split.py`
+- Create: `scripts/test_verify_store_split.py`
+- Create: `scripts/test-verify-store-split.sh`
+
+**Interfaces:**
+
+- `python3 scripts/verify-store-split.py inventory --root <repo> --out <manifest.json>` scans `src/store/ladybug.rs` and `src/store/ladybug/**/*.rs` and writes a JSON manifest with schema and item entries.
+- `python3 scripts/verify-store-split.py verify --base <manifest.json> --root <repo> [--move-map <map.json>]` exits 0 when every base item is present once with the same normalized token hash (or an approved map entry), and exits nonzero with human-readable reasons otherwise.
+- Manifest entry fields: `kind`, `key`, `file`, `line`, `hash`, `tokens` count.
+- Item keys are unique: free items use `<kind>:<name>`, macro calls use `<kind>:<name>`, impl blocks use `impl:<header>` plus their method names so multiple impls of the same type are distinct.
+
+- [ ] **Step 1: Write failing fixture tests in `scripts/test_verify_store_split.py`**
+
+Include tests that:
+
+1. `inventory` captures top-level `fn`, `struct`, `enum`, `const`, `static`, `mod`, `macro_rules!`, macro calls, and `impl` blocks, including attributes and doc comments.
+2. The scanner ignores braces inside line/block comments, normal strings, raw strings, char literals, and nested functions/modules while finding item boundaries.
+3. `verify` passes a pure relocation of an item between files.
+4. `verify` fails when an item is dropped.
+5. `verify` fails when an item body changes by one token.
+6. `verify` fails when an item is renamed without a map entry.
+7. `verify` fails when an item is duplicated.
+8. `verify` fails on malformed manifests, missing roots, and duplicate item keys.
+9. A move-map fixture allows one declared rename and fails if the map points at a missing or duplicate item.
+
+- [ ] **Step 2: Run the tests and verify RED**
+
+Run: `python3 scripts/test_verify_store_split.py`
+Expected: fails because `scripts/verify-store-split.py` does not exist yet.
+
+- [ ] **Step 3: Implement minimal `scripts/verify-store-split.py`**
+
+Implement a comment/string-aware scanner that emits the manifest fields and a deterministic normalized token hash. Implement `inventory` and `verify`; keep errors explicit and exit nonzero on any mismatch.
+
+- [ ] **Step 4: Run the tests and verify GREEN**
+
+Run: `python3 scripts/test_verify_store_split.py` and `bash scripts/test-verify-store-split.sh`
+Expected: all fixture tests pass; no warnings.
+
+- [ ] **Step 5: Commit**
+
+Commit the verifier and its tests on `refactor/issue-858-ladybug-split`.
+
+### Task 2: Baseline receipt artifact
+
+**Files:**
+
+- Create: `docs/superpowers/plans/2026-12-20-ladybug-module-split-baseline.json`
+- Generate after Task 1 using `inventory` plus static baseline commands.
+
+- [ ] **Step 1: Write a failing validation test in `scripts/test_verify_store_split.py` that asserts the baseline artifact has required keys and matches the inventory of the current main tree.**
+- [ ] **Step 2: Run the test and verify RED because the baseline artifact is missing.**
+- [ ] **Step 3: Generate the baseline artifact from the clean baseline tree, then run the test GREEN.**
+- [ ] **Step 4: Commit the artifact.**
+
+### Task 3: Report-only layout and negative-control guards
+
+**Files:**
+
+- Modify: `scripts/verify-store-split.py` (add `layout` command; report-only until target files exist)
+- Modify: `scripts/test_verify_store_split.py` and `scripts/test-verify-store-split.sh`
+
+- [ ] **Step 1: Add failing fixtures for oversize file, missing root, orphan file, symlink, `include!`, and empty tree.**
+- [ ] **Step 2: Run tests RED.**
+- [ ] **Step 3: Implement the report-only checks and deterministic JSON output.**
+- [ ] **Step 4: Run tests GREEN and commit.**
+
+### Task 4: Baseline test inventories and frozen evaluation contract
+
+**Files:**
+
+- Update: `docs/superpowers/plans/2026-12-20-ladybug-module-split-baseline.json`
+- Update: `docs/superpowers/specs/2026-12-20-ladybug-module-split-design.md` only if a verified command/path changes.
+
+- [ ] **Step 1: Capture authoritative `cargo test -- --list` / `cargo nextest list` manifests in the approved execution workflow and store their hashes, not inferred counts.**
+- [ ] **Step 2: Record per-shard test timing and write `docs/superpowers/plans/2026-12-20-ladybug-eval-contract.json` with frozen thresholds and anti-gaming checks.**
+- [ ] **Step 3: Validate JSON schemas and run the baseline fixture tests.**
+- [ ] **Step 4: Commit.**
+
+### Task 5: First guardrail review and milestone checkpoint
+
+- [ ] **Step 1: Run `git diff --check`, all new script tests, and repository-required checks that apply to changed files.**
+- [ ] **Step 2: Obtain independent review of the spec, manifest, and verifier tests.**
+- [ ] **Step 3: Record review and test evidence on #873/#874; update milestone M0 when #873/#874 are accepted.**
