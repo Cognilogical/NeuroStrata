@@ -6060,26 +6060,22 @@ async fn link_extracted_from_on_reuse(
             }
         }
         meta.insert("extracted_from".to_string(), Value::Array(arr));
-        // The same CAS rule task_completion uses: the row's updated_at stamp
-        // when it has one, else a content fingerprint, so a row without a
-        // clock is still guarded rather than written blind.
-        let head =
-            match crate::store::ladybug::extract_row_updated_at_epoch(&existing_payload.metadata) {
-                Some(expected_updated_at) => ExpectedHead::ActiveRow {
-                    row_id: existing_id.to_string(),
-                    twin_id: None,
-                    expected_twin_version: None,
-                    expected_task_status: None,
-                    expected_updated_at: Some(expected_updated_at),
-                },
-                None => ExpectedHead::RowFingerprint {
-                    row_id: existing_id.to_string(),
-                    expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
-                        Some(&existing_payload),
-                        0,
-                    ),
-                },
-            };
+        // CAS on the row's content/metadata fingerprint, never its clock: this
+        // write merges `extracted_from` without advancing `updated_at`, so a
+        // stamp-keyed head still matches after the first link lands and a
+        // second concurrent link overwrites it. The fingerprint moves with
+        // every metadata change, timestamped rows included.
+        let now = crate::rdf::action::current_action_timestamp();
+        let expected_fingerprint = if crate::rdf::action::is_active_payload(&existing_payload, now)
+        {
+            crate::rdf::scenario::fingerprint_live_row(Some(&existing_payload), now)
+        } else {
+            crate::rdf::scenario::fingerprint_stored_row(&existing_payload)
+        };
+        let head = ExpectedHead::RowFingerprint {
+            row_id: existing_id.to_string(),
+            expected_fingerprint,
+        };
         let batch = ActionWriteSet {
             expected_heads: vec![head],
             writes: vec![StagedMemoryWrite {
@@ -6239,13 +6235,9 @@ pub(crate) async fn embed_dedup_and_upsert(
         // A "gating" verdict only comes from the promoted Gold-calibrated
         // active model on a bare standalone add (see laya_onnx's may_block).
         // task_complete's inline extraction is exempt: a blocked model verdict
-        // must never strand a Lock-2 lesson.
-        let inline_extraction = payload
-            .metadata
-            .get("extracted_from")
-            .and_then(|v| v.as_array())
-            .map(|a| !a.is_empty())
-            .unwrap_or(false);
+        // must never strand a Lock-2 lesson. Both stored shapes count: the
+        // legacy bare string is an extraction just as the array is.
+        let inline_extraction = !extracted_from_values(&payload.metadata).is_empty();
         let raw_lookup = store
             .nearest_by_raw_distance(
                 namespace,
@@ -24523,6 +24515,29 @@ mod tests {
         );
     }
 
+    /// A legacy string extraction is still an inline extraction: the gating
+    /// model must not block it, or a string-shaped task link strands the
+    /// Lock-2 lesson the array shape lets through.
+    #[tokio::test]
+    async fn add_memory_with_a_string_extraction_is_not_blocked_by_a_gating_model() {
+        let (store, podman_rule) = store_with_one_rule("probe").await;
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "always use podman!",
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "extracted_from": "task-legacy" },
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            Some(first_is_duplicate_checker(Some("mode=gating"))),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{}", reply);
+        assert_eq!(similar_ids_from(&reply), vec![podman_rule], "got {}", reply);
+    }
+
     /// A blocked write whose matched row the caller may not read gives no
     /// advice to retire anything: there is no row to name, and it may be one
     /// from the mesh.
@@ -24783,11 +24798,11 @@ mod tests {
 
     /// Two writers adding different task links to one exact copy: the second
     /// commit must lose the CAS, re-read and merge, or one link disappears.
-    #[tokio::test]
-    async fn add_memory_of_an_exact_copy_keeps_a_link_saved_concurrently() {
+    /// `seeded_metadata` is the reused row's metadata before the race.
+    async fn assert_a_concurrent_link_is_kept(seeded_metadata: serde_json::Value) {
         let (mut store, row) = failing_store(None, false).await;
         let mut seeded = payload("always use podman");
-        seeded.metadata = serde_json::json!({ "extracted_from": ["task-a"] });
+        seeded.metadata = seeded_metadata;
         store
             .upsert(
                 "probe",
@@ -24830,6 +24845,24 @@ mod tests {
         assert!(ids.contains(&"task-a".to_string()), "{ids:?}");
         assert!(ids.contains(&mine), "{ids:?}");
         assert!(ids.contains(&"task-competitor".to_string()), "{ids:?}");
+    }
+
+    #[tokio::test]
+    async fn add_memory_of_an_exact_copy_keeps_a_link_saved_concurrently() {
+        assert_a_concurrent_link_is_kept(serde_json::json!({ "extracted_from": ["task-a"] })).await;
+    }
+
+    /// The same race on a row that carries an `updated_at` stamp: the link
+    /// write does not advance that stamp, so a stamp-keyed CAS still matches
+    /// after the first link lands and the second overwrites it. The row
+    /// fingerprint moves with the metadata, so both links survive.
+    #[tokio::test]
+    async fn add_memory_of_an_exact_copy_keeps_a_link_saved_concurrently_on_a_stamped_row() {
+        assert_a_concurrent_link_is_kept(serde_json::json!({
+            "extracted_from": ["task-a"],
+            "updated_at": 1_700_000_000,
+        }))
+        .await;
     }
 
     /// A failed exact-copy search is not "no copy exists": storing anyway
