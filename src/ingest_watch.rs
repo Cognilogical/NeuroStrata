@@ -802,6 +802,21 @@ pub trait IngestTrigger: Send + Sync {
     ) -> anyhow::Result<TriggerOutcome>;
 }
 
+/// A rename whose destination is a symlink moved a link, not a regular file:
+/// the walk never ingests a symlink, so `removed_file` is false. A
+/// skipped-name old path can still hold a stale graph node from when it was a
+/// regular file (for example after an unreconciled replacement on Windows),
+/// and the ordinary filter rejects both the gone skipped-name path and the
+/// symlink destination. Let the old side use the removed-file filter as a
+/// reconciliation trigger so the root still re-ingests and clears it.
+fn rename_symlink_source_needs_reconcile(event: &WatchEvent, effect: &PathEffect) -> bool {
+    event.kind == WatchEventKind::Rename
+        && !effect.upsert
+        && event.new_path.as_deref().is_some_and(|destination| {
+            std::fs::symlink_metadata(destination).is_ok_and(|meta| meta.file_type().is_symlink())
+        })
+}
+
 /// Normalize one watch event into the pending path effects it implies.
 ///
 /// Create/Modify upsert the path; Remove drops it; Rename is a remove-old
@@ -2010,7 +2025,8 @@ impl IngestWatchService {
                 let eligible_effects: Vec<&PathEffect> = effects
                     .iter()
                     .filter(|effect| {
-                        if effect.removed_file {
+                        if effect.removed_file || rename_symlink_source_needs_reconcile(&ev, effect)
+                        {
                             crate::parser::ingest::is_ingest_eligible_removed_file(
                                 &effect.path,
                                 canonical,
@@ -4569,6 +4585,82 @@ mod tests {
         folder_or_unknown.removed_file = true;
         service.ingest_event(folder_or_unknown, t0).unwrap();
         assert_eq!(service.status(None).roots[0].pending_paths_count, 1);
+    }
+
+    /// A rename from a skipped-name path to a symlink destination still wakes
+    /// the root: the destination is not an entry (`removed_file` is false),
+    /// but the old path may hold a stale graph node from when it was a regular
+    /// file (for example an unreconciled replacement on Windows), and the root
+    /// ingest is what clears it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rename_to_symlink_from_skipped_name_triggers_root_reconcile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, canonical) = service_with(&dir, Arc::new(RecordingTrigger::default()));
+        service.register("NeuroStrata", &canonical).unwrap();
+        let scripts = canonical.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let old = scripts.join("build");
+        let new = scripts.join("out");
+        std::os::unix::fs::symlink(canonical.join("missing"), &old).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        let roots = Mutex::new(HashSet::from([canonical.clone()]));
+        let pending_renames = Mutex::new(HashMap::new());
+        let native = Event {
+            kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            paths: vec![old.clone(), new.clone()],
+            attrs: Default::default(),
+        };
+        let translated = translate_native_event(&native, &pending_renames, &roots).unwrap();
+        assert!(
+            !translated.removed_file,
+            "a symlink destination is not an ingestible entry"
+        );
+        let t0 = tokio::time::Instant::now();
+        service.ingest_event(translated, t0).unwrap();
+        let runtime = service.lock_state().unwrap();
+        let pending = &runtime.roots[&root_key(&canonical)].pending;
+        assert!(
+            pending.contains(&old),
+            "the old skipped-name path must wake the root to clear a stale node: {pending:?}"
+        );
+        assert!(
+            !pending.contains(&new),
+            "the symlink destination itself is not ingestible: {pending:?}"
+        );
+        drop(runtime);
+        assert_eq!(
+            service.due_keys(t0 + QUIET_PERIOD),
+            vec![root_key(&canonical)]
+        );
+    }
+
+    /// Negative side of the stale-node reconciliation: a folder destination
+    /// keeps the folder rule, so renaming a skipped-name folder does not wake
+    /// the root through the removed-file filter.
+    #[tokio::test]
+    async fn rename_to_folder_from_skipped_name_keeps_folder_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, canonical) = service_with(&dir, Arc::new(RecordingTrigger::default()));
+        service.register("NeuroStrata", &canonical).unwrap();
+        let old = canonical.join("scripts").join("build");
+        let new = canonical.join("scripts").join("out");
+        std::fs::create_dir_all(&new).unwrap();
+        let t0 = tokio::time::Instant::now();
+        service
+            .ingest_event(
+                WatchEvent {
+                    root: canonical.clone(),
+                    path: old,
+                    kind: WatchEventKind::Rename,
+                    new_path: Some(new),
+                    removed_file: false,
+                },
+                t0,
+            )
+            .unwrap();
+        assert_eq!(service.status(None).roots[0].pending_paths_count, 0);
+        assert!(service.due_keys(t0 + QUIET_PERIOD).is_empty());
     }
 
     /// P2-2a/P2-3 discriminating: a Modify event for a deleted scripts/build
