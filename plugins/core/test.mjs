@@ -11947,6 +11947,27 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     )
   })
 
+  it('bounds an over-budget status header value to the 32-byte status budget (neurostrata-ouqa)', () => {
+    const scope = wsScope(REPO_ROOT)
+    const state = wsState(scope, {
+      roots: [wsNode('rule:1', 'golden_rule', { summary: 'Rule' })]
+    })
+    const overBudget = 'status with spaces '.repeat(6) // escaped form exceeds 32 bytes
+    const rendered = renderWorkingSetFrame(state, {
+      namespace: 'ns',
+      task_id: 'task-1',
+      status: overBudget
+    })
+    assert.ok(Buffer.byteLength(rendered.text) <= 4096)
+    const m = rendered.text.match(/ \[([^\]]+)\] \| Epoch:/)
+    assert.ok(m, `status bracket not found: ${rendered.text.slice(0, 240)}`)
+    assert.ok(
+      Buffer.byteLength(m[1]) <= 32,
+      `status value exceeded 32-byte budget: ${Buffer.byteLength(m[1])} ${m[1]}`
+    )
+    assert.match(m[1], /^[0-9a-f]+$/)
+  })
+
   it('delivers Golden Rules the frame could not hold on later calls', () => {
     const scope = wsScope(REPO_ROOT)
     // Ids long enough that even zero-length summaries cannot all fit: the
@@ -15601,7 +15622,11 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     // The rendered bound applies after escaping: these values keep their
     // stable identity instead of tripling into the handoff's share.
     assert.ok(header.includes(wsHash('%'.repeat(128))), header)
-    assert.ok(header.includes(wsHash('%'.repeat(32))), header)
+    // Status budget is 32 bytes: the digest is clamped to the slot, preserving
+    // a stable identity prefix rather than overflowing the header.
+    const statusHash = wsHash('%'.repeat(32))
+    assert.ok(header.includes(statusHash.slice(0, 32)), header)
+    assert.ok(!header.includes(statusHash), header)
     assert.ok(!header.includes('%25%25%25%25'), header)
     const line = delta.text
       .split('\n')

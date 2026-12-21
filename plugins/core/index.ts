@@ -5935,8 +5935,14 @@ function wsHeaderValue(value: unknown, maxBytes: number): string {
   const escaped = wsEscapeFrameToken(clean || '-')
   // maxBytes bounds the rendered value. Escaping expands a token up to 3x, so
   // a value that fits raw can still overflow once escaped and eat the handoff
-  // reserve. Such a value keeps its stable SHA-256 identity instead.
-  if (Buffer.byteLength(escaped) > maxBytes) return wsSha(clean)
+  // reserve. Such a value keeps a stable SHA-256 identity instead, clamped to
+  // the caller's byte budget so a status slot never exceeds its documented cap.
+  if (Buffer.byteLength(escaped) > maxBytes) {
+    const hash = wsSha(clean)
+    return Buffer.byteLength(hash) <= maxBytes
+      ? hash
+      : wsTruncateUtf8(hash, maxBytes)
+  }
   return escaped
 }
 function wsRenderNodeLine(
