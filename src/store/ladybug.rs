@@ -42227,6 +42227,61 @@ eurostrata\src\daemon.rs",
         }
     }
 
+    fn is_non_executable_attribute(
+        bytes: &[u8],
+        start: usize,
+        attr_end: usize,
+    ) -> Result<bool, String> {
+        let Some((bracket, _)) = cfg_attribute_bracket(bytes, start)? else {
+            return Ok(false);
+        };
+        if attr_end <= bracket + 1 {
+            return Ok(false);
+        }
+        let inner_start = skip_rust_ws(bytes, bracket + 1);
+        let inner_end = attr_end - 1;
+        let Some(ident_end) = rust_ident_end(bytes, inner_start) else {
+            return Ok(false);
+        };
+        if ident_end > inner_end {
+            return Ok(false);
+        }
+        let raw_attr_name = &bytes[inner_start..ident_end];
+        let attr_name = raw_attr_name.strip_prefix(b"r#").unwrap_or(raw_attr_name);
+        let after_name = skip_rust_ws(bytes, ident_end);
+        if cfg_path_sep_end(bytes, after_name).is_some() {
+            return Ok(false);
+        }
+        if attr_name == b"doc" {
+            if bytes.get(after_name) != Some(&b'=') {
+                return Ok(false);
+            }
+            let value_start = skip_rust_ws(bytes, after_name + 1);
+            let Some(lit_end) = rust_literal_end(bytes, value_start)? else {
+                return Ok(false);
+            };
+            return Ok(lit_end <= inner_end && skip_rust_ws(bytes, lit_end) == inner_end);
+        }
+        Ok(matches!(
+            attr_name,
+            b"allow"
+                | b"warn"
+                | b"deny"
+                | b"forbid"
+                | b"expect"
+                | b"cfg"
+                | b"must_use"
+                | b"inline"
+                | b"cold"
+                | b"track_caller"
+                | b"deprecated"
+                | b"repr"
+                | b"non_exhaustive"
+                | b"no_mangle"
+                | b"automatically_derived"
+        ))
+    }
+
     fn keyword_at(bytes: &[u8], at: usize, keyword: &[u8]) -> bool {
         if !starts_with_bytes_at(bytes, at, keyword) {
             return false;
@@ -43665,6 +43720,8 @@ eurostrata\src\daemon.rs",
                 let chain_start = i;
                 let mut cursor = i;
                 let mut saw_cfg_test = false;
+                let mut executable_before_cfg_test: Vec<(usize, usize)> = Vec::new();
+                let mut executable_all: Vec<(usize, usize)> = Vec::new();
                 while let Some((attr_end, is_cfg_test, is_inner)) =
                     parse_cfg_attribute_end(bytes, cursor)?
                 {
@@ -43680,6 +43737,13 @@ eurostrata\src\daemon.rs",
                             ));
                         }
                         saw_cfg_test = true;
+                    } else if !strip_opaque_macros
+                        && !is_non_executable_attribute(bytes, cursor, attr_end)?
+                    {
+                        executable_all.push((cursor, attr_end));
+                        if !saw_cfg_test {
+                            executable_before_cfg_test.push((cursor, attr_end));
+                        }
                     }
                     cursor = attr_end;
                     let next = skip_rust_trivia(bytes, cursor)?;
@@ -43691,6 +43755,10 @@ eurostrata\src\daemon.rs",
                 }
                 if cursor > chain_start {
                     if saw_cfg_test {
+                        for (a_start, a_end) in executable_before_cfg_test {
+                            out.extend_from_slice(&bytes[a_start..a_end]);
+                            out.push(b'\n');
+                        }
                         let (item_end, external_modules) = parse_cfg_test_item(bytes, cursor)?
                             .ok_or_else(|| {
                                 format!(
@@ -43709,6 +43777,10 @@ eurostrata\src\daemon.rs",
                         }
                         i = item_end;
                         continue;
+                    }
+                    for (a_start, a_end) in executable_all {
+                        out.extend_from_slice(&bytes[a_start..a_end]);
+                        out.push(b'\n');
                     }
                     i = cursor;
                     continue;
@@ -65404,6 +65476,81 @@ eurostrata\src\daemon.rs",
         )];
         check_wal_recovery_modules_contract(&positive)
             .expect("namespaced #[path::custom_attr] must not be rejected as #[path]");
+    }
+
+    #[test]
+    fn negative_projection_preserves_executable_attribute_arguments() {
+        let valid_wal = wal_recovery_source_fixture();
+        let exact_repro = format!(
+            "{valid_wal}\n#[tracing::instrument(skip_all, fields(opened = Database::new(path, cfg).is_ok()))]\nfn traced() {{}}\n"
+        );
+        let modules = vec![("ladybug.rs".to_string(), exact_repro)];
+        let positive = production_ladybug_sources(&modules)
+            .expect("positive projection must strip tracing::instrument");
+        assert!(
+            !positive[0].1.contains("tracing::instrument"),
+            "positive projection must strip attribute: {}",
+            positive[0].1
+        );
+        let negative = production_ladybug_negative_sources(&modules)
+            .expect("negative projection must keep executable attribute");
+        assert!(
+            negative[0].1.contains("Database::new(path, cfg)"),
+            "negative projection must preserve executable attribute argument: {}",
+            negative[0].1
+        );
+        let Err(error) = check_wal_recovery_modules_contract(&modules) else {
+            panic!("exact tracing::instrument repro must fail WAL census");
+        };
+        assert!(
+            error.contains("every production open"),
+            "error must name the single-opener invariant: {error}"
+        );
+
+        for (label, snippet) in [
+            (
+                "single-segment proc macro",
+                "#[instrument(fields(opened = Database::new(path, cfg).is_ok()))]\nfn traced() {}\n",
+            ),
+            (
+                "cfg_attr wrapping executable attribute",
+                "#[cfg_attr(not(test), tracing::instrument(fields(opened = Database::new(path, cfg).is_ok())))]\nfn traced() {}\n",
+            ),
+            (
+                "executable attribute before cfg(test)",
+                "#[tracing::instrument(fields(opened = Database::new(path, cfg).is_ok()))]\n#[cfg(test)]\nfn sneaky() {}\n",
+            ),
+            (
+                "doc macro expression",
+                "#[doc = my_macro!(Database::new(path, cfg))]\nfn documented() {}\n",
+            ),
+        ] {
+            let source = format!("{valid_wal}\n{snippet}");
+            let case_modules = vec![("ladybug.rs".to_string(), source)];
+            let Err(error) = check_wal_recovery_modules_contract(&case_modules) else {
+                panic!("{label} must fail WAL census");
+            };
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name single-opener invariant: {error}"
+            );
+        }
+
+        for (label, snippet) in [
+            (
+                "cfg(test) before executable attribute",
+                "#[cfg(test)]\n#[tracing::instrument(fields(opened = Database::new(path, cfg).is_ok()))]\nfn real_test() {}\n",
+            ),
+            (
+                "plain doc literal",
+                "#[doc = \"Database::new(path, cfg)\"]\nconst DOC: &str = \"\";\n",
+            ),
+        ] {
+            let source = format!("{valid_wal}\n{snippet}");
+            let case_modules = vec![("ladybug.rs".to_string(), source)];
+            check_wal_recovery_modules_contract(&case_modules)
+                .unwrap_or_else(|error| panic!("{label} must pass WAL census: {error}"));
+        }
     }
 }
 

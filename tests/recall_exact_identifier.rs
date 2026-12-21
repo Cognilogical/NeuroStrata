@@ -964,6 +964,52 @@ fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool, 
     }
 }
 
+fn is_non_executable_attribute(tokens: &[Tok], start: usize, attr_end: usize) -> bool {
+    if !tokens_is(tokens, start, "#") {
+        return false;
+    }
+    let is_inner = tokens_is(tokens, start + 1, "!");
+    let bracket = if is_inner { start + 2 } else { start + 1 };
+    if !tokens_is(tokens, bracket, "[") || attr_end <= bracket + 1 {
+        return false;
+    }
+    let inner_start = bracket + 1;
+    let inner_end = attr_end - 1;
+    let Some(tok) = tokens.get(inner_start) else {
+        return false;
+    };
+    if tok.kind != TokKind::Ident {
+        return false;
+    }
+    if tokens_is(tokens, inner_start + 1, ":") && tokens_is(tokens, inner_start + 2, ":") {
+        return false;
+    }
+    let attr_name = tok.text.strip_prefix("r#").unwrap_or(tok.text.as_str());
+    if attr_name == "doc" {
+        return tokens_is(tokens, inner_start + 1, "=")
+            && inner_start + 3 == inner_end
+            && matches!(tokens.get(inner_start + 2), Some(val) if val.kind == TokKind::Literal);
+    }
+    matches!(
+        attr_name,
+        "allow"
+            | "warn"
+            | "deny"
+            | "forbid"
+            | "expect"
+            | "cfg"
+            | "must_use"
+            | "inline"
+            | "cold"
+            | "track_caller"
+            | "deprecated"
+            | "repr"
+            | "non_exhaustive"
+            | "no_mangle"
+            | "automatically_derived"
+    )
+}
+
 fn find_item_block_or_semi_end(tokens: &[Tok], start: usize) -> Option<usize> {
     let mut paren = 0usize;
     let mut bracket = 0usize;
@@ -2116,6 +2162,8 @@ fn strip_cfg_test_range(
             let chain_start = i;
             let mut cursor = i;
             let mut saw_cfg_test = false;
+            let mut executable_before_cfg_test: Vec<(usize, usize)> = Vec::new();
+            let mut executable_all: Vec<(usize, usize)> = Vec::new();
             while let Some((attr_end, is_cfg_test, is_inner)) = parse_attribute(tokens, cursor)? {
                 if attr_end > end {
                     return Err(format!(
@@ -2129,6 +2177,13 @@ fn strip_cfg_test_range(
                         ));
                     }
                     saw_cfg_test = true;
+                } else if !strip_opaque_macros
+                    && !is_non_executable_attribute(tokens, cursor, attr_end)
+                {
+                    executable_all.push((cursor, attr_end));
+                    if !saw_cfg_test {
+                        executable_before_cfg_test.push((cursor, attr_end));
+                    }
                 }
                 cursor = attr_end;
                 let next_attr = tokens_is(tokens, cursor, "#")
@@ -2142,6 +2197,9 @@ fn strip_cfg_test_range(
             }
             if cursor > chain_start {
                 if saw_cfg_test {
+                    for (a_start, a_end) in executable_before_cfg_test {
+                        out.extend_from_slice(&tokens[a_start..a_end]);
+                    }
                     let (item_end, external_modules) = parse_cfg_test_item(tokens, cursor)?
                         .ok_or_else(|| {
                             format!(
@@ -2160,6 +2218,9 @@ fn strip_cfg_test_range(
                     }
                     i = item_end;
                     continue;
+                }
+                for (a_start, a_end) in executable_all {
+                    out.extend_from_slice(&tokens[a_start..a_end]);
                 }
                 i = cursor;
                 continue;
@@ -5596,4 +5657,82 @@ fn cfg_test_path_attribute_modules_fail_closed() {
         valid_traits_source(),
     )
     .expect("namespaced #[path::custom_attr] must not be rejected as #[path]");
+}
+
+#[test]
+fn negative_projection_preserves_executable_attribute_arguments_in_recall_guard() {
+    let exact_repro = format!(
+        "{}\n#[tracing::instrument(skip_all, fields(q = \"AND m.content LIKE '{{}}'\"))]\nfn traced() {{}}\n",
+        valid_lane_source()
+    );
+    let positive = production_tokens_from_modules(&[("ladybug.rs", exact_repro.as_str())])
+        .expect("positive projection must strip tracing::instrument");
+    let positive_text = positive
+        .iter()
+        .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !positive_text.contains("instrument"),
+        "positive projection must strip attribute: {positive_text}"
+    );
+    let Err(error) = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", exact_repro.as_str())],
+        valid_traits_source(),
+    ) else {
+        panic!("exact tracing::instrument LIKE repro must fail recall contract");
+    };
+    assert!(
+        error.contains("LIKE"),
+        "error must name LIKE regression: {error}"
+    );
+
+    for (label, snippet) in [
+        (
+            "single-segment proc macro",
+            "#[instrument(fields(q = \"AND m.content LIKE '{}'\"))]\nfn traced() {}\n",
+        ),
+        (
+            "cfg_attr wrapping executable attribute",
+            "#[cfg_attr(not(test), tracing::instrument(fields(q = \"AND m.content LIKE '{}'\")))]\nfn traced() {}\n",
+        ),
+        (
+            "executable attribute before cfg(test)",
+            "#[tracing::instrument(fields(q = \"AND m.content LIKE '{}'\"))]\n#[cfg(test)]\nfn sneaky() {}\n",
+        ),
+        (
+            "doc macro expression",
+            "#[doc = my_macro!(\"AND m.content LIKE '{}'\")]\nfn documented() {}\n",
+        ),
+    ] {
+        let source = format!("{}\n{snippet}", valid_lane_source());
+        let Err(error) = check_raw_distance_semantic_contract(
+            &[("ladybug.rs", source.as_str())],
+            valid_traits_source(),
+        ) else {
+            panic!("{label} must fail recall contract");
+        };
+        assert!(
+            error.contains("LIKE"),
+            "{label}: error must name LIKE regression: {error}"
+        );
+    }
+
+    for (label, snippet) in [
+        (
+            "cfg(test) before executable attribute",
+            "#[cfg(test)]\n#[tracing::instrument(fields(q = \"AND m.content LIKE '{}'\"))]\nfn real_test() {}\n",
+        ),
+        (
+            "plain doc literal",
+            "#[doc = \"AND m.content LIKE '{}'\"]\nconst DOC: &str = \"\";\n",
+        ),
+    ] {
+        let source = format!("{}\n{snippet}", valid_lane_source());
+        check_raw_distance_semantic_contract(
+            &[("ladybug.rs", source.as_str())],
+            valid_traits_source(),
+        )
+        .unwrap_or_else(|error| panic!("{label} must pass recall contract: {error}"));
+    }
 }

@@ -26,10 +26,10 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
-EXPECTED_M0_GUARD_DELTA_ADDITIONS = 127
+EXPECTED_M0_GUARD_DELTA_ADDITIONS = 129
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "f2d40a57580e574850704af4c1bb0e0850e7c9233e6ed103b6af8cf3ed2e082d"
+    "f917b105ddd9c9b65a7cd6fc8e7ae2a0a2adea1e29f7ca7c9af15e15c9422950"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -2730,6 +2730,7 @@ class LayoutGuardTests(unittest.TestCase):
         "orphan_file",
         "oversize_module",
         "oversize_root",
+        "path_attribute",
         "symlink",
     )
 
@@ -3713,15 +3714,7 @@ class BaselineArtifactTests(unittest.TestCase):
             self.assertEqual(result.stderr, "")
             manifest = json.loads(out.read_text(encoding="utf-8"))
         manifest_items = manifest["items"]
-        # The frozen baseline inventory hash covers the original manifest schema
-        # (without the additive "module" field); project each item onto that
-        # historical field set so the frozen hash stays verifiable, and assert
-        # the new field separately.
-        legacy_fields = ("kind", "key", "file", "line", "hash", "tokens")
-        canonical_items = [
-            {field: item[field] for field in legacy_fields}
-            for item in sorted(manifest_items, key=lambda item: item["key"])
-        ]
+        canonical_items = sorted(manifest_items, key=lambda item: item["key"])
         for item in manifest_items:
             self.assertIn("module", item)
             self.assertIsInstance(item["module"], str)
@@ -3920,6 +3913,205 @@ class BaselineArtifactTests(unittest.TestCase):
         self.assertFalse(
             source_guard_matches(unrelated, "src/store/ladybug.rs", {1})
         )
+
+
+class PunctuationJointnessTests(unittest.TestCase):
+    def test_joint_vs_separated_shifts_produce_distinct_hashes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            base_root = tmp_path / "base"
+            changed_root = tmp_path / "changed"
+            extracted_root = tmp_path / "extracted"
+            base_src = (
+                "macro_rules! pick { (>>) => { 2 }; (> >) => { 1 }; }\n"
+                "mod inner { fn value() -> i32 { pick!(>>) } }\n"
+            )
+            changed_src = (
+                "macro_rules! pick { (>>) => { 2 }; (> >) => { 1 }; }\n"
+                "mod inner { fn value() -> i32 { pick!(> >) } }\n"
+            )
+            write(base_root, "src/store/ladybug.rs", base_src)
+            write(changed_root, "src/store/ladybug.rs", changed_src)
+            write(
+                extracted_root,
+                "src/store/ladybug.rs",
+                "macro_rules! pick { (>>) => { 2 }; (> >) => { 1 }; }\nmod inner;\n",
+            )
+            write(
+                extracted_root,
+                "src/store/ladybug/inner.rs",
+                "fn value() -> i32 { pick!(>>) }\n",
+            )
+            base_inv = tmp_path / "base.json"
+            self.assertEqual(inventory(base_root, base_inv).returncode, 0)
+
+            changed = verify(base_inv, changed_root)
+            self.assertEqual(changed.returncode, 1)
+            self.assertIn("changed: fn:store::ladybug::inner::value", changed.stderr)
+
+            extracted = verify(base_inv, extracted_root)
+            self.assertEqual(extracted.returncode, 0, extracted.stderr)
+
+    def test_shift_combinations_comments_and_nested_generics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            case_idx = 0
+
+            def inv_hash(src: str) -> str:
+                nonlocal case_idx
+                case_idx += 1
+                root = tmp_path / f"case-{case_idx}"
+                write(root, "src/store/ladybug.rs", src)
+                out = root / "inv.json"
+                res = inventory(root, out)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                items = json.loads(out.read_text(encoding="utf-8"))["items"]
+                return next(
+                    i["hash"] for i in items if i["key"] == "fn:store::ladybug::f"
+                )
+
+            self.assertNotEqual(
+                inv_hash("fn f() { m!(<<); }\n"),
+                inv_hash("fn f() { m!(< <); }\n"),
+            )
+            self.assertNotEqual(
+                inv_hash("fn f() { m!(>>); }\n"),
+                inv_hash("fn f() { m!(>/**/>); }\n"),
+            )
+            triples = {
+                inv_hash("fn f() { m!(>>>); }\n"),
+                inv_hash("fn f() { m!(>> >); }\n"),
+                inv_hash("fn f() { m!(> >>); }\n"),
+                inv_hash("fn f() { m!(> > >); }\n"),
+            }
+            self.assertEqual(len(triples), 4)
+
+            base_root = tmp_path / "gen_base"
+            split_root = tmp_path / "gen_split"
+            generic_src = (
+                "struct Foo<T>(T);\n"
+                "mod ops { impl<T> Foo<Option<T>> { fn get(&self) -> &Option<T> { &self.0 } } }\n"
+            )
+            write(base_root, "src/store/ladybug.rs", generic_src)
+            write(split_root, "src/store/ladybug.rs", "struct Foo<T>(T);\nmod ops;\n")
+            write(
+                split_root,
+                "src/store/ladybug/ops.rs",
+                "impl<T> Foo<Option<T>> { fn get(&self) -> &Option<T> { &self.0 } }\n",
+            )
+            base_inv = tmp_path / "gen_base.json"
+            self.assertEqual(inventory(base_root, base_inv).returncode, 0)
+            res = verify(base_inv, split_root)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_terminal_semicolon_jointness_does_not_leak_across_items(self) -> None:
+        cases = [
+            (
+                "use_before_attr",
+                "use a::b;#[allow(dead_code)] fn f() {}\n",
+                "use a::b;\n#[allow(dead_code)] fn f() {}\n",
+            ),
+            (
+                "const_before_attr_reordered",
+                "const A: i32 = 1;#[inline] fn b() {}\n",
+                "#[inline] fn b() {}\nconst A: i32 = 1;\n",
+            ),
+        ]
+        for label, base_src, current_src in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                base_root = tmp_path / "base"
+                current_root = tmp_path / "current"
+                write(base_root, "src/store/ladybug.rs", base_src)
+                write(current_root, "src/store/ladybug.rs", current_src)
+                base_inv = tmp_path / "base.json"
+                self.assertEqual(inventory(base_root, base_inv).returncode, 0)
+                res = verify(base_inv, current_root)
+                self.assertEqual(res.returncode, 0, f"{label}: {res.stderr}")
+
+
+class PathAttributeGuardTests(unittest.TestCase):
+    def test_path_attribute_variants_rejected_in_inventory_verify_and_layout(self) -> None:
+        cases = [
+            (
+                "exact_repro",
+                '#[path = "alternate.rs"]\nmod chosen;\n',
+            ),
+            (
+                "raw_r_path",
+                '#[r#path = "alternate.rs"]\nmod chosen;\n',
+            ),
+            (
+                "inner_path",
+                '#[allow(dead_code)]\nmod wrap { #![path = "alternate.rs"] }\n',
+            ),
+            (
+                "cfg_attr_path",
+                '#[cfg_attr(all(), path = "alternate.rs")]\nmod chosen;\n',
+            ),
+            (
+                "cfg_attr_multi_path",
+                '#[cfg_attr(all(), allow(dead_code), path = "alternate.rs")]\nmod chosen;\n',
+            ),
+            (
+                "nested_cfg_attr_path",
+                '#[cfg_attr(all(), cfg_attr(unix, path = "alternate.rs"))]\nmod chosen;\n',
+            ),
+            (
+                "inside_inline_mod",
+                'mod outer { #[path = "alternate.rs"] mod inner; }\n',
+            ),
+            (
+                "inside_fn_body",
+                'fn f() { #[path = "alternate.rs"] mod inner; }\n',
+            ),
+        ]
+        for label, source in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                root = tmp_path / "repo"
+                write(root, "src/store/ladybug.rs", source)
+                write(root, "src/store/alternate.rs", "pub fn val() -> i32 { 2 }\n")
+                out = tmp_path / "inv.json"
+                inv = inventory(root, out)
+                self.assertEqual(inv.returncode, 1, f"{label}: inventory must fail")
+                self.assertIn("#[path]", inv.stderr)
+
+                base_root = tmp_path / "base"
+                write(base_root, "src/store/ladybug.rs", "pub fn ok() {}\n")
+                base_inv = tmp_path / "base.json"
+                self.assertEqual(inventory(base_root, base_inv).returncode, 0)
+                ver = verify(base_inv, root)
+                self.assertEqual(ver.returncode, 1, f"{label}: verify must fail")
+                self.assertIn("#[path]", ver.stderr)
+
+                cfg = write_layout_config(root, {})
+                lay = run_layout(root, "--config", str(cfg), "--enforce")
+                self.assertEqual(lay.returncode, 1, f"{label}: layout must fail")
+                doc = json.loads(lay.stdout)
+                self.assertTrue(
+                    any(v["rule"] == "path_attribute" for v in doc["violations"]),
+                    f"{label}: expected path_attribute violation, got {doc['violations']}",
+                )
+
+    def test_namespaced_path_attr_and_predicate_only_path_pass(self) -> None:
+        source = (
+            "#[path::custom_attr]\n"
+            "#[cfg_attr(not(path), allow(dead_code))]\n"
+            'pub fn ok() -> &\'static str { "#[path = \\"ignored.rs\\"]" }\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            write(root, "src/store/ladybug.rs", source)
+            out = tmp_path / "inv.json"
+            inv = inventory(root, out)
+            self.assertEqual(inv.returncode, 0, inv.stderr)
+            cfg = write_layout_config(root, {})
+            lay = run_layout(root, "--config", str(cfg), "--enforce")
+            self.assertEqual(lay.returncode, 0, lay.stdout + lay.stderr)
+            doc = json.loads(lay.stdout)
+            self.assertEqual(doc["counts"]["by_rule"]["path_attribute"], 0)
 
 
 if __name__ == "__main__":

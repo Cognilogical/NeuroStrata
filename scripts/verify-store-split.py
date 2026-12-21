@@ -23,15 +23,19 @@ class VerifierError(Exception):
 
 
 class Token:
-    __slots__ = ("text", "line", "kind")
+    __slots__ = ("text", "line", "kind", "joint")
 
-    def __init__(self, text: str, line: int, kind: str) -> None:
+    def __init__(self, text: str, line: int, kind: str, joint: bool = False) -> None:
         self.text = text
         self.line = line
         self.kind = kind
+        self.joint = joint
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        return f"Token({self.text!r}, {self.line}, {self.kind!r})"
+        return f"Token({self.text!r}, {self.line}, {self.kind!r}, joint={self.joint!r})"
+
+
+DELIM_PUNCT = frozenset("()[]{}")
 
 
 MULTI_PUNCT = (
@@ -183,6 +187,12 @@ def _scan_quoted(src: str, start: int, quote: int, line: int) -> int:
 
 def tokenize(src: str) -> list[Token]:
     tokens: list[Token] = []
+    spans: list[tuple[int, int]] = []
+
+    def emit(text: str, tok_line: int, kind: str, start: int, end: int) -> None:
+        tokens.append(Token(text, tok_line, kind))
+        spans.append((start, end))
+
     i = 0
     n = len(src)
     line = 1
@@ -201,9 +211,9 @@ def tokenize(src: str) -> list[Token]:
                 j += 1
             text = src[i:j]
             if src.startswith("//!", i):
-                tokens.append(Token(_normalize_doc(text), line, "doc_inner"))
+                emit(_normalize_doc(text), line, "doc_inner", i, j)
             elif src.startswith("///", i) and not src.startswith("////", i):
-                tokens.append(Token(_normalize_doc(text), line, "doc"))
+                emit(_normalize_doc(text), line, "doc", i, j)
             line += text.count("\n")
             i = j
             continue
@@ -223,9 +233,9 @@ def tokenize(src: str) -> list[Token]:
                 raise VerifierError(f"unclosed block comment at line {line}")
             text = src[i:j]
             if src.startswith("/*!", i):
-                tokens.append(Token(_normalize_doc(text), line, "doc_inner"))
+                emit(_normalize_doc(text), line, "doc_inner", i, j)
             elif src.startswith("/**", i) and text != "/**/":
-                tokens.append(Token(_normalize_doc(text), line, "doc"))
+                emit(_normalize_doc(text), line, "doc", i, j)
             line += text.count("\n")
             i = j
             continue
@@ -233,7 +243,7 @@ def tokenize(src: str) -> list[Token]:
             raw_end = _match_raw_string(src, i)
             if raw_end is not None:
                 text = src[i:raw_end]
-                tokens.append(Token(text, line, "string"))
+                emit(text, line, "string", i, raw_end)
                 line += text.count("\n")
                 i = raw_end
                 continue
@@ -241,20 +251,20 @@ def tokenize(src: str) -> list[Token]:
             j = i + 3
             while j < n and _is_ident_continue(src[j]):
                 j += 1
-            tokens.append(Token(src[i:j], line, "ident"))
+            emit(src[i:j], line, "ident", i, j)
             i = j
             continue
         if ch in "bc" and i + 1 < n and src[i + 1] == '"':
             j = _scan_quoted(src, i, i + 1, line)
             text = src[i:j]
-            tokens.append(Token(text, line, "string"))
+            emit(text, line, "string", i, j)
             line += text.count("\n")
             i = j
             continue
         if ch == '"':
             j = _scan_quoted(src, i, i, line)
             text = src[i:j]
-            tokens.append(Token(text, line, "string"))
+            emit(text, line, "string", i, j)
             line += text.count("\n")
             i = j
             continue
@@ -262,23 +272,23 @@ def tokenize(src: str) -> list[Token]:
             char_end = _match_char_literal(src, i)
             if char_end is not None:
                 text = src[i:char_end]
-                tokens.append(Token(text, line, "char"))
+                emit(text, line, "char", i, char_end)
                 line += text.count("\n")
                 i = char_end
                 continue
-            tokens.append(Token("'", line, "punct"))
+            emit("'", line, "punct", i, i + 1)
             i += 1
             continue
         if _is_ident_start(ch):
             j = i + 1
             while j < n and _is_ident_continue(src[j]):
                 j += 1
-            tokens.append(Token(src[i:j], line, "ident"))
+            emit(src[i:j], line, "ident", i, j)
             i = j
             continue
         if ch.isdigit():
             j = _scan_number(src, i)
-            tokens.append(Token(src[i:j], line, "number"))
+            emit(src[i:j], line, "number", i, j)
             i = j
             continue
         matched = None
@@ -287,11 +297,22 @@ def tokenize(src: str) -> list[Token]:
                 matched = punct
                 break
         if matched is not None:
-            tokens.append(Token(matched, line, "punct"))
+            emit(matched, line, "punct", i, i + len(matched))
             i += len(matched)
             continue
-        tokens.append(Token(ch, line, "punct"))
+        emit(ch, line, "punct", i, i + 1)
         i += 1
+    for idx in range(len(tokens) - 1):
+        cur = tokens[idx]
+        nxt = tokens[idx + 1]
+        if (
+            cur.kind == "punct"
+            and nxt.kind == "punct"
+            and cur.text not in DELIM_PUNCT
+            and nxt.text not in DELIM_PUNCT
+            and spans[idx][1] == spans[idx + 1][0]
+        ):
+            cur.joint = True
     return tokens
 
 
@@ -317,17 +338,36 @@ def match_delim(tokens: list[Token], idx: int) -> int:
     raise VerifierError(f"unclosed delimiter {opening!r} at line {tokens[idx].line}")
 
 
+def _token_hash_part(tok: Token, keep_joint: bool) -> str:
+    return f"{tok.text}\x01" if (keep_joint and tok.joint) else tok.text
+
+
 def hash_tokens(
     tokens: list[Token],
     exclude_indices: set[int] | None = None,
     context: tuple[Token, ...] = (),
 ) -> str:
     excluded = exclude_indices or set()
-    parts = [tok.text for tok in context]
+    parts: list[str] = []
+    ctx_len = len(context)
+    for idx, tok in enumerate(context):
+        keep_joint = (
+            idx + 1 < ctx_len
+            and context[idx + 1].kind == "punct"
+            and context[idx + 1].text not in DELIM_PUNCT
+        )
+        parts.append(_token_hash_part(tok, keep_joint))
+    tok_len = len(tokens)
     for idx, tok in enumerate(tokens):
         if idx in excluded:
             continue
-        parts.append(tok.text)
+        keep_joint = (
+            idx + 1 < tok_len
+            and (idx + 1) not in excluded
+            and tokens[idx + 1].kind == "punct"
+            and tokens[idx + 1].text not in DELIM_PUNCT
+        )
+        parts.append(_token_hash_part(tok, keep_joint))
     payload = "\x00".join(parts).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
@@ -1122,6 +1162,11 @@ def scan_root(root_arg: str) -> list[dict]:
             raise VerifierError(f"cannot read {path}: {exc}") from exc
         tokens = tokenize(text)
         rel = path.relative_to(root).as_posix()
+        path_attr_lines = _find_path_attributes(tokens)
+        if path_attr_lines:
+            raise VerifierError(
+                f"unsupported #[path] attribute at {rel}:{path_attr_lines[0]}"
+            )
         module = module_path_for_file(root, path)
         file_entries.append((len(module), rel, tokens, module))
     file_entries.sort(key=lambda entry: (entry[0], entry[1]))
@@ -1787,6 +1832,7 @@ LAYOUT_RULES = (
     "orphan_file",
     "oversize_module",
     "oversize_root",
+    "path_attribute",
     "symlink",
 )
 DEFAULT_LAYOUT_CONFIG = {
@@ -2073,6 +2119,149 @@ def _find_include_macros(tokens: list[Token]) -> list[int]:
     return lines
 
 
+def _tokens_mention_path(tokens: list[Token], start: int, end: int) -> bool:
+    return any(
+        tok.kind == "ident" and _normalized_ident_text(tok.text) == "path"
+        for tok in tokens[start:end]
+    )
+
+
+def _cfg_attr_emits_path(tokens: list[Token], start: int, end: int) -> bool:
+    if start >= end or tokens[start].text != "(":
+        return _tokens_mention_path(tokens, start, end)
+    inner_start = start + 1
+    inner_end = end - 1
+    if inner_end <= inner_start:
+        return False
+    first_comma = None
+    i = inner_start
+    while i < inner_end:
+        text = tokens[i].text
+        if text in ("(", "[", "{"):
+            i = match_delim(tokens, i)
+            continue
+        if text == ",":
+            first_comma = i
+            break
+        i += 1
+    if first_comma is None:
+        return _tokens_mention_path(tokens, inner_start, inner_end)
+    pos = first_comma + 1
+    while pos < inner_end:
+        item_end = pos
+        while item_end < inner_end:
+            text = tokens[item_end].text
+            if text in ("(", "[", "{"):
+                item_end = match_delim(tokens, item_end)
+                continue
+            if text == ",":
+                break
+            item_end += 1
+        if pos < item_end:
+            tok = tokens[pos]
+            if tok.kind != "ident":
+                if _tokens_mention_path(tokens, pos, item_end):
+                    return True
+            else:
+                name = _normalized_ident_text(tok.text)
+                if pos + 1 < item_end and tokens[pos + 1].text == "::":
+                    if _tokens_mention_path(tokens, pos, item_end):
+                        seg_end = pos + 1
+                        while (
+                            seg_end + 1 < item_end
+                            and tokens[seg_end].text == "::"
+                            and tokens[seg_end + 1].kind == "ident"
+                        ):
+                            seg_end += 2
+                        after_seg = seg_end
+                        if (
+                            after_seg < item_end
+                            and tokens[after_seg].text in ("(", "[", "{")
+                        ):
+                            after_seg = match_delim(tokens, after_seg)
+                        elif after_seg < item_end and tokens[after_seg].text == "=":
+                            after_seg += 1
+                            if after_seg < item_end and tokens[after_seg].text in (
+                                "(",
+                                "[",
+                                "{",
+                            ):
+                                after_seg = match_delim(tokens, after_seg)
+                            elif after_seg < item_end:
+                                after_seg += 1
+                        if after_seg < item_end:
+                            return True
+                elif name == "path":
+                    return True
+                elif name == "cfg_attr":
+                    if pos + 1 < item_end and tokens[pos + 1].text == "(":
+                        close = match_delim(tokens, pos + 1)
+                        if close > item_end:
+                            return True
+                        if _cfg_attr_emits_path(tokens, pos + 1, close):
+                            return True
+                        if close < item_end and _tokens_mention_path(
+                            tokens, close, item_end
+                        ):
+                            return True
+                    elif _tokens_mention_path(tokens, pos + 1, item_end):
+                        return True
+                else:
+                    after = pos + 1
+                    if after < item_end and tokens[after].text in ("(", "[", "{"):
+                        after = match_delim(tokens, after)
+                    elif after < item_end and tokens[after].text == "=":
+                        after += 1
+                        if after < item_end and tokens[after].text in ("(", "[", "{"):
+                            after = match_delim(tokens, after)
+                        elif after < item_end:
+                            after += 1
+                    if after < item_end and _tokens_mention_path(
+                        tokens, after, item_end
+                    ):
+                        return True
+        pos = item_end + 1
+    return False
+
+
+def _is_path_attribute(attr_tokens: list[Token]) -> bool:
+    if len(attr_tokens) < 4 or attr_tokens[0].text != "#":
+        return False
+    path_idx = 3 if attr_tokens[1].text == "!" else 2
+    if path_idx >= len(attr_tokens) - 1 or attr_tokens[path_idx - 1].text != "[":
+        return False
+    tok = attr_tokens[path_idx]
+    if tok.kind != "ident":
+        return False
+    if path_idx + 1 < len(attr_tokens) - 1 and attr_tokens[path_idx + 1].text == "::":
+        return False
+    name = _normalized_ident_text(tok.text)
+    if name == "path":
+        return True
+    if name == "cfg_attr":
+        return _cfg_attr_emits_path(attr_tokens, path_idx + 1, len(attr_tokens) - 1)
+    return False
+
+
+def _find_path_attributes(tokens: list[Token]) -> list[int]:
+    lines: list[int] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        if tokens[i].text == "#":
+            bracket_idx = i + 1
+            if bracket_idx < n and tokens[bracket_idx].text == "!":
+                bracket_idx += 1
+            if bracket_idx < n and tokens[bracket_idx].text == "[":
+                close = match_delim(tokens, bracket_idx)
+                if _is_path_attribute(tokens[i:close]):
+                    lines.append(tokens[i].line)
+                i = close
+                continue
+        i += 1
+    return lines
+
+
 def _layout_ancestor_symlink(
     root: Path, violations: list[dict]
 ) -> bool:
@@ -2193,6 +2382,14 @@ def scan_layout(root_arg: str, config: dict, enforce: bool) -> dict:
                     "include_macro",
                     rel,
                     f"include! macro invocation at line {line} is forbidden",
+                )
+            )
+        for line in _find_path_attributes(tokens_by_rel[rel]):
+            violations.append(
+                _layout_violation(
+                    "path_attribute",
+                    rel,
+                    f"#[path] attribute at line {line} is forbidden",
                 )
             )
     violations.sort(
