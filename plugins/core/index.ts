@@ -8812,10 +8812,17 @@ function beforeHandledKey(
   return `${namespace}\u0000${memoryId}\u0000${revision}`
 }
 
-/** Records the memories a before-handler lookup delivered for `path`. */
+/** Key of a path-level pair: the before handler delivered snippets for this
+ *  path (pointers only), so the after handler need not look it up again. */
+function beforeHandledPathKey(namespace: string, path: string): string {
+  return `${namespace}\u0000\u0001path\u0000${path}`
+}
+
+/** Records the memories a before-handler lookup delivered for `path`. An
+ *  entry without `memoryKey` pairs a pointer-only delivery by path. */
 function recordBeforeHandled(
   namespace: string,
-  entries: { memoryKey: string; path: string }[],
+  entries: { memoryKey?: string; path: string }[],
   session?: string,
   epoch = 0
 ): void {
@@ -8827,12 +8834,17 @@ function recordBeforeHandled(
   for (const entry of entries) {
     // `memoryKey` is `id:valid_from`: the id names the memory, the revision
     // the content version it was shown at.
-    const sep = entry.memoryKey.indexOf(':')
-    const key = beforeHandledKey(
-      namespace,
-      sep < 0 ? entry.memoryKey : entry.memoryKey.slice(0, sep),
-      sep < 0 ? '' : entry.memoryKey.slice(sep + 1)
-    )
+    let key: string
+    if (entry.memoryKey) {
+      const sep = entry.memoryKey.indexOf(':')
+      key = beforeHandledKey(
+        namespace,
+        sep < 0 ? entry.memoryKey : entry.memoryKey.slice(0, sep),
+        sep < 0 ? '' : entry.memoryKey.slice(sep + 1)
+      )
+    } else {
+      key = beforeHandledPathKey(namespace, entry.path)
+    }
     // Re-record at the newest position so the bound evicts the stalest.
     beforeHandledTouches.delete(key)
     beforeHandledTouches.set(key, {
@@ -11694,11 +11706,12 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     // pairs, but a record from another session or epoch never suppresses.
     recordBeforeHandled(
       config.namespace,
-      recalls.flatMap((r) =>
-        r.path
-          ? r.memoryIds.map((memoryKey) => ({ memoryKey, path: r.path }))
-          : []
-      ),
+      recalls.flatMap((r) => {
+        if (!r.path) return []
+        if (r.memoryIds.length === 0)
+          return r.snippets.length > 0 ? [{ path: r.path }] : []
+        return r.memoryIds.map((memoryKey) => ({ memoryKey, path: r.path }))
+      }),
       recallPairSession,
       currentSessionEpoch(recallPairSession)
     )

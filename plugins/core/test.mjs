@@ -3482,7 +3482,7 @@ describe('file touch through context_plan', () => {
 describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
   // A daemon that answers memories_for_file with the body the test gives for
   // each path and records the arguments it was called with.
-  async function fileRecallDaemon(bodies) {
+  async function fileRecallDaemon(bodies, { handlers, location } = {}) {
     const calls = []
     const server = http.createServer((req, res) => {
       let raw = ''
@@ -3532,6 +3532,7 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
     const url = `http://127.0.0.1:${server.address().port}/mcp`
     resetClientForTesting()
     await initialize({
+      ...(location ? { location } : {}),
       config: {
         namespace: 'whole-ns',
         endpoint: url,
@@ -3539,7 +3540,13 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
         strictMode: false,
         requestTimeoutMs: 2000
       },
-      tool: { hook: async () => {} },
+      tool: {
+        hook: handlers
+          ? async (name, cb) => {
+              handlers[name] = cb
+            }
+          : async () => {}
+      },
       hooks: {}
     })
     server.url = url
@@ -3593,6 +3600,69 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
     } finally {
       server.close()
       resetModuleState()
+    }
+  })
+
+  it('pointer-only execute.before pairs with execute.after without a second lookup', async () => {
+    const handlers = {}
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-pointer-pair-'))
+    mkdirSync(join(tmpDir, '.NeuroStrata'), { recursive: true })
+    const { server, calls } = await fileRecallDaemon(
+      {
+        'src/a.ts': {
+          memories: [],
+          not_shown: [{ ...pointer, path: 'src/a.ts' }]
+        }
+      },
+      {
+        handlers,
+        location: {
+          directory: tmpDir,
+          project: { root: tmpDir, canonical: tmpDir }
+        }
+      }
+    )
+    try {
+      const beforeOut = await handlers['execute.before']({
+        tool: 'read',
+        callID: 'call-pointer-only',
+        sessionID: 'ses-pointer-only',
+        input: { path: 'src/a.ts' }
+      })
+      assert.ok(
+        beforeOut.additionalContext.includes(
+          `[NeuroStrata rule mem-long] ${pointer.note}`
+        ),
+        beforeOut.additionalContext
+      )
+      assert.equal(
+        calls.filter((a) => (a.files ?? []).length > 0).length,
+        1,
+        'before handler looked the file up once'
+      )
+      const afterOut = await handlers['execute.after']({
+        name: 'read',
+        callID: 'call-pointer-only',
+        sessionID: 'ses-pointer-only',
+        args: { path: 'src/a.ts' },
+        status: 'completed',
+        result: { content: 'file text', output: 'file text' }
+      })
+      assert.equal(
+        calls.filter((a) => (a.files ?? []).length > 0).length,
+        1,
+        'after handler reused the before-handler lookup'
+      )
+      const output = String(afterOut?.result?.content ?? '')
+      assert.equal(
+        output.split(`[NeuroStrata rule mem-long] ${pointer.note}`).length - 1,
+        1,
+        `pointer delivered once: ${output}`
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 

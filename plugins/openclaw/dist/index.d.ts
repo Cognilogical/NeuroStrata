@@ -993,9 +993,10 @@ export declare const __giveBackTest: {
 };
 /** Key of one remembered memory: namespace, id and content revision. */
 declare function beforeHandledKey(namespace: string, memoryId: string, revision?: string): string;
-/** Records the memories a before-handler lookup delivered for `path`. */
+/** Records the memories a before-handler lookup delivered for `path`. An
+ *  entry without `memoryKey` pairs a pointer-only delivery by path. */
 declare function recordBeforeHandled(namespace: string, entries: {
-    memoryKey: string;
+    memoryKey?: string;
     path: string;
 }[], session?: string, epoch?: number): void;
 /** Consumes one fresh record for `path` that `session` and `epoch` may pair

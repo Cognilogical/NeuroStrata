@@ -3474,6 +3474,7 @@ async fn file_touch_plan(
                 .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
         });
     let mut epoch = None;
+    let mut forget_generation = None;
     if let Some(scope) = &scope {
         // One request, or several: give-backs that failed earlier are
         // resent together with the next call.
@@ -3515,6 +3516,7 @@ async fn file_touch_plan(
         // a scope either (F0386).
         if has_files || has_give_back {
             epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
+            forget_generation = Some(delivered.forget_generation(scope));
         }
     }
     // A pending touch holds its memories back from other touches; without a
@@ -3665,11 +3667,23 @@ async fn file_touch_plan(
         // from suppressing other calls until it is settled. pending and
         // recorded implies a non-blank request id, enforced above; the
         // invariant holds at this call site, not for every caller.
-        if delivered.record(scope, Some(epoch), request, pending, &sent) {
+        #[cfg(test)]
+        if let Some(hook) = crate::task::take_task_delivery_before_record_hook() {
+            hook();
+        }
+        if delivered.record_with_generation(
+            scope,
+            Some(epoch),
+            forget_generation,
+            request,
+            pending,
+            &sent,
+        ) {
             reply["already_delivered"] = serde_json::json!(already_delivered);
         } else {
-            // The context was cleared or compacted after the lookup: nothing
-            // in it is held, so render every row again and record nothing.
+            // The context was cleared or compacted after the lookup, or a
+            // wildcard recovery landed while it was in flight: nothing in it
+            // is held, so render every row again and record nothing.
             reply = file_touch_render(
                 &files,
                 &per_file,
@@ -8762,9 +8776,10 @@ async fn get_snapshot_reading_with_delivery(
     // show everything rather than name rows the new context never got.
     if !stale_epoch {
         if let Some(lease) = &reply_lease {
-            let recorded = delivered.record(
+            let recorded = delivered.record_with_generation(
                 &lease.scope,
                 Some(lease.epoch),
+                Some(lease.generation),
                 lease.request.as_deref(),
                 lease.pending,
                 &delivery_plan.keys,
@@ -37232,6 +37247,46 @@ mod context_plan_tests {
             !ledger.is_delivered(&touch_scope("s2"), &pending_key),
             "forget_all cleared the pending request too"
         );
+    }
+
+    /// Wildcard recovery invalidates a request already in flight: a touch
+    /// whose lookup finished after the wildcard must not re-record its keys,
+    /// or later touches would suppress memories the recovery released.
+    #[tokio::test]
+    async fn file_touch_in_flight_request_records_nothing_after_wildcard_recovery() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let hook_ledger = ledger.clone();
+        let _hook = crate::task::set_task_delivery_before_record_hook(move || {
+            hook_ledger.forget_all(&touch_scope("s1"));
+        });
+        let in_flight = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1"}),
+        )
+        .await;
+        assert_ids(&in_flight, "memories", &["rule:a"]);
+        let key = in_flight["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key")
+            .to_string();
+        assert!(
+            !ledger.is_delivered(&touch_scope("s1"), &key),
+            "the in-flight request records nothing after wildcard recovery"
+        );
+        assert!(
+            in_flight.get("already_delivered").is_none(),
+            "the reply renders without suppression: {in_flight}"
+        );
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
     }
 
     /// A pending touch without a request id could never be settled or given
