@@ -272,6 +272,22 @@ mod tests {
     }
 
     #[test]
+    fn f0181_multi_generation_plain_target_is_not_orphaned() {
+        // Two generation ids for same (namespace, path), pointer-less/ambiguous.
+        let known = KnownIds::new(["MyProj::1::src/lib.rs", "MyProj::2::src/lib.rs"]);
+        let class = classify_target(
+            &known,
+            "MyProj",
+            &serde_json::json!({}),
+            "MyProj::src/lib.rs",
+        );
+        assert!(
+            matches!(class, TargetClass::Declared(_) | TargetClass::Materialized),
+            "ambiguous multi-generation plain target must not be orphaned: {class:?}"
+        );
+    }
+
+    #[test]
     fn classify_target_materialized_when_exact() {
         let known = KnownIds::new(["NeuroStrata::src/lib.rs"]);
         assert_eq!(

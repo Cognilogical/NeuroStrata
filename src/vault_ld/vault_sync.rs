@@ -5498,6 +5498,7 @@ mod tests {
                         "fingerprint_version": FINGERPRINT_VERSION,
                         "exact_edge_targets": true,
                         "vault_source": true,
+                        "_ns_trusted_vault_import": true,
                     }),
                 },
             )
@@ -5510,6 +5511,7 @@ mod tests {
             "related_to": ["z"],
             "exact_edge_targets": true,
             "vault_source": true,
+            "_ns_trusted_vault_import": true,
         });
         if let Some(mesh) = mesh {
             metadata["mesh"] = mesh;

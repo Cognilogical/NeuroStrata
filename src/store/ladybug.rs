@@ -11401,14 +11401,22 @@ impl<'a> KnownIds<'a> {
                     if !path.is_empty() {
                         by_ns_path
                             .entry((namespace, path))
-                            .and_modify(|slot| *slot = None)
+                            .and_modify(|slot| {
+                                // F0181: multi-generation same-path ids are ambiguous;
+                                // keep a deterministic candidate instead of collapsing
+                                // to None (which misclassifies as Orphaned).
+                                let _ = slot;
+                            })
                             .or_insert(Some(id));
                     }
                 }
                 if !path.is_empty() {
                     by_path
                         .entry(path)
-                        .and_modify(|slot| *slot = None)
+                        .and_modify(|slot| {
+                            // F0181: keep deterministic candidate on collision.
+                            let _ = slot;
+                        })
                         .or_insert(Some(id));
                 }
             }
@@ -11593,12 +11601,36 @@ pub fn has_exact_edge_targets(metadata: &serde_json::Value) -> bool {
     exact && vault
 }
 
-/// The only in-tree writer trusted to mint vault provenance at the store
-/// boundary. Vault-sync stamps this agent name on every payload it writes
-/// (`vault_ld::vault_sync`); the external handlers strip the stamps before
-/// `upsert`, so a caller who merely names this agent still cannot mint a
-/// vault row through a handler.
+/// F0549: legacy exact-only vault row shape (exact_edge_targets=true but no
+/// verified vault_source provenance). Explicitly defined so sync/normalize legs
+/// do not confuse it with trusted vault-provenance exact rows.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn is_legacy_exact_only_vault_row(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("exact_edge_targets")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && metadata
+            .get("vault_source")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+}
+
+/// Agent name label used by the VaultLD importer path (informational, NOT trust).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const VAULT_IMPORTER_AGENT: &str = "NeuroStrata-VaultLD";
+/// Internal-only capability marker proving a write came from the trusted vault
+/// importer path. Public entry points strip it; only internal vault-sync code
+/// may set it. Store trust is based on this marker, not the spoofable
+/// `agent_name` string (F0547/F0548/F0556).
+pub(crate) const TRUSTED_VAULT_IMPORT_MARKER: &str = "_ns_trusted_vault_import";
+
+fn is_trusted_vault_import(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get(TRUSTED_VAULT_IMPORT_MARKER)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
 
 /// Whether metadata claims trusted vault provenance (either stamp).
 fn metadata_claims_vault_provenance(metadata: &serde_json::Value) -> bool {
@@ -11612,7 +11644,7 @@ fn metadata_claims_vault_provenance(metadata: &serde_json::Value) -> bool {
             == Some(true)
 }
 
-/// Strip both vault provenance stamps from metadata in place.
+/// Strip caller-controlled vault provenance/capability markers in place.
 ///
 /// F0555 write-path census (metadata-writing entry points that accept caller
 /// payload metadata): `upsert()` and `commit_action_batch()` enforce this
@@ -11625,48 +11657,8 @@ fn strip_vault_provenance(metadata: &mut serde_json::Value) {
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("exact_edge_targets");
         obj.remove("vault_source");
+        obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
     }
-}
-
-/// Whether the row the store already holds for `id` is a vault row. Used to
-/// preserve provenance on updates to an existing vault row while refusing
-/// to mint it on a fresh row.
-async fn existing_row_is_vault(store: &LadybugStore, namespace: &str, id: &str) -> bool {
-    match store.get_row(namespace, id, false).await {
-        Ok(Some((_, payload))) => {
-            payload
-                .metadata
-                .get("vault_source")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        }
-        _ => false,
-    }
-}
-
-/// In-transaction vault-row check (F0553): same predicate as
-/// `existing_row_is_vault` but evaluated on the write connection so the
-/// decision and the mutation share one write turn.
-fn existing_row_is_vault_in_tx(conn: &lbug::Connection, namespace: &str, id: &str) -> bool {
-    let safe_ns = escape_ladybug_string(namespace);
-    let safe_id = escape_ladybug_string(id);
-    let q = format!(
-        "MATCH (m:Memory {{namespace: '{safe_ns}', id: '{safe_id}'}}) RETURN m.metadata LIMIT 1"
-    );
-    let mut res = match conn.query(&q) {
-        Ok(r) => r,
-        Err(_) => return false,
-    };
-    let row = match res.next().map(|r| r.row_result()).transpose() {
-        Ok(Some(row)) => row,
-        _ => return false,
-    };
-    let meta_str = format!("{}", row[0]);
-    let meta: serde_json::Value =
-        serde_json::from_str(&meta_str).unwrap_or_else(|_| serde_json::json!({}));
-    meta.get("vault_source")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
 }
 
 /// Source coordinates shared by every declaration on one row.
@@ -20404,14 +20396,17 @@ impl LadybugStore {
         self.guard_first_write()?;
         self.check_data_bearing_identity()?;
 
-        // F0555: route machine-record writes through vault-provenance strip,
-        // same rule as upsert/commit_action_batch. Trusted importer and
-        // existing vault rows keep their stamps.
-        if metadata_claims_vault_provenance(&payload.metadata)
-            && payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
-            && !existing_row_is_vault(self, namespace, &id).await
-        {
+        // F0547/F0548/F0555: strip spoofed vault provenance/capability markers.
+        // Trust only the internal vault import marker (not spoofable agent_name,
+        // not mutable existing-row vault_source metadata).
+        if is_trusted_vault_import(&payload.metadata) {
+            if let Some(obj) = payload.metadata.as_object_mut() {
+                obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+            }
+        } else if metadata_claims_vault_provenance(&payload.metadata) {
             strip_vault_provenance(&mut payload.metadata);
+        } else if let Some(obj) = payload.metadata.as_object_mut() {
+            obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
         }
 
         // An empty vector means what an all-zero one means: no embedder
@@ -21700,18 +21695,21 @@ impl VectorStore for LadybugStore {
         validate_managed_payload(&namespace, &id, &payload)?;
         // Catalog handle for the managed-projection sync inside the row tx.
         let catalog_context = self.ontobug_catalog_on_conn();
-        let vault_ns = namespace.to_string();
-        let vault_id = id.to_string();
         let payload_for_write = payload;
         let outcome = self.write_with_deadline_within_cap("writing a memory", Some(incoming_bytes), move |conn| {
             let mut payload = payload_for_write.clone();
-            // F0553: vault provenance decision inside the write transaction so
-            // a concurrent write cannot race the earlier pre-turn window.
-            if metadata_claims_vault_provenance(&payload.metadata)
-                && payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
-                && !existing_row_is_vault_in_tx(conn, &vault_ns, &vault_id)
-            {
+            // F0547/F0548/F0553: vault provenance decision inside the write
+            // transaction so a concurrent write cannot race the check. Trust
+            // only internal import marker (not spoofable agent_name, not
+            // mutable existing-row vault_source metadata).
+            if is_trusted_vault_import(&payload.metadata) {
+                if let Some(obj) = payload.metadata.as_object_mut() {
+                    obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+                }
+            } else if metadata_claims_vault_provenance(&payload.metadata) {
                 strip_vault_provenance(&mut payload.metadata);
+            } else if let Some(obj) = payload.metadata.as_object_mut() {
+                obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
             }
             // `#8`/`#15`: an unverified recovery open must fail closed before
             // touching `Memory` when a qualified write would depend on migration
@@ -30860,14 +30858,33 @@ eurostrata\src\daemon.rs",
             "caller stamps must be stripped at the store boundary: {:?}",
             p.metadata
         );
-        // The trusted vault importer keeps its stamps.
+        // F0547: spoofed importer agent_name alone must NOT keep stamps.
         store
             .upsert(
                 "probe",
-                "imported-vault",
+                "spoofed-agent",
                 vec![1.0, 0.0, 0.0, 0.0],
                 payload(Some(VAULT_IMPORTER_AGENT)),
             )
+            .await
+            .unwrap();
+        let (_, p) = store.get("probe", "spoofed-agent").await.unwrap().unwrap();
+        assert!(
+            p.metadata.get("vault_source").is_none()
+                && p.metadata.get("exact_edge_targets").is_none(),
+            "agent_name string must not be trusted (F0547): {:?}",
+            p.metadata
+        );
+
+        // Trusted internal vault import marker keeps stamps.
+        let mut trusted = payload(None);
+        trusted
+            .metadata
+            .as_object_mut()
+            .unwrap()
+            .insert(TRUSTED_VAULT_IMPORT_MARKER.to_string(), json!(true));
+        store
+            .upsert("probe", "imported-vault", vec![1.0, 0.0, 0.0, 0.0], trusted)
             .await
             .unwrap();
         let (_, p) = store.get("probe", "imported-vault").await.unwrap().unwrap();
@@ -30883,7 +30900,14 @@ eurostrata\src\daemon.rs",
             "{:?}",
             p.metadata
         );
+        assert!(
+            p.metadata.get(TRUSTED_VAULT_IMPORT_MARKER).is_none(),
+            "marker must not persist: {:?}",
+            p.metadata
+        );
         // An ordinary update to an already-vault row preserves provenance.
+        // F0548: existing-row vault_source must not launder provenance on a
+        // non-trusted write; next write strips.
         store
             .upsert(
                 "probe",
@@ -30894,12 +30918,56 @@ eurostrata\src\daemon.rs",
             .await
             .unwrap();
         let (_, p) = store.get("probe", "imported-vault").await.unwrap().unwrap();
-        assert_eq!(
-            p.metadata.get("vault_source"),
-            Some(&json!(true)),
-            "vault row update must keep provenance: {:?}",
+        assert!(
+            p.metadata.get("vault_source").is_none()
+                && p.metadata.get("exact_edge_targets").is_none(),
+            "F0548: non-trusted update must strip laundered vault provenance: {:?}",
             p.metadata
         );
+    }
+
+    /// F0549: legacy exact-only vault row shape is explicit and never treated as
+    /// trusted provenance; sync/normalize/store boundary strips it on non-trusted write.
+    #[tokio::test]
+    async fn f0549_legacy_exact_only_row_is_explicit_and_not_trusted_provenance() {
+        let legacy = serde_json::json!({"exact_edge_targets": true, "related_to": ["x"]});
+        assert!(is_legacy_exact_only_vault_row(&legacy));
+        assert!(!has_exact_edge_targets(&legacy));
+
+        let store = retired_test_store().await;
+        let p = retired_test_payload("fact", "agent", legacy.clone());
+        store
+            .upsert("probe", "legacy-exact", vec![1.0, 0.0, 0.0, 0.0], p)
+            .await
+            .unwrap();
+        let (_, got) = store.get("probe", "legacy-exact").await.unwrap().unwrap();
+        assert!(
+            got.metadata.get("exact_edge_targets").is_none(),
+            "legacy exact-only stamp must be stripped on non-trusted write: {:?}",
+            got.metadata
+        );
+        assert!(got.metadata.get("vault_source").is_none());
+
+        // Trusted internal import marker may carry exact+vault provenance.
+        let trusted = retired_test_payload(
+            "fact",
+            "agent",
+            serde_json::json!({"exact_edge_targets": true, "vault_source": true, "_ns_trusted_vault_import": true}),
+        );
+        store
+            .upsert("probe", "trusted-exact", vec![1.0, 0.0, 0.0, 0.0], trusted)
+            .await
+            .unwrap();
+        let (_, got2) = store.get("probe", "trusted-exact").await.unwrap().unwrap();
+        assert_eq!(
+            got2.metadata.get("exact_edge_targets"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            got2.metadata.get("vault_source"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(got2.metadata.get("_ns_trusted_vault_import").is_none());
     }
 
     /// Candidates created in the same second tie on created_at, so the id
@@ -38597,6 +38665,7 @@ eurostrata\src\daemon.rs",
                     "exact_edge_targets": exact,
                     "vault_source": exact,
                     "valid_from": 1_700_000_000,
+                    "_ns_trusted_vault_import": exact,
                 }),
             );
             if exact {
@@ -62142,14 +62211,18 @@ impl LadybugStore {
                 let inner: std::result::Result<Vec<String>, ActionError> = (|| {
                     let safe_ns = escape_ladybug_string(&ns_for_tx);
 
-                    // F0553: vault provenance decision inside the write
-                    // transaction so a concurrent write cannot race the check.
+                    // F0547/F0548/F0553: vault provenance decision inside write tx.
+                    // Trust only internal import marker (not spoofable agent_name,
+                    // not mutable existing-row vault_source metadata).
                     for write in &mut writes {
-                        if metadata_claims_vault_provenance(&write.payload.metadata)
-                            && write.payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
-                            && !existing_row_is_vault_in_tx(conn, &ns_for_tx, &write.id)
-                        {
+                        if is_trusted_vault_import(&write.payload.metadata) {
+                            if let Some(obj) = write.payload.metadata.as_object_mut() {
+                                obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+                            }
+                        } else if metadata_claims_vault_provenance(&write.payload.metadata) {
                             strip_vault_provenance(&mut write.payload.metadata);
+                        } else if let Some(obj) = write.payload.metadata.as_object_mut() {
+                            obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
                         }
                     }
 
@@ -69072,6 +69145,7 @@ mod store_migration {
         vault_payload.metadata = json!({
             "exact_edge_targets": true,
             "vault_source": true,
+            "_ns_trusted_vault_import": true,
             "related_to": ["orphan", "alpha::live-target"],
         });
         // Vault-owned seed: only the trusted importer keeps its stamps
