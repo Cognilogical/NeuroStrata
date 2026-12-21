@@ -252,7 +252,8 @@ async function stopAll(under = root) {
 }
 
 const results = new Map()
-const mainDeadline = Date.now() + 30 * MINUTE
+const began = Date.now()
+const mainDeadline = began + 30 * MINUTE
 
 function report(name, result, seconds, why) {
   results.set(name, result)
@@ -1573,7 +1574,7 @@ await Promise.race([installing, sleep(1000)])
 await stopAll()
 const count = (r) => [...results.values()].filter((x) => x === r).length
 console.log(
-  `${count('PASS')} passed, ${count('FAIL')} failed, ${count('SKIP')} skipped`
+  `${count('PASS')} passed, ${count('FAIL')} failed, ${count('SKIP')} skipped in ${Math.round((Date.now() - began) / 1000)}s`
 )
 if (count('FAIL') > 0 || options.keep) console.log(`logs are in ${root}`)
 else fs.rmSync(root, { recursive: true, force: true })
