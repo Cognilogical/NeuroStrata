@@ -4350,6 +4350,7 @@ fn build_migration_expected_heads(
         row_state,
         now_ts,
     )?;
+    push_target_presence_heads(&mut expected_heads, edge_deltas, covered_row_ids);
     Ok(expected_heads)
 }
 
@@ -4380,6 +4381,30 @@ fn push_source_cas_heads(
         )?);
     }
     Ok(())
+}
+
+/// Append one transactional presence head per distinct `EnsurePresent` target
+/// not written by this batch, so a target deleted after plan time cannot let
+/// the batch retire the legacy row while silently skipping the edge.
+fn push_target_presence_heads(
+    expected_heads: &mut Vec<ExpectedHead>,
+    edge_deltas: &[EdgeDelta],
+    covered_row_ids: &[&str],
+) {
+    let mut seen_targets: BTreeSet<String> = BTreeSet::new();
+    for delta in edge_deltas {
+        if !matches!(delta.op, EdgeMutationOp::EnsurePresent) {
+            continue;
+        }
+        if covered_row_ids.contains(&delta.target.as_str()) {
+            continue;
+        }
+        if seen_targets.insert(delta.target.clone()) {
+            expected_heads.push(ExpectedHead::RowPresent {
+                row_id: delta.target.clone(),
+            });
+        }
+    }
 }
 
 fn edge_targets_exist(
@@ -5286,7 +5311,10 @@ mod migration_commit_hook {
 /// edges revalidates the touched source row's current fingerprint (including
 /// rows migrated or created earlier in the same run), not whether a graph edge
 /// still exists at commit time. EnsurePresent targets are also fail-closed at
-/// commit time when a planned target is no longer known to exist.
+/// commit time when a planned target is no longer known to exist: the plan-time
+/// row-state check is backed by a transactional `ExpectedHead::RowPresent` head
+/// inside the batch commit so a concurrent target deletion cannot retire the
+/// legacy row while silently skipping the edge.
 ///
 /// #746 F0618 contract (owner decision 2026-12-20): the public error surface
 /// stays `Result<LegacyTaxonomyMigrationReport, String>` (callers/daemon/server
@@ -6056,6 +6084,21 @@ mod tests {
             })
             .await
             .expect("rewrite stored row content");
+    }
+
+    async fn delete_raw_row(store: &LadybugStore, namespace: &str, id: &str) {
+        let query = format!(
+            "MATCH (m:Memory {{id: '{}', namespace: '{}'}}) DETACH DELETE m",
+            crate::store::ladybug::escape_ladybug_string(id),
+            crate::store::ladybug::escape_ladybug_string(namespace),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("delete raw row");
     }
 
     async fn rewrite_stored_row_metadata(
@@ -6834,6 +6877,95 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn migrate_legacy_ids_commit_rejects_target_deleted_after_plan() {
+        let _serial = MIGRATION_HOOK_TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store"));
+        let ns = "hook.target.deleted";
+        store.init(ns).await.expect("init");
+
+        let legacy = "concept-hook~2etarget~2edeleted--core-concept-v1";
+        let canonical = concept_row_id(ns, "core-concept", 1);
+        let target = "fact-target-row";
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            legacy,
+            "concept",
+            json!({
+                "concept": {
+                    "slug": "core-concept",
+                    "pref_label": "Seeded Label",
+                    "definition": "Seeded definition"
+                },
+                "concept_version": 1,
+                "valid_from": 0,
+                "governs": [target]
+            }),
+        )
+        .await;
+        seed_raw_taxonomy_row_with_metadata(&store, ns, target, "fact", json!({ "valid_from": 0 }))
+            .await;
+
+        let hook = migration_commit_hook::arm(ns, legacy);
+        let store_for_task = Arc::clone(&store);
+        let ns_owned = ns.to_string();
+        let task = tokio::spawn(async move {
+            migrate_legacy_taxonomy_row_ids(&store_for_task, &ns_owned, false).await
+        });
+        migration_commit_hook::wait_until_arrived();
+
+        // The target existed at plan time; delete it before the batch commits.
+        delete_raw_row(&store, ns, target).await;
+        drop(hook);
+
+        let report = task.await.expect("join").expect("migrate");
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.migrated, 0, "{:?}", report.details);
+        assert_eq!(report.conflicts, 1, "{:?}", report.details);
+        assert!(
+            report
+                .details
+                .iter()
+                .any(|d| d.contains(legacy) && d.contains("CAS/conflict")),
+            "deleted edge target must refuse the batch as a conflict: {:?}",
+            report.details
+        );
+        assert!(
+            store.get(ns, &canonical).await.unwrap().is_none(),
+            "conflicted batch must not create the canonical row"
+        );
+        let (_, legacy_after) = store.get(ns, legacy).await.unwrap().expect("legacy row");
+        assert!(legacy_after.metadata.get("superseded_by").is_none());
+        assert!(legacy_after.metadata.get("valid_to").is_none());
+        let edges = store.list_edges(ns).await.expect("edges");
+        assert!(
+            !edges
+                .iter()
+                .any(|(from, _, to, _)| from == &canonical && to == target),
+            "aborted batch must not add an edge to a missing target: {edges:?}"
+        );
+
+        // Positive control: restoring the target lets the rerun migrate and link.
+        seed_raw_taxonomy_row_with_metadata(&store, ns, target, "fact", json!({ "valid_from": 0 }))
+            .await;
+        let rerun = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("rerun");
+        assert_eq!(rerun.failed, 0, "{:?}", rerun.details);
+        assert_eq!(rerun.conflicts, 0, "{:?}", rerun.details);
+        assert_eq!(rerun.migrated, 1, "{:?}", rerun.details);
+        assert!(store.get(ns, &canonical).await.unwrap().is_some());
+        let edges = store.list_edges(ns).await.expect("edges");
+        assert!(
+            edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &canonical && rel == "GOVERNS" && to == target),
+            "rerun must create the governed edge: {edges:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn migrate_legacy_ids_cas_covers_canonical_source_created_earlier_in_run() {
         let _serial = MIGRATION_HOOK_TEST_LOCK.lock().await;
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -7342,9 +7474,6 @@ mod tests {
             occurrence: usize,
             ids: Vec<String>,
         },
-        ListEmpty {
-            occurrence: usize,
-        },
         ListEdgesErr {
             occurrence: usize,
             outer: &'static str,
@@ -7429,9 +7558,6 @@ mod tests {
                         outer,
                         inner,
                     } if *n == occurrence => return Err(fault_chain(outer, inner)),
-                    MigrationFaultRule::ListEmpty { occurrence: n } if *n == occurrence => {
-                        return Ok(Vec::new())
-                    }
                     _ => {}
                 }
             }
@@ -14237,9 +14363,7 @@ mod tests {
                 assert_eq!(report.failed, 0, "{:?}", report.details);
                 assert_eq!(
                     failure_detail_lines(&report),
-                    vec![format!(
-                        "conflict: list rows for metadata ref rewrite failed: outer-ref-rows-list: inner-ref-rows-list"
-                    )]
+                    vec!["conflict: list rows for metadata ref rewrite failed: outer-ref-rows-list: inner-ref-rows-list".to_string()]
                 );
                 assert_fault_stats(&faults, 1, 1, 1);
                 assert!(store.get(ns, &canon).await.unwrap().is_some());

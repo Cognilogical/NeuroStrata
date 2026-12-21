@@ -11276,6 +11276,30 @@ fn all_active_generations(conn: &Connection) -> std::collections::HashSet<(Strin
     pairs
 }
 
+/// Namespace prefix of a qualified id (`ns::path` / `ns::G::path`).
+fn known_id_namespace(id: &str) -> &str {
+    id.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
+        .map(|(namespace, _)| namespace)
+        .unwrap_or(id)
+}
+
+/// Deterministic candidate for several ids sharing one (namespace, path):
+/// prefer a generation-scoped id, then the lowest generation, then the
+/// lexicographically smallest id. Row-return order never decides the target.
+fn known_path_candidate<'a>(current: &'a str, candidate: &'a str) -> &'a str {
+    fn rank(id: &str) -> (u8, u64, &str) {
+        match crate::parser::ingest::split_scoped_id(id) {
+            Some((_, generation, _)) => (0, generation, id),
+            None => (1, u64::MAX, id),
+        }
+    }
+    if rank(candidate) < rank(current) {
+        candidate
+    } else {
+        current
+    }
+}
+
 /// The ids a namespace actually holds, indexed so a declaration can be resolved
 /// without scanning them.
 ///
@@ -11296,11 +11320,15 @@ pub struct KnownIds<'a> {
     /// `src/lib.rs` finds `NeuroStrata::src/lib.rs` without scanning. A path
     /// held by more than one namespace is recorded as ambiguous and resolves to
     /// neither: a GOVERNS edge into another project's file is worse than none.
+    /// A path held by several generations of one namespace keeps the
+    /// deterministic lowest-generation candidate (F0181) so a plain target is
+    /// classified as Declared rather than Orphaned.
     by_path: std::collections::HashMap<&'a str, Option<&'a str>>,
     /// Qualified ids indexed by (namespace, logical path), so `ns::path` (a
     /// rule target stored without a generation) resolves only to a node of
-    /// that namespace. A path held by two nodes of one namespace (two
-    /// generations) is ambiguous and resolves to neither.
+    /// that namespace. Several generations of one namespace keep the
+    /// deterministic lowest-generation candidate (F0181); a namespace never
+    /// resolves to another namespace's path.
     by_ns_path: std::collections::HashMap<(&'a str, &'a str), Option<&'a str>>,
     /// The generation scope the caller asked for. One scope enum built through
     /// [`KnownIds::for_scope`], so consumers share construction while stating
@@ -11453,25 +11481,44 @@ impl<'a> KnownIds<'a> {
                     id.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
                 {
                     if !path.is_empty() {
-                        by_ns_path
-                            .entry((namespace, path))
-                            .and_modify(|slot| {
-                                // F0181: multi-generation same-path ids are ambiguous;
-                                // keep a deterministic candidate instead of collapsing
-                                // to None (which misclassifies as Orphaned).
-                                let _ = slot;
-                            })
-                            .or_insert(Some(id));
+                        match by_ns_path.entry((namespace, path)) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(Some(id));
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                // F0181: several generations of one namespace keep
+                                // a deterministic candidate (lowest generation,
+                                // then smallest id) instead of collapsing to None
+                                // (which misclassifies as Orphaned) or depending on
+                                // row-return order.
+                                if let Some(existing) = *slot.get() {
+                                    slot.insert(Some(known_path_candidate(existing, id)));
+                                }
+                            }
+                        }
                     }
                 }
                 if !path.is_empty() {
-                    by_path
-                        .entry(path)
-                        .and_modify(|slot| {
-                            // F0181: keep deterministic candidate on collision.
-                            let _ = slot;
-                        })
-                        .or_insert(Some(id));
+                    match by_path.entry(path) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(Some(id));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut slot) => {
+                            if let Some(existing) = *slot.get() {
+                                if known_id_namespace(existing) == known_id_namespace(id) {
+                                    // F0181: same-namespace generations keep a
+                                    // deterministic candidate; row order from the
+                                    // store never decides the worktree.
+                                    slot.insert(Some(known_path_candidate(existing, id)));
+                                } else {
+                                    // A path held by two namespaces stays
+                                    // ambiguous: a GOVERNS edge into another
+                                    // project's file is worse than none.
+                                    slot.insert(None);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -11704,10 +11751,12 @@ fn metadata_claims_vault_provenance(metadata: &serde_json::Value) -> bool {
 /// Strip caller-controlled vault provenance/capability markers in place.
 ///
 /// F0555 write-path census (metadata-writing entry points that accept caller
-/// payload metadata): `upsert()` and `commit_action_batch()` enforce this
-/// inside the write transaction (F0553); `write_machine_record()` (append/put)
-/// enforces it before its write turn. `increment_metadata_counter()` mutates a
-/// single counter key and does not accept caller vault provenance stamps.
+/// payload metadata): `upsert()` honors only the trusted importer marker inside
+/// the write transaction (F0553); `commit_action_batch()` unconditionally strips
+/// all vault provenance and the marker because no kinetic action batch is a
+/// trusted vault importer path; `write_machine_record()` (append/put) enforces
+/// it before its write turn. `increment_metadata_counter()` mutates a single
+/// counter key and does not accept caller vault provenance stamps.
 /// Relocate/migration rewrites preserve existing row metadata rather than
 /// minting new caller-supplied vault stamps.
 fn strip_vault_provenance(metadata: &mut serde_json::Value) {
@@ -38914,6 +38963,40 @@ eurostrata\src\daemon.rs",
         assert_eq!(two_ns.resolve("b::x.rs").as_deref(), Some("b::1::x.rs"));
         let two_gens = KnownIds::new(["a::1::x.rs", "a::2::x.rs", "b::1::x.rs"]);
         assert_eq!(two_gens.resolve("a::x.rs").as_deref(), Some("a::1::x.rs"));
+
+        // The deterministic candidate is independent of row-return order: the
+        // lowest generation wins however the store lists the rows.
+        let reversed = KnownIds::new(["ns::5::src/hello.rs", "ns::4::src/hello.rs"]);
+        assert_eq!(
+            reversed.resolve("ns::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        assert_eq!(
+            reversed.resolve("src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        // Cross-namespace ambiguity stays ambiguous in either order.
+        let cross_a = KnownIds::new(["ProjectA::src/main.rs", "ProjectB::src/main.rs"]);
+        let cross_b = KnownIds::new(["ProjectB::src/main.rs", "ProjectA::src/main.rs"]);
+        assert_eq!(cross_a.resolve("src/main.rs"), None);
+        assert_eq!(cross_b.resolve("src/main.rs"), None);
+        // Two generations of one namespace plus a foreign holder stays
+        // ambiguous for the bare path, while the namespace-scoped target still
+        // resolves deterministically to its lowest generation.
+        let mixed = KnownIds::new([
+            "ProjectA::5::src/main.rs",
+            "ProjectA::4::src/main.rs",
+            "ProjectB::4::src/main.rs",
+        ]);
+        assert_eq!(mixed.resolve("src/main.rs"), None);
+        assert_eq!(
+            mixed.resolve("ProjectA::src/main.rs").as_deref(),
+            Some("ProjectA::4::src/main.rs")
+        );
+        assert_eq!(
+            mixed.resolve("ProjectB::src/main.rs").as_deref(),
+            Some("ProjectB::4::src/main.rs")
+        );
     }
 
     /// A pinned set drops superseded generation rows; the settled form also
@@ -62301,6 +62384,16 @@ impl LadybugStore {
                         is_write: false,
                     });
                 }
+                ExpectedHead::RowPresent { row_id } => {
+                    crate::domain::validate_id_for_read(row_id)
+                        .map_err(|e| ActionError::Storage(e.to_string()))?;
+                    id_pairs.push(ActionIdPair {
+                        raw: row_id.clone(),
+                        canonical: crate::domain::canonicalize_id_for_namespace(row_id, namespace)
+                            .map_err(|e| ActionError::Storage(e.to_string()))?,
+                        is_write: false,
+                    });
+                }
                 ExpectedHead::EdgeState { source, target, .. } => {
                     for endpoint in [source, target] {
                         crate::domain::validate_id_for_read(endpoint)
@@ -62461,19 +62554,14 @@ impl LadybugStore {
                 let inner: std::result::Result<Vec<String>, ActionError> = (|| {
                     let safe_ns = escape_ladybug_string(&ns_for_tx);
 
-                    // F0547/F0548/F0553: vault provenance decision inside write tx.
-                    // Trust only internal import marker (not spoofable agent_name,
-                    // not mutable existing-row vault_source metadata).
+                    // F0547/F0548/F0553/P1: no kinetic action batch is a trusted
+                    // vault importer path. Every write strips vault provenance and
+                    // the capability marker unconditionally so action metadata
+                    // templates (or any other staged write) cannot mint
+                    // vault_source/exact_edge_targets or carry the marker into
+                    // provenance-dependent resolution and AC4 classification.
                     for write in &mut writes {
-                        if is_trusted_vault_import(&write.payload.metadata) {
-                            if let Some(obj) = write.payload.metadata.as_object_mut() {
-                                obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
-                            }
-                        } else if metadata_claims_vault_provenance(&write.payload.metadata) {
-                            strip_vault_provenance(&mut write.payload.metadata);
-                        } else if let Some(obj) = write.payload.metadata.as_object_mut() {
-                            obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
-                        }
+                        strip_vault_provenance(&mut write.payload.metadata);
                     }
 
                     let owner_of = |conn: &Connection,
@@ -62573,6 +62661,7 @@ impl LadybugStore {
                         match head {
                             ExpectedHead::ActiveRow { row_id, .. }
                             | ExpectedHead::AbsentOrInactive { row_id }
+                            | ExpectedHead::RowPresent { row_id }
                             | ExpectedHead::RowFingerprint { row_id, .. } => {
                                 if let Some(effective) = resolved.get(row_id) {
                                     *row_id = effective.clone();
@@ -62811,6 +62900,27 @@ impl LadybugStore {
                                             superseded_by: row_id.clone(),
                                         });
                                     }
+                                }
+                            }
+                            ExpectedHead::RowPresent { row_id } => {
+                                let safe_id = escape_ladybug_string(row_id);
+                                let q = format!(
+                                    "MATCH (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}'}}) RETURN m.id LIMIT 1"
+                                );
+                                let mut res = conn
+                                    .query(&q)
+                                    .map_err(|e| ActionError::Storage(e.to_string()))?;
+                                let present = res
+                                    .next()
+                                    .map(|r| r.row_result())
+                                    .transpose()
+                                    .map_err(|e| ActionError::Storage(e.to_string()))?
+                                    .is_some();
+                                if !present {
+                                    return Err(ActionError::ConflictWithNewerVersion {
+                                        receipt_id: row_id.clone(),
+                                        superseded_by: "missing".to_string(),
+                                    });
                                 }
                             }
                             ExpectedHead::RowFingerprint { row_id, expected_fingerprint } => {
