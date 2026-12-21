@@ -6055,6 +6055,19 @@ pub(crate) async fn embed_dedup_and_upsert(
                         ) {
                             continue;
                         }
+                        // Merging extracted_from rewrites the existing row. A
+                        // caller who may read but not write an access-listed
+                        // row must not mutate it implicitly; skip it so the
+                        // add writes a fresh row instead.
+                        if crate::rebac::has_access_list(&ec.payload.metadata)
+                            && !crate::rebac::can_write_memory(
+                                principal,
+                                &ec.payload.user_id,
+                                &ec.payload.metadata,
+                            )
+                        {
+                            continue;
+                        }
                         linked_existing_id = Some(ec.id.clone());
                         decision = DedupDecision::LinkedExisting;
                         // Update existing candidate's metadata idempotently:
@@ -24783,6 +24796,111 @@ mod tests {
                 .count(),
             2,
             "the hidden row stays and the extracted lesson is written fresh"
+        );
+    }
+
+    /// A viewer may read a restricted row but may not rewrite it in place: an
+    /// extracted_from add writes a fresh row instead. An editor merges into the
+    /// restricted row as before.
+    #[tokio::test]
+    async fn add_memory_extracted_from_writes_a_fresh_row_for_a_viewer_of_a_restricted_row() {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let restricted = seed_rule(
+            &store,
+            "probe",
+            "the lesson",
+            serde_json::json!({
+                "visible_to": ["viewer-user", { "principal": "editor-user", "role": "editor" }]
+            }),
+        )
+        .await;
+        let reply = with_authenticated_principal_for_test(
+            "viewer-user",
+            handle_add_memory(
+                serde_json::json!({
+                    "content": "the lesson",
+                    "namespace": "probe",
+                    "memory_type": "rule",
+                    "metadata": { "extracted_from": ["task-1"] },
+                }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                None,
+                quiet_bus(),
+            ),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{reply}");
+        let (_, kept) = store.get("probe", &restricted).await.unwrap().unwrap();
+        assert!(
+            kept.metadata.get("extracted_from").is_none(),
+            "the restricted row must not be merged into: {:?}",
+            kept.metadata
+        );
+        let rows = store.list("probe", None, None).await.unwrap();
+        let lesson_rows: Vec<_> = rows
+            .iter()
+            .filter(|m| m.payload.content == "the lesson")
+            .collect();
+        assert_eq!(lesson_rows.len(), 2, "the lesson is written fresh");
+        let fresh = lesson_rows
+            .iter()
+            .find(|m| m.id != restricted)
+            .expect("fresh row");
+        assert_eq!(
+            fresh.payload.metadata["extracted_from"],
+            serde_json::json!(["task-1"])
+        );
+
+        // An editor merges into the restricted row in place.
+        let editable = seed_rule(
+            &store,
+            "probe",
+            "the editable lesson",
+            serde_json::json!({
+                "visible_to": [{ "principal": "editor-user", "role": "editor" }]
+            }),
+        )
+        .await;
+        let editor_reply = with_authenticated_principal_for_test(
+            "editor-user",
+            handle_add_memory(
+                serde_json::json!({
+                    "content": "the editable lesson",
+                    "namespace": "probe",
+                    "memory_type": "rule",
+                    "metadata": { "extracted_from": ["task-2"] },
+                }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                None,
+                quiet_bus(),
+            ),
+        )
+        .await;
+        assert!(
+            editor_reply.contains(&editable) && editor_reply.contains("Reused existing memory"),
+            "{editor_reply}"
+        );
+        let (_, editable_kept) = store.get("probe", &editable).await.unwrap().unwrap();
+        assert_eq!(
+            editable_kept.metadata["extracted_from"],
+            serde_json::json!(["task-2"])
+        );
+        assert_eq!(
+            store
+                .list("probe", None, None)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|m| m.payload.content == "the editable lesson")
+                .count(),
+            1,
+            "the editor merges into the existing row rather than writing a fresh one"
         );
     }
 

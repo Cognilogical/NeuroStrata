@@ -11274,6 +11274,11 @@ pub async fn handle_task_complete(
                         // Linking is a read-then-modify: a caller who cannot
                         // read the row gets the same answer a missing row does,
                         // before any provenance or retirement check can leak it.
+                        // Linking is the read-scoped operation #839 permits a
+                        // viewer, but an access-listed row is only writable by
+                        // a principal the list admits. A viewer link therefore
+                        // writes a fresh row carrying the same content and ACL
+                        // instead of mutating the restricted row in place.
                         if !crate::rebac::can_read_memory(
                             &principal,
                             &payload.user_id,
@@ -11373,52 +11378,93 @@ pub async fn handle_task_complete(
             if !arr.iter().any(|v| v.as_str() == Some(id.as_str())) {
                 arr.push(json!(id.as_str()));
             }
-            payload
-                .metadata
-                .as_object_mut()
-                .expect("object checked above")
-                .insert("extracted_from".to_string(), Value::Array(arr));
-            // The store CAS reproduces this same extraction rule (task clock
-            // first, then the root stamp, integer or RFC3339), shared through
-            // `extract_row_updated_at_epoch`: a linked non-task row has no
-            // `metadata.task.updated_at`, so its root RFC3339 `updated_at` is
-            // parsed to epoch seconds rather than dropped to None (which would
-            // silently disable the concurrency check). A malformed stamp stays
-            // None, falling back to the fingerprint below, not garbage.
-            let expected_updated =
-                crate::store::ladybug::extract_row_updated_at_epoch(&payload.metadata);
-            if let Some(expected_updated) = expected_updated {
-                expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
-                    row_id: effective_link_id.clone(),
-                    twin_id: None,
-                    expected_twin_version: None,
-                    expected_task_status: None,
-                    expected_updated_at: Some(expected_updated),
+            // Linking is read-scoped (#839), but an access-listed row is only
+            // writable by a principal its list admits. A viewer who may read
+            // but not write the row must not mutate it in place: write a fresh
+            // row instead, carrying the same content and access list plus the
+            // extraction link. Legacy rows without an access list stay in place.
+            let viewer_only = crate::rebac::has_access_list(&payload.metadata)
+                && !crate::rebac::can_write_memory(&principal, &payload.user_id, &payload.metadata);
+            if viewer_only {
+                let fresh_id = uuid::Uuid::new_v4().to_string();
+                let mut fresh = payload;
+                fresh
+                    .metadata
+                    .as_object_mut()
+                    .expect("object checked above")
+                    .insert("extracted_from".to_string(), Value::Array(arr));
+                fresh
+                    .metadata
+                    .as_object_mut()
+                    .expect("object checked above")
+                    .insert(
+                        "linked_memory_id".to_string(),
+                        json!(effective_link_id.as_str()),
+                    );
+                expected_heads.push(crate::rdf::action::ExpectedHead::AbsentOrInactive {
+                    row_id: fresh_id.clone(),
                 });
+                batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                    id: fresh_id.clone(),
+                    vector: existing_vector,
+                    payload: fresh,
+                });
+                batch_edges.push(crate::rdf::action::EdgeDelta {
+                    source: fresh_id,
+                    relation: "EXTRACTED_FROM".to_string(),
+                    target: id.clone(),
+                    existed_before: false,
+                    op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+                });
+                edge = true;
             } else {
-                // No usable timestamp: fall back to content/metadata fingerprint
-                // so any concurrent modification is caught by CAS.
-                expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
-                    row_id: effective_link_id.clone(),
-                    expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
-                        Some(&original_linked_payload),
-                        0,
-                    ),
+                payload
+                    .metadata
+                    .as_object_mut()
+                    .expect("object checked above")
+                    .insert("extracted_from".to_string(), Value::Array(arr));
+                // The store CAS reproduces this same extraction rule (task clock
+                // first, then the root stamp, integer or RFC3339), shared through
+                // `extract_row_updated_at_epoch`: a linked non-task row has no
+                // `metadata.task.updated_at`, so its root RFC3339 `updated_at` is
+                // parsed to epoch seconds rather than dropped to None (which would
+                // silently disable the concurrency check). A malformed stamp stays
+                // None, falling back to the fingerprint below, not garbage.
+                let expected_updated =
+                    crate::store::ladybug::extract_row_updated_at_epoch(&payload.metadata);
+                if let Some(expected_updated) = expected_updated {
+                    expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                        row_id: effective_link_id.clone(),
+                        twin_id: None,
+                        expected_twin_version: None,
+                        expected_task_status: None,
+                        expected_updated_at: Some(expected_updated),
+                    });
+                } else {
+                    // No usable timestamp: fall back to content/metadata fingerprint
+                    // so any concurrent modification is caught by CAS.
+                    expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
+                        row_id: effective_link_id.clone(),
+                        expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
+                            Some(&original_linked_payload),
+                            0,
+                        ),
+                    });
+                }
+                batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                    id: effective_link_id.clone(),
+                    vector: existing_vector,
+                    payload,
                 });
+                batch_edges.push(crate::rdf::action::EdgeDelta {
+                    source: effective_link_id.clone(),
+                    relation: "EXTRACTED_FROM".to_string(),
+                    target: id.clone(),
+                    existed_before: false,
+                    op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+                });
+                edge = true;
             }
-            batch_writes.push(crate::rdf::action::StagedMemoryWrite {
-                id: effective_link_id.clone(),
-                vector: existing_vector,
-                payload,
-            });
-            batch_edges.push(crate::rdf::action::EdgeDelta {
-                source: effective_link_id.clone(),
-                relation: "EXTRACTED_FROM".to_string(),
-                target: id.clone(),
-                existed_before: false,
-                op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
-            });
-            edge = true;
         }
     }
 
@@ -11602,6 +11648,18 @@ pub async fn handle_task_complete(
                     ) {
                         continue;
                     }
+                    // Reusing an exact-content row rewrites its lineage. A
+                    // caller who may read but not write an access-listed row
+                    // must not mutate it: skip it so a fresh lesson is written.
+                    if crate::rebac::has_access_list(&ec.payload.metadata)
+                        && !crate::rebac::can_write_memory(
+                            &principal,
+                            &ec.payload.user_id,
+                            &ec.payload.metadata,
+                        )
+                    {
+                        continue;
+                    }
                     // Reuse only a candidate whose canonical identity matches;
                     // a same-text row of a different type/location is not the
                     // requested lesson, so it is skipped (the lesson is written
@@ -11747,12 +11805,32 @@ pub async fn handle_task_complete(
                                     payload: c.payload.clone(),
                                     evidence: None,
                                 })
+                                .filter(|c| {
+                                    crate::rebac::can_read_memory(
+                                        &principal,
+                                        &c.payload.user_id,
+                                        &c.payload.metadata,
+                                    ) && (!crate::rebac::has_access_list(&c.payload.metadata)
+                                        || crate::rebac::can_write_memory(
+                                            &principal,
+                                            &c.payload.user_id,
+                                            &c.payload.metadata,
+                                        ))
+                                })
                                 .collect();
-                            if let Some(duplicates) =
-                                checker.check_duplicates(&payload, &search_results).await
-                            {
-                                if let Some(dup) = duplicates.first() {
-                                    semantic_existing = Some(dup.existing_memory_id.clone());
+                            if !search_results.is_empty() {
+                                if let Some(duplicates) =
+                                    checker.check_duplicates(&payload, &search_results).await
+                                {
+                                    if let Some(dup) = duplicates.first() {
+                                        if search_results
+                                            .iter()
+                                            .any(|c| c.id == dup.existing_memory_id)
+                                        {
+                                            semantic_existing =
+                                                Some(dup.existing_memory_id.clone());
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -34187,6 +34265,202 @@ exit 0
                 .count(),
             2,
             "the hidden row stays and the lesson is written fresh"
+        );
+    }
+
+    /// A viewer may link a restricted row but may not rewrite it in place: the
+    /// link writes a fresh row carrying the same content and access list and
+    /// leaves the restricted row untouched. An editor writes the link onto the
+    /// restricted row itself.
+    #[tokio::test]
+    async fn path_2_link_memory_id_writes_a_fresh_row_for_a_viewer_of_a_restricted_row() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let restricted = put_decision(
+            &store,
+            "fact",
+            "the restricted lesson",
+            json!({ "visible_to": ["viewer-user", { "principal": "editor-user", "role": "editor" }] }),
+        )
+        .await;
+
+        let reply = crate::server::with_authenticated_principal(
+            "viewer-user",
+            handle_task_complete(
+                json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                        "link_memory_id": restricted }),
+                Arc::new(FailEmbedder),
+                store.clone(),
+                None,
+                quiet_bus(),
+            ),
+        )
+        .await
+        .expect("a viewer link succeeds");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["task"]["status"], json!("done"));
+        let extracted = parsed["extracted_memory_ids"].as_array().unwrap();
+        assert_eq!(extracted.len(), 1, "{parsed}");
+        let fresh_id = extracted[0].as_str().unwrap();
+        assert_ne!(
+            fresh_id, restricted,
+            "the restricted row must not be rewritten in place"
+        );
+
+        let (_, kept) = store.get("MyProj", &restricted).await.unwrap().unwrap();
+        assert!(
+            kept.metadata.get("extracted_from").is_none(),
+            "the restricted row stays untouched: {:?}",
+            kept.metadata
+        );
+        let (_, fresh) = store.get("MyProj", fresh_id).await.unwrap().unwrap();
+        assert_eq!(fresh.content, "the restricted lesson");
+        assert_eq!(fresh.metadata["extracted_from"], json!([id.as_str()]));
+        assert_eq!(
+            fresh.metadata["linked_memory_id"],
+            json!(restricted.as_str())
+        );
+        assert_eq!(
+            fresh.metadata["visible_to"],
+            json!(["viewer-user", { "principal": "editor-user", "role": "editor" }]),
+            "the fresh row keeps the access list"
+        );
+
+        // An editor holds write permission, so linking rewrites the restricted
+        // row itself as before.
+        let editor_restricted = put_decision(
+            &store,
+            "fact",
+            "the editable lesson",
+            json!({ "visible_to": [{ "principal": "editor-user", "role": "editor" }] }),
+        )
+        .await;
+        let editor_task = create_task(&store, "MyProj", "editor work", 2).await;
+        claim(&store, &editor_task).await;
+        let editor_reply = crate::server::with_authenticated_principal(
+            "editor-user",
+            handle_task_complete(
+                json!({ "namespace": "MyProj", "id": editor_task, "session_id": "ses_a",
+                        "link_memory_id": editor_restricted }),
+                Arc::new(FailEmbedder),
+                store.clone(),
+                None,
+                quiet_bus(),
+            ),
+        )
+        .await
+        .expect("an editor link succeeds");
+        let editor_parsed: Value = serde_json::from_str(&editor_reply).expect("json reply");
+        assert_eq!(
+            editor_parsed["extracted_memory_ids"],
+            json!([editor_restricted.as_str()])
+        );
+        let (_, editor_kept) = store
+            .get("MyProj", &editor_restricted)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            editor_kept.metadata["extracted_from"],
+            json!([editor_task.as_str()])
+        );
+        assert!(editor_kept.metadata.get("linked_memory_id").is_none());
+    }
+
+    /// A viewer whose inline lesson matches a restricted row exactly gets a
+    /// fresh lesson row instead of mutating the restricted one.
+    #[tokio::test]
+    async fn completing_with_content_matching_a_restricted_row_for_a_viewer_writes_a_fresh_lesson()
+    {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let restricted = put_decision(
+            &store,
+            "fact",
+            "the lesson of this work",
+            json!({ "visible_to": ["viewer-user"] }),
+        )
+        .await;
+
+        let parsed = crate::server::with_authenticated_principal(
+            "viewer-user",
+            complete_with_lesson(&store, &id),
+        )
+        .await;
+        let extracted = parsed["extracted_memory_ids"].as_array().unwrap();
+        assert_eq!(extracted.len(), 1, "{parsed}");
+        assert_ne!(
+            extracted[0].as_str(),
+            Some(restricted.as_str()),
+            "the restricted row must not be reused"
+        );
+        let (_, kept) = store.get("MyProj", &restricted).await.unwrap().unwrap();
+        assert!(
+            kept.metadata.get("extracted_from").is_none(),
+            "the restricted row stays untouched: {:?}",
+            kept.metadata
+        );
+        let facts = store.list("MyProj", None, Some("fact")).await.unwrap();
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|m| m.payload.content == "the lesson of this work")
+                .count(),
+            2,
+            "the restricted row stays and the lesson is written fresh"
+        );
+    }
+
+    /// A viewer's inline lesson that a semantic checker calls a duplicate of a
+    /// restricted row still writes fresh: the restricted row is not mutated.
+    #[tokio::test]
+    async fn semantic_dedup_does_not_reuse_a_restricted_row_for_a_viewer() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let restricted = put_decision(
+            &store,
+            "fact",
+            "the original semantic lesson",
+            json!({ "visible_to": ["viewer-user"] }),
+        )
+        .await;
+        let checker = Arc::new(crate::judgment::DeduplicationChecker::new_with_provider(
+            crate::config::DeduplicationConfig::default(),
+            Arc::new(AlwaysDuplicateProvider),
+        ));
+        let reply = crate::server::with_authenticated_principal(
+            "viewer-user",
+            handle_task_complete(
+                json!({
+                    "namespace": "MyProj",
+                    "id": id,
+                    "session_id": "ses_a",
+                    "memory": { "content": "a paraphrased lesson" }
+                }),
+                emb(),
+                store.clone(),
+                Some(checker),
+                quiet_bus(),
+            ),
+        )
+        .await
+        .expect("a viewer's semantic duplicate writes fresh");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let extracted = parsed["extracted_memory_ids"].as_array().unwrap();
+        assert_eq!(extracted.len(), 1, "{parsed}");
+        assert_ne!(
+            extracted[0].as_str(),
+            Some(restricted.as_str()),
+            "the restricted row must not be reused"
+        );
+        let (_, kept) = store.get("MyProj", &restricted).await.unwrap().unwrap();
+        assert!(
+            kept.metadata.get("extracted_from").is_none(),
+            "the restricted row stays untouched: {:?}",
+            kept.metadata
         );
     }
 
