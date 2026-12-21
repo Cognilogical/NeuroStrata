@@ -124,17 +124,29 @@ const INSTANCE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_milli
 
 /// Take the outbox instance lock, waiting at most [`INSTANCE_LOCK_TIMEOUT`].
 fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
+    lock_instance_until(lock, std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT)
+}
+
+/// The instance lock still held when `deadline` passes.
+fn instance_lock_timeout() -> EventOutboxError {
+    EventOutboxError::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("outbox advisory lock: still held after {INSTANCE_LOCK_TIMEOUT:?}"),
+    ))
+}
+
+/// Take the outbox instance lock, waiting until `deadline` at most.
+fn lock_instance_until(
+    lock: &std::fs::File,
+    deadline: std::time::Instant,
+) -> Result<(), EventOutboxError> {
     use fs2::FileExt;
-    let deadline = std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT;
     loop {
         match lock.try_lock_exclusive() {
             Ok(()) => return Ok(()),
             Err(e) if crate::util::is_lock_contention(&e) => {
                 if std::time::Instant::now() >= deadline {
-                    return Err(EventOutboxError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!("outbox advisory lock: still held after {INSTANCE_LOCK_TIMEOUT:?}"),
-                    )));
+                    return Err(instance_lock_timeout());
                 }
                 std::thread::sleep(INSTANCE_LOCK_RETRY);
             }
@@ -574,6 +586,11 @@ pub struct EventOutbox {
     /// it.
     max_pending: usize,
     inner: Mutex<Inner>,
+    /// Serializes this handle's own threads before they take
+    /// `instance_lock`. On Linux a flock belongs to the open file
+    /// description, so two threads on one handle would share it and the
+    /// first one's unlock would leave the second unprotected.
+    op_lock: Mutex<()>,
     /// Process-wide advisory lock. Dropped with the outbox, which releases
     /// the lock and lets a later handle take over (#8).
     instance_lock: std::fs::File,
@@ -832,6 +849,7 @@ impl EventOutbox {
                 opaque_lines,
                 opaque_markers,
             }),
+            op_lock: Mutex::new(()),
             instance_lock,
         };
         let skipped = outbox.corrupt_entries_skipped();
@@ -871,14 +889,32 @@ impl EventOutbox {
         }
     }
 
-    /// Serialise one cross-handle / cross-process critical section. The lock
+    /// Serialise one critical section across threads, handles and
+    /// processes. The lock
     /// is per operation, never per instance: a restart can open a second
     /// handle while the previous bus's dispatcher is still alive.
     fn with_instance_lock<T>(
         &self,
         f: impl FnOnce() -> Result<T, EventOutboxError>,
     ) -> Result<T, EventOutboxError> {
-        lock_instance(&self.instance_lock)?;
+        // One deadline covers both waits, so a caller still fails after
+        // INSTANCE_LOCK_TIMEOUT instead of hanging behind a wedged thread.
+        let deadline = std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT;
+        let _serial = loop {
+            match self.op_lock.try_lock() {
+                Ok(guard) => break guard,
+                // A thread that panicked inside left nothing half-done
+                // behind this unit mutex.
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(instance_lock_timeout());
+                    }
+                    std::thread::sleep(INSTANCE_LOCK_RETRY);
+                }
+            }
+        };
+        lock_instance_until(&self.instance_lock, deadline)?;
         let _unlock = InstanceLockGuard(&self.instance_lock);
         f()
     }
