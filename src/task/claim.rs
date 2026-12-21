@@ -734,6 +734,71 @@ pub fn claim_holder<'a>(claim: Option<&'a Claim>, row_holder: &'a str) -> &'a st
     claim.map_or(row_holder, |c| c.holder.session_id.as_str())
 }
 
+/// Stable, machine-readable codes for holder refusals (#746 F0087).
+///
+/// The reply stays plain `ERROR` text (the public API), but ends with a
+/// `[code: ...]` token so tests and clients match the code instead of prose
+/// that may be reworded. Every variant is produced by production code; the
+/// `every_refusal_code_is_produced_in_production_code` test fails when one is
+/// not, so a code cannot rot into dead vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalCode {
+    HolderLive,
+    TakeoverReasonRequired,
+    TakeoverHolderMissing,
+    TakeoverHolderChanged,
+    TakeoverAuthorityRequired,
+    TakeoverUnconfirmed,
+    StatusHolderOnly,
+    UnreadableTaskRow,
+}
+
+impl RefusalCode {
+    /// Every code, for the census and parser. No production caller needs the
+    /// whole set; the match in [`Self::as_str`] keeps it exhaustive.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ALL: [RefusalCode; 8] = [
+        RefusalCode::HolderLive,
+        RefusalCode::TakeoverReasonRequired,
+        RefusalCode::TakeoverHolderMissing,
+        RefusalCode::TakeoverHolderChanged,
+        RefusalCode::TakeoverAuthorityRequired,
+        RefusalCode::TakeoverUnconfirmed,
+        RefusalCode::StatusHolderOnly,
+        RefusalCode::UnreadableTaskRow,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RefusalCode::HolderLive => "holder_live",
+            RefusalCode::TakeoverReasonRequired => "takeover_reason_required",
+            RefusalCode::TakeoverHolderMissing => "takeover_holder_missing",
+            RefusalCode::TakeoverHolderChanged => "takeover_holder_changed",
+            RefusalCode::TakeoverAuthorityRequired => "takeover_authority_required",
+            RefusalCode::TakeoverUnconfirmed => "takeover_unconfirmed",
+            RefusalCode::StatusHolderOnly => "status_holder_only",
+            RefusalCode::UnreadableTaskRow => "unreadable_task_row",
+        }
+    }
+
+    /// The suffix a refusal reply carries for this code.
+    pub fn tag(self) -> String {
+        format!(" [code: {}]", self.as_str())
+    }
+}
+
+/// The code a refusal reply carries (`[code: ...]`), if any. The last token
+/// wins, so a message may quote an earlier refusal without hiding its own.
+/// Clients parse the reply text themselves; in-tree only the tests read it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn refusal_code(reply: &str) -> Option<RefusalCode> {
+    const OPEN: &str = "[code: ";
+    let start = reply.rfind(OPEN)? + OPEN.len();
+    let rest = &reply[start..];
+    let name = &rest[..rest.find(']')?];
+    RefusalCode::ALL.into_iter().find(|c| c.as_str() == name)
+}
+
 /// The holder check on a status change (`task_update`) and on `task_complete`:
 /// the refusal text when `caller_session` may not change `task`'s status,
 /// else `None`. The message names the holder, when it was last seen, and both
@@ -754,9 +819,10 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
     // (#746 P2-5). The caller always has a stored row; only a malformed read
     // reaches this.
     if !task.is_object() {
-        return Some(
-            "has no readable task row: refusing the status change until it reloads".to_string(),
-        );
+        return Some(format!(
+            "has no readable task row: refusing the status change until it reloads{}",
+            RefusalCode::UnreadableTaskRow.tag()
+        ));
     }
     let read = read_claim(task);
     let in_progress = task.get("status").and_then(Value::as_str) == Some("in_progress");
@@ -791,10 +857,11 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .unwrap_or(0)
         .max(0);
     Some(format!(
-        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).",
+        "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).{}",
         agent,
         seen,
-        STALE_AFTER_SECS / 60
+        STALE_AFTER_SECS / 60,
+        RefusalCode::StatusHolderOnly.tag()
     ))
 }
 
@@ -2274,6 +2341,35 @@ mod tests {
         // ends where it should.
         assert!(!code.contains("worktree"));
         assert!(code.contains("t[\"branch\"]"));
+    }
+
+    /// F0087 (#746): every refusal code is produced by production code, and
+    /// every tag it can produce parses back. A code with no producer is dead
+    /// vocabulary a test could keep asserting forever.
+    #[test]
+    fn every_refusal_code_is_produced_in_production_code() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src: String = ["src/task/claim.rs", "src/task/mod.rs"]
+            .iter()
+            .map(|rel| production_code(&std::fs::read_to_string(root.join(rel)).unwrap()))
+            .collect();
+        for code in RefusalCode::ALL {
+            let site = format!("RefusalCode::{code:?}.tag()");
+            assert!(src.contains(&site), "no refusal produces {site}");
+            assert_eq!(
+                refusal_code(&format!("ERROR: something went wrong{}", code.tag())),
+                Some(code)
+            );
+        }
+        assert_eq!(refusal_code("ERROR: no code here"), None);
+        // The last token wins, so a quoted refusal cannot mask the real code.
+        assert_eq!(
+            refusal_code(&format!(
+                "ERROR: [code: b] was earlier{}",
+                RefusalCode::HolderLive.tag()
+            )),
+            Some(RefusalCode::HolderLive)
+        );
     }
 
     #[test]

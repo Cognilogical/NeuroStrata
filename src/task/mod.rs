@@ -8709,31 +8709,35 @@ pub(crate) async fn claim_into(
             };
             let clock = claim::clock_name(read.as_ref());
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by the current holder and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).",
+                "ERROR: task {} is claimed by the current holder and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).{}",
                 task.id,
                 clock,
                 age.unwrap_or(0),
                 clock,
-                gate::STALE_AFTER_SECS / 60
+                gate::STALE_AFTER_SECS / 60,
+                claim::RefusalCode::HolderLive.tag()
             )));
         }
         KernelClaimDecision::RefuseTakeoverWithoutReason => {
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by the current holder and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session, and the holder_session_id supplied by the owner (not disclosed here).",
-                task.id
+                "ERROR: task {} is claimed by the current holder and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session, and the holder_session_id supplied by the owner (not disclosed here).{}",
+                task.id,
+                claim::RefusalCode::TakeoverReasonRequired.tag()
             )));
         }
         KernelClaimDecision::RefuseTakeoverHolderChanged => {
             let named = takeover.and_then(|t| t.holder).unwrap_or("");
             return Ok(ClaimOutcome::Refused(if named.trim().is_empty() {
                 format!(
-                    "ERROR: task {} is claimed by the current holder and that claim is live. A takeover names the session it replaces: pass holder_session_id as supplied by the owner (not disclosed here) if that is the session the owner says is gone.",
-                    task.id
+                    "ERROR: task {} is claimed by the current holder and that claim is live. A takeover names the session it replaces: pass holder_session_id as supplied by the owner (not disclosed here) if that is the session the owner says is gone.{}",
+                    task.id,
+                    claim::RefusalCode::TakeoverHolderMissing.tag()
                 )
             } else {
                 format!(
-                    "ERROR: task {} is now held by a different session than the one this takeover names: the claim changed hands since. That session is live; ask the owner before taking it over.",
-                    task.id
+                    "ERROR: task {} is now held by a different session than the one this takeover names: the claim changed hands since. That session is live; ask the owner before taking it over.{}",
+                    task.id,
+                    claim::RefusalCode::TakeoverHolderChanged.tag()
                 )
             }));
         }
@@ -8746,8 +8750,9 @@ pub(crate) async fn claim_into(
                 let p = p.trim();
                 if !is_admin_or_owner(p) {
                     return Ok(ClaimOutcome::Refused(format!(
-                        "ERROR: task {} has a live holder and takeover requires authenticated admin/owner authority (caller-supplied takeover args are not sufficient).",
-                        task.id
+                        "ERROR: task {} has a live holder and takeover requires authenticated admin/owner authority (caller-supplied takeover args are not sufficient).{}",
+                        task.id,
+                        claim::RefusalCode::TakeoverAuthorityRequired.tag()
                     )));
                 }
                 // F0083 (#746): the authority check comes first so an
@@ -8763,8 +8768,9 @@ pub(crate) async fn claim_into(
                     takeover.and_then(|t| t.claimed_at),
                 ) {
                     return Ok(ClaimOutcome::Refused(format!(
-                        "ERROR: task {} has a live holder and the takeover is not confirmed: pass holder_claimed_at from the claim task_get shows (the owner confirms the claim's own time, not only the session name).",
-                        task.id
+                        "ERROR: task {} has a live holder and the takeover is not confirmed: pass holder_claimed_at from the claim task_get shows (the owner confirms the claim's own time, not only the session name).{}",
+                        task.id,
+                        claim::RefusalCode::TakeoverUnconfirmed.tag()
                     )));
                 }
             }
@@ -23358,8 +23364,9 @@ exit 0
         )
         .await;
         assert!(second.starts_with("ERROR: task"), "{}", second);
-        assert!(
-            second.contains("claimed by the current holder"),
+        assert_eq!(
+            claim::refusal_code(&second),
+            Some(claim::RefusalCode::HolderLive),
             "{}",
             second
         );
@@ -23407,8 +23414,9 @@ exit 0
             .find(|r| !r.contains("\"claimed\": true"))
             .expect("the loser replied");
         assert!(loser.starts_with("ERROR: task"), "{}", loser);
-        assert!(
-            loser.contains("claimed by the current holder"),
+        assert_eq!(
+            claim::refusal_code(loser),
+            Some(claim::RefusalCode::HolderLive),
             "the loser is told the task is held: {}",
             loser
         );
@@ -25893,8 +25901,9 @@ exit 0
 
         let plain = claim_as(&store, &id, "ses_b").await;
         assert!(plain.starts_with("ERROR"), "{plain}");
-        assert!(
-            plain.contains("takeover"),
+        assert_eq!(
+            claim::refusal_code(&plain),
+            Some(claim::RefusalCode::HolderLive),
             "the refusal names the way out: {plain}"
         );
         for reason in [json!(null), json!(""), json!("   ")] {
@@ -25904,7 +25913,11 @@ exit 0
             }
             let refused = claim_with(&store, &id, "ses_b", extra).await;
             assert!(refused.starts_with("ERROR"), "{reason}: {refused}");
-            assert!(refused.contains("reason"), "{refused}");
+            assert_eq!(
+                claim::refusal_code(&refused),
+                Some(claim::RefusalCode::TakeoverReasonRequired),
+                "{refused}"
+            );
             let task = stored_task(&store, &id).await;
             assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
         }
@@ -25967,7 +25980,11 @@ exit 0
         )
         .await;
         assert!(refused.starts_with("ERROR"), "{refused}");
-        assert!(refused.contains("admin/owner authority"), "{refused}");
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::TakeoverAuthorityRequired),
+            "{refused}"
+        );
         assert!(
             !refused.contains("ses_a"),
             "refusal must not leak holder id: {refused}"
@@ -26045,8 +26062,9 @@ exit 0
             )
             .await;
             assert!(refused.starts_with("ERROR"), "{wrong}: {refused}");
-            assert!(
-                refused.contains("holder_claimed_at"),
+            assert_eq!(
+                claim::refusal_code(&refused),
+                Some(claim::RefusalCode::TakeoverUnconfirmed),
                 "{wrong}: refusal names the confirmation: {refused}"
             );
             assert!(
@@ -26106,7 +26124,11 @@ exit 0
         .await;
 
         assert!(refused.starts_with("ERROR"), "{refused}");
-        assert!(refused.contains("admin/owner authority"), "{refused}");
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::TakeoverAuthorityRequired),
+            "{refused}"
+        );
         assert!(
             !refused.contains("ses_a"),
             "refusal must not leak holder id: {refused}"
@@ -26138,8 +26160,9 @@ exit 0
 
         let late = claim_with(&store, &id, "ses_c", replace_a).await;
         assert!(late.starts_with("ERROR"), "{late}");
-        assert!(
-            late.contains("claim changed hands"),
+        assert_eq!(
+            claim::refusal_code(&late),
+            Some(claim::RefusalCode::TakeoverHolderChanged),
             "refusal explains the takeover names a stale holder: {late}"
         );
         assert!(
@@ -26158,9 +26181,14 @@ exit 0
         )
         .await;
         assert!(unnamed.starts_with("ERROR"), "{unnamed}");
+        assert_eq!(
+            claim::refusal_code(&unnamed),
+            Some(claim::RefusalCode::TakeoverHolderMissing),
+            "{unnamed}"
+        );
         assert!(
-            unnamed.contains("holder_session_id") && !unnamed.contains("ses_b"),
-            "refusal asks for holder_session_id but must not leak it: {unnamed}"
+            !unnamed.contains("ses_b"),
+            "refusal must not leak the holder id: {unnamed}"
         );
         assert_eq!(stored_task(&store, &id).await["claim"], before["claim"]);
     }
@@ -26215,15 +26243,14 @@ exit 0
             )
             .await;
             assert!(refused.starts_with("ERROR"), "expected ERROR refusal");
-            assert!(refused.contains("is held by"), "names the holder");
+            assert_eq!(
+                claim::refusal_code(&refused),
+                Some(claim::RefusalCode::StatusHolderOnly),
+                "{refused}"
+            );
             assert!(
                 !refused.contains("ses_a"),
                 "must not leak holder session id"
-            );
-            assert!(refused.contains("last seen"), "names last seen age");
-            assert!(
-                refused.contains("stale") && refused.contains("takeover"),
-                "names stale and takeover paths"
             );
             let task = stored_task(&store, &id).await;
             assert_eq!(task["status"], "in_progress", "{task}");
@@ -26256,8 +26283,9 @@ exit 0
             refused.starts_with("ERROR"),
             "expected ERROR refusal: {refused}"
         );
-        assert!(
-            refused.contains("is held by"),
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::StatusHolderOnly),
             "names the holder: {refused}"
         );
         assert!(
@@ -26321,7 +26349,11 @@ exit 0
         let refused = complete_with(&store, &id, json!({ "session_id": "ses_b" }))
             .await
             .expect_err("another session may not complete");
-        assert!(refused.contains("is held by"), "names the holder");
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::StatusHolderOnly),
+            "{refused}"
+        );
         assert!(
             !refused.contains("ses_a"),
             "must not leak holder session id"
@@ -26404,8 +26436,9 @@ exit 0
 
         // Missing session_id means no session: a holder-gated status change must be refused.
         let refused = update_with(&store, &id, json!({ "status": "blocked", "note": "x" })).await;
-        assert!(
-            refused.contains("is held by") || refused.contains("holder"),
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::StatusHolderOnly),
             "missing session_id must not default to holder: {refused}"
         );
         assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
@@ -26413,8 +26446,9 @@ exit 0
         let err = complete_with(&store, &id, json!({}))
             .await
             .expect_err("missing session_id must not default to holder for complete");
-        assert!(
-            err.contains("is held by") || err.contains("holder"),
+        assert_eq!(
+            claim::refusal_code(&err),
+            Some(claim::RefusalCode::StatusHolderOnly),
             "missing session_id must not default to holder: {err}"
         );
         assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
@@ -26503,8 +26537,9 @@ exit 0
                 with_session(json!({ "status": "blocked", "note": "waits" })),
             )
             .await;
-            assert!(
-                blocked.contains("current holder") || blocked.contains("is held by"),
+            assert_eq!(
+                claim::refusal_code(&blocked),
+                Some(claim::RefusalCode::StatusHolderOnly),
                 "sessionless caller must not bypass holder: {blocked}"
             );
             assert!(
@@ -26518,8 +26553,9 @@ exit 0
             let err = complete_with(&store, &id, with_session(json!({})))
                 .await
                 .expect_err("sessionless caller must not complete another holder's task");
-            assert!(
-                err.contains("current holder") || err.contains("is held by"),
+            assert_eq!(
+                claim::refusal_code(&err),
+                Some(claim::RefusalCode::StatusHolderOnly),
                 "{err}"
             );
             assert!(
@@ -26829,7 +26865,11 @@ exit 0
         let block =
             |session: &str| json!({ "session_id": session, "status": "blocked", "note": "waits" });
         let refused = update_with(&store, &id, block("ses_b")).await;
-        assert!(refused.contains("is held by"), "{refused}");
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::StatusHolderOnly),
+            "{refused}"
+        );
         update_with(&store, &id, block("ses_a")).await;
         let task = stored_task(&store, &id).await;
         assert_eq!(task["status"], "blocked", "{task}");
@@ -27017,7 +27057,11 @@ exit 0
             let go = json!({ "session_id": "ses_b", "status": next, "note": "go on" });
             let before = stored_task(&store, &id).await;
             let refused = update_with(&store, &id, go.clone()).await;
-            assert!(refused.contains("is held by"), "{next}: {refused}");
+            assert_eq!(
+                claim::refusal_code(&refused),
+                Some(claim::RefusalCode::StatusHolderOnly),
+                "{next}: {refused}"
+            );
             assert_eq!(stored_task(&store, &id).await, before, "{next}");
             edit_task(&store, &id, |t| {
                 t["claim"]["seen_at"] = stamp_secs_ago(gate::STALE_AFTER_SECS + 60)
@@ -27081,8 +27125,9 @@ exit 0
             assert_eq!(out["ok"], false, "{session:?}: {out}");
             let failure = &out["submission_failures"][0];
             assert_eq!(failure["code"], "task_transition_failed", "{out}");
-            assert!(
-                failure["message"].as_str().unwrap().contains("is held by"),
+            assert_eq!(
+                claim::refusal_code(failure["message"].as_str().unwrap()),
+                Some(claim::RefusalCode::StatusHolderOnly),
                 "{out}"
             );
             let out = run_action(&store, call("validate", session)).await;
@@ -27934,7 +27979,11 @@ exit 0
                 caller_session: session,
             };
             let err = stage_task_transition_at(&id, &payload, "open", "go", &by, now).unwrap_err();
-            assert!(err.contains("is held by"), "{session:?}: {err}");
+            assert_eq!(
+                claim::refusal_code(&err),
+                Some(claim::RefusalCode::StatusHolderOnly),
+                "{session:?}: {err}"
+            );
         }
         // A note without a status change stays open to every session.
         let by = TransitionBy {
@@ -28322,8 +28371,9 @@ exit 0
 
         let refused = claim_as(&store, &id, "ses_b").await;
         assert!(refused.starts_with("ERROR:"), "{refused}");
-        assert!(
-            refused.contains("claimed by the current holder"),
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::HolderLive),
             "{refused}"
         );
         assert!(
@@ -28365,8 +28415,9 @@ exit 0
         .await;
         let refused = claim_as(&store, &id, "ses_b").await;
         assert!(refused.starts_with("ERROR:"), "{refused}");
-        assert!(
-            refused.contains("claimed by the current holder"),
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::HolderLive),
             "{refused}"
         );
         assert!(
@@ -28498,8 +28549,9 @@ exit 0
         let before = stored_task(&store, &id).await;
         let refused = claim_as(&store, &id, "unknown").await;
         assert!(refused.starts_with("ERROR:"), "{refused}");
-        assert!(
-            refused.contains("claimed by the current holder"),
+        assert_eq!(
+            claim::refusal_code(&refused),
+            Some(claim::RefusalCode::HolderLive),
             "{refused}"
         );
         assert!(
