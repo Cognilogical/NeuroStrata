@@ -710,6 +710,30 @@ test('working-set GC sessionStart preToolUse and agentStop preserve native shape
   }
 })
 
+test('a Stop reply is allowlisted whatever the handler returns (F0475)', () => {
+  const root = canonicalTempDir('ns-github-stop-allowlist-')
+  try {
+    writeGithubWorkingSetParent(root)
+    // The handler answers as it would for the event it was given (a
+    // PreToolUse, whose reply carries hookSpecificOutput). At Stop none of
+    // that may reach the host: it would wake the agent as a new turn.
+    const { reply } = runGithubReply(
+      {
+        sessionId: 'ses-github-gc',
+        hook_event_name: 'PreToolUse',
+        toolName: 'read',
+        toolArgs: { path: 'a.ts' }
+      },
+      'Stop',
+      root
+    )
+    assert.deepEqual(reply, { continue: true })
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // ── PR #400: event-specific hook failure replies ────────────────────────
 test('hook runner replies in the shape of the failing event (#400)', async () => {
   const { spawnSync } = await import('node:child_process')
@@ -791,4 +815,37 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
   } finally {
     rmSync(base, { recursive: true, force: true })
   }
+})
+
+test('cli-hook truncation cuts on grapheme clusters (F0229)', () => {
+  const src = readFileSync(
+    fileURLToPath(new URL('./cli-hook.mjs', import.meta.url)),
+    'utf8'
+  )
+  const start = src.indexOf('const MAX_HOOK_TOOL_OUTPUT_BYTES')
+  const end = src.indexOf('function canonicalEventId')
+  assert.ok(start > 0 && end > start, 'truncateHookOutput block not found')
+  const fn = new Function(
+    src.slice(start, end) + '; return truncateHookOutput;'
+  )()
+  const marker = '\n[truncated by NeuroStrata hook]'
+  const budget = 16384 - Buffer.byteLength(marker)
+  // A family emoji (four code points joined by ZWJ) placed so a code-point
+  // cut would keep only its first member plus the trailing ZWJ is dropped
+  // whole.
+  const family = '👨\u200d👩\u200d👧\u200d👦'
+  const filler = 'a'.repeat(budget - 7)
+  const split = fn(filler + family + 'b'.repeat(100))
+  assert.ok(split.endsWith(marker), 'missing truncation marker')
+  assert.ok(Buffer.byteLength(split) <= 16384, 'byte budget exceeded')
+  const kept = split.slice(0, -marker.length)
+  assert.equal(kept, filler, 'a cut must not split a grapheme cluster')
+  assert.ok(!kept.endsWith('\u200d'), 'trailing ZWJ would join the marker')
+  // A combining mark never survives without its base.
+  const combining = 'e\u0301'.repeat(20)
+  const base = 'a'.repeat(budget - 1)
+  const marked = fn(base + combining)
+  const keptMarks = marked.slice(0, -marker.length)
+  assert.equal(keptMarks, base)
+  assert.ok(!/[\u0300-\u036f]/.test(keptMarks), 'lone combining mark kept')
 })

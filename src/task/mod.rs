@@ -130,6 +130,19 @@ fn ns_key(namespace: &str) -> String {
 /// the task stays a one-line label in list output and snapshot headers.
 const MAX_TITLE: usize = 200;
 
+/// The longest store error text a reply warning repeats.
+const REFRESH_WARNING_MAX_CHARS: usize = 200;
+
+/// Untrusted one-off text for a reply field: control characters (newlines,
+/// ESC included) become spaces and the result is capped, so a store error
+/// cannot inject lines or terminal escapes into the caller's output.
+fn flatten_one_line(text: &str, max: usize) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max)
+        .collect()
+}
+
 /// Validates a caller-supplied title: present, not blank, not absurdly long.
 fn check_title(title: &str) -> Result<String, String> {
     let trimmed = title.trim();
@@ -536,17 +549,17 @@ fn is_format_char(c: char) -> bool {
     )
 }
 
-/// One named memory for the nudge: the type, the id as a quoted token, and the
-/// stored text as an escaped preview inside a labeled data region.
-///
-/// Stored text is data, never prose the model may follow: control and format
+/// The longest memory id the ruling nudge prints: ids are store data too, and
+/// an unbounded one could push the nudge past its line.
+const RULING_ID_MAX_CHARS: usize = 128;
+
+/// Untrusted store text as inert single-line data: control and format
 /// (bidi/zero-width) characters are blanked, parentheses become brackets, and
-/// `{:?}` quotes and escapes what remains -- so a quote or backslash in the
-/// stored text cannot leave the data region, and instruction-like content
-/// stays visibly quoted.
-fn ruling_preview(r: &RulingRelated) -> String {
-    let mut preview: String = r
-        .content
+/// the result is capped at `max` characters (an ellipsis marks a cut). `{:?}`
+/// at the call site then quotes and escapes what remains, so a quote or
+/// backslash cannot leave the data region.
+fn ruling_inert(text: &str, max: usize) -> String {
+    let mut out: String = text
         .chars()
         .map(|c| {
             // Cc/Cf/Zl/Zp and bidi/zero-width/tag controls can spoof or
@@ -579,12 +592,24 @@ fn ruling_preview(r: &RulingRelated) -> String {
                 }
             }
         })
-        .take(RULING_RULE_PREVIEW_CHARS)
+        .take(max)
         .collect();
-    if r.content.chars().count() > RULING_RULE_PREVIEW_CHARS {
-        preview.push_str("...");
+    if text.chars().count() > max {
+        out.push_str("...");
     }
-    format!("{} {:?} (stored text: {preview:?})", r.memory_type, r.id)
+    out
+}
+
+/// One named memory for the nudge: the type, the id as a quoted token, and the
+/// stored text as an escaped preview inside a labeled data region. Both the id
+/// and the text are store data and go through [`ruling_inert`] (F0450).
+fn ruling_preview(r: &RulingRelated) -> String {
+    format!(
+        "{} {:?} (stored text: {:?})",
+        r.memory_type,
+        ruling_inert(&r.id, RULING_ID_MAX_CHARS),
+        ruling_inert(&r.content, RULING_RULE_PREVIEW_CHARS)
+    )
 }
 
 /// The `ruling_nudge` reply field of `task_update`: a note that reads like a
@@ -973,6 +998,38 @@ mod session_start_section_tests {
         let delivered = golden.iter().filter(|line| line.starts_with('[')).count();
         let dropped = rules.len() - delivered;
         assert_eq!(last, &golden_rules_dropped_notice(dropped));
+    }
+
+    /// F4/F0225: the delivered and dropped counts are asserted from a
+    /// fixture-side model, not read back off the SUT's own output. The model,
+    /// from the constants alone: the handoff is capped at 1024 bytes (1025
+    /// with its newline), leaving 3071 of 4096. The 40-rule notice is 53
+    /// bytes (+1 newline), so packing gets 3017. A whole 200-word rule line
+    /// is "[rule] rN: " + 1000 = 1011 bytes, so r0 and r1 fit whole (2024); a
+    /// shortened rule is the same prefix + 200 chars + "..." = 214 bytes, so
+    /// r2..r5 fit (856 more, 2884 total) and r6..r39 (34 rules) do not fit in
+    /// the remaining 133. The notice then fits (2884 + 1025 + 53 < 4096).
+    /// Any shared formatting bug that changed a count would break this.
+    #[test]
+    fn session_start_sections_pins_the_independently_expected_counts() {
+        let note = "n".repeat(SESSION_START_HANDOFF_MAX_BYTES * 2);
+        let rules: Vec<SearchResult> = (0..40)
+            .map(|i| rule(&format!("r{i}"), &"word ".repeat(200)))
+            .collect();
+        let (handoff, golden) = session_start_sections(Some(&note), &rules);
+        assert_eq!(handoff.unwrap().len(), SESSION_START_HANDOFF_MAX_BYTES);
+        assert_eq!(golden.len(), 7, "{golden:?}");
+        let whole = |i: usize| format!("[rule] r{i}: {}", "word ".repeat(200));
+        let shortened = |i: usize| format!("[rule] r{i}: {}...", "word ".repeat(40));
+        assert_eq!(golden[0], whole(0));
+        assert_eq!(golden[1], whole(1));
+        for (slot, i) in (2..6).enumerate() {
+            assert_eq!(golden[2 + slot], shortened(i), "rule {i}");
+        }
+        assert_eq!(
+            golden[6],
+            "(+34 more Golden Rules: call neurostrata_get_snapshot)"
+        );
     }
 
     #[test]
@@ -12474,7 +12531,10 @@ pub async fn handle_task_complete(
                 id,
                 e
             );
-            refresh_warnings.push(format!("post-commit listing failed: {e}"));
+            refresh_warnings.push(format!(
+                "post-commit listing failed: {}",
+                flatten_one_line(&e.to_string(), REFRESH_WARNING_MAX_CHARS)
+            ));
             fallback_memories()
         }
     };
@@ -12511,8 +12571,16 @@ pub async fn handle_task_complete(
                             merged.push(committed_completion_row(&w.id, &w.payload));
                         }
                     }
+                    // This list is the final, fresh one: an earlier warning
+                    // about a lagging refresh is stale now (F0454).
+                    refresh_warnings.clear();
                     if !merged.iter().any(|m| m.id == id) {
                         merged.push(committed_completion_row(&id, &completed.payload));
+                        // The row is backfilled, not listed: say so instead
+                        // of presenting a lagging success as fresh (F0444).
+                        refresh_warnings.push(format!(
+                            "post-emit listing did not include the completed task {id}; kept the committed row"
+                        ));
                     }
                     memories = merged;
                 }
@@ -12522,7 +12590,10 @@ pub async fn handle_task_complete(
                         id,
                         e
                     );
-                    refresh_warnings.push(format!("post-emit listing failed: {e}"));
+                    refresh_warnings.push(format!(
+                        "post-emit listing failed: {}",
+                        flatten_one_line(&e.to_string(), REFRESH_WARNING_MAX_CHARS)
+                    ));
                 }
             }
         }
@@ -19708,6 +19779,26 @@ exit 0
             &payload("A real rule", json!({ "eligibility": "shareable" })),
             now
         ));
+    }
+
+    /// An id is store data like the content: one line, no bidi or control
+    /// characters, parentheses bracketed, and capped (F0450).
+    #[test]
+    fn ruling_preview_keeps_a_hostile_id_on_one_inert_line() {
+        let row = RulingRelated {
+            id: format!("id\u{202e}\n(evil){}", "x".repeat(RULING_ID_MAX_CHARS)),
+            memory_type: "rule".to_string(),
+            content: "plain".to_string(),
+        };
+        let line = ruling_preview(&row);
+        assert!(!line.contains('\n'), "{line:?}");
+        assert!(!line.contains('\u{202e}'), "{line:?}");
+        assert!(line.contains("[evil]"), "{line:?}");
+        assert!(!line.contains("(evil)"), "{line:?}");
+        assert!(
+            line.chars().count() < RULING_ID_MAX_CHARS + 64,
+            "the id is capped: {line:?}"
+        );
     }
 
     #[test]
@@ -43104,6 +43195,17 @@ exit 0
         arm_list_failure_on_upsert: Option<String>,
         arm_list_failure_after_commit: bool,
         list_armed: std::sync::atomic::AtomicBool,
+        /// Fail the Nth list call after the commit (1 = the post-commit
+        /// refresh, 2 = the post-emit one), so each branch is reachable.
+        fail_list_on_call_after_commit: Option<usize>,
+        /// Set by the commit: lists before it (namespace prechecks) are not
+        /// counted, so the Nth call after the commit is the one meant.
+        count_lists_after_commit: std::sync::atomic::AtomicBool,
+        list_calls_after_commit: std::sync::atomic::AtomicUsize,
+        /// The text every injected list failure bails with.
+        list_failure_message: String,
+        /// Hide this id from otherwise-successful list results.
+        hide_from_list: Option<String>,
         fail_list: bool,
         fail_get_id: Option<String>,
         fail_namespaces: bool,
@@ -43121,6 +43223,11 @@ exit 0
                 arm_list_failure_on_upsert: None,
                 arm_list_failure_after_commit: false,
                 list_armed: std::sync::atomic::AtomicBool::new(false),
+                fail_list_on_call_after_commit: None,
+                count_lists_after_commit: std::sync::atomic::AtomicBool::new(false),
+                list_calls_after_commit: std::sync::atomic::AtomicUsize::new(0),
+                list_failure_message: "injected list failure".to_string(),
+                hide_from_list: None,
                 fail_list: false,
                 fail_get_id: None,
                 fail_namespaces: false,
@@ -43184,9 +43291,29 @@ exit 0
             memory_type: Option<&str>,
         ) -> anyhow::Result<Vec<SearchResult>> {
             if self.fail_list || self.list_armed.load(std::sync::atomic::Ordering::SeqCst) {
-                anyhow::bail!("injected list failure");
+                anyhow::bail!("{}", self.list_failure_message);
             }
-            self.inner.list(namespace, user_id, memory_type).await
+            let after_commit = self
+                .count_lists_after_commit
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if let Some(nth) = self.fail_list_on_call_after_commit {
+                if after_commit {
+                    let call = self
+                        .list_calls_after_commit
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        + 1;
+                    if call == nth {
+                        anyhow::bail!("{}", self.list_failure_message);
+                    }
+                }
+            }
+            let mut rows = self.inner.list(namespace, user_id, memory_type).await?;
+            if after_commit {
+                if let Some(hidden) = &self.hide_from_list {
+                    rows.retain(|r| &r.id != hidden);
+                }
+            }
+            Ok(rows)
         }
         async fn commit_action_batch(
             &self,
@@ -43196,6 +43323,12 @@ exit 0
             self.inner.commit_action_batch(namespace, batch).await?;
             if self.arm_list_failure_after_commit {
                 self.list_armed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if self.fail_list_on_call_after_commit.is_some() || self.hide_from_list.is_some() {
+                self.list_calls_after_commit
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                self.count_lists_after_commit
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
             Ok(())
@@ -43378,6 +43511,152 @@ exit 0
                 .as_str()
                 .is_some_and(|w| w.contains("post-commit listing failed")),
             "{parsed}"
+        );
+    }
+
+    /// F0446: the post-emit refresh fails after a successful emit; the reply
+    /// says so and keeps the rows of the last good list.
+    #[tokio::test]
+    async fn completion_warns_when_the_post_emit_listing_fails() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "the work", 2).await;
+        claim(&inner, &id).await;
+        put_tied_memory(
+            &inner,
+            "waiter",
+            "rule",
+            "waits on it",
+            json!({ "waits_on": id }),
+        )
+        .await;
+        let mut fault = FaultStore::new(inner.clone());
+        // The post-commit refresh (call 1) succeeds; the post-emit one fails.
+        fault.fail_list_on_call_after_commit = Some(2);
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let completion = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                "memory": { "content": "a lesson worth keeping" } }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        );
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), completion)
+            .await
+            .expect("the completion deadlocked")
+            .expect("the completion itself succeeds");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["task"]["status"], json!("done"), "{parsed}");
+        assert!(
+            parsed["refresh_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("post-emit listing failed")),
+            "{parsed}"
+        );
+        assert!(
+            !parsed["waiting_memories"]
+                .as_array()
+                .expect("waiting list")
+                .is_empty(),
+            "the last good list's rows survive the failed refresh: {parsed}"
+        );
+    }
+
+    /// F0454: the post-commit refresh fails, then the post-emit one succeeds
+    /// with a fresh list. The earlier warning must not ride along.
+    #[tokio::test]
+    async fn completion_clears_a_stale_refresh_warning_after_the_post_emit_list() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "the work", 2).await;
+        claim(&inner, &id).await;
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_list_on_call_after_commit = Some(1);
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let completion = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                "memory": { "content": "a lesson worth keeping" } }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        );
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), completion)
+            .await
+            .expect("the completion deadlocked")
+            .expect("the completion itself succeeds");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["task"]["status"], json!("done"), "{parsed}");
+        assert!(
+            parsed.get("refresh_warning").is_none(),
+            "the fresh post-emit list retires the earlier warning: {parsed}"
+        );
+    }
+
+    /// F0444: the post-emit list succeeds but lags the commit. The row is
+    /// backfilled from the batch, and the reply says it was not listed
+    /// instead of presenting it as fresh.
+    #[tokio::test]
+    async fn completion_warns_when_the_post_emit_list_lags_the_commit() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "the work", 2).await;
+        claim(&inner, &id).await;
+        let mut fault = FaultStore::new(inner.clone());
+        fault.hide_from_list = Some(id.clone());
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let completion = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                "memory": { "content": "a lesson worth keeping" } }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        );
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), completion)
+            .await
+            .expect("the completion deadlocked")
+            .expect("the completion itself succeeds");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["task"]["status"], json!("done"), "{parsed}");
+        assert!(
+            parsed["refresh_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("did not include the completed task")),
+            "{parsed}"
+        );
+    }
+
+    /// F0452: a store error is untrusted text. The warning keeps one line and
+    /// no terminal escapes.
+    #[tokio::test]
+    async fn completion_flattens_a_store_error_in_refresh_warning() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "the work", 2).await;
+        claim(&inner, &id).await;
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_list_on_call_after_commit = Some(2);
+        fault.list_failure_message = "injected\nlist \u{1b}[31m failure".to_string();
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let completion = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a",
+                "memory": { "content": "a lesson worth keeping" } }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        );
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), completion)
+            .await
+            .expect("the completion deadlocked")
+            .expect("the completion itself succeeds");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let warning = parsed["refresh_warning"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a warning is reported: {parsed}"));
+        assert!(warning.contains("post-emit listing failed"), "{warning:?}");
+        assert!(warning.contains("injected list"), "{warning:?}");
+        assert!(
+            !warning.contains('\n') && !warning.contains('\u{1b}'),
+            "control characters are flattened: {warning:?}"
         );
     }
 

@@ -61,7 +61,7 @@ fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
         if !haystack.is_char_boundary(start) {
             continue;
         }
-        if (0..nb.len()).all(|j| hb[start + j].to_ascii_lowercase() == nb[j].to_ascii_lowercase()) {
+        if (0..nb.len()).all(|j| hb[start + j].eq_ignore_ascii_case(&nb[j])) {
             return Some(start);
         }
     }
@@ -160,12 +160,34 @@ const RULING_OWNER_MARKERS: &[&str] = &[
     "owner wants",
 ];
 
-/// Whether the text attributes its ruling to an owner.
+/// Whether `marker` occurs in `text` as a standalone phrase: the character
+/// before it is not a word character (so "homeowner:" does not name an owner)
+/// and neither is the character after it (so "owner:less" does not either,
+/// P3-1).
+fn contains_marker_phrase(text: &str, marker: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(idx) = find_ascii_ci(&text[from..], marker) {
+        let start = from + idx;
+        let end = start + marker.len();
+        let before_ok = !text[..start].chars().next_back().is_some_and(is_word);
+        let after_ok = !text[end..].chars().next().is_some_and(is_word);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Whether the text attributes its ruling to an owner. Only phrases naming an
+/// owner are recognized: a ruling attributed to a person by name ("Alice
+/// ruled...") is a known false negative, not an owner citation (P3-15).
 pub fn names_an_owner(text: &str) -> bool {
     let text = plain_apostrophes(text);
     RULING_OWNER_MARKERS
         .iter()
-        .any(|marker| find_ascii_ci(&text, marker).is_some())
+        .any(|marker| contains_marker_phrase(&text, marker))
 }
 
 /// The verbs that make a [`RULING_MARKERS_NEEDING_ACTION`] marker a ruling.
@@ -179,7 +201,6 @@ const RULING_ACTION_VERBS: &[&str] = &[
 /// [`RULING_ACTION_VERBS`] (e.g. "rebuild it", "re run it").
 fn starts_with_action_verb(rest: &str) -> bool {
     let mut words = rest
-        .trim_start()
         .split_whitespace()
         .map(|w| {
             w.chars()
@@ -327,6 +348,25 @@ mod tests {
         assert!(names_an_owner("Owner: skip the rerun"));
         assert!(!names_an_owner("skip the rerun"));
         assert!(!names_an_owner("don't bother"));
+    }
+
+    /// P3-1/P3-6: every owner marker is itself a ruling marker, each one
+    /// attributes a ruling, and a marker embedded in a longer word does not.
+    #[test]
+    fn owner_markers_match_whole_phrases_only() {
+        for marker in RULING_OWNER_MARKERS {
+            assert!(
+                RULING_MARKERS.contains(marker),
+                "owner marker {marker:?} missing from RULING_MARKERS"
+            );
+            assert!(names_an_owner(&format!("{marker} it")), "{marker}");
+        }
+        assert!(names_an_owner("Owner: skip the rerun"));
+        assert!(!names_an_owner("homeowner: skip the rerun"));
+        assert!(!names_an_owner("the owner:less build"));
+        // P3-15: a person named without the word "owner" is a documented
+        // false negative, not an owner citation.
+        assert!(!names_an_owner("Alice ruled: skip the rerun"));
     }
 
     /// #712 P2-1: a decision marker that names no owner must not attribute the
