@@ -17551,7 +17551,7 @@ describe('Task 5: quantized stride window projection', () => {
     assert.deepEqual(messages, [...hostMessages, ownFrame(delta('two'))])
   })
 
-  it('sweeps an untagged legacy tier0 part and frame message when installing a tagged replacement (ns-838)', async () => {
+  it('sweeps an untagged legacy tier0 part and leaves untagged frame messages untouched (ns-838)', async () => {
     const core = await import('./dist/index.js')
     const tier0 = (rule) =>
       `[NeuroStrata Golden Rules — IMMORTAL PREFIX]\n  - ${rule}\n[NeuroStrata End Immortal Prefix]\n`
@@ -17575,7 +17575,11 @@ describe('Task 5: quantized stride window projection', () => {
 
     const messages = [user(delta('legacy')), user('hello')]
     core.upsertWorkingSetMessageTailDelta(messages, delta('new'))
-    assert.deepEqual(messages, [user('hello'), ownFrame(delta('new'))])
+    assert.deepEqual(messages, [
+      user(delta('legacy')),
+      user('hello'),
+      ownFrame(delta('new'))
+    ])
   })
 
   it('leaves a message with the frame id but without frame-open text untouched (ns-838)', async () => {

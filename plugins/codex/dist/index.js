@@ -5547,30 +5547,6 @@ function wsIsOwnMessage(value) {
     return (wsRecord(value)?.id === WS_OWN_MESSAGE_ID &&
         wsMessageText(value).startsWith(WORKING_SET_FRAME_OPEN));
 }
-function wsIsOwnLegacyMessage(value) {
-    const rec = wsRecord(value);
-    if (rec?.id === WS_OWN_MESSAGE_ID)
-        return false;
-    // Legacy pre-tag frames had no id at all; an id-bearing message is host-owned
-    // even when its text exactly matches a frame (ns-838).
-    if (rec?.id !== undefined)
-        return false;
-    const content = rec?.content;
-    // A legacy own frame is a single text payload (string or one text part), not a
-    // host message that merely contains frame-shaped text among other parts (ns-838).
-    if (Array.isArray(content)) {
-        if (content.length !== 1)
-            return false;
-        if (wsRecord(content[0])?.type !== 'text')
-            return false;
-    }
-    const t = wsMessageText(value);
-    const trimmed = t.trimEnd();
-    return (t.startsWith(WORKING_SET_FRAME_OPEN) &&
-        trimmed.endsWith(WORKING_SET_FRAME_CLOSE) &&
-        t.indexOf(WORKING_SET_FRAME_CLOSE) ===
-            t.lastIndexOf(WORKING_SET_FRAME_CLOSE));
-}
 /** Append the immutable-prefix system part, or replace the one added before. */
 export function upsertWorkingSetSystemPrefix(system, tier0Text, marker = WORKING_SET_TIER0_OPEN) {
     if (!Array.isArray(system))
@@ -5627,26 +5603,16 @@ export function upsertWorkingSetMessageTailDelta(messages, deltaText) {
     if (!Array.isArray(messages))
         return false;
     const taggedIndex = messages.findIndex(wsIsOwnMessage);
-    const legacyIndexes = [];
-    for (let i = 0; i < messages.length; i++) {
-        if (i !== taggedIndex && wsIsOwnLegacyMessage(messages[i]))
-            legacyIndexes.push(i);
-    }
     if (taggedIndex !== -1 &&
         taggedIndex === messages.length - 1 &&
-        wsMessageText(messages[taggedIndex]) === deltaText &&
-        legacyIndexes.length === 0)
+        wsMessageText(messages[taggedIndex]) === deltaText)
         return false;
     const message = Object.assign(wsUserMessage(messages, deltaText), {
         id: WS_OWN_MESSAGE_ID
     });
-    // Sweep legacy pre-tag own frames (ns-838) and replace the current tagged one.
-    const toRemove = [...legacyIndexes];
+    // Replace only the tagged own frame; untagged frame-shaped text could be user input.
     if (taggedIndex !== -1)
-        toRemove.push(taggedIndex);
-    toRemove.sort((a, b) => b - a);
-    for (const i of toRemove)
-        messages.splice(i, 1);
+        messages.splice(taggedIndex, 1);
     messages.push(message);
     return true;
 }
