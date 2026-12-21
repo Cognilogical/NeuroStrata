@@ -1815,6 +1815,65 @@ mod tests {
         fs2::FileExt::unlock(&second).expect("release");
     }
 
+    /// Two threads on one handle must not share the OS lock. On Linux a
+    /// flock belongs to the open file description, so without in-process
+    /// serialization the second thread "gets" the lock the first one holds,
+    /// and the first one's unlock leaves the second running unprotected
+    /// while another handle can take the lock.
+    #[test]
+    fn a_thread_keeps_the_os_lock_after_another_thread_on_the_handle_unlocks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = scratch("lock-threads");
+        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
+        let first_inside = AtomicBool::new(false);
+        let first_done = AtomicBool::new(false);
+        let wait_for = |flag: &AtomicBool, what: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !flag.load(Ordering::SeqCst) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let other_handle_got_the_lock = std::thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                wait_for(&first_inside, "the first thread");
+                outbox
+                    .with_instance_lock(|| {
+                        wait_for(&first_done, "the first thread to unlock");
+                        let probe = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
+                            .expect("lock file");
+                        let got = fs2::FileExt::try_lock_exclusive(&probe).is_ok();
+                        if got {
+                            fs2::FileExt::unlock(&probe).expect("release the probe");
+                        }
+                        Ok(got)
+                    })
+                    .expect("the second thread's section")
+            });
+            outbox
+                .with_instance_lock(|| {
+                    first_inside.store(true, Ordering::SeqCst);
+                    // Give the second thread time to reach the lock while
+                    // this one holds it.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    Ok(())
+                })
+                .expect("the first thread's section");
+            first_done.store(true, Ordering::SeqCst);
+            second.join().expect("the second thread")
+        });
+        assert!(
+            !other_handle_got_the_lock,
+            "another handle took the OS lock while a thread on this handle was inside its section"
+        );
+    }
+
     #[test]
     fn a_torn_tail_is_repaired_at_open() {
         let dir = scratch("torn-tail");
