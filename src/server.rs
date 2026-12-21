@@ -5968,6 +5968,7 @@ pub(crate) async fn embed_dedup_and_upsert(
     emb: &Arc<dyn Embedder>,
     namespace: &str,
     payload: &MemoryPayload,
+    principal: &str,
     dedup: Option<&Arc<crate::judgment::DeduplicationChecker>>,
 ) -> Result<crate::judgment::policy::MemoryWriteReport, String> {
     use crate::judgment::canonical::canonical_duplicate_key;
@@ -6042,6 +6043,31 @@ pub(crate) async fn embed_dedup_and_upsert(
                         .unwrap_or_default();
                     let incoming_has_extracted = !incoming_ids.is_empty();
                     if has_extracted || incoming_has_extracted {
+                        // A row the caller cannot read must not be linked,
+                        // modified, or named back: skip it as if it did not
+                        // exist, so the add writes a fresh row instead. A bare
+                        // duplicate below stays a refusal -- it names nothing
+                        // and writes nothing.
+                        if !crate::rebac::can_read_memory(
+                            principal,
+                            &ec.payload.user_id,
+                            &ec.payload.metadata,
+                        ) {
+                            continue;
+                        }
+                        // Merging extracted_from rewrites the existing row. A
+                        // caller who may read but not write an access-listed
+                        // row must not mutate it implicitly; skip it so the
+                        // add writes a fresh row instead.
+                        if crate::rebac::has_access_list(&ec.payload.metadata)
+                            && !crate::rebac::can_write_memory(
+                                principal,
+                                &ec.payload.user_id,
+                                &ec.payload.metadata,
+                            )
+                        {
+                            continue;
+                        }
                         linked_existing_id = Some(ec.id.clone());
                         decision = DedupDecision::LinkedExisting;
                         // Update existing candidate's metadata idempotently:
@@ -6721,6 +6747,7 @@ async fn handle_add_memory(
             &emb,
             namespace,
             &payload,
+            principal,
             deduplication_checker.as_ref(),
         )
         .await
@@ -7091,6 +7118,7 @@ pub async fn handle_task_candidates(
             return format!("ERROR: unknown action '{a}' (expected record|list|resolve|dismiss).");
         }
     };
+    let principal = resolve_request_principal(args.get("principal").and_then(|v| v.as_str()));
 
     let intake_store = store.as_intake_store();
     let intake_store = match intake_store {
@@ -7296,8 +7324,10 @@ pub async fn handle_task_candidates(
                                 location_lines: String::new(),
                                 metadata: meta,
                             };
-                            match embed_dedup_and_upsert(&store, &emb, &namespace, &payload, None)
-                                .await
+                            match embed_dedup_and_upsert(
+                                &store, &emb, &namespace, &payload, &principal, None,
+                            )
+                            .await
                             {
                                 Ok(_) => {
                                     let resolve_req = ResolveCandidateRequest {
@@ -12779,6 +12809,7 @@ async fn handle_supersede_memory(
     if let Err(e) = crate::domain::validate_id_for_namespace(id, namespace) {
         return e.to_string();
     }
+    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
 
     // Retiring a row hides it from every future search, so the machine-wide
     // stratum keeps the same guard the destructive tools carry.
@@ -12797,6 +12828,14 @@ async fn handle_supersede_memory(
             Ok(None) => return format!("No memory with id {} in namespace {}.", id, namespace),
             Err(e) => return format!("Failed to read memory {}: {}", id, e),
         };
+    // A row that carries an access list is writable only by a principal the
+    // list admits. The refusal is the exact sentence a missing row gets, and
+    // it lands before any lineage stamp or replacement write.
+    if crate::rebac::has_access_list(&old_payload.metadata)
+        && !crate::rebac::can_write_memory(&principal, &old_payload.user_id, &old_payload.metadata)
+    {
+        return format!("No memory with id {} in namespace {}.", id, namespace);
+    }
     let id = old_id.as_str();
 
     // Metadata must be a JSON object for lineage stamps. Legacy scalar/string
@@ -18251,7 +18290,8 @@ mod tests {
             // no attempt
 
             let res =
-                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, Some(&checker)).await;
+                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, "admin", Some(&checker))
+                    .await;
             assert!(res.is_ok(), "write should succeed: {:?}", res);
             assert_eq!(
                 *calls.lock().unwrap(),
@@ -18315,7 +18355,8 @@ mod tests {
             });
 
             let res =
-                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, Some(&checker)).await;
+                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, "admin", Some(&checker))
+                    .await;
             assert!(res.is_ok(), "write should succeed: {:?}", res);
             assert_eq!(
                 *calls.lock().unwrap(),
@@ -18386,7 +18427,8 @@ mod tests {
             });
 
             let res =
-                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, Some(&checker)).await;
+                embed_dedup_and_upsert(&store, &emb, "probe", &incoming, "admin", Some(&checker))
+                    .await;
             assert!(res.is_ok(), "write should succeed: {:?}", res);
             assert_eq!(
                 *calls.lock().unwrap(),
@@ -18534,7 +18576,7 @@ mod tests {
         // The pick lands while this process holds the store open.
         write_config("BGESmallENV15Q");
         let incoming = payload("a memory written after the pick");
-        let res = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None).await;
+        let res = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, "admin", None).await;
         assert!(
             res.is_err(),
             "the pre-pick process's write must be refused through the write half: {res:?}"
@@ -18603,7 +18645,7 @@ mod tests {
         // The pick lands while this process holds the store open.
         write_config("BGESmallENV15Q");
         let incoming = payload("a memory written after the pick");
-        let err = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None)
+        let err = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, "admin", None)
             .await
             .expect_err("the pre-pick process's write must be refused");
         assert!(
@@ -18678,7 +18720,7 @@ mod tests {
         store.init("probe").await.expect("init");
 
         let incoming = payload("a memory whose vector has the wrong width");
-        let err = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, None)
+        let err = embed_dedup_and_upsert(&store, &emb, "probe", &incoming, "admin", None)
             .await
             .expect_err("a wrong-width upsert must fail");
         assert_eq!(
@@ -18753,9 +18795,16 @@ mod tests {
                 .with_serving_descriptor(Some(model_b)),
         );
         let emb: Arc<dyn Embedder> = Arc::new(ModelAServingEmbedder);
-        let err = embed_dedup_and_upsert(&store, &emb, "probe", &payload("a late write"), None)
-            .await
-            .expect_err("the write half must refuse at init under a different model");
+        let err = embed_dedup_and_upsert(
+            &store,
+            &emb,
+            "probe",
+            &payload("a late write"),
+            "admin",
+            None,
+        )
+        .await
+        .expect_err("the write half must refuse at init under a different model");
         assert!(
             err.contains("refusing to open a store that has recorded data"),
             "the caller must see the identity refusal, got: {err}"
@@ -20718,6 +20767,66 @@ mod tests {
         assert!(
             mock.get("probe", "Probe::row-1").await.unwrap().is_none(),
             "no raw twin is created by reading"
+        );
+    }
+
+    /// A row the caller may not read answers exactly as a missing id does, and
+    /// the refusal touches nothing: the access count is a write, so it must not
+    /// be performed for a read that did not happen. A viewer entry admits the
+    /// same call.
+    #[tokio::test]
+    async fn get_memory_hides_a_row_the_caller_may_not_read_without_counting_an_access() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let mut restricted = payload("the restricted plan");
+        restricted.user_id = "owner-user".to_string();
+        restricted.metadata = json!({
+            "visible_to": ["viewer-user", { "principal": "editor-user", "role": "editor" }]
+        });
+        store
+            .upsert("probe", "probe::row-1", vec![0.0; 4], restricted)
+            .await
+            .unwrap();
+
+        let refused = with_authenticated_principal(
+            "stranger",
+            crate::handlers::memory::handle_get_memory(
+                json!({ "namespace": "probe", "id": "probe::row-1" }),
+                store.clone(),
+            ),
+        )
+        .await;
+        let missing = with_authenticated_principal(
+            "stranger",
+            crate::handlers::memory::handle_get_memory(
+                json!({ "namespace": "probe", "id": "probe::absent" }),
+                store.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            refused.replace("probe::row-1", "ID"),
+            missing.replace("probe::absent", "ID"),
+            "a refusal must be indistinguishable from a missing row"
+        );
+        assert!(!refused.contains("the restricted plan"), "{refused}");
+
+        let read = with_authenticated_principal(
+            "viewer-user",
+            crate::handlers::memory::handle_get_memory(
+                json!({ "namespace": "probe", "id": "probe::row-1" }),
+                store,
+            ),
+        )
+        .await;
+        assert!(read.contains("the restricted plan"), "{read}");
+
+        // The access count is incremented on a detached task.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            mock.incremented_ids(),
+            vec![("probe".to_string(), "probe::row-1".to_string())],
+            "only the admitted read counts as an access"
         );
     }
 
@@ -23381,6 +23490,67 @@ mod tests {
         );
     }
 
+    /// A row that carries an access list is writable only by a principal the
+    /// list admits. A viewer is refused in the exact words a missing id gets,
+    /// and the row is untouched; an editor entry is admitted.
+    #[tokio::test]
+    async fn supersede_gates_a_row_with_an_access_list_on_write_permission() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let mut restricted = payload("always use podman");
+        restricted.user_id = "owner-user".to_string();
+        restricted.metadata = json!({
+            "visible_to": ["viewer-user", { "principal": "editor-user", "role": "editor" }]
+        });
+        store
+            .upsert("probe", "rule-1", vec![0.0; 4], restricted)
+            .await
+            .unwrap();
+        let writes_before = mock.upsert_calls();
+
+        let refused = with_authenticated_principal(
+            "viewer-user",
+            handle_supersede_memory(
+                serde_json::json!({
+                    "id": "rule-1",
+                    "namespace": "probe",
+                    "content": "always use docker",
+                }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                quiet_bus(),
+            ),
+        )
+        .await;
+        assert_eq!(refused, "No memory with id rule-1 in namespace probe.");
+        assert_eq!(
+            mock.upsert_calls(),
+            writes_before,
+            "a refused supersede writes nothing"
+        );
+        let (_, kept) = store.get("probe", "rule-1").await.unwrap().unwrap();
+        assert!(
+            kept.metadata.get("valid_to").is_none(),
+            "a refused supersede must not retire the row: {kept:?}"
+        );
+
+        let reply = with_authenticated_principal(
+            "editor-user",
+            handle_supersede_memory(
+                serde_json::json!({
+                    "id": "rule-1",
+                    "namespace": "probe",
+                    "content": "always use docker",
+                }),
+                Arc::new(StubEmbedder),
+                store,
+                quiet_bus(),
+            ),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "{reply}");
+    }
+
     #[tokio::test]
     async fn supersede_refuses_a_malformed_id_before_catalog_access() {
         let mock = Arc::new(MockStore::new());
@@ -24536,12 +24706,20 @@ mod tests {
     /// row only to a caller who may read it.
     #[tokio::test]
     async fn add_memory_of_an_exact_copy_hides_a_restricted_row_when_the_sync_record_fails() {
-        for (stored, named) in [
-            (serde_json::json!({}), true),
-            (serde_json::json!({ "visible_to": ["owner-team"] }), false),
+        // A extracted_from match the caller may not read is skipped, so the
+        // third row writes fresh: its own event record is what fails, and the
+        // hidden row is never touched or named.
+        for (stored, named, expected) in [
+            (serde_json::json!({}), true, "durable sync record failed"),
+            (
+                serde_json::json!({ "visible_to": ["owner-team"] }),
+                false,
+                "durable sync record failed",
+            ),
             (
                 serde_json::json!({ "visible_to": ["owner-team"], "extracted_from": ["task-1"] }),
                 false,
+                "durable event record failed",
             ),
         ] {
             let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
@@ -24565,13 +24743,165 @@ mod tests {
                 ),
             )
             .await;
-            assert!(
-                reply.contains("durable sync record failed"),
-                "got {}",
-                reply
-            );
+            assert!(reply.contains(expected), "got {}", reply);
             assert_eq!(reply.contains(&id), named, "got {}", reply);
         }
+    }
+
+    /// An extracted_from add whose exact match is a row the caller may not
+    /// read writes a fresh row instead of merging lineage into the hidden one,
+    /// and the reply never names it.
+    #[tokio::test]
+    async fn add_memory_extracted_from_does_not_merge_into_a_row_the_caller_may_not_read() {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let hidden = seed_rule(
+            &store,
+            "probe",
+            "the lesson",
+            serde_json::json!({ "visible_to": ["owner-team"] }),
+        )
+        .await;
+        let reply = with_authenticated_principal_for_test(
+            "stranger",
+            handle_add_memory(
+                serde_json::json!({
+                    "content": "the lesson",
+                    "namespace": "probe",
+                    "memory_type": "rule",
+                    "metadata": { "extracted_from": ["task-1"] },
+                }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                None,
+                quiet_bus(),
+            ),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{reply}");
+        assert!(!reply.contains(&hidden), "{reply}");
+        let (_, kept) = store.get("probe", &hidden).await.unwrap().unwrap();
+        assert!(
+            kept.metadata.get("extracted_from").is_none(),
+            "the hidden row is not merged into: {:?}",
+            kept.metadata
+        );
+        let rows = store.list("probe", None, None).await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|m| m.payload.content == "the lesson")
+                .count(),
+            2,
+            "the hidden row stays and the extracted lesson is written fresh"
+        );
+    }
+
+    /// A viewer may read a restricted row but may not rewrite it in place: an
+    /// extracted_from add writes a fresh row instead. An editor merges into the
+    /// restricted row as before.
+    #[tokio::test]
+    async fn add_memory_extracted_from_writes_a_fresh_row_for_a_viewer_of_a_restricted_row() {
+        let dir = std::env::temp_dir().join(format!("ns-add-nearest-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let restricted = seed_rule(
+            &store,
+            "probe",
+            "the lesson",
+            serde_json::json!({
+                "visible_to": ["viewer-user", { "principal": "editor-user", "role": "editor" }]
+            }),
+        )
+        .await;
+        let reply = with_authenticated_principal_for_test(
+            "viewer-user",
+            handle_add_memory(
+                serde_json::json!({
+                    "content": "the lesson",
+                    "namespace": "probe",
+                    "memory_type": "rule",
+                    "metadata": { "extracted_from": ["task-1"] },
+                }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                None,
+                quiet_bus(),
+            ),
+        )
+        .await;
+        assert!(reply.starts_with("Successfully added memory"), "{reply}");
+        let (_, kept) = store.get("probe", &restricted).await.unwrap().unwrap();
+        assert!(
+            kept.metadata.get("extracted_from").is_none(),
+            "the restricted row must not be merged into: {:?}",
+            kept.metadata
+        );
+        let rows = store.list("probe", None, None).await.unwrap();
+        let lesson_rows: Vec<_> = rows
+            .iter()
+            .filter(|m| m.payload.content == "the lesson")
+            .collect();
+        assert_eq!(lesson_rows.len(), 2, "the lesson is written fresh");
+        let fresh = lesson_rows
+            .iter()
+            .find(|m| m.id != restricted)
+            .expect("fresh row");
+        assert_eq!(
+            fresh.payload.metadata["extracted_from"],
+            serde_json::json!(["task-1"])
+        );
+
+        // An editor merges into the restricted row in place.
+        let editable = seed_rule(
+            &store,
+            "probe",
+            "the editable lesson",
+            serde_json::json!({
+                "visible_to": [{ "principal": "editor-user", "role": "editor" }]
+            }),
+        )
+        .await;
+        let editor_reply = with_authenticated_principal_for_test(
+            "editor-user",
+            handle_add_memory(
+                serde_json::json!({
+                    "content": "the editable lesson",
+                    "namespace": "probe",
+                    "memory_type": "rule",
+                    "metadata": { "extracted_from": ["task-2"] },
+                }),
+                Arc::new(StubEmbedder),
+                store.clone(),
+                None,
+                quiet_bus(),
+            ),
+        )
+        .await;
+        assert!(
+            editor_reply.contains(&editable) && editor_reply.contains("Reused existing memory"),
+            "{editor_reply}"
+        );
+        let (_, editable_kept) = store.get("probe", &editable).await.unwrap().unwrap();
+        assert_eq!(
+            editable_kept.metadata["extracted_from"],
+            serde_json::json!(["task-2"])
+        );
+        assert_eq!(
+            store
+                .list("probe", None, None)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|m| m.payload.content == "the editable lesson")
+                .count(),
+            1,
+            "the editor merges into the existing row rather than writing a fresh one"
+        );
     }
 
     /// A failed attempt is evidence of one episode: saving one beside a live
