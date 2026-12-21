@@ -28,6 +28,7 @@ import {
   fsyncSync,
   linkSync,
   lstatSync,
+  chmodSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -38,7 +39,13 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs'
-import { createHash, randomUUID } from 'node:crypto'
+import {
+  createHash,
+  createHmac,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual
+} from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 
@@ -3792,6 +3799,14 @@ export interface WorkingSetState {
   /** sha of the Golden Rule lines last sent to the agent (empty fingerprint
    *  when never sent); lets later frames omit an unchanged rules block. */
   golden_injected_fingerprint: string
+  /** Keyed integrity of `golden_injected_fingerprint` (HMAC under the
+   *  project's injection key, bound to the session id). A mark without a
+   *  matching MAC is treated as never sent (F0587). Empty when unset. */
+  golden_injected_mac: string
+  /** sha of the exact text the injection gate last delivered, after any
+   *  omitted-rules re-render. Audit mark only: send decisions read
+   *  `last_injected_fingerprint` (F0524/F0591). Empty when never delivered. */
+  last_delivered_fingerprint: string
   roots: WorkingSetNode[]
   young_gen: WorkingSetNode[]
   evicted_stubs: WorkingSetStub[]
@@ -3861,6 +3876,8 @@ const STATE_KEYS = [
   'frame_fingerprint',
   'last_injected_fingerprint',
   'golden_injected_fingerprint',
+  'golden_injected_mac',
+  'last_delivered_fingerprint',
   'roots',
   'young_gen',
   'evicted_stubs',
@@ -4024,6 +4041,16 @@ export const __workingSetTest = {
   },
   truncateEscapedToken(text: string, maxBytes: number): string {
     return wsTruncateEscapedToken(text, maxBytes)
+  },
+  goldenMarkMac(
+    projectRoot: string,
+    sessionId: string,
+    golden: string
+  ): string {
+    return wsGoldenMarkMac(projectRoot, sessionId, golden)
+  },
+  injectionKeyPath(projectRoot: string): string {
+    return wsInjectionKeyPath(projectRoot)
   }
 }
 function wsScope(value: WorkingSetScope): WorkingSetScope | null {
@@ -4062,6 +4089,85 @@ function wsNoRulesFingerprint(): string {
 function wsSuppressedFingerprint(): string {
   return wsSha('working-set:golden-rules-suppressed')
 }
+
+const wsInjectionSecrets = new Map<string, string | null>()
+
+function wsInjectionKeyPath(projectRoot: string): string {
+  return join(projectRoot, '.NeuroStrata', 'injection.key')
+}
+
+/** The project's Golden Rule mark key: 32 random bytes, file mode 0600.
+ *
+ *  A persisted mark is trusted only with the MAC this key produces for the
+ *  session (F0587), so a hand-written HEX64 mark cannot suppress the rules.
+ *  This is keyed integrity, not authentication of the user: a process that
+ *  runs as the same user and can read the project folder can read the key
+ *  too. It binds a mark to one project and session (a copied mark fails) and
+ *  it makes silent suppression impossible: a mark without provenance is
+ *  named in a warning and the rules are sent again.
+ */
+function wsInjectionSecret(projectRoot: string): string | null {
+  // `~/.NeuroStrata` belongs to SynapticMesh: never write a key there.
+  if (isHomeWithoutGit(projectRoot)) return null
+  const cached = wsInjectionSecrets.get(projectRoot)
+  if (cached !== undefined) return cached
+  const path = wsInjectionKeyPath(projectRoot)
+  const read = (): string | null => {
+    try {
+      const value = readFileSync(path, 'utf8').trim()
+      return HEX64.test(value) ? value : null
+    } catch {
+      return null
+    }
+  }
+  let secret = read()
+  if (secret === null) {
+    try {
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+      const created = randomBytes(32).toString('hex')
+      writeFileSync(path, `${created}\n`, { mode: 0o600, flag: 'wx' })
+      secret = created
+    } catch {
+      // Another hook won the create race, or the folder is read-only.
+      secret = read()
+    }
+  }
+  if (secret !== null) {
+    try {
+      if ((statSync(path).mode & 0o777) !== 0o600) chmodSync(path, 0o600)
+    } catch {
+      // A mode we cannot tighten is reported by the missing provenance,
+      // never silently accepted.
+    }
+  }
+  wsInjectionSecrets.set(projectRoot, secret)
+  return secret
+}
+
+function wsGoldenMarkMac(
+  projectRoot: string,
+  sessionId: string,
+  golden: string
+): string {
+  const secret = wsInjectionSecret(projectRoot)
+  if (secret === null) return ''
+  return createHmac('sha256', Buffer.from(secret, 'hex'))
+    .update(`${sessionId}\n${golden}`)
+    .digest('hex')
+}
+
+/** Whether a persisted Golden mark carries a MAC this project and session
+ *  produced. Both legs are HEX64, so a malformed mark never throws. */
+function wsGoldenMarkHasProvenance(
+  scope: WorkingSetScope,
+  mark: string,
+  mac: string
+): boolean {
+  if (!HEX64.test(mark) || !HEX64.test(mac)) return false
+  const expected = wsGoldenMarkMac(scope.projectRoot, scope.sessionId, mark)
+  if (!HEX64.test(expected)) return false
+  return timingSafeEqual(Buffer.from(mac, 'hex'), Buffer.from(expected, 'hex'))
+}
 /** Never let a stale snapshot's never-injected sentinel erase a mark another
  *  writer already delivered: the file's mark is the newer one (F0523/F0586).
  *  A non-empty incoming mark always wins -- it names the current frame. */
@@ -4078,15 +4184,25 @@ function wsMergeDeliveredMarks(
   next: WorkingSetState,
   held: WorkingSetState
 ): WorkingSetState {
+  const golden = wsKeepDeliveredMark(
+    next.golden_injected_fingerprint,
+    held.golden_injected_fingerprint
+  )
   return {
     ...next,
-    golden_injected_fingerprint: wsKeepDeliveredMark(
-      next.golden_injected_fingerprint,
-      held.golden_injected_fingerprint
-    ),
+    golden_injected_fingerprint: golden,
+    // The MAC names one mark: a kept mark keeps the MAC that came with it.
+    golden_injected_mac:
+      golden === next.golden_injected_fingerprint
+        ? next.golden_injected_mac
+        : held.golden_injected_mac,
     last_injected_fingerprint: wsKeepDeliveredMark(
       next.last_injected_fingerprint,
       held.last_injected_fingerprint
+    ),
+    last_delivered_fingerprint: wsKeepDeliveredMark(
+      next.last_delivered_fingerprint,
+      held.last_delivered_fingerprint
     )
   }
 }
@@ -4107,6 +4223,8 @@ function wsBlankState(scope: WorkingSetScope): WorkingSetState {
     frame_fingerprint: wsEmptyFingerprint(),
     last_injected_fingerprint: wsEmptyFingerprint(),
     golden_injected_fingerprint: wsEmptyFingerprint(),
+    golden_injected_mac: '',
+    last_delivered_fingerprint: '',
     roots: [],
     young_gen: [],
     evicted_stubs: [],
@@ -4453,9 +4571,17 @@ function wsValidateState(
         (key) =>
           key !== 'edges' &&
           key !== 'rule_window_seq' &&
-          key !== 'golden_injected_fingerprint'
+          key !== 'golden_injected_fingerprint' &&
+          key !== 'golden_injected_mac' &&
+          key !== 'last_delivered_fingerprint'
       ),
-      ['edges', 'rule_window_seq', 'golden_injected_fingerprint']
+      [
+        'edges',
+        'rule_window_seq',
+        'golden_injected_fingerprint',
+        'golden_injected_mac',
+        'last_delivered_fingerprint'
+      ]
     )
   )
     return null
@@ -4484,7 +4610,13 @@ function wsValidateState(
     !HEX64.test(rec.frame_fingerprint as string) ||
     !HEX64.test(rec.last_injected_fingerprint as string) ||
     (Object.hasOwn(rec, 'golden_injected_fingerprint') &&
-      !HEX64.test(rec.golden_injected_fingerprint as string))
+      !HEX64.test(rec.golden_injected_fingerprint as string)) ||
+    (Object.hasOwn(rec, 'golden_injected_mac') &&
+      rec.golden_injected_mac !== '' &&
+      !HEX64.test(rec.golden_injected_mac as string)) ||
+    (Object.hasOwn(rec, 'last_delivered_fingerprint') &&
+      rec.last_delivered_fingerprint !== '' &&
+      !HEX64.test(rec.last_delivered_fingerprint as string))
   )
     return null
   if (rec.active_turn_id !== null && !wsText(rec.active_turn_id, 128))
@@ -4622,6 +4754,9 @@ function wsValidateState(
     golden_injected_fingerprint:
       (rec.golden_injected_fingerprint as string | undefined) ??
       wsEmptyFingerprint(),
+    golden_injected_mac: (rec.golden_injected_mac as string | undefined) ?? '',
+    last_delivered_fingerprint:
+      (rec.last_delivered_fingerprint as string | undefined) ?? '',
     roots: rootNodes,
     young_gen: youngNodes,
     evicted_stubs: stubNodes,
@@ -4666,6 +4801,8 @@ function wsAdoptPersistedWorkingSet(
   adopted.frame_fingerprint = wsEmptyFingerprint()
   adopted.last_injected_fingerprint = wsEmptyFingerprint()
   adopted.golden_injected_fingerprint = wsEmptyFingerprint()
+  adopted.golden_injected_mac = ''
+  adopted.last_delivered_fingerprint = ''
   return adopted
 }
 type WsHeldRefusal = 'foreign' | 'unreadable' | 'newer'
@@ -5632,6 +5769,8 @@ export async function advanceWorkingSetTurn(
     state.frame_fingerprint = wsEmptyFingerprint()
     state.last_injected_fingerprint = wsEmptyFingerprint()
     state.golden_injected_fingerprint = wsEmptyFingerprint()
+    state.golden_injected_mac = ''
+    state.last_delivered_fingerprint = ''
     workingSetInjectionFingerprints.delete(workingSetInjectionKey(scope))
     for (const node of [...state.roots, ...state.young_gen])
       node.last_touched_turn = 0
@@ -6072,6 +6211,9 @@ export function renderWorkingSetFrame(
   usedBytes: number
   fingerprint: string
   goldenFingerprint: string
+  /** Which Golden Rule rendering arm produced the frame: a test-visible
+   *  marker so a branch is asserted, never inferred from its output. */
+  goldenBranch: 'none' | 'full' | 'shortened' | 'manifest' | 'suppressed'
 } {
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
   const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
@@ -6117,6 +6259,8 @@ export function renderWorkingSetFrame(
     header + handoff + goldenHeading + workingHeading + close
   )
   const goldenLines: string[] = []
+  let goldenBranch: 'none' | 'full' | 'shortened' | 'manifest' | 'suppressed' =
+    'none'
   // What the sent-mark fingerprint is taken over: the stable id plus the
   // untruncated summary of each rule this call renders. A frame may shorten
   // or rotate the text it shows, but an edit anywhere in a rule must still
@@ -6135,6 +6279,7 @@ export function renderWorkingSetFrame(
       (entry) => entry.node.kind === 'golden_rule'
     )
     goldenLines.push(...shownGolden.map((entry) => entry.line))
+    if (shownGolden.length > 0) goldenBranch = 'full'
     goldenMarkLines.push(
       ...shownGolden.map((entry) =>
         wsGoldenProjection(entry.node, entry.node.summary)
@@ -6238,6 +6383,7 @@ export function renderWorkingSetFrame(
       }
     }
     if (shortenedGolden !== null) {
+      goldenBranch = 'shortened'
       goldenLines.push(...shortenedGolden)
       // The mark keeps each rule's full text: the frame shortened it, the
       // change detection must not.
@@ -6246,6 +6392,7 @@ export function renderWorkingSetFrame(
       )
       workingLines.push(...taskHeaders.map((entry) => entry.line))
     } else {
+      goldenBranch = 'manifest'
       const idsHash = wsSha(
         golden
           .map((node) => node.id)
@@ -6335,13 +6482,15 @@ export function renderWorkingSetFrame(
     goldenFingerprint = suppressed
       ? wsSuppressedFingerprint()
       : wsNoRulesFingerprint()
+    goldenBranch = suppressed ? 'suppressed' : 'none'
     text = options?.omitGoldenRules ? fallback('') : fullText
   }
   return {
     text,
     usedBytes: Buffer.byteLength(text),
     fingerprint: wsSha(fullText),
-    goldenFingerprint
+    goldenFingerprint,
+    goldenBranch
   }
 }
 
@@ -7209,19 +7358,29 @@ export async function runWorkingSetTurnBoundary(
     }
   } else {
     // #668: a native Stop must leave both fingerprints unchanged so the next
-    // tool reply still detects the frame as uninjected.
+    // tool reply still detects the frame as uninjected. The byte count belongs
+    // to the mark, so it is restored with it: the returned identity is the one
+    // actually persisted (F0531).
     final.state.frame_fingerprint = before.frame_fingerprint
     final.state.last_injected_fingerprint = before.last_injected_fingerprint
+    final.state.used_frame_bytes = before.used_frame_bytes
   }
   await persistWorkingSet(scope, final.state)
+  if (preserveFingerprints)
+    return {
+      // Nothing was delivered: return the persisted identity, not the
+      // advanced one, so a caller can never mark as sent what the file
+      // does not record.
+      frame: '',
+      fingerprint: final.state.frame_fingerprint,
+      goldenFingerprint: final.state.golden_injected_fingerprint,
+      changed: false
+    }
   return {
     frame: final.frame,
     fingerprint: final.fingerprint,
     goldenFingerprint: final.goldenFingerprint,
-    // A preserved boundary marks nothing sent: the next call re-delivers the
-    // frame, so a pre-preserve difference must not be reported as delivered
-    // (F0472). Without the flag the ordinary comparison stands.
-    changed: preserveFingerprints ? false : changedBeforePreserve
+    changed: changedBeforePreserve
   }
 }
 
@@ -7684,34 +7843,61 @@ async function workingSetInjectionInner(
   const state = await loadWorkingSet(active)
   const parent = wsActiveParent(active)
   const full = renderWorkingSetFrame(state, parent)
-  // Send the cycle's own frame only with the rules fingerprint of that very
-  // text, so what is marked sent is always what was sent.
-  // A cycle's fingerprints are caller-supplied: accept only the HEX64 shape
-  // the persisted marks use, so an arbitrary string can never be marked sent.
-  // (A crafted HEX64 mark is still trusted: the session file is the caller's
-  // own storage and carries no integrity secret.)
+  // Send the cycle's own frame only when its fingerprint is the hash of that
+  // very text: a caller-supplied HEX64 that does not name the frame is
+  // rejected and the fresh render is used instead (F0526/F0590).
   const useCycle =
     typeof cycle.frame === 'string' &&
     cycle.frame !== '' &&
     typeof cycle.fingerprint === 'string' &&
     HEX64.test(cycle.fingerprint) &&
+    cycle.fingerprint === wsSha(cycle.frame) &&
     typeof cycle.goldenFingerprint === 'string' &&
     HEX64.test(cycle.goldenFingerprint)
   const fullText = useCycle ? cycle.frame! : full.text
   const fullFingerprint = useCycle ? cycle.fingerprint! : full.fingerprint
   const golden = useCycle ? cycle.goldenFingerprint! : full.goldenFingerprint
-  // A subagent's cycle can take the frame change that carried a new rule; the
-  // main agent still owes that rule, so an unchanged cycle sends it then.
-  if (
-    !sessionStart &&
-    !cycle.changed &&
-    (golden === state.golden_injected_fingerprint ||
-      golden === wsNoRulesFingerprint())
-  )
+  // A persisted mark suppresses the rules only when it carries the MAC the
+  // project key produces for this session. A bare HEX64 a local writer planted
+  // is not trusted, and the refusal is said out loud (F0587).
+  const rulesAlreadySent =
+    golden === state.golden_injected_fingerprint &&
+    wsGoldenMarkHasProvenance(
+      active,
+      state.golden_injected_fingerprint,
+      state.golden_injected_mac
+    )
+  if (!sessionStart && golden === state.golden_injected_fingerprint) {
+    if (!rulesAlreadySent)
+      warnSessionFile(
+        `golden-mark-provenance:${active.projectRoot}:${active.sessionId}`,
+        'the Golden Rule mark in the session file has no valid provenance; it is not trusted and the rules will be sent again.'
+      )
+    else if (!cycle.changed)
+      // A subagent's cycle can take the frame change that carried a new rule;
+      // the main agent still owes that rule, so an unchanged cycle sends it.
+      // A trusted mark means the rules are already in the conversation: an
+      // unchanged cycle has nothing to add.
+      return ''
+  }
+  if (!sessionStart && golden === wsNoRulesFingerprint() && !cycle.changed)
     return ''
   if (subagent) return fullText
-  if (!sessionStart && golden === state.golden_injected_fingerprint)
-    return renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text
+  if (!sessionStart && rulesAlreadySent) {
+    const omitted = renderWorkingSetFrame(state, parent, {
+      omitGoldenRules: true
+    })
+    // The lean text is what is delivered, so record a mark for that exact
+    // text: the rules mark describes only the rules it omits (F0524/F0591).
+    await persistInjectionMarks(
+      active,
+      golden,
+      null,
+      state,
+      wsSha(omitted.text)
+    )
+    return omitted.text
+  }
   await persistInjectionMarks(
     active,
     golden,
@@ -7729,7 +7915,8 @@ export async function persistInjectionMarks(
   scope: WorkingSetScope,
   golden: string,
   last: string | null,
-  fallback: WorkingSetState
+  fallback: WorkingSetState,
+  delivered?: string
 ): Promise<void> {
   const active = wsScope(scope)
   if (active === null) return
@@ -7792,7 +7979,16 @@ export async function persistInjectionMarks(
           {
             ...base,
             golden_injected_fingerprint: golden,
-            ...(last === null ? {} : { last_injected_fingerprint: last })
+            // Bind the mark to this project and session: the MAC names both.
+            golden_injected_mac: wsGoldenMarkMac(
+              active.projectRoot,
+              active.sessionId,
+              golden
+            ),
+            ...(last === null ? {} : { last_injected_fingerprint: last }),
+            ...(delivered === undefined
+              ? {}
+              : { last_delivered_fingerprint: delivered })
           },
           base
         ),

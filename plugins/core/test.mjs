@@ -10601,6 +10601,8 @@ const wsState = (scope, overrides = {}) => ({
   frame_fingerprint: '0'.repeat(64),
   last_injected_fingerprint: '0'.repeat(64),
   golden_injected_fingerprint: '0'.repeat(64),
+  golden_injected_mac: '',
+  last_delivered_fingerprint: '',
   roots: [],
   young_gen: [],
   evicted_stubs: [],
@@ -14794,6 +14796,35 @@ describe('PR #435 regression tests', () => {
     }
   })
 
+  it('a preserved boundary returns the identity it persisted (F0531)', async () => {
+    const root = canonicalTempDir('ns-core-ws-preserve-return-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      const first = await runWorkingSetTurnBoundary(scope, 'ev-1', 'turn-1')
+      assert.equal(first.changed, true)
+      const before = await loadWorkingSet(scope)
+      const preserved = await runWorkingSetTurnBoundary(
+        scope,
+        'ev-2',
+        'turn-2',
+        true
+      )
+      const after = await loadWorkingSet(scope)
+      assert.notEqual(after.turn_seq, before.turn_seq, 'the frame did change')
+      assert.equal(preserved.frame, '', 'nothing was delivered')
+      assert.equal(preserved.fingerprint, after.frame_fingerprint)
+      assert.equal(
+        preserved.goldenFingerprint,
+        after.golden_injected_fingerprint
+      )
+      assert.equal(after.frame_fingerprint, before.frame_fingerprint)
+      assert.equal(after.used_frame_bytes, before.used_frame_bytes)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('anchors the synthetic fallback marker to its segment', async () => {
     const root = canonicalTempDir('ns-core-ws-fallback-')
     try {
@@ -16196,7 +16227,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     })
 
   it('golden: sends the rules once, then frames without them', async () => {
-    const { root, scope } = setup('ns-gr-once-')
+    const { root, scope, path } = setup('ns-gr-once-')
     try {
       const mod = await import('./dist/index.js')
       const a = await mod.workingSetInjection(
@@ -16205,11 +16236,22 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         { sessionStart: true }
       )
       assert.match(a, /always claim first/)
-      const b = await mod.workingSetInjection(scope, { changed: true })
+      // A real cycle whose frame changed: the rules are already in the
+      // conversation, so the delivered frame leaves them out.
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.working_set.young_gen.push(
+        wsNode('mem:once', 'memory', { summary: 'once' })
+      )
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const changed = await toolCycle(scope, 'once-1')
+      assert.equal(changed.changed, true)
+      const b = await mod.workingSetInjection(scope, changed)
       assert.ok(!b.includes('Golden Rules'))
       assert.ok(!b.includes('always claim first'))
       assert.match(b, /\[NeuroStrata Working Set\]/)
-      assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
+      const quiet = await toolCycle(scope, 'once-2')
+      assert.equal(quiet.changed, false)
+      assert.equal(await mod.workingSetInjection(scope, quiet), '')
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -16250,11 +16292,14 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       const parent = JSON.parse(readFileSync(path, 'utf8'))
       parent.golden_rules = ['always claim first', 'never skip the gate']
       writeFileSync(path, JSON.stringify(parent, null, 2))
-      const next = await mod.workingSetInjection(scope, { changed: true })
+      const changed = await toolCycle(scope, 'change-1')
+      assert.equal(changed.changed, true)
+      const next = await mod.workingSetInjection(scope, changed)
       assert.match(next, /never skip the gate/)
       assert.match(next, /always claim first/)
-      const after = await mod.workingSetInjection(scope, { changed: true })
-      assert.ok(!after.includes('never skip the gate'))
+      const quiet = await toolCycle(scope, 'change-2')
+      assert.equal(quiet.changed, false)
+      assert.equal(await mod.workingSetInjection(scope, quiet), '')
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -16273,11 +16318,11 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       parent.golden_rules = ['always claim first', 'never skip the gate']
       writeFileSync(path, JSON.stringify(parent, null, 2))
       const before = JSON.parse(readFileSync(path, 'utf8')).working_set
-      const sub = await mod.workingSetInjection(
-        scope,
-        { changed: true },
-        { subagent: true }
-      )
+      const subCycle = await toolCycle(scope, 'sub-rule-1', true)
+      assert.equal(subCycle.changed, true)
+      const sub = await mod.workingSetInjection(scope, subCycle, {
+        subagent: true
+      })
       assert.match(sub, /never skip the gate/)
       const after = JSON.parse(readFileSync(path, 'utf8')).working_set
       assert.equal(
@@ -16288,6 +16333,9 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         after.last_injected_fingerprint,
         before.last_injected_fingerprint
       )
+      // A quiet subagent cycle is a boundary input a real subagent cycle
+      // cannot produce while a rule is owed (marks lag by design), so it is
+      // passed as the explicit cycle shape.
       assert.equal(
         await mod.workingSetInjection(
           scope,
@@ -16296,7 +16344,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         ),
         ''
       )
-      const main = await mod.workingSetInjection(scope, { changed: true })
+      const mainCycle = await toolCycle(scope, 'main-rule-1')
+      const main = await mod.workingSetInjection(scope, mainCycle)
       assert.match(main, /never skip the gate/)
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -16342,10 +16391,13 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       parent.golden_rules = ['always claim first', 'never skip the gate']
       writeFileSync(path, JSON.stringify(parent, null, 2))
       // A cycle rendered before the rule edit landed: old rules, new frame.
+      // The frame fingerprint is honest (it names the text); only the rules
+      // mark is stale, which is what this test is about.
+      const staleFrame = '[NeuroStrata Working Set] STALE always claim first\n'
       const stale = {
         changed: true,
-        frame: '[NeuroStrata Working Set] STALE always claim first\n',
-        fingerprint: 'a'.repeat(64),
+        frame: staleFrame,
+        fingerprint: wsHash(staleFrame),
         goldenFingerprint: 'b'.repeat(64)
       }
       const sent = await mod.workingSetInjection(scope, stale)
@@ -16398,6 +16450,106 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         before.golden_injected_fingerprint
       )
     } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a valid-HEX64 fingerprint that does not name the cycle frame is rejected (#669 P3-1)', async () => {
+    const { root, scope, path } = setup('ns-gr-wrongfp-')
+    try {
+      const mod = await import('./dist/index.js')
+      const frame = '[NeuroStrata Working Set] FORGED FRAME\n'
+      const text = await mod.workingSetInjection(scope, {
+        changed: true,
+        frame,
+        // HEX64 shape, but not sha256(frame): a caller cannot name a mark
+        // that does not describe the bytes it hands over.
+        fingerprint: 'a'.repeat(64),
+        goldenFingerprint: 'b'.repeat(64)
+      })
+      assert.ok(!text.includes('FORGED FRAME'), text)
+      assert.match(text, /always claim first/)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.notEqual(after.golden_injected_fingerprint, 'b'.repeat(64))
+      assert.match(after.golden_injected_fingerprint, /^[0-9a-f]{64}$/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: the omitted re-render is recorded as the delivered text (#669 P3-2)', async () => {
+    const { root, scope, path } = setup('ns-gr-omitmark-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      // A changed frame that does not change the rules: the next cycle must
+      // omit the rules, and the lean text it hands over needs a mark of its
+      // own -- the rules mark describes only the rules it leaves out.
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.working_set.young_gen.push(
+        wsNode('mem:omit-mark', 'memory', { summary: 'new frame line' })
+      )
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const cycle = await runWorkingSetContextCycle(scope)
+      assert.equal(cycle.changed, true)
+      const delivered = await mod.workingSetInjection(scope, cycle)
+      assert.ok(!delivered.includes('always claim first'), delivered)
+      assert.match(delivered, /\[NeuroStrata Working Set\]/)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(
+        saved.last_delivered_fingerprint,
+        wsHash(delivered),
+        'the persisted mark must name the delivered text'
+      )
+      assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a HEX64 mark without valid provenance neither suppresses nor stays silent (#670 P2-4)', async () => {
+    const { root, scope, path } = setup('ns-gr-provenance-')
+    const errors = []
+    const original = console.error
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      const first = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.match(first.golden_injected_mac, /^[0-9a-f]{64}$/)
+      assert.equal(
+        statSync(mod.__workingSetTest.injectionKeyPath(root)).mode & 0o777,
+        0o600,
+        'the mark key is not readable by other users'
+      )
+      // A local writer can copy the HEX64 mark; it cannot produce the MAC.
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.working_set.golden_injected_mac = 'b'.repeat(64)
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      console.error = (...args) => errors.push(args.map(String).join(' '))
+      const text = await mod.workingSetInjection(scope, { changed: false })
+      assert.match(text, /always claim first/, 'an unproven mark is ignored')
+      assert.ok(
+        errors.some((line) => line.includes('provenance')),
+        errors.join('\n')
+      )
+      const repaired = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.match(repaired.golden_injected_mac, /^[0-9a-f]{64}$/)
+      assert.notEqual(repaired.golden_injected_mac, 'b'.repeat(64))
+      assert.equal(
+        await mod.workingSetInjection(scope, { changed: false }),
+        '',
+        'the repaired mark suppresses again'
+      )
+    } finally {
+      console.error = original
       rmSync(root, { recursive: true, force: true })
     }
   })
@@ -16560,12 +16712,13 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     const { root, scope, path } = setup('ns-gr-cycleframe-')
     try {
       const mod = await import('./dist/index.js')
+      const cycleFrame = '[NeuroStrata Working Set] CYCLE-FRAME\n'
       const text = await mod.workingSetInjection(
         scope,
         {
           changed: false,
-          frame: '[NeuroStrata Working Set] CYCLE-FRAME\n',
-          fingerprint: 'f'.repeat(64),
+          frame: cycleFrame,
+          fingerprint: wsHash(cycleFrame),
           goldenFingerprint: 'e'.repeat(64)
         },
         { sessionStart: true }
@@ -16575,7 +16728,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       // the frame mark as `last_injected_fingerprint`.
       const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
       assert.equal(saved.golden_injected_fingerprint, 'e'.repeat(64))
-      assert.equal(saved.last_injected_fingerprint, 'f'.repeat(64))
+      assert.equal(saved.last_injected_fingerprint, wsHash(cycleFrame))
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -16689,6 +16842,10 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         parent
       )
       assert.ok(!before.text.includes('Manifest'), before.text)
+      // Assert the branch itself, not just its output: a manifest-less frame
+      // could also be the oversize fallback or the in-budget arm (F0470).
+      assert.equal(before.goldenBranch, 'shortened', before.text)
+      assert.equal(after.goldenBranch, 'shortened', after.text)
       // The rendered frame is byte-identical: the edit is in the cut tail...
       assert.equal(after.text, before.text)
       // ...but the sent-mark fingerprint covers the full rule text.

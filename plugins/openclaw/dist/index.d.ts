@@ -674,6 +674,14 @@ export interface WorkingSetState {
     /** sha of the Golden Rule lines last sent to the agent (empty fingerprint
      *  when never sent); lets later frames omit an unchanged rules block. */
     golden_injected_fingerprint: string;
+    /** Keyed integrity of `golden_injected_fingerprint` (HMAC under the
+     *  project's injection key, bound to the session id). A mark without a
+     *  matching MAC is treated as never sent (F0587). Empty when unset. */
+    golden_injected_mac: string;
+    /** sha of the exact text the injection gate last delivered, after any
+     *  omitted-rules re-render. Audit mark only: send decisions read
+     *  `last_injected_fingerprint` (F0524/F0591). Empty when never delivered. */
+    last_delivered_fingerprint: string;
     roots: WorkingSetNode[];
     young_gen: WorkingSetNode[];
     evicted_stubs: WorkingSetStub[];
@@ -698,6 +706,8 @@ export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promi
 export declare const __workingSetTest: {
     projectId(projectRoot: string): string | null;
     truncateEscapedToken(text: string, maxBytes: number): string;
+    goldenMarkMac(projectRoot: string, sessionId: string, golden: string): string;
+    injectionKeyPath(projectRoot: string): string;
 };
 /** Mirrors the first-match Rust/Lean working-set decision table exactly. */
 export declare function evaluateWorkingSetEviction(input: {
@@ -771,6 +781,9 @@ export declare function renderWorkingSetFrame(state: WorkingSetState, activeSess
     usedBytes: number;
     fingerprint: string;
     goldenFingerprint: string;
+    /** Which Golden Rule rendering arm produced the frame: a test-visible
+     *  marker so a branch is asserted, never inferred from its output. */
+    goldenBranch: 'none' | 'full' | 'shortened' | 'manifest' | 'suppressed';
 };
 /** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
 export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
@@ -901,7 +914,7 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: Worki
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, fallback: WorkingSetState): Promise<void>;
+export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, fallback: WorkingSetState, delivered?: string): Promise<void>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 /**
