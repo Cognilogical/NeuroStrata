@@ -71,11 +71,11 @@
     },
     {
       "key": "fn:store::ladybug::tests::cfg_test_control_flow_condition_blocks_fail_closed",
-      "hash": "e153102057e4cdb3a1811bf5168e0d891c85d590e09a8d16ecb40f88f888137d"
+      "hash": "520989593a5677bbd8923e2711af56246c5540012ecacdc515d7c9301cde090a"
     },
     {
       "key": "fn:store::ladybug::tests::cfg_test_inline_const_and_async_move_blocks_preserve_following_statements",
-      "hash": "82f12f237b32580cb7dade36e61d9226d43cb72d94de3e2ee215ba690ae42386"
+      "hash": "39381bae18734f18b54a2bb030f8cd721c3ca3147c97e05bbd690b32cbe5f6e7"
     },
     {
       "key": "fn:store::ladybug::tests::cfg_test_inline_parent_subtree_does_not_supply_inline_guards",
@@ -543,7 +543,7 @@
     {
       "key": "fn:store::ladybug::tests::strip_rust_comments",
       "base_hash": "6747f5d53e35d08d329dbf4f736b219cf8d322b8521deed2eb8bceeff8223624",
-      "head_hash": "8fb05e73b9b3510988b2f45e3a0e710f9f7b6aba6641d8957fa4db9bfbffd5fe"
+      "head_hash": "360211f86143d14364995605321fa55633374958ded28ed70313078ac619bff4"
     },
     {
       "key": "fn:store::ladybug::tests::wal_recovery_arms_census_and_corrupted_rename",

@@ -57899,6 +57899,7 @@ eurostrata\src\daemon.rs",
             }
             if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
                 let mut depth = 1usize;
+                let mut saw_newline = false;
                 i += 2;
                 while i < bytes.len() && depth > 0 {
                     if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
@@ -57910,12 +57911,16 @@ eurostrata\src\daemon.rs",
                     } else {
                         if bytes[i] == b'\n' {
                             out.push(b'\n');
+                            saw_newline = true;
                         }
                         i += 1;
                     }
                 }
                 if depth > 0 {
                     return Err("unterminated block comment".to_string());
+                }
+                if !saw_newline {
+                    out.push(b' ');
                 }
                 continue;
             }
@@ -65841,6 +65846,14 @@ eurostrata\src\daemon.rs",
                 "inline async move block without semicolon",
                 "#[cfg(test)] async move { () } Database::new(request.local_path, config);",
             ),
+            (
+                "inline async/**/move block without semicolon",
+                "#[cfg(test)] async/**/move/**/{ () } Database::new(request.local_path, config);",
+            ),
+            (
+                "inline const/**/block without semicolon",
+                "#[cfg(test)] const/**/{ () } Database::new(request.local_path, config);",
+            ),
         ] {
             let source = valid_wal.replace(needle, &format!("    {snippet}\n{needle}"));
             let modules = vec![("ladybug.rs".to_string(), source)];
@@ -65894,6 +65907,36 @@ eurostrata\src\daemon.rs",
                 "keep",
                 "const",
             ),
+            (
+                "const fn item",
+                "#[cfg(test)] const fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+                "keep",
+                "Database::new(",
+            ),
+            (
+                "const/**/fn item",
+                "#[cfg(test)] const/**/fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+                "keep",
+                "Database::new(",
+            ),
+            (
+                "const unsafe fn item",
+                "#[cfg(test)] const unsafe fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+                "keep",
+                "Database::new(",
+            ),
+            (
+                "const async fn item",
+                "#[cfg(test)] const async fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+                "keep",
+                "Database::new(",
+            ),
+            (
+                "const extern fn item",
+                "#[cfg(test)] const extern \"C\" fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+                "keep",
+                "Database::new(",
+            ),
         ] {
             let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
             for negative in [false, true] {
@@ -65921,6 +65964,33 @@ eurostrata\src\daemon.rs",
 
     #[test]
     fn cfg_test_control_flow_condition_blocks_fail_closed() {
+        assert_eq!(
+            strip_rust_comments("async/**/move/**/{ () }").expect("strips"),
+            "async move { () }"
+        );
+        assert_eq!(
+            strip_rust_comments("else/**/if").expect("strips"),
+            "else if"
+        );
+        assert_eq!(
+            strip_rust_comments("else/*\n*/if").expect("strips"),
+            "else\nif"
+        );
+
+        let else_comment_repro = "pub fn for_testing() {\n    #[cfg(test)]\n    if false {} else/**/if true {\n        let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n        Self::with_system_config();\n    }\n}\n";
+        let else_comment_prod = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            else_comment_repro.to_string(),
+        )])
+        .expect("else/**/if control must parse");
+        let Err(error) = check_for_testing_uses_small_max_db_size(&else_comment_prod[0].1) else {
+            panic!("else/**/if control must fail for_testing guard");
+        };
+        assert!(
+            error.contains("max_db_size"),
+            "else/**/if control error must name max_db_size: {error}"
+        );
+
         let exact_repro = "pub fn for_testing() {\n    #[cfg(test)]\n    if { true } {\n        let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n        Self::with_system_config();\n    }\n}\n";
         let repro_modules = vec![("ladybug.rs".to_string(), exact_repro.to_string())];
         let Err(error) = production_ladybug_sources(&repro_modules) else {
@@ -66000,6 +66070,10 @@ eurostrata\src\daemon.rs",
             (
                 "else if block condition",
                 "#[cfg(test)] if false {} else if { true } { () }",
+            ),
+            (
+                "else/**/if block condition",
+                "#[cfg(test)] if false {} else/**/if { true } { () }",
             ),
         ] {
             let source = format!("fn f() {{\n    {snippet}\n}}\n");
