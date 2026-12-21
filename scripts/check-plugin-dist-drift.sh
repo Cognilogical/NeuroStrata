@@ -72,6 +72,47 @@ if [ -n "$untracked" ]; then
   status=1
 fi
 
+# Per-adapter artifact set and parse checks (#746 F0463/F0601): each layer must
+# emit exactly its four tracked artifacts, each bundle must parse, and each
+# sourcemap must embed THIS core source -- so a stale adapter fails by name
+# instead of hiding in one global diff.
+expected="index.d.ts index.d.ts.map index.js index.js.map"
+for d in "${adapters[@]}"; do
+  actual=$(cd "$d/dist" && find . -type f | sed 's|^\./||' | sort | tr '\n' ' ')
+  if [ "$actual" != "$expected " ]; then
+    echo "::error::$d emits [$actual], expected [$expected]" >&2
+    status=1
+  fi
+  if ! node --check "$d/dist/index.js"; then
+    echo "::error::$d/dist/index.js does not parse" >&2
+    status=1
+  fi
+  if ! node -e 'for (const f of process.argv.slice(1)) JSON.parse(require("fs").readFileSync(f, "utf8"))' \
+    "$d/dist/index.js.map" "$d/dist/index.d.ts.map"; then
+    echo "::error::$d has a sourcemap that is not JSON" >&2
+    status=1
+  fi
+  if ! node - "$d" <<'NODE'
+const fs = require('fs')
+const d = process.argv[2]
+const map = JSON.parse(fs.readFileSync(`${d}/dist/index.js.map`, 'utf8'))
+const i = map.sources.findIndex((s) => s.endsWith('core/index.ts'))
+if (i < 0 || !Array.isArray(map.sourcesContent)) {
+  console.error(`::error::${d}: sourcemap does not embed core/index.ts`)
+  process.exit(1)
+}
+const embedded = String(map.sourcesContent[i]).replace(/\r\n/g, '\n')
+const current = fs.readFileSync('plugins/core/index.ts', 'utf8').replace(/\r\n/g, '\n')
+if (embedded !== current) {
+  console.error(`::error::${d}: dist was built from a different core/index.ts`)
+  process.exit(1)
+}
+NODE
+  then
+    status=1
+  fi
+done
+
 if [ "$status" -ne 0 ]; then
   exit 1
 fi
