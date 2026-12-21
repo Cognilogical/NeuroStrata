@@ -441,7 +441,7 @@ impl Outbox {
         {
             // Roll back the partial line so a retry starts at a clean boundary
             // instead of relying on this truncate-on-next-append repair.
-            let _ = file.set_len(prior_len);
+            let _ = crate::util::truncate_open_file(&file, prior_len);
             let _ = file.sync_all();
             return Err(format!("outbox WAL append failed: {error}"));
         }

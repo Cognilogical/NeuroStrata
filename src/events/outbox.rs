@@ -601,45 +601,9 @@ impl AppendTarget for File {
         self.sync_data()
     }
 
-    #[cfg(not(windows))]
     fn truncate_to(&self, len: u64) -> std::io::Result<()> {
-        self.set_len(len)
+        crate::util::truncate_open_file(self, len)
     }
-
-    /// Windows refuses to change the length through an append-only handle, so
-    /// the same file is reopened for writing.
-    #[cfg(windows)]
-    fn truncate_to(&self, len: u64) -> std::io::Result<()> {
-        use std::os::windows::io::{AsRawHandle, FromRawHandle};
-        const GENERIC_WRITE: u32 = 0x4000_0000;
-        const SHARE_READ_WRITE_DELETE: u32 = 0x7;
-        // SAFETY: `self` keeps the handle open for the whole call.
-        let reopened = unsafe {
-            ReOpenFile(
-                self.as_raw_handle(),
-                GENERIC_WRITE,
-                SHARE_READ_WRITE_DELETE,
-                0,
-            )
-        };
-        if reopened as isize == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: the call succeeded, and nothing else owns the new handle.
-        let writable = unsafe { File::from_raw_handle(reopened) };
-        writable.set_len(len)
-    }
-}
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-    fn ReOpenFile(
-        original: *mut std::ffi::c_void,
-        desired_access: u32,
-        share_mode: u32,
-        flags_and_attributes: u32,
-    ) -> *mut std::ffi::c_void;
 }
 
 /// Why one durable line write failed, and whether the file was left
