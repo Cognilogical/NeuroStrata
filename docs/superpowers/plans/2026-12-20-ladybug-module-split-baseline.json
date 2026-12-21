@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "issue": 858,
+  "milestone": "M0: Spec, baseline, and red-first guardrails",
+  "commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+  "source_file": "src/store/ladybug.rs",
+  "source": {
+    "lines": 77595,
+    "bytes": 3232918,
+    "sha256": "c34b81c8161b7975c736980e976e45391c437d50ae2f3ed0447af39b19a552ef"
+  },
+  "static_counts": {
+    "test_declarations": 811,
+    "test_attr": 160,
+    "tokio_test_attr": 651,
+    "cfg_test_occurrences": 134,
+    "mod_tests": {
+      "start_line": 29825,
+      "end_line": 56828,
+      "lines": 27004,
+      "test_declarations": 505
+    },
+    "track_caller": 9,
+    "location_caller": 24,
+    "use_super_star": 12,
+    "impl_ladybug_store_blocks": 12,
+    "commits_30d": 70,
+    "eval_registry": {
+      "suites_total": 32,
+      "suites_referencing_ladybug": 17,
+      "unique_ladybug_paths": 172,
+      "tests_refs": 139
+    },
+    "vector_store_impl": {
+      "start_line": 20555,
+      "end_line": 25539,
+      "lines": 4985
+    },
+    "search_inner_with_prefilter": {
+      "start_line": 410,
+      "end_line": 1937,
+      "lines": 1528
+    }
+  },
+  "inventory": {
+    "schema_version": 1,
+    "item_count": 1668,
+    "inventory_sha256": "8cb63d815f3d1888c398fcff739aad6ce7874ef7bcdf5de89f526d7b6ba03240",
+    "files": ["src/store/ladybug.rs"]
+  },
+  "guards": [
+    {
+      "kind": "source_guard_test",
+      "path": "tests/raw_distance_contract.rs"
+    },
+    {
+      "kind": "source_guard_test",
+      "path": "tests/recall_exact_identifier.rs"
+    },
+    {
+      "kind": "source_guard_test",
+      "path": "tests/vocabulary/v8_decision_test.rs"
+    },
+    {
+      "kind": "source_anchor",
+      "path": "src/store/ladybug.rs",
+      "line": 50714,
+      "anchor": "include_str!(\"ladybug.rs\")"
+    },
+    {
+      "kind": "source_anchor",
+      "path": "src/store/ladybug.rs",
+      "line": 40284,
+      "anchor": "for_testing_uses_small_max_db_size"
+    },
+    {
+      "kind": "capability_anchor",
+      "path": "docs/capabilities.json",
+      "anchor": "ontology_catalog_project"
+    }
+  ],
+  "commands": [
+    "python3 scripts/verify-store-split.py inventory --root . --out \"$TMPDIR/baseline-inventory.json\"",
+    "wc -l -c src/store/ladybug.rs",
+    "shasum -a 256 src/store/ladybug.rs",
+    "git rev-list --count --since=2026-11-20T18:12:41-05:00 --until=2026-12-20T18:12:41-05:00 45b91cbd16069b11cb723de87dffb5e02c0c6165 -- src/store/ladybug.rs",
+    "python3 scripts/test_verify_store_split.py BaselineArtifactTests.test_baseline_artifact_matches_clean_tree",
+    "bash scripts/test-verify-store-split.sh"
+  ],
+  "status": "frozen",
+  "authoritative_test_manifests": "captured in approved execution workflow (Task 4)"
+}

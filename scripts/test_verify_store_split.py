@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fixture tests for scripts/verify-store-split.py (TDD red-first)."""
+import hashlib
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -9,6 +11,10 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("verify-store-split.py")
 REPO_ROOT = Path(__file__).resolve().parents[1]
+BASELINE_ARTIFACT = (
+    REPO_ROOT
+    / "docs/superpowers/plans/2026-12-20-ladybug-module-split-baseline.json"
+)
 
 
 def write(root: Path, rel: str, text: str) -> None:
@@ -625,6 +631,282 @@ fn b() {}
         result = inventory(self.root, self.root / "manifest.json")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("Traceback", result.stderr)
+
+
+class BaselineArtifactTests(unittest.TestCase):
+    def test_baseline_artifact_matches_clean_tree(self) -> None:
+        self.assertTrue(
+            BASELINE_ARTIFACT.is_file(),
+            f"missing baseline artifact: {BASELINE_ARTIFACT}",
+        )
+        baseline = json.loads(BASELINE_ARTIFACT.read_text(encoding="utf-8"))
+
+        self.assertEqual(
+            set(baseline),
+            {
+                "schema_version",
+                "issue",
+                "milestone",
+                "commit",
+                "source_file",
+                "source",
+                "static_counts",
+                "inventory",
+                "guards",
+                "commands",
+                "status",
+                "authoritative_test_manifests",
+            },
+        )
+        self.assertEqual(baseline["schema_version"], 1)
+        self.assertEqual(baseline["issue"], 858)
+        self.assertEqual(
+            baseline["milestone"], "M0: Spec, baseline, and red-first guardrails"
+        )
+        self.assertEqual(
+            baseline["commit"], "45b91cbd16069b11cb723de87dffb5e02c0c6165"
+        )
+        self.assertEqual(baseline["source_file"], "src/store/ladybug.rs")
+        self.assertEqual(baseline["status"], "frozen")
+        self.assertEqual(
+            baseline["authoritative_test_manifests"],
+            "captured in approved execution workflow (Task 4)",
+        )
+
+        source_path = REPO_ROOT / baseline["source_file"]
+        source_bytes = source_path.read_bytes()
+        source_text = source_bytes.decode("utf-8")
+        lines = source_text.splitlines()
+        self.assertEqual(
+            baseline["source"],
+            {
+                "lines": len(lines),
+                "bytes": len(source_bytes),
+                "sha256": hashlib.sha256(source_bytes).hexdigest(),
+            },
+        )
+
+        def block_range(start_pattern: str) -> dict[str, int]:
+            start_line = next(
+                idx
+                for idx, line in enumerate(lines, 1)
+                if re.match(start_pattern, line)
+            )
+            end_line = next(
+                idx
+                for idx in range(start_line + 1, len(lines) + 1)
+                if lines[idx - 1] == "}"
+            )
+            return {
+                "start_line": start_line,
+                "end_line": end_line,
+                "lines": end_line - start_line + 1,
+            }
+
+        mod_tests_start = next(
+            idx for idx, line in enumerate(lines, 1) if line == "mod tests {"
+        )
+        mod_tests_end = next(
+            idx
+            for idx in range(mod_tests_start + 1, len(lines) + 1)
+            if lines[idx - 1] == "}"
+        )
+        mod_tests_lines = lines[mod_tests_start - 1 : mod_tests_end]
+
+        test_attr = sum(1 for line in lines if re.match(r"^\s*#\[test\]", line))
+        tokio_test_attr = sum(
+            1 for line in lines if re.match(r"^\s*#\[tokio::test", line)
+        )
+        test_declaration_re = re.compile(
+            r"^\s*#\[(?:test|tokio::test)(?:\(|\])"
+        )
+        commits_result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(REPO_ROOT),
+                "rev-list",
+                "--count",
+                "--since=2026-11-20T18:12:41-05:00",
+                "--until=2026-12-20T18:12:41-05:00",
+                "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+                "--",
+                baseline["source_file"],
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(commits_result.returncode, 0, commits_result.stderr)
+
+        eval_registry_raw = (REPO_ROOT / "eval" / "registry.json").read_text(
+            encoding="utf-8"
+        )
+        eval_registry = json.loads(eval_registry_raw)
+        suites = eval_registry["suites"]
+        ladybug_path_re = re.compile(
+            r"store::ladybug(?:::[A-Za-z_][A-Za-z0-9_]*)+"
+        )
+        self.assertEqual(
+            baseline["static_counts"],
+            {
+                "test_declarations": test_attr + tokio_test_attr,
+                "test_attr": test_attr,
+                "tokio_test_attr": tokio_test_attr,
+                "cfg_test_occurrences": len(
+                    re.findall(r"#\[cfg\(test\)\]", source_text)
+                ),
+                "mod_tests": {
+                    "start_line": mod_tests_start,
+                    "end_line": mod_tests_end,
+                    "lines": len(mod_tests_lines),
+                    "test_declarations": sum(
+                        1
+                        for line in mod_tests_lines
+                        if test_declaration_re.match(line)
+                    ),
+                },
+                "track_caller": len(
+                    re.findall(r"#\[track_caller\]", source_text)
+                ),
+                "location_caller": len(
+                    re.findall(r"Location::caller\(\)", source_text)
+                ),
+                "use_super_star": sum(
+                    1
+                    for line in lines
+                    if re.match(r"^\s*use super::\*;", line)
+                ),
+                "impl_ladybug_store_blocks": sum(
+                    1
+                    for line in lines
+                    if re.match(r"^\s*impl\s+LadybugStore\s*\{", line)
+                ),
+                "commits_30d": int(commits_result.stdout.strip()),
+                "eval_registry": {
+                    "suites_total": len(suites),
+                    "suites_referencing_ladybug": sum(
+                        1
+                        for suite in suites.values()
+                        if "ladybug" in json.dumps(suite)
+                    ),
+                    "unique_ladybug_paths": len(
+                        set(ladybug_path_re.findall(eval_registry_raw))
+                    ),
+                    "tests_refs": sum(
+                        1
+                        for suite in suites.values()
+                        for test in suite.get("tests", [])
+                        if test.startswith("store::ladybug::")
+                        and not test.startswith(
+                            "store::ladybug::store_migration::"
+                        )
+                    ),
+                },
+                "vector_store_impl": block_range(
+                    r"^impl VectorStore for LadybugStore \{$"
+                ),
+                "search_inner_with_prefilter": block_range(
+                    r"^async fn search_inner_with_prefilter\("
+                ),
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "baseline-inventory.json"
+            result = inventory(REPO_ROOT, out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+            manifest = json.loads(out.read_text(encoding="utf-8"))
+        manifest_items = manifest["items"]
+        canonical_items = sorted(manifest_items, key=lambda item: item["key"])
+        canonical_json = json.dumps(
+            canonical_items, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(
+            baseline["inventory"],
+            {
+                "schema_version": 1,
+                "item_count": len(manifest_items),
+                "inventory_sha256": hashlib.sha256(canonical_json).hexdigest(),
+                "files": sorted({item["file"] for item in manifest_items}),
+            },
+        )
+
+        expected_guards = [
+            {"kind": "source_guard_test", "path": "tests/raw_distance_contract.rs"},
+            {
+                "kind": "source_guard_test",
+                "path": "tests/recall_exact_identifier.rs",
+            },
+            {
+                "kind": "source_guard_test",
+                "path": "tests/vocabulary/v8_decision_test.rs",
+            },
+            {
+                "kind": "source_anchor",
+                "path": "src/store/ladybug.rs",
+                "line": 50714,
+                "anchor": 'include_str!("ladybug.rs")',
+            },
+            {
+                "kind": "source_anchor",
+                "path": "src/store/ladybug.rs",
+                "line": 40284,
+                "anchor": "for_testing_uses_small_max_db_size",
+            },
+            {
+                "kind": "capability_anchor",
+                "path": "docs/capabilities.json",
+                "anchor": "ontology_catalog_project",
+            },
+        ]
+        self.assertEqual(baseline["guards"], expected_guards)
+        for guard in expected_guards:
+            guard_path = REPO_ROOT / guard["path"]
+            self.assertTrue(guard_path.is_file(), guard["path"])
+            if guard["kind"] == "source_guard_test":
+                self.assertIn(
+                    "ladybug.rs", guard_path.read_text(encoding="utf-8")
+                )
+            elif guard["kind"] == "source_anchor":
+                anchor_line = lines[guard["line"] - 1]
+                self.assertIn(guard["anchor"], anchor_line)
+        capabilities = json.loads(
+            (REPO_ROOT / "docs/capabilities.json").read_text(encoding="utf-8")
+        )
+        capability_entries: list[dict] = []
+
+        def collect_entries(node) -> None:
+            if isinstance(node, dict):
+                if "symbol" in node:
+                    capability_entries.append(node)
+                for value in node.values():
+                    collect_entries(value)
+            elif isinstance(node, list):
+                for value in node:
+                    collect_entries(value)
+
+        collect_entries(capabilities)
+        self.assertIn(
+            {
+                "kind": "rust_fn",
+                "file": "src/store/ladybug.rs",
+                "symbol": "ontology_catalog_project",
+            },
+            capability_entries,
+        )
+
+        self.assertIsInstance(baseline["commands"], list)
+        self.assertTrue(baseline["commands"])
+        self.assertTrue(all(isinstance(command, str) for command in baseline["commands"]))
+        self.assertTrue(
+            any(
+                "verify-store-split.py inventory" in command
+                for command in baseline["commands"]
+            )
+        )
 
 
 if __name__ == "__main__":
