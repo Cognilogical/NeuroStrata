@@ -154,7 +154,14 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
                     if s == claim.holder.session_id
                         && (claim.ended.is_none()
                             || task.get("status").and_then(Value::as_str)
-                                != Some("in_progress")) =>
+                                != Some("in_progress")
+                            // F0081 (#746): an end by the holder's own session
+                            // is the kernel's resume state, not an older
+                            // daemon's contradiction of the fields. The end
+                            // itself moved the task's update clock, so judging
+                            // the fields' claim by that clock would refuse the
+                            // legitimate resume for a whole stale window.
+                            || ended_by_holder_session(&claim)) =>
                 {
                     return Some(claim);
                 }
@@ -568,24 +575,34 @@ pub fn write_claim(task: &mut Map<String, Value>, claim: &Claim, assignee: Optio
     }
 }
 
+/// Whether `claim` was ended by its holder's own session: the kernel's
+/// resume state (`EndedByHolderSession`, revived by `ReviveOwnEnded`). A
+/// `SessionEnded` end with no author counts as the holder's, as it did before
+/// authorship was recorded. [`state`] judges the end by this, and
+/// [`read_claim`] keeps such an object instead of reading the compatibility
+/// fields as a fresh legacy claim (F0081, #746).
+pub fn ended_by_holder_session(claim: &Claim) -> bool {
+    claim.ended.as_ref().is_some_and(|e| {
+        e.reason == EndReason::SessionEnded
+            && e.by
+                .as_ref()
+                .is_none_or(|b| b.session_id == claim.holder.session_id)
+    })
+}
+
 /// Liveness of the claim. A legacy claim follows the task `updated_at` rule;
 /// any other claim follows its own `seen_at`.
 ///
 /// `EndedByHolderSession` (the holder's own session revives its claim,
-/// `ReviveOwnEnded`) needs an end with reason `SessionEnded`, which nothing
-/// writes yet: the branch is inert until session end is recorded with the
-/// /clear handover (session ownership plan 4). Every end written today
-/// (released, completed, stale, taken over) reads as `EndedOther`.
+/// `ReviveOwnEnded`) needs an end with reason `SessionEnded`, written when a
+/// session ends. The revive is also time-bounded ([`revive_due`]). Every
+/// other end (released, completed, stale, taken over) reads as `EndedOther`.
 pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
     if claim.legacy {
         return by_task_update(task_updated_at, now);
     }
-    if let Some(e) = &claim.ended {
-        let own = e.reason == EndReason::SessionEnded
-            && e.by
-                .as_ref()
-                .is_none_or(|b| b.session_id == claim.holder.session_id);
-        return if own {
+    if claim.ended.is_some() {
+        return if ended_by_holder_session(claim) {
             KernelClaimState::EndedByHolderSession
         } else {
             KernelClaimState::EndedOther
@@ -681,6 +698,29 @@ pub fn relation_of(claim: Option<&Claim>, caller_session: Option<&str>) -> Kerne
 pub fn names_holder(claim: Option<&Claim>, row_holder: &str, named: Option<&str>) -> bool {
     let holder = claim_holder(claim, row_holder);
     named.is_some_and(|n| !n.trim().is_empty() && n.trim() == holder)
+}
+
+/// Whether a takeover's owner-supplied confirmation matches the stored claim
+/// (F0083, #746): the claim's own `claimed_at`, or, for a claim with no claim
+/// time (a legacy row), the task's `updated_at`, its lease clock. `supplied`
+/// is compared as an instant, so the caller may copy the stamp from
+/// `task_get` in any equivalent RFC3339 spelling. The stored row, never the
+/// caller's `holder_session_id`, decides what is being confirmed.
+pub fn takeover_confirmed(
+    claim: Option<&Claim>,
+    task_updated_at: Option<i64>,
+    supplied: Option<&str>,
+) -> bool {
+    let Some(supplied) = supplied.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(supplied) = parse_rfc3339_instant(supplied) else {
+        return false;
+    };
+    match claim.and_then(|c| c.claimed_at.as_deref()) {
+        Some(at) => parse_rfc3339_instant(at) == Some(supplied),
+        None => task_updated_at.is_some_and(|u| supplied.timestamp() == u),
+    }
 }
 
 /// The session holding the task: the claim object's holder, else the row's
@@ -1568,6 +1608,52 @@ mod tests {
                 false
             ),
             KernelClaimDecision::RefuseLiveHolder
+        );
+    }
+
+    /// F0081 (#746): a claim its own session ended is the kernel's resume
+    /// state, not an older daemon's contradiction of the fields. The end
+    /// itself moved the task's update clock, so judging the fields' claim by
+    /// that clock refuses the legitimate resume for a whole stale window; the
+    /// claim's own record decides.
+    #[test]
+    fn a_session_ended_claim_resumes_through_its_own_record() {
+        use crate::formal_kernel::{
+            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+        };
+        let mut task = Map::new();
+        let mut c = claim(10);
+        let _ = end_claim(&mut c, EndReason::SessionEnded, &ts(5), None, None);
+        write_claim(&mut task, &c, Some("A"));
+        // The compatibility copy beside the ended object still names the
+        // session that ended (an older reader, or a crash before it dropped).
+        task.insert("session_id".into(), json!("A"));
+        task.insert("status".into(), json!("in_progress"));
+        // The end's own write, a moment ago: the update clock is not quiet.
+        task.insert("updated_at".into(), json!(ts(5)));
+        let row = Value::Object(task);
+        let read = read_claim(&row).expect("a claim");
+        assert!(
+            !read.legacy,
+            "an end by the holder's own session is the claim's record: {read:?}"
+        );
+        assert_eq!(
+            read.ended.as_ref().map(|e| e.reason),
+            Some(EndReason::SessionEnded)
+        );
+        let st = state(&read, updated_at_of(Some(&row), NOW), NOW);
+        assert_eq!(st, KernelClaimState::EndedByHolderSession);
+        assert_eq!(
+            evaluate_claim_decision(
+                KernelTaskStatus::InProgress,
+                relation_of(Some(&read), Some("B")),
+                st,
+                false,
+                false,
+                false
+            ),
+            KernelClaimDecision::TakeoverStaleHolder,
+            "the successor resumes instead of being refused a live claim"
         );
     }
 

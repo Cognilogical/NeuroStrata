@@ -25063,6 +25063,52 @@ impl VectorStore for LadybugStore {
         .await
     }
 
+    /// F0342 (#746): two bounded queries instead of listing the namespace.
+    /// The target row is fetched by id (so its presence is decided without a
+    /// scan), then at most `limit` other task rows, ordered by id so the
+    /// candidate set is deterministic. Candidates only: `related_rulings`
+    /// still filters retirement, archive and relevance in Rust.
+    async fn list_task_row_candidates(
+        &self,
+        namespace: &str,
+        keep_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let namespace = namespace.to_string();
+        let keep_id = keep_id.to_string();
+        let lim = limit.max(1) as i64;
+        self.with_conn(move |conn| {
+            let safe_ns = escape_ladybug_string(&namespace);
+            let safe_keep = escape_ladybug_string(&keep_id);
+            let select = "m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata";
+            let queries = [
+                format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.memory_type = 'task' AND m.id = '{safe_keep}' RETURN {select} LIMIT 1"
+                ),
+                format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.memory_type = 'task' AND m.id <> '{safe_keep}' RETURN {select} ORDER BY m.id LIMIT {lim}"
+                ),
+            ];
+            let mut out = Vec::new();
+            for query in queries {
+                let rows = conn.query(&query).map_err(|e| anyhow::anyhow!("{e}"))?;
+                for row in rows {
+                    let r = row.row_result().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let id = r.first().map(|v| format!("{v}")).unwrap_or_default();
+                    let payload = memory_payload_from_row(&r[1..]);
+                    out.push(crate::traits::SearchResult {
+                        id,
+                        score: 0.0,
+                        payload,
+                        evidence: None,
+                    });
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// One query, at most one row back. Metadata is stored as the
     /// `serde_json` text of the row's metadata, which writes object keys
     /// unescaped, so a key's name is a substring of that text; `list_pinned`

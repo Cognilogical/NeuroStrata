@@ -1390,6 +1390,13 @@ pub(crate) fn latest_handoff(row: &SearchResult) -> Option<Value> {
 /// records no folder counts everywhere, an ended one only counts in its
 /// folder. At
 /// most [`HANDOFF_MAX_ITEMS`] entries (P3-17).
+///
+/// F0534 (#746): the ended arm is deliberately FOLDER-scoped, not
+/// holder-scoped. An ended claim is free work: its handoff is disclosed to
+/// whoever starts in that folder, whichever session held it before, and is
+/// withheld from a starter in another folder even when the old holder is the
+/// starting session. The earlier RETIRED disposition claimed holder scoping;
+/// this note re-scopes it.
 pub(crate) fn handoffs_for(
     rows: &[SearchResult],
     session: &str,
@@ -3670,6 +3677,35 @@ mod tests {
         assert!(!super::session_evidenced_in_root(root, NS, "ses-real"));
     }
 
+    /// F0117 (#746): the layout is one shared path. A session file relocated
+    /// anywhere else under the worktree (a nested folder, a backup suffix) is
+    /// not read as this folder's evidence, so moving the file can never
+    /// silently widen authority.
+    #[tokio::test]
+    async fn a_relocated_session_file_is_not_evidence() {
+        let repo = git_repo();
+        let root = repo.path();
+        let ns_dir = root.join(".NeuroStrata");
+        std::fs::create_dir_all(ns_dir.join("sessions")).unwrap();
+        let body = json!({ "namespace": NS, "session_id": "ses-real" }).to_string();
+        std::fs::write(ns_dir.join("sessions").join("active_session.json"), &body).unwrap();
+        std::fs::write(ns_dir.join("active_session.json.bak"), &body).unwrap();
+        assert_eq!(
+            super::session_file_evidence(root, NS, "ses-real"),
+            super::SessionFileEvidence::Absent
+        );
+        assert_eq!(
+            super::active_session_path(root),
+            ns_dir.join("active_session.json")
+        );
+        // The canonical path is the only one read.
+        std::fs::write(ns_dir.join("active_session.json"), &body).unwrap();
+        assert_eq!(
+            super::session_file_evidence(root, NS, "ses-real"),
+            super::SessionFileEvidence::NamedButUnattested
+        );
+    }
+
     /// #766 P1 regression: `daemon.token` is the ordinary bearer every plugin
     /// holds, so it plus folder write access must not forge daemon-issued
     /// session evidence. The attestation is keyed by the operator-derived
@@ -4654,7 +4690,20 @@ mod tests {
         // the input: the output must keep input order (no recency sort), so
         // the permutation is pinned rather than one item's presence.
         let younger = handoff_row("t-younger", "ses-b", Some("/repo/one"), Some(NOW - 1), NOW);
-        let rows = vec![recent, younger, old, own_elsewhere, own_empty, own_ended];
+        // F0534 (#746): the ended arm is folder-scoped, not holder-scoped.
+        // Another holder's ended claim in this folder is disclosed; the same
+        // starting session's ended claim in another folder is not.
+        let other_ended_elsewhere =
+            handoff_row("t-other-x", "ses-b", Some("/repo/two"), Some(NOW - 10), NOW);
+        let rows = vec![
+            recent,
+            younger,
+            old,
+            own_elsewhere,
+            own_empty,
+            own_ended,
+            other_ended_elsewhere,
+        ];
         let shown = handoffs_for(&rows, "ses-new", "/repo/one", NOW);
         let ids: Vec<&str> = shown.iter().filter_map(|h| h["task_id"].as_str()).collect();
         // A stored empty worktree is no folder, not a folder named "" (#746).

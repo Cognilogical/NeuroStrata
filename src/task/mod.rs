@@ -2443,8 +2443,9 @@ const RELATED_RULINGS_TEXT_MAX_BYTES: usize = 2048;
 /// How long `related_rulings` may spend on one stage (the store listing and
 /// the assembly) before the reply gives up on it.
 const RELATED_RULINGS_TIMEOUT_SECS: u64 = 5;
-/// F0342 (#746): accepted bound for the full-namespace scan (no index).
-/// The scan is capped to avoid unbounded work on large namespaces.
+/// F0342 (#746): the store-side candidate bound for `related_rulings`.
+/// The lookup returns the target row plus at most this many other task rows;
+/// the assembly never sees an unbounded namespace scan.
 const RELATED_RULINGS_MAX_SCAN_ROWS: usize = 2048;
 
 /// Whether a principal is one of the trusted administrative identities. One
@@ -2738,15 +2739,22 @@ async fn related_rulings(
 ) -> Result<Vec<Value>, String> {
     let budget = std::time::Duration::from_secs(RELATED_RULINGS_TIMEOUT_SECS);
     // P2-8: bounded await so a stuck store read cannot stall get/claim replies.
-    let rows = tokio::time::timeout(budget, store.list(namespace, None, Some("task")))
-        .await
-        .map_err(|_| format!("timed out after {budget:?} listing tasks for related_rulings"))?
-        .map_err(|e| format!("could not list tasks for related_rulings: {e}"))?;
+    // F0342 (#746): the bound is the store's, not a post-list truncation: the
+    // lookup returns the target row plus at most
+    // RELATED_RULINGS_MAX_SCAN_ROWS other task rows, and never lists the
+    // whole namespace.
+    let rows = tokio::time::timeout(
+        budget,
+        store.list_task_row_candidates(namespace, task_id, RELATED_RULINGS_MAX_SCAN_ROWS),
+    )
+    .await
+    .map_err(|_| format!("timed out after {budget:?} listing tasks for related_rulings"))?
+    .map_err(|e| format!("could not list tasks for related_rulings: {e}"))?;
     // F0294 (#746): do not disclose another task's notes to a caller that
     // cannot read that task. Same ReBAC read check as direct task access.
     // Only enforce when a request scope is present; unscoped internal callers
     // keep existing behavior.
-    let mut rows: Vec<_> = if let Some(principal) = crate::server::request_principal() {
+    let rows: Vec<_> = if let Some(principal) = crate::server::request_principal() {
         rows.into_iter()
             .filter(|r| {
                 crate::rebac::can_read_memory(&principal, &r.payload.user_id, &r.payload.metadata)
@@ -2755,19 +2763,6 @@ async fn related_rulings(
     } else {
         rows
     };
-    // F0342 (#746): bound the scan; keep the target task row so missing-task
-    // detection remains correct.
-    if rows.len() > RELATED_RULINGS_MAX_SCAN_ROWS {
-        let mut kept: Vec<_> = rows.iter().filter(|r| r.id == task_id).cloned().collect();
-        for r in rows
-            .into_iter()
-            .filter(|r| r.id != task_id)
-            .take(RELATED_RULINGS_MAX_SCAN_ROWS.saturating_sub(kept.len()))
-        {
-            kept.push(r);
-        }
-        rows = kept;
-    }
     let namespace = namespace.to_string();
     let task_id = task_id.to_string();
     bounded_blocking(budget, "assembling related_rulings", move || {
@@ -8553,11 +8548,15 @@ pub(crate) enum ClaimOutcome {
     Refused(String),
 }
 
-/// A `task_claim` takeover request: why, and which session it replaces.
+/// A `task_claim` takeover request: why, which session it replaces, and the
+/// owner-supplied confirmation of that claim.
 #[derive(Clone, Copy)]
 pub(crate) struct Takeover<'a> {
     pub reason: &'a str,
     pub holder: Option<&'a str>,
+    /// The stored claim's `claimed_at` (or a legacy row's `updated_at`), as
+    /// the owner supplied it: the name alone is not proof (F0083, #746).
+    pub claimed_at: Option<&'a str>,
     /// Authenticated principal authorizing this takeover (F0120, #746).
     pub principal: Option<&'a str>,
 }
@@ -8748,6 +8747,23 @@ pub(crate) async fn claim_into(
                 if !is_admin_or_owner(p) {
                     return Ok(ClaimOutcome::Refused(format!(
                         "ERROR: task {} has a live holder and takeover requires authenticated admin/owner authority (caller-supplied takeover args are not sufficient).",
+                        task.id
+                    )));
+                }
+                // F0083 (#746): the authority check comes first so an
+                // unprivileged caller learns nothing about the claim. For an
+                // authorized one, the holder's name is not enough: the
+                // confirmation must match the claim read under this lock
+                // (its claimed_at, or a legacy row's updated_at), so a stale
+                // or guessed name cannot evict a holder that took the claim
+                // since.
+                if !claim::takeover_confirmed(
+                    read.as_ref(),
+                    updated,
+                    takeover.and_then(|t| t.claimed_at),
+                ) {
+                    return Ok(ClaimOutcome::Refused(format!(
+                        "ERROR: task {} has a live holder and the takeover is not confirmed: pass holder_claimed_at from the claim task_get shows (the owner confirms the claim's own time, not only the session name).",
                         task.id
                     )));
                 }
@@ -9143,6 +9159,7 @@ pub async fn task_claim_with_delivery(
         "event_id",
         "agent_id",
         "holder_session_id",
+        "holder_claimed_at",
     ] {
         if let Some(value) = arg_str(&args, key) {
             claim_scan.insert(key.to_string(), json!(value));
@@ -9201,6 +9218,7 @@ pub async fn task_claim_with_delivery(
         takeover_reason.as_deref().map(|reason| Takeover {
             reason,
             holder: arg_str(&args, "holder_session_id"),
+            claimed_at: arg_str(&args, "holder_claimed_at"),
             principal: takeover_principal.as_deref(),
         }),
     )
@@ -24895,6 +24913,36 @@ exit 0
         assert!(err.contains("task not found"), "{err}");
     }
 
+    /// F0342 (#746): the lookup is bounded at the store. In a namespace with
+    /// more task rows than the limit, it returns the target plus at most the
+    /// requested candidates, never every task row.
+    #[tokio::test]
+    async fn task_row_lookup_is_bounded_and_always_keeps_the_target() {
+        let store = store_with_namespace("MyProj").await;
+        let mut ids = Vec::new();
+        for n in 0..6 {
+            ids.push(create_task(&store, "MyProj", &format!("task {n}"), 2).await);
+        }
+        let target = ids[3].clone();
+        let rows = store
+            .list_task_row_candidates("MyProj", &target, 2)
+            .await
+            .expect("the production store serves the bounded lookup");
+        assert_eq!(rows.len(), 3, "target + 2 candidates: {rows:?}");
+        assert_eq!(rows[0].id, target, "the target is returned first");
+        assert!(
+            rows.iter().all(|r| r.payload.memory_type == "task"),
+            "only task rows come back"
+        );
+        // A missing target is not invented; the candidates are still bounded.
+        let missing = store
+            .list_task_row_candidates("MyProj", "no-such-task", 2)
+            .await
+            .unwrap();
+        assert_eq!(missing.len(), 2);
+        assert!(missing.iter().all(|r| r.id != "no-such-task"));
+    }
+
     /// #672 P3-7: oversized title/note are bounded in the reply.
     #[tokio::test]
     async fn related_rulings_caps_oversized_text() {
@@ -25640,6 +25688,12 @@ exit 0
         payload.metadata["task"].clone()
     }
 
+    /// The stored claim's `claimed_at`, as an owner would copy it from
+    /// `task_get`: the confirmation a takeover must carry (F0083, #746).
+    async fn holder_claimed_at(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        stored_task(store, id).await["claim"]["claimed_at"].clone()
+    }
+
     /// The notes in the task's history, oldest first.
     /// The `history[].note` strings, in order. A missing `history` and a
     /// present non-array one both read as no notes: this is a read-only reply
@@ -25856,15 +25910,17 @@ exit 0
         }
 
         let reason = "owner: session A's process was killed";
-        let principal = crate::test_support::base_principal("admin");
-        let took = claim_with(
-            &store,
-            &id,
-            "ses_b",
-            json!({ "takeover": true, "reason": reason, "holder_session_id": "ses_a" }),
+        let took = crate::server::with_authenticated_principal_for_test(
+            "admin",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": reason, "holder_session_id": "ses_a",
+                        "holder_claimed_at": holder_claimed_at(&store, &id).await }),
+            ),
         )
         .await;
-        drop(principal);
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["status"], "in_progress", "{task}");
@@ -25900,12 +25956,14 @@ exit 0
         claim_as(&store, &id, "ses_a").await;
 
         // (a) unprivileged caller guessing the holder id is refused.
-        let principal = crate::test_support::base_principal("anonymous");
-        let refused = claim_with(
-            &store,
-            &id,
-            "ses_b",
-            json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+        let refused = crate::server::with_authenticated_principal_for_test(
+            "anonymous",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+            ),
         )
         .await;
         assert!(refused.starts_with("ERROR"), "{refused}");
@@ -25918,19 +25976,105 @@ exit 0
         assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
 
         // (b) authorized principal with the same args succeeds.
-        drop(principal);
-        let principal = crate::test_support::base_principal("admin");
-        let took = claim_with(
-            &store,
-            &id,
-            "ses_b",
-            json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+        let took = crate::server::with_authenticated_principal_for_test(
+            "admin",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a",
+                        "holder_claimed_at": holder_claimed_at(&store, &id).await }),
+            ),
         )
         .await;
-        drop(principal);
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+    }
+
+    /// F0120 (#746): the archived history of a takeover names the
+    /// authenticated principal that authorized it, not only the new holder.
+    #[tokio::test]
+    async fn a_takeover_history_names_the_authorising_principal() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let took = crate::server::with_authenticated_principal_for_test(
+            "admin",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so",
+                        "holder_session_id": "ses_a",
+                        "holder_claimed_at": holder_claimed_at(&store, &id).await }),
+            ),
+        )
+        .await;
+        assert!(!took.starts_with("ERROR"), "{took}");
+        let task = stored_task(&store, &id).await;
+        let past = task["claim"]["history"].as_array().unwrap().last().unwrap();
+        assert_eq!(past["holder"]["session_id"], "ses_a", "{task}");
+        assert_eq!(past["ended"]["reason"], "taken_over", "{task}");
+        assert_eq!(
+            past["ended"]["by_principal"], "admin",
+            "takeover history must name the authorising principal: {task}"
+        );
+    }
+
+    /// F0083 (#746): the takeover replaces the session the STORED claim names,
+    /// and the holder's name alone is not owner confirmation: the caller must
+    /// also present the stored claim's own clock. A wrong or missing one is
+    /// refused and evicts nothing; the right one succeeds.
+    #[tokio::test]
+    async fn a_takeover_needs_the_owner_supplied_claim_confirmation() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let confirmation = holder_claimed_at(&store, &id).await;
+
+        for wrong in [json!(null), json!(""), json!("2020-01-01T00:00:00Z")] {
+            let mut extra = json!({ "takeover": true, "reason": "owner says so",
+                                   "holder_session_id": "ses_a" });
+            if !wrong.is_null() {
+                extra["holder_claimed_at"] = wrong.clone();
+            }
+            let refused = crate::server::with_authenticated_principal_for_test(
+                "admin",
+                claim_with(&store, &id, "ses_b", extra),
+            )
+            .await;
+            assert!(refused.starts_with("ERROR"), "{wrong}: {refused}");
+            assert!(
+                refused.contains("holder_claimed_at"),
+                "{wrong}: refusal names the confirmation: {refused}"
+            );
+            assert!(
+                !refused.contains("ses_a") && !refused.contains("2020-01-01"),
+                "{wrong}: refusal must leak neither the holder nor the value: {refused}"
+            );
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+        }
+
+        let took = crate::server::with_authenticated_principal_for_test(
+            "admin",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so",
+                        "holder_session_id": "ses_a",
+                        "holder_claimed_at": confirmation }),
+            ),
+        )
+        .await;
+        assert!(!took.starts_with("ERROR"), "{took}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+        // The replaced session is the stored one, archived under its own name.
+        let past = task["claim"]["history"].as_array().unwrap().last().unwrap();
+        assert_eq!(past["holder"]["session_id"], "ses_a", "{task}");
     }
 
     /// #672 P1-B / #723: a request delegated as `alice` must not inherit the
@@ -25979,11 +26123,15 @@ exit 0
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
+        let confirmation = holder_claimed_at(&store, &id).await;
         let replace_a = json!({ "takeover": true, "reason": "owner: A was killed",
-                                "holder_session_id": "ses_a" });
-        let principal = crate::test_support::base_principal("admin");
-        let first = claim_with(&store, &id, "ses_b", replace_a.clone()).await;
-        drop(principal);
+                                "holder_session_id": "ses_a",
+                                "holder_claimed_at": confirmation });
+        let first = crate::server::with_authenticated_principal_for_test(
+            "admin",
+            claim_with(&store, &id, "ses_b", replace_a.clone()),
+        )
+        .await;
         assert!(!first.starts_with("ERROR"), "{first}");
         let before = stored_task(&store, &id).await;
         assert_eq!(before["claim"]["holder"]["session_id"], "ses_b", "{before}");
@@ -26023,16 +26171,18 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
-        let principal = crate::test_support::base_principal("admin");
-        let took = claim_with(
-            &store,
-            &id,
-            "ses_b",
-            json!({ "takeover": true, "reason": format!("owner said so, token {secret}"),
-                    "holder_session_id": "ses_a" }),
+        let took = crate::server::with_authenticated_principal_for_test(
+            "admin",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": format!("owner said so, token {secret}"),
+                        "holder_session_id": "ses_a",
+                        "holder_claimed_at": holder_claimed_at(&store, &id).await }),
+            ),
         )
         .await;
-        drop(principal);
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert!(!task.to_string().contains(secret), "{task}");
@@ -43288,6 +43438,9 @@ exit 0
         /// Hide this id from otherwise-successful list results.
         hide_from_list: Option<String>,
         fail_list: bool,
+        /// Fail the bounded task-row lookup instead (F0342): the related-rulings
+        /// stage no longer reads the full list, so its error path is injected here.
+        fail_task_rows: bool,
         fail_get_id: Option<String>,
         fail_namespaces: bool,
         /// Clears this session's context while the namespaces are read.
@@ -43310,6 +43463,7 @@ exit 0
                 list_failure_message: "injected list failure".to_string(),
                 hide_from_list: None,
                 fail_list: false,
+                fail_task_rows: false,
                 fail_get_id: None,
                 fail_namespaces: false,
                 clear_on_namespaces: None,
@@ -43395,6 +43549,19 @@ exit 0
                 }
             }
             Ok(rows)
+        }
+        async fn list_task_row_candidates(
+            &self,
+            namespace: &str,
+            keep_id: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            if self.fail_task_rows {
+                anyhow::bail!("{}", self.list_failure_message);
+            }
+            self.inner
+                .list_task_row_candidates(namespace, keep_id, limit)
+                .await
         }
         async fn commit_action_batch(
             &self,
@@ -45264,7 +45431,43 @@ exit 0
     }
     /// of failing the whole request.
     #[tokio::test]
-    async fn related_rulings_omitted_when_task_list_fails() {
+    async fn related_rulings_omitted_when_the_task_row_lookup_fails() {
+        let inner = store_with_namespace("MyProj").await;
+        let a = create_related_task(&inner, "task a", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&inner, "task b", json!({ "labels": ["y"] })).await;
+        add_dated_note(&inner, &a, "Owner: decided to keep the old wire format", 1).await;
+
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_task_rows = true;
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+        let read: Value = serde_json::from_str(
+            &handle_task_get(json!({ "id": b, "namespace": "MyProj" }), store).await,
+        )
+        .unwrap();
+        assert!(
+            read.get("related_rulings").is_none(),
+            "reply must omit related_rulings when the lookup fails: {read}"
+        );
+        let err = read["related_rulings_error"]
+            .as_str()
+            .expect("a failed lookup must be named on the reply, not only logged");
+        assert!(
+            err.contains("could not list tasks for related_rulings"),
+            "the marker names the stage: {err}"
+        );
+        assert!(
+            err.contains("injected list failure"),
+            "the marker keeps the store's source error: {err}"
+        );
+        assert_eq!(read["id"], b, "task_get itself still succeeds: {read}");
+    }
+
+    /// F0342 (#746): related_rulings reads the bounded task-row lookup, not the
+    /// full task listing. A failing full listing no longer removes the rulings,
+    /// because that listing is not made at all.
+    #[tokio::test]
+    async fn related_rulings_does_not_use_the_full_task_listing() {
         let inner = store_with_namespace("MyProj").await;
         let a = create_related_task(&inner, "task a", json!({ "labels": ["y"] })).await;
         let b = create_related_task(&inner, "task b", json!({ "labels": ["y"] })).await;
@@ -45279,21 +45482,14 @@ exit 0
         )
         .unwrap();
         assert!(
-            read.get("related_rulings").is_none(),
-            "reply must omit related_rulings when listing fails: {read}"
+            read.get("related_rulings_error").is_none(),
+            "the full listing must not be used: {read}"
         );
-        let err = read["related_rulings_error"]
-            .as_str()
-            .expect("a failed listing must be named on the reply, not only logged");
-        assert!(
-            err.contains("could not list tasks for related_rulings"),
-            "the marker names the stage: {err}"
+        assert_eq!(
+            read["related_rulings"][0]["task_id"],
+            json!(a),
+            "the bounded lookup still finds the related ruling: {read}"
         );
-        assert!(
-            err.contains("injected list failure"),
-            "the marker keeps the store's source error: {err}"
-        );
-        assert_eq!(read["id"], b, "task_get itself still succeeds: {read}");
     }
 
     /// S-3 / F0166: a non-holder completion is refused BEFORE the mutating AC4
