@@ -4285,6 +4285,62 @@ fn run_session_lock_test_hook(path: &std::path::Path, phase: &str) {
 #[cfg(not(test))]
 fn run_session_lock_test_hook(_path: &std::path::Path, _phase: &str) {}
 
+/// Deterministic seam for the AC4 stale-head CAS test (#746 F0559): fires
+/// once immediately before the completion batch is committed, after the
+/// commit-time recheck has built its expected heads. Production builds only
+/// see the no-op.
+#[cfg(test)]
+type Ac4CommitTestHook = Box<dyn Fn(&str, &str) + Send + Sync>;
+
+#[cfg(test)]
+type Ac4CommitTestHookShared = std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    static AC4_COMMIT_TEST_HOOK: std::cell::RefCell<Option<Ac4CommitTestHookShared>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_ac4_commit_test_hook(hook: Option<Ac4CommitTestHook>) {
+    AC4_COMMIT_TEST_HOOK.with(|slot| {
+        *slot.borrow_mut() = hook.map(std::sync::Arc::from);
+    });
+}
+
+#[cfg(test)]
+fn run_ac4_commit_test_hook(namespace: &str, task_id: &str) {
+    let hook = AC4_COMMIT_TEST_HOOK.with(|slot| slot.borrow().clone());
+    if let Some(hook) = hook {
+        hook(namespace, task_id);
+    }
+}
+
+#[cfg(not(test))]
+fn run_ac4_commit_test_hook(_namespace: &str, _task_id: &str) {}
+
+/// F0320 test seam: fires after precheck, before taking the completion claim lock.
+#[cfg(test)]
+static COMPLETE_PRECHECK_TEST_HOOK: std::sync::OnceLock<
+    std::sync::Mutex<Option<Ac4CommitTestHookShared>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn set_complete_precheck_test_hook(hook: Option<Ac4CommitTestHook>) {
+    let cell = COMPLETE_PRECHECK_TEST_HOOK.get_or_init(|| std::sync::Mutex::new(None));
+    *cell.lock().expect("hook lock") = hook.map(std::sync::Arc::from);
+}
+
+#[cfg(test)]
+fn run_complete_precheck_test_hook(namespace: &str, task_id: &str) {
+    let hook = COMPLETE_PRECHECK_TEST_HOOK
+        .get()
+        .and_then(|m| m.lock().expect("hook lock").clone());
+    if let Some(hook) = hook {
+        hook(namespace, task_id);
+    }
+}
+
 /// Windows only: the lock or break entry is being deleted (`ERROR_DELETE_PENDING`).
 /// It is on its way out, so readers treat it as absent, like `NotFound`.
 fn lock_entry_is_deleting(err: &std::io::Error) -> bool {
@@ -11106,9 +11162,6 @@ pub async fn handle_task_complete(
         Err(e) => return Err(e),
     };
 
-    let complete_lock = claim_lock(&effective_id);
-    let _complete_guard = complete_lock.lock().await;
-
     // Refuse a non-holder BEFORE the mutating AC4 normalization (S-3): that pass
     // rewrites stored declarations, and a completion the claim check will reject
     // must not have changed the namespace first. This read-only check duplicates
@@ -11129,6 +11182,9 @@ pub async fn handle_task_complete(
         }
     }
 
+    // F0320: run precheck outside the claim lock so concurrent claimants are not
+    // blocked for the whole precheck duration. The lock still serializes the
+    // task load -> authoritative holder check -> commit window below.
     let precheck_before = precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
     // The precheck is the gate; its stable-snapshot census is diagnostic here.
     // The commit-time pass below is the one the reply reports, because it is
@@ -11137,6 +11193,11 @@ pub async fn handle_task_complete(
         "AC4 precheck before task load pinned {} source pointer(s)",
         precheck_before.pinned_sources
     );
+    #[cfg(test)]
+    run_complete_precheck_test_hook(&namespace, &effective_id);
+
+    let complete_lock = claim_lock(&effective_id);
+    let _complete_guard = complete_lock.lock().await;
 
     let (task, vector) = load_task(&store, &namespace, &id).await?;
     let id = task.id.clone();
@@ -11400,10 +11461,10 @@ pub async fn handle_task_complete(
                     .get("superseded_by")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty());
-                if let Some(succ) = successor {
+                if successor.is_some() {
                     return Err(format!(
-                        "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction (superseded by '{}'; link the active successor instead).",
-                        effective_link_id, succ
+                        "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction (a successor exists; look up the active replacement memory and link it instead).",
+                        effective_link_id
                     ));
                 }
                 return Err(format!(
@@ -12174,6 +12235,15 @@ pub async fn handle_task_complete(
     // Parse updated_at as integer-or-RFC3339 (checking task field then top-level)
     // so concurrent edits always trigger CAS conflict instead of being silently
     // overwritten when updated_at is stored as an RFC3339 string.
+    //
+    // F0554 census (task.updated_at writers that participate in this CAS):
+    // - task/mod.rs claim/status transition path inserts task.updated_at (line
+    //   ~9984 in the update/claim handler) and task creation normalizes it.
+    // - task/mod.rs note append path bumps task.updated_at.
+    // - task/mod.rs completion writes bump task.updated_at before commit.
+    // - action/commit paths carry the expected head built here; store CAS
+    //   compares integer task.updated_at (ActiveRow) or a row fingerprint when
+    //   absent/non-integer. Session-file updated_at fields are separate.
     let task_updated_at_i64 = task
         .task_field("updated_at")
         .and_then(|v| v.as_i64())
@@ -12320,18 +12390,49 @@ pub async fn handle_task_complete(
             // qualified while the declaration is not, so resolve the
             // declaration the same way upsert does before deciding it is
             // staged.
-            let live_memories = store.list(&namespace, None, None).await.map_err(|e| {
-                format!(
+            //
+            // Bracketed + pinned like classify/precheck (F0164/F0165): a
+            // superseded generation-scoped row is history, not a live target,
+            // and a same-generation flip cannot rebind a declaration. The
+            // batch's staged ids are added separately and stay unfiltered.
+            let store_ref: &dyn crate::traits::VectorStore = store.as_ref();
+            let ns: &str = &namespace;
+            let bracketed = crate::diagnostic::bracket::bracket_generation_rows(
+                store_ref,
+                ns,
+                crate::diagnostic::bracket::DEFAULT_MAX_ATTEMPTS,
+                crate::diagnostic::bracket::RowReadRetry::FailFast,
+                "",
+                || async move {
+                    store_ref
+                        .list(ns, None, None)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
+            )
+            .await
+            .map_err(|failure| match failure {
+                crate::diagnostic::bracket::BracketFailure::Unstable {
+                    max_attempts, ..
+                } => format!(
+                    "ERROR: generation set unstable for namespace '{}' during AC4 commit precheck: active_generation_snapshot changed across list() after {max_attempts} attempts",
+                    namespace
+                ),
+                crate::diagnostic::bracket::BracketFailure::Snapshot { error, .. }
+                | crate::diagnostic::bracket::BracketFailure::RowRead { error, .. } => format!(
                     "ERROR: could not list namespace '{}' for AC4 commit precheck: {}",
-                    namespace, e
-                )
+                    namespace, error
+                ),
             })?;
+            let live_memories = bracketed.rows;
+            let active_generations = bracketed.active_generations;
             let mut all_known_ids: std::collections::BTreeSet<&str> =
                 live_memories.iter().map(|m| m.id.as_str()).collect();
             for w in &batch_writes {
                 all_known_ids.insert(w.id.as_str());
             }
-            let known = crate::store::ladybug::KnownIds::new(all_known_ids);
+            let known =
+                crate::store::ladybug::KnownIds::pinned_settled(all_known_ids, &active_generations);
             let staged_ids: std::collections::BTreeSet<&str> =
                 batch_writes.iter().map(|w| w.id.as_str()).collect();
             let staged_known = crate::store::ladybug::KnownIds::new(staged_ids.iter().copied());
@@ -12527,6 +12628,9 @@ pub async fn handle_task_complete(
         writes: batch_writes,
         edge_deltas: batch_edges,
     };
+    // F0559 test seam: allow a test to mutate a target after the recheck
+    // captured its expected head but before the atomic commit.
+    run_ac4_commit_test_hook(&namespace, &id);
     let mut registry_retry_pending = registry_leg.is_some();
     let commit_result = loop {
         match store.commit_action_batch(&namespace, batch.clone()).await {
@@ -19321,6 +19425,58 @@ exit 0
         assert_eq!(history[0]["from"], "open");
         assert_eq!(history[0]["to"], "open");
         assert_eq!(history[0]["note"], "3 of 5: parser done");
+    }
+
+    /// F0554: concurrent note + status writers must not corrupt task.updated_at
+    /// CAS state; one may conflict, but the stored row stays consistent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_note_and_status_update_preserve_updated_at_cas() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+
+        let s1 = store.clone();
+        let id1 = id.clone();
+        let s2 = store.clone();
+        let id2 = id.clone();
+        let (r1, r2) = tokio::join!(
+            async move {
+                handle_task_update(
+                    json!({ "namespace": "MyProj", "id": id1, "note": "note from a", "session_id": "ses_a" }),
+                    emb(),
+                    s1,
+                )
+                .await
+            },
+            async move {
+                handle_task_update(
+                    json!({ "namespace": "MyProj", "id": id2, "status": "blocked", "session_id": "ses_a" }),
+                    emb(),
+                    s2,
+                )
+                .await
+            }
+        );
+        let ok1 = !r1.starts_with("ERROR");
+        let ok2 = !r2.starts_with("ERROR");
+        assert!(ok1 || ok2, "one update must succeed: note={r1} status={r2}");
+        let (_, payload) = store
+            .get("MyProj", &id)
+            .await
+            .unwrap()
+            .expect("task exists");
+        let task = payload.metadata.get("task").cloned().unwrap_or_default();
+        let ts_val = task.get("updated_at").cloned().unwrap_or_default();
+        let ts_ok = ts_val.as_i64().is_some()
+            || ts_val
+                .as_str()
+                .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok());
+        assert!(ts_ok, "updated_at must remain a valid timestamp: {task}");
+        let st = task.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        assert!(
+            st == "blocked" || st == "in_progress",
+            "unexpected status: {st}"
+        );
     }
 
     #[tokio::test]
@@ -30614,6 +30770,14 @@ exit 0
         }
     }
 
+    struct Ac4CommitTestHookGuard;
+
+    impl Drop for Ac4CommitTestHookGuard {
+        fn drop(&mut self) {
+            set_ac4_commit_test_hook(None);
+        }
+    }
+
     /// The write phase runs on the blocking pool: an `io::Error` there must be
     /// logged, not dropped. A linked lock planted between the phases makes the
     /// repeated safety check fail with `PermissionDenied`.
@@ -33642,15 +33806,16 @@ exit 0
             err.contains("BLOCKED (Lock 2)"),
             "expected Lock 2 block, got: {err}"
         );
-        // P3-15: the successor-naming branch is deliberate (the caller is
-        // told which active row to link instead) and pinned here.
+        // F0557: successor id must not be disclosed; point at lookup instead.
         assert!(
-            err.contains("superseded by 'mem-newer'"),
-            "successor must be named for relinking, got: {err}"
+            err.contains(
+                "a successor exists; look up the active replacement memory and link it instead"
+            ),
+            "lookup guidance must be present without successor id, got: {err}"
         );
         assert!(
-            err.contains("link the active successor instead"),
-            "relink guidance must follow the successor name, got: {err}"
+            !err.contains("mem-newer") && !err.contains("superseded by '"),
+            "raw successor id must not be disclosed: {err}"
         );
         assert_eq!(
             status_of(&store, "MyProj", &id_superseded).await,
@@ -33773,6 +33938,142 @@ exit 0
             "expected AC4 retired block, got: {err}"
         );
         assert_eq!(status_of(&store, "MyProj", &id).await, Status::InProgress);
+    }
+
+    /// F0320: precheck runs outside claim lock, so a concurrent claimant is not
+    /// blocked for the whole precheck duration.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn completion_precheck_does_not_hold_claim_lock() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+
+        let (hit_tx, hit_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        set_complete_precheck_test_hook(Some(Box::new(move |_ns, _id| {
+            let _ = hit_tx.send(());
+            let rx = release_rx.lock().expect("release rx lock");
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+        })));
+
+        let store_c = store.clone();
+        let id_c = id.clone();
+        let complete = tokio::spawn(async move {
+            handle_task_complete(
+                json!({
+                    "namespace": "MyProj",
+                    "id": id_c,
+                    "reason": "done",
+                    "session_id": "ses_a",
+                    "memory": { "content": "precheck lock ordering proof", "memory_type": "fact" }
+                }),
+                emb(),
+                store_c,
+                None,
+                quiet_bus(),
+            )
+            .await
+        });
+
+        hit_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("precheck hook fired");
+        // While completion is paused after precheck (before lock), a claim attempt
+        // must return promptly (not blocked by precheck duration).
+        let claim_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            handle_task_claim(
+                json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
+                store.clone(),
+            ),
+        )
+        .await
+        .expect("claim should not be blocked by precheck");
+        assert!(
+            claim_res.contains("already")
+                || claim_res.contains("claimed")
+                || claim_res.contains("ERROR")
+                || claim_res.contains("BLOCKED")
+                || claim_res.contains("Claimed"),
+            "claim should return a normal response, got: {claim_res}"
+        );
+
+        let _ = release_tx.send(());
+        let _out = complete.await.expect("complete join");
+        set_complete_precheck_test_hook(None);
+    }
+
+    /// F0559: a stale task target head (same status, changed updated_at) must be
+    /// refused by the AC4 commit CAS, not silently committed over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ac4_commit_rejects_stale_head_same_status_changed_updated_at() {
+        let store = store_with_namespace("MyProj").await;
+        let target_id = create_task(&store, "MyProj", "governed target", 2).await;
+        claim(&store, &target_id).await;
+
+        let id = create_task(&store, "MyProj", "completing work", 2).await;
+        claim(&store, &id).await;
+
+        let hook_store = store.clone();
+        let hook_target = target_id.clone();
+        set_ac4_commit_test_hook(Some(Box::new(move |_ns, _task| {
+            let store = hook_store.clone();
+            let target = hook_target.clone();
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async move {
+                    let (vector, mut payload) =
+                        store.get("MyProj", &target).await.unwrap().unwrap();
+                    let task = payload
+                        .metadata
+                        .get_mut("task")
+                        .and_then(serde_json::Value::as_object_mut)
+                        .expect("task metadata");
+                    let bumped = task
+                        .get("updated_at")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0)
+                        + 999;
+                    task.insert("updated_at".to_string(), json!(bumped));
+                    // status intentionally unchanged
+                    store
+                        .upsert("MyProj", &target, vector, payload)
+                        .await
+                        .unwrap();
+                });
+            });
+        })));
+        let _guard = Ac4CommitTestHookGuard;
+
+        let err = complete_with(
+            &store,
+            &id,
+            json!({
+                "session_id": "ses_a",
+                "memory": {
+                    "content": "governs the target task",
+                    "memory_type": "rule",
+                    "metadata": { "governs": [target_id] }
+                }
+            }),
+        )
+        .await
+        .expect_err("stale target head must block commit");
+        assert!(
+            err.contains("CAS")
+                || err.contains("Conflict")
+                || err.contains("conflict")
+                || err.contains("stale")
+                || err.contains("concurrently"),
+            "expected CAS/stale conflict, got: {err}"
+        );
+        // Completing task must not be marked done.
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::InProgress);
+        // Target status unchanged (we only bumped updated_at).
+        assert_eq!(
+            status_of(&store, "MyProj", &target_id).await,
+            Status::InProgress
+        );
     }
 
     /// P2-9: a target qualified by another namespace is looked up in that

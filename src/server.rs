@@ -6500,12 +6500,13 @@ async fn handle_add_memory(
         return rejection.to_string();
     }
 
-    // Caller-supplied exact_edge_targets/vault_source must not suppress AC4
-    // precheck or impersonate trusted vault provenance. Only the trusted
-    // internal vault-sync path may set these on its own rows.
+    // Caller-supplied exact_edge_targets/vault_source/_ns_trusted_vault_import
+    // must not suppress AC4 precheck or impersonate trusted vault provenance.
+    // Only the trusted internal vault-sync path may set these on its own rows.
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("exact_edge_targets");
         obj.remove("vault_source");
+        obj.remove(crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER);
     }
 
     if let Some(locations) = arguments.get("locations").and_then(|l| l.as_array()) {
@@ -12951,7 +12952,12 @@ async fn handle_supersede_memory(
         if let Some(obj) = new_payload.metadata.as_object_mut() {
             obj.remove("exact_edge_targets");
             obj.remove("vault_source");
+            obj.remove(crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER);
         }
+    } else if let Some(obj) = new_payload.metadata.as_object_mut() {
+        // Internal trusted vault supersede preserves provenance stamps but the
+        // capability marker itself must not persist as user-visible metadata.
+        obj.remove(crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER);
     }
     // Locations follow the same wholesale semantics as the pointers below
     // (guinea-pig Option 1: a replacement replaces everything).
@@ -32686,6 +32692,12 @@ mod tests {
         assert!(
             !text.contains("declared targets matching nothing: 1 (e.g."),
             "P3-12: doctor findings are count-only, with no raw-target samples: {text}"
+        );
+        // F0565: doctor report section must not leak raw orphan target id.
+        let doctor_section = text.split("No procedures").next().unwrap_or(&text);
+        assert!(
+            !doctor_section.contains("other-ns::src/not-ingested.rs"),
+            "doctor report must not leak the raw orphan target id: {text}"
         );
     }
 
