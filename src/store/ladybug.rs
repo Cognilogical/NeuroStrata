@@ -32367,6 +32367,13 @@ eurostrata\src\daemon.rs",
                     create_form_scan_row(conn, id, "fact", "", json!({}))?;
                 }
                 conn.query(&format!("UNWIND range(1, {}) AS n CREATE (:Memory {{id: 'h-' + string(n), namespace: 'probe', content: 'row ' + string(n), user_id: 'agent', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}', embedding: [1.0, 0.0, 0.0, 0.0]}})", RELATED_FETCH_LIMIT + 60))?;
+                for (rest, meta) in [
+                    (0, json!({"domain": "ui"})),
+                    (1, json!({"archived": true})),
+                    (2, json!({"valid_to": 1})),
+                ] {
+                    conn.query(&format!("UNWIND range(1, {}) AS n WITH n WHERE n % 3 = {rest} MATCH (b:Memory) WHERE b.id = 'h-' + string(n) SET b.metadata = '{meta}'", RELATED_FETCH_LIMIT + 60))?;
+                }
                 for (hub, links) in [
                     ("over", RELATED_FETCH_LIMIT + 60),
                     ("full", RELATED_FETCH_LIMIT),
@@ -32428,6 +32435,22 @@ eurostrata\src\daemon.rs",
                     let (mut expected, expected_rows) = one_hop_by_list_scan(conn, &starts)?;
                     expected.retain(|l| l.0.starts_with("h-") || l.2.starts_with("h-"));
                     assert_eq!(links, expected, "{seed}");
+                    // Two of three rows are archived or retired, which only their
+                    // metadata says.
+                    for node in nodes.iter().filter(|n| n.id.starts_with("h-")) {
+                        let n: usize = node.id["h-".len()..].parse()?;
+                        let expected = if n % 3 == 0 {
+                            (true, Some("ui"))
+                        } else {
+                            (false, None)
+                        };
+                        assert_eq!(
+                            (node.visible, node.domain.as_deref()),
+                            expected,
+                            "{seed}: {}",
+                            node.id
+                        );
+                    }
                     let hub_rows = |rows: HopRows| -> HopRows {
                         rows.into_iter()
                             .filter(|(id, _)| id.starts_with("h-"))
