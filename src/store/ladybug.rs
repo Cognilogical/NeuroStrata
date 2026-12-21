@@ -42170,11 +42170,20 @@ eurostrata\src\daemon.rs",
         let raw_attr_name = &bytes[inner_start..ident_end];
         let attr_name = raw_attr_name.strip_prefix(b"r#").unwrap_or(raw_attr_name);
         if attr_name != b"cfg" {
-            if attr_name == b"cfg_attr"
-                && bytes_contain_ident(bytes, ident_end, inner_end, b"test")?
-                && !parse_benign_non_test_cfg_attr(bytes, ident_end, inner_end)?
-            {
-                return Err("unsupported cfg_attr attribute containing test".to_string());
+            let after_name = skip_rust_ws(bytes, ident_end);
+            if attr_name == b"path" && cfg_path_sep_end(bytes, after_name).is_none() {
+                return Err("unsupported #[path] module attribute".to_string());
+            }
+            if attr_name == b"cfg_attr" {
+                let has_test = bytes_contain_ident(bytes, ident_end, inner_end, b"test")?;
+                let has_path = bytes_contain_ident(bytes, ident_end, inner_end, b"path")?;
+                if (has_test || has_path)
+                    && !parse_benign_non_test_cfg_attr(bytes, ident_end, inner_end)?
+                {
+                    return Err(
+                        "unsupported cfg_attr attribute containing test or path".to_string()
+                    );
+                }
             }
             return Ok(Some((close, false, is_inner)));
         }
@@ -42264,19 +42273,40 @@ eurostrata\src\daemon.rs",
             }
             match bytes[j] {
                 b'(' => paren += 1,
-                b')' => paren = paren.saturating_sub(1),
+                b')' => {
+                    if paren == 0 {
+                        return Ok(None);
+                    }
+                    paren -= 1;
+                }
                 b'[' => bracket += 1,
-                b']' => bracket = bracket.saturating_sub(1),
+                b']' => {
+                    if bracket == 0 {
+                        return Ok(None);
+                    }
+                    bracket -= 1;
+                }
                 b'<' if paren == 0 && bracket == 0 => angle += 1,
                 b'>' if paren == 0 && bracket == 0 => {
                     if j == 0 || bytes[j - 1] != b'-' {
-                        angle = angle.saturating_sub(1);
+                        if angle == 0 {
+                            return Ok(None);
+                        }
+                        angle -= 1;
                     }
                 }
                 b';' if paren == 0 && bracket == 0 && angle == 0 => return Ok(Some(j + 1)),
-                b'{' if paren == 0 && bracket == 0 && angle == 0 => {
-                    return matching_delim_end(bytes, j, b'{', b'}');
+                b'{' => {
+                    let Some(close) = matching_delim_end(bytes, j, b'{', b'}')? else {
+                        return Ok(None);
+                    };
+                    if paren == 0 && bracket == 0 && angle == 0 {
+                        return Ok(Some(close));
+                    }
+                    j = close;
+                    continue;
                 }
+                b'}' if paren == 0 && bracket == 0 => return Ok(None),
                 _ => {}
             }
             j += 1;
@@ -42415,6 +42445,40 @@ eurostrata\src\daemon.rs",
             || cfg_test_binary_op_len(bytes, j, end).is_some()
     }
 
+    fn reject_test_subtree_path_attribute(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+    ) -> Result<Option<usize>, String> {
+        let Some((bracket, _)) = cfg_attribute_bracket(bytes, start)? else {
+            return Ok(None);
+        };
+        let close = matching_delim_end(bytes, bracket, b'[', b']')?
+            .ok_or_else(|| format!("unclosed attribute at byte {start}"))?;
+        if close > end {
+            return Err(format!(
+                "attribute at byte {start} escapes its module range"
+            ));
+        }
+        let inner_start = skip_rust_ws(bytes, bracket + 1);
+        let Some(ident_end) = rust_ident_end(bytes, inner_start) else {
+            return Ok(Some(close));
+        };
+        let inner_end = close - 1;
+        let raw_attr_name = &bytes[inner_start..ident_end];
+        let attr_name = raw_attr_name.strip_prefix(b"r#").unwrap_or(raw_attr_name);
+        let after_name = skip_rust_ws(bytes, ident_end);
+        if attr_name == b"path" && cfg_path_sep_end(bytes, after_name).is_none() {
+            return Err("unsupported #[path] module attribute".to_string());
+        }
+        if attr_name == b"cfg_attr" && bytes_contain_ident(bytes, ident_end, inner_end, b"path")? {
+            return Err(
+                "unsupported cfg_attr path attribute inside #[cfg(test)] module".to_string(),
+            );
+        }
+        Ok(Some(close))
+    }
+
     fn collect_test_subtree_external_modules(
         bytes: &[u8],
         start: usize,
@@ -42426,6 +42490,10 @@ eurostrata\src\daemon.rs",
         while i < end {
             if let Some(lit_end) = rust_literal_end(bytes, i)? {
                 i = lit_end.min(end);
+                continue;
+            }
+            if let Some(attr_end) = reject_test_subtree_path_attribute(bytes, i, end)? {
+                i = attr_end;
                 continue;
             }
             if inline_mod_keyword_at(bytes, i) {
@@ -43062,7 +43130,7 @@ eurostrata\src\daemon.rs",
                 }
                 b'{' => {
                     j = matching_delim_end(bytes, j, b'{', b'}')?.ok_or_else(unclosed)?;
-                    if control {
+                    if control && angle_depth == 0 {
                         if is_if {
                             loop {
                                 let k = skip_rust_ws(bytes, j);
@@ -43114,7 +43182,7 @@ eurostrata\src\daemon.rs",
                         }
                         return consume_cfg_test_block_tail(bytes, j, end, start, false);
                     }
-                    if block_led {
+                    if block_led && angle_depth == 0 {
                         return consume_cfg_test_block_tail(bytes, j, end, start, false);
                     }
                     continue;
@@ -43726,10 +43794,24 @@ eurostrata\src\daemon.rs",
         Ok((String::from_utf8_lossy(&out).into_owned(), external))
     }
 
-    fn is_nested_test_module_path(rel: &str) -> bool {
-        let components: Vec<&str> = rel.split('/').collect();
-        components.contains(&"tests")
-            || matches!(components.last(), Some(last) if *last == "tests.rs")
+    fn module_logical_path(rel: &str) -> &str {
+        rel.strip_suffix("/mod.rs")
+            .or_else(|| rel.strip_suffix(".rs"))
+            .unwrap_or(rel)
+    }
+
+    fn module_logical_depth(rel: &str) -> usize {
+        module_logical_path(rel).split('/').count()
+    }
+
+    fn is_excluded_module_path(rel: &str, excluded: &[String]) -> bool {
+        excluded.iter().any(|prefix| {
+            if prefix.ends_with('/') {
+                rel.starts_with(prefix.as_str())
+            } else {
+                rel == prefix.as_str()
+            }
+        })
     }
 
     fn module_child_base(rel: &str) -> String {
@@ -43743,8 +43825,9 @@ eurostrata\src\daemon.rs",
     }
 
     /// Filters a Ladybug module tree down to comment-stripped production
-    /// sources: nested `tests` directories and every `#[cfg(test)]`-annotated
-    /// item (modules, impls, fns, consts, statics, structs, ...) are excluded.
+    /// sources: every `#[cfg(test)]`-annotated item (modules, impls, fns,
+    /// consts, statics, structs, ...) and every externally declared
+    /// `#[cfg(test)]` module subtree are excluded.
     fn production_ladybug_sources(
         modules: &[(String, String)],
     ) -> Result<Vec<(String, String)>, String> {
@@ -43764,10 +43847,17 @@ eurostrata\src\daemon.rs",
         if modules.is_empty() {
             return Err("no Ladybug module sources found".to_string());
         }
-        let mut stripped: Vec<(String, String)> = Vec::new();
+        let mut order: Vec<usize> = (0..modules.len()).collect();
+        order.sort_by(|&a, &b| {
+            module_logical_depth(&modules[a].0)
+                .cmp(&module_logical_depth(&modules[b].0))
+                .then_with(|| modules[a].0.cmp(&modules[b].0))
+        });
+        let mut retained: Vec<(usize, String, String)> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
-        for (rel, src) in modules {
-            if is_nested_test_module_path(rel) {
+        for idx in order {
+            let (rel, src) = &modules[idx];
+            if is_excluded_module_path(rel, &excluded) {
                 continue;
             }
             let commented = strip_rust_comments(src).map_err(|error| format!("{rel}: {error}"))?;
@@ -43779,24 +43869,18 @@ eurostrata\src\daemon.rs",
                 excluded.push(format!("{base}{external_path}.rs"));
                 excluded.push(format!("{base}{external_path}/"));
             }
-            stripped.push((rel.clone(), code));
-        }
-        let mut out = Vec::new();
-        for (rel, code) in stripped {
-            if excluded
-                .iter()
-                .any(|prefix| rel == *prefix || rel.starts_with(prefix))
-            {
-                continue;
-            }
             if !code.trim().is_empty() {
-                out.push((rel, code));
+                retained.push((idx, rel.clone(), code));
             }
         }
-        if out.is_empty() {
+        if retained.is_empty() {
             return Err("no production Ladybug module sources found".to_string());
         }
-        Ok(out)
+        retained.sort_by_key(|(idx, _, _)| *idx);
+        Ok(retained
+            .into_iter()
+            .map(|(_, rel, code)| (rel, code))
+            .collect())
     }
 
     fn production_ladybug_source_from_tree(root_file: &std::path::Path) -> Result<String, String> {
@@ -44194,8 +44278,9 @@ eurostrata\src\daemon.rs",
     /// value at `Default::default()` re-enables the 8 TiB).
     ///
     /// Scoped to the production module tree (root plus child modules, with
-    /// `#[cfg(test)]` modules and nested test dirs excluded), so the
-    /// assertion cannot match its own search string or test-only text.
+    /// `#[cfg(test)]` items and externally declared `#[cfg(test)]` module
+    /// subtrees excluded), so the assertion cannot match its own search
+    /// string or test-only text.
     #[test]
     fn for_testing_uses_small_max_db_size() {
         let root_file =
@@ -44277,7 +44362,7 @@ eurostrata\src\daemon.rs",
             &[
                 (
                     "ladybug.rs",
-                    "pub mod limits;\n#[cfg(test)]\nmod tests {\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n",
+                    "pub mod limits;\n#[cfg(test)]\nmod tests {\n    mod fake;\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n",
                 ),
                 (
                     "ladybug/limits.rs",
@@ -44303,7 +44388,7 @@ eurostrata\src\daemon.rs",
             &[
                 (
                     "ladybug.rs",
-                    "pub mod limits;\n#[cfg(test)]\nmod tests {\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n",
+                    "pub mod limits;\n#[cfg(test)]\nmod inline_tests {\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n#[cfg(test)]\nmod tests;\n",
                 ),
                 (
                     "ladybug/limits.rs",
@@ -44311,7 +44396,7 @@ eurostrata\src\daemon.rs",
                 ),
                 (
                     "ladybug/tests.rs",
-                    "pub fn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
+                    "mod nested;\npub fn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
                 ),
                 (
                     "ladybug/tests/nested.rs",
@@ -58195,7 +58280,7 @@ eurostrata\src\daemon.rs",
             &[
                 (
                     "ladybug.rs",
-                    "pub mod wal_recovery;\n#[cfg(test)]\nmod tests {\n    fn injected() { let _ = Database::new(\"test\", cfg); }\n}\n",
+                    "pub mod wal_recovery;\n#[cfg(test)]\nmod tests {\n    mod injected;\n    fn test_only_open() { let _ = Database::new(\"test\", cfg); }\n}\n",
                 ),
                 ("ladybug/wal_recovery.rs", &wal_recovery_source_fixture()),
                 (
@@ -64840,6 +64925,485 @@ eurostrata\src\daemon.rs",
             error.contains("unclosed") && error.contains("macro"),
             "error must name the unclosed macro: {error}"
         );
+    }
+
+    #[test]
+    fn cfg_test_item_const_expr_braces_do_not_swallow_production() {
+        let exact_source = "#[cfg(test)]\nstruct Marker<const B: bool = { 1 < 2 }>;\nfn production(path: &std::path::Path, cfg: SystemConfig) -> Result<Database> {\n    let _ = Database::new(path, cfg);\n    let _ = 1 > 0;\n}\n";
+        let exact_modules = vec![("ladybug.rs".to_string(), exact_source.to_string())];
+        for negative in [false, true] {
+            let production = if negative {
+                production_ladybug_negative_sources(&exact_modules)
+            } else {
+                production_ladybug_sources(&exact_modules)
+            };
+            let production = production.expect("const-expr cfg(test) struct must strip cleanly");
+            let code = &production[0].1;
+            assert!(
+                !code.contains("Marker"),
+                "cfg(test) marker must be stripped: {code}"
+            );
+            assert!(
+                code.contains("Database::new(path, cfg)"),
+                "production open must remain evidence: {code}"
+            );
+            assert!(
+                code.contains("let _ = 1 > 0"),
+                "trailing comparison must remain production evidence: {code}"
+            );
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        let wal_source = format!(
+            "#[cfg(test)]\nstruct Marker<const B: bool = {{ 1 < 2 }}>;\n{valid_wal}let _ = 1 > 0;\n"
+        );
+        let wal_modules = vec![("ladybug.rs".to_string(), wal_source)];
+        check_wal_recovery_modules_contract(&wal_modules)
+            .expect("WAL fixture after const-expr cfg(test) struct must remain intact");
+        let production = production_ladybug_sources(&wal_modules)
+            .expect("WAL fixture production scan must succeed");
+        assert!(
+            production[0]
+                .1
+                .contains("Database::new(request.local_path, config)")
+                && production[0].1.contains("let _ = 1 > 0"),
+            "WAL production code must survive const-expr cfg(test) stripping: {}",
+            production[0].1
+        );
+
+        let wal_attack = format!(
+            "{valid_wal}\n#[cfg(test)]\nstruct Marker<const B: bool = {{ 1 < 2 }}>;\nfn sneaky(path: &std::path::Path, cfg: SystemConfig) -> Result<Database> {{\n    let _ = Database::new(path, cfg);\n    let _ = 1 > 0;\n    unreachable!()\n}}\n"
+        );
+        let wal_attack_modules = vec![("ladybug.rs".to_string(), wal_attack)];
+        let error = check_wal_recovery_modules_contract(&wal_attack_modules).expect_err(
+            "extra production Database::new after const-expr cfg(test) struct must fail census",
+        );
+        assert!(
+            error.contains("every production open"),
+            "error must name the single-opener invariant: {error}"
+        );
+
+        let cases = [
+            (
+                "struct unit",
+                "struct MarkerUnit<const B: bool = { 1 < 2 }>;",
+                "MarkerUnit",
+            ),
+            (
+                "struct tuple",
+                "struct MarkerTuple<const B: bool = { 1 > 2 }>(u8);",
+                "MarkerTuple",
+            ),
+            (
+                "struct braced",
+                "struct MarkerBraced<const B: bool = { 1 <= 2 }> { field: u8 }",
+                "MarkerBraced",
+            ),
+            (
+                "nested braces",
+                "struct MarkerNested<const B: bool = { { 1 >= 2 } }>;",
+                "MarkerNested",
+            ),
+            (
+                "shifts",
+                "struct MarkerShifts<const B: bool = { (1 << 2) > (1 >> 3) }>;",
+                "MarkerShifts",
+            ),
+            (
+                "fat arrow",
+                "struct MarkerArrow<const B: bool = { match 1 { _ => 2 } == 2 }>;",
+                "MarkerArrow",
+            ),
+            (
+                "semicolon",
+                "struct MarkerSemi<const B: bool = { let _ = 1; 1 < 2 }>;",
+                "MarkerSemi",
+            ),
+            (
+                "fn item",
+                "fn marker_fn<const B: bool = { 1 < 2 }>() {}",
+                "marker_fn",
+            ),
+            ("impl item", "impl MarkerImpl<{ 1 < 2 }> {}", "MarkerImpl"),
+            (
+                "trait item",
+                "trait MarkerTrait<const B: bool = { 1 < 2 }> { fn m(); }",
+                "MarkerTrait",
+            ),
+            (
+                "enum item",
+                "enum MarkerEnum<const B: bool = { 1 < 2 }> { A }",
+                "MarkerEnum",
+            ),
+            (
+                "where fn",
+                "fn marker_where<T>() where T: Marker<{ 1 < 2 }> {}",
+                "marker_where",
+            ),
+            (
+                "where struct",
+                "struct MarkerWhere<T> where T: Marker<{ 1 < 2 }> { field: T }",
+                "MarkerWhere",
+            ),
+        ];
+        for (label, item, needle) in cases {
+            let source =
+                format!("#[cfg(test)]\n{item}\npub fn keep_production() {{ let _ = 1 > 0; }}\n");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let production = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let production = production.unwrap_or_else(|error| {
+                    panic!(
+                        "{label} ({projection}): const-expr cfg(test) item must strip cleanly: {error}"
+                    )
+                });
+                let code = &production[0].1;
+                assert!(
+                    !code.contains(needle),
+                    "{label} ({projection}): cfg(test) item must be stripped: {code}"
+                );
+                assert!(
+                    code.contains("keep_production"),
+                    "{label} ({projection}): production item must remain: {code}"
+                );
+                assert!(
+                    code.contains("let _ = 1 > 0"),
+                    "{label} ({projection}): production comparison must remain: {code}"
+                );
+            }
+        }
+
+        for (label, statement) in [
+            (
+                "turbofish const brace",
+                "#[cfg(test)]\nif Foo::<{ 1 < 2 }>::ok() {}\npub fn keep_production() {}\n",
+            ),
+            (
+                "nested turbofish const brace",
+                "#[cfg(test)]\nif Foo::<{ { 1 < 2 } }>::ok() {}\npub fn keep_production() {}\n",
+            ),
+        ] {
+            let modules = vec![("ladybug.rs".to_string(), statement.to_string())];
+            let production = production_ladybug_sources(&modules).unwrap_or_else(|error| {
+                panic!("{label}: attributed if statement must strip cleanly: {error}")
+            });
+            let code = &production[0].1;
+            assert!(
+                !code.contains("Foo") && !code.contains("::ok"),
+                "{label}: cfg(test) turbofish statement must be stripped: {code}"
+            );
+            assert!(
+                code.contains("keep_production"),
+                "{label}: production item must remain: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg_test_item_const_expr_braces_fail_closed() {
+        for (label, item) in [
+            (
+                "unclosed const-expr brace",
+                "struct Bad<const B: bool = { 1 < 2>;",
+            ),
+            (
+                "extra closing angle",
+                "struct Bad<const B: bool = { 1 < 2 }>>;",
+            ),
+            ("unmatched close paren", "struct Bad);"),
+            ("unmatched close bracket", "struct Bad];"),
+            ("unmatched close angle", "struct Bad>;"),
+            ("unmatched close brace", "struct Bad};"),
+        ] {
+            let source = format!("#[cfg(test)]\n{item}\npub fn keep() {{}}\n");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            let Err(error) = production_ladybug_sources(&modules) else {
+                panic!("{label} must fail closed");
+            };
+            assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label}: error must name the cfg(test) parse failure: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn production_scan_cfg_gated_test_modules_exclude_without_parse_errors() {
+        let valid_wal = wal_recovery_source_fixture();
+        let hidden = "#![cfg(test)]\n#[cfg_attr(test, allow(unused))]\nfn hidden() { let _ = Database::new(\"hidden\", cfg); }\n";
+        let helper_production = format!("{valid_wal}\n#[cfg(test)]\nmod tests;\n");
+        let mod_production =
+            format!("{valid_wal}\n#[cfg(test)]\nmod tests;\n#[cfg(test)]\nmod alpha;\n");
+        let cases = [
+            (
+                "helper.rs gated tests module",
+                vec![
+                    ("ladybug.rs".to_string(), "pub mod helper;\n".to_string()),
+                    (
+                        "ladybug/helper/tests/alpha.rs".to_string(),
+                        hidden.to_string(),
+                    ),
+                    ("ladybug/helper/tests.rs".to_string(), hidden.to_string()),
+                    ("ladybug/helper.rs".to_string(), helper_production),
+                ],
+            ),
+            (
+                "helper/mod.rs gated tests and sibling alpha",
+                vec![
+                    ("ladybug.rs".to_string(), "pub mod helper;\n".to_string()),
+                    ("ladybug/helper/alpha.rs".to_string(), hidden.to_string()),
+                    (
+                        "ladybug/helper/tests/alpha.rs".to_string(),
+                        hidden.to_string(),
+                    ),
+                    ("ladybug/helper/tests.rs".to_string(), hidden.to_string()),
+                    ("ladybug/helper/mod.rs".to_string(), mod_production),
+                ],
+            ),
+        ];
+        for (label, modules) in cases {
+            check_wal_recovery_modules_contract(&modules).unwrap_or_else(|error| {
+                panic!("{label}: cfg(test)-gated child modules must be excluded cleanly: {error}")
+            });
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let production = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let production = production.unwrap_or_else(|error| {
+                    panic!("{label} ({projection}): production scan must succeed: {error}")
+                });
+                for (rel, code) in &production {
+                    assert!(
+                        !rel.ends_with("tests.rs")
+                            && !rel.ends_with("alpha.rs")
+                            && !rel.ends_with("test.rs"),
+                        "{label} ({projection}): cfg(test) child leaked into production: {rel}"
+                    );
+                    assert!(
+                        !code.contains("hidden"),
+                        "{label} ({projection}): hidden child contents leaked: {code}"
+                    );
+                }
+                assert!(
+                    production.iter().any(|(rel, _)| {
+                        rel == "ladybug/helper.rs" || rel == "ladybug/helper/mod.rs"
+                    }),
+                    "{label} ({projection}): production parent module must remain"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn production_scan_unconditional_tests_modules_remain_production_evidence() {
+        let valid_wal = wal_recovery_source_fixture();
+        let hidden = "#![cfg(test)]\n#[cfg_attr(test, allow(unused))]\nfn hidden() { let _ = Database::new(\"hidden\", cfg); }\n";
+
+        let tests_rs = vec![
+            ("ladybug.rs".to_string(), "pub mod tests;\n".to_string()),
+            ("ladybug/tests.rs".to_string(), valid_wal.clone()),
+        ];
+        check_wal_recovery_modules_contract(&tests_rs)
+            .expect("unconditionally declared tests.rs must remain production evidence");
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let production = if negative {
+                production_ladybug_negative_sources(&tests_rs)
+            } else {
+                production_ladybug_sources(&tests_rs)
+            };
+            let production = production.expect("unconditional tests.rs");
+            assert!(
+                production.iter().any(|(rel, _)| rel == "ladybug/tests.rs"),
+                "{projection}: unconditional tests.rs must not be excluded by path"
+            );
+        }
+
+        let nested_tests = vec![
+            ("ladybug.rs".to_string(), "pub mod tests;\n".to_string()),
+            (
+                "ladybug/tests/mod.rs".to_string(),
+                "pub mod nested;\n".to_string(),
+            ),
+            ("ladybug/tests/nested.rs".to_string(), valid_wal.clone()),
+        ];
+        check_wal_recovery_modules_contract(&nested_tests)
+            .expect("unconditional tests/nested.rs must remain production evidence");
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let production = if negative {
+                production_ladybug_negative_sources(&nested_tests)
+            } else {
+                production_ladybug_sources(&nested_tests)
+            };
+            let production = production.expect("unconditional nested");
+            let rels: Vec<&str> = production.iter().map(|(rel, _)| rel.as_str()).collect();
+            assert!(
+                rels.contains(&"ladybug/tests/mod.rs") && rels.contains(&"ladybug/tests/nested.rs"),
+                "{projection}: unconditional nested test directory must not be excluded: {rels:?}"
+            );
+        }
+
+        let non_collision = vec![
+            (
+                "ladybug.rs".to_string(),
+                "#[cfg(test)]\nmod test;\npub mod tests;\n".to_string(),
+            ),
+            ("ladybug/test.rs".to_string(), hidden.to_string()),
+            ("ladybug/tests.rs".to_string(), valid_wal.clone()),
+        ];
+        check_wal_recovery_modules_contract(&non_collision)
+            .expect("cfg(test) mod test must not exclude unconditional tests.rs");
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let production = if negative {
+                production_ladybug_negative_sources(&non_collision)
+            } else {
+                production_ladybug_sources(&non_collision)
+            };
+            let production = production.expect("non-collision");
+            let rels: Vec<&str> = production.iter().map(|(rel, _)| rel.as_str()).collect();
+            assert!(
+                rels.contains(&"ladybug/tests.rs") && !rels.contains(&"ladybug/test.rs"),
+                "{projection}: only cfg(test) mod test.rs may be excluded: {rels:?}"
+            );
+        }
+
+        let helper_tests = vec![
+            (
+                "ladybug.rs".to_string(),
+                "pub mod helper;\npub mod wal_recovery;\n".to_string(),
+            ),
+            (
+                "ladybug/helper.rs".to_string(),
+                "pub mod tests;\n".to_string(),
+            ),
+            (
+                "ladybug/helper/tests.rs".to_string(),
+                "fn extra_open() { let _ = Database::new(path, cfg); }\n".to_string(),
+            ),
+            ("ladybug/wal_recovery.rs".to_string(), valid_wal.clone()),
+        ];
+        let error = check_wal_recovery_modules_contract(&helper_tests).expect_err(
+            "unconditional helper/tests.rs must not be excluded from the single-opener census",
+        );
+        assert!(
+            error.contains("every production open"),
+            "error must name the single-opener invariant: {error}"
+        );
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let production = if negative {
+                production_ladybug_negative_sources(&helper_tests)
+            } else {
+                production_ladybug_sources(&helper_tests)
+            };
+            let production = production.expect("exact repro production scan");
+            assert!(
+                production
+                    .iter()
+                    .any(|(rel, _)| rel == "ladybug/helper/tests.rs"),
+                "{projection}: unconditional helper/tests.rs must remain production"
+            );
+        }
+
+        let helper_with_wal = format!("pub mod tests;\n{valid_wal}");
+        let unconditional_inner_attr = vec![
+            ("ladybug.rs".to_string(), "pub mod helper;\n".to_string()),
+            ("ladybug/helper.rs".to_string(), helper_with_wal),
+            ("ladybug/helper/tests.rs".to_string(), hidden.to_string()),
+        ];
+        let error = production_ladybug_sources(&unconditional_inner_attr)
+            .expect_err("unconditional child with test-only inner attrs must fail closed");
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "error must name cfg(test): {error}"
+        );
+    }
+
+    #[test]
+    fn cfg_test_path_attribute_modules_fail_closed() {
+        let valid_wal = wal_recovery_source_fixture();
+        let exact_repro = vec![
+            (
+                "ladybug.rs".to_string(),
+                "#[cfg(test)]\n#[path = \"ladybug/custom.rs\"]\nmod tests;\n".to_string(),
+            ),
+            ("ladybug/custom.rs".to_string(), valid_wal.clone()),
+        ];
+        let Err(error) = production_ladybug_sources(&exact_repro) else {
+            panic!("exact #[cfg(test)] #[path = ...] repro must fail closed");
+        };
+        assert!(error.contains("path"), "error must name path: {error}");
+        let Err(error) = production_ladybug_negative_sources(&exact_repro) else {
+            panic!("negative projection must fail closed on #[path]");
+        };
+        assert!(error.contains("path"), "error must name path: {error}");
+        let Err(error) = check_wal_recovery_modules_contract(&exact_repro) else {
+            panic!("WAL census must fail closed on #[path]");
+        };
+        assert!(error.contains("path"), "error must name path: {error}");
+
+        let cases = [
+            (
+                "path before cfg(test)",
+                "#[path = \"ladybug/custom.rs\"]\n#[cfg(test)]\nmod tests;\n",
+                "path",
+            ),
+            (
+                "raw r#path attribute",
+                "#[cfg(test)]\n#[r#path = \"ladybug/custom.rs\"]\nmod tests;\n",
+                "path",
+            ),
+            (
+                "cfg_attr path",
+                "#[cfg(test)]\n#[cfg_attr(all(), path = \"ladybug/custom.rs\")]\nmod tests;\n",
+                "cfg_attr",
+            ),
+            (
+                "inline cfg(test) mod with path",
+                "#[cfg(test)]\nmod tests {\n    #[path = \"custom.rs\"]\n    mod sub;\n}\n",
+                "path",
+            ),
+            (
+                "inline cfg(test) mod with cfg_attr path",
+                "#[cfg(test)]\nmod tests {\n    #[cfg_attr(all(), path = \"custom.rs\")]\n    mod sub;\n}\n",
+                "path",
+            ),
+            (
+                "parent module with path",
+                "#[path = \"other/mod.rs\"]\nmod helper {\n    #[cfg(test)]\n    mod tests;\n}\n",
+                "path",
+            ),
+        ];
+        for (label, root_source, expected) in cases {
+            let modules = vec![
+                ("ladybug.rs".to_string(), root_source.to_string()),
+                ("ladybug/custom.rs".to_string(), valid_wal.clone()),
+            ];
+            let Err(error) = production_ladybug_sources(&modules) else {
+                panic!("{label} must fail closed");
+            };
+            assert!(
+                error.contains(expected),
+                "{label}: expected error containing {expected:?}, got: {error}"
+            );
+        }
+
+        let positive = vec![(
+            "ladybug.rs".to_string(),
+            format!("#[path::custom_attr]\n{valid_wal}"),
+        )];
+        check_wal_recovery_modules_contract(&positive)
+            .expect("namespaced #[path::custom_attr] must not be rejected as #[path]");
     }
 }
 

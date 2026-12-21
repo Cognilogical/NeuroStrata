@@ -1160,12 +1160,18 @@ fn parse_attribute(tokens: &[Tok], start: usize) -> Result<Option<(usize, bool, 
     });
     let is_cfg = attr_name == Some("cfg");
     if !is_cfg {
+        if attr_name == Some("path")
+            && !(tokens_is(tokens, inner_start + 1, ":") && tokens_is(tokens, inner_start + 2, ":"))
+        {
+            return Err("unsupported #[path] module attribute".to_string());
+        }
         let is_cfg_attr = attr_name == Some("cfg_attr");
         if is_cfg_attr
-            && tokens_contain_ident(tokens, inner_start + 1, inner_end, "test")
+            && (tokens_contain_ident(tokens, inner_start + 1, inner_end, "test")
+                || tokens_contain_ident(tokens, inner_start + 1, inner_end, "path"))
             && !parse_benign_non_test_cfg_attr(tokens, inner_start + 1, inner_end)?
         {
-            return Err("unsupported cfg_attr attribute containing test".to_string());
+            return Err("unsupported cfg_attr attribute containing test or path".to_string());
         }
         return Ok(Some((close, false, is_inner)));
     }
@@ -1215,21 +1221,40 @@ fn find_item_block_or_semi_end(tokens: &[Tok], start: usize) -> Option<usize> {
         if tokens[j].kind == TokKind::Punct {
             match tokens[j].text.as_str() {
                 "(" => paren += 1,
-                ")" => paren = paren.saturating_sub(1),
+                ")" => {
+                    if paren == 0 {
+                        return None;
+                    }
+                    paren -= 1;
+                }
                 "[" => bracket += 1,
-                "]" => bracket = bracket.saturating_sub(1),
+                "]" => {
+                    if bracket == 0 {
+                        return None;
+                    }
+                    bracket -= 1;
+                }
                 "<" if paren == 0 && bracket == 0 => angle += 1,
                 ">" if paren == 0 && bracket == 0 => {
                     let is_arrow =
                         j > 0 && tokens[j - 1].kind == TokKind::Punct && tokens[j - 1].text == "-";
                     if !is_arrow {
-                        angle = angle.saturating_sub(1);
+                        if angle == 0 {
+                            return None;
+                        }
+                        angle -= 1;
                     }
                 }
                 ";" if paren == 0 && bracket == 0 && angle == 0 => return Some(j + 1),
-                "{" if paren == 0 && bracket == 0 && angle == 0 => {
-                    return matching_delim_end(tokens, j, "{", "}");
+                "{" => {
+                    let close = matching_delim_end(tokens, j, "{", "}")?;
+                    if paren == 0 && bracket == 0 && angle == 0 {
+                        return Some(close);
+                    }
+                    j = close;
+                    continue;
                 }
+                "}" if paren == 0 && bracket == 0 => return None,
                 _ => {}
             }
         }
@@ -1335,6 +1360,48 @@ fn cfg_test_tail_continuation_start(tokens: &[Tok], j: usize) -> bool {
         || cfg_test_binary_op_len(tokens, j).is_some()
 }
 
+fn reject_test_subtree_path_attribute(
+    tokens: &[Tok],
+    start: usize,
+    end: usize,
+) -> Result<Option<usize>, String> {
+    if !tokens_is(tokens, start, "#") {
+        return Ok(None);
+    }
+    let is_inner = tokens_is(tokens, start + 1, "!");
+    let bracket = if is_inner { start + 2 } else { start + 1 };
+    if !tokens_is(tokens, bracket, "[") {
+        return Ok(None);
+    }
+    let close = matching_delim_end(tokens, bracket, "[", "]")
+        .ok_or_else(|| format!("unclosed attribute at token {start}"))?;
+    if close > end {
+        return Err(format!(
+            "attribute at token {start} escapes its module range"
+        ));
+    }
+    let inner_start = bracket + 1;
+    let inner_end = close - 1;
+    let attr_name = tokens.get(inner_start).and_then(|tok| {
+        if tok.kind == TokKind::Ident {
+            Some(tok.text.strip_prefix("r#").unwrap_or(tok.text.as_str()))
+        } else {
+            None
+        }
+    });
+    if attr_name == Some("path")
+        && !(tokens_is(tokens, inner_start + 1, ":") && tokens_is(tokens, inner_start + 2, ":"))
+    {
+        return Err("unsupported #[path] module attribute".to_string());
+    }
+    if attr_name == Some("cfg_attr")
+        && tokens_contain_ident(tokens, inner_start + 1, inner_end, "path")
+    {
+        return Err("unsupported cfg_attr path attribute inside #[cfg(test)] module".to_string());
+    }
+    Ok(Some(close))
+}
+
 fn collect_test_subtree_external_modules(
     tokens: &[Tok],
     start: usize,
@@ -1344,6 +1411,10 @@ fn collect_test_subtree_external_modules(
 ) -> Result<(), String> {
     let mut i = start;
     while i < end {
+        if let Some(attr_end) = reject_test_subtree_path_attribute(tokens, i, end)? {
+            i = attr_end;
+            continue;
+        }
         if tokens_ident_is(tokens, i, "mod")
             && matches!(tokens.get(i + 1), Some(tok) if tok.kind == TokKind::Ident)
         {
@@ -1868,7 +1939,7 @@ fn find_cfg_test_statement_end(
         }
         if text == "{" {
             j = matching_delim_end(tokens, j, "{", "}").ok_or_else(unclosed)?;
-            if control {
+            if control && angle_depth == 0 {
                 if is_if {
                     while tokens_ident_is(tokens, j, "else") {
                         j += 1;
@@ -1910,7 +1981,7 @@ fn find_cfg_test_statement_end(
                 }
                 return consume_cfg_test_block_tail(tokens, j, end, start, false).map(Some);
             }
-            if block_led {
+            if block_led && angle_depth == 0 {
                 return consume_cfg_test_block_tail(tokens, j, end, start, false).map(Some);
             }
             continue;
@@ -2392,9 +2463,24 @@ fn strip_cfg_test_modules(tokens: &[Tok]) -> Result<(Vec<Tok>, Vec<String>), Str
     Ok((out, external))
 }
 
-fn is_nested_test_module_path(rel: &str) -> bool {
-    let components: Vec<&str> = rel.split('/').collect();
-    components.contains(&"tests") || matches!(components.last(), Some(last) if *last == "tests.rs")
+fn module_logical_path(rel: &str) -> &str {
+    rel.strip_suffix("/mod.rs")
+        .or_else(|| rel.strip_suffix(".rs"))
+        .unwrap_or(rel)
+}
+
+fn module_logical_depth(rel: &str) -> usize {
+    module_logical_path(rel).split('/').count()
+}
+
+fn is_excluded_module_path(rel: &str, excluded: &[String]) -> bool {
+    excluded.iter().any(|prefix| {
+        if prefix.ends_with('/') {
+            rel.starts_with(prefix.as_str())
+        } else {
+            rel == prefix.as_str()
+        }
+    })
 }
 
 fn module_child_base(rel: &str) -> String {
@@ -2413,10 +2499,17 @@ fn production_tokens_from_modules(
     if sources.is_empty() {
         return Err("no Ladybug module sources found".to_string());
     }
-    let mut stripped: Vec<(String, Vec<Tok>)> = Vec::new();
+    let mut order: Vec<usize> = (0..sources.len()).collect();
+    order.sort_by(|&a, &b| {
+        module_logical_depth(sources[a].0)
+            .cmp(&module_logical_depth(sources[b].0))
+            .then_with(|| sources[a].0.cmp(sources[b].0))
+    });
+    let mut retained: Vec<(usize, String, Vec<Tok>)> = Vec::new();
     let mut excluded: Vec<String> = Vec::new();
-    for (rel, src) in sources {
-        if is_nested_test_module_path(rel) {
+    for idx in order {
+        let (rel, src) = sources[idx];
+        if is_excluded_module_path(rel, &excluded) {
             continue;
         }
         let tokens = lex_rust(src).map_err(|error| format!("{rel}: {error}"))?;
@@ -2427,24 +2520,18 @@ fn production_tokens_from_modules(
             excluded.push(format!("{base}{external_path}.rs"));
             excluded.push(format!("{base}{external_path}/"));
         }
-        stripped.push(((*rel).to_string(), code));
-    }
-    let mut out = Vec::new();
-    for (rel, tokens) in stripped {
-        if excluded
-            .iter()
-            .any(|prefix| rel == *prefix || rel.starts_with(prefix.as_str()))
-        {
-            continue;
-        }
-        if !tokens.is_empty() {
-            out.push((rel, tokens));
+        if !code.is_empty() {
+            retained.push((idx, rel.to_string(), code));
         }
     }
-    if out.is_empty() {
+    if retained.is_empty() {
         return Err("no production Ladybug module sources found".to_string());
     }
-    Ok(out)
+    retained.sort_by_key(|(idx, _, _)| *idx);
+    Ok(retained
+        .into_iter()
+        .map(|(_, rel, tokens)| (rel, tokens))
+        .collect())
 }
 
 fn impl_override_block(tokens: &[Tok]) -> Option<Vec<Tok>> {
@@ -2663,7 +2750,10 @@ fn test_only_impl_is_not_production_evidence() {
 
     let impl_text = "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
     let path_only = [
-        ("ladybug.rs", "pub struct LadybugStore;\n"),
+        (
+            "ladybug.rs",
+            "pub struct LadybugStore;\n#[cfg(test)]\nmod tests { mod vector_store; }\n",
+        ),
         ("ladybug/tests/vector_store.rs", impl_text),
     ];
     let error = check_contract_overrides(&path_only)
@@ -4593,4 +4683,379 @@ fn raw_ident_cfg_cfg_attr_and_range_tails_are_normalized_and_tightened_in_raw_gu
             "{label}: range statement must remain production evidence: {text}"
         );
     }
+}
+
+#[test]
+fn cfg_test_item_const_expr_braces_do_not_swallow_production() {
+    let impl_text = "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
+    let exact = format!(
+        "#[cfg(test)]\nstruct Marker<const B: bool = {{ 1 < 2 }}>;\n{impl_text}let _ = 1 > 0;\n"
+    );
+    let production = production_tokens_from_modules(&[("ladybug.rs", exact.as_str())])
+        .unwrap_or_else(|error| panic!("const-expr cfg(test) struct must strip cleanly: {error}"));
+    let text = production
+        .iter()
+        .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("Marker"),
+        "cfg(test) marker must be stripped: {text}"
+    );
+    assert!(
+        text.contains("impl VectorStore for LadybugStore"),
+        "production impl must remain evidence: {text}"
+    );
+    assert!(
+        text.contains("1 > 0"),
+        "trailing comparison must remain production evidence: {text}"
+    );
+    check_contract_overrides(&[("ladybug.rs", exact.as_str())]).unwrap_or_else(|error| {
+        panic!("production impl after const-expr cfg(test) struct must satisfy contract: {error}")
+    });
+
+    let cases = [
+        (
+            "struct unit",
+            "struct MarkerUnit<const B: bool = { 1 < 2 }>;",
+            "MarkerUnit",
+        ),
+        (
+            "struct tuple",
+            "struct MarkerTuple<const B: bool = { 1 > 2 }>(u8);",
+            "MarkerTuple",
+        ),
+        (
+            "struct braced",
+            "struct MarkerBraced<const B: bool = { 1 <= 2 }> { field: u8 }",
+            "MarkerBraced",
+        ),
+        (
+            "nested braces",
+            "struct MarkerNested<const B: bool = { { 1 >= 2 } }>;",
+            "MarkerNested",
+        ),
+        (
+            "shifts",
+            "struct MarkerShifts<const B: bool = { (1 << 2) > (1 >> 3) }>;",
+            "MarkerShifts",
+        ),
+        (
+            "fat arrow",
+            "struct MarkerArrow<const B: bool = { match 1 { _ => 2 } == 2 }>;",
+            "MarkerArrow",
+        ),
+        (
+            "semicolon",
+            "struct MarkerSemi<const B: bool = { let _ = 1; 1 < 2 }>;",
+            "MarkerSemi",
+        ),
+        (
+            "fn item",
+            "fn marker_fn<const B: bool = { 1 < 2 }>() {}",
+            "marker_fn",
+        ),
+        ("impl item", "impl MarkerImpl<{ 1 < 2 }> {}", "MarkerImpl"),
+        (
+            "trait item",
+            "trait MarkerTrait<const B: bool = { 1 < 2 }> { fn m(); }",
+            "MarkerTrait",
+        ),
+        (
+            "enum item",
+            "enum MarkerEnum<const B: bool = { 1 < 2 }> { A }",
+            "MarkerEnum",
+        ),
+        (
+            "where fn",
+            "fn marker_where<T>() where T: Marker<{ 1 < 2 }> {}",
+            "marker_where",
+        ),
+        (
+            "where struct",
+            "struct MarkerWhere<T> where T: Marker<{ 1 < 2 }> { field: T }",
+            "MarkerWhere",
+        ),
+    ];
+    for (label, item, needle) in cases {
+        let source =
+            format!("#[cfg(test)]\n{item}\npub fn keep_production() {{ let _ = 1 > 0; }}\n");
+        let production = production_tokens_from_modules(&[("ladybug.rs", source.as_str())])
+            .unwrap_or_else(|error| {
+                panic!("{label}: const-expr cfg(test) item must strip cleanly: {error}")
+            });
+        let text = production
+            .iter()
+            .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !text.contains(needle),
+            "{label}: cfg(test) item must be stripped: {text}"
+        );
+        assert!(
+            text.contains("keep_production"),
+            "{label}: production item must remain: {text}"
+        );
+        assert!(
+            text.contains("1 > 0"),
+            "{label}: production comparison must remain: {text}"
+        );
+    }
+
+    for (label, statement) in [
+        (
+            "turbofish const brace",
+            "#[cfg(test)]\nif Foo::<{ 1 < 2 }>::ok() {}\npub fn keep_production() {}\n",
+        ),
+        (
+            "nested turbofish const brace",
+            "#[cfg(test)]\nif Foo::<{ { 1 < 2 } }>::ok() {}\npub fn keep_production() {}\n",
+        ),
+    ] {
+        let production = production_tokens_from_modules(&[("ladybug.rs", statement)])
+            .unwrap_or_else(|error| {
+                panic!("{label}: attributed if statement must strip cleanly: {error}")
+            });
+        let text = production
+            .iter()
+            .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !text.contains("Foo") && !text.contains("ok"),
+            "{label}: cfg(test) turbofish statement must be stripped: {text}"
+        );
+        assert!(
+            text.contains("keep_production"),
+            "{label}: production item must remain: {text}"
+        );
+    }
+}
+
+#[test]
+fn cfg_test_item_const_expr_braces_fail_closed() {
+    for (label, item) in [
+        (
+            "unclosed const-expr brace",
+            "struct Bad<const B: bool = { 1 < 2>;",
+        ),
+        (
+            "extra closing angle",
+            "struct Bad<const B: bool = { 1 < 2 }>>;",
+        ),
+        ("unmatched close paren", "struct Bad);"),
+        ("unmatched close bracket", "struct Bad];"),
+        ("unmatched close angle", "struct Bad>;"),
+        ("unmatched close brace", "struct Bad};"),
+    ] {
+        let source = format!("#[cfg(test)]\n{item}\npub fn keep() {{}}\n");
+        let Err(error) = production_tokens_from_modules(&[("ladybug.rs", source.as_str())]) else {
+            panic!("{label} must fail closed");
+        };
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "{label}: error must name the cfg(test) parse failure: {error}"
+        );
+    }
+}
+
+#[test]
+fn production_scan_cfg_gated_test_modules_exclude_without_parse_errors() {
+    let impl_text = "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
+    let hidden = "#![cfg(test)]\n#[cfg_attr(test, allow(unused))]\nfn hidden() { let _ = \"impl VectorStore for LadybugStore\"; }\n";
+    let helper_production = format!("{impl_text}#[cfg(test)]\nmod tests;\n");
+    let mod_production = format!("#[cfg(test)]\nmod tests;\n#[cfg(test)]\nmod alpha;\n{impl_text}");
+    let cases = [
+        (
+            "helper.rs gated tests module",
+            vec![
+                ("ladybug.rs", "pub mod helper;\n"),
+                ("ladybug/helper/tests/alpha.rs", hidden),
+                ("ladybug/helper/tests.rs", hidden),
+                ("ladybug/helper.rs", helper_production.as_str()),
+            ],
+        ),
+        (
+            "helper/mod.rs gated tests and sibling alpha",
+            vec![
+                ("ladybug.rs", "pub mod helper;\n"),
+                ("ladybug/helper/alpha.rs", hidden),
+                ("ladybug/helper/tests/alpha.rs", hidden),
+                ("ladybug/helper/tests.rs", hidden),
+                ("ladybug/helper/mod.rs", mod_production.as_str()),
+            ],
+        ),
+    ];
+    for (label, modules) in cases {
+        let production = production_tokens_from_modules(&modules)
+            .unwrap_or_else(|error| panic!("{label}: cfg(test)-gated modules must parse: {error}"));
+        let rels: Vec<&str> = production.iter().map(|(rel, _)| rel.as_str()).collect();
+        for banned in [
+            "ladybug/helper/tests.rs",
+            "ladybug/helper/tests/alpha.rs",
+            "ladybug/helper/alpha.rs",
+        ] {
+            assert!(
+                !rels.contains(&banned),
+                "{label}: {banned} must be excluded: {rels:?}"
+            );
+        }
+        let text = production
+            .iter()
+            .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !text.contains("hidden"),
+            "{label}: hidden test file contents must not leak: {text}"
+        );
+        check_contract_overrides(&modules).unwrap_or_else(|error| {
+            panic!("{label}: production impl must satisfy contract: {error}")
+        });
+    }
+}
+
+#[test]
+fn production_scan_unconditional_tests_modules_remain_production_evidence() {
+    let impl_text = "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
+    let hidden = "#![cfg(test)]\n#[cfg_attr(test, allow(unused))]\nfn hidden() { let _ = \"impl VectorStore for LadybugStore\"; }\n";
+
+    let tests_rs = [
+        ("ladybug.rs", "pub mod tests;\n"),
+        ("ladybug/tests.rs", impl_text),
+    ];
+    check_contract_overrides(&tests_rs)
+        .expect("unconditionally declared tests.rs must remain production evidence");
+    let production = production_tokens_from_modules(&tests_rs).expect("unconditional tests.rs");
+    assert!(
+        production.iter().any(|(rel, _)| rel == "ladybug/tests.rs"),
+        "unconditional tests.rs must not be excluded by path"
+    );
+
+    let nested_tests = [
+        ("ladybug.rs", "pub mod tests;\n"),
+        ("ladybug/tests/mod.rs", "pub mod nested;\n"),
+        ("ladybug/tests/nested.rs", impl_text),
+    ];
+    check_contract_overrides(&nested_tests)
+        .expect("unconditional tests/nested.rs must remain production evidence");
+    let production = production_tokens_from_modules(&nested_tests).expect("unconditional nested");
+    let rels: Vec<&str> = production.iter().map(|(rel, _)| rel.as_str()).collect();
+    assert!(
+        rels.contains(&"ladybug/tests/mod.rs") && rels.contains(&"ladybug/tests/nested.rs"),
+        "unconditional nested test directory must not be excluded: {rels:?}"
+    );
+
+    let non_collision = [
+        ("ladybug.rs", "#[cfg(test)]\nmod test;\npub mod tests;\n"),
+        ("ladybug/test.rs", hidden),
+        ("ladybug/tests.rs", impl_text),
+    ];
+    check_contract_overrides(&non_collision)
+        .expect("cfg(test) mod test must not exclude unconditional tests.rs");
+    let production = production_tokens_from_modules(&non_collision).expect("non-collision");
+    let rels: Vec<&str> = production.iter().map(|(rel, _)| rel.as_str()).collect();
+    assert!(
+        rels.contains(&"ladybug/tests.rs") && !rels.contains(&"ladybug/test.rs"),
+        "only cfg(test) mod test.rs may be excluded: {rels:?}"
+    );
+
+    let helper_tests = [
+        ("ladybug.rs", "pub mod helper;\n"),
+        ("ladybug/helper.rs", "pub mod tests;\n"),
+        ("ladybug/helper/tests.rs", impl_text),
+    ];
+    check_contract_overrides(&helper_tests)
+        .expect("unconditional helper/tests.rs must not be excluded by path");
+    let production = production_tokens_from_modules(&helper_tests).expect("helper/tests.rs");
+    assert!(
+        production
+            .iter()
+            .any(|(rel, _)| rel == "ladybug/helper/tests.rs"),
+        "unconditional helper/tests.rs must remain production evidence"
+    );
+
+    let helper_with_impl = format!("{impl_text}pub mod tests;\n");
+    let unconditional_inner_attr = [
+        ("ladybug.rs", "pub mod helper;\n"),
+        ("ladybug/helper.rs", helper_with_impl.as_str()),
+        ("ladybug/helper/tests.rs", hidden),
+    ];
+    let error = production_tokens_from_modules(&unconditional_inner_attr)
+        .expect_err("unconditional child with test-only inner attrs must fail closed");
+    assert!(
+        error.to_ascii_lowercase().contains("cfg(test)"),
+        "error must name cfg(test): {error}"
+    );
+}
+
+#[test]
+fn cfg_test_path_attribute_modules_fail_closed() {
+    let impl_text = "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
+    let exact_repro = [
+        (
+            "ladybug.rs",
+            "#[cfg(test)]\n#[path = \"ladybug/custom.rs\"]\nmod tests;\n",
+        ),
+        ("ladybug/custom.rs", impl_text),
+    ];
+    let Err(error) = production_tokens_from_modules(&exact_repro) else {
+        panic!("exact #[cfg(test)] #[path = ...] repro must fail closed");
+    };
+    assert!(error.contains("path"), "error must name path: {error}");
+    let Err(error) = check_contract_overrides(&exact_repro) else {
+        panic!("contract override guard must fail closed on #[path]");
+    };
+    assert!(error.contains("path"), "error must name path: {error}");
+
+    let cases = [
+        (
+            "path before cfg(test)",
+            "#[path = \"ladybug/custom.rs\"]\n#[cfg(test)]\nmod tests;\n",
+            "path",
+        ),
+        (
+            "raw r#path attribute",
+            "#[cfg(test)]\n#[r#path = \"ladybug/custom.rs\"]\nmod tests;\n",
+            "path",
+        ),
+        (
+            "cfg_attr path",
+            "#[cfg(test)]\n#[cfg_attr(all(), path = \"ladybug/custom.rs\")]\nmod tests;\n",
+            "cfg_attr",
+        ),
+        (
+            "inline cfg(test) mod with path",
+            "#[cfg(test)]\nmod tests {\n    #[path = \"custom.rs\"]\n    mod sub;\n}\n",
+            "path",
+        ),
+        (
+            "inline cfg(test) mod with cfg_attr path",
+            "#[cfg(test)]\nmod tests {\n    #[cfg_attr(all(), path = \"custom.rs\")]\n    mod sub;\n}\n",
+            "path",
+        ),
+        (
+            "parent module with path",
+            "#[path = \"other/mod.rs\"]\nmod helper {\n    #[cfg(test)]\n    mod tests;\n}\n",
+            "path",
+        ),
+    ];
+    for (label, root_source, expected) in cases {
+        let modules = [
+            ("ladybug.rs", root_source),
+            ("ladybug/custom.rs", impl_text),
+        ];
+        let Err(error) = production_tokens_from_modules(&modules) else {
+            panic!("{label} must fail closed");
+        };
+        assert!(
+            error.contains(expected),
+            "{label}: expected error containing {expected:?}, got: {error}"
+        );
+    }
+
+    let positive = format!("#[path::custom_attr]\n{impl_text}");
+    check_contract_overrides(&[("ladybug.rs", positive.as_str())])
+        .expect("namespaced #[path::custom_attr] must not be rejected as #[path]");
 }
