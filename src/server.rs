@@ -3461,22 +3461,13 @@ async fn file_touch_plan(
     // A stateless call names its session only to credit the lookup: the
     // ledger is neither read nor written.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
-    // F0603: derive delivered-ledger scope from the authenticated principal/
-    // request scope, not raw caller-supplied session/agent ids. A non-admin
-    // authenticated caller may not supply a session_id that conflicts with its
-    // request scope.
-    let authenticated_principal = current_authenticated_principal();
-    let (scope_session, scope_agent) =
-        if !authenticated_principal.is_empty() && authenticated_principal != "unknown" {
-            // F0603: derive delivered-ledger scope from authenticated principal/
-            // request scope, not raw caller-supplied session/agent ids.
-            (Some(authenticated_principal.as_str()), None)
-        } else {
-            (text_arg("session_id"), text_arg("agent_id"))
-        };
-    let scope = scope_session
+    // The ledger scope binds the request principal inside SessionScope::new
+    // (#794), so a caller-supplied session/agent id can only reach scopes
+    // under its own principal; within one principal those ids are trusted as
+    // sent, as documented for the snapshot's session_id.
+    let scope = text_arg("session_id")
         .filter(|_| !stateless)
-        .map(|session_id| SessionScope::new(namespace, session_id, scope_agent));
+        .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
     let has_give_back =
         arguments.get("forget_request").is_some() || arguments.get("settled").is_some();
     let has_files = arguments
@@ -37039,6 +37030,78 @@ mod context_plan_tests {
         }
         let held = touch(&store, &ledger, &["src/one.rs"], s1).await;
         assert_eq!(held["already_delivered"], json!(["rule:a"]), "{held}");
+    }
+
+    /// F0603: the delivered-ledger scope binds the request principal, so a
+    /// caller-supplied `(session_id, agent_id)` under one principal neither
+    /// suppresses nor records into another principal's set.
+    #[tokio::test]
+    async fn file_touch_scope_is_bound_to_the_request_principal() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let args = json!({"session_id": "shared", "agent_id": "sub"});
+        let as_principal = |principal: &'static str| {
+            let store = store.clone();
+            let ledger = ledger.clone();
+            let args = args.clone();
+            async move {
+                with_authenticated_principal_for_test(principal, async move {
+                    touch(&store, &ledger, &["src/one.rs"], args).await
+                })
+                .await
+            }
+        };
+        assert_ids(&as_principal("alice").await, "memories", &["rule:a"]);
+        assert_ids(&as_principal("alice").await, "memories", &[]);
+        // Bob names the same session and agent: he gets the memory and does
+        // not disturb Alice's delivered set.
+        assert_ids(&as_principal("bob").await, "memories", &["rule:a"]);
+        assert_ids(&as_principal("alice").await, "memories", &[]);
+        assert_ids(&as_principal("bob").await, "memories", &[]);
+    }
+
+    /// Unscoped calls keep their caller-supplied session and agent scopes:
+    /// two sessions are independent, and an agent has its own delivered set.
+    #[tokio::test]
+    async fn file_touch_unscoped_calls_keep_caller_session_and_agent_scopes() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let s1 = json!({"session_id": "s1"});
+        assert_ids(
+            &touch(&store, &ledger, &["src/one.rs"], s1.clone()).await,
+            "memories",
+            &["rule:a"],
+        );
+        assert_ids(
+            &touch(&store, &ledger, &["src/one.rs"], s1.clone()).await,
+            "memories",
+            &[],
+        );
+        assert_ids(
+            &touch(
+                &store,
+                &ledger,
+                &["src/one.rs"],
+                json!({"session_id": "s2"}),
+            )
+            .await,
+            "memories",
+            &["rule:a"],
+        );
+        assert_ids(
+            &touch(
+                &store,
+                &ledger,
+                &["src/one.rs"],
+                json!({"session_id": "s1", "agent_id": "a1"}),
+            )
+            .await,
+            "memories",
+            &["rule:a"],
+        );
+        assert_ids(
+            &touch(&store, &ledger, &["src/one.rs"], s1).await,
+            "memories",
+            &[],
+        );
     }
 
     /// The reply carries the session's context epoch, and a caller whose last
