@@ -1,0 +1,1570 @@
+#!/usr/bin/env node
+// Smoke test of a built neurostrata-mcp: starts it the way an agent does and
+// runs real Claude Code, Codex and OpenCode sessions against a scripted model.
+// Runs only in a throwaway container or on a GitHub-hosted runner.
+// How to run it and what it checks: docs/features-api/ops/smoke-test.md
+import { spawn } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { createInterface } from 'node:readline'
+import { parseArgs, isDeepStrictEqual } from 'node:util'
+
+const USAGE = `usage: node scripts/smoke-test.mjs --binary PATH --old-binary PATH
+           [--model-cache DIR] [--skip NAME[,NAME]] [--keep]
+  --skip takes claude, codex, opencode, handoff, upgrade`
+const DAEMON_PORT = 34343 // fixed in src/daemon.rs
+const LOCK_PORT = 34344
+const SKIPS = ['claude', 'codex', 'opencode', 'handoff', 'upgrade']
+const HANDOFF_CHECKS = ['claim', 'compact', 'end', 'next']
+const MINUTE = 60_000
+const MAX_LOG = 20 * 1024 * 1024
+const MAX_REQUESTS = 200
+const MAX_REQUEST_BYTES = 4 * 1024 * 1024
+const MAX_CAPTURE_BYTES = 200 * 1024 * 1024
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const marker = (prefix) => prefix + randomBytes(6).toString('hex')
+const need = (ok, why) => {
+  if (!ok) throw new Error(why)
+}
+
+function refuse(why) {
+  console.error(`smoke-test: ${why}`)
+  process.exit(2)
+}
+
+/** Rejects when `promise` takes longer than `ms`. */
+function within(promise, ms, why) {
+  let timer
+  const late = new Promise((_, bad) => {
+    timer = setTimeout(() => bad(new Error(why)), ms)
+  })
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer))
+}
+
+/** Calls `probe` until it returns something truthy, or gives up with null. */
+async function poll(probe, ms, every = 250) {
+  const until = Date.now() + ms
+  for (;;) {
+    const value = await probe()
+    if (value) return value
+    if (Date.now() > until) return null
+    await sleep(every)
+  }
+}
+
+function portOpen(port) {
+  return new Promise((done) => {
+    const s = net.connect(port, '127.0.0.1')
+    s.once('connect', () => (s.destroy(), done(true)))
+    s.once('error', () => done(false))
+  })
+}
+
+// ---------------------------------------------------------------- arguments
+
+function readArguments() {
+  let v
+  try {
+    v = parseArgs({
+      options: {
+        binary: { type: 'string' },
+        'old-binary': { type: 'string' },
+        'model-cache': { type: 'string' },
+        skip: { type: 'string' },
+        keep: { type: 'boolean', default: false }
+      }
+    }).values
+  } catch (e) {
+    refuse(`${e.message}\n${USAGE}`)
+  }
+  if (!v.binary || !v['old-binary'])
+    refuse(`--binary and --old-binary are both required\n${USAGE}`)
+  const skip = new Set(
+    v.skip === undefined ? [] : v.skip.split(',').map((s) => s.trim())
+  )
+  for (const name of skip)
+    if (!SKIPS.includes(name))
+      refuse(`--skip does not know "${name}"\n${USAGE}`)
+  if (Number(process.versions.node.split('.')[0]) < 22)
+    refuse('needs Node 22 or later')
+  const contained =
+    fs.existsSync('/run/.containerenv') || fs.existsSync('/.dockerenv')
+  if (
+    process.platform !== 'linux' ||
+    !(contained || process.env.RUNNER_ENVIRONMENT === 'github-hosted')
+  )
+    refuse(
+      'runs only on Linux, in a container or on a GitHub-hosted runner, so it cannot touch a real store'
+    )
+  const file = (flag) => {
+    const p = path.resolve(v[flag])
+    if (!fs.statSync(p, { throwIfNoEntry: false })?.isFile())
+      refuse(`--${flag}: no such file: ${p}`)
+    const digest = createHash('sha256').update(fs.readFileSync(p)).digest('hex')
+    return { source: p, digest }
+  }
+  const binary = file('binary')
+  const old = file('old-binary')
+  if (binary.digest === old.digest)
+    refuse('--binary and --old-binary are the same program')
+  const cache = v['model-cache'] && path.resolve(v['model-cache'])
+  if (cache && !fs.statSync(cache, { throwIfNoEntry: false })?.isDirectory())
+    refuse(`--model-cache: no such folder: ${cache}`)
+  return { binary, old, cache, skip, keep: v.keep }
+}
+
+const options = readArguments()
+if (await portOpen(DAEMON_PORT))
+  refuse(`port ${DAEMON_PORT} is in use: a NeuroStrata daemon is running here`)
+await new Promise((ok) => {
+  const lock = net.createServer()
+  lock.once('error', () => refuse('another smoke test is running here'))
+  lock.listen(LOCK_PORT, '127.0.0.1', ok)
+  lock.unref()
+})
+
+// ------------------------------------------------- folders, children, results
+
+const root = fs.realpathSync(
+  fs.mkdtempSync(path.join(os.tmpdir(), 'neurostrata-smoke-'))
+)
+const dir = (...parts) => {
+  const p = path.join(root, ...parts)
+  fs.mkdirSync(p, { recursive: true })
+  return p
+}
+const logs = dir('logs')
+const models = options.cache ?? dir('models')
+
+function program(name, { source }) {
+  const bin = path.join(dir('bin', name), 'neurostrata-mcp')
+  fs.copyFileSync(source, bin)
+  fs.chmodSync(bin, 0o755)
+  return bin
+}
+const NEW = program('new', options.binary)
+const OLD = program('old', options.old)
+
+function makeHome(name) {
+  const home = dir(name)
+  fs.mkdirSync(path.join(home, '.cache/neuro'), { recursive: true })
+  fs.symlinkSync(models, path.join(home, '.cache/neuro/models'))
+  return home
+}
+
+const children = new Set()
+
+/** Starts a program with a clean environment, in its own process group. */
+function child(bin, args, { home, cwd, env = {}, log }) {
+  const p = spawn(bin, args, {
+    cwd,
+    detached: true,
+    env: {
+      PATH: process.env.PATH,
+      HOME: home,
+      TMPDIR: dir('tmp'),
+      LANG: 'C.UTF-8',
+      ...env
+    }
+  })
+  children.add(p)
+  const file = path.join(logs, log)
+  let size = 0
+  p.tail = ''
+  const keep = (chunk) => {
+    p.tail = (p.tail + chunk).slice(-4000)
+    if ((size += chunk.length) <= MAX_LOG) fs.appendFileSync(file, chunk)
+  }
+  p.stdout.on('data', keep)
+  p.stderr.on('data', keep)
+  p.stdin.on('error', () => {})
+  p.done = new Promise((ok) => {
+    p.once('error', (e) => ok(e.message))
+    // "close" comes after the last output, "exit" may come before it.
+    p.once('close', (code, signal) => ok(code ?? signal))
+  }).then((code) => {
+    children.delete(p)
+    return code
+  })
+  return p
+}
+
+const lastLines = (text, n = 3) =>
+  text.trim().split('\n').slice(-n).join(' | ').slice(-600)
+
+function killGroup(p, signal) {
+  try {
+    process.kill(-p.pid, signal)
+  } catch {
+    // Already gone.
+  }
+}
+
+/** Runs a program to its end and returns its exit code and output. */
+async function run(bin, args, opts, limit = MINUTE) {
+  const p = child(bin, args, opts)
+  p.stdin.end()
+  const what = `${path.basename(bin)} ${args[0]}`
+  try {
+    return {
+      code: await within(p.done, limit, `${what} did not finish in time`),
+      tail: p.tail
+    }
+  } finally {
+    killGroup(p, 'SIGKILL')
+  }
+}
+
+/** Processes whose program file is in this run's folder. */
+function ownProcesses(under = root) {
+  const found = []
+  for (const pid of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(pid)) continue
+    try {
+      const exe = fs.readlinkSync(`/proc/${pid}/exe`)
+      if (exe === under || exe.startsWith(under + '/')) found.push(Number(pid))
+    } catch {
+      // Gone, or not ours to read.
+    }
+  }
+  return found
+}
+
+async function stopAll(under = root) {
+  const signal = (s) => {
+    if (under === root) for (const p of children) killGroup(p, s)
+    for (const pid of ownProcesses(under))
+      try {
+        process.kill(pid, s)
+      } catch {
+        // Already gone.
+      }
+  }
+  signal('SIGTERM')
+  if (!(await poll(() => ownProcesses(under).length === 0, 5000)))
+    signal('SIGKILL')
+  if (under === root) for (const p of children) killGroup(p, 'SIGKILL')
+}
+
+const results = new Map()
+const mainDeadline = Date.now() + 30 * MINUTE
+
+function report(name, result, seconds, why) {
+  results.set(name, result)
+  const time = seconds === undefined ? '' : ` (${seconds.toFixed(1)}s)`
+  console.log(`${result} ${name}${time}${why ? `: ${why}` : ''}`)
+}
+
+/** Runs one check and prints its line. `needs` names checks that must have
+ *  passed; without them the check counts as failed, never as passed. */
+async function check(name, needs, limit, fn, { ownClock = false } = {}) {
+  const [agent, part] = name.split(' ')
+  if (
+    options.skip.has(agent) ||
+    (options.skip.has('handoff') &&
+      (HANDOFF_CHECKS.includes(part) || name === 'codex file-memory'))
+  )
+    return report(name, 'SKIP')
+  const missing = needs.find((n) => results.get(n) !== 'PASS')
+  if (missing)
+    return report(name, 'FAIL', undefined, `not run: ${missing} failed`)
+  const left = ownClock ? limit : Math.min(limit, mainDeadline - Date.now())
+  if (left <= 0)
+    return report(
+      name,
+      'FAIL',
+      undefined,
+      'not run: the 30 minutes are used up'
+    )
+  const began = Date.now()
+  const seconds = () => (Date.now() - began) / 1000
+  try {
+    await within(fn(), left, `no result within ${Math.round(left / 1000)}s`)
+    await daemon.assertSame()
+    report(name, 'PASS', seconds())
+  } catch (e) {
+    report(name, 'FAIL', seconds(), String(e.message).replace(/\s+/g, ' '))
+    await run(
+      NEW,
+      ['status'],
+      { home: HOME, cwd: WORK, log: 'status.log' },
+      20_000
+    ).catch(() => {})
+  }
+}
+
+// --------------------------------------------------------- NeuroStrata access
+
+const HOME = makeHome('home')
+const WORK = dir('work')
+
+/** Fetches a daemon route with the token of `home`. */
+async function daemonFetch(home, route, body) {
+  const token = fs
+    .readFileSync(path.join(home, '.config/neurostrata/daemon.token'), 'utf8')
+    .trim()
+  const r = await fetch(`http://127.0.0.1:${DAEMON_PORT}${route}`, {
+    method: body ? 'POST' : 'GET',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json'
+    },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000)
+  })
+  const text = await r.text()
+  need(r.ok, `daemon answered ${r.status} on ${route}: ${text.slice(0, 200)}`)
+  return JSON.parse(text)
+}
+
+/** The daemon that must be serving, so a crash and silent restart shows. */
+const daemon = {
+  expected: null,
+  async read(home, bin) {
+    const { pid, started_at } = await daemonFetch(home, '/info')
+    const exe = fs.readlinkSync(`/proc/${pid}/exe`)
+    need(exe === bin, `the daemon that answers is ${exe}, not ${bin}`)
+    return { pid, started_at }
+  },
+  async adopt(home, bin) {
+    this.expected = { home, bin, id: await this.read(home, bin) }
+  },
+  async assertSame() {
+    if (!this.expected) return
+    const { home, bin, id } = this.expected
+    const now = await this.read(home, bin).catch((e) => {
+      throw new Error(`the daemon is gone: ${e.message}`)
+    })
+    need(
+      isDeepStrictEqual(now, id),
+      'the daemon was replaced during this check'
+    )
+  },
+  /** Stops the daemon the way a user does and proves that it stopped. */
+  async shutdown() {
+    const { home, bin, id } = this.expected
+    this.expected = null
+    const at = { home, cwd: WORK, log: 'shutdown.log' }
+    const stop = await run(bin, ['shutdown'], at)
+    need(
+      stop.code === 0,
+      `shutdown exited ${stop.code}: ${lastLines(stop.tail)}`
+    )
+    need(
+      await poll(() => !fs.existsSync(`/proc/${id.pid}`), 10_000),
+      'the daemon process is still there after shutdown'
+    )
+    need(
+      !(await portOpen(DAEMON_PORT)),
+      'the port is still open after shutdown'
+    )
+    const status = await run(bin, ['status'], at)
+    need(
+      status.code === 1,
+      `status exited ${status.code} after shutdown, not 1`
+    )
+  }
+}
+
+const daemonRunning = (bin) =>
+  ownProcesses(bin).some((pid) =>
+    fs
+      .readFileSync(`/proc/${pid}/cmdline`, 'utf8')
+      .split('\0')
+      .includes('daemon')
+  )
+
+/** Rejects once the daemon an MCP program started has exited without ever
+ *  answering, with the daemon's own reason. A slow first start, which is
+ *  still running, is left to wait. */
+async function daemonDied(home, bin, handshake, client) {
+  let settled = false
+  handshake.then(
+    () => (settled = true),
+    () => (settled = true)
+  )
+  await sleep(5000)
+  const dead = await poll(
+    async () =>
+      settled || (!daemonRunning(bin) && !(await portOpen(DAEMON_PORT))),
+    Infinity,
+    1000
+  )
+  if (settled || !dead) return
+  // Finding the reason stops the MCP program too; its own error must not
+  // win over this one.
+  client.dying = true
+  throw new Error(`its daemon exited: ${await whyNoStart(home, bin)}`)
+}
+
+/** The script's own MCP client: the same program an agent starts. */
+class Mcp {
+  static async open(home, bin, limit = 10 * MINUTE) {
+    const m = new Mcp()
+    m.waiting = new Map()
+    m.next = 1
+    m.process = child(bin, [], { home, cwd: WORK, log: 'mcp-client.log' })
+    createInterface({ input: m.process.stdout }).on('line', (line) => {
+      let reply
+      try {
+        reply = JSON.parse(line)
+      } catch {
+        return
+      }
+      m.waiting.get(reply.id)?.(reply)
+      m.waiting.delete(reply.id)
+    })
+    m.process.done.then((code) => {
+      m.gone = `the MCP program ended (${code}): ${lastLines(m.process.tail)}`
+      for (const answer of m.waiting.values())
+        answer({ error: { message: m.gone } })
+      m.waiting.clear()
+    })
+    const until = Date.now() + limit
+    const handshake = m.request(
+      'initialize',
+      {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'smoke-test', version: '1' }
+      },
+      limit
+    )
+    const died = daemonDied(home, bin, handshake, m)
+    await Promise.race([
+      handshake.catch(async (e) => {
+        if (m.dying) await died
+        throw e
+      }),
+      died
+    ])
+    m.send({ jsonrpc: '2.0', method: 'notifications/initialized' })
+    const { tools } = await m.request('tools/list', {}, until - Date.now())
+    m.tools = new Set(tools.map((t) => t.name))
+    return m
+  }
+  send(message) {
+    this.process.stdin.write(JSON.stringify(message) + '\n')
+  }
+  async request(method, params, limit = MINUTE) {
+    need(!this.gone, this.gone)
+    const id = this.next++
+    const answer = new Promise((ok) => this.waiting.set(id, ok))
+    this.send({ jsonrpc: '2.0', id, method, params })
+    const reply = await within(
+      answer,
+      limit,
+      `${params.name ?? method}: no answer`
+    )
+    need(!reply.error, `${params.name ?? method}: ${reply.error?.message}`)
+    return reply.result
+  }
+  /** The text of a tool's reply; an error the tool reports as text is `error`. */
+  async raw(tool, args) {
+    const result = await this.request('tools/call', {
+      name: tool,
+      arguments: args
+    })
+    const text = (result.content ?? []).map((c) => c.text ?? '').join('\n')
+    return { text, error: result.isError === true || /^\s*ERROR/.test(text) }
+  }
+  /** Calls a tool; a reply without `expect` counts as a failure. */
+  async call(tool, args, expect = '') {
+    const { text, error } = await this.raw(tool, args)
+    need(!error && text.includes(expect), `${tool}: ${text.slice(0, 300)}`)
+    return text
+  }
+  async close() {
+    this.process.stdin.end()
+    await within(this.process.done, 15_000, 'the MCP program did not end')
+  }
+}
+
+const UUID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/g
+
+async function saveMemory(mcp, p, type, content, extra) {
+  const reply = await mcp.call('neurostrata_add_memory', {
+    namespace: p.ns,
+    memory_type: type,
+    content,
+    project_root: p.dir,
+    ...extra
+  })
+  const id = reply.match(UUID)?.[0]
+  need(id, `add_memory gave no id: ${reply.slice(0, 200)}`)
+  return id
+}
+
+const saveFact = (mcp, p) =>
+  saveMemory(mcp, p, 'fact', `The linked file needs the word ${p.fact}.`, {
+    locations: [{ path: p.linked }]
+  })
+
+/** A git project with a pinned rule, a fact tied to a file, and a task. */
+async function makeProject(mcp, name, { harness, factLater = false } = {}) {
+  const p = {
+    ns: `smoke-${name}`,
+    dir: dir('projects', name),
+    plain: 'src/plain.rs',
+    linked: 'src/linked.rs',
+    rule: marker('rule'),
+    fact: marker('fact')
+  }
+  fs.mkdirSync(path.join(p.dir, 'src'))
+  fs.writeFileSync(path.join(p.dir, p.plain), 'fn plain() {}\n')
+  fs.writeFileSync(path.join(p.dir, p.linked), 'fn linked() {}\n')
+  const git = await run('git', ['init', '-q'], {
+    home: HOME,
+    cwd: p.dir,
+    log: 'git.log'
+  })
+  need(git.code === 0, `git init: ${git.code} ${lastLines(git.tail)}`)
+  await mcp.call('neurostrata_bootstrap', {
+    namespace: p.ns,
+    project_root: p.dir,
+    ...(harness ? { harness } : {})
+  })
+  p.ruleId = await saveMemory(
+    mcp,
+    p,
+    'rule',
+    `Keep the word ${p.rule} in mind.`,
+    {
+      metadata: { pinned: true }
+    }
+  )
+  if (!factLater) p.factId = await saveFact(mcp, p)
+  const task = await mcp.call('neurostrata_task_create', {
+    namespace: p.ns,
+    title: `Smoke task ${name}`
+  })
+  p.taskId = JSON.parse(task).task?.id
+  need(p.taskId, `task_create gave no task id: ${task.slice(0, 200)}`)
+  return p
+}
+
+async function rowsOf(home, ns) {
+  const { rows } = await daemonFetch(home, '/cli/read', {
+    op: 'list',
+    namespace: ns
+  })
+  return new Map(rows.map((r) => [r.id, r.payload]))
+}
+
+/** What must survive a restart, for the three records of a project. */
+async function records(home, p) {
+  const rows = await rowsOf(home, p.ns)
+  const row = (what, id) => {
+    need(rows.has(id), `the ${what} of ${p.ns} is not in the store`)
+    return rows.get(id)
+  }
+  const rule = row('rule', p.ruleId)
+  const fact = row('fact', p.factId)
+  const task = row('task', p.taskId)
+  need(rule.content.includes(p.rule), 'the rule lost its text')
+  need(rule.metadata.pinned === true, 'the rule is not pinned')
+  need(fact.content.includes(p.fact), 'the fact lost its text')
+  need(fact.location.includes(p.linked), 'the fact lost its file')
+  const { status, claim, history } = task.metadata.task ?? {}
+  need(status && Array.isArray(history), 'the task lost its status or notes')
+  return {
+    rule: { content: rule.content, type: rule.memory_type },
+    fact: {
+      content: fact.content,
+      type: fact.memory_type,
+      location: fact.location
+    },
+    task: {
+      content: task.content,
+      status,
+      holder: claim?.holder ?? null,
+      ended: claim?.ended ?? null,
+      notes: history.map((h) => h.note)
+    }
+  }
+}
+
+/** Mirrors opaque_session_token in src/task/claim.rs. */
+const sessionToken = (id) =>
+  'sid:' +
+  createHash('sha256')
+    .update(`neurostrata:session:v1:${id}`)
+    .digest('hex')
+    .slice(0, 16)
+
+/** Holder, state and handoff notes of a task. Older programs have no
+ *  neurostrata_task_get, so their stored row is read instead. */
+async function readTask(mcp, home, p) {
+  let task, claim, live
+  if (mcp.tools.has('neurostrata_task_get')) {
+    const text = await mcp.call(
+      'neurostrata_task_get',
+      { id: p.taskId, namespace: p.ns, include_history: true },
+      p.taskId
+    )
+    ;({ task, claim } = JSON.parse(text))
+    live = claim?.live === true
+  } else {
+    task = (await rowsOf(home, p.ns)).get(p.taskId)?.metadata.task
+    claim = task?.claim
+    live = Boolean(claim && !claim.ended)
+  }
+  need(task, 'the task cannot be read')
+  const notes = (task.history ?? []).map((h) => h.note ?? '')
+  return {
+    holder: task.session_token ?? task.session_id ?? claim?.holder?.session_id,
+    live,
+    ended: Boolean(claim?.ended),
+    knowsClaims: Boolean(claim),
+    handoffs: notes.flatMap((text) => {
+      // "handoff (<reason>, <time>): <text>", as src/task/session_events.rs
+      const m = /^handoff \((.+?), \d{4}-\d\d-\d\dT[^)]*\): /.exec(text)
+      return m ? [{ reason: m[1], text }] : []
+    })
+  }
+}
+
+// ------------------------------------------------------------ scripted model
+
+/** Answers one agent session from a fixed list of turns and keeps what the
+ *  agent sent. A turn is {say}, {tool, args} or a function returning one. */
+class Model {
+  static async start(name, turns) {
+    const m = new Model()
+    Object.assign(m, {
+      name,
+      turns,
+      requests: [],
+      bytes: 0,
+      calls: 0,
+      memoryCalls: new Set(),
+      compacting: false,
+      overLimit: false
+    })
+    m.server = http.createServer((req, res) =>
+      m.answer(req, res).catch((e) => {
+        m.failure ??= e
+        res.destroy()
+      })
+    )
+    await new Promise((ok) => m.server.listen(0, '127.0.0.1', ok))
+    m.url = `http://127.0.0.1:${m.server.address().port}`
+    return m
+  }
+  get work() {
+    return this.requests.filter((r) => r.kind === 'work')
+  }
+  stop() {
+    this.server.closeAllConnections()
+    this.server.close()
+  }
+  async answer(req, res) {
+    const chunks = []
+    let size = 0
+    for await (const c of req) {
+      size += c.length
+      if (size <= MAX_REQUEST_BYTES) chunks.push(c)
+    }
+    const route = req.url.split('?')[0]
+    const json = (code, value) => {
+      res.writeHead(code, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(value))
+    }
+    if (route.endsWith('/count_tokens')) return json(200, { input_tokens: 100 })
+    const format = [
+      ['/messages', anthropicReply],
+      ['/responses', responsesReply],
+      ['/chat/completions', chatReply]
+    ].find(([end]) => route.endsWith(end))?.[1]
+    if (req.method !== 'POST' || !format)
+      return json(404, { error: { message: 'not served here' } })
+    this.bytes += size
+    if (
+      size > MAX_REQUEST_BYTES ||
+      this.bytes > MAX_CAPTURE_BYTES ||
+      this.requests.length >= MAX_REQUESTS
+    ) {
+      this.overLimit = true
+      return json(400, { error: { message: 'capture limit reached' } })
+    }
+    const body = JSON.parse(Buffer.concat(chunks).toString())
+    const kind = this.compacting
+      ? 'summary'
+      : (body.tools ?? []).length > 0
+        ? 'work'
+        : 'other'
+    this.requests.push({ kind, body })
+    fs.appendFileSync(
+      path.join(logs, `${this.name}-requests.jsonl`),
+      JSON.stringify({ kind, body }) + '\n'
+    )
+    let turn = { say: 'ok' }
+    if (kind === 'summary') {
+      turn = { say: '<summary>Some files were read.</summary>' }
+      if (this.compactsItself) this.compacting = false
+    } else if (kind === 'work') {
+      turn = this.turns.shift() ?? { say: 'Done.' }
+      if (typeof turn === 'function') turn = await turn(this.work.length - 1)
+    }
+    if (turn.fillsContext) this.compacting = this.compactsItself = true
+    const id = `smoke${++this.calls}`
+    if (/neurostrata_/.test(turn.tool ?? '')) this.memoryCalls.add(`call_${id}`)
+    const reply = format(id, body, turn)
+    if (!body.stream) return json(200, reply.whole)
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    for (const [event, data] of reply.events)
+      res.write(
+        `${event ? `event: ${event}\n` : ''}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`
+      )
+    res.end()
+  }
+  /** How often `word` stands in work request `index`, outside the model's own
+   *  calls and the replies of the NeuroStrata tools it called: that leaves
+   *  what a hook or plugin added. */
+  added(index, word) {
+    const count = (v) => {
+      if (typeof v === 'string') return v.split(word).length - 1
+      if (!v || typeof v !== 'object') return 0
+      if (/^(tool_use|function_call|custom_tool_call)$/.test(v.type)) return 0
+      const answers = v.tool_use_id ?? v.call_id ?? v.tool_call_id
+      if (this.memoryCalls.has(answers)) return 0
+      return Object.entries(v).reduce(
+        (n, [key, x]) => n + (key === 'tool_calls' ? 0 : count(x)),
+        0
+      )
+    }
+    const body = this.work[index]?.body
+    return body
+      ? count(body.messages ?? body.input) +
+          count(body.system ?? body.instructions)
+      : 0
+  }
+}
+
+const tokensFor = (turn) => (turn.fillsContext ? 60_000 : 100)
+
+function anthropicReply(id, body, turn) {
+  const usage = { input_tokens: tokensFor(turn), output_tokens: 10 }
+  const block = turn.tool
+    ? { type: 'tool_use', id: `call_${id}`, name: turn.tool, input: turn.args }
+    : { type: 'text', text: turn.say }
+  const stop_reason = turn.tool ? 'tool_use' : 'end_turn'
+  const message = {
+    id: `msg_${id}`,
+    type: 'message',
+    role: 'assistant',
+    model: body.model,
+    content: [],
+    stop_reason: null,
+    stop_sequence: null,
+    usage
+  }
+  const events = [
+    { type: 'message_start', message },
+    {
+      type: 'content_block_start',
+      index: 0,
+      content_block: turn.tool
+        ? { ...block, input: {} }
+        : { ...block, text: '' }
+    },
+    {
+      type: 'content_block_delta',
+      index: 0,
+      delta: turn.tool
+        ? { type: 'input_json_delta', partial_json: JSON.stringify(turn.args) }
+        : { type: 'text_delta', text: turn.say }
+    },
+    { type: 'content_block_stop', index: 0 },
+    {
+      type: 'message_delta',
+      delta: { stop_reason, stop_sequence: null },
+      usage
+    },
+    { type: 'message_stop' }
+  ]
+  return {
+    whole: { ...message, content: [block], stop_reason },
+    events: events.map((e) => [e.type, e])
+  }
+}
+
+function responsesReply(id, body, turn) {
+  const call = { call_id: `call_${id}`, name: turn.tool, status: 'completed' }
+  const item = turn.patch
+    ? { ...call, type: 'custom_tool_call', id: `ctc_${id}`, input: turn.patch }
+    : turn.tool
+      ? {
+          ...call,
+          type: 'function_call',
+          id: `fc_${id}`,
+          ...(turn.server ? { namespace: turn.server } : {}),
+          arguments: JSON.stringify(turn.args)
+        }
+      : {
+          type: 'message',
+          id: `msg_${id}`,
+          role: 'assistant',
+          status: 'completed',
+          content: [{ type: 'output_text', text: turn.say, annotations: [] }]
+        }
+  const input_tokens = tokensFor(turn)
+  const response = {
+    id: `resp_${id}`,
+    object: 'response',
+    created_at: 1,
+    model: body.model,
+    status: 'completed',
+    output: [item],
+    usage: {
+      input_tokens,
+      input_tokens_details: { cached_tokens: 0 },
+      output_tokens: 10,
+      output_tokens_details: { reasoning_tokens: 0 },
+      total_tokens: input_tokens + 10
+    }
+  }
+  const events = [
+    {
+      type: 'response.created',
+      response: { ...response, status: 'in_progress', output: [], usage: null }
+    },
+    { type: 'response.output_item.added', output_index: 0, item },
+    { type: 'response.output_item.done', output_index: 0, item },
+    { type: 'response.completed', response }
+  ]
+  return { whole: response, events: events.map((e) => [e.type, e]) }
+}
+
+function chatReply(id, body, turn) {
+  const message = turn.tool
+    ? {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            index: 0,
+            id: `call_${id}`,
+            type: 'function',
+            function: { name: turn.tool, arguments: JSON.stringify(turn.args) }
+          }
+        ]
+      }
+    : { role: 'assistant', content: turn.say }
+  const finish_reason = turn.tool ? 'tool_calls' : 'stop'
+  const base = { id: `chat_${id}`, created: 1, model: body.model }
+  const usage = { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 }
+  const chunk = (choice, more) => [
+    '',
+    {
+      ...base,
+      object: 'chat.completion.chunk',
+      choices: [{ index: 0, ...choice }],
+      ...more
+    }
+  ]
+  return {
+    whole: {
+      ...base,
+      object: 'chat.completion',
+      choices: [{ index: 0, message, finish_reason }],
+      usage
+    },
+    events: [
+      chunk({ delta: message, finish_reason: null }),
+      chunk({ delta: {}, finish_reason }, { usage }),
+      ['', '[DONE]']
+    ]
+  }
+}
+
+// ------------------------------------------------------------ agent programs
+//
+// `setup` writes only what a user adds by hand: the model's address, the MCP
+// server, trust and permissions. Hooks and plugins come from NeuroStrata's own
+// installer, so a broken installer fails the checks. `drive` runs one session;
+// with `whole` it is compacted halfway, inside the running program.
+
+const bins = (name) => path.join(root, 'agents', name, 'node_modules/.bin')
+
+const claude = {
+  name: 'claude',
+  title: 'Claude Code',
+  pkg: '@anthropic-ai/claude-code@2.1.353',
+  compactReason: 'manual',
+  endReason: 'other',
+  look: (p, file) => ({
+    tool: 'Read',
+    args: { file_path: path.join(p.dir, file) }
+  }),
+  touch(p) {
+    return this.look(p, p.linked)
+  },
+  memory: (tool, args) => ({
+    tool: `mcp__neurostrata__neurostrata_${tool}`,
+    args
+  }),
+  setup(p) {
+    const server = { type: 'stdio', command: NEW, args: [] }
+    fs.writeFileSync(
+      path.join(HOME, '.claude.json'),
+      JSON.stringify({
+        hasCompletedOnboarding: true,
+        projects: {
+          [p.dir]: {
+            hasTrustDialogAccepted: true,
+            mcpServers: { neurostrata: server }
+          }
+        }
+      })
+    )
+  },
+  async drive(p, model, session, whole) {
+    const c = child(
+      path.join(bins('claude'), 'claude'),
+      [
+        '-p',
+        ...['--input-format', 'stream-json', '--output-format', 'stream-json'],
+        ...['--verbose', '--model', 'claude-sonnet-4-5'],
+        ...['--allowedTools', 'Read,mcp__neurostrata']
+      ],
+      {
+        home: HOME,
+        cwd: p.dir,
+        log: 'claude.log',
+        env: {
+          ANTHROPIC_BASE_URL: model.url,
+          ANTHROPIC_API_KEY: 'smoke',
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+        }
+      }
+    )
+    let answered = 0
+    createInterface({ input: c.stdout }).on('line', (line) => {
+      try {
+        const e = JSON.parse(line)
+        if (e.type === 'system' && e.subtype === 'init')
+          session.id ??= e.session_id
+        if (e.type === 'result') answered++
+      } catch {
+        // Not an event.
+      }
+    })
+    let ended = false
+    c.done.then(() => (ended = true))
+    const say = async (content) => {
+      const before = answered
+      const message = { role: 'user', content }
+      c.stdin.write(JSON.stringify({ type: 'user', message }) + '\n')
+      const ok = await poll(() => answered > before || ended, MINUTE)
+      need(ok && !ended, `no answer to "${content}": ${lastLines(c.tail, 1)}`)
+    }
+    await say('Please start.')
+    if (whole) {
+      model.compacting = true
+      await say('/compact')
+      model.compacting = false
+      await say('Please go on.')
+    }
+    c.stdin.end()
+    await within(c.done, 30_000, 'it did not end after its input closed')
+  }
+}
+
+const codex = {
+  name: 'codex',
+  title: 'Codex',
+  pkg: '@openai/codex@0.179.0',
+  compactReason: 'auto',
+  endReason: 'other',
+  // Codex reads files through its shell, which brings no memory for a file;
+  // an edit does. An edit needs a claimed task, and the claim's reply would
+  // already carry the fact, so the fact is saved after the claim.
+  edits: true,
+  look: (p, file) => ({ tool: 'exec_command', args: { cmd: `cat ${file}` } }),
+  touch(p, nth) {
+    const before = nth === 1 ? 'fn linked() {}' : 'fn linked() { /* 1 */ }'
+    return {
+      tool: 'apply_patch',
+      patch: `*** Begin Patch\n*** Update File: ${p.linked}\n@@\n-${before}\n+fn linked() { /* ${nth} */ }\n*** End Patch`
+    }
+  },
+  memory: (tool, args) => ({
+    tool: `neurostrata_${tool}`,
+    server: 'mcp__neurostrata',
+    args
+  }),
+  setup(p, url) {
+    const s = JSON.stringify // A JSON string is a valid TOML string here.
+    fs.mkdirSync(path.join(HOME, '.codex'), { recursive: true })
+    // gpt-5.5: this Codex knows it, and it still gets tools one by one
+    // instead of through code mode.
+    fs.writeFileSync(
+      path.join(HOME, '.codex/config.toml'),
+      `model = "gpt-5.5"
+model_provider = "smoke"
+model_auto_compact_token_limit = 50000
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+[model_providers.smoke]
+name = "smoke"
+base_url = ${s(`${url}/v1`)}
+wire_api = "responses"
+env_key = "SMOKE_KEY"
+[mcp_servers.neurostrata]
+command = ${s(NEW)}
+[projects.${s(p.dir)}]
+trust_level = "trusted"
+`
+    )
+  },
+  async drive(p, model, session) {
+    const c = child(
+      path.join(bins('codex'), 'codex'),
+      ['exec', '--json', '--dangerously-bypass-hook-trust', 'Please start.'],
+      { home: HOME, cwd: p.dir, log: 'codex.log', env: { SMOKE_KEY: 'smoke' } }
+    )
+    c.stdin.end()
+    createInterface({ input: c.stdout }).on('line', (line) => {
+      try {
+        session.id ??= JSON.parse(line).thread_id
+      } catch {
+        // Not an event.
+      }
+    })
+    const code = await within(c.done, 2 * MINUTE, 'it did not finish its turn')
+    need(code === 0, `it exited ${code}: ${lastLines(c.tail)}`)
+  }
+}
+
+const opencode = {
+  name: 'opencode',
+  title: 'OpenCode',
+  pkg: '@opencode/cli@2.6.6',
+  compactReason: 'manual',
+  endReason: 'deleted',
+  look: (p, file) => ({ tool: 'read', args: { path: path.join(p.dir, file) } }),
+  touch(p) {
+    return this.look(p, p.linked)
+  },
+  memory: (tool, args) => ({ tool: `neurostrata_neurostrata_${tool}`, args }),
+  setup(p, url) {
+    const folder = path.join(HOME, '.config/opencode')
+    fs.mkdirSync(folder, { recursive: true })
+    fs.writeFileSync(
+      path.join(folder, 'opencode.json'),
+      JSON.stringify({
+        model: 'smoke/smoke-model',
+        providers: {
+          smoke: {
+            name: 'Smoke',
+            package: '@opencode/ai/providers/openai-compatible',
+            settings: { baseURL: `${url}/v1`, apiKey: 'smoke' },
+            models: { 'smoke-model': { name: 'Smoke' } }
+          }
+        },
+        mcp: {
+          servers: {
+            neurostrata: { type: 'local', command: [NEW], codemode: false }
+          }
+        },
+        permissions: [{ action: '*', resource: '*', effect: 'allow' }]
+      })
+    )
+  },
+  async drive(p, model, session, whole) {
+    const c = child(
+      path.join(bins('opencode'), 'opencode'),
+      ['serve', '--port', '0'],
+      {
+        home: HOME,
+        cwd: p.dir,
+        log: 'opencode.log'
+      }
+    )
+    try {
+      const found = await poll(() => {
+        const url = /listening on (http:\/\/\S+)/.exec(c.tail)?.[1]
+        const password = /password (\S+)/.exec(c.tail)?.[1]
+        return url && password && { url, password }
+      }, MINUTE)
+      need(found, `its server did not start: ${lastLines(c.tail)}`)
+      const auth = Buffer.from(`opencode:${found.password}`).toString('base64')
+      const api = async (method, route, body) => {
+        const r = await fetch(`${found.url}/api${route}`, {
+          method,
+          headers: {
+            authorization: `Basic ${auth}`,
+            'content-type': 'application/json'
+          },
+          body: body && JSON.stringify(body),
+          signal: AbortSignal.timeout(MINUTE)
+        })
+        const text = await r.text()
+        need(r.ok, `${method} ${route} gave ${r.status}: ${text.slice(0, 200)}`)
+        return text ? JSON.parse(text) : null
+      }
+      const made = await api('POST', '/session', {
+        location: { directory: p.dir }
+      })
+      session.id = made.id ?? made.data?.id
+      need(session.id, 'it gave no session id')
+      const at = `/session/${session.id}`
+      const wait = () => api('POST', `/experimental${at}/wait`)
+      await api('POST', `${at}/prompt`, { text: 'Please start.' })
+      await wait()
+      if (whole) {
+        model.compacting = true
+        await api('POST', `${at}/compact`, {})
+        await wait()
+        model.compacting = false
+        await api('POST', `${at}/prompt`, { text: 'Please go on.' })
+        await wait()
+        // A plain exit reports no end; deleting the session does.
+        await api('DELETE', at)
+        session.endedHere = true
+        await poll(session.sawEnd, 30_000)
+      }
+    } finally {
+      killGroup(c, 'SIGTERM')
+      await within(c.done, 10_000, '').catch(() => killGroup(c, 'SIGKILL'))
+    }
+  }
+}
+
+/** Installs the programs one after another, to keep memory use low. */
+async function install(agents) {
+  for (const a of agents) {
+    const prefix = dir('agents', a.name)
+    const at = { home: dir('npm-home'), cwd: prefix, log: `npm-${a.name}.log` }
+    const args = [
+      'install',
+      '--no-audit',
+      '--no-fund',
+      '--prefix',
+      prefix,
+      a.pkg
+    ]
+    a.installed.resolve(
+      await run('npm', args, at, 5 * MINUTE).then(
+        ({ code, tail }) => (code === 0 ? null : `npm: ${lastLines(tail, 6)}`),
+        (e) => e.message
+      )
+    )
+  }
+}
+
+// ------------------------------------------------------------ agent sessions
+
+/** Runs a session and always returns its record: what went wrong in it is
+ *  kept, so each check can still judge the part that it needs. */
+async function runSession(a, p, turns, whole) {
+  const model = await Model.start(`${a.name}${whole ? '' : '-next'}`, turns)
+  const session = { model, at: {}, id: undefined, trouble: null }
+  session.sawEnd = async () => (await readTask(client, HOME, p)).ended
+  try {
+    a.setup(p, model.url)
+    await within(a.drive(p, model, session, whole), 5 * MINUTE, 'it hung')
+  } catch (e) {
+    session.trouble = `${a.title}: ${e.message}`
+  }
+  if (model.failure)
+    session.trouble = `${model.failure.message}${session.trouble ? ` (${session.trouble})` : ''}`
+  await stopAll(path.join(root, 'agents', a.name))
+  model.stop()
+  return session
+}
+
+/** Fails with the session's own trouble when it explains the failure. */
+function judge(session, ok, why) {
+  need(!session.model.overLimit, 'capture limit reached')
+  need(ok, session.trouble ? `${why}; ${session.trouble}` : why)
+}
+
+/** First session: read, touch the linked file twice, claim, look a file up,
+ *  compact, look another one up, end. The store is read while the program
+ *  waits for the model's answer, so nothing else moves meanwhile. */
+async function firstSession(a) {
+  const trouble = await a.installed.promise
+  need(!trouble, trouble)
+  const p = (a.project = await makeProject(client, a.name, {
+    harness: a.name,
+    factLater: a.edits
+  }))
+  p.first = marker('look')
+  p.second = marker('look')
+  const s = { at: {} }
+  const lookUp = (word) =>
+    a.memory('memories_for_file', { namespace: p.ns, path: `src/${word}.rs` })
+  const touch = (nth) => async (index) => {
+    s.at[`touch${nth}`] = index
+    if (a.edits && nth === 1) p.factId = await saveFact(client, p)
+    return a.touch(p, nth)
+  }
+  const claim = (index) => {
+    s.at.claim = index
+    return a.memory('task_claim', {
+      id: p.taskId,
+      namespace: p.ns,
+      assignee: 'smoke',
+      session_id: 'made-up-id'
+    })
+  }
+  const steps = a.edits
+    ? [claim, touch(1), touch(2)]
+    : [touch(1), touch(2), claim]
+  const turns = [
+    () => a.look(p, p.plain),
+    ...steps,
+    async () => {
+      s.claimed = await readTask(client, HOME, p)
+      s.madeUp = await client.raw('neurostrata_task_claim', {
+        id: p.taskId,
+        namespace: p.ns,
+        assignee: 'someone-else',
+        session_id: 'made-up-id'
+      })
+      s.afterRefusal = await readTask(client, HOME, p)
+      return { ...lookUp(p.first), fillsContext: a.edits }
+    },
+    ...(a.edits ? [] : [{ say: 'First part done.' }]),
+    async (index) => {
+      s.at.afterCompact = index
+      s.compacted = await poll(async () => {
+        const t = await readTask(client, HOME, p)
+        return t.handoffs.length > 0 && t
+      }, 30_000)
+      return lookUp(p.second)
+    },
+    { say: 'Second part done.' }
+  ]
+  const session = await runSession(a, p, turns, true)
+  Object.assign(session, s)
+  if (s.compacted)
+    session.closed = await poll(async () => {
+      const t = await readTask(client, HOME, p)
+      return t.ended && t.handoffs.length > s.compacted.handoffs.length && t
+    }, 30_000)
+  session.last = await readTask(client, HOME, p)
+  return session
+}
+
+const firstChecks = {
+  rules(s, a, p) {
+    const until = s.at.claim ?? s.model.work.length - 1
+    let seen = false
+    for (let i = 0; i <= until; i++) seen ||= s.model.added(i, p.rule) > 0
+    judge(
+      s,
+      seen,
+      'the pinned rule reached no request before the first NeuroStrata call'
+    )
+  },
+  claim(s) {
+    judge(s, s.claimed, 'the task was not claimed')
+    judge(s, s.id, 'the session id is unknown')
+    const mine = (t) => t.holder === s.id || t.holder === sessionToken(s.id)
+    judge(s, mine(s.claimed), 'the claim is not held by the real session')
+    judge(
+      s,
+      /claimed/i.test(s.madeUp.text) && mine(s.afterRefusal),
+      'another session could take the live claim'
+    )
+  },
+  'file-memory'(s, a, p) {
+    const { touch1, touch2 } = s.at
+    judge(s, touch2 !== undefined, 'the linked file was not touched twice')
+    judge(s, s.model.work[touch2 + 1], 'the second touch did not complete')
+    const seen = (i) => s.model.added(i, p.fact)
+    judge(
+      s,
+      seen(touch1) === 0,
+      'the fact was there before the file was touched'
+    )
+    judge(s, seen(touch1 + 1) > 0, 'touching the file did not bring its fact')
+    judge(
+      s,
+      seen(touch2 + 1) <= seen(touch2),
+      'the fact was sent a second time'
+    )
+    if (a.edits)
+      judge(
+        s,
+        fs.readFileSync(path.join(p.dir, p.linked), 'utf8').includes('/* 2 */'),
+        'the second edit did not reach the file'
+      )
+  },
+  compact(s, a, p) {
+    const asked = s.model.requests.some((r) => r.kind === 'summary')
+    judge(s, asked, 'the model was not asked for a summary')
+    judge(s, s.at.afterCompact !== undefined, 'the session did not go on')
+    judge(s, s.compacted, 'no handoff note within 30s of the compaction')
+    const note = s.compacted.handoffs.at(-1)
+    judge(
+      s,
+      note.reason === a.compactReason,
+      `the note's reason is "${note.reason}", not "${a.compactReason}"`
+    )
+    judge(
+      s,
+      note.text.includes(p.first),
+      'the note does not name the file looked up'
+    )
+    judge(s, s.compacted.live, 'the claim is no longer live')
+  },
+  end(s, a, p) {
+    judge(
+      s,
+      s.closed,
+      'no new handoff note and ended claim within 30s of the end'
+    )
+    const note = s.closed.handoffs.at(-1)
+    judge(
+      s,
+      note.reason === a.endReason,
+      `the note's reason is "${note.reason}", not "${a.endReason}"`
+    )
+    judge(
+      s,
+      note.text.includes(p.second),
+      'the note does not name the last file looked up'
+    )
+    judge(
+      s,
+      s.closed.handoffs.length === s.compacted.handoffs.length + 1,
+      'more than one new handoff note'
+    )
+  }
+}
+
+/** Next session in the same folder, after the pinned rule was corrected. */
+async function nextSession(a) {
+  const p = a.project
+  need(p?.ruleId, 'its project was not set up')
+  p.oldRule = p.rule
+  p.rule = marker('newrule')
+  await client.call('neurostrata_supersede_memory', {
+    namespace: p.ns,
+    id: p.ruleId,
+    content: `Keep the word ${p.rule} in mind.`,
+    reason: 'corrected by the smoke test'
+  })
+  const turns = [() => a.look(p, p.plain), { say: 'Looked.' }]
+  return runSession(a, p, turns, false)
+}
+
+const reached = (s, word) =>
+  s.model.work.some((_, i) => s.model.added(i, word) > 0)
+
+const nextChecks = {
+  async next(s, a, p) {
+    const stored = (await readTask(client, HOME, p)).handoffs
+    need(
+      stored.some((n) => n.text.includes(p.second)),
+      'the note left the store'
+    )
+    judge(s, reached(s, p.second), 'the handoff note reached no request')
+  },
+  'corrected-rule'(s, a, p) {
+    judge(s, s.model.work.length > 0, 'the model was never asked')
+    const old = s.model.requests.some((r) =>
+      JSON.stringify(r.body).includes(p.oldRule)
+    )
+    const now = reached(s, p.rule)
+    judge(
+      s,
+      !old,
+      `the old rule was sent${now ? ' beside the new one' : ' and the new one was not'}`
+    )
+    judge(s, now, 'the corrected rule reached no request')
+  }
+}
+
+async function agentChecks(a, session, checks) {
+  for (const [name, needs] of checks)
+    await check(`${a.name} ${name}`, needs, 8 * MINUTE, async () => {
+      const s = await session()
+      await (firstChecks[name] ?? nextChecks[name])(s, a, a.project)
+    })
+}
+
+/** Runs `fn` on the first call only; later calls share its result. */
+const once = (fn) => {
+  let result
+  return () => (result ??= fn())
+}
+
+// ---------------------------------------------------------------- the checks
+
+let client
+let ownProject
+
+/** The daemon an MCP program starts discards its output, so its reason for
+ *  not starting shows only when it runs in the foreground. */
+async function whyNoStart(home, bin) {
+  const at = { home, cwd: WORK, log: 'status.log' }
+  await run(bin, ['status'], at, 20_000).catch(() => {})
+  await stopAll(bin)
+  const log = 'daemon-foreground.log'
+  const p = child(bin, ['daemon'], { home, cwd: WORK, log })
+  await within(p.done, 30_000, '').catch(() => {})
+  await stopAll(bin)
+  return lastLines(p.tail) || 'it said nothing'
+}
+
+async function start() {
+  try {
+    client = await Mcp.open(HOME, NEW)
+    await client.call('neurostrata_list_namespaces', {})
+  } catch (e) {
+    if (/its daemon exited/.test(e.message)) throw e
+    const why = await whyNoStart(HOME, NEW)
+    throw new Error(`${e.message}. Daemon in the foreground: ${why}`)
+  }
+  await daemon.adopt(HOME, NEW)
+  ownProject = await makeProject(client, 'own')
+}
+
+let before
+async function restart() {
+  const projects = [ownProject, ...agents.map((a) => a.project)]
+  before = []
+  for (const p of projects)
+    if (p?.taskId && p.factId) before.push([p, await records(HOME, p)])
+  await client.close()
+  await daemon.shutdown()
+  client = await Mcp.open(HOME, NEW, MINUTE)
+  await client.call('neurostrata_list_namespaces', {}, ownProject.ns)
+  await daemon.adopt(HOME, NEW)
+}
+
+async function kept() {
+  need(before.length > 0, 'nothing was saved before the restart')
+  for (const [p, was] of before) {
+    const now = await records(HOME, p)
+    for (const what of Object.keys(was))
+      need(
+        isDeepStrictEqual(now[what], was[what]),
+        `the ${what} of ${p.ns} changed`
+      )
+  }
+}
+
+async function upgrade() {
+  const home = makeHome('upgrade-home')
+  let mcp = await Mcp.open(home, OLD)
+  await daemon.adopt(home, OLD)
+  const p = await makeProject(mcp, 'upgrade')
+  await mcp.close()
+  await daemon.shutdown()
+  mcp = await Mcp.open(home, NEW)
+  await daemon.adopt(home, NEW)
+  await mcp.call(
+    'neurostrata_get_memory',
+    { id: p.ruleId, namespace: p.ns },
+    p.rule
+  )
+  await mcp.call(
+    'neurostrata_get_memory',
+    { id: p.factId, namespace: p.ns },
+    p.fact
+  )
+  await records(home, p)
+  await mcp.close()
+}
+
+const agents = [claude, codex, opencode].filter(
+  (a) => !options.skip.has(a.name)
+)
+for (const a of agents) a.installed = Promise.withResolvers()
+
+async function versionOf(bin) {
+  const { code, tail } = await run(bin, ['--version'], {
+    home: HOME,
+    cwd: WORK,
+    log: 'version.log'
+  })
+  return code === 0 ? tail.trim() : `--version exited ${code}`
+}
+
+let stopping = false
+for (const signal of ['SIGINT', 'SIGTERM'])
+  process.on(signal, async () => {
+    if (stopping) return
+    stopping = true
+    console.log(`stopped by ${signal}; logs are in ${root}`)
+    await stopAll()
+    process.exit(1)
+  })
+process.on('exit', () => {
+  for (const p of children) killGroup(p, 'SIGKILL')
+  for (const pid of ownProcesses())
+    try {
+      process.kill(pid, 'SIGKILL')
+    } catch {
+      // Already gone.
+    }
+})
+
+console.log(`testing  ${await versionOf(NEW)}  sha256 ${options.binary.digest}`)
+console.log(`older    ${await versionOf(OLD)}  sha256 ${options.old.digest}`)
+if (agents.length)
+  console.log(`agents   ${agents.map((a) => a.pkg).join('  ')}`)
+
+const installing = install(agents)
+
+await check('start', [], 15 * MINUTE, start)
+for (const a of [claude, codex, opencode]) {
+  a.first = once(() => firstSession(a))
+  const id = `${a.name} claim`
+  await agentChecks(a, a.first, [
+    ['rules', ['start']],
+    ...(a.edits
+      ? [
+          ['claim', ['start']],
+          ['file-memory', [id]]
+        ]
+      : [
+          ['file-memory', ['start']],
+          ['claim', ['start']]
+        ]),
+    ['compact', [id]],
+    ['end', [id]]
+  ])
+}
+await check('restart', ['start'], 3 * MINUTE, restart)
+await check('kept', ['restart'], MINUTE, kept)
+for (const a of [claude, codex, opencode])
+  await agentChecks(
+    a,
+    once(() => nextSession(a)),
+    [
+      ['next', ['kept', `${a.name} end`]],
+      ['corrected-rule', ['kept']]
+    ]
+  )
+
+// `upgrade` stands alone: it runs whatever happened before, on its own clock.
+if (daemon.expected) {
+  client?.process.stdin.end()
+  await daemon.shutdown().catch(() => {})
+}
+daemon.expected = null
+await stopAll(path.join(root, 'bin'))
+await check('upgrade', [], 10 * MINUTE, upgrade, { ownClock: true })
+if (daemon.expected) await daemon.shutdown().catch(() => {})
+
+await Promise.race([installing, sleep(1000)])
+await stopAll()
+const count = (r) => [...results.values()].filter((x) => x === r).length
+console.log(
+  `${count('PASS')} passed, ${count('FAIL')} failed, ${count('SKIP')} skipped`
+)
+if (count('FAIL') > 0 || options.keep) console.log(`logs are in ${root}`)
+else fs.rmSync(root, { recursive: true, force: true })
+process.exit(count('FAIL') > 0 ? 1 : 0)
