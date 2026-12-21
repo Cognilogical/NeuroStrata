@@ -933,7 +933,9 @@ impl EventOutbox {
         // in-memory entries would let compaction rewrite the file without
         // another handle's newer entries, and let this handle reuse their
         // sequences.
-        let raw = std::fs::read(&path)?;
+        let raw = std::fs::read(&path).map_err(|e| {
+            std::io::Error::new(e.kind(), format!("reading {}: {e}", path.display()))
+        })?;
         let (entries, corrupt, corrupt_high_seq, opaque_lines, opaque_markers) =
             parse_entries(&raw, &path);
         // As at open: never hand out a sequence an entry on disk holds, even
@@ -1959,7 +1961,13 @@ mod tests {
                     Ok(())
                 })
             });
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while !inside.load(Ordering::SeqCst) {
+                if std::time::Instant::now() >= until || stuck.is_finished() {
+                    release.store(true, Ordering::SeqCst);
+                    let result = stuck.join().expect("the stuck thread");
+                    panic!("the first thread never got inside: {result:?}");
+                }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let waited = outbox.with_instance_lock(|| Ok(()));
@@ -1996,10 +2004,12 @@ mod tests {
         std::fs::rename(&path, &aside).expect("move the entries file aside");
         std::fs::create_dir(&path).expect("a folder where the file was");
 
-        let appended = first.append(EventClass::Mesh, &created("refused"));
+        // The refresh itself must fail: a later step of append would also
+        // refuse a folder, which proves nothing about the refresh.
+        let refreshed = first.merge_disk_state(&mut first.lock().expect("the state"));
         assert!(
-            matches!(appended, Err(EventOutboxError::Io(_))),
-            "{appended:?}"
+            matches!(refreshed, Err(EventOutboxError::Io(_))),
+            "{refreshed:?}"
         );
         let advanced = first.advance(EventClass::Mesh, kept);
         assert!(
