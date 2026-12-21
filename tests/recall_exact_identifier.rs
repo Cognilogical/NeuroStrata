@@ -1762,7 +1762,11 @@ fn skip_production_macro_rules_definition(
     }
     match tokens.get(start + 2) {
         Some(tok) if tok.kind == TokKind::Ident => {}
-        _ => return Ok(None),
+        _ => {
+            return Err(format!(
+                "malformed macro_rules definition missing name at token {start}"
+            ));
+        }
     }
     let delim = start + 3;
     let (open, close) = match tokens.get(delim) {
@@ -4453,5 +4457,27 @@ fn recall_negative_census_preserves_opaque_macro_tokens() {
     assert!(
         error.contains("unclosed") && error.contains("macro"),
         "error must name the unclosed macro: {error}"
+    );
+}
+
+#[test]
+fn malformed_macro_rules_definition_missing_name_fails_closed() {
+    let malformed = format!(
+        "{}\nmacro_rules! 123 {{ () => {{ const EXACT: &str = \"AND m.content = '{{}}'\"; }}; }}\n",
+        valid_lane_source()
+    );
+    let traits = valid_traits_source();
+    let error = check_raw_distance_semantic_contract(&[("ladybug.rs", &malformed)], traits)
+        .expect_err("malformed macro_rules must fail closed in positive projection");
+    assert!(
+        error.contains("malformed macro_rules"),
+        "positive projection error must name malformed macro_rules: {error}"
+    );
+    let error =
+        production_tokens_from_modules_with_macro_mode(&[("ladybug.rs", &malformed)], false)
+            .expect_err("malformed macro_rules must fail closed in negative projection");
+    assert!(
+        error.contains("malformed macro_rules"),
+        "negative projection error must name malformed macro_rules: {error}"
     );
 }

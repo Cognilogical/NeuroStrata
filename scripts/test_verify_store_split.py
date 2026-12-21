@@ -1155,6 +1155,101 @@ fn works() {
             "fn:store::ladybug::selected",
         )
 
+    def test_same_module_rename_reorder_fails_and_ordered_rename_passes(self) -> None:
+        child_source = "macro_rules! pick { () => { 1 }; }\n"
+        base_root = self.root / "rename-reordered"
+        write(base_root, "src/store/ladybug/a.rs", child_source)
+        write(
+            base_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\nfn selected() -> i32 { pick!() }\n",
+        )
+        base = self.root / "rename-reordered-base.json"
+        result = inventory(base_root, base)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        move_map = self.root / "rename-reordered-map.json"
+        move_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "mod:store::ladybug::a": "mod:store::ladybug::c",
+                        "macro_rules:store::ladybug::a::pick": (
+                            "macro_rules:store::ladybug::c::pick"
+                        ),
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (base_root / "src/store/ladybug/a.rs").unlink()
+        write(base_root, "src/store/ladybug/c.rs", child_source)
+        write(
+            base_root,
+            "src/store/ladybug.rs",
+            "fn selected() -> i32 { pick!() }\n#[macro_use] mod c;\n",
+        )
+        result = verify(base, base_root, "--move-map", str(move_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("order", combined)
+
+        write(
+            base_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod c;\nfn selected() -> i32 { pick!() }\n",
+        )
+        result = verify(base, base_root, "--move-map", str(move_map))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+
+    def test_same_line_mod_fn_swap_fails_macro_sensitive_order(self) -> None:
+        child_source = "macro_rules! pick { () => { 1 }; }\n"
+        root = self.root / "same-line-mod-fn"
+        write(root, "src/store/ladybug/a.rs", child_source)
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a; fn zed() -> i32 { pick!() }\n",
+        )
+        base = self.root / "same-line-mod-fn-base.json"
+        result = inventory(root, base)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "fn zed() -> i32 { pick!() } #[macro_use] mod a;\n",
+        )
+        result = verify(base, root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("order", combined)
+        self.assertIn("mod:store::ladybug::a", combined)
+        self.assertIn("fn:store::ladybug::zed", combined)
+
+    def test_multiline_reversed_base_manifest_passes(self) -> None:
+        root = self.root / "reversed-base"
+        write(root, "src/store/ladybug/a.rs", "macro_rules! pick { () => { 1 }; }\n")
+        write(root, "src/store/ladybug/b.rs", "macro_rules! pick { () => { 2 }; }\n")
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "#[macro_use]\nmod a;\n#[macro_use]\nmod b;\n"
+            "fn selected() -> i32 { pick!() }\n",
+        )
+        base = self.root / "reversed-base.json"
+        result = inventory(root, base)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        doc = json.loads(base.read_text(encoding="utf-8"))
+        doc["items"] = list(reversed(doc["items"]))
+        base.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        result = verify(base, root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+
     def test_macro_sensitive_nested_module_extraction_and_order(self) -> None:
         inline_source = (
             "mod outer {\n"

@@ -2010,7 +2010,11 @@ fn skip_production_macro_rules_definition(
     }
     match tokens.get(start + 2) {
         Some(tok) if tok.kind == TokKind::Ident => {}
-        _ => return Ok(None),
+        _ => {
+            return Err(format!(
+                "malformed macro_rules definition missing name at token {start}"
+            ));
+        }
     }
     let delim = start + 3;
     let (open, close) = match tokens.get(delim) {
@@ -4017,4 +4021,15 @@ fn macro_path_edge_cases_are_not_stripped_as_macro_invocations() {
             "{prefix}: validated-root macro must be stripped: {source}"
         );
     }
+}
+
+#[test]
+fn malformed_macro_rules_definition_missing_name_fails_closed() {
+    let malformed = "pub struct LadybugStore;\nmacro_rules! 123 { () => { impl VectorStore for LadybugStore { async fn nearest_by_raw_distance(&self) {} async fn find_active_exact_content(&self) {} } }; }\n";
+    let error = check_contract_overrides(&[("ladybug.rs", malformed)])
+        .expect_err("malformed macro_rules definition must fail closed");
+    assert!(
+        error.contains("malformed macro_rules"),
+        "error must name the malformed macro_rules definition: {error}"
+    );
 }

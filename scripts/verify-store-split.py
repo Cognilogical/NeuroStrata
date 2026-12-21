@@ -1492,6 +1492,7 @@ def _verify_ordered_items(
 def _verify_macro_sensitive_order(
     base_items: list[dict],
     current_items: list[dict],
+    renames: dict[str, str],
     ordered_kinds: set[str],
     failures: list[str],
 ) -> None:
@@ -1507,30 +1508,34 @@ def _verify_macro_sensitive_order(
             continue
         current_by_module.setdefault(_item_module(item["key"]), []).append(item)
     for module in sorted(set(base_by_module) & set(current_by_module)):
-        base_group = base_by_module[module]
-        current_group = current_by_module[module]
+        base_group = sorted(
+            base_by_module[module], key=lambda item: (item["file"], item["line"])
+        )
+        current_group = sorted(
+            current_by_module[module], key=lambda item: (item["file"], item["line"])
+        )
         current_pos = {item["key"]: idx for idx, item in enumerate(current_group)}
-        common_base = [
-            (idx, item)
-            for idx, item in enumerate(base_group)
-            if item["key"] in current_pos
-        ]
+        common_base: list[tuple[int, dict, str]] = []
+        for idx, item in enumerate(base_group):
+            target_key = renames.get(item["key"], item["key"])
+            if target_key in current_pos:
+                common_base.append((idx, item, target_key))
         sensitive = [
-            (idx, item)
-            for idx, item in common_base
+            (idx, item, target_key)
+            for idx, item, target_key in common_base
             if item["kind"] in macro_sensitive_kinds
         ]
         if not sensitive:
             continue
         reported: set[tuple[str, str]] = set()
-        for sensitive_idx, sensitive_item in sensitive:
+        for sensitive_idx, sensitive_item, sensitive_target in sensitive:
             sensitive_key = sensitive_item["key"]
-            for other_idx, other_item in common_base:
+            for other_idx, other_item, other_target in common_base:
                 other_key = other_item["key"]
-                if other_key == sensitive_key:
+                if other_key == sensitive_key or sensitive_target == other_target:
                     continue
                 if (sensitive_idx < other_idx) != (
-                    current_pos[sensitive_key] < current_pos[other_key]
+                    current_pos[sensitive_target] < current_pos[other_target]
                 ):
                     pair = (
                         (sensitive_key, other_key)
@@ -1620,7 +1625,9 @@ def verify_tree(
         used_changes,
         failures,
     )
-    _verify_macro_sensitive_order(base_items, current_items, ordered_kinds, failures)
+    _verify_macro_sensitive_order(
+        base_items, current_items, renames, ordered_kinds, failures
+    )
     remaining = {
         key: item
         for key, item in current_by_key.items()
