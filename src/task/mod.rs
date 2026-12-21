@@ -2905,9 +2905,10 @@ fn leave_out_and_record_rulings(
     if let Some(hook) = take_task_delivery_before_record_hook() {
         hook();
     }
-    if delivered.record(
+    if delivered.record_with_generation(
         &rc.scope,
         Some(rc.epoch),
+        Some(rc.generation),
         rc.request.as_deref(),
         rc.pending,
         &keys,
@@ -8113,9 +8114,10 @@ pub async fn task_create_with_delivery(
                     if let Some(hook) = take_task_delivery_before_record_hook() {
                         hook();
                     }
-                    if !delivered.record(
+                    if !delivered.record_with_generation(
                         &rc.scope,
                         Some(rc.epoch),
+                        Some(rc.generation),
                         rc.request.as_deref(),
                         rc.pending,
                         &keys,
@@ -9534,9 +9536,10 @@ pub async fn task_claim_with_delivery(
             if let Some(hook) = take_task_delivery_before_record_hook() {
                 hook();
             }
-            if !delivered.record(
+            if !delivered.record_with_generation(
                 &rc.scope,
                 Some(rc.epoch),
+                Some(rc.generation),
                 rc.request.as_deref(),
                 rc.pending,
                 &keys,
