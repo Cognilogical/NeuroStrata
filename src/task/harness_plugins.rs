@@ -117,18 +117,31 @@ function noOpReply(name) {
   if (name === "Stop" || name === "SubagentStop") return { continue: true };
   return { hookSpecificOutput: { hookEventName: name } };
 }
-// Claude Code turns a Stop reply's context into a new model turn, so a Claude
-// Stop reply must never carry a wake-up field. The shape is enforced here, not
-// by each handler: only the user-facing systemMessage and the documented block
-// decision (decision: "block" with its reason) survive a handler reply, in both
-// the working-set and stand-in bundle paths.
+// Claude Code turns a Stop/SubagentStop reply's context into a new model
+// turn, so these replies must never carry wake-up context fields. The shape is
+// enforced here, not by each handler: only an explicit continue boolean, a
+// bounded user-facing systemMessage/stopReason, and a documented block
+// decision (decision: "block" with a reason) survive. Invalid/non-string kept
+// fields are dropped so they cannot throw during JSON serialization.
 function stopReply(reply) {
   const out = { continue: true };
   if (!reply || typeof reply !== "object") return out;
-  if (reply.systemMessage !== undefined) out.systemMessage = reply.systemMessage;
+  // Honor an explicit boolean; default only when absent.
+  if (typeof reply.continue === "boolean") out.continue = reply.continue;
+  if (typeof reply.systemMessage === "string" && reply.systemMessage.length <= 4096) {
+    out.systemMessage = reply.systemMessage;
+  }
+  if (typeof reply.stopReason === "string" && reply.stopReason.length <= 1024) {
+    out.stopReason = reply.stopReason;
+  }
+  // A block keeps Claude working: it is Stop decision control, not context
+  // that wakes the model with no user message. Always supply a reason.
   if (reply.decision === "block") {
     out.decision = "block";
-    if (reply.reason !== undefined) out.reason = reply.reason;
+    out.reason =
+      typeof reply.reason === "string" && reply.reason.length <= 1024 && reply.reason
+        ? reply.reason
+        : "Blocked by NeuroStrata hook";
   }
   return out;
 }
@@ -229,14 +242,24 @@ async function main() {
   const name = eventName(event);
   if (!hasWorkingSet && typeof handler === 'function') {
     const reply = await handler(event);
-    const out = HARNESS === "claude" && name === "Stop" ? stopReply(reply) : reply;
+    // SubagentStop is shaped like Stop: no wake-up context fields.
+    // Literal gate (same predicate as the standalone cli-hook.mjs): do not
+    // key this on ambient directory name/env, or differently named runner
+    // dirs diverge from the standalone hook.
+    const out =
+      name === "Stop" || name === "SubagentStop" ? stopReply(reply) : reply;
     await writeStdout(JSON.stringify(out));
     return;
   }
   if (["PreToolUse", "Stop", "SubagentStop"].includes(name)) {
     if (typeof handler === "function") {
       const reply = await handler(event);
-      const out = HARNESS === "claude" && name === "Stop" ? stopReply(reply) : reply;
+      // SubagentStop is shaped like Stop: no wake-up context fields.
+      // Literal gate (same predicate as the standalone cli-hook.mjs): do not
+      // key this on ambient directory name/env, or differently named runner
+      // dirs diverge from the standalone hook.
+      const out =
+        name === "Stop" || name === "SubagentStop" ? stopReply(reply) : reply;
       await writeStdout(JSON.stringify(out));
       return;
     }
@@ -2578,11 +2601,23 @@ pub fn auto_install_detected_plugins(
             "active_harness": active,
             "detected_harnesses": detected,
             "installed_plugins": [],
+            "warnings": [],
         });
     }
     let base_dir = project_root.join(".NeuroStrata/plugins");
     let mut installed = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+
+    let note_write = |path: &Path, content: &str, label: &str, warnings: &mut Vec<String>| {
+        let needs_write = std::fs::read_to_string(path)
+            .map(|existing| existing != content)
+            .unwrap_or(true);
+        if needs_write {
+            if let Err(e) = std::fs::write(path, content) {
+                warnings.push(format!("{label} {}: {e}", path.display()));
+            }
+        }
+    };
 
     // Bundle the shared plugin-core once so every harness adapter's relative
     // `../../core/dist/index.js` import resolves on disk under
@@ -2590,19 +2625,27 @@ pub fn auto_install_detected_plugins(
     if !detected.is_empty() {
         let core_dir = base_dir.join("core");
         let core_dist = core_dir.join("dist");
-        if std::fs::create_dir_all(&core_dist).is_ok() {
-            let core_index = core_dist.join("index.js");
-            let core_pkg = core_dir.join("package.json");
-            let write_if_changed = |path: &Path, content: &str| {
-                let needs_write = std::fs::read_to_string(path)
-                    .map(|existing| existing != content)
-                    .unwrap_or(true);
-                if needs_write {
-                    let _ = std::fs::write(path, content);
-                }
-            };
-            write_if_changed(&core_index, CORE_INDEX_JS);
-            write_if_changed(&core_pkg, CORE_PKG_JSON);
+        match std::fs::create_dir_all(&core_dist) {
+            Ok(()) => {
+                let core_index = core_dist.join("index.js");
+                let core_pkg = core_dir.join("package.json");
+                note_write(
+                    &core_index,
+                    CORE_INDEX_JS,
+                    "write core bundle",
+                    &mut warnings,
+                );
+                note_write(
+                    &core_pkg,
+                    CORE_PKG_JSON,
+                    "write core package",
+                    &mut warnings,
+                );
+            }
+            Err(e) => warnings.push(format!(
+                "create core plugin dir {}: {e}",
+                core_dist.display()
+            )),
         }
     }
 
@@ -2612,32 +2655,34 @@ pub fn auto_install_detected_plugins(
         };
         let plugin_dir = base_dir.join(harness);
         let dist_dir = plugin_dir.join("dist");
-        if std::fs::create_dir_all(&dist_dir).is_err() {
+        if let Err(e) = std::fs::create_dir_all(&dist_dir) {
+            warnings.push(format!("create plugin dir {}: {e}", dist_dir.display()));
             continue;
         }
         let dist_index = dist_dir.join("index.js");
         let pkg_path = plugin_dir.join("package.json");
         let runner_path = plugin_dir.join("cli-hook.mjs");
 
-        let write_if_changed = |path: &Path, content: &str| {
-            let needs_write = std::fs::read_to_string(path)
-                .map(|existing| existing != content)
-                .unwrap_or(true);
-            if needs_write {
-                let _ = std::fs::write(path, content);
-            }
-        };
-
-        write_if_changed(&dist_index, index_js);
-        write_if_changed(&pkg_path, pkg_json);
-        write_if_changed(&runner_path, cli_hook_runner_for(harness));
+        note_write(&dist_index, index_js, "write harness bundle", &mut warnings);
+        note_write(&pkg_path, pkg_json, "write harness package", &mut warnings);
+        note_write(
+            &runner_path,
+            cli_hook_runner_for(harness),
+            "write harness runner",
+            &mut warnings,
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(&runner_path) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o755);
-                let _ = std::fs::set_permissions(&runner_path, perms);
+            match std::fs::metadata(&runner_path) {
+                Ok(meta) => {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o755);
+                    if let Err(e) = std::fs::set_permissions(&runner_path, perms) {
+                        warnings.push(format!("set permissions {}: {e}", runner_path.display()));
+                    }
+                }
+                Err(e) => warnings.push(format!("stat runner {}: {e}", runner_path.display())),
             }
         }
 
@@ -2664,7 +2709,7 @@ pub fn auto_install_detected_plugins(
     }
 
     let (skills_installed, patched_agents) =
-        sync_skills_and_agent_rules(project_root, active, &detected);
+        sync_skills_and_agent_rules(project_root, active, &detected, &mut warnings);
 
     json!({
         "active_harness": active,
@@ -2680,11 +2725,12 @@ fn sync_skills_and_agent_rules(
     project_root: &Path,
     active: Option<&str>,
     detected: &[&str],
+    warnings: &mut Vec<String>,
 ) -> (Vec<String>, Vec<String>) {
     let mut skills_installed = Vec::new();
     let mut patched_agents = Vec::new();
 
-    let write_file_if_changed = |path: &Path, content: &str| -> bool {
+    let write_file_if_changed = |path: &Path, content: &str, warnings: &mut Vec<String>| -> bool {
         // Home-level skills are outside the checkout; anchor the symlink
         // check at their nearest parent so a repo-controlled link is still
         // refused while the user's own install can be refreshed (#381 F3).
@@ -2693,54 +2739,66 @@ fn sync_skills_and_agent_rules(
         } else {
             path.parent().unwrap_or(path)
         };
-        if refuse_symlink_components(base, path).is_err() {
+        if let Err(e) = refuse_symlink_components(base, path) {
+            warnings.push(format!("skip symlinked path {}: {e}", path.display()));
             return false;
         }
         if let Some(parent) = path.parent() {
-            if std::fs::create_dir_all(parent).is_err() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                warnings.push(format!("create skill/agent dir {}: {e}", parent.display()));
                 return false;
             }
         }
         let needs_write = std::fs::read_to_string(path)
             .map(|existing| existing != content)
             .unwrap_or(true);
-        !(needs_write && write_atomically(path, content).is_err())
+        if needs_write {
+            if let Err(e) = write_atomically(path, content) {
+                warnings.push(format!("write skill/agent file {}: {e}", path.display()));
+                return false;
+            }
+        }
+        true
     };
 
     // 1. Always scaffold project-local .agents/skills/neurostrata/SKILL.md and .agents/agents/NeuroStrata-Task.md
     let proj_skill = project_root.join(".agents/skills/neurostrata/SKILL.md");
-    if write_file_if_changed(&proj_skill, EMBEDDED_NEUROSTRATA_SKILL_MD) {
+    if write_file_if_changed(&proj_skill, EMBEDDED_NEUROSTRATA_SKILL_MD, warnings) {
         skills_installed.push(proj_skill.to_string_lossy().to_string());
     }
     let proj_task_agent = project_root.join(".agents/agents/NeuroStrata-Task.md");
-    let _ = write_file_if_changed(&proj_task_agent, EMBEDDED_NEUROSTRATA_TASK_AGENT_MD);
+    let _ = write_file_if_changed(
+        &proj_task_agent,
+        EMBEDDED_NEUROSTRATA_TASK_AGENT_MD,
+        warnings,
+    );
 
     // 2. Sync harness-specific skill & agent directories (project-level and machine-level)
     if active == Some("opencode") || opencode_in_project(project_root) {
         let oc_skill = project_root.join(".opencode/skills/neurostrata/SKILL.md");
-        if write_file_if_changed(&oc_skill, EMBEDDED_NEUROSTRATA_SKILL_MD) {
+        if write_file_if_changed(&oc_skill, EMBEDDED_NEUROSTRATA_SKILL_MD, warnings) {
             skills_installed.push(oc_skill.to_string_lossy().to_string());
         }
     }
     if active == Some("claude") || project_root.join(".claude").exists() {
         let cl_skill = project_root.join(".claude/skills/neurostrata/SKILL.md");
-        if write_file_if_changed(&cl_skill, EMBEDDED_NEUROSTRATA_SKILL_MD) {
+        if write_file_if_changed(&cl_skill, EMBEDDED_NEUROSTRATA_SKILL_MD, warnings) {
             skills_installed.push(cl_skill.to_string_lossy().to_string());
         }
         let cl_agent = project_root.join(".claude/agents/NeuroStrata-Task.md");
-        let _ = write_file_if_changed(&cl_agent, EMBEDDED_NEUROSTRATA_TASK_AGENT_MD);
+        let _ = write_file_if_changed(&cl_agent, EMBEDDED_NEUROSTRATA_TASK_AGENT_MD, warnings);
     }
 
     if let Some(home) = home_dir() {
         if detected.contains(&"opencode") && home.join(".config/opencode").exists() {
             let global_oc_skill = home.join(".config/opencode/skills/neurostrata/SKILL.md");
-            if write_file_if_changed(&global_oc_skill, EMBEDDED_NEUROSTRATA_SKILL_MD) {
+            if write_file_if_changed(&global_oc_skill, EMBEDDED_NEUROSTRATA_SKILL_MD, warnings) {
                 skills_installed.push(global_oc_skill.to_string_lossy().to_string());
             }
         }
         if detected.contains(&"claude") && home.join(".claude").exists() {
             let global_cl_skill = home.join(".claude/skills/neurostrata/SKILL.md");
-            if write_file_if_changed(&global_cl_skill, EMBEDDED_NEUROSTRATA_SKILL_MD) {
+            if write_file_if_changed(&global_cl_skill, EMBEDDED_NEUROSTRATA_SKILL_MD, warnings) {
                 skills_installed.push(global_cl_skill.to_string_lossy().to_string());
             }
         }
@@ -2803,10 +2861,15 @@ fn sync_skills_and_agent_rules(
                 None
             };
             if let Some(updated) = updated {
-                if refuse_symlink_components(&dir, &path).is_ok()
-                    && write_atomically(&path, &updated).is_ok()
-                {
-                    patched_agents.push(path.to_string_lossy().to_string());
+                if let Err(e) = refuse_symlink_components(&dir, &path) {
+                    warnings.push(format!("skip symlinked agent file {}: {e}", path.display()));
+                } else {
+                    match write_atomically(&path, &updated) {
+                        Ok(()) => patched_agents.push(path.to_string_lossy().to_string()),
+                        Err(e) => {
+                            warnings.push(format!("patch agent file {}: {e}", path.display()))
+                        }
+                    }
                 }
             }
         }
@@ -5722,6 +5785,35 @@ mod tests {
         assert!(CLI_HOOK_RUNNER_MJS.contains("HARNESS === \"codex\""));
     }
 
+    /// F0420: the Codex ancestor-walk budget lives twice, in the embedded
+    /// runner string and in plugins/codex/cli-hook.mjs. Pin the copies equal,
+    /// so tuning one cannot silently leave the installed hook on the old cost.
+    #[test]
+    fn the_embedded_codex_process_walk_constants_match_the_runner() {
+        for name in [
+            "CODEX_PROCESS_WALK_BUDGET_MS",
+            "CODEX_PROCESS_STEP_TIMEOUT_MS",
+            "CODEX_PROCESS_MAX_DEPTH",
+        ] {
+            let line = |src: &str| {
+                src.lines()
+                    .map(|l| l.trim().trim_end_matches(';'))
+                    .find(|l| l.starts_with(&format!("const {name} =")))
+                    .map(str::to_string)
+            };
+            let embedded = line(CLI_HOOK_RUNNER_MJS);
+            assert!(
+                embedded.is_some(),
+                "{name} missing from the embedded runner"
+            );
+            assert_eq!(
+                embedded,
+                line(CODEX_CLI_HOOK_RUNNER_MJS),
+                "{name} drifted between the embedded runner and plugins/codex/cli-hook.mjs"
+            );
+        }
+    }
+
     #[test]
     fn installed_runner_reads_opencodes_effective_config_first() {
         assert!(CLI_HOOK_RUNNER_MJS.contains("HARNESS === \"opencode\""));
@@ -6156,6 +6248,159 @@ mod tests {
         );
     }
 
+    /// F0094/F0095/F0096/F0097: embedded runner under a Claude-named dir keeps
+    /// only the allowed Stop fields (typed/bounded), honors continue, forwards
+    /// stopReason, and supplies a reason when blocking without one.
+    #[test]
+    fn installed_runner_under_claude_keeps_stop_fields() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("claude");
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("cli-hook.mjs"), CLI_HOOK_RUNNER_MJS).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        std::fs::write(
+            dir.join("dist/index.js"),
+            r#"export async function handleHookEvent() {
+  return {
+    continue: false,
+    stopReason: "done",
+    systemMessage: "hello",
+    decision: "block",
+    reason: "because",
+    extra: "drop-me",
+    hookSpecificOutput: { bad: true }
+  };
+}
+export default {};
+"#,
+        )
+        .unwrap();
+        let mut command = std::process::Command::new("node");
+        command
+            .arg(dir.join("cli-hook.mjs"))
+            .current_dir(tmp.path())
+            .env_remove("NEUROSTRATA_HOOK_EVENT")
+            .env_remove("NEUROSTRATA_NAMESPACE")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                eprintln!("skipped: node is not installed");
+                return;
+            }
+        };
+        let input = serde_json::json!({
+            "hook_event_name": "Stop",
+            "sessionId": "s1",
+            "cwd": tmp.path().to_string_lossy()
+        });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let reply: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout {stdout:?} not JSON ({e}); stderr {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        assert_eq!(out.status.code().unwrap_or(-1), 0);
+        assert_eq!(reply.get("continue"), Some(&serde_json::json!(false)));
+        assert_eq!(reply.get("stopReason"), Some(&serde_json::json!("done")));
+        assert_eq!(
+            reply.get("systemMessage"),
+            Some(&serde_json::json!("hello"))
+        );
+        assert_eq!(reply.get("decision"), Some(&serde_json::json!("block")));
+        assert_eq!(reply.get("reason"), Some(&serde_json::json!("because")));
+        assert!(
+            reply.get("extra").is_none(),
+            "unexpected field leaked: {reply}"
+        );
+        assert!(
+            reply.get("hookSpecificOutput").is_none(),
+            "wake-up field leaked: {reply}"
+        );
+    }
+
+    /// F0096/F0097: a block without reason gets a default reason; invalid kept
+    /// fields are dropped (not thrown).
+    #[test]
+    fn installed_runner_under_claude_sanitizes_invalid_stop_fields() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("claude");
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("cli-hook.mjs"), CLI_HOOK_RUNNER_MJS).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        // Non-string kept fields must be dropped, not copied/throw.
+        std::fs::write(
+            dir.join("dist/index.js"),
+            r#"export async function handleHookEvent() {
+  return {
+    continue: "nope",
+    stopReason: { bad: true },
+    systemMessage: 42,
+    decision: "block"
+  };
+}
+export default {};
+"#,
+        )
+        .unwrap();
+        let mut command = std::process::Command::new("node");
+        command
+            .arg(dir.join("cli-hook.mjs"))
+            .current_dir(tmp.path())
+            .env_remove("NEUROSTRATA_HOOK_EVENT")
+            .env_remove("NEUROSTRATA_NAMESPACE")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                eprintln!("skipped: node is not installed");
+                return;
+            }
+        };
+        let input = serde_json::json!({
+            "hook_event_name": "Stop",
+            "sessionId": "s1",
+            "cwd": tmp.path().to_string_lossy()
+        });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let reply: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "stdout {stdout:?} not JSON ({e}); stderr {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        assert_eq!(out.status.code().unwrap_or(-1), 0);
+        assert_eq!(reply.get("continue"), Some(&serde_json::json!(true)));
+        assert!(reply.get("stopReason").is_none());
+        assert!(reply.get("systemMessage").is_none());
+        assert_eq!(reply.get("decision"), Some(&serde_json::json!("block")));
+        assert_eq!(
+            reply.get("reason"),
+            Some(&serde_json::json!("Blocked by NeuroStrata hook"))
+        );
+    }
+
     /// The installed runner works with a plugin build that has no session
     /// handlers (merged in either order): it answers `{}` on a session event
     /// the bundle cannot handle, since that bundle's default reply carries a
@@ -6303,6 +6548,7 @@ export default {};
     /// `handleHookEvent`. A failed event replies in its own shape: Stop gets
     /// `{}` with exit code 2 (a block for Claude Code), PreToolUse a deny (an
     /// unnamed event counts as one), and every other event `{}`.
+    #[allow(clippy::type_complexity)]
     #[test]
     fn installed_runner_replies_in_the_shape_of_the_event() {
         let ran = json!({ "ran": "handleHookEvent" });
@@ -6314,7 +6560,6 @@ export default {};
             &'a Value,
             i32,
         );
-        type DenyCase<'a> = (Option<&'a str>, Option<&'a str>, &'a [&'a str], Value);
         let cases: [HookCase<'_>; 16] = [
             (None, Some("postToolUse"), &[], &empty, 0),
             (None, Some("postToolUse"), &["HANDLERS"], &ran, 0),
@@ -6349,7 +6594,9 @@ export default {};
             (Some("PostToolUse"), None, &[], &empty, 0),
             (Some("SubagentStop"), None, &["THROW"], &empty, 0),
             (Some("Stop"), None, &["THROW"], &empty, 2),
-            (Some("Stop"), None, &[], &ran, 0),
+            // Stop/SubagentStop replies are shaped by the runner for every
+            // harness (no wake-up context fields), not only Claude-named dirs.
+            (Some("Stop"), None, &[], &json!({ "continue": true }), 0),
         ];
         for (named, copilot, flags, expected, code) in cases {
             let Some((reply, status)) = run_installed_runner(named, copilot, flags) else {
@@ -6376,6 +6623,7 @@ export default {};
             "permissionDecision": "deny",
             "permissionDecisionReason": "Error: boom"
         }});
+        type DenyCase<'a> = (Option<&'a str>, Option<&'a str>, &'a [&'a str], Value);
         let denies: [DenyCase<'_>; 4] = [
             (
                 None,
@@ -7375,19 +7623,15 @@ export default {};
     #[test]
     fn codex_detected_in_home_wires_a_fresh_clone() {
         let _env = no_namespace_env();
-        let old_home = std::env::var_os("HOME");
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let home = tmp.path().join("home");
-        std::fs::create_dir_all(home.join(".codex")).unwrap();
-        std::env::set_var("HOME", &home);
+        std::fs::create_dir_all(_home.home().join(".codex")).unwrap();
+        assert_eq!(home_dir().as_deref(), Some(_home.home()));
+        _home.assert_isolated();
         let project = tmp.path().join("fresh-clone");
         std::fs::create_dir_all(&project).unwrap();
         let report =
             auto_install_detected_plugins(&project, ConfigNamespace::Set("TestProj"), None);
-        match old_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
         assert!(project.join(".codex/hooks.json").exists(), "{report}");
         let codex = report["installed_plugins"]
             .as_array()

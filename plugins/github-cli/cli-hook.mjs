@@ -74,6 +74,47 @@ function workingSetScope(projectDir, event) {
   }
 }
 
+// J-17/F0222: byte-cap tool output forwarded into the working-set cycle.
+const MAX_HOOK_TOOL_OUTPUT_BYTES = 16384
+const HOOK_TRUNCATION_MARKER = '\n[truncated by NeuroStrata hook]'
+// F0229: cut on grapheme clusters, not code points, so a ZWJ emoji or a
+// combining mark is never split across the boundary. Node >= 22 always has
+// Intl.Segmenter.
+const HOOK_GRAPHEMES = new Intl.Segmenter(undefined, {
+  granularity: 'grapheme'
+})
+
+function* hookGraphemes(text) {
+  for (const { segment } of HOOK_GRAPHEMES.segment(text)) yield segment
+}
+
+function truncateHookOutput(text) {
+  if (typeof text !== 'string') return text
+  if (Buffer.byteLength(text) <= MAX_HOOK_TOOL_OUTPUT_BYTES) return text
+  const markerBytes = Buffer.byteLength(HOOK_TRUNCATION_MARKER)
+  const budget = Math.max(0, MAX_HOOK_TOOL_OUTPUT_BYTES - markerBytes)
+  let used = 0
+  let out = ''
+  for (const char of hookGraphemes(text)) {
+    const size = Buffer.byteLength(char)
+    if (used + size > budget) break
+    used += size
+    out += char
+  }
+  const truncated = out + HOOK_TRUNCATION_MARKER
+  if (Buffer.byteLength(truncated) <= MAX_HOOK_TOOL_OUTPUT_BYTES)
+    return truncated
+  let used2 = 0
+  let out2 = ''
+  for (const char of hookGraphemes(truncated)) {
+    const size = Buffer.byteLength(char)
+    if (used2 + size > MAX_HOOK_TOOL_OUTPUT_BYTES) break
+    used2 += size
+    out2 += char
+  }
+  return out2
+}
+
 function canonicalEventId(name, nativeId) {
   const id = asString(nativeId)
   return id ? `github-cli:${name}:${id}` : undefined
@@ -113,6 +154,35 @@ function stopEventId(event) {
 function noOpReply(name) {
   if (name === 'Stop') return { continue: true }
   return {}
+}
+
+// A Stop reply can wake the agent as a new turn, so a handler may not smuggle
+// context fields into it. Keep only the explicit continue flag, the bounded
+// user-facing fields, and a documented block decision, at any depth the
+// handler returned them (F0475, the same rule as Claude's stopReply).
+function stopReply(reply) {
+  const out = { continue: true }
+  if (!reply || typeof reply !== 'object') return out
+  if (typeof reply.continue === 'boolean') out.continue = reply.continue
+  if (
+    typeof reply.systemMessage === 'string' &&
+    reply.systemMessage.length <= 4096
+  ) {
+    out.systemMessage = reply.systemMessage
+  }
+  if (typeof reply.stopReason === 'string' && reply.stopReason.length <= 1024) {
+    out.stopReason = reply.stopReason
+  }
+  if (reply.decision === 'block') {
+    out.decision = 'block'
+    out.reason =
+      typeof reply.reason === 'string' &&
+      reply.reason.length <= 1024 &&
+      reply.reason
+        ? reply.reason
+        : 'Blocked by NeuroStrata hook'
+  }
+  return out
 }
 
 function normalizedPreToolUse(event) {
@@ -163,7 +233,9 @@ async function postToolUseReply(projectDir, event) {
   const before = await mod.loadWorkingSet(scope)
   const toolResult = event.toolResult ?? {}
   const successful = toolResult.resultType === 'success'
-  const rawText = successful ? asString(toolResult.textResultForLlm) : undefined
+  const rawText = successful
+    ? truncateHookOutput(asString(toolResult.textResultForLlm))
+    : undefined
   const cycle = await mod.runWorkingSetToolCycle({
     scope,
     turnId: asString(event.turnId ?? event.turn_id),
@@ -265,15 +337,18 @@ async function main() {
     await handler({ ...event, hook_event_name: 'Stop' })
     const scope = workingSetScope(projectDir, event)
     if (scope) {
+      // Discarded Stop frame: preserve fingerprints so the next tool call
+      // still carries a pending rule (F0515).
       await mod.runWorkingSetTurnBoundary(
         scope,
         stopEventId(event),
-        asString(event.turnId ?? event.turn_id)
+        asString(event.turnId ?? event.turn_id),
+        true
       )
     }
     out = {}
   } else if (name === 'Stop') {
-    out = await handler(event)
+    out = stopReply(await handler(event))
   } else {
     out = noOpReply(name)
   }

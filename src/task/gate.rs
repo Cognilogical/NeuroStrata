@@ -220,7 +220,7 @@ const MAX_CHAIN: usize = 32;
 
 /// The rows a row replaced, as borrowed ids. `supersedes` is written as one
 /// id, but a hand-edited row may carry a list, and a list is read as a list.
-pub(crate) fn superseded_ids<'a>(metadata: &'a Value) -> Vec<&'a str> {
+pub(crate) fn superseded_ids(metadata: &Value) -> Vec<&str> {
     match metadata.get("supersedes") {
         Some(Value::String(s)) => vec![s.as_str()],
         Some(Value::Array(items)) => items.iter().filter_map(|v| v.as_str()).collect(),
@@ -323,34 +323,6 @@ pub fn extraction_exists(memories: &[SearchResult], task_id: &str, now: i64) -> 
     })
 }
 
-/// The id of the LIVE lesson row that discharges `task_id`: the memory that
-/// declares `metadata.extracted_from` naming any id in the task's work
-/// lineage. This is the authoritative target of the extraction edge -- the
-/// completion pulse must announce the row the edge actually points at, never
-/// an id guessed from the write path. `None` when no live lesson exists.
-pub fn extraction_target(memories: &[SearchResult], task_id: &str, now: i64) -> Option<String> {
-    let lineage = work_lineage(memories, task_id);
-    memories
-        .iter()
-        .find(|m| {
-            m.id != task_id
-                && !is_retired(&m.payload.metadata, now)
-                && m.payload
-                    .metadata
-                    .get("extracted_from")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|arr| {
-                        arr.iter().any(|target| {
-                            target
-                                .as_str()
-                                .is_some_and(|t| lineage.iter().any(|id| id == t))
-                        })
-                    })
-        })
-        .map(|m| m.id.clone())
-        .filter(|id| !id.is_empty())
-}
-
 /// Whether a retired row's lesson is carried by a live successor: the row
 /// that replaced it is itself a completed task whose own inbound extraction
 /// edge exists.
@@ -421,8 +393,12 @@ pub(crate) fn age_secs(meta: Option<&Value>, keys: &[&str], now: i64) -> Option<
 /// Seconds since the RFC 3339 stamp `ts`; `None` (logged) when it is malformed.
 /// Corrupt clocks can be arbitrarily far from `now`, so the age saturates
 /// instead of overflowing the i64 on a debug build. A future-dated stamp
-/// yields a **negative** age (never clamped to 0): callers that accept an
-/// age range must exclude negatives, as `revive_due`/`handover_allowed` do.
+/// yields a **negative** age (never clamped to 0): callers that need the raw
+/// age must exclude negatives (as `revive_due`/`handover_allowed` do).
+/// `seen_at_due` treats a negative age as due so the holder's next call
+/// repairs the stored stamp, and `state()` clamps negative ages to zero so a
+/// future stamp reads as Live for any future skew until repaired (after repair
+/// the stamp ages normally and can go stale).
 pub(crate) fn age_of_timestamp(ts: &str, now: i64) -> Option<i64> {
     match chrono::DateTime::parse_from_rfc3339(ts) {
         Ok(stamp) => Some(now.saturating_sub(stamp.timestamp())),
@@ -912,7 +888,7 @@ pub fn self_test_with(expected_kinds: &[&'static str]) -> SelfTestReport {
         .collect();
     let extra: Vec<String> = actual
         .iter()
-        .filter(|a| !expected_kinds.iter().any(|e| *e == a.as_str()))
+        .filter(|a| !expected_kinds.contains(&a.as_str()))
         .cloned()
         .collect();
     SelfTestReport {
@@ -1740,6 +1716,79 @@ mod tests {
             blocking.is_empty(),
             "the work was already consolidated: {:?}",
             blocking
+        );
+    }
+
+    /// F0560: the whole supersession chain is exercised, not only the one-link
+    /// characterisation: a two-link chain follows to the live row, while a
+    /// cycle, a missing row and a retired tail carry nothing.
+    #[test]
+    fn live_successor_follows_the_chain_and_gives_up_on_bad_lineage() {
+        let memories = vec![
+            row(
+                "a",
+                "task",
+                "first",
+                json!({ "valid_to": NOW - 3, "superseded_by": "b" }),
+            ),
+            row(
+                "b",
+                "task",
+                "second",
+                json!({ "valid_to": NOW - 2, "superseded_by": "c" }),
+            ),
+            row(
+                "c",
+                "task",
+                "live",
+                json!({ "task": { "status": "in_progress" } }),
+            ),
+            row(
+                "cycle-1",
+                "task",
+                "x",
+                json!({ "valid_to": NOW - 1, "superseded_by": "cycle-2" }),
+            ),
+            row(
+                "cycle-2",
+                "task",
+                "y",
+                json!({ "valid_to": NOW - 1, "superseded_by": "cycle-1" }),
+            ),
+            row(
+                "dangling",
+                "task",
+                "z",
+                json!({ "valid_to": NOW - 1, "superseded_by": "absent" }),
+            ),
+            row("retired-tail", "task", "w", json!({ "valid_to": NOW - 1 })),
+            row(
+                "to-retired-tail",
+                "task",
+                "v",
+                json!({ "valid_to": NOW - 1, "superseded_by": "retired-tail" }),
+            ),
+        ];
+        let successor = |id: &str| {
+            let metadata = &memories
+                .iter()
+                .find(|m| m.id == id)
+                .expect("fixture row")
+                .payload
+                .metadata;
+            live_successor(metadata, &memories, NOW).map(|m| m.id.as_str())
+        };
+        assert_eq!(
+            successor("a"),
+            Some("c"),
+            "a two-link chain resolves to the row that carries the work now"
+        );
+        assert_eq!(successor("cycle-1"), None, "a cycle carries nothing");
+        assert_eq!(successor("dangling"), None, "a missing row carries nothing");
+        assert_eq!(
+            successor("to-retired-tail"),
+            None,
+            "a chain ending in a retired row with no successor carries nothing"
         );
     }
 

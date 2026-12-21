@@ -10,7 +10,7 @@ NeuroStrata provides a standalone compiled CLI binary (`neurostrata-mcp`) alongs
 
 ### `daemon`
 
-Starts the NeuroStrata MCP server (HTTP loopback on `127.0.0.1:34343` and/or stdio transport). Only one daemon instance may hold the store lock at a time. When a CLI command auto-starts the daemon, the detached process does not inherit the starting session's identity environment; caller session identity is supplied per request; a task held by a live session cannot be claimed again, and the harness plugins stamp the caller's real id. File-governance MCP calls accept absolute paths, resolving equivalent relative and absolute spellings against the caller and registered project roots; see [MCP & HTTP API](mcp-and-http-api.md).
+Starts the NeuroStrata MCP server (HTTP loopback on `127.0.0.1:34343` and/or stdio transport). Only one daemon instance may hold the store lock at a time. When a CLI command auto-starts the daemon, the detached process does not inherit the starting session's identity environment; caller session identity is supplied per request; a task held by a live session cannot be claimed again, and the OpenCode, Claude and Codex plugins stamp the caller's real id (OpenClaw and Hermes do not yet, #790, and the GitHub CLI install wires no `preToolUse`). File-governance MCP calls accept absolute paths, resolving equivalent relative and absolute spellings against the caller and registered project roots; pending file-touch recall requires `request_id` unless control-only (settled/forget only, no files). See [MCP & HTTP API](mcp-and-http-api.md).
 
 ```bash
 neurostrata-mcp daemon
@@ -136,7 +136,7 @@ Namespaces that begin with `__neurostrata_ingest_stage__` are reserved for inter
 
 ### `project-context` & `export-graph`
 
-Binds stable source identifiers to `.NeuroStrata` project markers and exports the relational memory graph as JSON for the Web UI and Obsidian canvas.
+Binds stable source identifiers to `.NeuroStrata` project markers and exports the relational memory graph as JSON for the Obsidian canvas.
 
 ```bash
 neurostrata-mcp project-context bind <source-id> <marker-path>
@@ -266,7 +266,7 @@ successful promotion, the active bundle is copied into the serving location so
 
 ### `laya`
 
-Fetches a pinned, checksum-verified Laya ONNX duplicate-judgment bundle into `artifacts/laya-bundle` by default. Downloads are staged in an isolated directory and validated there load-equivalently: the staged bundle must pass the same strict `load()` checks as a served bundle (declared identity, non-empty string `embedder_id`, manifest/calibration declarations and hashes, model shape, an external trust anchor pin, and a usable ONNX inference session for non-stub models) before the target symlink is atomically re-pointed at the new content directory. The external trust anchor comes from operator config (`laya_model_sha256` defaults to the compiled shipped-model pin, `laya_calibration_sha256` is required whenever a bundle carries calibration data, `laya_temperature` defaults to `1.0`, `laya_model_version` defaults to the compiled shipped version, and `laya_calibration_tier` defaults to `proxy_internal` with `gold` opt-in) or the fetch path's compiled-in shipped pin; manifest-declared hashes, temperature, model identity, and calibration tier must agree with it and never self-authenticate, and a Gold-tier manifest must declare `model_sha256` matching the anchor. A manifest that passes a weaker identity/`embedder_id` check but cannot actually load is rejected rather than swapped in; the fetchable set equals the loadable set. `load()` is the single strict gate for malformed declarations, while an ORT session that cannot be opened degrades to `Unavailable`/`Degraded`. Readers never see a missing bundle, a failed or invalid fetch leaves any usable installed bundle untouched, concurrent fetches cannot interleave their files, and an interrupted legacy conversion is journaled for recovery on the next fetch or load.
+Fetches a pinned, checksum-verified Laya ONNX duplicate-judgment bundle into `artifacts/laya-bundle` by default. Downloads are staged in an isolated directory and validated there load-equivalently: the staged bundle must pass the same strict `load()` checks as a served bundle (declared identity, non-empty string `embedder_id`, a parseable `tokenizer.json` for every non-stub bundle, manifest/calibration declarations and hashes, model shape, an external trust anchor pin, and a usable ONNX inference session for non-stub models) before the target symlink is atomically re-pointed at the new content directory. The external trust anchor comes from operator config (`laya_model_sha256` defaults to the compiled shipped-model pin, `laya_calibration_sha256` is required whenever a bundle carries calibration data, `laya_temperature` defaults to `1.0`, `laya_model_version` defaults to the compiled shipped version, and `laya_calibration_tier` defaults to `proxy_internal` with `gold` opt-in) or the fetch path's compiled-in shipped pin; manifest-declared hashes, temperature, model identity, and calibration tier must agree with it and never self-authenticate, and a Gold-tier manifest must declare `model_sha256` matching the anchor. A manifest that passes a weaker identity/`embedder_id` check but cannot actually load is rejected rather than swapped in; the fetchable set equals the loadable set. `load()` is the single strict gate for malformed declarations, while an ORT session that cannot be opened degrades to `Unavailable`/`Degraded`. Readers never see a missing bundle, a failed or invalid fetch leaves any usable installed bundle untouched, concurrent fetches cannot interleave their files, and an interrupted legacy conversion is journaled for recovery on the next fetch or load.
 
 ```bash
 neurostrata-mcp laya [MODEL] [--out-dir <dir>]
@@ -288,7 +288,7 @@ Read-only upgrade and schema consistency audit across one or all namespaces, wit
 neurostrata-mcp doctor [--namespace <ns>]
 ```
 
-Each namespace is classified against its live generation set read before and after the row scan (bounded retries). If a concurrent ingest keeps changing the set, `doctor` skips that namespace with a warning on stderr and reports a skipped-namespace summary instead of printing transient counts; a plain listing still gets its rows.
+Each namespace is classified against its live generation set read before and after the row scan (bounded retries). If a concurrent ingest keeps changing the set, `doctor` skips that namespace with a warning on stderr and reports a skipped-namespace summary instead of printing transient counts; a plain listing still gets its rows. A run where every namespace was skipped classified nothing and exits non-zero (`doctor: every namespace was skipped; nothing could be classified`), so a script cannot read an empty report as a clean bill of health.
 
 Rule targets are stored as `ns::path`, without an ingest generation, so a rule stays on its file across re-ingests and from every worktree. `doctor` counts a stored `ns::path` target as present when it resolves to that same path; on an exact-target vault row the target binds only its literal id or its own-namespace-stripped alias, never a generation node or path suffix. A namespace-qualified target never resolves by the end of its path, so one whose file is gone counts as matching nothing. A plain target on a row with exact targets (vault notes bind only the literal id) counts as resolvable when its literal or stripped spelling names a stored row. The `task_complete` precheck uses the same rule. `normalize-metadata` rewrites a generation-pinned `ns::G::path` target in `related_to`, `contained_by`, `governs`, `extracted_from` or `depends_on` to `ns::path`, as the post-ingest pass does. It leaves rows with exact targets (vault notes, including legacy rows carrying the exact marker without vault provenance) and rows imported through the mesh unchanged.
 
@@ -321,7 +321,7 @@ neurostrata-mcp restore <backup_dir> --into <new_db_path>
 
 `restore` likewise **takes the target's store lock before it re-checks the destination and holds it until the database, every companion (`.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp`, `.store-state.json`), the post-install verification open, and the namespace listing have all completed**. A concurrent daemon or CLI command therefore cannot observe a half-restored store; the lock is released only after the restored set is complete or the failed copy has been rolled back.
 
-Each member is staged **inside a private `<parent>/.<target>.restore-<pid>-<nonce>` directory (mode 0700), created exclusively with no symlink followed** (`#212a`, `#594`). On Linux, dead leftovers bearing a `creator-pid` marker from a process that is no longer alive and containing only restore-created member/stash entries are reclaimed automatically; on non-Linux platforms another process's liveness is not probed (its pid is treated as live), so its leftovers are not reclaimed automatically, while a stage retained by this process is still reclaimed by a later sweep once it leaves the in-process live set. Any pre-existing foreign entry is left untouched as the restore selects a fresh random nonce. Each staged file is hashed through a held open descriptor against the verified `SnapshotChecksums` map accepted during verification; the identity compared across hashing includes the inode change time on Unix, and the installed path is re-checked after rename against the metadata captured at hash time (and the inode pinned by that descriptor, opened without following a final symlink) before syncing the parent directory.
+Each member is staged **inside a private `<parent>/.<target>.restore-<pid>-<nonce>` directory (mode 0700), created exclusively with no symlink followed** (`#212a`, `#594`). On Linux, dead leftovers bearing a `creator-pid` marker from a process that is no longer alive and containing only restore-created member/stash entries are reclaimed automatically; on non-Linux platforms another process's liveness is not probed (its pid is treated as live), so its leftovers are not reclaimed automatically, while a stage retained by this process is still reclaimed by a later sweep once it leaves the in-process live set. Any pre-existing foreign entry is left untouched as the restore selects a fresh random nonce. The nonce comes from the OS entropy source: with no entropy the restore fails closed instead of falling back to a clock/pid name an attacker could pre-plant, and a marker-less staging-shaped directory (a crash before the creator marker was written) is reclaimed only after an hour's grace. Each staged file is hashed through a held open descriptor against the verified `SnapshotChecksums` map accepted during verification; the identity compared across hashing includes the inode change time on Unix, and the installed path is re-checked after rename against the metadata captured at hash time (and the inode pinned by that descriptor, opened without following a final symlink) before syncing the parent directory. Before installing the set the restore opens a durable `commit-journal` in the stage, recording each member's identity before its rename and the rename after it. A dead stage carrying a journal is replayed before anything is unlinked: a journal that accounts for every member and whose installed entries still match is completed by discarding the superseded stashes, while anything less is rolled back by removing the members it installed and renaming the stashed companions back into empty slots. A foreign entry at a companion path keeps its stash, and the stage is retained for manual recovery.
 
 When a dead stage holds `stash-*` entries, those are the only copy of companions moved aside before the commit: reclaim first reserves every companion destination with a no-replace hard link and only then unlinks the stash entries. If a companion destination already exists, a stash index is malformed or duplicated, or a reservation fails, every earlier reservation is undone and the stage keeps all its stashes for manual recovery. Cleanup re-validates each scanned entry by identity immediately before unlinking it and finishes with a non-recursive directory removal; any read/validation mismatch or unlink error undoes every earlier reservation. Cleanup unlinks non-stash entries before stash entries so a failing non-stash cannot strand a still-present stash reservation, and if a stash file is already gone the destination hard link is preserved in place as the sole remaining companion copy (never quarantined/deleted, never touching foreign entries, neurostrata-vun4). An entry planted after the scan is never deleted and the stage is retained instead. A stage this process retained is reclaimable by a later sweep once it is no longer live, and the restore reports the retained stage path on stderr. Rollback moves a destination into a private quarantine inside the stage and deletes it only when it still matches the installed member (compared against the inode pinned by the held descriptor, using cross-platform file-type identity), so a foreign file swapped in after installation is renamed back and preserved (#746). A stashed companion is likewise restored only into an empty slot: an occupied companion destination keeps the foreign file, and its stash plus the stage directory remain for manual recovery rather than being overwritten or deleted. The same rule governs the stashing error unwind, so a companion moved aside before a later stash move fails is neither overwritten by a foreign file nor lost with the stage directory.
 
@@ -374,6 +374,11 @@ naming the site. This policy does not cover the daemon's other shared-state lock
 `src/buffer.rs`, the lexical index, and `TimeSeriesStore`), which still recover the guarded payload
 via `into_inner()`; converting them is outside this policy's scope, so this page makes no guarantee for those locks (neurostrata-k02x).
 
+The process-wide environment lock that serializes tests mutating `RUST_LOG`, `HOME`, and the
+namespace/model variables is a `tokio` mutex instead: it has no poison state, so a panic while it is
+held releases it for the next waiter rather than wedging the suite. The regression test in
+`src/server.rs` pins that a panicked holder does not cascade into later acquisitions.
+
 ### `workflow`
 
 Queries and manipulates the pluggable workflow lifecycle state machine and connector (`GitWorkflowConnector`, `ManifestWorkflowConnector`).
@@ -395,14 +400,16 @@ neurostrata-mcp workflow install-triggers [--root <path>] [--json]
 Defines, validates, applies, and reverts Kinetic Action Types.
 
 ```bash
-neurostrata-mcp action define <definition.json>  # strict validation, stores ActionTypeDefinition
-neurostrata-mcp action validate <action_type> <parameters.json>
-neurostrata-mcp action apply <action_type> <parameters.json>
-neurostrata-mcp action revert <receipt_id> [--force]
-neurostrata-mcp action log [--limit 100]
+neurostrata-mcp action define <namespace> '<definition JSON>'  # strict validation, stores ActionTypeDefinition
+neurostrata-mcp action validate <namespace> <action_type> [--params '<JSON>'] [--session-id <id>]
+neurostrata-mcp action apply <namespace> <action_type> [--params '<JSON>'] [--session-id <id>]
+neurostrata-mcp action revert <namespace> <receipt_id> [--force] [--session-id <id>]
+neurostrata-mcp action log <namespace> [--limit 100]
 ```
 
 The 5-stage fail-closed gate (ReBAC → Typed Parameters → Offline SPARQL ASK → TwinVarPrecondition → Post-Image SHACL) runs on `validate` and `apply`.
+
+`--session-id` names the calling session (agent-supplied/pass-through; NeuroStrata does not authenticate it). A task with a live claim changes status only for the session holding it, as with `neurostrata_task_update`, so without it `validate` and `apply` are refused when they would change such a task's status. `revert` of a task-changing receipt stages the inverse transition as a new step on the current task row (#827): status-changing undo needs the holder session, note undo is open to every session, later notes stay, no old claim/heartbeat is restored, and stale status/history is refused with no writes. `scenario apply-action` takes the same option for compatibility; a scenario never stages or commits a task change.
 
 ### `taxonomy`
 
@@ -449,12 +456,13 @@ Creates and evaluates counterfactual ontology scenarios (`create`, `stage-memory
 `storage status` (no-open surface since #212) reports `wal_bytes` and `wal_age_secs` (regular files only) alongside artifact accounting, and answers "did this store ever recover?" from the store-state sidecar's `last_recovery { at, kind, wal_bytes }` history rather than from any live handle's flag; identity (`has_data`, descriptor) and health (checkpoint outcome) writes are split, and checkpoint outcomes persist to the sidecar so a fresh process reports the last real checkpoint.
 
 ```bash
-neurostrata-mcp scenario create <name> [--base <twin_id>]
-neurostrata-mcp scenario stage-memory <scenario_id> <memory.json>
-neurostrata-mcp scenario stage-twin <scenario_id> <twin.json>
-neurostrata-mcp scenario apply-action <scenario_id> <action_type> <parameters.json>
-neurostrata-mcp scenario eval <scenario_id> <query.rq>
-neurostrata-mcp scenario diff <scenario_id> [--against <twin_id>]
+neurostrata-mcp scenario create <namespace> [--scenario-id <id>] [--title <title>] [--ttl-secs <n>]
+neurostrata-mcp scenario stage-memory <namespace> <scenario_id> <content> [--memory-id <id>] [--memory-type fact] [--metadata '<JSON>'] [--retire-id <id>]
+neurostrata-mcp scenario stage-twin <namespace> <scenario_id> <twin_id> --variables '<JSON>' [--schema-id <id>]
+neurostrata-mcp scenario apply-action <namespace> <scenario_id> <action_type> [--params '<JSON>'] [--session-id <id>]
+neurostrata-mcp scenario eval <namespace> <scenario_id> '<SPARQL query>' [--format json]
+neurostrata-mcp scenario diff <namespace> <scenario_id> [--compare-to <scenario_id>]
+neurostrata-mcp scenario commit <namespace> <scenario_id>
 neurostrata-mcp scenario plan-ontology-diff <namespace> \
   [--scenario-id <id>] [--add-turtle <ttl>] \
   [--retract-triples <ntriples>]... \
@@ -488,6 +496,16 @@ neurostrata-mcp task complete <namespace> <id> --extracted-memory <memory_id>
 neurostrata-mcp task validate <namespace>
 neurostrata-mcp task gate <namespace> [--strict] [--self-test]
 ```
+
+### `chat`
+
+Local-first RAG chat over project memories.
+
+```bash
+neurostrata-mcp chat ask --namespace <namespace> --question "<question>" [--top-k 5]
+```
+
+`chat ask` resolves its ReBAC principal through the same request resolver as the MCP `neurostrata_chat_ask` tool and HTTP `POST /chat/ask`: `NEUROSTRATA_STRICT_REBAC` wins (fail-closed `anonymous`), then `NEUROSTRATA_PRINCIPAL`, then the config file's `default_principal` (re-read on each call), then `anonymous`. Non-admin callers cannot delegate via a `principal` argument; admin delegation follows the shared resolver. The CLI sends no `x-neurostrata-principal` header.
 
 ---
 
@@ -523,7 +541,7 @@ Export writes one YAML-LD Markdown note per memory readable by `principal` (ReBA
 
 ## Test-Only Model Environment Serialization
 
-Tests in the CLI binary that override the process-wide `NEUROSTRATA_MODEL` variable acquire one shared `MODEL_ENV_TEST_LOCK` for the whole test. This keeps parallel tests from observing another test's override or restoring a stale value. No CLI command or runtime behavior changes.
+Tests in the CLI binary that override the process-wide `NEUROSTRATA_MODEL` variable acquire one shared `MODEL_ENV_TEST_LOCK` for the whole test. This keeps parallel tests from observing another test's override or restoring a stale value. Tests that mutate `HOME`/`USERPROFILE` (including the CLI root-registry pristine-store test) use the shared lock-free `HomeGuard`, which restores both variables on drop and asserts home resolution never reads the real user home; other env-mutating tests use RAII `EnvGuard`s under the shared poison-tolerant env lock. No CLI command or runtime behavior changes.
 
 ## Test-Only Environment Lock Recovery
 

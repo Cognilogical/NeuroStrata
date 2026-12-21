@@ -78,8 +78,10 @@ export declare function usableNamespace(raw: unknown): string | undefined;
 export declare function findRootMarker(startDir: string): FoundRootMarker | null;
 /**
  * Walk up from resolve(startDir) looking for `.git` (dir or file); return the
- * directory containing it. With no `.git` above (pass 2), the nearest folder
- * holding a valid project marker (`.NeuroStrata/config.json`), else the
+ * directory containing it. A symlinked or otherwise non-regular `.git` marker
+ * is ignored (same rule as `checkoutTop`) so a planted link cannot anchor the
+ * root to an arbitrary gitdir. With no `.git` above (pass 2), the nearest
+ * folder holding a valid project marker (`.NeuroStrata/config.json`), else the
  * nearest folder holding `.NeuroStrata` other than the home folder, else
  * resolve(startDir).
  */
@@ -125,6 +127,29 @@ interface SessionLockTestHooks {
     beforeLockOpen?: (info: {
         path: string;
     }) => void;
+    /** Injects a stat failure at the session-file preflight. */
+    beforePreflightStat?: (info: {
+        path: string;
+    }) => void;
+    /** Injects a stat failure just before a release re-verifies its entry. */
+    beforeReleaseStat?: (info: {
+        path: string;
+    }) => void;
+    /** Runs between a release's verification and its identity recheck. */
+    beforeReleaseRecheck?: (info: {
+        path: string;
+    }) => void;
+    /** Injects a release-time unlink failure. */
+    beforeReleaseUnlink?: (info: {
+        path: string;
+    }) => void;
+    /** Injects a rename failure in the replace-with-retry path. */
+    beforeRenameReplace?: (info: {
+        from: string;
+        to: string;
+    }) => void;
+    /** Treats `EPERM`/`EBUSY` as the Windows busy states on any host. */
+    windowsBusy?: boolean;
 }
 export interface SessionFileLockTestHandle {
     lockPath: string;
@@ -137,7 +162,11 @@ export interface SessionFileLockTestHandle {
  */
 export declare const __sessionFileLockTest: {
     acquire(sessionPath: string, timeoutMs?: number): SessionFileLockTestHandle | null;
-    release(handle: SessionFileLockTestHandle): void;
+    release(handle: SessionFileLockTestHandle, deadline?: number): void;
+    /** Rename over an existing file with the busy retry, for busy-class tests. */
+    renameReplacing(from: string, to: string): void;
+    /** The busy predicate with the Windows state forced on or off. */
+    busyError(code: string, windowsBusy: boolean): boolean;
     /** Recover a stale marker using its current snapshot, for gate tests. */
     recoverStaleBreak(breakPath: string): boolean;
     setHooks(hooks: SessionLockTestHooks | null): void;
@@ -208,6 +237,15 @@ export declare function stampHarnessSessionId(toolName: string, args: Record<str
 export declare function recordSessionParent(child: string, parent: string): void;
 /** Reads the map an earlier load of the plugin kept for `folder`. */
 export declare function loadSessionParents(folder: string): void;
+/**
+ * Learn `sessionId`'s ancestors from the host when the event stream has not
+ * recorded them. Fail-soft: a failed lookup marks the session unresolved, and
+ * the working-set writers treat that as not a root, so a stale child can
+ * never replace its parent's record on a guess. Nested children resolve too,
+ * bounded and cycle-safe. A harness without a session lookup keeps the old
+ * behavior: an unknown session is a root.
+ */
+export declare function resolveSessionParent(sessionId: string | undefined, folder?: string): Promise<void>;
 /** The top-level session of `id`: itself unless it is a known subagent's. */
 export declare function rootSessionOf(id: string): string;
 /**
@@ -487,6 +525,9 @@ export declare const WORKING_SET_MAX_TOOL_DIGESTS = 128;
 export declare const WORKING_SET_MAX_EVENT_IDS = 128;
 export declare const WORKING_SET_MAX_INJECTION_KEYS = 128;
 export declare const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576;
+/** Child sessions (OpenCode subagents) kept in their own slot of the shared
+ *  file; the oldest entry is dropped first. */
+export declare const WORKING_SET_MAX_CHILD_SESSIONS = 64;
 /** @deprecated Whole read results are never shortened; retained for compatibility. */
 export declare const TOOL_GC_INLINE_THRESHOLD_BYTES = 3072;
 /** @deprecated Whole read results are never shortened; retained for compatibility. */
@@ -639,11 +680,11 @@ export interface ActiveSessionState {
     [key: string]: unknown;
 }
 export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promise<WorkingSetNode | WorkingSetStub | null>;
-/**
- * The working set's project id: SHA-256 of the real root written with `/`,
- * trailing slashes removed (a drive root `C:\` hashes as `C:`).
- */
-export declare function wsProjectId(projectRoot: string): string | null;
+/** Internal seams for the working-set tests in `test.mjs`. */
+export declare const __workingSetTest: {
+    projectId(projectRoot: string): string | null;
+    truncateEscapedToken(text: string, maxBytes: number): string;
+};
 /** Mirrors the first-match Rust/Lean working-set decision table exactly. */
 export declare function evaluateWorkingSetEviction(input: {
     tier: WorkingSetTier;
@@ -777,6 +818,7 @@ export declare function runWorkingSetContextCycle(scopeInput: WorkingSetScope, e
     fingerprint: string;
     goldenFingerprint?: string;
     changed: boolean;
+    hadOwnState: boolean;
 }>;
 /** Pre-turn activation: mark anchors, spread edges, and persist L1 state. */
 export declare function runWorkingSetPromptCycle(input: {
@@ -891,6 +933,30 @@ export declare const PREFETCH_MAX_CHARS = 6500;
  * so no file disappears silently.
  */
 export declare const LEGACY_FILE_TOUCH_MAX_FILES = 6;
+/** The session fields of a file-touch call; empty for a stateless one. */
+type TouchSession = {
+    session_id?: string;
+    agent_id?: string;
+};
+declare function boundedSessionKey(session: TouchSession): string;
+declare function giveBackKey(namespace: string, session: TouchSession): string;
+/** Adds `requests` to `map`'s list for `key`, once each, newest kept. */
+declare function appendBounded(map: Map<string, string[]>, key: string, requests: string[]): void;
+/** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
+export declare const __giveBackTest: {
+    sessionKey: typeof boundedSessionKey;
+    giveBackKey: typeof giveBackKey;
+    appendBounded: typeof appendBounded;
+    failed: () => Map<string, string[]>;
+    max: number;
+};
+/** Key of one file-touch lookup pair (F0372). */
+declare function beforeHandledKey(namespace: string, path: string): string;
+/** Test handle for the file-touch pair bookkeeping. */
+export declare const __fileTouchDedupTest: {
+    key: typeof beforeHandledKey;
+    ttlMs: number;
+};
 export interface FileMemoryHit {
     id: string;
     valid_from: string;
@@ -983,13 +1049,23 @@ export declare function extractRepoFilePaths(promptText: string): string[];
 export declare const cachedTaskInjection: Map<string, string | null>;
 export declare const cachedSubagentPromptByTask: Map<string, string | null>;
 /**
- * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
- * activeSessionId and cachedTaskInjection.
+ * How the requested prompt block fared. `not_requested` is the lean listing
+ * (`include_prompt_injection: false`); every other value answers a caller that
+ * asked for the block. Subagent launch treats anything but `available` as a
+ * denial: the Golden Rules are not optional context.
  */
-export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId?: string | null, withPromptInjection?: boolean): Promise<{
+export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | 'malformed' | 'unavailable';
+/**
+ * Resolve the active task from the daemon (fail-soft for task identity).
+ * Caches activeTaskId, activeSessionId and cachedTaskInjection. The
+ * promptInjectionState tells a caller that asked for the block whether it is
+ * safe to launch a subagent.
+ */
+export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId: string | null, withPromptInjection: boolean): Promise<{
     taskId: string | null;
     sessionId: string | null;
     promptInjection: string | null;
+    promptInjectionState: PromptInjectionState;
 }>;
 /**
  * Prefetch governing memories for repo file paths mentioned in a subagent prompt and
@@ -997,6 +1073,30 @@ export declare function resolveActiveTaskFromDaemon(namespace: string, preferred
  * target prompt. Idempotent.
  */
 export declare function enrichAndInjectSubagentPrompt(target: Record<string, unknown>, namespace: string, taskId?: string | null): Promise<boolean>;
+/**
+ * Strict counterpart of the fail-soft resolution: a caller about to launch a
+ * subagent gets either the daemon-built Golden Rules block or a reason to
+ * deny. It never falls back to the generic header.
+ */
+export type SubagentPromptInjectionResult = {
+    ok: true;
+    taskId: string | null;
+    injection: string;
+} | {
+    ok: false;
+    reason: string;
+};
+export declare function resolveSubagentPromptInjection(namespace: string, preferredTaskId?: string | null): Promise<SubagentPromptInjectionResult>;
+/**
+ * Inject the Golden Rules into every prompt target or refuse the launch. Used
+ * by every subagent launch path (core hooks and the harness shims), so a
+ * daemon error, a malformed listing or a missing block can never degrade into
+ * "allow with the generic header".
+ */
+export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null): Promise<{
+    ok: boolean;
+    reason?: string;
+}>;
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
 export declare let mutationsSinceNote: number;

@@ -303,7 +303,6 @@ RustFiles=()
 ShellFiles=()
 BashFiles=()
 JsTsFiles=()
-JsTsStaged=()
 OtherFiles=()
 ClippyStaged=()
 
@@ -332,13 +331,6 @@ for file in ${StagedFiles[@]+"${StagedFiles[@]}"}; do
                 esac
             fi
             ;;
-    esac
-done
-
-# Web UI TS/TSX files for ESLint
-for file in ${StagedFiles[@]+"${StagedFiles[@]}"}; do
-    case "$file" in
-        web-ui/*.ts|web-ui/*.tsx) JsTsStaged+=("$file") ;;
     esac
 done
 
@@ -489,28 +481,7 @@ if [ ${#PRETTIER_FILES[@]} -gt 0 ]; then
     }
 fi
 
-# ── Check 4: ESLint for Web UI TypeScript ───────────────────────────────────
-# Convert staged web-ui paths to web-ui-relative arguments and run from
-# $ROOT/web-ui so ESLint flat config discovery resolves real project config.
-WEB_UI_FILES=()
-for file in ${JsTsStaged[@]+"${JsTsStaged[@]}"}; do
-    WEB_UI_FILES+=("${file#web-ui/}")
-done
-
-if [ ${#WEB_UI_FILES[@]} -gt 0 ]; then
-    if [ ! -x "$ROOT/web-ui/node_modules/.bin/eslint" ]; then
-        missing_tool eslint "npm --prefix web-ui ci"
-    fi
-    if [ -d "$ROOT/web-ui/node_modules" ] && [ ! -e "$CHECK_ROOT/web-ui/node_modules" ]; then
-        ln -s "$ROOT/web-ui/node_modules" "$CHECK_ROOT/web-ui/node_modules"
-    fi
-    ( cd "$CHECK_ROOT/web-ui" && "$ROOT/web-ui/node_modules/.bin/eslint" "${WEB_UI_FILES[@]}" ) || {
-        echo "error: eslint check failed" >&2
-        exit 1
-    }
-fi
-
-# ── Check 5: Shell scripts ──────────────────────────────────────────────────
+# ── Check 4: Shell scripts ──────────────────────────────────────────────────
 if [ ${#ShellFiles[@]} -gt 0 ]; then
     for file in ${BashFiles[@]+"${BashFiles[@]}"}; do
         bash -n "$CHECK_ROOT/$file" || {

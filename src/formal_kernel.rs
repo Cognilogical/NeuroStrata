@@ -451,15 +451,19 @@ pub const fn handover_allowed(
 /// holder's session may while its claim object is live; a legacy claim (no
 /// claim object), an unheld row and a claim that is not live keep main's
 /// behavior. A sessionless caller is NOT allowed to bypass a live claim held by
-/// another session (#672 P1/F2): the holder gate requires a session match.
+/// another session (#672 P1/F2): against a holder the adapter resolves no
+/// session to the `Other` relation, which the gate refuses while the claim is
+/// live. The session dimension is therefore the adapter's, not a kernel input:
+/// this function sees only the relation it resolved.
 ///
-/// The status→state forcing (`in_progress` uses the claim's liveness; every
-/// other status forces `Stale`) lives in `task::claim::refuse_non_holder`,
-/// not here: this function takes the state as an input, so the Lean parity
-/// surface verifies the holder rule but not that mapping. The split is
-/// deliberate; the mapping has its own review in the separate P2 issue.
+/// The status→state mapping (a row with a claim object uses the claim's
+/// liveness whatever its status; an unclaimed row uses main's rule:
+/// `in_progress` the task's last update, every other status `Stale`) lives in
+/// `task::claim::refuse_non_holder`, not here: this function takes the state
+/// as an input, so the Lean parity surface verifies the holder rule but not
+/// that mapping. The canonical note is on `refuse_non_holder`; the split is
+/// deliberate.
 pub const fn may_change_status(
-    _caller_has_session: bool,
     has_claim_object: bool,
     relation: KernelHolderRelation,
     state: KernelClaimState,
@@ -4428,12 +4432,10 @@ mod tests {
         // Another session's live claim blocks a status change too.
         assert!(!may_change_status(
             true,
-            true,
             KernelHolderRelation::Other,
             KernelClaimState::Live
         ));
         assert!(may_change_status(
-            true,
             true,
             KernelHolderRelation::Caller,
             KernelClaimState::Live
@@ -4443,21 +4445,18 @@ mod tests {
             KernelClaimState::EndedOther,
             KernelClaimState::Stale,
         ] {
-            assert!(may_change_status(
-                true,
-                true,
-                KernelHolderRelation::Other,
-                state
-            ));
+            assert!(may_change_status(true, KernelHolderRelation::Other, state));
         }
     }
 
     #[test]
-    fn sessionless_cannot_bypass_live_holder() {
-        // #672 F2: a sessionless caller must not bypass a live claim held by
-        // another session.
+    fn live_other_holder_is_refused_while_a_legacy_row_is_not() {
+        // #672 F2: a caller the adapter resolved to `Other` must not bypass a
+        // live claim held by another session. The adapter maps a sessionless
+        // caller to `Other` against any holder, so this kernel rule is the
+        // half of the guarantee the kernel owns; the session mapping is not a
+        // kernel input.
         assert!(!may_change_status(
-            false,
             true,
             KernelHolderRelation::Other,
             KernelClaimState::Live
@@ -4478,16 +4477,15 @@ mod tests {
                         || !matches!(relation, KernelHolderRelation::Other)
                         || !matches!(state, KernelClaimState::Live);
                     assert_eq!(
-                        may_change_status(false, has_claim_object, relation, state),
+                        may_change_status(has_claim_object, relation, state),
                         expected
                     );
                     // A legacy claim (no claim object) keeps main's behavior.
-                    assert!(may_change_status(true, false, relation, state));
+                    assert!(may_change_status(false, relation, state));
                 }
             }
         }
         assert!(may_change_status(
-            true,
             true,
             KernelHolderRelation::Unheld,
             KernelClaimState::Live

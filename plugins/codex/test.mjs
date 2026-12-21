@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import { spawnSync } from 'node:child_process'
 import {
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -30,7 +31,7 @@ import plugin, {
   SUBAGENT_CONTEXT_MARKER,
   buildSubagentContextHeader,
   injectSubagentPrompt,
-  wsProjectId
+  __workingSetTest
 } from './dist/index.js'
 
 function resetModuleState() {
@@ -197,21 +198,23 @@ function createMockDaemonServer(port = 0) {
                       type: 'text',
                       text: JSON.stringify({
                         files: (params.arguments?.files ?? []).map((path) => ({
-                        path,
-                        memories: [
-                          {
-                            id: 'mem-rule-1',
-                            valid_from: '2026-01-01T00:00:00Z',
-                            memory_type: 'rule',
-                            content: 'Always claim a task before editing files.'
-                          },
-                          {
-                            id: 'mem-fact-2',
-                            valid_from: '2026-01-02T00:00:00Z',
-                            memory_type: 'fact',
-                            content: 'The daemon serves MCP on 127.0.0.1:34343.'
-                          }
-                        ]
+                          path,
+                          memories: [
+                            {
+                              id: 'mem-rule-1',
+                              valid_from: '2026-01-01T00:00:00Z',
+                              memory_type: 'rule',
+                              content:
+                                'Always claim a task before editing files.'
+                            },
+                            {
+                              id: 'mem-fact-2',
+                              valid_from: '2026-01-02T00:00:00Z',
+                              memory_type: 'fact',
+                              content:
+                                'The daemon serves MCP on 127.0.0.1:34343.'
+                            }
+                          ]
                         }))
                       })
                     }
@@ -832,7 +835,7 @@ test('UserPromptSubmit preserves typed edges in the working set', () => {
     )
     parent.working_set = {
       version: 1,
-      project_id: wsProjectId(root),
+      project_id: __workingSetTest.projectId(root),
       namespace: 'gc-codex',
       session_id: 'ses-codex-gc',
       epoch: 0,
@@ -912,8 +915,9 @@ test('working-set GC failures and unknown events return neutral success', () => 
 // ── PR #400: event-specific hook failure replies ────────────────────────
 test('hook runner replies in the shape of the failing event (#400)', async () => {
   const { spawnSync } = await import('node:child_process')
-  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } =
-    await import('node:fs')
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import(
+    'node:fs'
+  )
   const { tmpdir } = await import('node:os')
   const { join, dirname } = await import('node:path')
   const { fileURLToPath } = await import('node:url')
@@ -976,4 +980,57 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
   } finally {
     rmSync(base, { recursive: true, force: true })
   }
+})
+
+test('Codex manifest paths resolve from the repository root', () => {
+  const repoRoot = join(dirname(CODEX_RUNNER), '..', '..')
+  const manifest = JSON.parse(
+    readFileSync(
+      join(repoRoot, '.codex', 'plugins', 'neurostrata.json'),
+      'utf8'
+    )
+  )
+  for (const key of ['cliHookRunner', 'entry']) {
+    const rel = manifest[key]
+    assert.equal(typeof rel, 'string', `${key} should be a string`)
+    assert.ok(!rel.startsWith('/'), `${key} must be repo-root-relative: ${rel}`)
+    const resolved = join(repoRoot, rel)
+    assert.ok(
+      existsSync(resolved),
+      `${key} does not resolve from repo root: ${rel} -> ${resolved}`
+    )
+  }
+})
+
+test('cli-hook truncation cuts on grapheme clusters (F0229)', () => {
+  const src = readFileSync(
+    fileURLToPath(new URL('./cli-hook.mjs', import.meta.url)),
+    'utf8'
+  )
+  const start = src.indexOf('const MAX_HOOK_TOOL_OUTPUT_BYTES')
+  const end = src.indexOf('function textResult')
+  assert.ok(start > 0 && end > start, 'truncateHookOutput block not found')
+  const fn = new Function(
+    src.slice(start, end) + '; return truncateHookOutput;'
+  )()
+  const marker = '\n[truncated by NeuroStrata hook]'
+  const budget = 16384 - Buffer.byteLength(marker)
+  // A family emoji (four code points joined by ZWJ) placed so a code-point
+  // cut would keep only its first member plus the trailing ZWJ is dropped
+  // whole.
+  const family = '👨\u200d👩\u200d👧\u200d👦'
+  const filler = 'a'.repeat(budget - 7)
+  const split = fn(filler + family + 'b'.repeat(100))
+  assert.ok(split.endsWith(marker), 'missing truncation marker')
+  assert.ok(Buffer.byteLength(split) <= 16384, 'byte budget exceeded')
+  const kept = split.slice(0, -marker.length)
+  assert.equal(kept, filler, 'a cut must not split a grapheme cluster')
+  assert.ok(!kept.endsWith('\u200d'), 'trailing ZWJ would join the marker')
+  // A combining mark never survives without its base.
+  const combining = 'e\u0301'.repeat(20)
+  const base = 'a'.repeat(budget - 1)
+  const marked = fn(base + combining)
+  const keptMarks = marked.slice(0, -marker.length)
+  assert.equal(keptMarks, base)
+  assert.ok(!/[\u0300-\u036f]/.test(keptMarks), 'lone combining mark kept')
 })

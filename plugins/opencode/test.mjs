@@ -31,7 +31,7 @@ import plugin, {
   injectSubagentPrompt,
   WORKING_SET_FRAME_OPEN,
   WORKING_SET_FRAME_CLOSE,
-  wsProjectId
+  __workingSetTest
 } from './dist/index.js'
 
 function resetModuleState() {
@@ -575,6 +575,8 @@ test('opencode thin wrapper re-exports core surface and builds its own plugin', 
 })
 
 test('opencode default export handleHookEvent and handleClaudeHookEvent are aliased', async () => {
+  // No daemon: a subagent launch has no Golden Rules, so both aliases fail
+  // closed instead of shipping the generic header.
   const target = { prompt: 'refactor this file' }
   const out = await plugin.handleHookEvent({
     hook_event_name: 'PreToolUse',
@@ -582,8 +584,11 @@ test('opencode default export handleHookEvent and handleClaudeHookEvent are alia
     tool_input: target
   })
   assert.equal(out.continue, undefined) // #368 F3: no continue on PreToolUse
-  assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
-  assert.ok(target.prompt.includes('### NeuroStrata Task & Graph Context'))
+  assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+  assert.equal(
+    target.prompt.includes('### NeuroStrata Task & Graph Context'),
+    false
+  )
 
   const target2 = { prompt: 'refactor this file too' }
   const out2 = await plugin.handleClaudeHookEvent({
@@ -592,8 +597,11 @@ test('opencode default export handleHookEvent and handleClaudeHookEvent are alia
     tool_input: target2
   })
   assert.equal(out2.continue, undefined) // #368 F3: no continue on PreToolUse
-  assert.equal(out2.hookSpecificOutput.permissionDecision, 'allow')
-  assert.ok(target2.prompt.includes('### NeuroStrata Task & Graph Context'))
+  assert.equal(out2.hookSpecificOutput.permissionDecision, 'deny')
+  assert.equal(
+    target2.prompt.includes('### NeuroStrata Task & Graph Context'),
+    false
+  )
 })
 
 test('OpenCode V2 execute.after mutates event.result.content and registers session.hook context/compaction', async () => {
@@ -1087,7 +1095,7 @@ test('hook runner rotates the deferred Golden Rules window on PostToolUse', asyn
   try {
     writeMarker(root, 'gc-opencode')
     mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
-    const projectId = wsProjectId(root)
+    const projectId = __workingSetTest.projectId(root)
     const mkRule = (i) => {
       const id = `rule:deferred-${i}-${'x'.repeat(900)}`
       const summary = 's'.repeat(512)
@@ -1241,6 +1249,64 @@ test('OpenCode V2 context projects tier 0 into system and tier 2 into message ta
     assert.equal(typeof compaction.result.summary, 'string')
     assert.match(compaction.result.summary, /always claim first/)
     assert.match(compaction.result.summary, /task-v2-tier/)
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('OpenCode host lookup maps a child that started before the stream', async () => {
+  const root = canonicalTempDir('ns-opencode-host-parent-')
+  try {
+    writeMarker(root, 'gc-opencode-host-parent')
+    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+    const path = join(root, '.NeuroStrata', 'active_session.json')
+    writeFileSync(
+      path,
+      JSON.stringify({
+        namespace: 'HostLookupNs',
+        session_id: 'ses-parent',
+        task_id: 'task-parent',
+        status: 'in_progress',
+        golden_rules: ['always claim first']
+      })
+    )
+    resetClientForTesting()
+    const asked = []
+    const sessionHooks = new Map()
+    await plugin.initialize({
+      location: { directory: root, project: { root, canonical: root } },
+      session: {
+        hook: (name, fn) => sessionHooks.set(name, fn),
+        get: async ({ sessionID }) => {
+          asked.push(sessionID)
+          return sessionID === 'ses-child'
+            ? { id: sessionID, parentID: 'ses-parent' }
+            : { id: sessionID }
+        }
+      },
+      tool: { hook() {} },
+      config: {
+        namespace: 'HostLookupNs',
+        endpoint: 'http://127.0.0.1:1/mcp',
+        requestTimeoutMs: 50,
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+    })
+    const event = {
+      sessionID: 'ses-child',
+      system: [],
+      messages: [{ role: 'user', content: 'hello' }]
+    }
+    await sessionHooks.get('context')(event)
+    const saved = JSON.parse(readFileSync(path, 'utf8'))
+    assert.equal(saved.session_parents['ses-child'], 'ses-parent')
+    assert.equal(saved.working_set, undefined)
+    assert.equal(saved.child_working_sets['ses-child'].session_id, 'ses-child')
+    assert.ok(asked.includes('ses-child'), asked.join(','))
+    assert.ok(asked.includes('ses-parent'), asked.join(','))
+    assert.match(event.system[0].text, /always claim first/)
+    assert.match(event.messages[1].content, /task-parent/)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
@@ -1820,4 +1886,53 @@ test('a reloaded plugin still maps a subagent that was already running', async (
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('cli-hook truncation caps byte length including marker (F0222)', async () => {
+  const { fileURLToPath } = await import('node:url')
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(
+    fileURLToPath(new URL('./cli-hook.mjs', import.meta.url)),
+    'utf8'
+  )
+  // Extract the truncation function for a pure unit check (no hook main()).
+  const start = src.indexOf('const MAX_HOOK_TOOL_OUTPUT_BYTES')
+  const end = src.indexOf('function canonicalEventId')
+  assert.ok(start > 0 && end > start, 'truncateHookOutput block not found')
+  const fn = new Function(
+    src.slice(start, end) + '; return truncateHookOutput;'
+  )()
+  const marker = '\n[truncated by NeuroStrata hook]'
+  const bigAstral = '🙂'.repeat(5000)
+  const out = fn(bigAstral)
+  assert.ok(
+    Buffer.byteLength(out) <= 16384,
+    `byte length ${Buffer.byteLength(out)} > 16384`
+  )
+  assert.ok(out.endsWith(marker), 'missing truncation marker')
+  // No broken code point.
+  assert.equal(JSON.parse(JSON.stringify(out)), out)
+  // Maximality: one more astral char would exceed budget.
+  const withoutMarker = out.slice(0, -marker.length)
+  assert.ok(Buffer.byteLength(withoutMarker + '🙂' + marker) > 16384)
+  // F0229: the cut falls on grapheme clusters. A family emoji (four code
+  // points joined by ZWJ) placed so the old code-point loop would keep only
+  // its first member plus the trailing ZWJ must be dropped whole.
+  const family = '👨\u200d👩\u200d👧\u200d👦'
+  const budget = 16384 - Buffer.byteLength(marker)
+  const filler = 'a'.repeat(budget - 7)
+  const split = fn(filler + family + 'b'.repeat(100))
+  assert.ok(split.endsWith(marker), 'missing truncation marker')
+  const kept = split.slice(0, -marker.length)
+  assert.equal(kept, filler, 'a cut must not split a grapheme cluster')
+  assert.ok(!kept.endsWith('\u200d'), 'trailing ZWJ would join the marker')
+  // Maximality is now per cluster: the whole family fits no longer.
+  assert.ok(Buffer.byteLength(kept + family + marker) > 16384)
+  // A combining mark never survives without its base.
+  const combining = 'e\u0301'.repeat(20)
+  const base = 'a'.repeat(budget - 1)
+  const marked = fn(base + combining)
+  const keptMarks = marked.slice(0, -marker.length)
+  assert.equal(keptMarks, base)
+  assert.ok(!/[\u0300-\u036f]/.test(keptMarks), 'lone combining mark kept')
 })

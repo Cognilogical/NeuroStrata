@@ -31,7 +31,7 @@ import plugin, {
   SUBAGENT_CONTEXT_MARKER,
   buildSubagentContextHeader,
   injectSubagentPrompt,
-  wsProjectId
+  __workingSetTest
 } from './dist/index.js'
 
 function resetModuleState() {
@@ -1140,24 +1140,39 @@ test('Stop replies are normalized to the documented shape (no wake-up fields)', 
         '}'
       ].join('\n')
     )
-    const run = spawnSync(process.execPath, [join(runnerDir, 'cli-hook.mjs')], {
-      input: JSON.stringify({
-        hook_event_name: 'Stop',
-        session_id: 'ses-claude-gc',
-        cwd: root
-      }),
-      cwd: root,
-      env: { ...process.env, CLAUDE_PROJECT_DIR: root },
-      encoding: 'utf8',
-      timeout: 30000
-    })
-    assert.equal(run.status, 0, run.stderr)
-    assert.deepEqual(JSON.parse(run.stdout), {
-      continue: true,
-      systemMessage: 'kept',
-      decision: 'block',
-      reason: 'keep working'
-    })
+    // Both Stop and SubagentStop share the reply-shape contract: the hook
+    // process must never leak wake-up context to the model on either.
+    for (const hook_event_name of ['Stop', 'SubagentStop']) {
+      const run = spawnSync(
+        process.execPath,
+        [join(runnerDir, 'cli-hook.mjs')],
+        {
+          input: JSON.stringify({
+            hook_event_name,
+            session_id: 'ses-claude-gc',
+            cwd: root
+          }),
+          cwd: root,
+          env: { ...process.env, CLAUDE_PROJECT_DIR: root },
+          encoding: 'utf8',
+          timeout: 30000
+        }
+      )
+      assert.equal(run.status, 0, run.stderr)
+      assert.deepEqual(
+        JSON.parse(run.stdout),
+        {
+          continue: true,
+          systemMessage: 'kept',
+          // A bounded stopReason is part of the documented Stop shape; the
+          // wake-up fields (hookSpecificOutput, suppressOutput) are not.
+          stopReason: 'handler stop',
+          decision: 'block',
+          reason: 'keep working'
+        },
+        hook_event_name
+      )
+    }
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
@@ -1214,7 +1229,73 @@ test('Stop replies are normalized in the stand-in bundle path too', () => {
   }
 })
 
-test('Stop strips hookSpecificOutput.additionalContext when a frame is pending (C-N2)', () => {
+test('Stop reply shaping keeps only the documented fields, per branch (K3)', () => {
+  const root = canonicalTempDir('ns-claude-stop-branches-')
+  try {
+    const runnerDir = join(root, 'runner')
+    mkdirSync(join(runnerDir, 'dist'), { recursive: true })
+    copyFileSync(RUNNER, join(runnerDir, 'cli-hook.mjs'))
+    writeFileSync(
+      join(runnerDir, 'dist', 'index.js'),
+      [
+        'export const initialize = async () => {}',
+        'export const readHarnessConfig = () => ({})',
+        'export const resolveHookProjectDir = () => process.env.CLAUDE_PROJECT_DIR',
+        'export const usableNamespace = (value) => value',
+        'export default {',
+        '  handleHookEvent: async () => JSON.parse(process.env.STOP_REPLY)',
+        '}'
+      ].join('\n')
+    )
+    const runStop = (reply) => {
+      const run = spawnSync(
+        process.execPath,
+        [join(runnerDir, 'cli-hook.mjs')],
+        {
+          input: JSON.stringify({
+            hook_event_name: 'Stop',
+            session_id: 'ses-claude-gc',
+            cwd: root
+          }),
+          cwd: root,
+          env: {
+            ...process.env,
+            CLAUDE_PROJECT_DIR: root,
+            STOP_REPLY: JSON.stringify(reply)
+          },
+          encoding: 'utf8',
+          timeout: 30000
+        }
+      )
+      assert.equal(run.status, 0, run.stderr)
+      return JSON.parse(run.stdout)
+    }
+    // block keeps its reason ...
+    assert.deepEqual(runStop({ decision: 'block', reason: 'keep working' }), {
+      continue: true,
+      decision: 'block',
+      reason: 'keep working'
+    })
+    // ... and a block without one still carries a default reason, so the
+    // block never reaches Claude as a reasonless decision.
+    assert.deepEqual(runStop({ decision: 'block' }), {
+      continue: true,
+      decision: 'block',
+      reason: 'Blocked by NeuroStrata hook'
+    })
+    // A reason with no block decision controls nothing and is dropped.
+    assert.deepEqual(runStop({ reason: 'orphan' }), { continue: true })
+    // Non-object replies shape to the bare continuation.
+    for (const reply of ['a string', 42, null, [1, 2]]) {
+      assert.deepEqual(runStop(reply), { continue: true }, String(reply))
+    }
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Stop drops hookSpecificOutput and preserves both injection marks when a frame is pending (C-N2)', () => {
   const root = canonicalTempDir('ns-claude-stop-strip-')
   try {
     writeClaudeWorkingSetParent(root)
@@ -1231,6 +1312,7 @@ test('Stop strips hookSpecificOutput.additionalContext when a frame is pending (
     const session = JSON.parse(readFileSync(sessionFile, 'utf8'))
     session.golden_rules = ['strip-me rule']
     writeFileSync(sessionFile, JSON.stringify(session))
+    const before = JSON.parse(readFileSync(sessionFile, 'utf8')).working_set
 
     const stop = runClaudeReply(
       {
@@ -1247,6 +1329,14 @@ test('Stop strips hookSpecificOutput.additionalContext when a frame is pending (
     assert.equal(
       Object.prototype.hasOwnProperty.call(stop, 'hookSpecificOutput'),
       false
+    )
+    // The mechanism, not just the reply shape: the boundary preserved both
+    // marks, so the next tool call still sees the frame as uninjected.
+    const after = JSON.parse(readFileSync(sessionFile, 'utf8')).working_set
+    assert.equal(after.frame_fingerprint, before.frame_fingerprint)
+    assert.equal(
+      after.last_injected_fingerprint,
+      before.last_injected_fingerprint
     )
   } finally {
     resetModuleState()
@@ -1308,7 +1398,7 @@ test('UserPromptSubmit activates typed-edge neighbors before the model call', ()
     )
     parent.working_set = {
       version: 1,
-      project_id: wsProjectId(root),
+      project_id: __workingSetTest.projectId(root),
       namespace: 'gc-claude',
       session_id: 'ses-claude-gc',
       epoch: 0,
@@ -1684,7 +1774,12 @@ test("a pending report goes out before the agent's own prefixed MCP call", async
         tool_input: { id: 't-1', namespace: 'LifecycleNs' }
       },
       repo,
-      runnerEnv({ CLAUDE_PROJECT_DIR: repo })
+      // Isolate from a developer's ~/.config/neurostrata/daemon.token so this
+      // legacy no-token client is deterministically tokenless.
+      runnerEnv({
+        CLAUDE_PROJECT_DIR: repo,
+        NEUROSTRATA_TOKEN_DIR: join(base, 'no-token')
+      })
     )
     assert.equal(run.status, 0, run.stderr)
     const reports = seen.filter((s) => typeof s === 'object')
@@ -1702,4 +1797,37 @@ test("a pending report goes out before the agent's own prefixed MCP call", async
     server.close()
     rmSync(base, { recursive: true, force: true })
   }
+})
+
+test('cli-hook truncation cuts on grapheme clusters (F0229)', () => {
+  const src = readFileSync(
+    fileURLToPath(new URL('./cli-hook.mjs', import.meta.url)),
+    'utf8'
+  )
+  const start = src.indexOf('const MAX_HOOK_TOOL_OUTPUT_BYTES')
+  const end = src.indexOf('function textResult')
+  assert.ok(start > 0 && end > start, 'truncateHookOutput block not found')
+  const fn = new Function(
+    src.slice(start, end) + '; return truncateHookOutput;'
+  )()
+  const marker = '\n[truncated by NeuroStrata hook]'
+  const budget = 16384 - Buffer.byteLength(marker)
+  // A family emoji (four code points joined by ZWJ) placed so a code-point
+  // cut would keep only its first member plus the trailing ZWJ is dropped
+  // whole.
+  const family = '👨\u200d👩\u200d👧\u200d👦'
+  const filler = 'a'.repeat(budget - 7)
+  const split = fn(filler + family + 'b'.repeat(100))
+  assert.ok(split.endsWith(marker), 'missing truncation marker')
+  assert.ok(Buffer.byteLength(split) <= 16384, 'byte budget exceeded')
+  const kept = split.slice(0, -marker.length)
+  assert.equal(kept, filler, 'a cut must not split a grapheme cluster')
+  assert.ok(!kept.endsWith('\u200d'), 'trailing ZWJ would join the marker')
+  // A combining mark never survives without its base.
+  const combining = 'e\u0301'.repeat(20)
+  const base = 'a'.repeat(budget - 1)
+  const marked = fn(base + combining)
+  const keptMarks = marked.slice(0, -marker.length)
+  assert.equal(keptMarks, base)
+  assert.ok(!/[\u0300-\u036f]/.test(keptMarks), 'lone combining mark kept')
 })

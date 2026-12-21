@@ -724,7 +724,7 @@ pub enum CachedRoot {
 /// these without treating them as `char::is_control()` (which only covers Cc).
 /// Bidi overrides and isolates reorder the visible text, so a folder name or
 /// source id carrying one could forge the `root show` output.
-fn is_format_or_directional(c: char) -> bool {
+pub(crate) fn is_format_or_directional(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
@@ -3169,6 +3169,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn hooks_install_without_explicit_namespace_asks_and_still_installs_hooks() {
         let _env = crate::daemon::project_root_env_test_lock();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");
@@ -3215,6 +3216,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn hooks_install_with_namespace_flag_writes() {
         let _env = crate::daemon::project_root_env_test_lock();
         std::env::remove_var("NEUROSTRATA_NAMESPACE");

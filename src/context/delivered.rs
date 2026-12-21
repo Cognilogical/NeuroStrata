@@ -20,7 +20,7 @@ pub enum EpochStart {
 
 impl EpochStart {
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "startup" => Some(Self::Startup),
             "clear" => Some(Self::Clear),
             "compact" => Some(Self::Compact),
@@ -57,10 +57,10 @@ impl SessionScope {
     }
 }
 
-/// `"{id}#{first 12 hex chars of sha256(content)}"`: the content revision.
+/// `"{id}#{first 32 hex chars of sha256(content)}"`: the content revision.
 pub fn delivery_key(id: &str, content: &str) -> String {
     let digest = hex::encode(Sha256::digest(content.as_bytes()));
-    format!("{id}#{}", &digest[..12])
+    format!("{id}#{}", &digest[..32])
 }
 
 /// One item the planner may show once per context epoch.
@@ -227,7 +227,10 @@ pub const SETTLE_AFTER: Duration = Duration::from_secs(60);
 pub const REQUEST_RETENTION: Duration = Duration::from_secs(60 * 60);
 
 /// At most this many requests per scope are kept for a give-back, oldest
-/// dropped first; far more than a session makes within the retention.
+/// dropped first. This cap is part of the give-back guarantee, not just a
+/// memory bound: a scope that issues more than this many requests inside
+/// [`REQUEST_RETENTION`] can evict one that is still within it. Far more than
+/// a session makes within the retention.
 const MAX_REQUESTS: usize = 4096;
 
 /// A request a caller named: what it recorded, or that the caller gave up
@@ -239,13 +242,24 @@ enum Request {
     GivenUp,
 }
 
+/// One kept request: what it recorded, when it was last written, and the
+/// insertion order that breaks an eviction tie between equal `at` stamps.
+struct RequestRecord {
+    what: Request,
+    at: Instant,
+    serial: u64,
+}
+
 #[derive(Default)]
 struct ScopeState {
     epoch: u64,
     /// Each delivered key with the requests that recorded it; `None` is a
     /// record with no request, settled at once.
     delivered: HashMap<String, HashSet<Option<String>>>,
-    requests: HashMap<String, (Request, Instant)>,
+    requests: HashMap<String, RequestRecord>,
+    /// Monotonic insertion order for `requests`, so eviction never depends
+    /// on HashMap order when two requests share a timestamp.
+    request_serial: u64,
     last_used: Option<Instant>,
     /// A lifecycle report named this session, so the daemon hears when its
     /// context is emptied. Kept across epochs, dropped with the scope and
@@ -257,14 +271,24 @@ struct ScopeState {
 }
 
 impl ScopeState {
-    fn remember(&mut self, request: &str, what: Request) {
-        self.requests
-            .insert(request.to_string(), (what, Instant::now()));
-        while self.requests.len() > MAX_REQUESTS {
+    fn remember(&mut self, request: &str, what: Request, max_requests: usize) {
+        self.request_serial += 1;
+        self.requests.insert(
+            request.to_string(),
+            RequestRecord {
+                what,
+                at: Instant::now(),
+                serial: self.request_serial,
+            },
+        );
+        // Oldest first by insertion order, never the request just written:
+        // an equal timestamp must not let the new record evict itself.
+        while self.requests.len() > max_requests {
             let Some(oldest) = self
                 .requests
                 .iter()
-                .min_by_key(|(_, (_, at))| *at)
+                .filter(|(name, _)| name.as_str() != request)
+                .min_by_key(|(_, record)| record.serial)
                 .map(|(r, _)| r.clone())
             else {
                 break;
@@ -280,10 +304,15 @@ impl ScopeState {
     /// design fails. An unsettled pending request never counts as delivered
     /// (#666 V9), so a crashed caller leaves its keys available to resend.
     fn drop_request(&mut self, request: &str) {
-        let Some((Request::Recorded(keys, pending), _)) = self.requests.remove(request) else {
+        let Some(record) = self.requests.remove(request) else {
+            return;
+        };
+        let Request::Recorded(keys, pending) = record.what else {
             return;
         };
         let held = Some(request.to_string());
+        // Removal is deferred through `emptied`: the key cannot be removed
+        // while `self.delivered` is borrowed for its holders.
         let mut emptied = Vec::new();
         for k in keys {
             let Some(holders) = self.delivered.get_mut(&k) else {
@@ -323,9 +352,10 @@ impl ScopeState {
         let expired: Vec<String> = self
             .requests
             .iter()
-            .filter(|(_, (what, at))| {
-                at.elapsed() > retention
-                    || matches!(what, Request::Recorded(_, true)) && at.elapsed() >= settle
+            .filter(|(_, record)| {
+                record.at.elapsed() > retention
+                    || matches!(record.what, Request::Recorded(_, true))
+                        && record.at.elapsed() >= settle
             })
             .map(|(r, _)| r.clone())
             .collect();
@@ -339,7 +369,10 @@ impl ScopeState {
             holders.iter().any(|h| match h {
                 None => true,
                 Some(r) => match self.requests.get(r) {
-                    Some((Request::Recorded(_, pending), _)) => !pending,
+                    Some(RequestRecord {
+                        what: Request::Recorded(_, pending),
+                        ..
+                    }) => !pending,
                     _ => true,
                 },
             })
@@ -347,18 +380,19 @@ impl ScopeState {
     }
 
     /// Empties the context: a late give-back from the old epoch must not
-    /// take back what a new-epoch request delivered; a give-up stays, since
-    /// it can arrive before its own request opens the epoch.
+    /// take back what a new-epoch request delivered. Give-ups are also
+    /// cleared: they belong to the old epoch and must not poison a reused
+    /// request id in the new one (F0376/V14).
     fn reset(&mut self, epoch: u64) {
         self.epoch = epoch;
         self.delivered.clear();
-        self.requests
-            .retain(|_, (r, _)| matches!(r, Request::GivenUp));
+        self.requests.clear();
     }
 }
 
 struct Inner {
     max_sessions: usize,
+    max_requests: usize,
     idle: Duration,
     settle: Duration,
     retention: Duration,
@@ -497,9 +531,22 @@ impl DeliveredLedger {
         settle: Duration,
         retention: Duration,
     ) -> Self {
+        Self::configured(max_sessions, MAX_REQUESTS, idle, settle, retention)
+    }
+
+    /// The full knobs, so a test can cross the request cap with a handful of
+    /// records instead of `MAX_REQUESTS`.
+    fn configured(
+        max_sessions: usize,
+        max_requests: usize,
+        idle: Duration,
+        settle: Duration,
+        retention: Duration,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 max_sessions,
+                max_requests,
                 idle,
                 settle,
                 retention,
@@ -639,11 +686,14 @@ impl DeliveredLedger {
             inner.begin(&scope, EpochStart::Resume)
         };
         match args.get("forget_request") {
-            Some(serde_json::Value::String(r)) if !r.is_empty() => self.forget_request(&scope, r),
+            Some(serde_json::Value::String(r)) if !r.trim().is_empty() => {
+                self.forget_request(&scope, r.trim())
+            }
             Some(serde_json::Value::Array(rs)) => {
                 for r in rs
                     .iter()
                     .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
                     .filter(|r| !r.is_empty())
                 {
                     self.forget_request(&scope, r);
@@ -651,10 +701,22 @@ impl DeliveredLedger {
             }
             _ => {}
         }
-        if let Some(serde_json::Value::Array(settled)) = args.get("settled") {
-            for r in settled.iter().filter_map(serde_json::Value::as_str) {
-                self.settle(&scope, r);
+        // Same forms as forget_request: a bare string or an array. A string
+        // settled silently doing nothing would leave a pending request held
+        // until it expires.
+        match args.get("settled") {
+            Some(serde_json::Value::String(r)) => self.settle(&scope, r.trim()),
+            Some(serde_json::Value::Array(settled)) => {
+                for r in settled
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                {
+                    self.settle(&scope, r);
+                }
             }
+            _ => {}
         }
         Ok(Some(ReplyContext {
             scope,
@@ -668,9 +730,11 @@ impl DeliveredLedger {
         self.lock().scopes.get(scope).map_or(0, |s| s.epoch)
     }
 
-    /// Whether `key` went out to this scope's context and is settled: a
-    /// named request's keys count only once its caller can no longer give
-    /// them back.
+    /// Whether `key` went out to this scope's context and counts now: a
+    /// settled request's keys, or a pending one past its settle window (the
+    /// ledger drops it on the next use). A pending request inside the window
+    /// does not count, though its caller can still give it back for
+    /// [`REQUEST_RETENTION`]: the give-back window is separate.
     pub fn is_delivered(&self, scope: &SessionScope, key: &str) -> bool {
         self.lock()
             .scopes
@@ -696,8 +760,10 @@ impl DeliveredLedger {
     /// The guard allowed a pending request: its keys now count.
     pub fn settle(&self, scope: &SessionScope, request: &str) {
         if let Some(state) = self.lock().scopes.get_mut(scope) {
-            if let Some((Request::Recorded(_, pending), _)) = state.requests.get_mut(request) {
-                *pending = false;
+            if let Some(record) = state.requests.get_mut(request) {
+                if let Request::Recorded(_, pending) = &mut record.what {
+                    *pending = false;
+                }
             }
         }
     }
@@ -719,25 +785,30 @@ impl DeliveredLedger {
         keys: &[String],
     ) -> bool {
         let mut inner = self.lock();
+        let max_requests = inner.max_requests;
         let state = inner.touch(scope);
         if epoch.is_some_and(|e| e != state.epoch) {
             return false;
         }
         if let Some(request) = request {
-            match state.requests.get(request) {
-                Some((Request::GivenUp, _)) => {
+            match state.requests.get(request).map(|record| &record.what) {
+                Some(Request::GivenUp) => {
                     state.requests.remove(request);
                     return false;
                 }
                 // A replayed request id: its earlier record is taken back
                 // first, so one give-back covers it.
-                Some((Request::Recorded(old, _), _)) => {
+                Some(Request::Recorded(old, _)) => {
                     let old = old.clone();
                     state.give_back(request, &old);
                 }
                 None => {}
             }
-            state.remember(request, Request::Recorded(keys.to_vec(), pending));
+            state.remember(
+                request,
+                Request::Recorded(keys.to_vec(), pending),
+                max_requests,
+            );
         }
         let holder = request.map(String::from);
         for k in keys {
@@ -755,15 +826,22 @@ impl DeliveredLedger {
     /// it has not finished yet, make it record nothing.
     pub fn forget_request(&self, scope: &SessionScope, request: &str) {
         let mut inner = self.lock();
+        let max_requests = inner.max_requests;
         let state = inner.touch(scope);
-        match state.requests.get(request) {
-            Some((Request::Recorded(keys, _), _)) => {
-                let keys = keys.clone();
+        let held = state
+            .requests
+            .get(request)
+            .and_then(|record| match &record.what {
+                Request::Recorded(keys, _) => Some(keys.clone()),
+                Request::GivenUp => None,
+            });
+        match held {
+            Some(keys) => {
                 state.give_back(request, &keys);
-                state.remember(request, Request::GivenUp);
+                state.remember(request, Request::GivenUp, max_requests);
             }
-            Some((Request::GivenUp, _)) => {}
-            None => state.remember(request, Request::GivenUp),
+            None if state.requests.contains_key(request) => {}
+            None => state.remember(request, Request::GivenUp, max_requests),
         }
     }
 }
@@ -794,6 +872,15 @@ mod tests {
         assert_eq!(EpochStart::parse("compact"), Some(EpochStart::Compact));
         assert_eq!(EpochStart::parse("resume"), Some(EpochStart::Resume));
         assert_eq!(EpochStart::parse("nope"), None);
+    }
+
+    /// F0375: parse is case/whitespace tolerant.
+    #[test]
+    fn epoch_start_parse_is_case_and_whitespace_tolerant() {
+        assert_eq!(EpochStart::parse("Clear"), Some(EpochStart::Clear));
+        assert_eq!(EpochStart::parse(" compact "), Some(EpochStart::Compact));
+        assert_eq!(EpochStart::parse("RESUME"), Some(EpochStart::Resume));
+        assert_eq!(EpochStart::parse("startup"), Some(EpochStart::Startup));
     }
 
     #[test]
@@ -829,7 +916,10 @@ mod tests {
         assert_eq!(delivery_key("m1", "a"), delivery_key("m1", "a"));
         let k = delivery_key("m1", "a");
         assert!(k.starts_with("m1#"));
-        assert_eq!(k.len(), "m1#".len() + 12);
+        // F0389: 32 hex chars (128 bits) to avoid truncation collisions.
+        assert_eq!(k.len(), "m1#".len() + 32);
+        let suffix = k.strip_prefix("m1#").unwrap();
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]
@@ -909,11 +999,19 @@ mod tests {
             let opened = as_principal(calls, || l.open_reply(&args, "ns").unwrap());
             assert!(opened.is_none(), "{calls} was never reported");
 
-            // A reply planned before the clear, or given up before it
-            // finished, still records nothing.
+            // A reply planned before the clear still records nothing. The
+            // give-up belonged to the old epoch and is gone with it, so a
+            // reused request id records normally in the new one (F0376/V14).
             l.record(&of(calls, None), Some(epoch), None, false, &keys("m1#a"));
+            assert!(
+                !l.is_delivered(&of(calls, None), "m1#a"),
+                "a reply planned before the clear records nothing"
+            );
             l.record(&of(calls, None), None, Some("r1"), false, &keys("m1#a"));
-            assert!(!l.is_delivered(&of(calls, None), "m1#a"));
+            assert!(
+                l.is_delivered(&of(calls, None), "m1#a"),
+                "the old epoch's give-up does not poison the reused id"
+            );
         }
     }
 
@@ -1108,6 +1206,24 @@ mod tests {
             assert_eq!(l.epoch(&s), before, "another principal stays {s:?}");
             assert!(l.suppresses_delivery(&s, "m1#a"), "{s:?} stays live");
         }
+    }
+
+    /// F0376/V14: a give-up (GivenUp) must not survive an epoch reset and
+    /// poison a reused request id in the new context.
+    #[test]
+    fn give_up_does_not_poison_a_reused_request_id_after_reset() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e1 = l.begin_session_epoch(&s, EpochStart::Startup);
+        l.forget_request(&s, "req-1");
+        // Clear starts a new epoch; the old give-up belongs to the old context.
+        let e2 = l.begin_session_epoch(&s, EpochStart::Clear);
+        assert!(e2 > e1);
+        // Same request id in the new epoch must be recordable (old GivenUp cleared).
+        let recorded = l.record(&s, None, Some("req-1"), false, &keys("m1#a"));
+        assert!(recorded, "reused request id must record in the new epoch");
+        assert!(l.is_delivered(&s, "m1#a"));
+        // Suppression follows normal delivery rules (reported session).
+        let _ = e2;
     }
 
     #[test]
@@ -1314,16 +1430,41 @@ mod tests {
         assert!(l.is_delivered(&s, "r#a"));
     }
 
+    /// A ledger with a small request cap, so a test crosses it cheaply.
+    fn small_requests(max_requests: usize) -> DeliveredLedger {
+        DeliveredLedger::configured(
+            8,
+            max_requests,
+            SESSION_IDLE_EXPIRY,
+            SETTLE_AFTER,
+            REQUEST_RETENTION,
+        )
+    }
+
+    /// Ages one kept request by `by` instead of sleeping: the ledger reads
+    /// `at.elapsed()`, so a backdated stamp is the injected clock.
+    fn age_request(l: &DeliveredLedger, s: &SessionScope, request: &str, by: Duration) {
+        let mut inner = l.inner.lock().unwrap();
+        let record = inner
+            .scopes
+            .get_mut(s)
+            .and_then(|state| state.requests.get_mut(request))
+            .expect("the request is kept");
+        record.at = Instant::now().checked_sub(by).unwrap_or(record.at);
+    }
+
     /// Eviction past the request cap keeps a settled request's keys, but a
     /// still-pending evicted request's keys are sent again instead of
-    /// silently reading as settled (#702 A-N1).
+    /// silently reading as settled (#702 A-N1). The cap is small so the test
+    /// crosses it in a few records, and settling the evicted request after
+    /// the fact discriminates eviction from "pending never counted anyway".
     #[test]
     fn evicting_a_request_keeps_settled_keys_and_reopens_pending_ones() {
-        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let (l, s) = (small_requests(4), scope("s1", None));
         let e = l.begin_epoch(&s, EpochStart::Startup);
         l.record(&s, Some(e), Some("settled"), false, &keys("s#done"));
         l.record(&s, Some(e), Some("pending"), true, &keys("p#held"));
-        for n in 0..MAX_REQUESTS {
+        for n in 0..4 {
             l.record(
                 &s,
                 Some(e),
@@ -1337,9 +1478,89 @@ mod tests {
             "a settled record stays delivered"
         );
         assert!(
+            !l.inner
+                .lock()
+                .unwrap()
+                .scopes
+                .get(&s)
+                .unwrap()
+                .requests
+                .contains_key("pending"),
+            "the pending request was evicted"
+        );
+        // Settling an evicted request is a no-op; had it survived, its key
+        // would now read delivered.
+        l.settle(&s, "pending");
+        assert!(
             !l.is_delivered(&s, "p#held"),
             "an evicted pending request must not read as settled"
         );
+    }
+
+    /// The request cap is part of the give-back guarantee, not just a memory
+    /// bound: a request inside retention is evicted once a scope issues more
+    /// requests than the cap.
+    #[test]
+    fn a_request_inside_retention_is_evicted_past_the_request_cap() {
+        let (l, s) = (small_requests(2), scope("s1", None));
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        for (request, key) in [("first", "a#1"), ("second", "b#2"), ("third", "c#3")] {
+            l.record(&s, Some(e), Some(request), false, &keys(key));
+        }
+        assert!(
+            !l.inner
+                .lock()
+                .unwrap()
+                .scopes
+                .get(&s)
+                .unwrap()
+                .requests
+                .contains_key("first"),
+            "the oldest request is evicted though it is within retention"
+        );
+        assert!(
+            l.is_delivered(&s, "a#1"),
+            "a settled evicted request keeps its key"
+        );
+    }
+
+    /// Eviction is by insertion order, not HashMap order, when timestamps
+    /// tie, and never picks the request just written.
+    #[test]
+    fn eviction_breaks_ties_by_insertion_order_and_spares_the_new_request() {
+        let mut state = ScopeState::default();
+        let at = Instant::now();
+        for (serial, name) in [(1u64, "b"), (2, "a"), (3, "new")] {
+            state.requests.insert(
+                name.to_string(),
+                RequestRecord {
+                    what: Request::GivenUp,
+                    at,
+                    serial,
+                },
+            );
+        }
+        state.remember("newest", Request::GivenUp, 3);
+        assert!(
+            !state.requests.contains_key("b"),
+            "the oldest insertion is the victim"
+        );
+        for kept in ["a", "new", "newest"] {
+            assert!(state.requests.contains_key(kept), "{kept} stays");
+        }
+        // Even at a cap of one, the incoming request is never its own victim.
+        let mut state = ScopeState::default();
+        state.requests.insert(
+            "old".to_string(),
+            RequestRecord {
+                what: Request::GivenUp,
+                at,
+                serial: 1,
+            },
+        );
+        state.remember("incoming", Request::GivenUp, 1);
+        assert!(state.requests.contains_key("incoming"));
+        assert!(!state.requests.contains_key("old"));
     }
 
     /// The expiry is a non-zero duration: an unsettled pending request is
@@ -1381,34 +1602,39 @@ mod tests {
     /// A pending request dropped inside its window or after expiry releases
     /// its keys: the guard may still deny it, and a crashed caller never
     /// settled it (#666 V9, #716, #702). A settled request past retention
-    /// keeps its keys.
+    /// keeps its keys. Requests are aged by backdating their stamp, so no leg
+    /// depends on a sleep landing inside a window.
     #[test]
     fn a_dropped_pending_request_releases_its_keys_even_after_the_settle_window() {
-        let window = Duration::from_millis(20);
-        let l =
-            DeliveredLedger::with_timing(8, SESSION_IDLE_EXPIRY, window, Duration::from_millis(1));
         let s = scope("s1", None);
-        let e = l.begin_epoch(&s, EpochStart::Startup);
 
-        // Inside the settle window: the key is held back, then reopened when
-        // the request is dropped past retention.
+        // Past retention but inside the settle window: dropped by retention.
+        let l = DeliveredLedger::with_timing(
+            8,
+            SESSION_IDLE_EXPIRY,
+            Duration::from_secs(60),
+            Duration::from_millis(1),
+        );
+        let e = l.begin_epoch(&s, EpochStart::Startup);
         l.record(&s, Some(e), Some("edit"), true, &keys("p#held"));
         assert!(!l.is_delivered(&s, "p#held"), "held back inside the window");
-        std::thread::sleep(Duration::from_millis(5));
+        age_request(&l, &s, "edit", Duration::from_millis(5));
         l.record(&s, Some(e), Some("next"), false, &keys("x#b"));
         assert!(
             !l.is_delivered(&s, "p#held"),
             "an unexpired pending request is reopened, not read as settled"
         );
 
-        // Past the settle window: the unsettled request expires and its key
-        // is released rather than auto-settled as delivered.
-        l.record(&s, Some(e), Some("edit2"), true, &keys("p#expired"));
-        std::thread::sleep(window + Duration::from_millis(20));
-        assert!(
-            !l.is_delivered(&s, "p#expired"),
-            "not counted once the window expired"
+        // Past the settle window but inside retention: expired.
+        let l = DeliveredLedger::with_timing(
+            8,
+            SESSION_IDLE_EXPIRY,
+            Duration::from_millis(1),
+            REQUEST_RETENTION,
         );
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        l.record(&s, Some(e), Some("edit2"), true, &keys("p#expired"));
+        age_request(&l, &s, "edit2", Duration::from_millis(5));
         l.record(&s, Some(e), Some("next2"), false, &keys("y#c"));
         assert!(
             !l.is_delivered(&s, "p#expired"),
@@ -1416,12 +1642,72 @@ mod tests {
         );
 
         // A settled request past retention still keeps its key.
+        let l = DeliveredLedger::with_timing(
+            8,
+            SESSION_IDLE_EXPIRY,
+            Duration::from_secs(60),
+            Duration::from_millis(1),
+        );
+        let e = l.begin_epoch(&s, EpochStart::Startup);
         l.record(&s, Some(e), Some("done"), false, &keys("d#done"));
-        std::thread::sleep(window + Duration::from_millis(20));
+        age_request(&l, &s, "done", Duration::from_millis(5));
         l.record(&s, Some(e), Some("next3"), false, &keys("z#d"));
         assert!(
             l.is_delivered(&s, "d#done"),
             "a dropped settled request keeps its key"
+        );
+    }
+
+    /// Dropping a request leaves a co-held record standing: a `None` holder
+    /// keeps the key delivered, and only a key held solely by the dropped
+    /// pending request is released.
+    #[test]
+    fn a_dropped_request_leaves_a_co_held_record() {
+        let s = scope("s1", None);
+        let l = DeliveredLedger::with_timing(
+            8,
+            SESSION_IDLE_EXPIRY,
+            Duration::from_secs(60),
+            Duration::from_millis(1),
+        );
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+
+        // A settled named request plus a None record.
+        l.record(&s, Some(e), Some("settled"), false, &keys("k#none"));
+        l.mark_delivered(&s, &keys("k#none"));
+        // A pending named request plus a None record.
+        l.record(&s, Some(e), Some("pending"), true, &keys("p#none"));
+        l.mark_delivered(&s, &keys("p#none"));
+        // A pending request alone.
+        l.record(&s, Some(e), Some("only"), true, &keys("q#only"));
+        for request in ["settled", "pending", "only"] {
+            age_request(&l, &s, request, Duration::from_millis(5));
+        }
+        l.record(&s, Some(e), Some("next"), false, &keys("z#d"));
+
+        assert!(l.is_delivered(&s, "k#none"), "the None holder keeps it");
+        assert!(l.is_delivered(&s, "p#none"), "the None holder keeps it");
+        assert!(!l.is_delivered(&s, "q#only"), "nothing else held it");
+    }
+
+    /// `settled` accepts a bare string, the same shape as `forget_request`:
+    /// a string that silently did nothing would leave the request pending.
+    #[test]
+    fn settled_accepts_a_string_like_forget_request() {
+        let l = DeliveredLedger::new(8);
+        let s = scope("s1", None);
+        l.begin_session_epoch(&s, EpochStart::Resume);
+        let e = l.epoch(&s);
+        l.record(&s, Some(e), Some("r1"), true, &keys("m1#a"));
+        assert!(!l.is_delivered(&s, "m1#a"));
+        let lease = l
+            .open_reply(&serde_json::json!({"session_id":"s1","settled":"r1"}), "ns")
+            .unwrap()
+            .expect("lease");
+        let _ = lease;
+        assert!(
+            l.is_delivered(&s, "m1#a"),
+            "a string settled settles instead of silently doing nothing"
         );
     }
 
@@ -1633,5 +1919,49 @@ mod tests {
         let plan_other_ns = plan_once(&l, Some(&other_ns), &items, 5);
         let show_ns: Vec<&str> = plan_other_ns.show.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(show_ns, ["a"]);
+    }
+
+    /// A `None` holder (a request-less record) keeps a key delivered when the
+    /// named request sharing it is dropped, settled or pending; a key held only
+    /// by a dropped pending request is released for resend.
+    #[test]
+    fn dropping_a_request_leaves_a_co_held_none_record_delivered() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+
+        l.record(&s, Some(e), Some("settled"), false, &keys("k#1"));
+        l.mark_delivered(&s, &keys("k#1"));
+        l.forget_request(&s, "settled");
+        assert!(
+            l.is_delivered(&s, "k#1"),
+            "the None holder keeps it delivered"
+        );
+
+        l.record(&s, Some(e), Some("pending"), true, &keys("p#1"));
+        l.mark_delivered(&s, &keys("p#1"));
+        l.inner
+            .lock()
+            .unwrap()
+            .scopes
+            .get_mut(&s)
+            .unwrap()
+            .drop_request("pending");
+        assert!(
+            l.is_delivered(&s, "p#1"),
+            "a dropped pending request does not take back a key a None holder keeps"
+        );
+
+        l.record(&s, Some(e), Some("alone"), true, &keys("q#1"));
+        l.inner
+            .lock()
+            .unwrap()
+            .scopes
+            .get_mut(&s)
+            .unwrap()
+            .drop_request("alone");
+        assert!(
+            !l.is_delivered(&s, "q#1"),
+            "a key held only by a dropped pending request is released"
+        );
     }
 }

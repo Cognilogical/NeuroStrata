@@ -308,10 +308,10 @@ mod tests {
     }
 
     /// The resolver's first tier is the caller's own claim in its folder, so
-    /// a subagent's claim there is primary even when the session's own claim
-    /// elsewhere is newer: the handover's here-subset ranking agrees.
+    /// a subagent's claim there is primary even when the session's own legacy
+    /// row elsewhere is newer.
     #[test]
-    fn a_subagents_claim_in_the_folder_outranks_the_sessions_own_claim_elsewhere() {
+    fn a_subagents_claim_in_the_folder_outranks_the_sessions_own_legacy_claim_elsewhere() {
         let rows = vec![
             task(
                 "task-elsewhere",
@@ -329,6 +329,18 @@ mod tests {
         assert_eq!(
             resolve(&rows, "ses-a").map(|r| r.id.as_str()),
             Some("task-sub-here")
+        );
+        // Control: without the subagent's here claim, the session's own
+        // elsewhere row wins, so the assertion above discriminates.
+        let control = vec![task(
+            "task-elsewhere",
+            Some("ses-a"),
+            "/repo/two",
+            "2026-01-02T00:00:00Z",
+        )];
+        assert_eq!(
+            resolve(&control, "ses-a").map(|r| r.id.as_str()),
+            Some("task-elsewhere")
         );
     }
 
@@ -680,8 +692,25 @@ mod tests {
             None,
         );
         claim::write_claim(obj, &c, None);
+        // The same ended row claimed in another folder is not this caller's
+        // folder fallback: removing the folder check must fail this.
+        let mut foreign = ended.clone();
+        {
+            let obj = foreign.payload.metadata["task"].as_object_mut().unwrap();
+            // An ended claim's legacy worktree field is removed, so insert.
+            obj.insert("worktree".into(), json!("/repo/two"));
+            let mut c = claim::read_claim(&Value::Object(obj.clone())).unwrap();
+            c.worktree = Some("/repo/two".into());
+            claim::write_claim(obj, &c, None);
+        }
         let rows = vec![ended];
         assert_eq!(resolve_as(&rows, "ses-new", None), Some("task-old"));
+        let rows = vec![foreign];
+        assert_eq!(
+            resolve_as(&rows, "ses-new", None),
+            None,
+            "an ended predecessor in another folder does not resolve"
+        );
         let rows = vec![claimed("task-live", "ses-a", None, "2026-01-01T00:00:00Z")];
         assert_eq!(resolve_as(&rows, "ses-new", None), None);
     }

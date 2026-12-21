@@ -102,9 +102,52 @@ function stopEventId(event) {
   )
 }
 
+// J-17/F0222: byte-cap tool output forwarded into the working-set cycle.
+// The budget includes the truncation marker so the final result never exceeds
+// MAX_HOOK_TOOL_OUTPUT_BYTES.
+const MAX_HOOK_TOOL_OUTPUT_BYTES = 16384
+const HOOK_TRUNCATION_MARKER = '\n[truncated by NeuroStrata hook]'
+// F0229: cut on grapheme clusters, not code points, so a ZWJ emoji or a
+// combining mark is never split across the boundary. Node >= 22 always has
+// Intl.Segmenter.
+const HOOK_GRAPHEMES = new Intl.Segmenter(undefined, {
+  granularity: 'grapheme'
+})
+
+function* hookGraphemes(text) {
+  for (const { segment } of HOOK_GRAPHEMES.segment(text)) yield segment
+}
+
+function truncateHookOutput(text) {
+  if (typeof text !== 'string') return text
+  if (Buffer.byteLength(text) <= MAX_HOOK_TOOL_OUTPUT_BYTES) return text
+  const markerBytes = Buffer.byteLength(HOOK_TRUNCATION_MARKER)
+  const budget = Math.max(0, MAX_HOOK_TOOL_OUTPUT_BYTES - markerBytes)
+  let used = 0
+  let out = ''
+  for (const char of hookGraphemes(text)) {
+    const size = Buffer.byteLength(char)
+    if (used + size > budget) break
+    used += size
+    out += char
+  }
+  const truncated = out + HOOK_TRUNCATION_MARKER
+  if (Buffer.byteLength(truncated) <= MAX_HOOK_TOOL_OUTPUT_BYTES)
+    return truncated
+  let used2 = 0
+  let out2 = ''
+  for (const char of hookGraphemes(truncated)) {
+    const size = Buffer.byteLength(char)
+    if (used2 + size > MAX_HOOK_TOOL_OUTPUT_BYTES) break
+    used2 += size
+    out2 += char
+  }
+  return out2
+}
+
 function textResult(value) {
   if (typeof value === 'string') {
-    return { rawText: value, outputIsText: true }
+    return { rawText: truncateHookOutput(value), outputIsText: true }
   }
   if (
     value &&
@@ -115,7 +158,9 @@ function textResult(value) {
     )
   ) {
     return {
-      rawText: value.content.map((part) => part.text).join('\n'),
+      rawText: truncateHookOutput(
+        value.content.map((part) => part.text).join('\n')
+      ),
       outputIsText: true
     }
   }
@@ -129,25 +174,36 @@ function noOpReply(name) {
   return {}
 }
 
-// Claude Code turns a Stop reply's context into a new model turn, so a Stop
-// reply must never carry a wake-up field. The shape is enforced here, not by
-// each handler: only the user-facing systemMessage and the documented block
-// decision (decision: 'block' with its reason) survive a handler reply.
-// Everything else, top-level or nested (hookSpecificOutput, stopReason,
-// suppressOutput), is dropped, in both the working-set and stand-in paths.
-const STOP_REPLY_KEPT_FIELDS = ['systemMessage']
+// Claude Code turns a Stop/SubagentStop reply's context into a new model
+// turn, so these replies must never carry wake-up context fields. The shape is
+// enforced here, not by each handler: only the explicit continue flag, a
+// bounded user-facing systemMessage/stopReason, and a documented block
+// decision (decision: 'block' with a reason) survive. Invalid/non-string
+// kept fields are dropped so they cannot throw during JSON serialization.
 function stopReply(reply) {
   const out = { continue: true }
-  if (reply && typeof reply === 'object') {
-    for (const field of STOP_REPLY_KEPT_FIELDS) {
-      if (reply[field] !== undefined) out[field] = reply[field]
-    }
-    // A block keeps Claude working: it is Stop decision control, not context
-    // that wakes the model with no user message.
-    if (reply.decision === 'block') {
-      out.decision = 'block'
-      if (reply.reason !== undefined) out.reason = reply.reason
-    }
+  if (!reply || typeof reply !== 'object') return out
+  // Honor an explicit boolean; default only when absent.
+  if (typeof reply.continue === 'boolean') out.continue = reply.continue
+  if (
+    typeof reply.systemMessage === 'string' &&
+    reply.systemMessage.length <= 4096
+  ) {
+    out.systemMessage = reply.systemMessage
+  }
+  if (typeof reply.stopReason === 'string' && reply.stopReason.length <= 1024) {
+    out.stopReason = reply.stopReason
+  }
+  // A block keeps Claude working: it is Stop decision control, not context
+  // that wakes the model with no user message. Always supply a reason.
+  if (reply.decision === 'block') {
+    out.decision = 'block'
+    out.reason =
+      typeof reply.reason === 'string' &&
+      reply.reason.length <= 1024 &&
+      reply.reason
+        ? reply.reason
+        : 'Blocked by NeuroStrata hook'
   }
   return out
 }
@@ -268,13 +324,13 @@ async function main() {
     plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
   const name = eventName(event)
   // A bundle without working-set helpers keeps the plugin's own handling of
-  // the session events and PostToolUse, but Stop's reply shape is the runner's
-  // contract, not the bundle's.
+  // the session events and PostToolUse, but Stop/SubagentStop reply shape is
+  // the runner's contract, not the bundle's (no wake-up context fields).
   if (!hasWorkingSet && typeof handler === 'function') {
     const reply = await handler(event)
-    await writeStdout(
-      JSON.stringify(name === 'Stop' ? stopReply(reply) : reply)
-    )
+    const shaped =
+      name === 'Stop' || name === 'SubagentStop' ? stopReply(reply) : reply
+    await writeStdout(JSON.stringify(shaped))
     return
   }
   let out
@@ -329,7 +385,8 @@ async function main() {
     // it; stopReply keeps this reply from waking the agent meanwhile.
     out = stopReply(reply)
   } else if (name === 'SubagentStop') {
-    out = await handler(event)
+    // Same reply-shape contract as Stop (F0518): never leak hook context.
+    out = stopReply(await handler(event))
   } else {
     out = noOpReply(name)
   }

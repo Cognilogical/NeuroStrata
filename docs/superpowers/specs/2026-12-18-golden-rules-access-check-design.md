@@ -32,6 +32,9 @@ such a row are listed under Not covered.
   one with the same text or id.
 - Live replies use the authenticated principal: the `golden_rules` field of
   task create and claim, and the rules block of `get_snapshot`.
+- `get_snapshot` keeps only rows the caller may read, by the same check
+  (`can_read_memory`), before it builds any section: a hidden row is in
+  neither the rules block nor the memory list, the strap or the other lists.
 - Saved copies use `Public`: `active_session.json` (claim, update, session
   events, snapshot), the rules in the task's `subagent_prompt_injection`, and
   the handoff refresh. `task_list` rebuilds prompt blocks with `Public` too.
@@ -73,7 +76,6 @@ such a row are listed under Not covered.
 
 ## Not covered
 
-- The memory list in `get_snapshot`.
 - Other search hits, graph edges and bridges.
 - `task_decisions` and ruling previews.
 - Copies saved before this change; they keep what they had until rewritten.

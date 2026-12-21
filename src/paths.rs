@@ -730,7 +730,6 @@ impl RootSource {
             RootSource::RegistryRoot => "registry_root",
             RootSource::RootConfig => "root_config",
             RootSource::Marker => "marker",
-            RootSource::RootConfig => "root_config",
             RootSource::Outside => "outside",
         }
     }

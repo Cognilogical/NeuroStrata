@@ -73,6 +73,13 @@ surrounding mutation. Per call site:
   stale), never falling back to nested `task.status`.
 - The nested `task.status` is read only when the top-level key is absent.
 - A missing or unparseable status fails closed.
+- Trust basis: the view names the holder from the claim's stored
+  `session_id`, which is a bearer identifier -- the view does not verify
+  that the caller is that session. The view is read-only disclosure, and
+  every mutation re-checks authority (the holder equality or principal
+  gates on the task paths), so widening the view widens what a caller may
+  read, not what it may change. A caller-scoped read should still be
+  preferred; the view never grants authority by itself.
 
 ## Verification matrix
 

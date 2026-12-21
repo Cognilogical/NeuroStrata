@@ -153,7 +153,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
                             || task.get("status").and_then(Value::as_str)
                                 != Some("in_progress")) =>
                 {
-                    return Some(claim)
+                    return Some(claim);
                 }
                 // Another session (or the same one, as above) claimed through
                 // the fields: it holds the task by main's rules, and the
@@ -269,9 +269,20 @@ fn ended_since(task: &Value, mut claim: Claim) -> Claim {
             by: None,
             note: None,
         };
-        match &best {
-            Some((best_at, _)) if *best_at <= at_secs => {}
-            _ => best = Some((at_secs, ended)),
+        // Tie policy for equal stamps: history is append-only, so the later
+        // entry is the later event. A completion outranks a release (the
+        // terminal fact), and two moves with the same reason keep the later
+        // entry.
+        let better = match &best {
+            None => true,
+            Some((best_at, best_ended)) if at_secs == *best_at => {
+                (reason == EndReason::Completed && best_ended.reason != EndReason::Completed)
+                    || reason == best_ended.reason
+            }
+            Some((best_at, _)) => at_secs < *best_at,
+        };
+        if better {
+            best = Some((at_secs, ended));
         }
     }
     claim.ended = best.map(|(_, e)| e);
@@ -404,23 +415,36 @@ pub fn write_legacy_holder(
         // the staleness is what released it, and the new holder only picks up
         // the row. A still-live holder is recorded as taken over. The raw
         // claim object's `seen_at` is the evidence.
+        //
+        // Both clocks must be readable to judge that: `at` dates the write,
+        // and a zero stand-in for an unparseable one would make every holder
+        // look live. With either clock unreadable no end is invented here:
+        // the fields' new holder wins on the next read, and `read_claim`
+        // archives the takeover from the last readable clock it finds -- or
+        // leaves the history alone when none is.
         let now = chrono::DateTime::parse_from_rfc3339(at)
-            .map(|dt| dt.timestamp())
-            .unwrap_or(0);
-        let reason =
-            serde_json::from_value::<Claim>(task.get("claim").cloned().unwrap_or(Value::Null))
-                .ok()
-                .and_then(|c| c.seen_at.clone())
-                .and_then(|seen| age_of_timestamp(&seen, now))
-                .map(|age| {
-                    if age.max(0) > STALE_AFTER_SECS {
-                        EndReason::Stale
-                    } else {
-                        EndReason::TakenOver
-                    }
-                })
-                .unwrap_or(EndReason::TakenOver);
-        end_object(task, reason, at, Some(by));
+            .ok()
+            .map(|dt| dt.timestamp());
+        let stored = task
+            .get("claim")
+            .cloned()
+            .and_then(|c| serde_json::from_value::<Claim>(c).ok());
+        if let Some(claim) = stored {
+            let seen_age = claim
+                .seen_at
+                .and_then(|seen| now.and_then(|now| age_of_timestamp(&seen, now)));
+            match seen_age {
+                Some(age) if age.max(0) > STALE_AFTER_SECS => {
+                    end_object(task, EndReason::Stale, at, Some(by))
+                }
+                Some(_) => end_object(task, EndReason::TakenOver, at, Some(by)),
+                None => tracing::warn!(
+                    session,
+                    at,
+                    "legacy holder write: holder clock unreadable, no end recorded"
+                ),
+            }
+        }
     }
     if let Some(a) = assignee {
         task.insert("assignee".into(), json!(a));
@@ -562,11 +586,12 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
         .as_deref()
         .and_then(|t| age_of_timestamp(t, now))
     {
-        // A future stamp reads as age zero for liveness, not as a negative
-        // age that stays under the stale bound forever (above this bound's
-        // worth of future skew it would strand the claim). The holder's
-        // next call repairs the stamp to the daemon clock ([`seen_at_due`]),
-        // after which this clamp ages normally and the claim can go stale.
+        // A future stamp (negative age) is clamped to zero for liveness, so it
+        // reads as Live. That would strand the claim if left unrepaired;
+        // [`seen_at_due`] treats a negative age as due so the holder's next call
+        // rewrites the stamp to the daemon clock, after which the stamp ages
+        // normally and can go stale. The effective bound is therefore
+        // STALE_AFTER_SECS from the repair point (not from the future stamp).
         Some(a) if a.max(0) <= STALE_AFTER_SECS => KernelClaimState::Live,
         _ => KernelClaimState::Stale,
     }
@@ -646,6 +671,11 @@ pub fn names_holder(claim: Option<&Claim>, row_holder: &str, named: Option<&str>
 
 /// The session holding the task: the claim object's holder, else the row's
 /// compatibility copy (a caller without a session reads no claim object).
+///
+/// A claim object is authoritative even when its holder id is empty: the empty
+/// id names no caller (`names_holder` requires a non-blank name) and
+/// `relation_of` reports the claim as `Unheld`, so a malformed claim never
+/// revives the row's possibly stale copy.
 pub fn claim_holder<'a>(claim: Option<&'a Claim>, row_holder: &'a str) -> &'a str {
     claim.map_or(row_holder, |c| c.holder.session_id.as_str())
 }
@@ -656,12 +686,24 @@ pub fn claim_holder<'a>(claim: Option<&'a Claim>, row_holder: &'a str) -> &'a st
 /// ways forward. A live claim protects its holder on every status (#678); an
 /// unclaimed non-in-progress row keeps main's behavior.
 ///
-/// The status→state forcing below (`in_progress` uses the claim's liveness;
-/// every other status forces `Stale`) is deliberately outside the kernel
-/// `may_change_status`, which takes the state as an input: the Lean parity
-/// surface covers the holder rule, not this mapping. The same note sits at the
-/// kernel function.
+/// The status→state mapping below (a row with a claim object uses the claim's
+/// liveness whatever its status; an unclaimed row uses main's rule:
+/// `in_progress` reads the task's last update, every other status reads
+/// `Stale`) is deliberately outside the kernel `may_change_status`, which
+/// takes the state as an input: the Lean parity surface covers the holder
+/// rule, not this mapping. This note is the single definition; the kernel
+/// function and `docs/vision/product-vision.md` refer here instead of
+/// restating it.
 pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -> Option<String> {
+    // A missing task row cannot prove it holds no claim, so it must not pass
+    // as an unheld one: an absent `metadata.task` would otherwise fail open
+    // (#746 P2-5). The caller always has a stored row; only a malformed read
+    // reaches this.
+    if !task.is_object() {
+        return Some(
+            "has no readable task row: refusing the status change until it reloads".to_string(),
+        );
+    }
     let read = read_claim(task);
     let in_progress = task.get("status").and_then(Value::as_str) == Some("in_progress");
     let state = match read.as_ref() {
@@ -670,7 +712,6 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         None => KernelClaimState::Stale,
     };
     let allowed = may_change_status(
-        is_session(caller_session),
         read.as_ref().is_some_and(|c| !c.legacy),
         relation_of(read.as_ref(), caller_session),
         state,
@@ -686,12 +727,15 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .map(|a| format!(", agent '{a}'"))
         .unwrap_or_default();
     // Only a claim object is checked, and [`state`] calls one live only by a
-    // readable `seen_at`, so this age is the one liveness used.
+    // readable `seen_at`, so this age is the one liveness used. Clamp: a
+    // future-dated stamp is negative in raw seconds but reads as age zero for
+    // liveness (state() clamps); the refusal must not print "last seen -60s ago".
     let seen = c
         .seen_at
         .as_deref()
         .and_then(|t| age_of_timestamp(t, now))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
     Some(format!(
         "is held by the current holder{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).",
         agent,
@@ -830,6 +874,16 @@ pub fn revive(claim: &mut Claim, at: &str) {
     claim.seen_at = Some(at.into());
 }
 
+/// The claim state with liveness withdrawn: a terminal or unreadable-status
+/// row reports no live claim, while the ended states stay as the claim set
+/// them.
+fn without_live(st: KernelClaimState) -> KernelClaimState {
+    match st {
+        KernelClaimState::Live => KernelClaimState::Stale,
+        other => other,
+    }
+}
+
 /// The `claim` field of the `task_claim` and `task_get` replies: always an
 /// object, so a caller never has to distinguish "no claim" from a missing
 /// field. A sessionless claim (an assignee only) shows `holder: null` beside
@@ -864,18 +918,15 @@ pub fn view_of(task: Option<&Value>, now: i64) -> Value {
             .and_then(Value::as_str)
             .and_then(Status::parse),
     });
-    let st = state(&c, updated_at_of(task, now), now);
+    // A done row is terminal and a row with no parseable status fails closed:
+    // neither may report a live claim. The claim state is still read for them
+    // -- it is a cheap pure function, and it carries the ended-by-holder vs
+    // ended-other distinction the view reports -- so only `Live` is remapped.
     let st = match status {
-        Some(Status::Done) => match st {
-            KernelClaimState::Live => KernelClaimState::Stale,
-            other => other,
-        },
-        Some(Status::Open) | Some(Status::InProgress) | Some(Status::Blocked) => st,
-        // Fail closed: missing/unparseable status must not report a live claim.
-        None => match st {
-            KernelClaimState::Live => KernelClaimState::Stale,
-            other => other,
-        },
+        Some(Status::Done) | None => without_live(state(&c, updated_at_of(task, now), now)),
+        Some(Status::Open) | Some(Status::InProgress) | Some(Status::Blocked) => {
+            state(&c, updated_at_of(task, now), now)
+        }
     };
     let mut view = claim_view(&c, st);
     if let Some(obj) = view.as_object_mut() {
@@ -1100,6 +1151,24 @@ mod tests {
         );
     }
 
+    /// F0362: touch() must not rewrite claimed_at.
+    #[test]
+    fn touch_does_not_rewrite_claimed_at() {
+        let mut task = serde_json::Map::new();
+        task.insert("status".into(), json!("in_progress"));
+        task.insert("updated_at".into(), json!(ts(10)));
+        let mut c = claim(10);
+        let claimed_at = ts(5000);
+        c.holder = holder("ses_A");
+        c.claimed_at = Some(claimed_at.clone());
+        c.seen_at = Some(ts(2000));
+        write_claim(&mut task, &c, Some("ses_A"));
+        assert!(touch(&mut task, "ses_A", NOW, "2026-11-24T11:00:00Z"));
+        let after = read_claim(&Value::Object(task)).expect("claim");
+        assert_eq!(after.claimed_at.as_deref(), Some(claimed_at.as_str()));
+        assert_eq!(after.seen_at.as_deref(), Some("2026-11-24T11:00:00Z"));
+    }
+
     #[test]
     fn seen_at_due_repairs_a_future_stamp_and_renews_an_aged_one() {
         assert!(
@@ -1114,6 +1183,73 @@ mod tests {
         let mut missing = claim(10);
         missing.seen_at = None;
         assert!(seen_at_due(&missing, NOW), "a missing seen_at renews");
+        assert_eq!(
+            state(&missing, Some(NOW - 10), NOW),
+            KernelClaimState::Stale,
+            "missing seen_at is stale via the liveness path (not just the boolean helper)"
+        );
+    }
+
+    /// F0362: a future-dated seen_at must not print a negative age.
+    #[test]
+    fn refuse_non_holder_clamps_a_future_seen_age() {
+        let mut task = serde_json::Map::new();
+        task.insert("status".into(), json!("in_progress"));
+        task.insert("updated_at".into(), json!(ts(10)));
+        let mut c = claim(-60);
+        c.holder = holder("A");
+        write_claim(&mut task, &c, Some("A"));
+        let msg = refuse_non_holder(&Value::Object(task), Some("B"), NOW)
+            .expect("other session must be refused");
+        assert!(msg.contains("last seen 0s ago"), "{msg}");
+        assert!(!msg.contains("last seen -"), "{msg}");
+    }
+
+    /// F0360: boundary and malformed-seen_at pins for seen_at_due.
+    #[test]
+    fn seen_at_due_boundary_and_malformed() {
+        assert!(
+            seen_at_due(&claim(SEEN_AT_REFRESH_SECS), NOW),
+            "age == SEEN_AT_REFRESH_SECS is due (exclusive upper bound)"
+        );
+        let mut bad = claim(10);
+        bad.seen_at = Some("not-a-timestamp".into());
+        assert!(seen_at_due(&bad, NOW), "malformed seen_at is due");
+    }
+
+    /// F0360: state() + touch() composition repairs a future-stamped claim.
+    #[test]
+    fn touch_repairs_future_stamp_and_keeps_state_live() {
+        let mut c = claim(-60);
+        c.holder = holder("A");
+        let mut task = serde_json::Map::new();
+        write_claim(&mut task, &c, Some("A"));
+        assert!(seen_at_due(&c, NOW));
+        assert_eq!(state(&c, None, NOW), KernelClaimState::Live);
+        let changed = touch(&mut task, "A", NOW, &ts(0));
+        assert!(changed, "future stamp should be repaired");
+        let repaired = read_claim(&Value::Object(task)).expect("claim");
+        assert_eq!(repaired.seen_at.as_deref(), Some(ts(0).as_str()));
+        assert!(!seen_at_due(&repaired, NOW));
+        assert_eq!(state(&repaired, None, NOW), KernelClaimState::Live);
+    }
+
+    /// A claim object is authoritative even when its holder id is empty: the
+    /// row's compatibility copy does not revive it. An empty holder id names
+    /// no caller (`names_holder` requires a non-blank name), so the relation
+    /// is `Unheld` rather than a holder invented from the row copy.
+    #[test]
+    fn an_empty_claim_holder_does_not_fall_back_to_the_row_copy() {
+        let mut c = claim(10);
+        c.holder.session_id = String::new();
+        assert_eq!(claim_holder(Some(&c), "row-session"), "");
+        assert!(!names_holder(Some(&c), "row-session", Some("row-session")));
+        assert_eq!(
+            relation_of(Some(&c), Some("row-session")),
+            KernelHolderRelation::Unheld
+        );
+        assert_eq!(claim_holder(None, "row-session"), "row-session");
+        assert!(names_holder(None, "row-session", Some("row-session")));
     }
 
     #[test]
@@ -1220,6 +1356,37 @@ mod tests {
         assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
         c.seen_at = None;
         assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
+    }
+
+    #[test]
+    fn a_missing_task_row_is_refused_not_read_as_unclaimed() {
+        // A malformed read (metadata.task absent) must not fail open: with a
+        // Null row the gate cannot see a claim, so it refuses instead.
+        assert!(
+            refuse_non_holder(&Value::Null, Some("B"), NOW).is_some(),
+            "an unreadable task row must be refused, not treated as unheld"
+        );
+        // A real unclaimed row keeps main's behavior.
+        let row = json!({"status": "in_progress"});
+        assert!(refuse_non_holder(&row, Some("B"), NOW).is_none());
+    }
+
+    #[test]
+    fn a_blocked_row_with_a_live_claim_still_protects_its_holder() {
+        // The claim's liveness governs every status, not only in_progress: a
+        // blocked row's live claim refuses another session (and would be let
+        // through if the mapping forced `Stale` for non-in-progress).
+        let mut task = Map::new();
+        task.insert("status".into(), json!("blocked"));
+        write_claim(&mut task, &claim(10), Some("A"));
+        let live = Value::Object(task);
+        assert!(refuse_non_holder(&live, Some("B"), NOW).is_some());
+        assert!(refuse_non_holder(&live, Some("A"), NOW).is_none());
+        // A stale claim on the same blocked row is free to another session.
+        let mut stale = Map::new();
+        stale.insert("status".into(), json!("blocked"));
+        write_claim(&mut stale, &claim(STALE_AFTER_SECS + 1), Some("A"));
+        assert!(refuse_non_holder(&Value::Object(stale), Some("B"), NOW).is_none());
     }
 
     #[test]
@@ -1440,6 +1607,40 @@ mod tests {
         assert_eq!(past, ["A", "B"], "{:?}", read.history);
         assert_eq!(read.history[1].ended.reason, EndReason::TakenOver);
         assert_eq!(read.history[1].ended.by, Some(holder("C")));
+    }
+
+    /// Neither an unparseable write stamp nor an unreadable holder clock may
+    /// be turned into a fabricated takeover: with no readable evidence, no
+    /// end is recorded, and the fields' holder still wins on read (#746 F0510).
+    #[test]
+    fn a_legacy_holder_write_without_a_readable_clock_invents_no_end() {
+        // Unparseable `at`: the end cannot be dated.
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), Some("me"));
+        let before = task.get("claim").cloned();
+        write_legacy_holder(&mut task, "C", None, None, None, "not a time");
+        assert_eq!(
+            task.get("claim").cloned(),
+            before,
+            "an undatable end must not be invented"
+        );
+        assert_eq!(task["session_id"], json!("C"), "the holder still moves");
+        let read = read_claim(&Value::Object(task)).unwrap();
+        assert_eq!(read.holder, holder("C"), "the fields' holder wins");
+
+        // Unreadable `seen_at`: live vs stale is unknown, so no reason is
+        // asserted (the old chain defaulted to TakenOver at now = 0).
+        let mut task = Map::new();
+        let mut c = claim(10);
+        c.seen_at = Some("not a time".into());
+        write_claim(&mut task, &c, Some("me"));
+        let before = task.get("claim").cloned();
+        write_legacy_holder(&mut task, "C", None, None, None, &ts(0));
+        assert_eq!(
+            task.get("claim").cloned(),
+            before,
+            "an unjudgeable holder must not be labelled"
+        );
     }
 
     /// A sessionless caller backfilling its own legacy claim does not end it.
@@ -1697,6 +1898,11 @@ mod tests {
         ),
         (
             "src/task/mod.rs",
+            r#"args.get("assignee")"#,
+            "tool arguments (task_list's assignee filter), not a task row",
+        ),
+        (
+            "src/task/mod.rs",
             r#"value.get("session_id")"#,
             "session file (active_session.json)",
         ),
@@ -1717,18 +1923,8 @@ mod tests {
         ),
         (
             "src/task/session_events.rs",
-            r#"v.get("session_id")"#,
-            "session event JSON (SessionEvent::from_json), not a task-row compatibility field",
-        ),
-        (
-            "src/task/session_events.rs",
             r#"obj.get("session_id")"#,
             "active_session.json read (session_evidenced_in_root), not a task-row compatibility field",
-        ),
-        (
-            "src/task/session_events.rs",
-            r#"query.get("session_id")"#,
-            "session_queries.json ledger row, not a task-row compatibility field",
         ),
         (
             "src/task/mod.rs",
@@ -1901,6 +2097,30 @@ mod tests {
             r#"claim::held_by(r, caller.session_id)"#,
         ] {
             assert!(found(code).is_empty(), "{code}");
+        }
+    }
+
+    /// Every allowance names a real access in its file, and no access is
+    /// allowed twice: an entry that matches nothing (or a duplicate) widens
+    /// the scan's exemption list silently.
+    #[test]
+    fn every_not_task_rows_allowance_matches_one_real_access() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut seen = std::collections::HashSet::new();
+        for (rel, allowed, why) in NOT_TASK_ROWS {
+            assert!(
+                seen.insert((*rel, *allowed)),
+                "duplicate allowance for {rel} {allowed} ({why})"
+            );
+            let code = production_code(&std::fs::read_to_string(root.join(rel)).unwrap());
+            let compact = code.split_whitespace().collect::<String>();
+            // The scan's access appends the closing paren; the source may go
+            // on with an argument list (insert("session_id".to_string(), ...)).
+            let needle = allowed.strip_suffix(')').unwrap_or(allowed);
+            assert!(
+                compact.contains(needle),
+                "allowance matches no access in {rel}: {allowed} ({why})"
+            );
         }
     }
 
@@ -2111,6 +2331,56 @@ mod tests {
     }
 
     #[test]
+    fn ended_since_tie_prefers_completion_then_the_later_history_entry() {
+        let read = |moves: &[(&str, &str, &str)]| {
+            let mut task = Map::new();
+            write_claim(&mut task, &claim(10), Some("me"));
+            task.insert(
+                "history".into(),
+                json!(moves
+                    .iter()
+                    .map(|(from, to, at)| json!({"from": from, "to": to, "at": at}))
+                    .collect::<Vec<_>>()),
+            );
+            read_claim(&Value::Object(task))
+                .unwrap()
+                .ended
+                .map(|e| (e.reason, e.at))
+        };
+        let stamp = ts(5);
+        // Release first, completion second: the completion wins the tie even
+        // though the release is earlier in history order.
+        assert_eq!(
+            read(&[
+                ("in_progress", "open", &stamp),
+                ("in_progress", "done", &stamp)
+            ]),
+            Some((EndReason::Completed, stamp.clone()))
+        );
+        // Completion first, release second: the completion still wins.
+        assert_eq!(
+            read(&[
+                ("in_progress", "done", &stamp),
+                ("in_progress", "open", &stamp)
+            ]),
+            Some((EndReason::Completed, stamp.clone()))
+        );
+        // Same reason twice at the same instant: the later history entry is
+        // the kept one (the two spellings make the choice visible).
+        let z_form = chrono::DateTime::from_timestamp(NOW - 5, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert_ne!(z_form, stamp, "the two spellings must differ");
+        assert_eq!(
+            read(&[
+                ("in_progress", "open", &stamp),
+                ("in_progress", "open", &z_form)
+            ]),
+            Some((EndReason::Released, z_form))
+        );
+    }
+
+    #[test]
     fn no_stored_end_never_records_an_unparseable_stamp() {
         let mut c = claim(10);
         assert_eq!(
@@ -2251,6 +2521,26 @@ mod tests {
         task.insert("status".into(), json!("done"));
         let v = view_of(Some(&Value::Object(task.clone())), NOW);
         assert_eq!(v["live"], false, "top-level done wins over nested: {v}");
+
+        // A done row still reports how the claim ended: the state read is not
+        // skipped, only Live is remapped.
+        let mut ended = claim(10);
+        ended.ended = Some(Ended {
+            reason: EndReason::Released,
+            at: ts(0),
+            by: None,
+            note: None,
+        });
+        let mut task = Map::new();
+        write_claim(&mut task, &ended, Some("me"));
+        task.insert("status".into(), json!("done"));
+        let v = view_of(Some(&Value::Object(task)), NOW);
+        assert_eq!(v["live"], false, "a done row never shows a live claim: {v}");
+        assert_eq!(
+            v["ended"]["reason"],
+            json!("released"),
+            "the ended state must survive the done remap: {v}"
+        );
     }
 
     #[test]

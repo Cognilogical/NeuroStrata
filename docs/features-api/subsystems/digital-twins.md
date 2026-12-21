@@ -15,8 +15,9 @@ A **digital twin** is a typed, versioned projection of an entity's state, define
 A **scenario** is a copy-on-write overlay on top of one or more twins:
 
 - `neurostrata_scenario` creates a named scenario from a base twin
-- `apply_action` stages a kinetic action against the scenario; the action's `TwinVarPrecondition` bounds are evaluated against the scenario's *projected* state, not the live twin
+- `apply_action` stages a kinetic action against the scenario; the action's `TwinVarPrecondition` bounds are evaluated against the scenario's _projected_ state, not the live twin
+- staging never touches a task or an action receipt: `stage_memory`, `stage_twin` and `apply_action` refuse a task or receipt row, its retirement, and a `TransitionTask`, and leave the overlay as it was; `commit` runs the same check over the whole overlay before any write; task changes are made with the task tools
 - `evaluate_sparql` runs read-only SPARQL ASK queries against the scenario's staged post-image
 - `diff` compares the scenario against its base twin or another scenario
 
-Scenarios are cheap because they share unchanged state with their base twin. When an action is applied, only the touched state vars are materialized in the scenario's private overlay. This makes counterfactual exploration safe: no scenario can corrupt the live twin until its actions are explicitly promoted via `neurostrata_action`.
+Scenarios are cheap because they share unchanged state with their base twin. When an action is applied, only the touched state vars are materialized in the scenario's private overlay. This makes counterfactual exploration safe: a scenario changes the live twin only when it is committed, or when its actions are applied with `neurostrata_action`.

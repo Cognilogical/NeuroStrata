@@ -81,21 +81,47 @@ function workingSetScope(projectDir, event) {
 // J-17: the cap is a BYTE budget (16 KiB), not a character count. A string
 // of astral code points is 4 bytes each, so a 16,384-character cap could emit
 // ~64 KiB. Count UTF-8 bytes per code point so the cut is both in budget and
-// never inside a surrogate pair.
+// never inside a surrogate pair. Reserve marker bytes so the final result stays
+// within the byte budget (F0222).
 const MAX_HOOK_TOOL_OUTPUT_BYTES = 16384
+const HOOK_TRUNCATION_MARKER = '\n[truncated by NeuroStrata hook]'
+// F0229: cut on grapheme clusters, not code points, so a ZWJ emoji or a
+// combining mark is never split across the boundary. Node >= 22 always has
+// Intl.Segmenter.
+const HOOK_GRAPHEMES = new Intl.Segmenter(undefined, {
+  granularity: 'grapheme'
+})
+
+function* hookGraphemes(text) {
+  for (const { segment } of HOOK_GRAPHEMES.segment(text)) yield segment
+}
 
 function truncateHookOutput(text) {
   if (typeof text !== 'string') return text
   if (Buffer.byteLength(text) <= MAX_HOOK_TOOL_OUTPUT_BYTES) return text
+  const markerBytes = Buffer.byteLength(HOOK_TRUNCATION_MARKER)
+  const budget = Math.max(0, MAX_HOOK_TOOL_OUTPUT_BYTES - markerBytes)
   let used = 0
   let out = ''
-  for (const char of text) {
+  for (const char of hookGraphemes(text)) {
     const size = Buffer.byteLength(char)
-    if (used + size > MAX_HOOK_TOOL_OUTPUT_BYTES) break
+    if (used + size > budget) break
     used += size
     out += char
   }
-  return out + '\n[truncated by NeuroStrata hook]'
+  const truncated = out + HOOK_TRUNCATION_MARKER
+  // Defensive: if marker alone exceeded budget, hard-cap by bytes on a code-point boundary.
+  if (Buffer.byteLength(truncated) <= MAX_HOOK_TOOL_OUTPUT_BYTES)
+    return truncated
+  let used2 = 0
+  let out2 = ''
+  for (const char of hookGraphemes(truncated)) {
+    const size = Buffer.byteLength(char)
+    if (used2 + size > MAX_HOOK_TOOL_OUTPUT_BYTES) break
+    used2 += size
+    out2 += char
+  }
+  return out2
 }
 
 function canonicalEventId(name, nativeId) {
