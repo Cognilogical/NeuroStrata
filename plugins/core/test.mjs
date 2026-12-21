@@ -3300,6 +3300,53 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('marks a session recovered only when a wildcard give-back succeeds', async () => {
+    __giveBackTest.failed().clear()
+    __giveBackTest.resetOverflow()
+    let up = false
+    const { server, calls } = await scriptedDaemon((args) =>
+      up ? { files: (args.files ?? []).map((path) => ({ path })) } : null
+    )
+    const session = { session_id: 's-ordinary' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: session.session_id
+      })
+      const lost = calls[0].request_id
+      assert.ok(lost)
+      assert.deepEqual(__giveBackTest.failed().get(key), [lost])
+      up = true
+      await prefetchMemoriesForFiles('pref-ns', ['src/b.ts'], {
+        sessionId: session.session_id
+      })
+      assert.ok(
+        [calls.at(-1).forget_request].flat().includes(lost),
+        'the ordinary failed give-back is retried'
+      )
+      assert.equal(
+        __giveBackTest.recovered().has(key),
+        false,
+        'an ordinary retry does not mark the session as wildcard-recovered'
+      )
+      __giveBackTest.noteOverflow()
+      await prefetchMemoriesForFiles('pref-ns', ['src/c.ts'], {
+        sessionId: session.session_id
+      })
+      assert.deepEqual(
+        calls.at(-1).forget_request,
+        ['*'],
+        'an overflow still sends the wildcard to a session recovered only by an ordinary retry'
+      )
+      assert.equal(__giveBackTest.recovered().has(key), true)
+    } finally {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetOverflow()
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('sends a wildcard give-back after a failed give-back queue overflow', async () => {
     const ledger = new Map()
     const session = { session_id: 's-overflow' }

@@ -9309,7 +9309,7 @@ export async function prefetchMemoriesForFiles(
     )
     if (retry.length > 0) {
       failedGiveBacks.delete(retryKey)
-      rememberGiveBackRecovered(retryKey)
+      if (retry.includes(FORGET_ALL_MARKER)) rememberGiveBackRecovered(retryKey)
     }
     if (settled.length > 0) settledPending.delete(retryKey)
     // Adopt the daemon's epoch: the next touch compares against it, not
