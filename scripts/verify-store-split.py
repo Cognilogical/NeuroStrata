@@ -65,6 +65,10 @@ def _is_ident_continue(ch: str) -> bool:
     return ch == "_" or ch.isalnum()
 
 
+def _normalize_doc(text: str) -> str:
+    return " ".join(text.split())
+
+
 def _match_raw_string(src: str, i: int) -> int | None:
     """Return the end index of a raw string literal starting at *i*, if any."""
     n = len(src)
@@ -95,7 +99,7 @@ def _match_raw_string(src: str, i: int) -> int | None:
             if count == hashes:
                 return k
         j += 1
-    return n
+    raise VerifierError("unclosed raw string literal")
 
 
 def _match_char_literal(src: str, i: int) -> int | None:
@@ -105,11 +109,20 @@ def _match_char_literal(src: str, i: int) -> int | None:
         return None
     if src[i + 1] == "\\":
         j = i + 2
-        if j < n and src[j] == "u" and j + 1 < n and src[j + 1] == "{":
+        if j >= n:
+            return None
+        esc = src[j]
+        if esc == "u" and j + 1 < n and src[j + 1] == "{":
             close = src.find("}", j + 2)
             if close == -1:
                 return None
             j = close + 1
+        elif esc == "x":
+            if j + 2 >= n:
+                return None
+            if not all(c in "0123456789abcdefABCDEF" for c in (src[j + 1], src[j + 2])):
+                return None
+            j += 3
         else:
             j += 1
         if j < n and src[j] == "'":
@@ -118,6 +131,51 @@ def _match_char_literal(src: str, i: int) -> int | None:
     if i + 2 < n and src[i + 2] == "'":
         return i + 3
     return None
+
+
+def _scan_number(src: str, i: int) -> int:
+    n = len(src)
+    j = i
+    if j + 1 < n and src[j] == "0" and src[j + 1] in "xXoObB":
+        j += 2
+        while j < n and (src[j].isalnum() or src[j] == "_"):
+            j += 1
+        return j
+    while j < n and (src[j].isdigit() or src[j] == "_"):
+        j += 1
+    if j + 1 < n and src[j] == "." and src[j + 1].isdigit():
+        j += 1
+        while j < n and (src[j].isdigit() or src[j] == "_"):
+            j += 1
+    if j < n and src[j] in "eE":
+        k = j + 1
+        if k < n and src[k] in "+-":
+            k += 1
+        if k < n and src[k].isdigit():
+            j = k + 1
+            while j < n and (src[j].isdigit() or src[j] == "_"):
+                j += 1
+    while j < n and _is_ident_continue(src[j]):
+        j += 1
+    return j
+
+
+def _scan_quoted(src: str, start: int, quote: int, line: int) -> int:
+    n = len(src)
+    j = quote + 1
+    closed = False
+    while j < n:
+        if src[j] == "\\":
+            j += 2
+        elif src[j] == '"':
+            j += 1
+            closed = True
+            break
+        else:
+            j += 1
+    if not closed:
+        raise VerifierError(f"unclosed string literal at line {line}")
+    return j
 
 
 def tokenize(src: str) -> list[Token]:
@@ -139,9 +197,10 @@ def tokenize(src: str) -> list[Token]:
             while j < n and src[j] != "\n":
                 j += 1
             text = src[i:j]
-            is_doc = (src.startswith("///", i) and not src.startswith("////", i)) or src.startswith("//!", i)
-            if is_doc:
-                tokens.append(Token(text, line, "doc"))
+            if src.startswith("//!", i):
+                tokens.append(Token(_normalize_doc(text), line, "doc_inner"))
+            elif src.startswith("///", i) and not src.startswith("////", i):
+                tokens.append(Token(_normalize_doc(text), line, "doc"))
             line += text.count("\n")
             i = j
             continue
@@ -157,10 +216,13 @@ def tokenize(src: str) -> list[Token]:
                     j += 2
                 else:
                     j += 1
+            if depth > 0:
+                raise VerifierError(f"unclosed block comment at line {line}")
             text = src[i:j]
-            is_doc = (src.startswith("/**", i) and text != "/**/") or src.startswith("/*!", i)
-            if is_doc:
-                tokens.append(Token(text, line, "doc"))
+            if src.startswith("/*!", i):
+                tokens.append(Token(_normalize_doc(text), line, "doc_inner"))
+            elif src.startswith("/**", i) and text != "/**/":
+                tokens.append(Token(_normalize_doc(text), line, "doc"))
             line += text.count("\n")
             i = j
             continue
@@ -172,16 +234,22 @@ def tokenize(src: str) -> list[Token]:
                 line += text.count("\n")
                 i = raw_end
                 continue
+        if ch == "r" and i + 2 < n and src[i + 1] == "#" and _is_ident_start(src[i + 2]):
+            j = i + 3
+            while j < n and _is_ident_continue(src[j]):
+                j += 1
+            tokens.append(Token(src[i:j], line, "ident"))
+            i = j
+            continue
+        if ch in "bc" and i + 1 < n and src[i + 1] == '"':
+            j = _scan_quoted(src, i, i + 1, line)
+            text = src[i:j]
+            tokens.append(Token(text, line, "string"))
+            line += text.count("\n")
+            i = j
+            continue
         if ch == '"':
-            j = i + 1
-            while j < n:
-                if src[j] == "\\":
-                    j += 2
-                elif src[j] == '"':
-                    j += 1
-                    break
-                else:
-                    j += 1
+            j = _scan_quoted(src, i, i, line)
             text = src[i:j]
             tokens.append(Token(text, line, "string"))
             line += text.count("\n")
@@ -206,9 +274,7 @@ def tokenize(src: str) -> list[Token]:
             i = j
             continue
         if ch.isdigit():
-            j = i + 1
-            while j < n and (_is_ident_continue(src[j]) or src[j] == "."):
-                j += 1
+            j = _scan_number(src, i)
             tokens.append(Token(src[i:j], line, "number"))
             i = j
             continue
@@ -248,8 +314,17 @@ def match_delim(tokens: list[Token], idx: int) -> int:
     raise VerifierError(f"unclosed delimiter {opening!r} at line {tokens[idx].line}")
 
 
-def hash_tokens(tokens: list[Token], name_idx: int | None) -> str:
-    parts = [tok.text for idx, tok in enumerate(tokens) if idx != name_idx]
+def hash_tokens(
+    tokens: list[Token],
+    exclude_indices: set[int] | None = None,
+    context: tuple[Token, ...] = (),
+) -> str:
+    excluded = exclude_indices or set()
+    parts = [tok.text for tok in context]
+    for idx, tok in enumerate(tokens):
+        if idx in excluded:
+            continue
+        parts.append(tok.text)
     payload = "\x00".join(parts).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
@@ -265,11 +340,52 @@ def _skip_unknown(tokens: list[Token], i: int, end: int) -> int:
             i = match_delim(tokens, i)
         elif text == "{":
             return match_delim(tokens, i)
+        elif text in ("}", ")", "]"):
+            raise VerifierError(f"unbalanced delimiter {text!r} at line {tokens[i].line}")
         elif text == ";":
             return i + 1
         else:
             i += 1
     return end
+
+
+def _macro_call_discriminator(item_tokens: list[Token]) -> str:
+    delim_idx = None
+    for idx, tok in enumerate(item_tokens):
+        if tok.text == "!" and idx + 1 < len(item_tokens) and item_tokens[idx + 1].text in ("{", "(", "["):
+            delim_idx = idx + 1
+            break
+    names: list[str] = []
+    if delim_idx is not None:
+        close = match_delim(item_tokens, delim_idx)
+        i = delim_idx + 1
+        end = close - 1
+        while i < end:
+            tok = item_tokens[i]
+            if tok.kind == "ident" and tok.text in (
+                "static",
+                "const",
+                "fn",
+                "struct",
+                "enum",
+                "type",
+                "union",
+                "trait",
+            ):
+                j = i + 1
+                if tok.text == "static" and j < end and item_tokens[j].text == "mut":
+                    j += 1
+                if tok.text == "const" and j < end and item_tokens[j].text in ("fn", "unsafe", "extern", "async"):
+                    i += 1
+                    continue
+                if j < end and item_tokens[j].kind == "ident":
+                    names.append(item_tokens[j].text)
+                    i = j + 1
+                    continue
+            i += 1
+    if names:
+        return ",".join(names)
+    return "h" + hash_tokens(item_tokens)[:12]
 
 
 def _try_macro_call(tokens: list[Token], i: int, end: int):
@@ -300,8 +416,8 @@ def _try_macro_call(tokens: list[Token], i: int, end: int):
     return start, "".join(path_parts), end_idx
 
 
-def _extract_impl_methods(tokens: list[Token], start: int, end: int) -> list[str]:
-    methods: list[str] = []
+def _extract_impl_methods(tokens: list[Token], start: int, end: int) -> list[tuple[str, int]]:
+    methods: list[tuple[str, int]] = []
     i = start
     while i < end:
         while i < end:
@@ -349,16 +465,26 @@ def _extract_impl_methods(tokens: list[Token], start: int, end: int) -> list[str
         if tokens[i].text == "fn":
             i += 1
             if i < end and tokens[i].kind == "ident":
-                methods.append(tokens[i].text)
+                methods.append((tokens[i].text, i))
                 i += 1
+            angle_depth = 0
             while i < end:
                 text = tokens[i].text
                 if text in ("(", "["):
                     i = match_delim(tokens, i)
+                elif text == "<":
+                    angle_depth += 1
+                    i += 1
+                elif text == ">" and angle_depth > 0:
+                    angle_depth -= 1
+                    i += 1
                 elif text == "{":
-                    i = match_delim(tokens, i)
-                    break
-                elif text == ";":
+                    if angle_depth > 0:
+                        i = match_delim(tokens, i)
+                    else:
+                        i = match_delim(tokens, i)
+                        break
+                elif text == ";" and angle_depth == 0:
                     i += 1
                     break
                 else:
@@ -382,6 +508,7 @@ def _parse_items(
     file_rel: str,
     items: list[dict],
     seen: dict[str, tuple[str, int]],
+    context: tuple[Token, ...],
 ) -> None:
     module_prefix = "::".join(module)
     i = start
@@ -390,9 +517,29 @@ def _parse_items(
         kind: str,
         key_tail: str,
         item_tokens: list[Token],
-        name_idx: int | None,
+        name_idx: int | None = None,
+        exclude_indices: set[int] | None = None,
     ) -> None:
+        if exclude_indices is None:
+            exclude = {name_idx} if name_idx is not None else set()
+        else:
+            exclude = set(exclude_indices)
         key = f"{kind}:{module_prefix}::{key_tail}" if module_prefix else f"{kind}:{key_tail}"
+        digest = hash_tokens(item_tokens, exclude, context)
+        if kind == "macro_call":
+            items.append(
+                {
+                    "kind": kind,
+                    "key": key,
+                    "file": file_rel,
+                    "line": item_tokens[0].line,
+                    "hash": digest,
+                    "tokens": len(item_tokens),
+                    "_base_key": key,
+                    "_disc": _macro_call_discriminator(item_tokens),
+                }
+            )
+            return
         if key in seen:
             prev_file, prev_line = seen[key]
             raise VerifierError(
@@ -405,36 +552,65 @@ def _parse_items(
                 "key": key,
                 "file": file_rel,
                 "line": item_tokens[0].line,
-                "hash": hash_tokens(item_tokens, name_idx),
+                "hash": digest,
                 "tokens": len(item_tokens),
             }
         )
 
+    def record_inner(kind: str, inner_tokens: list[Token]) -> None:
+        own = hash_tokens(inner_tokens)
+        base_tail = ("a" if kind == "inner_attr" else "d") + own[:12]
+        tail = base_tail
+        suffix = 2
+        while True:
+            key = f"{kind}:{module_prefix}::{tail}" if module_prefix else f"{kind}:{tail}"
+            if key not in seen:
+                break
+            tail = f"{base_tail}#{suffix}"
+            suffix += 1
+        record(kind, tail, inner_tokens)
+
     while i < end:
+        if tokens[i].kind == "doc_inner":
+            tok = tokens[i]
+            i += 1
+            record_inner("inner_doc", [tok])
+            continue
+        if (
+            tokens[i].text == "#"
+            and i + 2 < end
+            and tokens[i + 1].text == "!"
+            and tokens[i + 2].text == "["
+        ):
+            close = match_delim(tokens, i + 2)
+            inner_tokens = tokens[i:close]
+            i = close
+            record_inner("inner_attr", inner_tokens)
+            continue
+        if tokens[i].text in ("}", ")", "]"):
+            raise VerifierError(f"unbalanced delimiter {tokens[i].text!r} at {file_rel}:{tokens[i].line}")
+
         prefix: list[Token] = []
         while i < end:
             if tokens[i].kind == "doc":
                 prefix.append(tokens[i])
                 i += 1
                 continue
-            if tokens[i].text == "#":
-                if i + 1 < end and tokens[i + 1].text == "[":
-                    close = match_delim(tokens, i + 1)
-                    prefix.extend(tokens[i:close])
-                    i = close
-                    continue
-                if (
-                    i + 2 < end
-                    and tokens[i + 1].text == "!"
-                    and tokens[i + 2].text == "["
-                ):
-                    close = match_delim(tokens, i + 2)
-                    prefix.extend(tokens[i:close])
-                    i = close
-                    continue
+            if tokens[i].text == "#" and i + 1 < end and tokens[i + 1].text == "[":
+                close = match_delim(tokens, i + 1)
+                prefix.extend(tokens[i:close])
+                i = close
+                continue
             break
         if i >= end:
             break
+        if tokens[i].kind == "doc_inner" or (
+            tokens[i].text == "#"
+            and i + 2 < end
+            and tokens[i + 1].text == "!"
+            and tokens[i + 2].text == "["
+        ):
+            continue
         if tokens[i].text == ";":
             i += 1
             continue
@@ -508,7 +684,7 @@ def _parse_items(
             record("fn", name, item_tokens, name_idx)
             continue
 
-        if kw in ("struct", "enum"):
+        if kw in ("struct", "enum", "union", "trait"):
             item_tokens = list(prefix) + list(head)
             item_tokens.append(tokens[i])
             i += 1
@@ -537,6 +713,32 @@ def _parse_items(
                     item_tokens.append(tokens[i])
                     i += 1
             record(kw, name, item_tokens, name_idx)
+            continue
+
+        if kw == "type":
+            item_tokens = list(prefix) + list(head)
+            item_tokens.append(tokens[i])
+            i += 1
+            if i >= end or tokens[i].kind != "ident":
+                raise VerifierError(f"malformed type declaration at {file_rel}:{item_tokens[-1].line}")
+            name_idx = len(item_tokens)
+            name = tokens[i].text
+            item_tokens.append(tokens[i])
+            i += 1
+            while i < end:
+                text = tokens[i].text
+                if text in ("(", "[", "{"):
+                    close = match_delim(tokens, i)
+                    _append_tokens(item_tokens, tokens, i, close)
+                    i = close
+                elif text == ";":
+                    item_tokens.append(tokens[i])
+                    i += 1
+                    break
+                else:
+                    item_tokens.append(tokens[i])
+                    i += 1
+            record("type", name, item_tokens, name_idx)
             continue
 
         if kw in ("const", "static"):
@@ -587,7 +789,17 @@ def _parse_items(
                 close = match_delim(tokens, i)
                 body_start = i + 1
                 body_end = close - 1
-                _parse_items(tokens, body_start, body_end, module + [name], file_rel, items, seen)
+                child_context = context + tuple(prefix) + tuple(head)
+                _parse_items(
+                    tokens,
+                    body_start,
+                    body_end,
+                    module + [name],
+                    file_rel,
+                    items,
+                    seen,
+                    child_context,
+                )
                 i = close
                 continue
             raise VerifierError(f"malformed mod declaration at {file_rel}:{item_tokens[-1].line}")
@@ -622,6 +834,7 @@ def _parse_items(
             item_tokens.append(tokens[i])
             i += 1
             header: list[Token] = []
+            angle_depth = 0
             body_start = None
             body_close = None
             while i < end:
@@ -630,11 +843,24 @@ def _parse_items(
                     close = match_delim(tokens, i)
                     header.extend(tokens[i:close])
                     i = close
+                elif text == "<":
+                    angle_depth += 1
+                    header.append(tokens[i])
+                    i += 1
+                elif text == ">" and angle_depth > 0:
+                    angle_depth -= 1
+                    header.append(tokens[i])
+                    i += 1
                 elif text == "{":
-                    body_start = i
-                    body_close = match_delim(tokens, i)
-                    i = body_close
-                    break
+                    if angle_depth > 0:
+                        close = match_delim(tokens, i)
+                        header.extend(tokens[i:close])
+                        i = close
+                    else:
+                        body_start = i
+                        body_close = match_delim(tokens, i)
+                        i = body_close
+                        break
                 elif text == ";":
                     i += 1
                     break
@@ -644,11 +870,16 @@ def _parse_items(
             if body_start is None or body_close is None:
                 continue
             header_text = " ".join(tok.text for tok in header).strip()
-            methods = _extract_impl_methods(tokens, body_start + 1, body_close - 1)
+            head_text = " ".join(tok.text for tok in head).strip()
+            method_entries = _extract_impl_methods(tokens, body_start + 1, body_close - 1)
+            methods = [name for name, _ in method_entries]
+            offset = len(item_tokens) + len(header)
+            exclude = {offset + (idx - body_start) for _, idx in method_entries}
             item_tokens.extend(header)
             _append_tokens(item_tokens, tokens, body_start, body_close)
-            tail = f"{header_text}::{','.join(methods)}"
-            record("impl", tail, item_tokens, None)
+            tail_head = f"{head_text} {header_text}".strip() if head_text else header_text
+            tail = f"{tail_head}::{','.join(methods)}"
+            record("impl", tail, item_tokens, None, exclude)
             continue
 
         macro = _try_macro_call(tokens, i, end)
@@ -656,7 +887,7 @@ def _parse_items(
             start_idx, path_text, end_idx = macro
             item_tokens = list(prefix) + list(head)
             _append_tokens(item_tokens, tokens, start_idx, end_idx)
-            record("macro_call", path_text + "!", item_tokens, None)
+            record("macro_call", path_text + "!", item_tokens)
             i = end_idx
             continue
 
@@ -678,16 +909,49 @@ def module_path_for_file(root: Path, path: Path) -> list[str]:
     return parts
 
 
+def _finalize_macro_calls(items: list[dict], seen: dict[str, tuple[str, int]]) -> None:
+    groups: dict[str, list[dict]] = {}
+    for item in items:
+        if item.get("kind") == "macro_call":
+            groups.setdefault(item["_base_key"], []).append(item)
+    for base_key, group in groups.items():
+        disc_totals: dict[str, int] = {}
+        for item in group:
+            disc = item["_disc"]
+            disc_totals[disc] = disc_totals.get(disc, 0) + 1
+        disc_seen: dict[str, int] = {}
+        for item in group:
+            disc = item["_disc"]
+            if disc_totals[disc] > 1:
+                n = disc_seen.get(disc, 0) + 1
+                disc_seen[disc] = n
+                final_disc = f"{disc}#{n}"
+            else:
+                final_disc = disc
+            final_key = base_key if len(group) == 1 else f"{base_key}::{final_disc}"
+            if final_key in seen:
+                prev_file, prev_line = seen[final_key]
+                raise VerifierError(
+                    f"duplicate item key: {final_key} (first at {prev_file}:{prev_line}, again at {item['file']}:{item['line']})"
+                )
+            seen[final_key] = (item["file"], item["line"])
+            item["key"] = final_key
+    for item in items:
+        if item.get("kind") == "macro_call":
+            item.pop("_base_key", None)
+            item.pop("_disc", None)
+
+
 def scan_root(root_arg: str) -> list[dict]:
     root = Path(root_arg)
     if not root.exists():
         raise VerifierError(f"missing root directory: {root}")
     if not root.is_dir():
         raise VerifierError(f"root is not a directory: {root}")
-    files: list[Path] = []
     main_file = root / "src" / "store" / "ladybug.rs"
-    if main_file.is_file():
-        files.append(main_file)
+    if not main_file.is_file():
+        raise VerifierError(f"missing target file: {main_file}")
+    files: list[Path] = [main_file]
     child_dir = root / "src" / "store" / "ladybug"
     if child_dir.is_dir():
         files.extend(sorted(p for p in child_dir.rglob("*.rs") if p.is_file()))
@@ -697,12 +961,17 @@ def scan_root(root_arg: str) -> list[dict]:
     for path in files:
         try:
             text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise VerifierError(f"cannot decode {path} as UTF-8: {exc}") from exc
         except OSError as exc:
             raise VerifierError(f"cannot read {path}: {exc}") from exc
         tokens = tokenize(text)
         rel = path.relative_to(root).as_posix()
         module = module_path_for_file(root, path)
-        _parse_items(tokens, 0, len(tokens), module, rel, items, seen)
+        _parse_items(tokens, 0, len(tokens), module, rel, items, seen, ())
+    _finalize_macro_calls(items, seen)
+    if not items:
+        raise VerifierError(f"empty inventory: no items found in {main_file}")
     items.sort(key=lambda item: (item["file"], item["line"], item["key"]))
     return items
 
@@ -760,6 +1029,8 @@ def load_base_manifest(path_arg: str) -> list[dict]:
             raise VerifierError(f"duplicate key in base manifest: {item['key']}")
         seen.add(item["key"])
         items.append(item)
+    if not items:
+        raise VerifierError("empty base manifest: items must not be empty")
     return items
 
 
@@ -794,13 +1065,9 @@ def verify_tree(base_items: list[dict], root_arg: str, renames: dict[str, str]) 
     current_by_key = {item["key"]: item for item in current_items}
     base_by_key = {item["key"]: item for item in base_items}
     failures: list[str] = []
-
-    for old in sorted(renames):
-        if old not in base_by_key:
-            failures.append(f"missing: move-map source not in base manifest: {old}")
-
     remaining = dict(current_by_key)
     claimed: set[str] = set()
+    used_renames: set[str] = set()
     unmatched_base: list[dict] = []
 
     for base_key in sorted(base_by_key):
@@ -819,6 +1086,7 @@ def verify_tree(base_items: list[dict], root_arg: str, renames: dict[str, str]) 
     for base_item in unmatched_base:
         base_key = base_item["key"]
         if base_key in renames:
+            used_renames.add(base_key)
             target = renames[base_key]
             if target not in current_by_key:
                 failures.append(f"missing: {base_key} (move-map target {target} not found)")
@@ -848,9 +1116,34 @@ def verify_tree(base_items: list[dict], root_arg: str, renames: dict[str, str]) 
                 f"duplicate: ambiguous relocation for {base_key}: {', '.join(sorted(candidates))}"
             )
         else:
+            if base_item["kind"] == "macro_call":
+                fallback = [
+                    key
+                    for key, item in remaining.items()
+                    if item["kind"] == "macro_call" and item["hash"] == base_item["hash"]
+                ]
+                if len(fallback) == 1:
+                    chosen = fallback[0]
+                    remaining.pop(chosen)
+                    claimed.add(chosen)
+                    continue
+                if len(fallback) > 1:
+                    failures.append(
+                        f"duplicate: ambiguous relocation for {base_key}: {', '.join(sorted(fallback))}"
+                    )
+                    continue
             failures.append(
                 f"missing: {base_key} ({base_item['file']}:{base_item['line']})"
             )
+
+    for old in sorted(renames):
+        if old not in base_by_key:
+            failures.append(f"missing: move-map source not in base manifest: {old}")
+        elif old not in used_renames:
+            if old in current_by_key:
+                failures.append(f"stale move-map entry: {old} (source key still present in current tree)")
+            else:
+                failures.append(f"unused move-map entry: {old}")
 
     for key in sorted(remaining):
         item = remaining[key]

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Fixture tests for scripts/verify-store-split.py (TDD red-first)."""
-import hashlib
 import json
 import subprocess
 import sys
@@ -9,6 +8,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("verify-store-split.py")
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def write(root: Path, rel: str, text: str) -> None:
@@ -93,7 +93,7 @@ tokio::task_local! { static T: i32; }
         expected = {
             "struct:store::ladybug::Thing",
             "impl:store::ladybug::Thing::one,two",
-            "mod:store::ladybug::tests::works",
+            "fn:store::ladybug::tests::works",
             "fn:store::ladybug::helper",
             "const:store::ladybug::N",
             "static:store::ladybug::S",
@@ -101,9 +101,6 @@ tokio::task_local! { static T: i32; }
             "macro_rules:store::ladybug::sample_macro",
             "macro_call:store::ladybug::tokio::task_local!",
         }
-        # Module test items use full module path and function kind.
-        expected.discard("mod:store::ladybug::tests::works")
-        expected.add("fn:store::ladybug::tests::works")
         self.assertEqual(found, expected)
         for item in doc["items"]:
             self.assertEqual(
@@ -260,6 +257,374 @@ fn second<'a>(x: &'a str) -> &'a str { x }
         result = verify(base, self.root, "--move-map", str(move_map))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing", (result.stdout + result.stderr).lower())
+
+    def test_inventory_disambiguates_repeated_macro_calls_and_relocates(self) -> None:
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            """tokio::task_local! {
+    static FIRST: i32;
+}
+tokio::task_local! {
+    static SECOND: i32;
+}
+""",
+        )
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        self.assertEqual(
+            keys(base),
+            {
+                "macro_call:store::ladybug::tokio::task_local!::FIRST",
+                "macro_call:store::ladybug::tokio::task_local!::SECOND",
+            },
+        )
+        source = (self.root / "src/store/ladybug.rs").read_text()
+        start = source.index("tokio::task_local!", source.index("FIRST"))
+        moved = source[start:]
+        write(self.root, "src/store/ladybug.rs", source[:start])
+        write(self.root, "src/store/ladybug/helpers.rs", moved)
+        result = verify(base, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_inventory_succeeds_on_real_baseline_file(self) -> None:
+        out = self.root / "baseline.json"
+        result = inventory(REPO_ROOT, out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        doc = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(doc["schema_version"], 1)
+        items = doc["items"]
+        item_keys = [item["key"] for item in items]
+        self.assertEqual(len(item_keys), len(set(item_keys)))
+        self.assertGreaterEqual(len(items), 1600)
+        found = set(item_keys)
+        for expected in (
+            "trait:store::ladybug::RowResult",
+            "trait:store::ladybug::HygieneView",
+            "type:store::ladybug::HolderSlot",
+            "macro_call:store::ladybug::tokio::task_local!::SEARCH_PAUSE,TURN_WAIT",
+            "macro_call:store::ladybug::tokio::task_local!::STORE_CALLER",
+            "macro_call:store::ladybug::thread_local!::LAST_RECOVERY_ARM",
+            "macro_call:store::ladybug::thread_local!::LEXICAL_PUBLISH_AFTER_HYDRATION",
+        ):
+            self.assertIn(expected, found)
+        result = verify(out, REPO_ROOT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_inline_module_metadata_changes_are_detected(self) -> None:
+        base_source = """/// Module docs.
+#[cfg(test)]
+pub(crate) mod tests {
+    fn works() { 1 }
+}
+"""
+        write(self.root, "src/store/ladybug.rs", base_source)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        self.assertEqual(keys(base), {"fn:store::ladybug::tests::works"})
+        variants = [
+            base_source.replace("#[cfg(test)]\n", ""),
+            base_source.replace("pub(crate) mod tests", "mod tests"),
+            base_source.replace("/// Module docs.", "/// Changed module docs."),
+        ]
+        for variant in variants:
+            write(self.root, "src/store/ladybug.rs", variant)
+            result = verify(base, self.root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("changed", (result.stdout + result.stderr).lower())
+        write(self.root, "src/store/ladybug.rs", "fn works() { 1 }\n")
+        result = verify(base, self.root)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_inventory_captures_traits_and_type_aliases(self) -> None:
+        source = """pub trait RowResult {
+    fn row_result(self);
+}
+trait HygieneView {
+    fn is_known(&self, id: &str) -> bool;
+}
+type HolderSlot = Arc<TurnSlot>;
+pub(crate) type Alias<T> = Vec<T>;
+"""
+        write(self.root, "src/store/ladybug.rs", source)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        self.assertEqual(
+            keys(base),
+            {
+                "trait:store::ladybug::RowResult",
+                "trait:store::ladybug::HygieneView",
+                "type:store::ladybug::HolderSlot",
+                "type:store::ladybug::Alias",
+            },
+        )
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            source.replace("Arc<TurnSlot>", "Arc<OtherSlot>"),
+        )
+        result = verify(base, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed", (result.stdout + result.stderr).lower())
+
+    def test_missing_target_and_empty_manifest_are_rejected(self) -> None:
+        out = self.root / "out.json"
+        result = inventory(self.root, out)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(out.exists())
+        write(self.root, "src/store/ladybug/turn.rs", "fn wait() {}\n")
+        result = inventory(self.root, out)
+        self.assertNotEqual(result.returncode, 0)
+        (self.root / "src/store/ladybug/turn.rs").unlink()
+        write(self.root, "src/store/ladybug.rs", "// only a comment\n")
+        result = inventory(self.root, out)
+        self.assertNotEqual(result.returncode, 0)
+        write(self.root, "src/store/ladybug.rs", "fn a() {}\n")
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        empty = self.root / "empty.json"
+        empty.write_text(
+            json.dumps({"schema_version": 1, "items": []}), encoding="utf-8"
+        )
+        result = verify(empty, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        (self.root / "src/store/ladybug.rs").unlink()
+        result = verify(base, self.root)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_inner_attributes_and_module_docs_are_tracked_separately(self) -> None:
+        attr_source = "#![allow(dead_code)]\nuse std::fmt;\nfn a() {}\n"
+        write(self.root, "src/store/ladybug.rs", attr_source)
+        attr_manifest = self.root / "attr.json"
+        self.assertEqual(inventory(self.root, attr_manifest).returncode, 0)
+        attr_keys = keys(attr_manifest)
+        self.assertIn("fn:store::ladybug::a", attr_keys)
+        inner_attr_keys = [k for k in attr_keys if k.startswith("inner_attr:")]
+        self.assertEqual(len(inner_attr_keys), 1)
+        attr_doc = json.loads(attr_manifest.read_text())
+        fn_hash_attr = next(
+            item["hash"] for item in attr_doc["items"] if item["key"] == "fn:store::ladybug::a"
+        )
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            attr_source.replace("#![allow(dead_code)]\n", ""),
+        )
+        result = verify(attr_manifest, self.root)
+        self.assertNotEqual(result.returncode, 0)
+
+        doc_source = "//! Module docs.\nfn a() {}\n"
+        write(self.root, "src/store/ladybug.rs", doc_source)
+        doc_manifest = self.root / "doc.json"
+        self.assertEqual(inventory(self.root, doc_manifest).returncode, 0)
+        doc_keys = keys(doc_manifest)
+        self.assertIn("fn:store::ladybug::a", doc_keys)
+        self.assertTrue(any(k.startswith("inner_doc:") for k in doc_keys))
+        doc_doc = json.loads(doc_manifest.read_text())
+        fn_hash_doc = next(
+            item["hash"] for item in doc_doc["items"] if item["key"] == "fn:store::ladybug::a"
+        )
+        self.assertEqual(fn_hash_attr, fn_hash_doc)
+
+        write(self.root, "src/store/ladybug.rs", "fn a() {}\n")
+        plain = self.root / "plain.json"
+        self.assertEqual(inventory(self.root, plain).returncode, 0)
+        write(self.root, "src/store/ladybug.rs", doc_source)
+        result = verify(plain, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unexpected", (result.stdout + result.stderr).lower())
+
+        write(self.root, "src/store/ladybug.rs", "fn a() {}\nfn b() {}\n")
+        plain_two = self.root / "plain-two.json"
+        self.assertEqual(inventory(self.root, plain_two).returncode, 0)
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "#![allow(dead_code)]\nfn a() {}\nfn b() {}\n",
+        )
+        attr_two = self.root / "attr-two.json"
+        self.assertEqual(inventory(self.root, attr_two).returncode, 0)
+        plain_doc = json.loads(plain_two.read_text())
+        attr_doc_two = json.loads(attr_two.read_text())
+        for key in ("fn:store::ladybug::a", "fn:store::ladybug::b"):
+            plain_hash = next(i["hash"] for i in plain_doc["items"] if i["key"] == key)
+            attr_hash = next(i["hash"] for i in attr_doc_two["items"] if i["key"] == key)
+            self.assertEqual(plain_hash, attr_hash)
+
+    def test_move_map_stale_and_duplicate_targets_rejected(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "fn a() { 1 }\nfn b() { 2 }\n")
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        move_map = self.root / "map.json"
+        move_map.write_text(
+            json.dumps(
+                {"renames": {"fn:store::ladybug::a": "fn:store::ladybug::nonexistent"}}
+            ),
+            encoding="utf-8",
+        )
+        result = verify(base, self.root, "--move-map", str(move_map))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stale", (result.stdout + result.stderr).lower())
+        write(self.root, "src/store/ladybug.rs", "fn c() { 1 }\n")
+        move_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "fn:store::ladybug::a": "fn:store::ladybug::c",
+                        "fn:store::ladybug::b": "fn:store::ladybug::c",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(base, self.root, "--move-map", str(move_map))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("duplicate", (result.stdout + result.stderr).lower())
+
+    def test_move_map_allows_declared_impl_method_rename(self) -> None:
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            """struct Thing;
+impl Thing {
+    pub fn one(&self) -> i32 { 1 }
+    pub fn two(&self) -> i32 { 2 }
+}
+""",
+        )
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        source = (self.root / "src/store/ladybug.rs").read_text().replace(
+            "fn one", "fn uno"
+        )
+        write(self.root, "src/store/ladybug.rs", source)
+        move_map = self.root / "map.json"
+        move_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "impl:store::ladybug::Thing::one,two": "impl:store::ladybug::Thing::uno,two"
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(base, self.root, "--move-map", str(move_map))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_scanner_item_boundaries_external_mod_and_multiple_impls(self) -> None:
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            """// line comment with braces } { and // more
+mod turn;
+fn outer() {
+    // nested braces comment }
+    fn inner() { 1 }
+}
+struct Thing;
+impl Thing {
+    fn first(&self) -> i32 { 1 }
+}
+impl Thing {
+    fn second(&self) -> i32 { 2 }
+}
+""",
+        )
+        out = self.root / "manifest.json"
+        self.assertEqual(inventory(self.root, out).returncode, 0)
+        self.assertEqual(
+            keys(out),
+            {
+                "mod:store::ladybug::turn",
+                "fn:store::ladybug::outer",
+                "struct:store::ladybug::Thing",
+                "impl:store::ladybug::Thing::first",
+                "impl:store::ladybug::Thing::second",
+            },
+        )
+
+    def test_attribute_and_doc_changes_alter_item_hash(self) -> None:
+        source = """#[derive(Debug)]
+/// Original doc.
+struct Thing;
+"""
+        write(self.root, "src/store/ladybug.rs", source)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            source.replace("#[derive(Debug)]", "#[derive(Clone)]"),
+        )
+        result = verify(base, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed", (result.stdout + result.stderr).lower())
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            source.replace("Original doc.", "Changed doc."),
+        )
+        result = verify(base, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed", (result.stdout + result.stderr).lower())
+
+    def test_tokenizer_raw_ident_hex_char_numbers_and_block_doc(self) -> None:
+        source = r"""fn r#match() {
+    let _hex = '\x7f';
+    let _range = 1..2;
+    let _float = 1.0;
+    let _raw = r#"}"#;
+}
+/**
+ * Block doc.
+ */
+fn b() {}
+"""
+        write(self.root, "src/store/ladybug.rs", source)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        self.assertEqual(keys(base), {"fn:store::ladybug::r#match", "fn:store::ladybug::b"})
+        base_doc = json.loads(base.read_text())
+        b_hash = next(i["hash"] for i in base_doc["items"] if i["key"] == "fn:store::ladybug::b")
+        reindented = source.replace(
+            "/**\n * Block doc.\n */", "/**\n     * Block doc.\n     */"
+        )
+        write(self.root, "src/store/ladybug.rs", reindented)
+        reindented_manifest = self.root / "reindented.json"
+        self.assertEqual(inventory(self.root, reindented_manifest).returncode, 0)
+        reindented_doc = json.loads(reindented_manifest.read_text())
+        reindented_hash = next(
+            i["hash"] for i in reindented_doc["items"] if i["key"] == "fn:store::ladybug::b"
+        )
+        self.assertEqual(b_hash, reindented_hash)
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            source.replace(r"'\x7f'", r"'\x7e'"),
+        )
+        result = verify(base, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed", (result.stdout + result.stderr).lower())
+
+    def test_scanner_rejects_unclosed_lexemes_and_stray_delimiters(self) -> None:
+        cases = [
+            ("unclosed block comment", "/* nope\n"),
+            ("unclosed string", 'fn a() { let s = "oops; }\n'),
+            ("unclosed raw string", 'fn a() { let s = r#"oops; }\n'),
+            ("stray closing delimiter", "fn a() {}\n}\n"),
+        ]
+        for label, body in cases:
+            with self.subTest(label=label):
+                write(self.root, "src/store/ladybug.rs", body)
+                result = inventory(self.root, self.root / "manifest.json")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Traceback", result.stderr)
+        (self.root / "src/store/ladybug.rs").write_bytes(b"fn a() {}\n\xff")
+        result = inventory(self.root, self.root / "manifest.json")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":
