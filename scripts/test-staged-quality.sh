@@ -1222,6 +1222,7 @@ CARGO_EOF
 test_cache_reuses_stable_paths_and_exact_staged_content() {
     local tmpdir repo bindir cache_root
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     cache_root="$tmpdir/cache"
@@ -1327,6 +1328,7 @@ RUSTFMT_EOF
 test_cache_disabled_by_env_uses_ephemeral() {
     local tmpdir repo bindir cache_root
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     cache_root="$tmpdir/cache"
@@ -1372,6 +1374,7 @@ CARGO_EOF
 test_cache_inside_repo_falls_back() {
     local tmpdir repo bindir cache_root
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     export FAKE_TOOL_LOG="$tmpdir/tool.log"
@@ -1418,6 +1421,7 @@ CARGO_EOF
 test_cache_unwritable_falls_back() {
     local tmpdir repo bindir cache_root
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     cache_root="$tmpdir/cache-file"
@@ -1466,6 +1470,7 @@ CARGO_EOF
 test_cache_concurrent_same_worktree_serializes() {
     local tmpdir repo bindir cache_root conc_log
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     cache_root="$tmpdir/cache"
@@ -1616,6 +1621,7 @@ CARGO_EOF
 test_cache_dotdot_nonexistent_inside_repo_rejected() {
     local tmpdir repo bindir
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     export FAKE_TOOL_LOG="$tmpdir/tool.log"
@@ -1669,6 +1675,7 @@ CARGO_EOF
 test_cache_dotdot_normalization_accepts_outside_repo() {
     local tmpdir repo bindir cache_root
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     cache_root="$tmpdir/cache-base"
@@ -1945,6 +1952,7 @@ test_large_map_and_extensionless_fast_path() {
 test_ephemeral_temp_base_prefers_disk() {
     local tmpdir repo bindir cache_file target expected_base
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     export FAKE_TOOL_LOG="$tmpdir/tool.log"
