@@ -4278,6 +4278,33 @@ fn migration_source_head(
     }
 }
 
+fn build_migration_expected_heads(
+    legacy_id: &str,
+    legacy_fp: u64,
+    canonical_head: ExpectedHead,
+    edge_deltas: &[EdgeDelta],
+    covered_row_ids: &[&str],
+    row_state: &MigrationRowState,
+    now_ts: i64,
+) -> Result<Vec<ExpectedHead>, String> {
+    let mut expected_heads = vec![
+        ExpectedHead::RowFingerprint {
+            row_id: legacy_id.to_string(),
+            expected_fingerprint: legacy_fp,
+        },
+        canonical_head,
+    ];
+    push_source_cas_heads(
+        &mut expected_heads,
+        edge_deltas,
+        legacy_id,
+        covered_row_ids,
+        row_state,
+        now_ts,
+    )?;
+    Ok(expected_heads)
+}
+
 /// Append one CAS head per distinct inbound-edge source row not already
 /// covered by a row head in this batch. Shared by both migration arms so their
 /// coverage cannot drift apart.
@@ -4303,6 +4330,38 @@ fn push_source_cas_heads(
             row_state,
             now_ts,
         )?);
+    }
+    Ok(())
+}
+
+fn edge_targets_exist(
+    deltas: &[EdgeDelta],
+    writes: &[StagedMemoryWrite],
+    row_state: &MigrationRowState,
+) -> Result<(), String> {
+    let written: BTreeSet<&str> = writes.iter().map(|w| w.id.as_str()).collect();
+    for delta in deltas {
+        if !matches!(delta.op, EdgeMutationOp::EnsurePresent) {
+            continue;
+        }
+        if written.contains(delta.target.as_str()) {
+            continue;
+        }
+        match row_state.get(&delta.target) {
+            Some(Some(_)) => {}
+            Some(None) => {
+                return Err(format!(
+                    "conflict {}: edge target {} no longer exists at commit time (plan-time existence is not a commit guarantee)",
+                    delta.source, delta.target
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "conflict {}: edge target {} is unknown at commit time (plan-time existence is not a commit guarantee)",
+                    delta.source, delta.target
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -4627,9 +4686,12 @@ fn plan_legacy_taxonomy_migration(
     // once one does, it is that row (the prune above kept it known-existing),
     // so an inactive sibling maps onto it exactly as when no conflict exists.
     for (legacy_id, canonical) in pending_inactive_legacy {
-        if plan.conflicting_legacy_ids.contains(&legacy_id)
-            || (plan.conflicting_canonical_ids.contains(&canonical)
-                && !plan.known_existing_row_ids.contains(&canonical))
+        // Inactive legacy rows are never inserted into `canonical_to_legacy`,
+        // so they cannot appear in `conflicting_legacy_ids` (only active
+        // duplicates do). The only ambiguity: a conflicted canonical with no
+        // real row owner.
+        if plan.conflicting_canonical_ids.contains(&canonical)
+            && !plan.known_existing_row_ids.contains(&canonical)
         {
             continue;
         }
@@ -4846,6 +4908,19 @@ fn incoming_edge_deltas(
     out
 }
 
+fn record_legacy_skip(
+    report: &mut LegacyTaxonomyMigrationReport,
+    id: &str,
+    reason: &str,
+    sovereign: bool,
+) {
+    report.skipped += 1;
+    if sovereign {
+        report.sovereign_skipped += 1;
+    }
+    report.details.push(format!("skip {id}: {reason}"));
+}
+
 /// Pointer keys used by object-shaped metadata references (`{"memory_id": ...}`,
 /// `{"target": ...}`): their string values are row refs and must be rewritten too.
 const OBJECT_REF_POINTER_KEYS: &[&str] =
@@ -4947,12 +5022,40 @@ mod migration_commit_hook {
         })
     }
 
+    fn reread_slot() -> &'static (Mutex<State>, Condvar) {
+        static SLOT: OnceLock<(Mutex<State>, Condvar)> = OnceLock::new();
+        SLOT.get_or_init(|| {
+            (
+                Mutex::new(State {
+                    armed: false,
+                    arrived: false,
+                    released: false,
+                    namespace: String::new(),
+                    row_id: String::new(),
+                }),
+                Condvar::new(),
+            )
+        })
+    }
+
     /// Arm the pre-commit pause for one legacy row id until dropped.
     pub struct Guard;
 
     impl Drop for Guard {
         fn drop(&mut self) {
             let (lock, ready) = slot();
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.armed = false;
+            state.released = true;
+            ready.notify_all();
+        }
+    }
+
+    pub struct RereadGuard;
+
+    impl Drop for RereadGuard {
+        fn drop(&mut self) {
+            let (lock, ready) = reread_slot();
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             state.armed = false;
             state.released = true;
@@ -4971,6 +5074,17 @@ mod migration_commit_hook {
         Guard
     }
 
+    pub fn arm_reread(namespace: &str, row_id: &str) -> RereadGuard {
+        let (lock, _ready) = reread_slot();
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.armed = true;
+        state.arrived = false;
+        state.released = false;
+        state.namespace = namespace.to_string();
+        state.row_id = row_id.to_string();
+        RereadGuard
+    }
+
     pub fn pause_if_armed(namespace: &str, row_id: &str) {
         let (lock, ready) = slot();
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -4984,8 +5098,29 @@ mod migration_commit_hook {
         }
     }
 
+    pub fn pause_before_reread_if_armed(namespace: &str, row_id: &str) {
+        let (lock, ready) = reread_slot();
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.armed || state.namespace != namespace || state.row_id != row_id {
+            return;
+        }
+        state.arrived = true;
+        ready.notify_all();
+        while !state.released {
+            state = ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     pub fn wait_until_arrived() {
-        let (lock, ready) = slot();
+        wait_until_arrived_slot(slot());
+    }
+
+    pub fn wait_until_reread_arrived() {
+        wait_until_arrived_slot(reread_slot());
+    }
+
+    fn wait_until_arrived_slot(slot: &'static (Mutex<State>, Condvar)) {
+        let (lock, ready) = slot;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !state.arrived {
@@ -5014,7 +5149,8 @@ mod migration_commit_hook {
 /// The incoming-edge census is a pre-run snapshot; expected-head CAS on moved
 /// edges revalidates the touched source row's current fingerprint (including
 /// rows migrated or created earlier in the same run), not whether a graph edge
-/// still exists at commit time.
+/// still exists at commit time. EnsurePresent targets are also fail-closed at
+/// commit time when a planned target is no longer known to exist.
 pub async fn migrate_legacy_taxonomy_row_ids(
     store: &LadybugStore,
     namespace: &str,
@@ -5031,7 +5167,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
     let rows = store
         .list(namespace, None, None)
         .await
-        .map_err(|e| format!("list rows failed: {e}"))?;
+        .map_err(|e| format!("list rows failed: {e:#}"))?;
     let now_ts = chrono::Utc::now().timestamp();
     let plan = plan_legacy_taxonomy_migration(&rows, namespace, now_ts);
 
@@ -5053,13 +5189,15 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             // store read failure aborts before anything is written.
             // P2-11 correction: this census is a pre-run snapshot, not commit-time
             // graph state. The expected-head CAS on a moved edge revalidates the
-            // source row's fingerprint, not whether the edge still exists; plan-time
-            // existence is never a commit-time guarantee for graph edges, and
-            // reruns skip already-retired legacy rows.
+            // source row's fingerprint, not whether the edge still exists. Plan-time
+            // existence is never a commit-time guarantee for graph edges, so
+            // EnsurePresent deltas are fail-closed when a target is missing from
+            // the tracked row state at commit time. Reruns skip already-retired
+            // legacy rows because they are inactive.
             let edges = store
                 .list_edges(namespace)
                 .await
-                .map_err(|e| format!("list_edges failed: {e}"))?;
+                .map_err(|e| format!("list_edges failed: {e:#}"))?;
             for (source, relation, target, _) in edges {
                 map.entry(target).or_default().push((source, relation));
             }
@@ -5086,11 +5224,12 @@ pub async fn migrate_legacy_taxonomy_row_ids(
 
         // Private/restricted rows are sovereign: never rewrite without proving authority.
         if is_foreign_or_restricted_row(&payload) {
-            report.skipped += 1;
-            report.sovereign_skipped += 1;
-            report.details.push(format!(
-                "skip {id}: foreign/restricted sovereign row — not auto-migrated"
-            ));
+            record_legacy_skip(
+                &mut report,
+                &id,
+                "foreign/restricted sovereign row — not auto-migrated",
+                true,
+            );
             continue;
         }
 
@@ -5262,33 +5401,35 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                     // be CAS-guarded too, including sources migrated or created
                     // earlier in this run (tracked current payload state, not the
                     // pre-run snapshot).
-                    let mut expected_heads = vec![
-                        ExpectedHead::RowFingerprint {
-                            row_id: id.clone(),
-                            expected_fingerprint: legacy_fp,
-                        },
+                    let expected_heads = match build_migration_expected_heads(
+                        &id,
+                        legacy_fp,
                         ExpectedHead::RowFingerprint {
                             row_id: canonical_id.clone(),
                             expected_fingerprint: existing_fp,
                         },
-                    ];
-                    if let Err(detail) = push_source_cas_heads(
-                        &mut expected_heads,
                         &incoming_deltas,
-                        &id,
                         &[id.as_str(), canonical_id.as_str()],
                         &row_state,
                         now_ts,
                     ) {
-                        report.conflicts += 1;
-                        report.details.push(detail);
-                        continue;
-                    }
+                        Ok(heads) => heads,
+                        Err(detail) => {
+                            report.conflicts += 1;
+                            report.details.push(detail);
+                            continue;
+                        }
+                    };
                     let writes = vec![StagedMemoryWrite {
                         id: id.clone(),
                         vector,
                         payload: retired,
                     }];
+                    if let Err(detail) = edge_targets_exist(&incoming_deltas, &writes, &row_state) {
+                        report.conflicts += 1;
+                        report.details.push(detail);
+                        continue;
+                    }
                     let batch = ActionWriteSet {
                         expected_heads,
                         writes: writes.clone(),
@@ -5353,6 +5494,8 @@ pub async fn migrate_legacy_taxonomy_row_ids(
 
         // Re-read legacy row for consistent CAS so the retirement write targets
         // the exact payload/version we just inspected.
+        #[cfg(test)]
+        migration_commit_hook::pause_before_reread_if_armed(namespace, &id);
         let (legacy_vector, legacy_payload_now) = match store.get(namespace, &id).await {
             Ok(Some(vp)) => vp,
             Ok(None) => {
@@ -5370,16 +5513,14 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                 continue;
             }
         };
-        if !is_active_payload(&legacy_payload_now, now_ts)
-            || is_foreign_or_restricted_row(&legacy_payload_now)
-        {
-            report.skipped += 1;
-            if is_foreign_or_restricted_row(&legacy_payload_now) {
-                report.sovereign_skipped += 1;
-            }
-            report.details.push(format!(
-                "skip {id}: row became inactive/restricted before migration"
-            ));
+        let restricted_now = is_foreign_or_restricted_row(&legacy_payload_now);
+        if !is_active_payload(&legacy_payload_now, now_ts) || restricted_now {
+            record_legacy_skip(
+                &mut report,
+                &id,
+                "row became inactive/restricted before migration",
+                restricted_now,
+            );
             continue;
         }
         let legacy_fp = fingerprint_live_row(Some(&legacy_payload_now), now_ts);
@@ -5424,27 +5565,24 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         };
 
         // #657 P2-7/NF-3: CAS-guard source rows touched by inbound edge moves.
-        let mut expected_heads = vec![
-            ExpectedHead::RowFingerprint {
-                row_id: id.clone(),
-                expected_fingerprint: legacy_fp,
-            },
+        let expected_heads = match build_migration_expected_heads(
+            &id,
+            legacy_fp,
             ExpectedHead::AbsentOrInactive {
                 row_id: canonical_id.clone(),
             },
-        ];
-        if let Err(detail) = push_source_cas_heads(
-            &mut expected_heads,
             &edge_deltas,
-            &id,
             &[id.as_str(), canonical_id.as_str()],
             &row_state,
             now_ts,
         ) {
-            report.conflicts += 1;
-            report.details.push(detail);
-            continue;
-        }
+            Ok(heads) => heads,
+            Err(detail) => {
+                report.conflicts += 1;
+                report.details.push(detail);
+                continue;
+            }
+        };
         let writes = vec![
             StagedMemoryWrite {
                 id: canonical_id.clone(),
@@ -5457,6 +5595,11 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                 payload: retired_payload,
             },
         ];
+        if let Err(detail) = edge_targets_exist(&edge_deltas, &writes, &row_state) {
+            report.conflicts += 1;
+            report.details.push(detail);
+            continue;
+        }
         let batch = ActionWriteSet {
             expected_heads,
             writes: writes.clone(),
@@ -5793,6 +5936,46 @@ mod tests {
             })
             .await
             .expect("rewrite stored row metadata");
+    }
+
+    #[test]
+    fn edge_targets_exist_rejects_missing_ensure_present_target() {
+        let make = |target: &str, op: EdgeMutationOp| EdgeDelta {
+            source: "src-row".to_string(),
+            relation: "RELATES_TO".to_string(),
+            target: target.to_string(),
+            existed_before: false,
+            op,
+        };
+        let deltas = vec![make("gone", EdgeMutationOp::EnsurePresent)];
+        let err = edge_targets_exist(&deltas, &[], &BTreeMap::new()).expect_err("missing target");
+        assert!(err.contains("unknown at commit time"), "{err}");
+        assert!(err.contains("gone"), "{err}");
+
+        let mut row_state: MigrationRowState = BTreeMap::new();
+        row_state.insert("gone".to_string(), None);
+        let err = edge_targets_exist(&deltas, &[], &row_state).expect_err("deleted target");
+        assert!(err.contains("no longer exists at commit time"), "{err}");
+
+        // A target written in this batch is allowed even if row_state is stale.
+        let writes = vec![StagedMemoryWrite {
+            id: "gone".to_string(),
+            vector: vec![],
+            payload: test_payload_with_metadata(json!({})),
+        }];
+        edge_targets_exist(&deltas, &writes, &row_state).expect("batch-written target exists");
+
+        // Remove deltas do not require the target to exist.
+        let remove = vec![make("gone", EdgeMutationOp::Remove)];
+        edge_targets_exist(&remove, &[], &row_state).expect("remove ignores target existence");
+
+        // A present row is allowed.
+        let mut present_state: MigrationRowState = BTreeMap::new();
+        present_state.insert(
+            "gone".to_string(),
+            Some(test_payload_with_metadata(json!({}))),
+        );
+        edge_targets_exist(&deltas, &[], &present_state).expect("present target exists");
     }
 
     #[test]
@@ -6385,6 +6568,80 @@ mod tests {
         let (_, old) = store.get(ns, legacy).await.unwrap().expect("legacy row");
         assert_eq!(old.content, "concurrent legacy edit");
         assert!(old.metadata.get("superseded_by").is_none());
+    }
+
+    /// #746 F0622: the re-read guard must count a row that turned
+    /// foreign/restricted between plan and re-read as `sovereign_skipped`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn migrate_legacy_ids_reread_guard_counts_sovereign_transition() {
+        let _serial = MIGRATION_HOOK_TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store"));
+        let ns = "hook.sovereign.reread";
+        store.init(ns).await.expect("init");
+
+        let legacy = "concept-hook~2esovereign~2ereread--core-concept-v1";
+        seed_raw_taxonomy_row(&store, ns, legacy, "concept", Some("core-concept")).await;
+
+        let hook = migration_commit_hook::arm_reread(ns, legacy);
+        let store_for_task = Arc::clone(&store);
+        let ns_owned = ns.to_string();
+        let task = tokio::spawn(async move {
+            migrate_legacy_taxonomy_row_ids(&store_for_task, &ns_owned, false).await
+        });
+        migration_commit_hook::wait_until_reread_arrived();
+
+        // Make the row foreign/restricted after planning but before the re-read guard.
+        rewrite_stored_row_metadata(
+            &store,
+            ns,
+            legacy,
+            &json!({
+                "concept": {
+                    "slug": "core-concept",
+                    "pref_label": "Seeded Label",
+                    "definition": "Seeded definition"
+                },
+                "concept_version": 1,
+                "valid_from": 0,
+                "eligibility": "private"
+            }),
+        )
+        .await;
+        drop(hook);
+
+        let report = task.await.expect("join").expect("migrate");
+        let canonical = concept_row_id(ns, "core-concept", 1);
+        assert_eq!(report.migrated, 0, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+        assert_eq!(report.sovereign_skipped, 1, "{:?}", report.details);
+        assert!(
+            report
+                .details
+                .iter()
+                .any(|d| d.contains(legacy) && d.contains("inactive/restricted before migration")),
+            "re-read guard must report the sovereign transition: {:?}",
+            report.details
+        );
+        assert!(
+            store.get(ns, &canonical).await.unwrap().is_none(),
+            "sovereign-transitioned row must not mint a canonical successor"
+        );
+        let (_, old) = store.get(ns, legacy).await.unwrap().expect("legacy row");
+        assert!(
+            old.metadata
+                .get("eligibility")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("private")),
+            "row must remain restricted: {:?}",
+            old.metadata
+        );
+        assert!(
+            old.metadata.get("superseded_by").is_none(),
+            "restricted row must not be retired: {:?}",
+            old.metadata
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -11700,6 +11957,57 @@ mod tests {
         );
     }
 
+    /// #746 F0617: a pending-inactive legacy row that maps onto a canonical
+    /// (metadata refs to it rewrite) must NOT have its owned graph edges grafted.
+    /// The asymmetry is intentional: refs target the live canonical, while edges
+    /// owned by an inactive legacy row are historical and stay on the legacy
+    /// spelling.
+    #[test]
+    fn pending_inactive_legacy_rewrites_refs_but_does_not_graft_owned_edges() {
+        let ns = "team.proj";
+        let now = chrono::Utc::now().timestamp();
+        let legacy = "concept-team~2eproj--core-concept-v1";
+        let canonical = concept_row_id(ns, "core-concept", 1);
+        let active_legacy = taxonomy_search_row(
+            legacy,
+            "concept",
+            json!({"concept":{"slug":"core-concept","pref_label":"Core","definition":"d"},"concept_version":1,"valid_from":0}),
+        );
+        let mut inactive_meta = json!({"concept":{"slug":"core-concept","pref_label":"Core old","definition":"d"},"concept_version":1,"valid_from":0});
+        inactive_meta["valid_to"] = json!(1);
+        let inactive_legacy_id = "concept-team~2eprojold--core-concept-v1";
+        let inactive_legacy = taxonomy_search_row(inactive_legacy_id, "concept", inactive_meta);
+        let rows = vec![active_legacy.clone(), inactive_legacy.clone()];
+        let plan = plan_legacy_taxonomy_migration(&rows, ns, now);
+        assert_eq!(
+            plan.canonical_by_legacy.get(inactive_legacy_id),
+            Some(&canonical)
+        );
+
+        let mut payload = test_payload_with_type("fact", json!({"depends_on": inactive_legacy_id}));
+        let mut effective = BTreeMap::new();
+        effective.insert(inactive_legacy_id.to_string(), canonical.clone());
+        assert!(rewrite_legacy_refs_in_metadata(&mut payload, &effective));
+        assert_eq!(payload.metadata["depends_on"], json!(canonical.clone()));
+
+        let row_by_id: BTreeMap<String, &SearchResult> =
+            rows.iter().map(|r| (r.id.clone(), r)).collect();
+        let mut seen = BTreeSet::new();
+        let deltas = incoming_edge_deltas(
+            legacy,
+            &canonical,
+            &[(inactive_legacy_id.to_string(), "RELATES_TO".to_string())],
+            &plan,
+            &row_by_id,
+            now,
+            &mut seen,
+        );
+        assert!(
+            deltas.is_empty(),
+            "inactive mapped legacy source must not graft edges: {deltas:?}"
+        );
+    }
+
     /// #746 F0611: a canonical that active legacy siblings conflict over but
     /// that a real row already owns is not ambiguous: the real row is the
     /// target. An inactive sibling must be mapped onto it (as it is when no
@@ -11729,6 +12037,10 @@ mod tests {
             plan.canonical_by_legacy.get(&inactive.id),
             Some(&canonical),
             "an inactive sibling maps onto the real row, not refused by the conflict set"
+        );
+        assert!(
+            !plan.conflicting_legacy_ids.contains(&inactive.id),
+            "#746 F0619: an inactive legacy row is never added to conflicting_legacy_ids (only active duplicates are)"
         );
         for conflicted in [&active_a.id, &active_b.id] {
             assert!(
