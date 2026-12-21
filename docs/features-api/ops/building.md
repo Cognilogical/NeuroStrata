@@ -223,8 +223,10 @@ gh attestation verify SHA256SUMS \
   --repo Cognilogical/NeuroStrata \
   --signer-workflow Cognilogical/NeuroStrata/.github/workflows/release.yml
 
-# Verify archive checksums
+# Verify archive checksums (Linux)
 sha256sum -c SHA256SUMS
+# Verify archive checksums (macOS; stock macOS ships shasum, not sha256sum)
+shasum -a 256 -c SHA256SUMS
 ```
 
 For nightly assets, use the nightly signer workflow for both the archive and
