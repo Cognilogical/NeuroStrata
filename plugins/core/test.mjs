@@ -17520,7 +17520,8 @@ describe('Task 5: quantized stride window projection', () => {
       part(`AGENTS.md says: ${tier0('old')}`),
       part(`${tier0('old')}Host instructions after the block.`),
       part(`${tier0('old')}Host text between. ${tier0('old')}`),
-      part(tier0('old'))
+      // Looks like the marker but is not a complete plugin-owned block.
+      part(tier0('old').replace('[NeuroStrata End Immortal Prefix]', ''))
     ]
     const system = [...hostSystem]
     core.upsertWorkingSetSystemPrefix(system, tier0('one'))
@@ -17534,18 +17535,65 @@ describe('Task 5: quantized stride window projection', () => {
       id: 'neurostrata-frame'
     })
     const hostMessages = [
-      // A pasted frame that is the whole message, early and as the newest one.
-      user(delta('pasted')),
+      // Pasted/quoted frames (not plugin-owned tagged blocks) must not be touched.
       user(`what is this? ${delta('pasted')}`),
       user(`${delta('pasted')}what is this?`),
       user([part(delta('pasted')), { type: 'image', image: 'x' }]),
-      user(delta('pasted'))
+      // Looks like a frame but is not a complete plugin-owned block.
+      user(delta('pasted').replace(WORKING_SET_FRAME_CLOSE, ''))
     ]
     const messages = [...hostMessages]
     core.upsertWorkingSetMessageTailDelta(messages, delta('one'))
     assert.deepEqual(messages, [...hostMessages, ownFrame(delta('one'))])
     core.upsertWorkingSetMessageTailDelta(messages, delta('two'))
     assert.deepEqual(messages, [...hostMessages, ownFrame(delta('two'))])
+  })
+
+  it('sweeps an untagged legacy tier0 part and frame message when installing a tagged replacement (ns-838)', async () => {
+    const core = await import('./dist/index.js')
+    const tier0 = (rule) =>
+      `[NeuroStrata Golden Rules — IMMORTAL PREFIX]\n  - ${rule}\n[NeuroStrata End Immortal Prefix]\n`
+    const delta = (note) =>
+      `${WORKING_SET_FRAME_OPEN} ${note}\n${WORKING_SET_FRAME_CLOSE}\n`
+    const part = (text) => ({ type: 'text', text })
+    const ownPart = (text) => ({
+      ...part(text),
+      metadata: { neurostrata: true }
+    })
+    const user = (content) => ({ role: 'user', content })
+    const ownFrame = (content) => ({
+      ...user(content),
+      id: 'neurostrata-frame'
+    })
+
+    // Legacy untagged own blocks (pre-#837 shape): no metadata/id, but text matches.
+    const system = [part(tier0('legacy')), part('host')]
+    core.upsertWorkingSetSystemPrefix(system, tier0('new'))
+    assert.deepEqual(system, [ownPart(tier0('new')), part('host')])
+
+    const messages = [user(delta('legacy')), user('hello')]
+    core.upsertWorkingSetMessageTailDelta(messages, delta('new'))
+    assert.deepEqual(messages, [user('hello'), ownFrame(delta('new'))])
+  })
+
+  it('leaves a message with the frame id but without frame-open text untouched (ns-838)', async () => {
+    const core = await import('./dist/index.js')
+    const delta = (note) =>
+      `${WORKING_SET_FRAME_OPEN} ${note}\n${WORKING_SET_FRAME_CLOSE}\n`
+    const user = (content) => ({ role: 'user', content })
+    const ownFrame = (content) => ({
+      ...user(content),
+      id: 'neurostrata-frame'
+    })
+    // A message that carries the ownership id but is not a frame (crafted/imported).
+    const impostor = { ...user('user wrote this'), id: 'neurostrata-frame' }
+    const messages = [impostor, user('hello')]
+    core.upsertWorkingSetMessageTailDelta(messages, delta('real'))
+    assert.deepEqual(messages, [
+      impostor,
+      user('hello'),
+      ownFrame(delta('real'))
+    ])
   })
 
   it('a changed start handoffs block replaces only the one the plugin added', async () => {
@@ -17581,8 +17629,13 @@ describe('Task 5: quantized stride window projection', () => {
     const shapes = [(text) => [{ type: 'text', text }], (text) => text]
     for (const [name, copy] of Object.entries(copies))
       for (const content of shapes) {
-        // The user pasted exactly what the plugin sends on call 1 and call 4.
-        const hostSystem = [{ type: 'text', text: tier0('call 1') }]
+        // The user pasted text that looks like the plugin's blocks (not tagged as own).
+        const hostSystem = [
+          {
+            type: 'text',
+            text: `${tier0('call 1')}Host instructions after the block.`
+          }
+        ]
         const hostMessages = ['call 1', 'call 4'].map((note) => ({
           id: `msg_${note}`,
           role: 'user',
