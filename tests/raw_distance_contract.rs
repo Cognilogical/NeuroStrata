@@ -2985,6 +2985,130 @@ fn inner_attribute_evidence_does_not_supply_raw_guard_evidence() {
 }
 
 #[test]
+fn spaced_attribute_syntax_does_not_supply_raw_guard_evidence() {
+    for (label, source) in [
+        (
+            "spaced inner allow",
+            "# ! [allow(fn nearest_by_raw_distance, fn find_active_exact_content)]\npub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n",
+        ),
+        (
+            "newline inner allow",
+            "#\n! [allow(fn nearest_by_raw_distance, fn find_active_exact_content)]\npub struct RawDistanceQuery;\npub struct RawDistanceCandidate;\npub struct ExactContentCandidate;\n",
+        ),
+    ] {
+        match strip_cfg_test_modules(&lex_rust(source).expect("spaced inner fixture lexes")) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg"),
+                "{label}: fail-closed error must name cfg: {error}"
+            ),
+            Ok((code, _)) => {
+                let text = code
+                    .iter()
+                    .map(|tok| tok.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    !text.contains("nearest_by_raw_distance")
+                        && !text.contains("find_active_exact_content")
+                        && text.contains("RawDistanceQuery"),
+                    "{label}: spaced inner attribute evidence leaked or items dropped: {text}"
+                );
+                let error = check_trait_declarations(source)
+                    .expect_err("spaced inner attribute tokens must not declare traits");
+                assert!(
+                    error.contains("nearest_by_raw_distance")
+                        || error.contains("find_active_exact_content"),
+                    "{label}: error must name missing trait declaration: {error}"
+                );
+            }
+        }
+    }
+
+    for (label, source) in [
+        (
+            "spaced outer doc",
+            "# [doc = \"FORBIDDEN_SPACED_ATTR\"]\nconst DOC: &str = \"\";\n",
+        ),
+        (
+            "newline outer doc",
+            "#\n[doc = \"FORBIDDEN_SPACED_ATTR\"]\nconst DOC: &str = \"\";\n",
+        ),
+    ] {
+        let tokens = lex_rust(source).expect("spaced outer fixture lexes");
+        let (code, _) = strip_cfg_test_modules(&tokens).expect("spaced outer fixture strips");
+        let text = code
+            .iter()
+            .map(|tok| tok.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !text.contains("FORBIDDEN_SPACED_ATTR") && text.contains("DOC"),
+            "{label}: spaced outer attribute leaked or item dropped: {text}"
+        );
+    }
+
+    for (label, source) in [
+        (
+            "spaced inner cfg(test)",
+            "# ! [cfg(test)]\npub fn keep() {}\n",
+        ),
+        (
+            "newline inner cfg(test)",
+            "#\n! [cfg(test)]\npub fn keep() {}\n",
+        ),
+        (
+            "spaced inner cfg_attr(test)",
+            "# ! [cfg_attr(test, doc = \"FORBIDDEN_SPACED_CFG\")]\npub fn keep() {}\n",
+        ),
+        (
+            "newline inner cfg_attr(test)",
+            "#\n! [cfg_attr(test, doc = \"FORBIDDEN_SPACED_CFG\")]\npub fn keep() {}\n",
+        ),
+    ] {
+        match strip_cfg_test_modules(&lex_rust(source).expect("spaced cfg fixture lexes")) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg"),
+                "{label}: fail-closed error must name cfg: {error}"
+            ),
+            Ok((code, _)) => {
+                let text = code
+                    .iter()
+                    .map(|tok| tok.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    !text.contains("FORBIDDEN_SPACED_CFG") && !text.contains("test"),
+                    "{label}: spaced inner test cfg attribute leaked: {text}"
+                );
+            }
+        }
+    }
+
+    let positive = "# ! [doc = \"kept spaced inner\"]\n# [allow(dead_code)]\npub struct LadybugStore;\nimpl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n";
+    let tokens = lex_rust(positive).expect("spaced positive fixture lexes");
+    let (code, _) = strip_cfg_test_modules(&tokens).expect("spaced positive fixture strips");
+    let text = code
+        .iter()
+        .map(|tok| tok.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !text.contains("kept spaced inner")
+            && !text.contains("allow")
+            && !text.contains("dead_code"),
+        "spaced non-test attributes must be stripped from production evidence: {text}"
+    );
+    assert!(
+        text.contains("impl VectorStore")
+            && text.contains("nearest_by_raw_distance")
+            && text.contains("find_active_exact_content"),
+        "production impl after spaced attributes must remain evidence: {text}"
+    );
+    check_contract_overrides(&[("ladybug.rs", positive)])
+        .expect("production impl after spaced attributes must remain evidence");
+}
+
+#[test]
 fn unterminated_rust_lexemes_are_rejected_by_raw_guard() {
     let cases = [
         (

@@ -41910,18 +41910,67 @@ eurostrata\src\daemon.rs",
         Ok(CfgValue::Unknown)
     }
 
+    fn skip_rust_trivia(bytes: &[u8], mut pos: usize) -> Result<usize, String> {
+        loop {
+            pos = skip_rust_ws(bytes, pos);
+            if bytes.get(pos) == Some(&b'/') && bytes.get(pos + 1) == Some(&b'/') {
+                pos += 2;
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            if bytes.get(pos) == Some(&b'/') && bytes.get(pos + 1) == Some(&b'*') {
+                pos += 2;
+                let mut depth = 1usize;
+                while pos < bytes.len() && depth > 0 {
+                    if bytes.get(pos) == Some(&b'/') && bytes.get(pos + 1) == Some(&b'*') {
+                        depth += 1;
+                        pos += 2;
+                    } else if bytes.get(pos) == Some(&b'*') && bytes.get(pos + 1) == Some(&b'/') {
+                        depth -= 1;
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if depth > 0 {
+                    return Err("unterminated block comment in attribute".to_string());
+                }
+                continue;
+            }
+            break;
+        }
+        Ok(pos)
+    }
+
+    fn cfg_attribute_bracket(bytes: &[u8], at: usize) -> Result<Option<(usize, bool)>, String> {
+        if bytes.get(at) != Some(&b'#') {
+            return Ok(None);
+        }
+        let mut pos = skip_rust_trivia(bytes, at + 1)?;
+        let is_inner = bytes.get(pos) == Some(&b'!');
+        if is_inner {
+            pos = skip_rust_trivia(bytes, pos + 1)?;
+        }
+        if bytes.get(pos) == Some(&b'[') {
+            Ok(Some((pos, is_inner)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn is_cfg_attribute_start(bytes: &[u8], at: usize) -> Result<bool, String> {
+        Ok(cfg_attribute_bracket(bytes, at)?.is_some())
+    }
+
     fn parse_cfg_attribute_end(
         bytes: &[u8],
         start: usize,
     ) -> Result<Option<(usize, bool, bool)>, String> {
-        if bytes.get(start) != Some(&b'#') {
+        let Some((bracket, is_inner)) = cfg_attribute_bracket(bytes, start)? else {
             return Ok(None);
-        }
-        let is_inner = bytes.get(start + 1) == Some(&b'!');
-        let bracket = if is_inner { start + 2 } else { start + 1 };
-        if bytes.get(bracket) != Some(&b'[') {
-            return Ok(None);
-        }
+        };
         let close = matching_delim_end(bytes, bracket, b'[', b']')?
             .ok_or_else(|| format!("unclosed attribute at byte {start}"))?;
         let inner_start = skip_rust_ws(bytes, bracket + 1);
@@ -42869,14 +42918,13 @@ eurostrata\src\daemon.rs",
     ) -> Result<Option<(usize, Vec<String>)>, String> {
         let mut j = skip_rust_ws(bytes, attr_end);
         loop {
-            j = skip_rust_ws(bytes, j);
-            if bytes.get(j) == Some(&b'#') && bytes.get(j + 1) == Some(&b'[') {
-                let (end, _, _) = parse_cfg_attribute_end(bytes, j)?
-                    .ok_or_else(|| format!("malformed #[cfg(test)] attribute at byte {j}"))?;
-                j = end;
-                continue;
+            j = skip_rust_trivia(bytes, j)?;
+            if !is_cfg_attribute_start(bytes, j)? {
+                break;
             }
-            break;
+            let (end, _, _) = parse_cfg_attribute_end(bytes, j)?
+                .ok_or_else(|| format!("malformed #[cfg(test)] attribute at byte {j}"))?;
+            j = end;
         }
         if j >= bytes.len() {
             return Err("malformed #[cfg(test)] item: unexpected end of input".to_string());
@@ -43081,9 +43129,7 @@ eurostrata\src\daemon.rs",
                 i = capped;
                 continue;
             }
-            let attr_start = bytes.get(i) == Some(&b'#')
-                && (bytes.get(i + 1) == Some(&b'[')
-                    || (bytes.get(i + 1) == Some(&b'!') && bytes.get(i + 2) == Some(&b'[')));
+            let attr_start = is_cfg_attribute_start(bytes, i)?;
             if attr_start {
                 let chain_start = i;
                 let mut cursor = i;
@@ -43105,12 +43151,8 @@ eurostrata\src\daemon.rs",
                         saw_cfg_test = true;
                     }
                     cursor = attr_end;
-                    let next = skip_rust_ws(bytes, cursor);
-                    let next_attr = bytes.get(next) == Some(&b'#')
-                        && (bytes.get(next + 1) == Some(&b'[')
-                            || (bytes.get(next + 1) == Some(&b'!')
-                                && bytes.get(next + 2) == Some(&b'[')));
-                    if next_attr {
+                    let next = skip_rust_trivia(bytes, cursor)?;
+                    if is_cfg_attribute_start(bytes, next)? {
                         cursor = next;
                         continue;
                     }
@@ -45430,6 +45472,246 @@ eurostrata\src\daemon.rs",
         );
         check_wal_recovery_source_contract(&text)
             .expect("production WAL after inner attributes must pass");
+    }
+
+    #[test]
+    fn spaced_attribute_syntax_does_not_supply_inline_guard_evidence() {
+        let fake_body = "pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }";
+        for (label, source) in [
+            (
+                "spaced inner fake for_testing",
+                format!("# ! [allow({fake_body})]\npub fn other() {{}}\n"),
+            ),
+            (
+                "newline inner fake for_testing",
+                format!("#\n! [allow({fake_body})]\npub fn other() {{}}\n"),
+            ),
+            (
+                "spaced outer doc needle",
+                "# [doc = \"SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size)\"]\npub fn other() {}\n".to_string(),
+            ),
+            (
+                "newline outer doc needle",
+                "#\n[doc = \"SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size)\"]\npub fn other() {}\n".to_string(),
+            ),
+        ] {
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source)]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("max_db_size")
+                            && !text.contains("for_testing")
+                            && !text.contains("allow")
+                            && text.contains("other"),
+                        "{label}: spaced attribute evidence leaked or item dropped: {text}"
+                    );
+                    let error = check_for_testing_uses_small_max_db_size(&text)
+                        .expect_err("spaced attribute code must not satisfy for_testing guard");
+                    assert!(
+                        error.contains("for_testing exists"),
+                        "{label}: error must say production for_testing is missing: {error}"
+                    );
+                }
+            }
+        }
+
+        for (label, source) in [
+            (
+                "spaced inner cfg(test)",
+                "# ! [cfg(test)]\npub fn other() {}\n",
+            ),
+            (
+                "newline inner cfg(test)",
+                "#\n! [cfg(test)]\npub fn other() {}\n",
+            ),
+            (
+                "spaced inner cfg_attr(test)",
+                "# ! [cfg_attr(test, doc = \"FORBIDDEN_SPACED_CFG\")]\npub fn other() {}\n",
+            ),
+            (
+                "newline inner cfg_attr(test)",
+                "#\n! [cfg_attr(test, doc = \"FORBIDDEN_SPACED_CFG\")]\npub fn other() {}\n",
+            ),
+        ] {
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("FORBIDDEN_SPACED_CFG")
+                            && !text.contains("cfg")
+                            && text.contains("other"),
+                        "{label}: spaced inner test cfg attribute leaked: {text}"
+                    );
+                    let error = check_for_testing_uses_small_max_db_size(&text)
+                        .expect_err("spaced inner cfg(test) must not supply production");
+                    assert!(
+                        error.contains("for_testing exists"),
+                        "{label}: error must say production for_testing is missing: {error}"
+                    );
+                }
+            }
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, replacement) in [
+            (
+                "spaced inner WAL allow",
+                "# ! [allow(Database::new)]\n    const DOC: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+            (
+                "newline inner WAL allow",
+                "#\n! [allow(Database::new)]\n    const DOC: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+        ] {
+            let attributed_wal = valid_wal.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                replacement,
+            );
+            assert_ne!(attributed_wal, valid_wal);
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("Database::new")
+                            && !text.contains("allow")
+                            && text.contains("DOC"),
+                        "{label}: spaced inner WAL attribute leaked or item dropped: {text}"
+                    );
+                    let error = check_wal_recovery_source_contract(&text)
+                        .expect_err("spaced inner WAL attribute opens must not satisfy WAL guard");
+                    assert!(
+                        error.contains("every production open")
+                            && error.contains("inside open_in_mode"),
+                        "{label}: error must name shared-opener invariant: {error}"
+                    );
+                }
+            }
+        }
+
+        let spaced_wal_doc = format!(
+            "# [doc = \"FORBIDDEN_WAL_SPACED Database::new\"]\n{}",
+            valid_wal
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), spaced_wal_doc)])
+            .expect("spaced outer WAL doc fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("FORBIDDEN_WAL_SPACED")
+                && !text.contains("# [")
+                && text.contains("open_in_mode"),
+            "spaced outer WAL doc attribute leaked into production: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("production WAL after spaced outer doc attribute must pass");
+
+        for (label, source) in [
+            (
+                "spaced WAL inner cfg(test)",
+                "# ! [cfg(test)]\npub fn other() {}\n",
+            ),
+            (
+                "newline WAL inner cfg(test)",
+                "#\n! [cfg(test)]\npub fn other() {}\n",
+            ),
+            (
+                "spaced WAL inner cfg_attr(test)",
+                "# ! [cfg_attr(test, doc = \"FORBIDDEN_SPACED_CFG\")]\npub fn other() {}\n",
+            ),
+        ] {
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("FORBIDDEN_SPACED_CFG") && !text.contains("cfg"),
+                        "{label}: spaced inner test cfg attribute leaked: {text}"
+                    );
+                }
+            }
+        }
+
+        let positive_for_testing = "# ! [doc = \"kept spaced inner\"]\n# [allow(dead_code)]\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            positive_for_testing.to_string(),
+        )])
+        .expect("spaced positive for_testing fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept spaced inner")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "spaced non-test attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+            "production for_testing after spaced attributes must remain evidence: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("production for_testing after spaced attributes must pass");
+
+        let positive_wal = format!(
+            "# ! [doc = \"kept spaced wal\"]\n# [allow(dead_code)]\n{}",
+            valid_wal
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), positive_wal)])
+            .expect("spaced positive WAL fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept spaced wal")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "spaced non-test WAL attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("open_in_mode"),
+            "production WAL after spaced attributes must remain evidence: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("production WAL after spaced attributes must pass");
     }
 
     #[test]
