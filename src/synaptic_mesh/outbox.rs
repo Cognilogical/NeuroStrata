@@ -431,14 +431,21 @@ impl Outbox {
             );
         }
         let mut file = open_private_append(&wal)?;
-        // The same write as the event outbox: a failed append leaves the file
-        // as it was, so a retry starts at a clean boundary.
-        if let Err(failure) = crate::events::outbox::write_line_durably(&mut file, line.as_bytes())
+        let prior_len = file
+            .metadata()
+            .map_err(|e| format!("outbox WAL metadata failed: {e}"))?
+            .len();
+        if let Err(error) = file
+            .write_all(line.as_bytes())
+            .and_then(|()| file.sync_all())
         {
-            if !failure.rolled_back {
-                tracing::error!("mesh outbox: a failed append could not be undone");
+            // Roll back the partial line so a retry starts at a clean boundary
+            // instead of relying on this truncate-on-next-append repair.
+            if let Err(undo) = crate::util::truncate_open_file(&file, prior_len) {
+                tracing::error!("mesh outbox: a failed append could not be undone: {undo}");
             }
-            return Err(format!("outbox WAL append failed: {}", failure.error));
+            let _ = file.sync_all();
+            return Err(format!("outbox WAL append failed: {error}"));
         }
         Ok(())
     }
