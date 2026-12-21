@@ -503,6 +503,31 @@ def _extract_impl_methods(tokens: list[Token], start: int, end: int) -> list[tup
     return methods
 
 
+_NON_SEMANTIC_INNER_ATTRS = frozenset(
+    {"allow", "warn", "deny", "forbid", "expect", "doc"}
+)
+
+
+def _is_semantic_inner_attr(inner_tokens: list[Token]) -> bool:
+    if (
+        len(inner_tokens) < 5
+        or inner_tokens[0].text != "#"
+        or inner_tokens[1].text != "!"
+        or inner_tokens[2].text != "["
+        or inner_tokens[-1].text != "]"
+    ):
+        return True
+    path_idx = 3
+    tok = inner_tokens[path_idx]
+    if tok.kind != "ident":
+        return True
+    if path_idx > 0 and inner_tokens[path_idx - 1].text == "::":
+        return True
+    if path_idx + 1 < len(inner_tokens) and inner_tokens[path_idx + 1].text == "::":
+        return True
+    return _normalized_ident_text(tok.text) not in _NON_SEMANTIC_INNER_ATTRS
+
+
 def _parse_items(
     tokens: list[Token],
     start: int,
@@ -515,6 +540,7 @@ def _parse_items(
     declared_contexts: dict[tuple[str, ...], tuple[Token, ...]] | None = None,
 ) -> None:
     module_prefix = "::".join(module)
+    module_context = context
     use_count = 0
     extern_count = 0
     i = start
@@ -531,12 +557,13 @@ def _parse_items(
         else:
             exclude = set(exclude_indices)
         key = f"{kind}:{module_prefix}::{key_tail}" if module_prefix else f"{kind}:{key_tail}"
-        digest = hash_tokens(item_tokens, exclude, context)
+        digest = hash_tokens(item_tokens, exclude, module_context)
         if kind == "macro_call":
             items.append(
                 {
                     "kind": kind,
                     "key": key,
+                    "module": module_prefix,
                     "file": file_rel,
                     "line": item_tokens[0].line,
                     "hash": digest,
@@ -556,6 +583,7 @@ def _parse_items(
             {
                 "kind": kind,
                 "key": key,
+                "module": module_prefix,
                 "file": file_rel,
                 "line": item_tokens[0].line,
                 "hash": digest,
@@ -592,6 +620,8 @@ def _parse_items(
             inner_tokens = tokens[i:close]
             i = close
             record_inner("inner_attr", inner_tokens)
+            if _is_semantic_inner_attr(inner_tokens):
+                module_context = module_context + tuple(inner_tokens)
             continue
         if tokens[i].text in ("}", ")", "]"):
             raise VerifierError(f"unbalanced delimiter {tokens[i].text!r} at {file_rel}:{tokens[i].line}")
@@ -847,13 +877,13 @@ def _parse_items(
             if i < end and tokens[i].text == ";":
                 if declared_contexts is not None:
                     declared_contexts[tuple(module + [mod_segment])] = (
-                        context + tuple(prefix) + tuple(head)
+                        module_context + tuple(prefix) + tuple(head)
                     )
                 record("mod", mod_segment, item_tokens, name_idx)
                 i += 1
                 continue
             if i < end and tokens[i].text == "{":
-                child_context = context + tuple(prefix) + tuple(head)
+                child_context = module_context + tuple(prefix) + tuple(head)
                 if declared_contexts is not None:
                     declared_contexts[tuple(module + [mod_segment])] = child_context
                 record("mod", mod_segment, item_tokens, name_idx)
@@ -1168,6 +1198,8 @@ def load_base_manifest(path_arg: str) -> list[dict]:
             raise VerifierError(f"malformed manifest item {idx}: invalid hash")
         if not isinstance(item["tokens"], int) or isinstance(item["tokens"], bool) or item["tokens"] <= 0:
             raise VerifierError(f"malformed manifest item {idx}: invalid tokens")
+        if "module" in item and not isinstance(item["module"], str):
+            raise VerifierError(f"malformed manifest item {idx}: invalid module")
         if item["key"] in seen:
             raise VerifierError(f"duplicate key in base manifest: {item['key']}")
         seen.add(item["key"])
@@ -1344,6 +1376,12 @@ def _item_module(key: str) -> str:
     return ""
 
 
+def _item_enclosing_module(item: dict) -> str:
+    if "module" in item:
+        return item["module"]
+    return _item_module(item["key"])
+
+
 def _ordered_tokens(items: list[dict]) -> list[dict]:
     return [item for item in items if item["kind"] in ("use", "extern")]
 
@@ -1379,7 +1417,7 @@ def _verify_ordered_items(
 
     current_left = list(effective_current)
     base_module_hashes = Counter(
-        (_item_module(item["key"]), item["hash"]) for item in effective_base
+        (_item_enclosing_module(item), item["hash"]) for item in effective_base
     )
     unmatched_base: list[dict] = []
     for base_item in effective_base:
@@ -1404,13 +1442,13 @@ def _verify_ordered_items(
             if current_item["hash"] != base_item["hash"]:
                 failures.append(f"changed: {base_key} (moved to {target})")
             continue
-        module = _item_module(base_key)
+        module = _item_enclosing_module(base_item)
         match_idx = next(
             (
                 idx
                 for idx, current_item in enumerate(current_left)
                 if current_item["hash"] == base_item["hash"]
-                and _item_module(current_item["key"]) == module
+                and _item_enclosing_module(current_item) == module
             ),
             None,
         )
@@ -1440,7 +1478,7 @@ def _verify_ordered_items(
                 f"missing: {key} ({base_item['file']}:{base_item['line']})"
             )
     for current_item in current_left:
-        module = _item_module(current_item["key"])
+        module = _item_enclosing_module(current_item)
         label = (
             "duplicate"
             if base_module_hashes[(module, current_item["hash"])] > 0
@@ -1458,7 +1496,7 @@ def _verify_ordered_items(
         for item in sorted(
             items, key=lambda entry: (entry["file"], entry["line"], entry["key"])
         ):
-            grouped.setdefault((item["kind"], _item_module(item["key"])), []).append(
+            grouped.setdefault((item["kind"], _item_enclosing_module(item)), []).append(
                 item
             )
         return {
@@ -1501,12 +1539,12 @@ def _verify_macro_sensitive_order(
     for item in base_items:
         if item["kind"] in ordered_kinds:
             continue
-        base_by_module.setdefault(_item_module(item["key"]), []).append(item)
+        base_by_module.setdefault(_item_enclosing_module(item), []).append(item)
     current_by_module: dict[str, list[dict]] = {}
     for item in current_items:
         if item["kind"] in ordered_kinds:
             continue
-        current_by_module.setdefault(_item_module(item["key"]), []).append(item)
+        current_by_module.setdefault(_item_enclosing_module(item), []).append(item)
     for module in sorted(set(base_by_module) & set(current_by_module)):
         base_group = sorted(
             base_by_module[module], key=lambda item: (item["file"], item["line"])
@@ -1671,14 +1709,14 @@ def verify_tree(
                 failures.append(f"changed: {base_key} (renamed to {target})")
             continue
         leaf = _leaf_name(base_key)
-        module = _item_module(base_key)
+        module = _item_enclosing_module(base_item)
         candidates = [
             key
             for key, item in remaining.items()
             if item["kind"] == base_item["kind"]
             and item["hash"] == base_item["hash"]
             and _leaf_name(key) == leaf
-            and _item_module(key) == module
+            and _item_enclosing_module(item) == module
         ]
         if len(candidates) == 1:
             chosen = candidates[0]
@@ -1695,7 +1733,7 @@ def verify_tree(
                     for key, item in remaining.items()
                     if item["kind"] == "macro_call"
                     and item["hash"] == base_item["hash"]
-                    and _item_module(key) == module
+                    and _item_enclosing_module(item) == module
                 ]
                 if len(fallback) == 1:
                     chosen = fallback[0]

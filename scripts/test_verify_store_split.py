@@ -423,13 +423,24 @@ tokio::task_local! { static T: i32; }
             "macro_call:store::ladybug::tokio::task_local!",
         }
         self.assertEqual(found, expected)
+        modules_by_key = {
+            "impl:store::ladybug::Thing::one,two": "store::ladybug",
+            "fn:store::ladybug::tests::works": "store::ladybug::tests",
+        }
         for item in doc["items"]:
             self.assertEqual(
-                set(item), {"kind", "key", "file", "line", "hash", "tokens"}
+                set(item),
+                {"kind", "key", "module", "file", "line", "hash", "tokens"},
             )
             self.assertEqual(len(item["hash"]), 64)
             self.assertGreater(item["tokens"], 0)
             self.assertIsInstance(item["line"], int)
+            if item["key"] in modules_by_key:
+                self.assertEqual(
+                    item["module"], modules_by_key[item["key"]]
+                )
+            else:
+                self.assertTrue(item["module"].startswith("store::ladybug"))
 
     def test_imports_are_hashed_with_mutation_and_relocation_controls(self) -> None:
         source = (
@@ -1759,6 +1770,350 @@ pub(crate) type Alias<T> = Vec<T>;
             plain_hash = next(i["hash"] for i in plain_doc["items"] if i["key"] == key)
             attr_hash = next(i["hash"] for i in attr_doc_two["items"] if i["key"] == key)
             self.assertEqual(plain_hash, attr_hash)
+
+    def test_semantic_inner_attr_blocks_descendant_move_to_production(self) -> None:
+        base_source = (
+            "struct S;\n"
+            "trait T { fn choose() -> i32 { 1 } }\n"
+            "impl T for S {}\n"
+            "mod gated {\n"
+            "    #![cfg(test)]\n"
+            "    use super::S;\n"
+            "    impl S { fn choose() -> i32 { 2 } }\n"
+            "}\n"
+        )
+        write(self.root, "src/store/ladybug.rs", base_source)
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        head_source = (
+            "struct S;\n"
+            "trait T { fn choose() -> i32 { 1 } }\n"
+            "impl T for S {}\n"
+            "mod gated {\n"
+            "    #![cfg(test)]\n"
+            "    use super::S;\n"
+            "}\n"
+            "impl S { fn choose() -> i32 { 2 } }\n"
+        )
+        write(self.root, "src/store/ladybug.rs", head_source)
+        move_map = self.root / "move-map.json"
+        move_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "impl:store::ladybug::gated::S::choose": (
+                            "impl:store::ladybug::S::choose"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(base, self.root, "--move-map", str(move_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("impl:store::ladybug::gated::S::choose", combined)
+
+    def test_semantic_inner_attr_blocks_external_child_move_to_production(self) -> None:
+        shell = (
+            "mod gated {\n"
+            "    #![cfg(test)]\n"
+            "    mod child;\n"
+            "}\n"
+        )
+        write(self.root, "src/store/ladybug.rs", shell)
+        write(
+            self.root,
+            "src/store/ladybug/gated/child.rs",
+            "fn secret() -> i32 { 2 }\n",
+        )
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            shell + "fn secret() -> i32 { 2 }\n",
+        )
+        write(self.root, "src/store/ladybug/gated/child.rs", "")
+        move_map = self.root / "move-map.json"
+        move_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "fn:store::ladybug::gated::child::secret": (
+                            "fn:store::ladybug::secret"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(base, self.root, "--move-map", str(move_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("fn:store::ladybug::gated::child::secret", combined)
+
+    def test_semantic_inner_attr_variants_block_descendant_move(self) -> None:
+        cases = [
+            ("raw-cfg", "#![r#cfg(test)]"),
+            ("cfg-attr", "#![cfg_attr(all(), cfg(test))]"),
+            ("macro-use", "#![macro_use]"),
+        ]
+        for label, attr in cases:
+            with self.subTest(attr=label):
+                write(
+                    self.root,
+                    "src/store/ladybug.rs",
+                    f"mod gated {{\n    {attr}\n    fn gated_only() -> i32 {{ 1 }}\n}}\n",
+                )
+                base = self.root / f"base-{label}.json"
+                self.assertEqual(
+                    inventory(self.root, base).returncode, 0, label
+                )
+                write(
+                    self.root,
+                    "src/store/ladybug.rs",
+                    f"mod gated {{\n    {attr}\n}}\nfn gated_only() -> i32 {{ 1 }}\n",
+                )
+                move_map = self.root / f"map-{label}.json"
+                move_map.write_text(
+                    json.dumps(
+                        {
+                            "renames": {
+                                "fn:store::ladybug::gated::gated_only": (
+                                    "fn:store::ladybug::gated_only"
+                                )
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                result = verify(base, self.root, "--move-map", str(move_map))
+                self.assertNotEqual(
+                    result.returncode, 0, result.stdout + result.stderr
+                )
+                combined = result.stdout + result.stderr
+                self.assertIn("changed:", combined, label)
+                self.assertIn("fn:store::ladybug::gated::gated_only", combined, label)
+
+    def test_semantic_inner_attr_inline_to_external_extraction_passes(self) -> None:
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "mod gated {\n    #![cfg(test)]\n    fn helper() -> i32 { 1 }\n}\n",
+        )
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        write(self.root, "src/store/ladybug.rs", "mod gated;\n")
+        write(
+            self.root,
+            "src/store/ladybug/gated.rs",
+            "#![cfg(test)]\nfn helper() -> i32 { 1 }\n",
+        )
+        result = verify(base, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_impl_macro_sensitive_order_uses_enclosing_module(self) -> None:
+        root = self.root / "impl-order"
+        write(
+            root,
+            "src/store/ladybug/a.rs",
+            "macro_rules! pick { () => { 1 }; }\n",
+        )
+        write(
+            root,
+            "src/store/ladybug/b.rs",
+            "macro_rules! pick { () => { 2 }; }\n",
+        )
+        base_source = (
+            "#[macro_use] mod a;\n"
+            "struct S;\n"
+            "impl S { fn selected() -> i32 { pick!() } }\n"
+            "#[macro_use] mod b;\n"
+        )
+        write(root, "src/store/ladybug.rs", base_source)
+        base = self.root / "impl-order-base.json"
+        self.assertEqual(
+            inventory(root, base).returncode, 0, "inventory failed"
+        )
+        doc = json.loads(base.read_text(encoding="utf-8"))
+        impl_item = next(
+            item
+            for item in doc["items"]
+            if item["key"] == "impl:store::ladybug::S::selected"
+        )
+        self.assertEqual(impl_item.get("module"), "store::ladybug")
+        result = verify(base, root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "struct S;\n"
+            "#[macro_use] mod b;\n"
+            "impl S { fn selected() -> i32 { pick!() } }\n",
+        )
+        result = verify(base, root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("order", combined)
+        self.assertIn("impl:store::ladybug::S::selected", combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+
+    def test_qualified_impl_ancestry_uses_enclosing_module(self) -> None:
+        root = self.root / "qualified-impl-order"
+        write(
+            root,
+            "src/store/ladybug/a.rs",
+            "pub struct S;\nmacro_rules! pick { () => { 1 }; }\n",
+        )
+        write(
+            root,
+            "src/store/ladybug/b.rs",
+            "macro_rules! pick { () => { 2 }; }\n",
+        )
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "impl a::S { fn selected() -> i32 { pick!() } }\n"
+            "#[macro_use] mod b;\n",
+        )
+        base = self.root / "qualified-impl-base.json"
+        self.assertEqual(inventory(root, base).returncode, 0)
+        doc = json.loads(base.read_text(encoding="utf-8"))
+        impl_items = [
+            item for item in doc["items"] if item["kind"] == "impl"
+        ]
+        self.assertEqual(len(impl_items), 1)
+        self.assertEqual(impl_items[0].get("module"), "store::ladybug")
+        self.assertIn("selected", impl_items[0]["key"])
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            "impl a::S { fn selected() -> i32 { pick!() } }\n",
+        )
+        result = verify(base, root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("order", combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+
+    def test_path_qualified_macro_call_ancestry_uses_enclosing_module(self) -> None:
+        root = self.root / "macro-call-order"
+        write(
+            root,
+            "src/store/ladybug/a.rs",
+            "macro_rules! pick { () => { 1 }; }\n",
+        )
+        write(
+            root,
+            "src/store/ladybug/b.rs",
+            "macro_rules! pick { () => { 2 }; }\n",
+        )
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "tokio::task_local! { static T: i32; }\n"
+            "#[macro_use] mod b;\n",
+        )
+        base = self.root / "macro-call-base.json"
+        self.assertEqual(inventory(root, base).returncode, 0)
+        doc = json.loads(base.read_text(encoding="utf-8"))
+        macro_items = [
+            item for item in doc["items"] if item["kind"] == "macro_call"
+        ]
+        self.assertEqual(len(macro_items), 1)
+        self.assertEqual(macro_items[0].get("module"), "store::ladybug")
+        macro_key = macro_items[0]["key"]
+        write(
+            root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            "tokio::task_local! { static T: i32; }\n",
+        )
+        result = verify(base, root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("order", combined)
+        self.assertIn(macro_key, combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+
+    def test_enclosing_module_order_controls_pass(self) -> None:
+        a_source = "macro_rules! pick { () => { 1 }; }\n"
+        b_source = "macro_rules! pick { () => { 2 }; }\n"
+        external_source = (
+            "#[macro_use] mod a;\n"
+            "struct S;\n"
+            "impl S { fn selected() -> i32 { pick!() } }\n"
+            "#[macro_use] mod b;\n"
+        )
+        external_root = self.root / "order-external-control"
+        write(external_root, "src/store/ladybug/a.rs", a_source)
+        write(external_root, "src/store/ladybug/b.rs", b_source)
+        write(external_root, "src/store/ladybug.rs", external_source)
+        base = self.root / "order-external-base.json"
+        self.assertEqual(inventory(external_root, base).returncode, 0)
+        result = verify(base, external_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        inline_root = self.root / "order-inline-control"
+        inline_source = (
+            "#[macro_use]\n"
+            "mod a {\n"
+            "    macro_rules! pick { () => { 1 }; }\n"
+            "}\n"
+            "struct S;\n"
+            "impl S { fn selected() -> i32 { pick!() } }\n"
+            "#[macro_use]\n"
+            "mod b {\n"
+            "    macro_rules! pick { () => { 2 }; }\n"
+            "}\n"
+        )
+        write(inline_root, "src/store/ladybug.rs", inline_source)
+        base = self.root / "order-inline-base.json"
+        self.assertEqual(inventory(inline_root, base).returncode, 0)
+        result = verify(base, inline_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(inline_root, "src/store/ladybug.rs", external_source)
+        write(inline_root, "src/store/ladybug/a.rs", a_source)
+        write(inline_root, "src/store/ladybug/b.rs", b_source)
+        result = verify(base, inline_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_manifest_module_field_validation_and_legacy_fallback(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "fn a() { 1 }\n")
+        base = self.root / "base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        doc = json.loads(base.read_text(encoding="utf-8"))
+        for item in doc["items"]:
+            self.assertEqual(item.get("module"), "store::ladybug")
+
+        malformed = self.root / "malformed-module.json"
+        bad_doc = json.loads(base.read_text(encoding="utf-8"))
+        bad_doc["items"][0]["module"] = 7
+        malformed.write_text(json.dumps(bad_doc), encoding="utf-8")
+        result = verify(malformed, self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid module", result.stderr.lower())
+
+        legacy = self.root / "legacy.json"
+        legacy_doc = json.loads(base.read_text(encoding="utf-8"))
+        for item in legacy_doc["items"]:
+            item.pop("module", None)
+        legacy.write_text(json.dumps(legacy_doc), encoding="utf-8")
+        result = verify(legacy, self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_move_map_stale_and_duplicate_targets_rejected(self) -> None:
         write(self.root, "src/store/ladybug.rs", "fn a() { 1 }\nfn b() { 2 }\n")
@@ -3358,7 +3713,22 @@ class BaselineArtifactTests(unittest.TestCase):
             self.assertEqual(result.stderr, "")
             manifest = json.loads(out.read_text(encoding="utf-8"))
         manifest_items = manifest["items"]
-        canonical_items = sorted(manifest_items, key=lambda item: item["key"])
+        # The frozen baseline inventory hash covers the original manifest schema
+        # (without the additive "module" field); project each item onto that
+        # historical field set so the frozen hash stays verifiable, and assert
+        # the new field separately.
+        legacy_fields = ("kind", "key", "file", "line", "hash", "tokens")
+        canonical_items = [
+            {field: item[field] for field in legacy_fields}
+            for item in sorted(manifest_items, key=lambda item: item["key"])
+        ]
+        for item in manifest_items:
+            self.assertIn("module", item)
+            self.assertIsInstance(item["module"], str)
+            self.assertTrue(
+                item["module"] == "store::ladybug"
+                or item["module"].startswith("store::ladybug::")
+            )
         canonical_json = json.dumps(
             canonical_items, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
