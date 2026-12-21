@@ -26095,6 +26095,329 @@ exit 0
         assert_eq!(past["holder"]["session_id"], "ses_a", "{task}");
     }
 
+    /// What a holder-naming refusal may disclose about the claim it refuses.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Names {
+        /// Nothing about the holder: only the task and the way out.
+        Nothing,
+        /// The claim's age, never the holder's identity.
+        Age,
+        /// The holder's agent id (a subagent) and the age, never the session.
+        AgentAndAge,
+    }
+
+    /// F0119 (#746): every refusal that can name a holder, and exactly what
+    /// it may name. The test below drives each code through production code
+    /// and asserts this table: no stored holder session id ever leaks, the
+    /// agent id only where the census allows it. A new refusal code must be
+    /// added here, and a widened one fails.
+    const HOLDER_NAMING_REFUSALS: &[(claim::RefusalCode, Names)] = &[
+        (claim::RefusalCode::HolderLive, Names::Age),
+        (claim::RefusalCode::TakeoverReasonRequired, Names::Nothing),
+        (claim::RefusalCode::TakeoverHolderMissing, Names::Nothing),
+        (claim::RefusalCode::TakeoverHolderChanged, Names::Nothing),
+        (
+            claim::RefusalCode::TakeoverAuthorityRequired,
+            Names::Nothing,
+        ),
+        (claim::RefusalCode::TakeoverUnconfirmed, Names::Nothing),
+        (claim::RefusalCode::StatusHolderOnly, Names::AgentAndAge),
+        (claim::RefusalCode::UnreadableTaskRow, Names::Nothing),
+    ];
+
+    #[tokio::test]
+    async fn every_holder_naming_refusal_names_only_what_its_census_allows() {
+        use crate::server::with_authenticated_principal_for_test;
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let seeded = claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-a" })).await;
+        assert!(!seeded.starts_with("ERROR"), "{seeded}");
+        let held = |extra: Value| {
+            let mut args = json!({ "takeover": true, "reason": "owner says so" });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            args
+        };
+
+        let driven: Vec<(claim::RefusalCode, String)> = vec![
+            (
+                claim::RefusalCode::HolderLive,
+                claim_with(&store, &id, "ses_b", json!({})).await,
+            ),
+            (
+                claim::RefusalCode::TakeoverReasonRequired,
+                claim_with(&store, &id, "ses_b", json!({ "takeover": true })).await,
+            ),
+            (
+                claim::RefusalCode::TakeoverHolderMissing,
+                claim_with(&store, &id, "ses_b", held(json!({}))).await,
+            ),
+            (
+                claim::RefusalCode::TakeoverHolderChanged,
+                claim_with(
+                    &store,
+                    &id,
+                    "ses_b",
+                    held(json!({ "holder_session_id": "ses_x" })),
+                )
+                .await,
+            ),
+            (
+                claim::RefusalCode::TakeoverAuthorityRequired,
+                with_authenticated_principal_for_test(
+                    "anonymous",
+                    claim_with(
+                        &store,
+                        &id,
+                        "ses_b",
+                        held(json!({ "holder_session_id": "ses_a" })),
+                    ),
+                )
+                .await,
+            ),
+            (
+                claim::RefusalCode::TakeoverUnconfirmed,
+                with_authenticated_principal_for_test(
+                    "admin",
+                    claim_with(
+                        &store,
+                        &id,
+                        "ses_b",
+                        held(json!({ "holder_session_id": "ses_a",
+                                     "holder_claimed_at": "2020-01-01T00:00:00Z" })),
+                    ),
+                )
+                .await,
+            ),
+            (
+                claim::RefusalCode::StatusHolderOnly,
+                update_with(&store, &id, json!({ "session_id": "ses_b", "priority": 0 })).await,
+            ),
+            (
+                claim::RefusalCode::UnreadableTaskRow,
+                claim::refuse_non_holder(&json!("not a row"), Some("ses_b"), 0)
+                    .expect("an unreadable row is refused"),
+            ),
+        ];
+
+        let mut censused: Vec<&str> = HOLDER_NAMING_REFUSALS
+            .iter()
+            .map(|(code, _)| code.as_str())
+            .collect();
+        censused.sort_unstable();
+        let mut all: Vec<&str> = claim::RefusalCode::ALL.iter().map(|c| c.as_str()).collect();
+        all.sort_unstable();
+        assert_eq!(
+            censused, all,
+            "every refusal code needs exactly one census entry"
+        );
+
+        let age = regex::Regex::new(r"\d+s ago").unwrap();
+        for (code, names) in HOLDER_NAMING_REFUSALS {
+            let reply = &driven
+                .iter()
+                .find(|(driven, _)| driven == code)
+                .unwrap_or_else(|| panic!("no driven reply for {code:?}"))
+                .1;
+            assert_eq!(claim::refusal_code(reply), Some(*code), "{reply}");
+            for forbidden in ["ses_a", "ses_x", "2020-01-01"] {
+                assert!(
+                    !reply.contains(forbidden),
+                    "{code:?} must not leak {forbidden}: {reply}"
+                );
+            }
+            match names {
+                Names::Nothing => {
+                    assert!(
+                        !reply.contains("sub-a"),
+                        "{code:?} names the agent: {reply}"
+                    );
+                    assert!(!age.is_match(reply), "{code:?} names an age: {reply}");
+                }
+                Names::Age => {
+                    assert!(
+                        !reply.contains("sub-a"),
+                        "{code:?} names the agent: {reply}"
+                    );
+                    assert!(age.is_match(reply), "{code:?} names no age: {reply}");
+                }
+                Names::AgentAndAge => {
+                    assert!(
+                        reply.contains("agent 'sub-a'"),
+                        "{code:?} must name the holder's agent: {reply}"
+                    );
+                    assert!(age.is_match(reply), "{code:?} names no age: {reply}");
+                }
+            }
+        }
+    }
+
+    /// F0126 (#746): every production place an optional caller session enters
+    /// the task authority, how many there are, and what a missing one may do.
+    /// A sessionless call is never a bypass: it is a non-holder to any claim.
+    const OPTIONAL_CALLER_SESSIONS: &[(&str, usize, &str)] = &[
+        (
+            "src/server.rs",
+            1,
+            "the task tool helper: update/complete pass an omitted session_id as None; a claim refuses without one",
+        ),
+        (
+            "src/rdf/action.rs",
+            1,
+            "an action invocation's session reaches TransitionBy, which may be absent",
+        ),
+        (
+            "src/task/claim.rs",
+            2,
+            "relation_of (no session is a non-holder to a claim, unheld to none) and refuse_non_holder (the update/complete check)",
+        ),
+        (
+            "src/task/mod.rs",
+            1,
+            "TransitionBy: the kinetic task step's holder check",
+        ),
+    ];
+
+    /// F0126 (#746): the census above is every optional caller session in
+    /// production code -- a new entry point must be added, and a removed one
+    /// must leave.
+    #[test]
+    fn optional_caller_session_sites_match_the_census() {
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&root.join("src"), &mut files);
+        let pattern = regex::Regex::new(r"caller_session\s*:\s*Option").unwrap();
+        let mut found: std::collections::BTreeMap<String, usize> = Default::default();
+        for path in files {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let code = std::fs::read_to_string(&path).unwrap();
+            let count = pattern.find_iter(&code).count();
+            if count > 0 {
+                found.insert(rel, count);
+            }
+        }
+        let expected: std::collections::BTreeMap<String, usize> = OPTIONAL_CALLER_SESSIONS
+            .iter()
+            .map(|(rel, count, _)| (rel.to_string(), *count))
+            .collect();
+        assert_eq!(
+            found, expected,
+            "optional caller sessions changed; update OPTIONAL_CALLER_SESSIONS"
+        );
+    }
+
+    /// F0126 (#746): through every entry surface that can omit a session, a
+    /// live holder is still protected, and an unheld row is still writable.
+    #[tokio::test]
+    async fn a_sessionless_caller_never_bypasses_a_live_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let seeded = claim_with(&store, &id, "ses_a", json!({ "agent_id": "sub-a" })).await;
+        assert!(!seeded.starts_with("ERROR"), "{seeded}");
+
+        let claim_reply =
+            handle_task_claim(json!({ "namespace": "MyProj", "id": id }), store.clone()).await;
+        // A claim itself needs a session: no session is no claim, never a
+        // silent holder.
+        assert!(claim_reply.starts_with("ERROR"), "{claim_reply}");
+        assert!(!claim_reply.contains("ses_a"), "{claim_reply}");
+        let update_reply = update_with(&store, &id, json!({ "priority": 0 })).await;
+        assert_eq!(
+            claim::refusal_code(&update_reply),
+            Some(claim::RefusalCode::StatusHolderOnly),
+            "{update_reply}"
+        );
+        let complete_reply = complete_with(&store, &id, json!({}))
+            .await
+            .expect_err("a sessionless completion is refused");
+        assert_eq!(
+            claim::refusal_code(&complete_reply),
+            Some(claim::RefusalCode::StatusHolderOnly),
+            "{complete_reply}"
+        );
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let by = TransitionBy {
+            actor: "op",
+            session: "",
+            caller_session: None,
+        };
+        let transition = stage_task_transition_at(
+            &id,
+            &payload,
+            "open",
+            "go",
+            &by,
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            claim::refusal_code(&transition),
+            Some(claim::RefusalCode::StatusHolderOnly),
+            "{transition}"
+        );
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+
+        // No holder to protect: a sessionless field update still lands.
+        let free = create_task(&store, "MyProj", "free work", 2).await;
+        let ok = update_with(&store, &free, json!({ "priority": 0 })).await;
+        assert!(!ok.starts_with("ERROR"), "{ok}");
+        assert_eq!(stored_task(&store, &free).await["priority"], 0);
+    }
+
+    /// F0126 (#746): claim_into has no dead binding. Every simple `let` name
+    /// in the function is read again after it is bound, so a binding kept for
+    /// a removed branch cannot linger (clippy's `unused_variables` is the
+    /// first line; this pins the value-level ones a later edit could shadow
+    /// into disuse).
+    #[test]
+    fn claim_into_reads_every_binding_it_makes() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/task/mod.rs"),
+        )
+        .unwrap();
+        let lines: Vec<&str> = src.lines().collect();
+        let start = lines
+            .iter()
+            .position(|l| l.starts_with("pub(crate) async fn claim_into"))
+            .expect("claim_into exists");
+        // Top-level items start at column 0, so the first bare `}` closes it.
+        let end = lines[start + 1..]
+            .iter()
+            .position(|l| *l == "}")
+            .map(|i| i + start + 1)
+            .expect("claim_into ends");
+        let body = lines[start..=end].join("\n");
+        let binding = regex::Regex::new(r"\blet\s+(?:mut\s+)?([a-z_][a-z0-9_]*)\s*=").unwrap();
+        let names: std::collections::BTreeSet<&str> = binding
+            .captures_iter(&body)
+            .map(|c| c.get(1).unwrap().as_str())
+            .collect();
+        assert!(names.len() > 10, "claim_into parse looks wrong: {names:?}");
+        for name in names {
+            let uses = regex::Regex::new(&format!(r"\b{name}\b"))
+                .unwrap()
+                .find_iter(&body)
+                .count();
+            assert!(uses > 1, "binding {name} is never read after it is made");
+        }
+    }
+
     /// #672 P1-B / #723: a request delegated as `alice` must not inherit the
     /// daemon's `admin` base principal for the takeover gate. The MCP entrypoint
     /// scopes the delegated identity, and `claim_into` must read that scoped

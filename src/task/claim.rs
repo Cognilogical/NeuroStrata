@@ -2343,6 +2343,190 @@ mod tests {
         assert!(code.contains("t[\"branch\"]"));
     }
 
+    /// The agent fragment of a claim: `Holder.agent_id`, the subagent id
+    /// that makes a subagent's claim its own. Every production site that
+    /// stores, copies, compares or exposes it, as `file`, compact access,
+    /// how many times, and why it is there. The census test asserts the scan
+    /// finds exactly this multiset: a new site must be added here with a
+    /// reason, and a removed one must leave.
+    const AGENT_FRAGMENT_SITES: &[(&str, &str, usize, &str)] = &[
+        // The fragment's definition and the only caller write.
+        (
+            "src/task/claim.rs",
+            "agent_id:",
+            6,
+            "Holder field; of_caller's parameter and write (blank filtered); the holders built with no agent: a synthesized taken-over end, the legacy fallback, and a backfilled holder",
+        ),
+        (
+            "src/task/claim.rs",
+            "\"agent_id\"",
+            1,
+            "redacted_holder_view exposes the agent and never the session id",
+        ),
+        (
+            "src/task/claim.rs",
+            "h.agent_id",
+            1,
+            "redacted_holder_view exposes the agent and never the session id",
+        ),
+        (
+            "src/task/claim.rs",
+            "c.holder.agent_id",
+            1,
+            "the holder-only refusal names the agent the task is held by",
+        ),
+        // The claim paths that record the caller's agent.
+        (
+            "src/task/mod.rs",
+            "\"agent_id\"",
+            6,
+            "three tool schemas declare it and three claim paths read it (claim, update's claim, update's takeover)",
+        ),
+        (
+            "src/task/mod.rs",
+            "agent_id:",
+            1,
+            "a resolver Caller with no agent: the row is attributed by session alone",
+        ),
+        // Handover carries the fragment to the new session's holder.
+        (
+            "src/task/session_events.rs",
+            "c.holder.agent_id",
+            2,
+            "handover sorts the session's own claim first and copies the agent to the new holder",
+        ),
+        (
+            "src/task/session_events.rs",
+            "agent_id:",
+            2,
+            "the handover's new Holder carries it; the session-file refresh resolves as the session, not an agent",
+        ),
+        // The resolver reads it to prefer a subagent's own claim.
+        (
+            "src/task/resolve.rs",
+            "agent_id:",
+            1,
+            "Caller carries the fragment into the resolver",
+        ),
+        (
+            "src/task/resolve.rs",
+            "caller.agent_id",
+            1,
+            "same_agent compares the claim's agent with the caller's",
+        ),
+        (
+            "src/task/resolve.rs",
+            "c.holder.agent_id",
+            2,
+            "same_agent compares; sessions_own prefers a claim held by the session itself",
+        ),
+        // The delivery scope keys a subagent's context by it.
+        (
+            "src/context/delivered.rs",
+            "agent_id:",
+            3,
+            "SessionScope field, constructor parameter and init",
+        ),
+        (
+            "src/context/delivered.rs",
+            "\"agent_id\"",
+            2,
+            "file_touch validates and reads the scope's agent argument",
+        ),
+        (
+            "src/context/delivered.rs",
+            "s.agent_id",
+            1,
+            "a lifecycle report reaches its principal's subagent scopes",
+        ),
+        (
+            "src/server.rs",
+            "\"agent_id\"",
+            10,
+            "seven tool schema properties, text_arg into the delivery scope, and two task paths reading the argument",
+        ),
+        (
+            "src/server.rs",
+            "agent_id:",
+            4,
+            "the claim and update paths build the holder from the argument; two resolver callers carry no agent",
+        ),
+    ];
+
+    /// Accesses to the agent fragment in `code`: a field read or chain
+    /// (`c.holder.agent_id`), a declaration or struct-literal initializer
+    /// (`agent_id: ...`), or a quoted key (`"agent_id"`). Whitespace is
+    /// collapsed first so a chain split over lines reads as one access, and
+    /// identifiers are never glued together. Prose that merely mentions
+    /// `agent_id` in a string does not match.
+    fn agent_fragment_sites(code: &str) -> Vec<String> {
+        let spaced = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        let pattern = regex::Regex::new(
+            r#"[A-Za-z0-9_]+(?:\s*\.\s*[A-Za-z0-9_]+)*\s*\.\s*agent_id\b|\bagent_id\s*:|\"agent_id\""#,
+        )
+        .unwrap();
+        pattern
+            .find_iter(&spaced)
+            .map(|m| m.as_str().split_whitespace().collect::<String>())
+            .collect()
+    }
+
+    /// F0118 (#746): the census above is the complete table of agent-fragment
+    /// sites. A site the scan finds but the table does not name fails here,
+    /// so the fragment cannot spread to a new file or access unnoticed.
+    #[test]
+    fn the_agent_fragment_is_touched_only_at_the_censused_sites() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&root.join("src"), &mut files);
+        let mut found: std::collections::BTreeMap<String, usize> = Default::default();
+        for path in files {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let code = production_code(&std::fs::read_to_string(&path).unwrap());
+            for access in agent_fragment_sites(&code) {
+                *found.entry(format!("{rel}: {access}")).or_default() += 1;
+            }
+        }
+        let mut expected: std::collections::BTreeMap<String, usize> = Default::default();
+        for (rel, access, count, why) in AGENT_FRAGMENT_SITES {
+            let previous = expected.insert(format!("{rel}: {access}"), *count);
+            assert!(
+                previous.is_none(),
+                "duplicate census entry for {rel} {access} ({why}); raise its count"
+            );
+            assert!(*count > 0, "{rel} {access} ({why}) censuses nothing");
+        }
+        assert_eq!(
+            found, expected,
+            "agent-fragment sites changed; add or remove census entries \
+             (AGENT_FRAGMENT_SITES) with a reason"
+        );
+    }
+
+    /// The agent-fragment scan finds accesses and leaves prose alone.
+    #[test]
+    fn the_agent_fragment_scan_finds_accesses_not_prose() {
+        for code in [
+            r#"let a = c.holder.agent_id.clone();"#,
+            r#"json!({ "agent_id": h.agent_id })"#,
+            r#"agent_id: None"#,
+            r#"arg_str(&args, "agent_id")"#,
+        ] {
+            assert!(!agent_fragment_sites(code).is_empty(), "{code}");
+        }
+        for code in [
+            r#""a subagent (agent_id) always gets everything""#,
+            r#""agent_id must be a string""#,
+            r#"holder_session(row)"#,
+        ] {
+            assert!(agent_fragment_sites(code).is_empty(), "{code}");
+        }
+    }
+
     /// F0087 (#746): every refusal code is produced by production code, and
     /// every tag it can produce parses back. A code with no producer is dead
     /// vocabulary a test could keep asserting forever.
