@@ -6053,6 +6053,9 @@ mod tests {
         // As file_touch_plan builds it for memories stored under "NS", in a
         // request without a principal header.
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Windows keeps the temp folder inside the home folder, and a folder
+        // there without a project marker is refused.
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let caller = request_authenticated_principal(&axum::http::HeaderMap::new());
         let scope = |session: &str, agent: Option<&str>| {
             crate::server::as_principal(&caller, || SessionScope::new("NS", session, agent))
@@ -6132,11 +6135,18 @@ mod tests {
         /// The namespace's project root: reports must come from it to be
         /// applied at all (F0374).
         root: std::path::PathBuf,
+        // Declared before `_base` so it drops while `_base` still holds the
+        // env lock.
+        _home: crate::rebac::tests::HomeGuard,
         _base: crate::test_support::BasePrincipal,
     }
 
     impl LedgerRoutes {
         async fn new(tag: &str) -> Self {
+            let base = crate::test_support::base_principal("admin");
+            // Windows keeps the temp folder inside the home folder, and a
+            // folder there without a project marker is refused.
+            let home = crate::rebac::tests::HomeGuard::empty();
             let root = scratch_root(tag);
             std::fs::create_dir_all(&root).unwrap();
             let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
@@ -6161,7 +6171,8 @@ mod tests {
             Self {
                 state,
                 root,
-                _base: crate::test_support::base_principal("admin"),
+                _home: home,
+                _base: base,
             }
         }
 
