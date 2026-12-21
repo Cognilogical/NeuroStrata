@@ -1798,6 +1798,37 @@ test_ci_caches_are_pinned_and_scoped() {
     # shellcheck disable=SC2016
     grep -q 'name: test (${{ matrix.os }}, report-only)' "$workflow" || { echo "test-report job missing" >&2; return 1; }
 
+    # The platform test job must disable the Bash rustc wrapper before Cargo:
+    # macOS runners ship no flock and Windows Cargo cannot execute the .sh, so
+    # the wrapper dies before rustc and the report-only step hides the failure.
+    local platform_job override_line test_line watch_step
+    platform_job=$(awk '
+        /^  test-report:/ { found = 1 }
+        found && /^  [a-z][a-z-]*:/ && !/^  test-report:/ { exit }
+        found { print }
+    ' "$workflow")
+    [ -n "$platform_job" ] || { echo "could not extract test-report job" >&2; return 1; }
+    override_line=$(printf '%s\n' "$platform_job" | grep -n 'RUSTC_WRAPPER=' | head -1 | cut -d: -f1)
+    test_line=$(printf '%s\n' "$platform_job" | grep -n 'cargo test' | head -1 | cut -d: -f1)
+    [ -n "$override_line" ] && [ -n "$test_line" ] && [ "$override_line" -lt "$test_line" ] \
+        || { echo "platform test job does not disable the rustc wrapper before cargo test" >&2; return 1; }
+
+    # The macOS watcher path is gated, not report-only: kqueue/FSEvents exists
+    # on no other CI platform, so its step must not carry continue-on-error.
+    watch_step=$(printf '%s\n' "$platform_job" | awk '
+        /Test macOS watcher path \(gating\)/ { found = 1 }
+        found && /^      - / && !/Test macOS watcher path \(gating\)/ { exit }
+        found { print }
+    ')
+    [ -n "$watch_step" ] || { echo "missing gating macOS watcher step" >&2; return 1; }
+    printf '%s\n' "$watch_step" | grep -q "if: runner.os == 'macOS'" \
+        || { echo "macOS watcher step is not macOS-scoped" >&2; return 1; }
+    printf '%s\n' "$watch_step" | grep -q 'ingest_watch' \
+        || { echo "macOS watcher step does not run the ingest_watch tests" >&2; return 1; }
+    if printf '%s\n' "$watch_step" | grep -q 'continue-on-error'; then
+        echo "macOS watcher step is report-only" >&2; return 1
+    fi
+
     return 0
 }
 
