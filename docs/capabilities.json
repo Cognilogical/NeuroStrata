@@ -63,7 +63,7 @@
         },
         {
           "kind": "rust_fn",
-          "file": "src/store/ladybug.rs",
+          "file": "src/store/ladybug",
           "symbol": "ontology_catalog_project"
         }
       ],

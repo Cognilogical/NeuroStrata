@@ -41426,6 +41426,445 @@ eurostrata\src\daemon.rs",
         }
     }
 
+    /// Reads the active Ladybug module tree: root `ladybug.rs` plus every
+    /// regular `.rs` file beneath sibling `ladybug/` recursively. Symlinks are
+    /// never followed.
+    fn read_ladybug_module_tree(
+        root_file: &std::path::Path,
+    ) -> Result<Vec<(String, String)>, String> {
+        let root_meta = std::fs::symlink_metadata(root_file).map_err(|e| {
+            format!(
+                "module root {} is missing or unreadable: {e}",
+                root_file.display()
+            )
+        })?;
+        if root_meta.file_type().is_symlink() {
+            return Err(format!(
+                "module root is a symlink and will not be followed: {}",
+                root_file.display()
+            ));
+        }
+        if !root_meta.is_file() {
+            return Err(format!(
+                "module root is not a regular file: {}",
+                root_file.display()
+            ));
+        }
+        let parent = root_file
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let root_name = root_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("module root has no UTF-8 name: {}", root_file.display()))?
+            .to_string();
+        let root_text = std::fs::read_to_string(root_file)
+            .map_err(|e| format!("module root {} is unreadable: {e}", root_file.display()))?;
+        let mut out = vec![(root_name, root_text)];
+        let module_dir = root_file.with_extension("");
+        if let Ok(dir_meta) = std::fs::symlink_metadata(&module_dir) {
+            if !dir_meta.file_type().is_symlink() && dir_meta.is_dir() {
+                walk_ladybug_module_dir(&module_dir, parent, &mut out)?;
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    fn walk_ladybug_module_dir(
+        dir: &std::path::Path,
+        base_parent: &std::path::Path,
+        out: &mut Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .map_err(|e| format!("module directory {} is unreadable: {e}", dir.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("module directory {} is unreadable: {e}", dir.display()))?
+            .into_iter()
+            .map(|entry| entry.path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("module entry {} is unreadable: {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk_ladybug_module_dir(&path, base_parent, out)?;
+            } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let rel = path
+                    .strip_prefix(base_parent)
+                    .map_err(|e| format!("module path {} escapes its tree: {e}", path.display()))?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("module file {} is unreadable: {e}", path.display()))?;
+                out.push((rel, text));
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_rust_ws(bytes: &[u8], mut i: usize) -> usize {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    }
+
+    fn starts_with_bytes_at(bytes: &[u8], at: usize, pat: &[u8]) -> bool {
+        bytes.get(at..at + pat.len()) == Some(pat)
+    }
+
+    fn raw_string_end(bytes: &[u8], at: usize) -> Option<usize> {
+        let mut j = at + 1;
+        let mut hashes = 0usize;
+        while j < bytes.len() && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'"' {
+            return None;
+        }
+        j += 1;
+        while j < bytes.len() {
+            if bytes[j] == b'"' {
+                let mut seen = 0usize;
+                while seen < hashes && j + 1 + seen < bytes.len() && bytes[j + 1 + seen] == b'#' {
+                    seen += 1;
+                }
+                if seen == hashes {
+                    return Some(j + 1 + hashes);
+                }
+            }
+            j += 1;
+        }
+        Some(bytes.len())
+    }
+
+    fn normal_string_end(bytes: &[u8], quote: usize) -> Option<usize> {
+        let mut j = quote + 1;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        Some(bytes.len())
+    }
+
+    fn char_literal_end(bytes: &[u8], quote: usize) -> Option<usize> {
+        let j = quote + 1;
+        if j >= bytes.len() {
+            return None;
+        }
+        if bytes[j] == b'\\' {
+            let mut k = j + 1;
+            while k < bytes.len() && k <= quote + 12 {
+                if bytes[k] == b'\'' {
+                    return Some(k + 1);
+                }
+                k += 1;
+            }
+            return None;
+        }
+        let width = if bytes[j] < 0x80 {
+            1
+        } else if bytes[j] & 0xE0 == 0xC0 {
+            2
+        } else if bytes[j] & 0xF0 == 0xE0 {
+            3
+        } else if bytes[j] & 0xF8 == 0xF0 {
+            4
+        } else {
+            1
+        };
+        if j + width < bytes.len() && bytes[j + width] == b'\'' {
+            Some(j + width + 1)
+        } else {
+            None
+        }
+    }
+
+    /// End of a Rust string/raw-string/char literal starting at `i`, if one
+    /// starts there. Lifetimes (`'a`) are not literals and return `None`.
+    fn rust_literal_end(bytes: &[u8], i: usize) -> Option<usize> {
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b'b' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'r' {
+                return raw_string_end(bytes, i + 1);
+            }
+            if bytes[i + 1] == b'"' {
+                return normal_string_end(bytes, i + 1);
+            }
+            if bytes[i + 1] == b'\'' {
+                return char_literal_end(bytes, i + 1);
+            }
+            return None;
+        }
+        match bytes[i] {
+            b'r' => raw_string_end(bytes, i),
+            b'"' => normal_string_end(bytes, i),
+            b'\'' => char_literal_end(bytes, i),
+            _ => None,
+        }
+    }
+
+    fn cfg_test_attr_end(bytes: &[u8], start: usize) -> Option<usize> {
+        if bytes.get(start) != Some(&b'#') || bytes.get(start + 1) != Some(&b'[') {
+            return None;
+        }
+        let mut j = skip_rust_ws(bytes, start + 2);
+        if !starts_with_bytes_at(bytes, j, b"cfg") {
+            return None;
+        }
+        j = skip_rust_ws(bytes, j + 3);
+        if bytes.get(j) != Some(&b'(') {
+            return None;
+        }
+        j = skip_rust_ws(bytes, j + 1);
+        if !starts_with_bytes_at(bytes, j, b"test") {
+            return None;
+        }
+        j = skip_rust_ws(bytes, j + 4);
+        if bytes.get(j) != Some(&b')') {
+            return None;
+        }
+        j = skip_rust_ws(bytes, j + 1);
+        if bytes.get(j) != Some(&b']') {
+            return None;
+        }
+        Some(j + 1)
+    }
+
+    enum CfgTestModule {
+        Inline { end: usize },
+        External { end: usize, name: String },
+    }
+
+    fn matching_delim_end(bytes: &[u8], open: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut k = open;
+        while k < bytes.len() {
+            if let Some(lit_end) = rust_literal_end(bytes, k) {
+                k = lit_end;
+                continue;
+            }
+            if bytes[k] == open_ch {
+                depth += 1;
+            } else if bytes[k] == close_ch {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(k + 1);
+                }
+            }
+            k += 1;
+        }
+        None
+    }
+
+    fn parse_cfg_test_module(bytes: &[u8], attr_end: usize) -> Option<CfgTestModule> {
+        let mut j = attr_end;
+        loop {
+            j = skip_rust_ws(bytes, j);
+            if bytes.get(j) == Some(&b'#') && bytes.get(j + 1) == Some(&b'[') {
+                j = matching_delim_end(bytes, j + 1, b'[', b']')?;
+                continue;
+            }
+            break;
+        }
+        j = skip_rust_ws(bytes, j);
+        if starts_with_bytes_at(bytes, j, b"pub") {
+            j += 3;
+            j = skip_rust_ws(bytes, j);
+            if bytes.get(j) == Some(&b'(') {
+                j = matching_delim_end(bytes, j, b'(', b')')?;
+                j = skip_rust_ws(bytes, j);
+            }
+        }
+        if !starts_with_bytes_at(bytes, j, b"mod") {
+            return None;
+        }
+        let after_mod = j + 3;
+        if after_mod < bytes.len()
+            && (bytes[after_mod].is_ascii_alphanumeric() || bytes[after_mod] == b'_')
+        {
+            return None;
+        }
+        j = skip_rust_ws(bytes, after_mod);
+        let name_start = j;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        if j == name_start {
+            return None;
+        }
+        let name = String::from_utf8_lossy(&bytes[name_start..j]).into_owned();
+        j = skip_rust_ws(bytes, j);
+        if bytes.get(j) == Some(&b';') {
+            return Some(CfgTestModule::External { end: j + 1, name });
+        }
+        if bytes.get(j) == Some(&b'{') {
+            let end = matching_delim_end(bytes, j, b'{', b'}')?;
+            return Some(CfgTestModule::Inline { end });
+        }
+        None
+    }
+
+    /// Removes `#[cfg(test)]` module items (inline or external declaration)
+    /// from comment-stripped Rust code, returning the remaining code and the
+    /// externally declared test-module names.
+    fn strip_cfg_test_modules_from_code(code: &str) -> (String, Vec<String>) {
+        let bytes = code.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut external = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if let Some(lit_end) = rust_literal_end(bytes, i) {
+                out.extend_from_slice(&bytes[i..lit_end]);
+                i = lit_end;
+                continue;
+            }
+            if bytes[i] == b'#' {
+                if let Some(attr_end) = cfg_test_attr_end(bytes, i) {
+                    if let Some(module) = parse_cfg_test_module(bytes, attr_end) {
+                        match module {
+                            CfgTestModule::Inline { end } => {
+                                i = end;
+                                continue;
+                            }
+                            CfgTestModule::External { end, name } => {
+                                external.push(name);
+                                i = end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        (String::from_utf8_lossy(&out).into_owned(), external)
+    }
+
+    fn is_nested_test_module_path(rel: &str) -> bool {
+        let components: Vec<&str> = rel.split('/').collect();
+        components.contains(&"tests")
+            || matches!(components.last(), Some(last) if *last == "tests.rs")
+    }
+
+    fn module_child_base(rel: &str) -> String {
+        if let Some(dir) = rel.strip_suffix("/mod.rs") {
+            format!("{dir}/")
+        } else if let Some(stem) = rel.strip_suffix(".rs") {
+            format!("{stem}/")
+        } else {
+            format!("{rel}/")
+        }
+    }
+
+    /// Filters a Ladybug module tree down to comment-stripped production
+    /// sources: nested `tests` directories and `#[cfg(test)]` modules
+    /// (inline or external declarations) are excluded.
+    fn production_ladybug_sources(
+        modules: &[(String, String)],
+    ) -> Result<Vec<(String, String)>, String> {
+        if modules.is_empty() {
+            return Err("no Ladybug module sources found".to_string());
+        }
+        let mut stripped: Vec<(String, String)> = Vec::new();
+        let mut excluded: Vec<String> = Vec::new();
+        for (rel, src) in modules {
+            if is_nested_test_module_path(rel) {
+                continue;
+            }
+            let commented = strip_rust_comments(src);
+            let (code, external) = strip_cfg_test_modules_from_code(&commented);
+            let base = module_child_base(rel);
+            for name in external {
+                excluded.push(format!("{base}{name}.rs"));
+                excluded.push(format!("{base}{name}/"));
+            }
+            stripped.push((rel.clone(), code));
+        }
+        let mut out = Vec::new();
+        for (rel, code) in stripped {
+            if excluded
+                .iter()
+                .any(|prefix| rel == *prefix || rel.starts_with(prefix))
+            {
+                continue;
+            }
+            if !code.trim().is_empty() {
+                out.push((rel, code));
+            }
+        }
+        if out.is_empty() {
+            return Err("no production Ladybug module sources found".to_string());
+        }
+        Ok(out)
+    }
+
+    fn production_ladybug_source_from_tree(root_file: &std::path::Path) -> Result<String, String> {
+        let modules = read_ladybug_module_tree(root_file)?;
+        let production = production_ladybug_sources(&modules)?;
+        Ok(production
+            .into_iter()
+            .map(|(_, code)| code)
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    fn check_for_testing_uses_small_max_db_size(production: &str) -> Result<(), String> {
+        let start = production
+            .find("pub fn for_testing")
+            .ok_or_else(|| "for_testing exists in the production module tree".to_string())?;
+        let end_marker = "Self::with_system_config";
+        let end_rel = production[start..].find(end_marker).ok_or_else(|| {
+            "end of for_testing call found in the production module tree".to_string()
+        })?;
+        let body = &production[start..start + end_rel + end_marker.len()];
+        if !body.contains(".max_db_size(max_db_size)") {
+            return Err("for_testing must shrink max_db_size below the C++ default \
+                 (8 TiB on Linux x64); parallel test opens trip the mmap limit \
+                 -- task neurostrata-c8te regression guard"
+                .to_string());
+        }
+        if !body.contains(".buffer_pool_size(buffer_pool_size)") {
+            return Err("for_testing must cap buffer_pool_size for parallel tests".to_string());
+        }
+        Ok(())
+    }
+
+    fn write_temp_ladybug_tree(label: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "ns-ladybug-inline-guard-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for (rel, text) in files {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create fixture directory");
+            }
+            std::fs::write(&path, text).expect("write fixture module");
+        }
+        root
+    }
+
     /// Drill-independent regression for c8te: even on a dev box that allows
     /// 8 TiB mmaps via overcommit, this test verifies the configuration
     /// choice directly: `for_testing` MUST keep the `max_db_size` /
@@ -41436,34 +41875,101 @@ eurostrata\src\daemon.rs",
     /// 8 TiB default BEFORE the binding overlay -- so leaving the Rust
     /// value at `Default::default()` re-enables the 8 TiB).
     ///
-    /// Scoped to the `for_testing` function body so the assertion does not
-    /// match its own search string (an earlier version of this guard was
-    /// fooled by exactly that -- a self-referential assertion in the test
-    /// code itself).
+    /// Scoped to the production module tree (root plus child modules, with
+    /// `#[cfg(test)]` modules and nested test dirs excluded), so the
+    /// assertion cannot match its own search string or test-only text.
     #[test]
     fn for_testing_uses_small_max_db_size() {
-        let src = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store/ladybug.rs"),
-        )
-        .expect("read self");
-        let start = src
-            .find("pub fn for_testing")
-            .expect("for_testing exists in this file");
-        let end_marker = "Self::with_system_config";
-        let end_rel = src[start..]
-            .find(end_marker)
-            .expect("end of for_testing call found");
-        let body = &src[start..start + end_rel + end_marker.len()];
+        let root_file =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store/ladybug.rs");
+        let production = production_ladybug_source_from_tree(&root_file)
+            .expect("production module tree readable");
+        check_for_testing_uses_small_max_db_size(&production)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    #[test]
+    fn for_testing_guard_rejects_missing_size_overrides() {
+        let valid = "pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> {\n    let max_db_size = 4;\n    let buffer_pool_size = 4;\n    let cfg = SystemConfig::default()\n        .max_db_size(max_db_size)\n        .buffer_pool_size(buffer_pool_size);\n    Self::with_system_config(local_path, cfg, dimensions)\n}\n";
+        check_for_testing_uses_small_max_db_size(valid).expect("control fixture must pass");
+        let missing_max = valid.replace(".max_db_size(max_db_size)", "");
+        let error = check_for_testing_uses_small_max_db_size(&missing_max)
+            .expect_err("missing max_db_size override must fail");
         assert!(
-            body.contains(".max_db_size(max_db_size)"),
-            "for_testing must shrink max_db_size below the C++ default \
-             (8 TiB on Linux x64); parallel test opens trip the mmap limit \
-             -- task neurostrata-c8te regression guard"
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
         );
+        let missing_pool = valid.replace(".buffer_pool_size(buffer_pool_size)", "");
+        let error = check_for_testing_uses_small_max_db_size(&missing_pool)
+            .expect_err("missing buffer_pool_size override must fail");
         assert!(
-            body.contains(".buffer_pool_size(buffer_pool_size)"),
-            "for_testing must cap buffer_pool_size for parallel tests"
+            error.contains("buffer_pool_size"),
+            "error must name buffer_pool_size: {error}"
         );
+    }
+
+    #[test]
+    fn for_testing_guard_excludes_test_modules_and_finds_moved_production() {
+        let tree = write_temp_ladybug_tree(
+            "relocated-for-testing",
+            &[
+                (
+                    "ladybug.rs",
+                    "pub mod limits;\n#[cfg(test)]\nmod tests {\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n",
+                ),
+                (
+                    "ladybug/limits.rs",
+                    "pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> {\n    let max_db_size = 4;\n    let buffer_pool_size = 4;\n    let cfg = SystemConfig::default()\n        .max_db_size(max_db_size)\n        .buffer_pool_size(buffer_pool_size);\n    Self::with_system_config(local_path, cfg, dimensions)\n}\n",
+                ),
+                (
+                    "ladybug/tests/fake.rs",
+                    "pub fn for_testing() { Self::with_system_config(); }\n",
+                ),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        check_for_testing_uses_small_max_db_size(&production)
+            .expect("moved production for_testing must be found");
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    #[test]
+    fn for_testing_guard_ignores_test_only_tokens() {
+        let tree = write_temp_ladybug_tree(
+            "test-only-overrides",
+            &[
+                (
+                    "ladybug.rs",
+                    "pub mod limits;\n#[cfg(test)]\nmod tests {\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n",
+                ),
+                (
+                    "ladybug/limits.rs",
+                    "pub fn for_testing() {\n    Self::with_system_config();\n}\n",
+                ),
+                (
+                    "ladybug/tests.rs",
+                    "pub fn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
+                ),
+                (
+                    "ladybug/tests/nested.rs",
+                    "pub fn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
+                ),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        assert!(
+            !production.contains("max_db_size(max_db_size)"),
+            "test-only override text must not leak into production source"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&production)
+            .expect_err("production for_testing missing overrides must fail");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&tree);
     }
 
     /// A declaration naming something that was never ingested links nothing,
@@ -51854,6 +52360,89 @@ eurostrata\src\daemon.rs",
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    const WAL_RECOVERY_NEEDLES: &[&str] = &[
+        "enableChecksums",
+        "strict_wal_verification",
+        "unverified_replay_config_for",
+        "classify_pair",
+        "disposition",
+        "verifying_config()",
+        "CHECKPOINT;",
+        "preserve_wal_pair",
+        "preserve_wal_side",
+        "force_checkpoint_on_close=false",
+        "consumed_sides(",
+        ".consumed(",
+        "lenient_failure_action(",
+        "clean_foreign_action(",
+        "release_handle(",
+        "allocate_wal_artifact_path(&target, \"corrupted\")",
+        "std::fs::rename",
+    ];
+
+    /// Comment-stripped, production-only source census for the recovery-arm
+    /// funnel (the table rows and runtime opener probes are checked separately).
+    fn check_wal_recovery_source_contract(production: &str) -> Result<(), String> {
+        // 1. Every production open goes through the table's shared opener.
+        let opener_at = production
+            .find("fn open_in_mode(")
+            .ok_or_else(|| "the shared opener is defined".to_string())?;
+        let open_sites: Vec<usize> = production
+            .match_indices("Database::new")
+            .map(|(i, _)| i)
+            .collect();
+        if open_sites.len() != 1 {
+            return Err(format!(
+                "every production open must go through the arm table's shared opener, found {open_sites:?}"
+            ));
+        }
+        if open_sites[0] <= opener_at {
+            return Err(
+                "the only production Database::new must live in the shared opener".to_string(),
+            );
+        }
+
+        // 2. Every arm is dispatched in the funnel, not merely listed.
+        for arm in RECOVERY_ARMS.iter() {
+            let path = format!("RecoveryArmId::{:?}", arm.id);
+            if production.matches(path.as_str()).count() < 2 {
+                return Err(format!(
+                    "the arm {} must be dispatched in the funnel, not only listed in the table",
+                    arm.name
+                ));
+            }
+        }
+
+        // 5. The funnel's behaviour, read from code and not from a comment.
+        for needle in WAL_RECOVERY_NEEDLES {
+            if !production.contains(needle) {
+                return Err(format!(
+                    "the funnel must contain {needle} in code, not in a comment"
+                ));
+            }
+        }
+        if production.contains("SideSet::BOTH") {
+            return Err("no arm may mark both sides consumed (#207)".to_string());
+        }
+        Ok(())
+    }
+
+    fn wal_recovery_source_fixture() -> String {
+        let mut src = String::from(
+            "fn open_in_mode(mode: ArmMode, request: &ArmRequest) -> Result<Database> {\n    Ok(Database::new(request.local_path, config)?)\n}\n",
+        );
+        for arm in RECOVERY_ARMS.iter() {
+            let path = format!("RecoveryArmId::{:?}", arm.id);
+            src.push_str(&format!(
+                "const _: () = |arm| {{ let _ = {path}; let _ = {path}; }};\n"
+            ));
+        }
+        for needle in WAL_RECOVERY_NEEDLES {
+            src.push_str(&format!("let _ = {needle};\n"));
+        }
+        src
+    }
+
     /// #86/#207/#228 C2 — the recovery-arm census.
     ///
     /// The census must not be satisfiable by a comment. The old one scanned
@@ -51861,7 +52450,7 @@ eurostrata\src\daemon.rs",
     /// mentioned an arm was enough — the `.corrupted.` arm, for one, was
     /// "found" in a doc comment while the rename itself lives in another
     /// function. This census reads the **comment-stripped** production code
-    /// and the dispatch table itself:
+    /// across the module tree and the dispatch table itself:
     ///
     /// * every production `Database::new` lives in the one shared opener, so
     ///   no arm opens the database behind the table's back;
@@ -51871,40 +52460,11 @@ eurostrata\src\daemon.rs",
     /// * every opener really opens a database (the runtime probe).
     #[test]
     fn wal_recovery_arms_census_and_corrupted_rename() {
-        let src = include_str!("ladybug.rs");
-        let code = strip_rust_comments(src);
-        let tests_start = code
-            .find("mod tests {")
-            .expect("the unit test module is in this file");
-        let production = &code[..tests_start];
-
-        // 1. Every production open goes through the table's shared opener.
-        let opener_at = production
-            .find("fn open_in_mode(")
-            .expect("the shared opener is defined");
-        let open_sites: Vec<usize> = production
-            .match_indices("Database::new")
-            .map(|(i, _)| i)
-            .collect();
-        assert_eq!(
-            open_sites.len(),
-            1,
-            "every production open must go through the arm table's shared opener, found {open_sites:?}"
-        );
-        assert!(
-            open_sites[0] > opener_at,
-            "the only production Database::new must live in the shared opener"
-        );
-
-        // 2. Every arm is dispatched in the funnel, not merely listed.
-        for arm in RECOVERY_ARMS.iter() {
-            let path = format!("RecoveryArmId::{:?}", arm.id);
-            assert!(
-                production.matches(path.as_str()).count() >= 2,
-                "the arm {} must be dispatched in the funnel, not only listed in the table",
-                arm.name
-            );
-        }
+        let root_file =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store/ladybug.rs");
+        let production = production_ladybug_source_from_tree(&root_file)
+            .expect("production module tree readable");
+        check_wal_recovery_source_contract(&production).unwrap_or_else(|error| panic!("{error}"));
 
         // 3. The table is the arm list: pinned names, in order, one row per id.
         let names: Vec<&str> = RECOVERY_ARMS.iter().map(|arm| arm.name).collect();
@@ -51965,36 +52525,123 @@ eurostrata\src\daemon.rs",
             drop(db);
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
 
-        // 5. The funnel's behaviour, read from code and not from a comment.
-        for needle in [
-            "enableChecksums",
-            "strict_wal_verification",
-            "unverified_replay_config_for",
-            "classify_pair",
-            "disposition",
-            "verifying_config()",
-            "CHECKPOINT;",
-            "preserve_wal_pair",
-            "preserve_wal_side",
-            "force_checkpoint_on_close=false",
-            "consumed_sides(",
-            ".consumed(",
-            "lenient_failure_action(",
-            "clean_foreign_action(",
-            "release_handle(",
-            "allocate_wal_artifact_path(&target, \"corrupted\")",
-            "std::fs::rename",
-        ] {
+    #[test]
+    fn wal_recovery_census_rejects_mutations() {
+        let valid = wal_recovery_source_fixture();
+        check_wal_recovery_source_contract(&valid).expect("control fixture must pass");
+
+        let second_open = format!(
+            "{valid}\nfn second_open() -> Result<Database> {{ Database::new(path, cfg) }}\n"
+        );
+        let error = check_wal_recovery_source_contract(&second_open)
+            .expect_err("a second Database::new must fail");
+        assert!(
+            error.contains("every production open"),
+            "error must name the single-opener invariant: {error}"
+        );
+
+        let missing_dispatch = valid.replace(
+            "RecoveryArmId::QuarantineReopen",
+            "RecoveryArmId::VerifiedOpen",
+        );
+        let error = check_wal_recovery_source_contract(&missing_dispatch)
+            .expect_err("an undispached arm must fail");
+        assert!(
+            error.contains("quarantine-reopen"),
+            "error must name the arm: {error}"
+        );
+
+        let both_sides = format!("{valid}\nlet _ = SideSet::BOTH;\n");
+        let error =
+            check_wal_recovery_source_contract(&both_sides).expect_err("SideSet::BOTH must fail");
+        assert!(
+            error.contains("both sides"),
+            "error must name SideSet::BOTH: {error}"
+        );
+    }
+
+    #[test]
+    fn wal_recovery_census_rejects_each_missing_needle() {
+        let valid = wal_recovery_source_fixture();
+        for needle in WAL_RECOVERY_NEEDLES {
+            let mutated = valid.replacen(needle, "removed_needle", 1);
+            assert_ne!(mutated, valid, "fixture must contain needle {needle}");
+            let result = check_wal_recovery_source_contract(&mutated);
             assert!(
-                production.contains(needle),
-                "the funnel must contain {needle} in code, not in a comment"
+                result.is_err(),
+                "removing needle {needle} must fail the census"
             );
         }
-        assert!(
-            !production.contains("SideSet::BOTH"),
-            "no arm may mark both sides consumed (#207)"
+    }
+
+    #[test]
+    fn wal_recovery_census_finds_relocated_child_and_excludes_test_modules() {
+        let tree = write_temp_ladybug_tree(
+            "relocated-wal",
+            &[
+                (
+                    "ladybug.rs",
+                    "pub mod wal_recovery;\n#[cfg(test)]\nmod tests {\n    fn injected() { let _ = Database::new(\"test\", cfg); }\n}\n",
+                ),
+                ("ladybug/wal_recovery.rs", &wal_recovery_source_fixture()),
+                (
+                    "ladybug/tests/injected.rs",
+                    "fn open_in_mode() { let _ = Database::new(\"test\", cfg); }\n",
+                ),
+            ],
         );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        check_wal_recovery_source_contract(&production)
+            .expect("relocated production census must pass while test modules are excluded");
+        assert!(
+            !production.contains("injected"),
+            "test-only modules must not appear in production source"
+        );
+        let child = tree.join("ladybug/wal_recovery.rs");
+        let extra = format!(
+            "{}\nfn second_open() -> Result<Database> {{ Database::new(path, cfg) }}\n",
+            wal_recovery_source_fixture()
+        );
+        std::fs::write(&child, extra).expect("append second open to child module");
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let error = check_wal_recovery_source_contract(&production)
+            .expect_err("second Database::new in another module must fail");
+        assert!(
+            error.contains("every production open"),
+            "error must name the single-opener invariant: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    #[test]
+    fn wal_recovery_census_strips_comments_before_checks() {
+        let tree = write_temp_ladybug_tree(
+            "comment-evasion",
+            &[
+                ("ladybug.rs", "pub mod wal_recovery;\n"),
+                (
+                    "ladybug/wal_recovery.rs",
+                    &wal_recovery_source_fixture().replace(
+                        "let _ = std::fs::rename;",
+                        "// std::fs::rename only in a comment\nlet _ = placeholder;",
+                    ),
+                ),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        assert!(!production.contains("std::fs::rename"));
+        let error = check_wal_recovery_source_contract(&production)
+            .expect_err("comment-only needle must fail");
+        assert!(
+            error.contains("std::fs::rename"),
+            "error must name the missing needle: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&tree);
     }
 
     #[tokio::test]

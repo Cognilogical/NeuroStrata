@@ -1,4 +1,122 @@
 use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Reads the active Ladybug module tree: root `ladybug.rs` plus every regular
+/// `.rs` file beneath sibling `ladybug/` recursively. Symlinks are not followed.
+fn read_module_tree(root_file: &Path) -> Result<Vec<(String, String)>, String> {
+    let root_meta = fs::symlink_metadata(root_file).map_err(|e| {
+        format!(
+            "module root {} is missing or unreadable: {e}",
+            root_file.display()
+        )
+    })?;
+    if root_meta.file_type().is_symlink() {
+        return Err(format!(
+            "module root is a symlink and will not be followed: {}",
+            root_file.display()
+        ));
+    }
+    if !root_meta.is_file() {
+        return Err(format!(
+            "module root is not a regular file: {}",
+            root_file.display()
+        ));
+    }
+    let parent = root_file.parent().unwrap_or_else(|| Path::new("."));
+    let root_name = root_file
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("module root has no UTF-8 name: {}", root_file.display()))?
+        .to_string();
+    let root_text = fs::read_to_string(root_file)
+        .map_err(|e| format!("module root {} is unreadable: {e}", root_file.display()))?;
+    let mut out = vec![(root_name, root_text)];
+    let module_dir = root_file.with_extension("");
+    if let Ok(dir_meta) = fs::symlink_metadata(&module_dir) {
+        if !dir_meta.file_type().is_symlink() && dir_meta.is_dir() {
+            walk_module_dir(&module_dir, parent, &mut out)?;
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn walk_module_dir(
+    dir: &Path,
+    base_parent: &Path,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| format!("module directory {} is unreadable: {e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("module directory {} is unreadable: {e}", dir.display()))?
+        .into_iter()
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("module entry {} is unreadable: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_module_dir(&path, base_parent, out)?;
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let rel = path
+                .strip_prefix(base_parent)
+                .map_err(|e| format!("module path {} escapes its tree: {e}", path.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = fs::read_to_string(&path)
+                .map_err(|e| format!("module file {} is unreadable: {e}", path.display()))?;
+            out.push((rel, text));
+        }
+    }
+    Ok(())
+}
+
+fn check_stale_vocabulary(sources: &[(String, String)]) -> Result<(), String> {
+    if sources.is_empty() {
+        return Err("Ladybug module tree is empty".to_string());
+    }
+    let mut any_nonblank = false;
+    for (path, source) in sources {
+        if !source.trim().is_empty() {
+            any_nonblank = true;
+        }
+        if source.contains("Vocabulary v2") {
+            return Err(format!(
+                "{path} still carries stale superseded \"Vocabulary v2\" comments"
+            ));
+        }
+    }
+    if !any_nonblank {
+        return Err("Ladybug module tree is empty (all module files are blank)".to_string());
+    }
+    Ok(())
+}
+
+fn write_temp_tree(label: &str, files: &[(&str, &str)]) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "ns-ladybug-vocab-guard-{}-{}-{}",
+        label,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    for (rel, text) in files {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create fixture directory");
+        }
+        fs::write(&path, text).expect("write fixture module");
+    }
+    root
+}
 
 #[test]
 fn v8_validates_decision_shape() {
@@ -61,10 +179,89 @@ fn vocabulary_version_and_tool_summaries_are_consistent() {
         "the schema document carries stale superseded \"Vocabulary v2\" text"
     );
 
-    // The shipped store source cannot blindly carry its stale "Vocabulary v2" comments anymore.
-    let ladybug_src = fs::read_to_string("src/store/ladybug.rs").expect("ladybug.rs readable");
+    // The shipped store module tree (root plus child module `.rs` files)
+    // cannot carry the stale "Vocabulary v2" comments anywhere.
+    let root_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store/ladybug.rs");
+    let modules = read_module_tree(&root_file).expect("Ladybug module tree readable");
+    check_stale_vocabulary(&modules).unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[test]
+fn stale_vocabulary_in_one_moved_module_is_rejected() {
+    let sources = vec![
+        (
+            "ladybug.rs".to_string(),
+            "const CLEAN: &str = \"ok\";\n".to_string(),
+        ),
+        (
+            "ladybug/moved/module.rs".to_string(),
+            "/// stale comment from Vocabulary v2\n".to_string(),
+        ),
+    ];
+    let error = check_stale_vocabulary(&sources)
+        .expect_err("stale Vocabulary v2 in a moved module must fail");
     assert!(
-        !ladybug_src.contains("Vocabulary v2"),
-        "src/store/ladybug.rs still carries stale superseded \"Vocabulary v2\" comments"
+        error.contains("ladybug/moved/module.rs"),
+        "error must name the offending module: {error}"
     );
+    assert!(
+        error.contains("Vocabulary v2"),
+        "error must name the stale text: {error}"
+    );
+}
+
+#[test]
+fn clean_moved_modules_pass_the_vocabulary_scan() {
+    let sources = vec![
+        (
+            "ladybug.rs".to_string(),
+            "const ROOT: &str = \"ok\";\n".to_string(),
+        ),
+        (
+            "ladybug/moved.rs".to_string(),
+            "const MOVED: &str = \"Vocabulary v12\";\n".to_string(),
+        ),
+    ];
+    check_stale_vocabulary(&sources).expect("clean moved module must pass");
+}
+
+#[test]
+fn empty_module_tree_is_rejected_by_the_vocabulary_scan() {
+    let error = check_stale_vocabulary(&[]).expect_err("empty module tree must fail");
+    assert!(
+        error.contains("empty"),
+        "error should say the tree is empty: {error}"
+    );
+    let all_blank = vec![
+        ("ladybug.rs".to_string(), "  \n".to_string()),
+        ("ladybug/blank.rs".to_string(), "\n\t".to_string()),
+    ];
+    let error = check_stale_vocabulary(&all_blank).expect_err("blank module tree must fail");
+    assert!(
+        error.contains("empty"),
+        "error should reject a blank tree: {error}"
+    );
+}
+
+#[test]
+fn vocabulary_scan_reads_child_module_files_from_disk() {
+    let tree = write_temp_tree(
+        "stale-child",
+        &[
+            ("ladybug.rs", "pub mod search;\n"),
+            ("ladybug/search.rs", "// old notes from Vocabulary v2\n"),
+        ],
+    );
+    let modules = read_module_tree(&tree.join("ladybug.rs")).expect("fixture module tree readable");
+    assert!(
+        modules.iter().any(|(path, _)| path == "ladybug/search.rs"),
+        "reader must include child module files"
+    );
+    let error =
+        check_stale_vocabulary(&modules).expect_err("stale text in child module file must fail");
+    assert!(
+        error.contains("ladybug/search.rs"),
+        "error must name the child module: {error}"
+    );
+    let _ = fs::remove_dir_all(&tree);
 }

@@ -269,6 +269,46 @@ function existsRepoFile(root, rel) {
   return { ok: fs.existsSync(abs), abs, rel: norm.value }
 }
 
+function collectRsFiles(dir, out = []) {
+  let entries
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return out
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name))
+  for (const ent of entries) {
+    const p = path.join(dir, ent.name)
+    if (ent.isSymbolicLink()) continue
+    if (ent.isDirectory()) collectRsFiles(p, out)
+    else if (ent.isFile() && ent.name.endsWith('.rs')) out.push(p)
+  }
+  return out
+}
+
+function rustFnPattern(symbol) {
+  return new RegExp(
+    `(^|\\n)\\s*(pub(\\([^)]*\\))?\\s+)?(async\\s+)?fn\\s+${escapeRegExp(symbol)}\\s*[(<]`,
+    'm'
+  )
+}
+
+function hasRustFnSymbol(candidates, symbol) {
+  const re = rustFnPattern(symbol)
+  for (const abs of candidates) {
+    if (!fs.existsSync(abs)) continue
+    let stat
+    try {
+      stat = fs.statSync(abs)
+    } catch {
+      continue
+    }
+    if (!stat.isFile()) continue
+    if (re.test(readText(abs))) return true
+  }
+  return false
+}
+
 export function validateAnchor(anchor, root, ctx) {
   const errors = []
   if (!isObject(anchor))
@@ -276,24 +316,50 @@ export function validateAnchor(anchor, root, ctx) {
   const file = anchor.file
   const symbol = anchor.symbol
   const kind = anchor.kind
-  const f = existsRepoFile(root, file)
-  if (!f.ok) {
+  const normalized = normalizeRepoPath(file, `${ctx}.file`)
+  if (!normalized.ok) {
     errors.push(
       err(CAPABILITIES_FILE, `${ctx}.file missing or invalid: ${file}`)
     )
     return errors
   }
-  if (!fs.existsSync(f.abs)) {
+  const abs = path.join(root, normalized.value)
+  let stat = null
+  try {
+    stat = fs.statSync(abs)
+  } catch {
+    stat = null
+  }
+  if (kind === 'rust_fn' && (!stat || stat.isDirectory())) {
+    const candidates = []
+    if (stat && stat.isDirectory()) candidates.push(...collectRsFiles(abs))
+    const sibling = `${abs}.rs`
+    try {
+      if (fs.statSync(sibling).isFile()) candidates.push(sibling)
+    } catch {
+      /* no sibling module root */
+    }
+    if (!stat && candidates.length === 0) {
+      errors.push(err(CAPABILITIES_FILE, `${ctx}.file not found: ${file}`))
+      return errors
+    }
+    if (!hasRustFnSymbol(candidates, symbol))
+      errors.push(err(CAPABILITIES_FILE, `${ctx}.symbol not found: ${symbol}`))
+    return errors
+  }
+  if (!stat) {
     errors.push(err(CAPABILITIES_FILE, `${ctx}.file not found: ${file}`))
     return errors
   }
-  const content = readText(f.abs)
-  if (kind === 'rust_fn') {
-    const re = new RegExp(
-      `(^|\\n)\\s*(pub(\\([^)]*\\))?\\s+)?(async\\s+)?fn\\s+${escapeRegExp(symbol)}\\s*[(<]`,
-      'm'
+  if (!stat.isFile()) {
+    errors.push(
+      err(CAPABILITIES_FILE, `${ctx}.file is not a regular file: ${file}`)
     )
-    if (!re.test(content))
+    return errors
+  }
+  const content = readText(abs)
+  if (kind === 'rust_fn') {
+    if (!hasRustFnSymbol([abs], symbol))
       errors.push(err(CAPABILITIES_FILE, `${ctx}.symbol not found: ${symbol}`))
   } else if (kind === 'ts_fn') {
     const re = new RegExp(
