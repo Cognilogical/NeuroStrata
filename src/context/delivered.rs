@@ -1682,7 +1682,9 @@ mod tests {
         let e = l.begin_epoch(&s, EpochStart::Startup);
         let _ = l.record(&s, Some(e), Some("edit"), true, &keys("r#a"));
         assert!(!l.is_delivered(&s, "r#a"), "held back inside the window");
-        std::thread::sleep(window + Duration::from_millis(20));
+        // F0478: age the request stamp instead of sleeping so the settle window
+        // is deterministic and not sensitive to scheduler slack.
+        age_request(&l, &s, "edit", window + Duration::from_millis(20));
         assert!(
             !l.is_delivered(&s, "r#a"),
             "an unsettled request never counts as delivered"
@@ -1831,7 +1833,8 @@ mod tests {
         }];
         let key = delivery_key("r", "a");
         let _ = l.record(&s, Some(e), Some("edit"), true, std::slice::from_ref(&key));
-        std::thread::sleep(window + Duration::from_millis(20));
+        // F0478: deterministic settle-window expiry (no sleep slack).
+        age_request(&l, &s, "edit", window + Duration::from_millis(20));
         l.begin_epoch(&s, EpochStart::Resume);
         let plan = plan_once(&l, Some(&s), &items, 10);
         assert_eq!(plan.show.len(), 1, "the unsettled key is resent");

@@ -2874,6 +2874,22 @@ fn root_show_bindings_from(
         .map_err(|e| format!("{}: {e:#}", path.display()))
 }
 
+/// The Laya trust anchor for the `laya` CLI. A missing config file falls back
+/// to the shipped anchor so the fetch works before any config exists, while a
+/// file that exists but cannot be read or parsed still fails closed.
+fn laya_trust_anchor_from(
+    path: &std::path::Path,
+) -> anyhow::Result<crate::judgment::laya_onnx::LayaTrustAnchor> {
+    let deduplication = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::config::DeduplicationConfig::default()
+        }
+        Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
+        Ok(_) => Config::load_from(path)?.deduplication,
+    };
+    crate::judgment::laya_onnx::LayaTrustAnchor::from_config(&deduplication)
+}
+
 /// Where `root show` and `root audit` read the store: a daemon that answers
 /// (after the same identity check the gate makes), else the store opened here
 /// while this process holds the store lock (kept in `Direct` until the read
@@ -4170,7 +4186,7 @@ async fn run_migrate_taxonomy_ids(
             if dry_run { " (dry-run)" } else { "" }
         );
         for detail in &report.details {
-            println!("  - {detail}");
+            println!("  - {}", flatten_detail_for_display(detail));
         }
         summary.namespaces.push(report);
     }
@@ -4178,10 +4194,46 @@ async fn run_migrate_taxonomy_ids(
         "TOTAL scanned={} migrated={} skipped={} conflicts={} failed={}",
         summary.scanned, summary.migrated, summary.skipped, summary.conflicts, summary.failed
     );
-    if summary.conflicts > 0 || summary.failed > 0 {
-        anyhow::bail!("taxonomy id migration completed with conflicts/failures");
+    // F0456: pure read/census conflicts are reported but do not make a
+    // read-only/partial run exit non-zero; only hard write/runtime failures do.
+    match migrate_taxonomy_outcome(&summary) {
+        Err(msg) => anyhow::bail!("{msg}"),
+        Ok(Some(msg)) => eprintln!("{msg}"),
+        Ok(None) => {}
     }
     Ok(())
+}
+
+/// F0451: report details may contain raw ids/errors. Flatten every character
+/// that could break a single-line terminal/log record -- control characters
+/// plus the Unicode line and paragraph separators -- before printing.
+fn flatten_detail_for_display(detail: &str) -> String {
+    detail
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// F0456: exit policy for `migrate-taxonomy-ids`. Pure conflicts are reported
+/// on stderr and exit zero; any hard failure exits nonzero.
+fn migrate_taxonomy_outcome(
+    summary: &crate::rdf::taxonomy::LegacyTaxonomyMigrationSummary,
+) -> Result<Option<&'static str>, &'static str> {
+    if summary.failed > 0 {
+        Err("taxonomy id migration completed with failures")
+    } else if summary.conflicts > 0 {
+        Ok(Some(
+            "taxonomy id migration completed with conflicts (review details above); no hard failures",
+        ))
+    } else {
+        Ok(None)
+    }
 }
 
 /// The doctor's pinned-list gate: `None` means the namespace is skipped and
@@ -4488,6 +4540,76 @@ mod tests {
         // A command that writes must still be allowed to open (and create)
         // the store; only read/report arms take the #390 guard.
         assert!(!fallback_read_only_command(&Commands::Status));
+    }
+
+    /// F0451: a report detail is flattened to one display line: control
+    /// characters and U+2028/U+2029 line/paragraph separators become spaces.
+    #[test]
+    fn migrate_taxonomy_detail_display_flattens_line_separators() {
+        assert_eq!(
+            flatten_detail_for_display("a\u{2028}b\u{2029}c\nd\re\tf"),
+            "a b c d e f"
+        );
+        assert_eq!(flatten_detail_for_display("plain detail"), "plain detail");
+    }
+
+    /// F0456: a pure conflict is reported, not a nonzero exit; any hard
+    /// failure dominates and exits nonzero.
+    #[test]
+    fn migrate_taxonomy_outcome_reports_conflicts_without_failing() {
+        use crate::rdf::taxonomy::LegacyTaxonomyMigrationSummary;
+        let summary = |conflicts, failed| LegacyTaxonomyMigrationSummary {
+            conflicts,
+            failed,
+            ..Default::default()
+        };
+        assert_eq!(migrate_taxonomy_outcome(&summary(0, 0)), Ok(None));
+        assert_eq!(
+            migrate_taxonomy_outcome(&summary(2, 0)),
+            Ok(Some(
+                "taxonomy id migration completed with conflicts (review details above); no hard failures"
+            ))
+        );
+        assert_eq!(
+            migrate_taxonomy_outcome(&summary(0, 1)),
+            Err("taxonomy id migration completed with failures")
+        );
+        assert_eq!(
+            migrate_taxonomy_outcome(&summary(2, 1)),
+            Err("taxonomy id migration completed with failures")
+        );
+    }
+
+    /// F0456: a real read-only conflict run (duplicate legacy rows competing
+    /// for one canonical id) returns Ok from the CLI entry point instead of
+    /// bailing, leaving both rows untouched for review.
+    #[tokio::test]
+    async fn run_migrate_taxonomy_ids_succeeds_on_a_pure_conflict() {
+        use crate::traits::VectorStore as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4)
+            .expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+        for id in ["thesis-team~2eproj--v1", "thesis-v1"] {
+            let metadata = serde_json::json!({"thesis_version": 1, "valid_from": 0});
+            let query = format!(
+                "CREATE (:Memory {{id: '{}', namespace: '{}', content: 'seeded thesis', user_id: 'alice', memory_type: 'thesis', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+                crate::store::ladybug::escape_ladybug_string(id),
+                crate::store::ladybug::escape_ladybug_string(ns),
+                crate::store::ladybug::escape_ladybug_string(&metadata.to_string()),
+            );
+            store
+                .with_conn(move |conn| {
+                    conn.query(&query)?;
+                    Ok(())
+                })
+                .await
+                .expect("seed the legacy thesis row");
+        }
+        run_migrate_taxonomy_ids(Arc::new(store), Some(ns), false)
+            .await
+            .expect("pure conflicts are reported, not fatal");
     }
 
     /// The dry-run arm must refuse a reserved destination before it reads any
@@ -7725,6 +7847,29 @@ mod tests {
         std::fs::write(&path, b"{ not json").unwrap();
         let err = root_show_bindings_from(&path).unwrap_err();
         assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn laya_anchor_missing_config_uses_shipped_default_and_invalid_config_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        assert_eq!(
+            laya_trust_anchor_from(&path).unwrap(),
+            crate::judgment::laya_onnx::LayaTrustAnchor::default()
+        );
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(
+            laya_trust_anchor_from(&path).is_err(),
+            "a present but malformed config fails closed"
+        );
+        // A present config that pins an unusable anchor still fails closed.
+        std::fs::write(
+            &path,
+            r#"{"db_path":"test.db","deduplication":{"laya_model_sha256":"not-a-sha"}}"#,
+        )
+        .unwrap();
+        let err = laya_trust_anchor_from(&path).unwrap_err().to_string();
+        assert!(err.contains("model_sha256"), "{err}");
     }
 
     #[test]
@@ -13216,10 +13361,7 @@ async fn run() -> anyhow::Result<()> {
             Commands::Laya { model, out_dir } => {
                 let model_id = model.unwrap_or_else(|| "v1.11.1".to_string());
                 let target_dir = out_dir.unwrap_or_else(|| "artifacts/laya-bundle".to_string());
-                let config = Config::load()?;
-                let anchor = crate::judgment::laya_onnx::LayaTrustAnchor::from_config(
-                    &config.deduplication,
-                )?;
+                let anchor = laya_trust_anchor_from(&Config::default_path()?)?;
                 crate::judgment::laya_onnx::LayaOnnxProvider::fetch_model_with_anchor(
                     &model_id,
                     &target_dir,
@@ -15084,7 +15226,7 @@ async fn run() -> anyhow::Result<()> {
                                 "question": question,
                                 "top_k": top_k,
                             });
-                            let out = crate::server::handle_chat_ask(
+                            let out = crate::server::handle_chat_ask_cli(
                                 &args,
                                 embedder.clone(),
                                 vector_store.clone(),
@@ -15125,15 +15267,21 @@ async fn run() -> anyhow::Result<()> {
                             "namespace": namespace,
                         });
                         let out =
-                            crate::server::handle_graphql_query(&args, vector_store.clone()).await;
+                            crate::server::handle_graphql_query_with_auth(
+                                &args,
+                                &crate::rebac::current_authenticated_principal(),
+                                vector_store.clone(),
+                            )
+                            .await;
                         println!("{}", out);
                     }
                     Commands::Action { action } => {
                         let embedder = build_embedder()?;
                         bind_fallback_serving_descriptor(&vector_store, &embedder);
                         let args = action_command_to_json(&action)?;
-                        let out = crate::server::handle_action(
+                        let out = crate::server::handle_action_with_auth(
                             &args,
+                            &crate::rebac::current_authenticated_principal(),
                             embedder.clone(),
                             vector_store.clone(),
                         )
@@ -15149,8 +15297,9 @@ async fn run() -> anyhow::Result<()> {
                         let embedder = build_embedder()?;
                         bind_fallback_serving_descriptor(&vector_store, &embedder);
                         let args = scenario_command_to_json(&scenario)?;
-                        let out = crate::server::handle_scenario(
+                        let out = crate::server::handle_scenario_with_auth(
                             &args,
+                            &crate::rebac::current_authenticated_principal(),
                             embedder.clone(),
                             vector_store.clone(),
                         )
@@ -15184,8 +15333,12 @@ async fn run() -> anyhow::Result<()> {
                         if let Some(p) = principal {
                             args["principal"] = serde_json::json!(p);
                         }
-                        let out =
-                            crate::server::handle_object_view(&args, vector_store.clone()).await;
+                        let out = crate::server::handle_object_view_with_auth(
+                            &args,
+                            &crate::rebac::current_authenticated_principal(),
+                            vector_store.clone(),
+                        )
+                        .await;
                         println!("{}", out);
                         let parsed: serde_json::Value =
                             serde_json::from_str(&out).unwrap_or_default();
@@ -15222,7 +15375,7 @@ async fn run() -> anyhow::Result<()> {
                         let embedder = build_embedder().ok();
                         let out = crate::server::handle_locate_with_auth(
                             &args,
-                            Some("admin"),
+                            Some(&crate::rebac::current_authenticated_principal()),
                             embedder.as_ref(),
                             vector_store.clone(),
                         )
@@ -15269,8 +15422,12 @@ async fn run() -> anyhow::Result<()> {
                         if let Some(p) = principal {
                             args["principal"] = serde_json::json!(p);
                         }
-                        let out =
-                            crate::server::handle_diff_tour(&args, vector_store.clone()).await;
+                        let out = crate::server::handle_diff_tour_with_auth(
+                            &args,
+                            Some(&crate::rebac::current_authenticated_principal()),
+                            vector_store.clone(),
+                        )
+                        .await;
                         println!("{}", out);
                         let parsed: serde_json::Value =
                             serde_json::from_str(&out).unwrap_or_default();
@@ -15322,8 +15479,12 @@ async fn run() -> anyhow::Result<()> {
                         if let Some(v) = principal {
                             args["principal"] = serde_json::json!(v);
                         }
-                        let out =
-                            crate::server::handle_insights(&args, vector_store.clone()).await;
+                        let out = crate::server::handle_insights_with_auth(
+                            &args,
+                            Some(&crate::rebac::current_authenticated_principal()),
+                            vector_store.clone(),
+                        )
+                        .await;
                         println!("{}", out);
                         let parsed: serde_json::Value =
                             serde_json::from_str(&out).unwrap_or_default();
@@ -15335,7 +15496,7 @@ async fn run() -> anyhow::Result<()> {
                         let embedder = build_embedder()?;
                         bind_fallback_serving_descriptor(&vector_store, &embedder);
                         let args = taxonomy_command_to_json(&taxonomy)?;
-                        let out = crate::server::handle_taxonomy(
+                        let out = crate::server::handle_taxonomy_cli(
                             &args,
                             embedder.clone(),
                             vector_store.clone(),
