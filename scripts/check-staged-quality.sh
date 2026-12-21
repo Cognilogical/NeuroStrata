@@ -90,6 +90,10 @@ cleanup_stale_staged_workspaces() {
         for dir in "$base"/staged-quality.*; do
             [ -e "$dir" ] || continue
             [ -d "$dir" ] || continue
+            # ownership guard: only remove workspaces this script created (ns-842)
+            if [ ! -f "$dir/owner" ] || [ "$(cat "$dir/owner" 2>/dev/null || echo '')" != "neurostrata-staged-quality" ]; then
+                continue
+            fi
             # liveness guard: skip if owner pid is alive (ns-842 P3-5)
             if [ -f "$dir/pid" ]; then
                 pid=$(cat "$dir/pid" 2>/dev/null || echo '')
@@ -357,6 +361,7 @@ if [ ${#StagedFiles[@]} -gt 0 ]; then
         exit 1
     fi
     printf '%s\n' "$$" > "$STAGED_TMPDIR/pid" 2>/dev/null || true
+    printf '%s\n' "neurostrata-staged-quality" > "$STAGED_TMPDIR/owner" 2>/dev/null || true
     # shellcheck disable=SC2154  # rc is assigned inside the trap itself
     trap 'rc=$?; trap - EXIT; rm -f "$STAGED_LIST" "$STAGED_LIST.err"; rm -rf "$STAGED_TMPDIR"; exit "$rc"' EXIT
 

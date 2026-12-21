@@ -2319,7 +2319,7 @@ MK
 }
 
 test_stale_workspace_cleanup_skips_live_concurrent() {
-    local tmpdir repo bindir mytmp live stale
+    local tmpdir repo bindir mytmp live stale unrelated
     tmpdir=$(mktemp -d)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
@@ -2338,16 +2338,20 @@ test_stale_workspace_cleanup_skips_live_concurrent() {
     # P3-5/ns-842: stale cleanup removes old dead workspace but not live one.
     live="$mytmp/staged-quality.live"
     stale="$mytmp/staged-quality.stale"
-    mkdir -p "$live" "$stale"
+    unrelated="$mytmp/staged-quality.unrelated"
+    mkdir -p "$live" "$stale" "$unrelated"
+    printf '%s\n' "neurostrata-staged-quality" > "$live/owner"
+    printf '%s\n' "neurostrata-staged-quality" > "$stale/owner"
     printf '%s\n' "$$" > "$live/pid"
     printf '%s\n' "999999999" > "$stale/pid"
-    touch -t 202001010000 "$live" "$stale" 2>/dev/null || true
+    touch -t 202001010000 "$live" "$stale" "$unrelated" 2>/dev/null || true
 
     PATH="$bindir:$PATH" TMPDIR="$mytmp" NEUROSTRATA_STAGED_QUALITY_NO_CACHE=1 bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1 || {
         echo "run failed" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
 
     [ -d "$live" ] || { echo "live concurrent workspace was deleted" >&2; ls -la "$mytmp" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
     [ ! -d "$stale" ] || { echo "stale dead workspace was not cleaned" >&2; ls -la "$mytmp" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
+    [ -d "$unrelated" ] || { echo "unrelated directory without owner marker was deleted" >&2; ls -la "$mytmp" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
 
     cd - >/dev/null
     rm -rf "$tmpdir"
