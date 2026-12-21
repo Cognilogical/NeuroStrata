@@ -543,7 +543,7 @@ fn translate_native_event(
     let (kind, new_path) = match &event.kind {
         EventKind::Access(_) => return None,
         EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::AccessTime)) => {
-            return None
+            return None;
         }
         EventKind::Create(_) => (WatchEventKind::Create, None),
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
@@ -1089,7 +1089,7 @@ impl WatchEventSource for NotifyEventSource {
                             notify::ErrorKind::PathNotFound | notify::ErrorKind::WatchNotFound
                         ) => {}
                     Err(err) => {
-                        return Err(format!("could not unwatch {}: {err}", target.display()))
+                        return Err(format!("could not unwatch {}: {err}", target.display()));
                     }
                 }
             }
@@ -1226,7 +1226,7 @@ impl JsonFileRegistrationStore {
                         "Could not inspect registry permissions at {}",
                         self.path.display()
                     )
-                })
+                });
             }
         };
         let result = (|| -> Result<()> {
@@ -1677,8 +1677,11 @@ impl IngestWatchService {
             let active = match self.activate(&path) {
                 Ok(()) => true,
                 Err(err) => {
-                    tracing::warn!(
-                        "could not re-arm nested watch {} after unwatching {}: {err}",
+                    // The re-arm refusal is handled: the descendant stays registered
+                    // but is marked inactive so ensure_runtime retries it on the next
+                    // watch cycle. Debug, not warn, because the failure is contained.
+                    tracing::debug!(
+                        "nested watch {} could not be re-armed after unwatching {} (marked inactive for retry): {err}",
                         path.display(),
                         ancestor.display()
                     );
