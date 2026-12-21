@@ -10,7 +10,7 @@
 //! caller-supplied bool/flag. An exact (vault) row binds only the literal id or
 //! its own-namespace-stripped alias; it never suffix/legacy-resolves.
 
-use crate::store::ladybug::{edge_specs, has_exact_edge_targets, KnownIds};
+use crate::store::ladybug::{edge_specs, has_exact_edge_targets, GenerationScope, KnownIds};
 use crate::traits::{SearchResult, VectorStore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,15 +84,24 @@ pub fn classify_namespace_targets(
     memories: &[crate::traits::SearchResult],
     active_generations: &std::collections::HashSet<u64>,
 ) -> TargetClassificationSummary {
-    // Pinned to the namespace's live generations: a superseded generation's
-    // rows are history and must not count as targets, and a declaration whose
-    // generation is still active must not be rebound onto another source's
-    // newer row (#632). A settled empty set is not "no pin": see
-    // `KnownIds::new` for why an empty unpinned set keeps the legacy
-    // no-filter behavior, and `KnownIds::pinned_settled` for the exact form
-    // used when the snapshot proves there are no active generations.
-    let known =
-        KnownIds::pinned_settled(memories.iter().map(|m| m.id.as_str()), active_generations);
+    // F0160: classification deliberately pins the namespace's live generations
+    // (`GenerationScope::NamespacePinned`) because it classifies targets across
+    // every source in the namespace: a superseded generation's rows are history
+    // and must not count as targets, and a declaration whose generation is
+    // still active somewhere must not be rebound onto another source's newer
+    // row (#632). Relink deliberately stays source-scoped
+    // (`GenerationScope::SourceActive`); both build through `KnownIds::for_scope`.
+    // A settled empty set is not "no pin": see `KnownIds::new` for why an empty
+    // unpinned set keeps the legacy no-filter behavior, and
+    // `KnownIds::pinned_settled` for the exact settled form used when the
+    // snapshot proves there are no active generations.
+    let known = KnownIds::for_scope(
+        memories.iter().map(|m| m.id.as_str()),
+        GenerationScope::NamespacePinned {
+            active_generations,
+            settled: true,
+        },
+    );
     let mut summary = TargetClassificationSummary::default();
     // Counts stay per-edge; the reported lists are sets in first-seen order,
     // so one target declared by many rows is named once, not once per row.
@@ -269,6 +278,22 @@ mod tests {
             },
             evidence: None,
         }
+    }
+
+    #[test]
+    fn f0181_multi_generation_plain_target_is_not_orphaned() {
+        // Two generation ids for same (namespace, path), pointer-less/ambiguous.
+        let known = KnownIds::new(["MyProj::1::src/lib.rs", "MyProj::2::src/lib.rs"]);
+        let class = classify_target(
+            &known,
+            "MyProj",
+            &serde_json::json!({}),
+            "MyProj::src/lib.rs",
+        );
+        assert!(
+            matches!(class, TargetClass::Declared(_) | TargetClass::Materialized),
+            "ambiguous multi-generation plain target must not be orphaned: {class:?}"
+        );
     }
 
     #[test]

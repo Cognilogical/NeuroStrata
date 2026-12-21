@@ -134,7 +134,19 @@ tokio::task_local! {
 pub(crate) fn current_authenticated_principal() -> String {
     REQUEST_AUTHENTICATED_PRINCIPAL
         .try_with(|p| p.clone())
-        .unwrap_or_else(|_| crate::rebac::current_authenticated_principal())
+        .unwrap_or_else(|_| {
+            // F0104 (#746): no request scope means no authenticated request
+            // principal. Fail closed instead of inheriting an ambient
+            // config/env principal. Trusted local/CLI contexts that
+            // intentionally run without a request scope must opt in.
+            if std::env::var_os("NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                crate::rebac::current_authenticated_principal()
+            } else {
+                "anonymous".to_string()
+            }
+        })
 }
 
 /// The principal the current request runs as, `None` outside a request.
@@ -728,7 +740,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason, holder_session_id (the holding session, as the refusal names it) and holder_claimed_at (the claim's claimed_at as task_get shows it) takes a live claim at once: use it only when the owner says the holding session is gone and confirms that claim. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -737,9 +749,10 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name)." },
                                 "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's. With it, memories and related rulings this session's context already holds are left out of the reply." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
-                                "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason. Defaults to false." },
+                                "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason and the confirmed claim. Defaults to false." },
                                 "reason": { "type": "string", "description": "Why the claim is taken over; recorded in the claim's history. Required with takeover." },
                                 "holder_session_id": { "type": "string", "description": "The session whose claim is taken over, as the refusal names it. Required with takeover: the takeover is refused if another session holds the claim by then." },
+                                "holder_claimed_at": { "type": "string", "description": "The stored claim's claimed_at (or, for a claim made before claims were recorded, the task's updated_at), as task_get shows it. Required with takeover: the name alone does not confirm the claim, and a mismatched value evicts nothing." },
                                 "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping." },
                                 "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping." },
                                 "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
@@ -3461,6 +3474,10 @@ async fn file_touch_plan(
     // A stateless call names its session only to credit the lookup: the
     // ledger is neither read nor written.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
+    // The ledger scope binds the request principal inside SessionScope::new
+    // (#794), so a caller-supplied session/agent id can only reach scopes
+    // under its own principal; within one principal those ids are trusted as
+    // sent, as documented for the snapshot's session_id.
     let scope = text_arg("session_id")
         .filter(|_| !stateless)
         .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
@@ -4908,11 +4925,22 @@ async fn record_graph_query_for_caller_root(
             let own = crate::task::resolve::active_task_for(&rows, &caller, &is_active);
             // A lookup credited to the holder's task is working on it, so it
             // may revive (P2-6); the folder binds the renewal (P2-9).
-            if let Some(row) =
-                own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, true))
-            {
+            if let Some(row) = own.filter(|r| {
+                crate::task::resolve::renewal_due(
+                    r,
+                    &caller,
+                    now,
+                    crate::task::claim::ReviveCall::Write,
+                )
+            }) {
                 crate::task::resolve::renew_seen_at(
-                    store, &ns, &row.id, session_id, now, root, true,
+                    store,
+                    &ns,
+                    &row.id,
+                    session_id,
+                    now,
+                    root,
+                    crate::task::claim::ReviveCall::Write,
                 )
                 .await;
             }
@@ -6531,12 +6559,13 @@ async fn handle_add_memory(
         return rejection.to_string();
     }
 
-    // Caller-supplied exact_edge_targets/vault_source must not suppress AC4
-    // precheck or impersonate trusted vault provenance. Only the trusted
-    // internal vault-sync path may set these on its own rows.
+    // Caller-supplied exact_edge_targets/vault_source/_ns_trusted_vault_import
+    // must not suppress AC4 precheck or impersonate trusted vault provenance.
+    // Only the trusted internal vault-sync path may set these on its own rows.
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("exact_edge_targets");
         obj.remove("vault_source");
+        obj.remove(crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER);
     }
 
     if let Some(locations) = arguments.get("locations").and_then(|l| l.as_array()) {
@@ -8148,9 +8177,14 @@ async fn get_snapshot_reading_with_delivery(
                 let own = crate::task::resolve::active_task_for(&all_memories, &caller, here);
                 // A snapshot is a read path: it renews a live lease but never
                 // revives an ended claim (P2-6), and only in its folder (P2-9).
-                if let Some(row) =
-                    own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, false))
-                {
+                if let Some(row) = own.filter(|r| {
+                    crate::task::resolve::renewal_due(
+                        r,
+                        &caller,
+                        now,
+                        crate::task::claim::ReviveCall::Read,
+                    )
+                }) {
                     crate::task::resolve::renew_seen_at(
                         &store,
                         namespace,
@@ -8158,7 +8192,7 @@ async fn get_snapshot_reading_with_delivery(
                         session,
                         now,
                         Some(root_str),
-                        false,
+                        crate::task::claim::ReviveCall::Read,
                     )
                     .await;
                 }
@@ -12107,12 +12141,26 @@ pub(crate) async fn handle_insights_with_auth(
     }
 }
 
-pub(crate) async fn handle_taxonomy(
+/// Dispatch `neurostrata_taxonomy` for the trusted local CLI, which runs
+/// outside any request scope. The configured process principal
+/// (`rebac::current_authenticated_principal`, fail-closed under strict REBAC)
+/// is passed explicitly: `current_authenticated_principal` answers
+/// `anonymous` without a request scope, which would deny CLI updates to
+/// existing taxonomy rows. MCP/daemon requests keep their request-scoped
+/// principal and never come through here.
+pub(crate) async fn handle_taxonomy_cli(
     arguments: &Value,
     emb: Arc<dyn crate::traits::Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
-    crate::handlers::taxonomy::handle_taxonomy(arguments, emb, store).await
+    crate::handlers::taxonomy::handle_taxonomy_with_auth_and_bus(
+        arguments,
+        &crate::rebac::current_authenticated_principal(),
+        emb,
+        store,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn handle_metrics_query(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
@@ -12396,6 +12444,31 @@ pub(crate) async fn handle_chat_ask(
     emb: Arc<dyn crate::traits::Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
+    handle_chat_ask_with_auth(arguments, &current_authenticated_principal(), emb, store).await
+}
+
+/// Trusted local CLI entry: no request scope is installed, so the configured
+/// process principal is passed explicitly (strict REBAC still fails closed).
+pub(crate) async fn handle_chat_ask_cli(
+    arguments: &Value,
+    emb: Arc<dyn crate::traits::Embedder>,
+    store: Arc<dyn VectorStore>,
+) -> String {
+    handle_chat_ask_with_auth(
+        arguments,
+        &crate::rebac::current_authenticated_principal(),
+        emb,
+        store,
+    )
+    .await
+}
+
+pub(crate) async fn handle_chat_ask_with_auth(
+    arguments: &Value,
+    authenticated_principal: &str,
+    emb: Arc<dyn crate::traits::Embedder>,
+    store: Arc<dyn VectorStore>,
+) -> String {
     let ns_raw = arguments
         .get("namespace")
         .and_then(|v| v.as_str())
@@ -12417,8 +12490,12 @@ pub(crate) async fn handle_chat_ask(
             Default::default()
         });
     // Every entry path (MCP tool dispatch, HTTP /chat/ask, CLI chat) resolves
-    // its principal through the shared request resolver.
-    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
+    // its principal through the shared request resolver, with the CLI passing
+    // its configured principal as the authenticated identity.
+    let principal = crate::rebac::resolve_principal(
+        authenticated_principal,
+        arguments.get("principal").and_then(|v| v.as_str()),
+    );
     if let Err(e) = check_namespace_arg(ns_raw) {
         return e;
     }
@@ -13005,7 +13082,12 @@ async fn handle_supersede_memory(
         if let Some(obj) = new_payload.metadata.as_object_mut() {
             obj.remove("exact_edge_targets");
             obj.remove("vault_source");
+            obj.remove(crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER);
         }
+    } else if let Some(obj) = new_payload.metadata.as_object_mut() {
+        // Internal trusted vault supersede preserves provenance stamps but the
+        // capability marker itself must not persist as user-visible metadata.
+        obj.remove(crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER);
     }
     // Locations follow the same wholesale semantics as the pointers below
     // (guinea-pig Option 1: a replacement replaces everything).
@@ -13133,6 +13215,18 @@ async fn handle_supersede_memory(
     let nothing_to_merge = old_payload.memory_type == "task"
         || crate::attempt::is_failed_attempt(&new_payload.metadata);
     let old_memory_type = old_payload.memory_type.clone();
+    // The store accepts vault provenance only from a write that carries the
+    // internal importer capability marker, and strips the marker itself before
+    // persisting. Re-attach it for the preserved-provenance successor so the
+    // stamps this branch deliberately kept survive the store boundary.
+    if preserve_exact_edge_targets {
+        if let Some(obj) = new_payload.metadata.as_object_mut() {
+            obj.insert(
+                crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER.to_string(),
+                serde_json::json!(true),
+            );
+        }
+    }
     let replacement_report = match store.upsert(namespace, &new_id, vector, new_payload).await {
         Ok(report) => report,
         Err(e) => {
@@ -15945,7 +16039,12 @@ async fn handle_guard_validate_within(
                     folder: caller_worktree,
                     agent_id: None,
                 };
-                if crate::task::resolve::renewal_due(row, &caller, now, true) {
+                if crate::task::resolve::renewal_due(
+                    row,
+                    &caller,
+                    now,
+                    crate::task::claim::ReviveCall::Write,
+                ) {
                     crate::task::resolve::renew_seen_at(
                         &store,
                         &namespace,
@@ -15953,7 +16052,7 @@ async fn handle_guard_validate_within(
                         session_id,
                         now,
                         caller_worktree,
-                        true,
+                        crate::task::claim::ReviveCall::Write,
                     )
                     .await;
                 }
@@ -16326,25 +16425,130 @@ mod tests {
         let _lock = crate::test_support::env_test_lock();
         let _home = crate::rebac::tests::HomeGuard::empty();
         {
+            // F0104 (#746): no request scope => no ambient env principal leaks.
             let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
             let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            let _a = crate::rebac::tests::EnvGuard::unset(
+                "NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL",
+            );
+            assert_eq!(resolve_request_principal(Some("admin")), "anonymous");
+            assert_eq!(resolve_request_principal(None), "anonymous");
+        }
+        {
+            // Explicit opt-in restores the ambient principal for trusted local
+            // CLI/dev contexts only.
+            let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+            let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            let _a = crate::rebac::tests::EnvGuard::set(
+                "NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL",
+                "1",
+            );
             assert_eq!(resolve_request_principal(Some("admin")), "alice");
             assert_eq!(resolve_request_principal(None), "alice");
         }
         {
             let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
             let _s = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+            let _a = crate::rebac::tests::EnvGuard::unset(
+                "NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL",
+            );
             assert_eq!(resolve_request_principal(None), "anonymous");
         }
         {
             let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
             let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            let _a = crate::rebac::tests::EnvGuard::unset(
+                "NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL",
+            );
             let principal = resolve_request_principal(None);
             assert_ne!(
                 principal, "admin",
                 "no-env/no-config default must not be admin"
             );
             assert_eq!(principal, "anonymous");
+        }
+    }
+
+    /// F0104 (#746): a production path with no request scope must not inherit an
+    /// env principal. The ambient principal is available only via explicit opt-in.
+    #[test]
+    fn no_request_scope_does_not_inherit_env_principal() {
+        let _lock = crate::test_support::env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+        let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let _a =
+            crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL");
+        assert_eq!(current_authenticated_principal(), "anonymous");
+    }
+
+    /// #891 P2: the trusted local CLI taxonomy path runs outside request
+    /// scope, so it must pass the configured process principal explicitly.
+    /// Updating a thesis owned by that principal succeeds; under strict REBAC
+    /// the same path still resolves `anonymous` and fails closed.
+    #[tokio::test]
+    async fn cli_taxonomy_uses_configured_principal_and_strict_rebac_fails_closed() {
+        use crate::store::ladybug::LadybugStore;
+
+        let _lock = crate::test_support::env_test_lock();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let _ambient =
+            crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_ALLOW_UNSCOPED_AMBIENT_PRINCIPAL");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _root = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_PROJECT_ROOT",
+            tmp.path().to_str().expect("utf8 temp path"),
+        );
+
+        let store: Arc<dyn VectorStore> = Arc::new(
+            LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open temp database"),
+        );
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        let args = |mission: &str| {
+            json!({
+                "namespace": "cli-tax-principal",
+                "operation": "set_thesis",
+                "primary_domain": "graph-rag",
+                "mission": mission,
+                "direction": "deterministic",
+                "core_pillars": ["graph-rag"],
+            })
+        };
+
+        // Seed a thesis owned by alice through a request-scoped call.
+        let seeded = crate::handlers::taxonomy::handle_taxonomy_with_auth_and_bus(
+            &args("seed thesis"),
+            "alice",
+            emb.clone(),
+            store.clone(),
+            None,
+        )
+        .await;
+        assert!(seeded.contains("\"ok\": true"), "seed: {seeded}");
+
+        // No request scope: the CLI path must still run as the configured
+        // principal, or superseding alice's thesis is denied.
+        let updated = handle_taxonomy_cli(&args("cli update"), emb.clone(), store.clone()).await;
+        assert!(
+            updated.contains("\"ok\": true"),
+            "configured principal must authorize the CLI update: {updated}"
+        );
+        assert!(
+            !updated.contains("\"superseded_id\": null"),
+            "the CLI update superseded the seeded thesis: {updated}"
+        );
+
+        // Strict REBAC overrides the configured principal: fail closed.
+        {
+            let _strict = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+            let denied =
+                handle_taxonomy_cli(&args("strict update"), emb.clone(), store.clone()).await;
+            assert!(
+                denied.contains("\"ok\":false") && denied.contains("permission denied"),
+                "strict REBAC must resolve anonymous and deny the update: {denied}"
+            );
         }
     }
 
@@ -20021,15 +20225,18 @@ mod tests {
 
         // The target is absent when the head is written, so both declarations
         // defer to replay.
+        let mut trusted_metadata = serde_json::json!({
+            "exact_edge_targets": true,
+            "vault_source": true,
+            "related_to": ["shared-target"],
+            "depends_on": ["shared-target"]
+        });
+        trusted_metadata[crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER] =
+            serde_json::json!(true);
         upsert(
             "multi-relation",
             "multirelationprobe head body",
-            serde_json::json!({
-                "exact_edge_targets": true,
-                "vault_source": true,
-                "related_to": ["shared-target"],
-                "depends_on": ["shared-target"]
-            }),
+            trusted_metadata,
         )
         .await;
         upsert("shared-target", "shared target body", serde_json::json!({})).await;
@@ -25714,6 +25921,8 @@ mod tests {
         seeded.metadata["exact_edge_targets"] = serde_json::json!(true);
         // Promotion is a vault write: only the trusted importer keeps its
         // stamps past the store boundary.
+        seeded.metadata[crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER] =
+            serde_json::json!(true);
         seeded.agent_name = Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string());
         store
             .upsert("probe", &old_id, vector, seeded)
@@ -25864,7 +26073,8 @@ mod tests {
                 "metadata": {
                     "governs": ["probe::src/lib.rs"],
                     "exact_edge_targets": true,
-                    "vault_source": true
+                    "vault_source": true,
+                    "_ns_trusted_vault_import": true
                 }
             }),
             Arc::new(StubEmbedder),
@@ -25890,6 +26100,14 @@ mod tests {
         assert!(
             saved.metadata.get("vault_source").is_none(),
             "caller-supplied vault_source must be stripped: {:?}",
+            saved.metadata
+        );
+        assert!(
+            saved
+                .metadata
+                .get(crate::store::ladybug::TRUSTED_VAULT_IMPORT_MARKER)
+                .is_none(),
+            "caller-supplied trusted-vault marker must be stripped: {:?}",
             saved.metadata
         );
 
@@ -33039,6 +33257,12 @@ mod tests {
             !text.contains("declared targets matching nothing: 1 (e.g."),
             "P3-12: doctor findings are count-only, with no raw-target samples: {text}"
         );
+        // F0565: doctor report section must not leak raw orphan target id.
+        let doctor_section = text.split("No procedures").next().unwrap_or(&text);
+        assert!(
+            !doctor_section.contains("other-ns::src/not-ingested.rs"),
+            "doctor report must not leak the raw orphan target id: {text}"
+        );
     }
 
     #[tokio::test]
@@ -37366,6 +37590,125 @@ mod context_plan_tests {
         }
         let held = touch(&store, &ledger, &["src/one.rs"], s1).await;
         assert_eq!(held["already_delivered"], json!(["rule:a"]), "{held}");
+    }
+
+    /// F0603: the delivered-ledger scope binds the request principal, so a
+    /// caller-supplied `(session_id, agent_id)` under one principal neither
+    /// suppresses nor records into another principal's set.
+    #[tokio::test]
+    async fn file_touch_scope_is_bound_to_the_request_principal() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let args = json!({"session_id": "shared", "agent_id": "sub"});
+        let as_principal = |principal: &'static str| {
+            let store = store.clone();
+            let ledger = ledger.clone();
+            let args = args.clone();
+            async move {
+                with_authenticated_principal_for_test(principal, async move {
+                    touch(&store, &ledger, &["src/one.rs"], args).await
+                })
+                .await
+            }
+        };
+        assert_ids(&as_principal("alice").await, "memories", &["rule:a"]);
+        assert_ids(&as_principal("alice").await, "memories", &[]);
+        // Bob names the same session and agent: he gets the memory and does
+        // not disturb Alice's delivered set.
+        assert_ids(&as_principal("bob").await, "memories", &["rule:a"]);
+        assert_ids(&as_principal("alice").await, "memories", &[]);
+        assert_ids(&as_principal("bob").await, "memories", &[]);
+    }
+
+    /// Unscoped calls keep their caller-supplied session and agent scopes:
+    /// two sessions are independent, and an agent has its own delivered set.
+    #[tokio::test]
+    async fn file_touch_unscoped_calls_keep_caller_session_and_agent_scopes() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let s1 = json!({"session_id": "s1"});
+        assert_ids(
+            &touch(&store, &ledger, &["src/one.rs"], s1.clone()).await,
+            "memories",
+            &["rule:a"],
+        );
+        assert_ids(
+            &touch(&store, &ledger, &["src/one.rs"], s1.clone()).await,
+            "memories",
+            &[],
+        );
+        assert_ids(
+            &touch(
+                &store,
+                &ledger,
+                &["src/one.rs"],
+                json!({"session_id": "s2"}),
+            )
+            .await,
+            "memories",
+            &["rule:a"],
+        );
+        assert_ids(
+            &touch(
+                &store,
+                &ledger,
+                &["src/one.rs"],
+                json!({"session_id": "s1", "agent_id": "a1"}),
+            )
+            .await,
+            "memories",
+            &["rule:a"],
+        );
+        assert_ids(
+            &touch(&store, &ledger, &["src/one.rs"], s1).await,
+            "memories",
+            &[],
+        );
+    }
+
+    /// The reply carries the session's context epoch, and a caller whose last
+    /// seen epoch is stale (a clear from another process) is sent everything
+    /// again instead of trusting its stale view (F0373).
+    #[tokio::test]
+    async fn file_touch_redelivers_when_the_caller_epoch_is_stale() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let first = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&first, "memories", &["rule:a"]);
+        let epoch = first["context_epoch"].as_u64().expect("epoch in reply");
+        // Same epoch: the memory is suppressed.
+        let same = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": epoch}),
+        )
+        .await;
+        assert!(touched_ids(&same, 0, "memories").is_empty(), "{same}");
+        // A clear the caller did not see: its known epoch is now stale.
+        ledger.begin_epoch(&touch_scope("s1"), EpochStart::Clear);
+        let stale = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": epoch}),
+        )
+        .await;
+        assert_ids(&stale, "memories", &["rule:a"]);
+        let now = stale["context_epoch"].as_u64().expect("epoch");
+        assert_ne!(now, epoch, "{stale}");
+        // Adopting the daemon's epoch: suppressed again.
+        let adopted = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "known_epoch": now}),
+        )
+        .await;
+        assert!(touched_ids(&adopted, 0, "memories").is_empty(), "{adopted}");
     }
 
     /// A pending call (the guard may deny it) does not keep a read from
