@@ -180,3 +180,17 @@ Commit the verifier and its tests on `refactor/issue-858-ladybug-split`.
 - [ ] **Step 2: Reorder unpushed M0 commits so the committed spec/plan comes before implementation commits and record owner-authorized direct Cargo evidence context.**
 - [ ] **Step 3: Run a small independent re-verification panel over the M0 diff, resolve any open blockers, and record evidence on #873/#874/#875.**
 - [ ] **Step 4: Update milestone M0 and prepare consolidated PRs per logical sub-issue group.**
+
+### Task 10: M0 re-verification panel hardening (TDD)
+
+**Files:**
+
+- Modify: `scripts/verify-store-split.py`, `scripts/test_verify_store_split.py`
+- Modify: `tests/raw_distance_contract.rs`, `tests/recall_exact_identifier.rs`, `src/store/ladybug.rs` (test helpers only)
+- Modify: `scripts/check-capability-ledger.mjs`, `scripts/test-capability-ledger.mjs`
+- Modify: `docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json`; baseline/eval contract if manifest representation changes.
+
+- [ ] **Step 1: Add failing fixtures for altered `use` imports, unsupported/foreign items (`extern` block fn mutation), `#[cfg(test)]` item macro invocations as production evidence, comment-only capability symbols (file and directory), and production string literals supplying inline guard needles.**
+- [ ] **Step 2: Run Python, Node, and focused Rust tests; verify RED.**
+- [ ] **Step 3: Make verifier hash or fail closed on imports and unknown/foreign items; skip full cfg(test)-annotated macro items; make capability Rust symbol lookup comment/string-aware; scope inline positive guard checks to tokenized non-literal production code.**
+- [ ] **Step 4: Regenerate clean-base manifest/M0 delta and pinned expectations; run all focused tests GREEN, record mutation proofs, commit only allowed files, then rerun the small verification panel.**
