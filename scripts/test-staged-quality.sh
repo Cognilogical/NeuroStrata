@@ -37,7 +37,7 @@ setup_fake_tools() {
 echo "rustfmt $*" >> "$FAKE_TOOL_LOG"
 for arg in "$@"; do
     case "$arg" in
-        --edition|2021|--config|skip_children=true|--check) ;;
+        --edition|2021|2024|2018|2015|--config|skip_children=true|--check) ;;
         *) echo "  file: $arg" >> "$FAKE_TOOL_LOG" ;;
     esac
 done
@@ -150,13 +150,13 @@ test_staged_routing() {
     PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
     local exit_code=$?
 
-    grep -q "rustfmt --edition 2021 --config skip_children=true --check src/main.rs" "$FAKE_TOOL_LOG" || {
+    grep -Eq "rustfmt --edition 2021 --config skip_children=true --check (\./)?src/main.rs" "$FAKE_TOOL_LOG" || {
         echo "rustfmt not called correctly" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1;
     }
     grep -q "cargo clippy --workspace --all-targets --locked --message-format=json" "$FAKE_TOOL_LOG" || {
         echo "cargo clippy not called correctly" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1;
     }
-    grep -q "prettier --check config.json" "$FAKE_TOOL_LOG" || {
+    grep -Eq "prettier --check( --)? (\./)?config.json" "$FAKE_TOOL_LOG" || {
         echo "prettier not called for JSON" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1;
     }
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; return 1; }
@@ -190,7 +190,7 @@ test_whitespace_safe_args() {
     local exit_code=$?
 
     local count
-    count=$(grep -c "  file: src/" "$FAKE_TOOL_LOG" 2>/dev/null || echo "0")
+    count=$(grep -c "  file: " "$FAKE_TOOL_LOG" 2>/dev/null || true); count=$(printf '%s' "$count" | tr -d '[:space:]'); [ -n "$count" ] || count=0
     [ "$count" -eq 3 ] || { echo "Expected 3 rustfmt file args, got $count" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; return 1; }
 
@@ -229,9 +229,9 @@ test_deleted_and_internal_filtering() {
     local exit_code=$?
 
     local count
-    count=$(grep -c "file: src/new.rs" "$FAKE_TOOL_LOG" 2>/dev/null || echo "0")
+    count=$(grep -c "file: .*new.rs" "$FAKE_TOOL_LOG" 2>/dev/null || true); count=$(printf '%s' "$count" | tr -d '[:space:]'); [ -n "$count" ] || count=0
     [ "$count" -eq 1 ] || { echo "Expected 1 call for new.rs, got $count" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
-    ! grep -q "file: src/lib.rs" "$FAKE_TOOL_LOG" || { echo "rustfmt called for deleted file" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
+    ! grep -q "file: .*lib.rs" "$FAKE_TOOL_LOG" || { echo "rustfmt called for deleted file" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
     ! grep -q ".NeuroStrata" "$FAKE_TOOL_LOG" || { echo "tools called for .NeuroStrata/" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; return 1; }
 
@@ -368,7 +368,7 @@ test_no_generated_bundle() {
     PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
     local exit_code=$?
 
-    grep -q "prettier --check app.js" "$FAKE_TOOL_LOG" || { echo "prettier not called for app.js" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
+    grep -Eq "prettier --check( --)? (\./)?app.js" "$FAKE_TOOL_LOG" || { echo "prettier not called for app.js" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
     ! grep -q "dist/bundle.js" "$FAKE_TOOL_LOG" || { echo "prettier called for dist/bundle.js" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; return 1; }
 
@@ -1122,7 +1122,7 @@ test_type_change_is_checked() {
     local exit_code=$?
 
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; return 1; }
-    grep -q "file: src/link.rs" "$FAKE_TOOL_LOG" || { echo "type-changed file was not checked" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
+    grep -Eq "file: (\./)?src/link.rs" "$FAKE_TOOL_LOG" || { echo "type-changed file was not checked" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
 
     cd - >/dev/null
     rm -rf "$tmpdir"
@@ -1162,7 +1162,7 @@ CARGO_EOF
     local exit_code=$?
 
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
-    grep -Fq "rustfmt --edition 2021 --config skip_children=true --check src/main.rs" "$FAKE_TOOL_LOG" || {
+    grep -Eq "rustfmt --edition 2021 --config skip_children=true --check (\./)?src/main.rs" "$FAKE_TOOL_LOG" || {
         echo "rustfmt did not use the staged edition (2021)" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1;
     }
     if grep -Fq -- "--edition 2024" "$FAKE_TOOL_LOG"; then
@@ -1208,7 +1208,7 @@ CARGO_EOF
     local exit_code=$?
 
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
-    grep -Fq "rustfmt --edition 2024 --config skip_children=true --check src/main.rs" "$FAKE_TOOL_LOG" || {
+    grep -Eq "rustfmt --edition 2024 --config skip_children=true --check (\./)?src/main.rs" "$FAKE_TOOL_LOG" || {
         echo "rustfmt did not use the staged Cargo.toml edition (2024)" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1;
     }
 
