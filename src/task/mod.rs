@@ -20259,11 +20259,8 @@ exit 0
         assert!(reply.starts_with("ERROR"), "{reply}");
         let msg = reply.to_lowercase();
         assert!(
-            msg.contains("depth")
-                || msg.contains("chain")
-                || msg.contains("ancestor")
-                || msg.contains("subtask"),
-            "refusal should explain the depth/ancestry bound: {reply}"
+            msg.contains("max_parent_chain") || msg.contains("exceeded"),
+            "refusal should report the fail-closed depth bound, not a cycle: {reply}"
         );
 
         let (_, root_after) = store.get("MyProj", &root).await.unwrap().unwrap();
