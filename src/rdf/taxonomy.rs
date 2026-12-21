@@ -13276,12 +13276,12 @@ mod tests {
         let report = migrate_legacy_taxonomy_row_ids_with_store(&report_store, ns, true)
             .await
             .expect("canonical get fault is reported");
-        assert_eq!(report.conflicts, 1, "{:?}", report.details);
-        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+        assert_eq!(report.failed, 1, "{:?}", report.details);
         assert_eq!(
             report.details,
             vec![format!(
-                "conflict thesis-team~2eproj--v1: get canonical {canonical} failed: {OUTER}: {INNER}"
+                "fail thesis-team~2eproj--v1: get canonical {canonical} failed: {OUTER}: {INNER}"
             )],
             "report detail must preserve the anyhow context chain"
         );
