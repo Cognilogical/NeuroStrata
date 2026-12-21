@@ -33,8 +33,12 @@ such a row are listed under Not covered.
 - Live replies use the authenticated principal: the `golden_rules` field of
   task create and claim, and the rules block of `get_snapshot`.
 - `get_snapshot` keeps only rows the caller may read, by the same check
-  (`can_read_memory`), before it builds any section: a hidden row is in
-  neither the rules block nor the memory list, the strap or the other lists.
+  (`can_read_memory`), right after each read and before anything is taken
+  from them; rows with unreadable metadata go too. A hidden row is in no
+  section: rules block, memory list, communities and their hubs, domain
+  strap, registered domains. The folder whose hooks are checked is guessed
+  from readable rows only, and the narrow-read decision uses them as well.
+  The migration notice and the doctor still count every row.
 - Saved copies use `Public`: `active_session.json` (claim, update, session
   events, snapshot), the rules in the task's `subagent_prompt_injection`, and
   the handoff refresh. `task_list` rebuilds prompt blocks with `Public` too.

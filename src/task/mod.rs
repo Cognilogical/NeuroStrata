@@ -45780,6 +45780,7 @@ exit 0
                         .await
                         .expect("snapshot");
                     check(&format!("{namespace} snapshot"), &golden_rules_block(&text));
+                    check(&format!("{namespace} snapshot body"), &text);
                     let file = stored_session(root.path());
                     check(
                         &format!("{namespace} snapshot session file"),
