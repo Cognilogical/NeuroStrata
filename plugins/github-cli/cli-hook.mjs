@@ -185,28 +185,54 @@ function stopReply(reply) {
   return out
 }
 
+// A host may send tool arguments as a JSON string (Copilot's `toolArgs`).
+// Core reads `tool_input` with firstRecord, which discards a string, so parse
+// it here before the event is normalized. Text that is not a JSON object stays
+// as sent: a raw patch body is forwarded to the guard as text (#333/B2).
+function normalizedToolInput(event) {
+  const raw = event.toolArgs ?? event.tool_args ?? event.tool_input ?? {}
+  if (typeof raw !== 'string') return raw
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed !== null &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed)
+      ? parsed
+      : raw
+  } catch {
+    return raw
+  }
+}
+
 function normalizedPreToolUse(event) {
   return {
     ...event,
     hook_event_name: 'PreToolUse',
     session_id: event.sessionId ?? event.session_id,
     tool_name: event.toolName ?? event.tool_name,
-    tool_input: event.toolArgs ?? event.tool_args ?? event.tool_input ?? {},
+    tool_input: normalizedToolInput(event),
     // mapPreToolUseReply keeps no recall text, so none is looked up.
     recall_dropped: true
   }
 }
 
-function mapPreToolUseReply(reply) {
+// `modifiedArgs` replaces the host's arguments, so it goes out only when core
+// actually changed them: `inputBefore` is the serialized input taken before
+// the handler ran (the handler mutates that object in place to stamp the
+// session id or a worktree). An unchanged call keeps the host's own input.
+function mapPreToolUseReply(reply, inputBefore) {
   const hook = reply?.hookSpecificOutput ?? {}
+  const updated = hook.updatedInput
+  const changed =
+    updated !== undefined &&
+    inputBefore !== undefined &&
+    JSON.stringify(updated) !== inputBefore
   return {
     permissionDecision: hook.permissionDecision,
     ...(hook.permissionDecisionReason
       ? { permissionDecisionReason: hook.permissionDecisionReason }
       : {}),
-    ...(hook.updatedInput !== undefined
-      ? { modifiedArgs: hook.updatedInput }
-      : {})
+    ...(changed ? { modifiedArgs: updated } : {})
   }
 }
 
@@ -326,7 +352,15 @@ async function main() {
       ? await mod.lifecycleHookStep(name, event, process.env).catch(() => '')
       : ''
   if (name === 'preToolUse') {
-    out = mapPreToolUseReply(await handler(normalizedPreToolUse(event)))
+    const normalized = normalizedPreToolUse(event)
+    const input = normalized.tool_input
+    // A raw string input is never replaced: core discards it, so there is no
+    // changed object to send back.
+    const inputBefore =
+      input !== null && typeof input === 'object'
+        ? JSON.stringify(input)
+        : undefined
+    out = mapPreToolUseReply(await handler(normalized), inputBefore)
   } else if (name === 'PreToolUse') {
     out = await handler(event)
   } else if (name === 'sessionStart') {

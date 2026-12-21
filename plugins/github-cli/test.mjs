@@ -710,6 +710,64 @@ test('working-set GC sessionStart preToolUse and agentStop preserve native shape
   }
 })
 
+test('preToolUse keeps JSON-string tool arguments and sends only changed input (#830)', () => {
+  const root = canonicalTempDir('ns-github-830-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const cases = [
+      {
+        tool: 'neurostrata_task_claim',
+        args: { id: 'task-github-gc', project_root: root }
+      },
+      {
+        tool: 'neurostrata_action',
+        args: {
+          operation: 'validate',
+          action_type: 'deploy',
+          parameters: { env: 'prod' }
+        }
+      },
+      {
+        tool: 'neurostrata_scenario',
+        args: { operation: 'list', namespace: 'gc-github' }
+      }
+    ]
+    for (const { tool, args } of cases) {
+      for (const form of ['string', 'object']) {
+        const toolArgs = form === 'string' ? JSON.stringify(args) : args
+        const pre = runGithubReply(
+          { sessionId: 'ses-github-gc', toolName: tool, toolArgs },
+          'preToolUse',
+          root
+        ).reply
+        assert.equal(pre.permissionDecision, 'allow', `${tool} ${form}`)
+        // Every argument survives; the stamp is the only addition.
+        assert.deepEqual(
+          pre.modifiedArgs,
+          { ...args, session_id: 'ses-github-gc' },
+          `${tool} ${form}`
+        )
+      }
+    }
+    // Nothing stamped or scoped: the host's input is unchanged, so no
+    // modifiedArgs replaces it.
+    const unchanged = runGithubReply(
+      {
+        sessionId: 'ses-github-gc',
+        toolName: 'read',
+        toolArgs: { path: 'src/a.ts' }
+      },
+      'preToolUse',
+      root
+    ).reply
+    assert.equal(unchanged.permissionDecision, 'allow')
+    assert.equal(unchanged.modifiedArgs, undefined)
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('a Stop reply is allowlisted whatever the handler returns (F0475)', () => {
   const root = canonicalTempDir('ns-github-stop-allowlist-')
   try {
