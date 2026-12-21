@@ -2561,10 +2561,10 @@ async fn resolve_parent_task(
 
 /// Whether `start` is `target` or sits below it in the task tree: the walk a
 /// parent move uses to refuse making a task its own ancestor. Each step reads
-/// the stored parent link, following a retired row to its live replacement so
+/// the stored parent links, following a retired row to its live replacement so
 /// a replaced link cannot hide the tree; the walk is bounded and cycle-safe,
 /// and a missing or non-task row ends it (no loop can be proven through a
-/// broken tree).
+/// broken tree). Exceeding the parent-chain depth bound fails closed.
 async fn task_is_within(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -2572,16 +2572,21 @@ async fn task_is_within(
     target: &str,
 ) -> Result<bool, String> {
     let now = chrono::Utc::now().timestamp();
-    let mut current = start.to_string();
+    if start == target {
+        return Ok(true);
+    }
     let mut seen: HashSet<String> = HashSet::new();
-    for _ in 0..MAX_PARENT_CHAIN {
-        if current == target {
-            return Ok(true);
+    seen.insert(start.to_string());
+    let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
+    queue.push_back((start.to_string(), 0));
+    while let Some((current, depth)) = queue.pop_front() {
+        if depth >= MAX_PARENT_CHAIN {
+            return Err(format!(
+                "ERROR: task ancestry walk exceeded MAX_PARENT_CHAIN ({}) while checking for a cycle.",
+                MAX_PARENT_CHAIN
+            ));
         }
-        if !seen.insert(current.clone()) {
-            return Ok(false);
-        }
-        let next =
+        let nexts: Vec<String> =
             match crate::server::lookup_effective_row(store.as_ref(), namespace, &current).await {
                 Ok(Some((effective, _, row))) => {
                     if effective == target {
@@ -2591,17 +2596,25 @@ async fn task_is_within(
                         row.metadata
                             .get("superseded_by")
                             .and_then(Value::as_str)
-                            .map(String::from)
+                            .map(|s| vec![s.to_string()])
+                            .unwrap_or_default()
                     } else {
-                        task_parents(&row).first().map(|s| s.to_string())
+                        task_parents(&row)
+                            .into_iter()
+                            .map(|s| s.to_string())
+                            .collect()
                     }
                 }
-                Ok(None) => None,
+                Ok(None) => Vec::new(),
                 Err(e) => return Err(format!("ERROR: could not read the task tree: {}", e)),
             };
-        match next {
-            Some(next) => current = next,
-            None => return Ok(false),
+        for next in nexts {
+            if next == target {
+                return Ok(true);
+            }
+            if seen.insert(next.clone()) {
+                queue.push_back((next, depth + 1));
+            }
         }
     }
     Ok(false)
@@ -10072,10 +10085,13 @@ pub async fn handle_task_update(
     // is mutated: the proposed parent must resolve to a live task and must not
     // be this task or one of its subtasks. A refusal returns here, so the task
     // row and its edges stay exactly as they were.
-    let parent_change = match &parent_arg {
+    let parent_plan = match &parent_arg {
         None => None,
         Some(requested) => {
-            let old_parent = task_parents(&task.payload).first().map(|s| s.to_string());
+            let old_parents: Vec<String> = task_parents(&task.payload)
+                .into_iter()
+                .map(|s| s.to_string())
+                .collect();
             let new_parent = if requested.is_empty() {
                 None
             } else {
@@ -10096,7 +10112,9 @@ pub async fn handle_task_update(
                     Err(e) => return e,
                 }
             }
-            (old_parent != new_parent).then_some((old_parent, new_parent))
+            let new_parents: Vec<String> = new_parent.iter().cloned().collect();
+            let changed = old_parents != new_parents;
+            Some((old_parents, new_parent, changed))
         }
     };
     let mut new_claim = false;
@@ -10262,12 +10280,30 @@ pub async fn handle_task_update(
     // compared order-insensitively, and an unchanged value adds nothing.
     {
         let mut notes: Vec<String> = Vec::new();
-        if let Some((old, new)) = &parent_change {
-            let render = |p: &Option<String>| match p {
-                Some(id) => format!("'{id}'"),
-                None => "none".to_string(),
-            };
-            notes.push(format!("parent: {} -> {}", render(old), render(new)));
+        if let Some((old_parents, new_parent, changed)) = &parent_plan {
+            if *changed {
+                let render = |ps: &[String]| {
+                    if ps.is_empty() {
+                        "none".to_string()
+                    } else if ps.len() == 1 {
+                        format!("'{}'", ps[0])
+                    } else {
+                        format!(
+                            "[{}]",
+                            ps.iter()
+                                .map(|id| format!("'{id}'"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
+                };
+                let new_parents: Vec<String> = new_parent.iter().cloned().collect();
+                notes.push(format!(
+                    "parent: {} -> {}",
+                    render(old_parents),
+                    render(&new_parents)
+                ));
+            }
         }
         if has_blocked_by {
             let mut before = blocked_by_of(&task.payload);
@@ -10363,18 +10399,20 @@ pub async fn handle_task_update(
 
     // The parent lives at the top level of metadata, as create writes it. The
     // upsert below materializes the new parent's CONTAINS edge from this
-    // declaration; the old parent's edge is removed after the save.
-    if let Some((_, new_parent)) = &parent_change {
-        if !task.payload.metadata.is_object() {
-            task.payload.metadata = json!({});
-        }
-        if let Some(meta) = task.payload.metadata.as_object_mut() {
-            match new_parent {
-                Some(parent) => {
-                    meta.insert("contained_by".to_string(), json!([parent]));
-                }
-                None => {
-                    meta.remove("contained_by");
+    // declaration; stale old-parent edges are reconciled after the save.
+    if let Some((_, new_parent, changed)) = &parent_plan {
+        if *changed {
+            if !task.payload.metadata.is_object() {
+                task.payload.metadata = json!({});
+            }
+            if let Some(meta) = task.payload.metadata.as_object_mut() {
+                match new_parent {
+                    Some(parent) => {
+                        meta.insert("contained_by".to_string(), json!([parent]));
+                    }
+                    None => {
+                        meta.remove("contained_by");
+                    }
                 }
             }
         }
@@ -10383,18 +10421,17 @@ pub async fn handle_task_update(
     if let Err(e) = save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
         return e;
     }
-    // Only the old parent's edge to this task goes: the delete is scoped to
-    // both endpoints and the namespace, so the old parent keeps its other
-    // CONTAINS edges (a row in another namespace's included). The declaration
-    // is already gone from this row, so the edge would otherwise linger as
-    // graph history the task no longer claims.
-    if let Some((Some(old_parent), _)) = &parent_change {
+    // Reconcile containment edges whenever parent_id was supplied, even when
+    // the logical parent did not change, so a retry after a failed cleanup
+    // converges by removing stale old edges.
+    if let Some((_, new_parent, _)) = &parent_plan {
+        let keep: Vec<String> = new_parent.iter().cloned().collect();
         if let Err(e) = store
-            .remove_contains_edge(&namespace, old_parent, &id)
+            .reconcile_contains_parents(&namespace, &id, &keep)
             .await
         {
             return format!(
-                "ERROR: task {} moved, but the old parent's CONTAINS edge could not be removed: {}",
+                "ERROR: task {} moved, but stale CONTAINS edges could not be reconciled: {}",
                 id, e
             );
         }
@@ -20191,6 +20228,315 @@ exit 0
             1,
             "exactly one parent link must exist: a->{parent_a:?}, b->{parent_b:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn task_update_parent_move_refuses_when_chain_exceeds_depth_bound() {
+        let store = store_with_namespace("MyProj").await;
+        // Build a chain root <- c1 <- ... <- c(MAX_PARENT_CHAIN+1) (>32 links).
+        let root = create_task(&store, "MyProj", "root", 2).await;
+        let mut prev = root.clone();
+        let mut deepest = root.clone();
+        for i in 0..(MAX_PARENT_CHAIN + 1) {
+            let child = create_child(&store, &format!("chain-{i}"), &prev).await;
+            prev = child.clone();
+            deepest = child;
+        }
+        let edges_before = store.list_edges("MyProj").await.unwrap();
+        let (_, root_before) = store.get("MyProj", &root).await.unwrap().unwrap();
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": root,
+                "session_id": "ses_a",
+                "parent_id": deepest
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(reply.starts_with("ERROR"), "{reply}");
+        let msg = reply.to_lowercase();
+        assert!(
+            msg.contains("depth")
+                || msg.contains("chain")
+                || msg.contains("ancestor")
+                || msg.contains("subtask"),
+            "refusal should explain the depth/ancestry bound: {reply}"
+        );
+
+        let (_, root_after) = store.get("MyProj", &root).await.unwrap().unwrap();
+        assert_eq!(
+            root_before.metadata, root_after.metadata,
+            "refused move must leave root unchanged"
+        );
+        let edges_after = store.list_edges("MyProj").await.unwrap();
+        assert_eq!(
+            edges_before.len(),
+            edges_after.len(),
+            "refused move must not mutate edges"
+        );
+        assert!(
+            !edges_after
+                .iter()
+                .any(|(from, rel, to, _)| { from == &deepest && rel == "CONTAINS" && to == &root }),
+            "refused move must not add cycle edge: {edges_after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_update_parent_move_removes_all_declared_old_parent_edges() {
+        let store = store_with_namespace("MyProj").await;
+        let p1 = create_task(&store, "MyProj", "parent one", 2).await;
+        let p2 = create_task(&store, "MyProj", "parent two", 2).await;
+        let p3 = create_task(&store, "MyProj", "parent three", 2).await;
+        let child = create_task(&store, "MyProj", "child work", 2).await;
+
+        // Declare two parents, materializing both CONTAINS edges via upsert.
+        let (vector, mut payload) = store.get("MyProj", &child).await.unwrap().unwrap();
+        payload.metadata["contained_by"] = json!([p1.clone(), p2.clone()]);
+        store
+            .upsert("MyProj", &child, vector, payload)
+            .await
+            .unwrap();
+
+        let edges = store.list_edges("MyProj").await.unwrap();
+        assert!(
+            edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &p1 && rel == "CONTAINS" && to == &child),
+            "p1 edge should exist before move: {edges:?}"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &p2 && rel == "CONTAINS" && to == &child),
+            "p2 edge should exist before move: {edges:?}"
+        );
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": child,
+                "session_id": "ses_a",
+                "parent_id": p3
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+
+        let (_, row) = store.get("MyProj", &child).await.unwrap().unwrap();
+        assert_eq!(row.metadata["contained_by"], json!([p3.clone()]));
+
+        let edges = store.list_edges("MyProj").await.unwrap();
+        assert!(
+            !edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &p1 && rel == "CONTAINS" && to == &child),
+            "old p1 edge must be removed: {edges:?}"
+        );
+        assert!(
+            !edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &p2 && rel == "CONTAINS" && to == &child),
+            "old p2 edge must be removed: {edges:?}"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &p3 && rel == "CONTAINS" && to == &child),
+            "new p3 edge must exist: {edges:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_update_parent_cleanup_failure_is_retryable() {
+        let inner = store_with_namespace("MyProj").await;
+        let p1 = create_task(&inner, "MyProj", "parent one", 2).await;
+        let p2 = create_task(&inner, "MyProj", "parent two", 2).await;
+        let child = create_child(&inner, "child work", &p1).await;
+
+        let fault = Arc::new(FaultStore {
+            fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(true),
+            ..FaultStore::new(inner.clone())
+        });
+        let faulty: Arc<dyn VectorStore> = fault.clone();
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": child,
+                "session_id": "ses_a",
+                "parent_id": p2
+            }),
+            emb(),
+            faulty.clone(),
+        )
+        .await;
+        assert!(
+            reply.starts_with("ERROR"),
+            "first attempt should fail on cleanup: {reply}"
+        );
+        assert!(
+            reply.contains("CONTAINS edge") || reply.to_lowercase().contains("reconcil"),
+            "error should mention cleanup: {reply}"
+        );
+
+        let (_, row) = inner.get("MyProj", &child).await.unwrap().unwrap();
+        assert_eq!(row.metadata["contained_by"], json!([p2.clone()]));
+        let edges = inner.list_edges("MyProj").await.unwrap();
+        assert!(
+            edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &p1 && rel == "CONTAINS" && to == &child),
+            "stale old edge should still exist after failed cleanup: {edges:?}"
+        );
+
+        let history_before_retry = row.metadata["task"]["history"].as_array().unwrap().len();
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": child,
+                "session_id": "ses_a",
+                "parent_id": p2
+            }),
+            emb(),
+            faulty,
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "retry should succeed: {reply}");
+
+        let (_, row) = inner.get("MyProj", &child).await.unwrap().unwrap();
+        assert_eq!(row.metadata["contained_by"], json!([p2.clone()]));
+        let edges = inner.list_edges("MyProj").await.unwrap();
+        assert!(
+            !edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &p1 && rel == "CONTAINS" && to == &child),
+            "stale old edge must be removed after retry: {edges:?}"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|(from, rel, to, _)| from == &p2 && rel == "CONTAINS" && to == &child),
+            "new edge must exist: {edges:?}"
+        );
+        let history_after = row.metadata["task"]["history"].as_array().unwrap().len();
+        assert_eq!(
+            history_before_retry, history_after,
+            "retry with same parent must not add history entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_update_parent_move_allows_wide_shallow_multi_parent_ancestry() {
+        let store = store_with_namespace("MyProj").await;
+        let mut parent_ids: Vec<String> = Vec::new();
+        for i in 0..(MAX_PARENT_CHAIN + 5) {
+            parent_ids.push(create_task(&store, "MyProj", &format!("p-{i}"), 2).await);
+        }
+        let hub = create_task(&store, "MyProj", "hub", 2).await;
+        let (vector, mut payload) = store.get("MyProj", &hub).await.unwrap().unwrap();
+        payload.metadata["contained_by"] = json!(parent_ids.clone());
+        store.upsert("MyProj", &hub, vector, payload).await.unwrap();
+
+        let mover = create_task(&store, "MyProj", "mover", 2).await;
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": mover,
+                "session_id": "ses_a",
+                "parent_id": hub
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            !reply.starts_with("ERROR"),
+            "wide shallow multi-parent ancestry must not be rejected as depth exceeded: {reply}"
+        );
+        let (_, row) = store.get("MyProj", &mover).await.unwrap().unwrap();
+        assert_eq!(row.metadata["contained_by"], json!([hub]));
+    }
+
+    #[tokio::test]
+    async fn task_update_parent_move_refuses_ancestor_reachable_through_second_parent() {
+        let store = store_with_namespace("MyProj").await;
+        let root = create_task(&store, "MyProj", "root", 2).await;
+        let p1 = create_task(&store, "MyProj", "p1", 2).await;
+        let p2 = create_child(&store, "p2-under-root", &root).await;
+        let child = create_task(&store, "MyProj", "child", 2).await;
+        let (vector, mut payload) = store.get("MyProj", &child).await.unwrap().unwrap();
+        payload.metadata["contained_by"] = json!([p1.clone(), p2.clone()]);
+        store
+            .upsert("MyProj", &child, vector, payload)
+            .await
+            .unwrap();
+
+        let root_before = store.get("MyProj", &root).await.unwrap().unwrap().1;
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": root,
+                "session_id": "ses_a",
+                "parent_id": child
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(reply.starts_with("ERROR"), "{reply}");
+        assert!(
+            reply.to_lowercase().contains("subtask") || reply.to_lowercase().contains("ancestor"),
+            "refusal should report ancestor cycle: {reply}"
+        );
+        let root_after = store.get("MyProj", &root).await.unwrap().unwrap().1;
+        assert_eq!(root_before.metadata, root_after.metadata);
+    }
+
+    #[tokio::test]
+    async fn task_update_parent_clear_removes_all_declared_old_parent_edges() {
+        let store = store_with_namespace("MyProj").await;
+        let p1 = create_task(&store, "MyProj", "parent one", 2).await;
+        let p2 = create_task(&store, "MyProj", "parent two", 2).await;
+        let child = create_task(&store, "MyProj", "child work", 2).await;
+        let (vector, mut payload) = store.get("MyProj", &child).await.unwrap().unwrap();
+        payload.metadata["contained_by"] = json!([p1.clone(), p2.clone()]);
+        store
+            .upsert("MyProj", &child, vector, payload)
+            .await
+            .unwrap();
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": child,
+                "session_id": "ses_a",
+                "parent_id": ""
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (_, row) = store.get("MyProj", &child).await.unwrap().unwrap();
+        assert!(
+            task_parents(&row).is_empty(),
+            "parent should be cleared: {:?}",
+            row.metadata
+        );
+        let edges = store.list_edges("MyProj").await.unwrap();
+        assert!(!edges
+            .iter()
+            .any(|(from, rel, to, _)| from == &p1 && rel == "CONTAINS" && to == &child));
+        assert!(!edges
+            .iter()
+            .any(|(from, rel, to, _)| from == &p2 && rel == "CONTAINS" && to == &child));
     }
 
     #[tokio::test]
@@ -45483,6 +45829,8 @@ exit 0
         /// Fail the bounded task-row lookup instead (F0342): the related-rulings
         /// stage no longer reads the full list, so its error path is injected here.
         fail_task_rows: bool,
+        /// Fail the next `reconcile_contains_parents` call once, then forward.
+        fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool,
         fail_get_id: Option<String>,
         fail_namespaces: bool,
         /// Clears this session's context while the namespaces are read.
@@ -45508,6 +45856,7 @@ exit 0
                 fail_delete: std::sync::atomic::AtomicBool::new(false),
                 fail_list: false,
                 fail_task_rows: false,
+                fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(false),
                 fail_get_id: None,
                 fail_namespaces: false,
                 clear_on_namespaces: None,
@@ -45565,6 +45914,22 @@ exit 0
         }
         async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
             self.inner.relink_edges(namespace, source_key).await
+        }
+        async fn reconcile_contains_parents(
+            &self,
+            namespace: &str,
+            child: &str,
+            keep: &[String],
+        ) -> anyhow::Result<usize> {
+            if self
+                .fail_reconcile_contains_parents_once
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                anyhow::bail!("injected reconcile_contains_parents failure");
+            }
+            self.inner
+                .reconcile_contains_parents(namespace, child, keep)
+                .await
         }
         async fn list(
             &self,

@@ -687,21 +687,22 @@ pub trait VectorStore: Send + Sync + AsAny {
         Ok(Vec::new())
     }
 
-    /// Delete the `CONTAINS` edge from one parent row to one child row, with
-    /// both endpoints scoped to `namespace`, and retire the child's stale
-    /// `edge_sources` citation for that declaration.
+    /// Reconcile `CONTAINS` edges into one child row so only the declared
+    /// parent set remains, with both endpoints scoped to `namespace`.
     ///
-    /// A task move rewrites the child's `contained_by`, so the old parent's
-    /// edge is no longer declared anywhere and must be removed explicitly.
-    /// Scoping both endpoints keeps the old parent's other edges -- including
-    /// ones declared by rows in another namespace -- untouched. Returns the
-    /// number of edges deleted; stores without a graph projection keep the
-    /// no-op default.
-    async fn remove_contains_edge(
+    /// A task move rewrites the child's `contained_by`; any existing
+    /// `extractor = 'upsert'` `CONTAINS` edge from a parent not in `keep` is
+    /// deleted, and the child's stale `edge_sources` citations for those
+    /// removed parents (`CONTAINS`, `upsert`, `target_to_self`) are retired.
+    /// Scoping both endpoints keeps each parent's other edges -- including
+    /// ones declared by rows in another namespace -- untouched, and never
+    /// touches cross-namespace edges. Returns the number of edges deleted;
+    /// stores without a graph projection keep the no-op default.
+    async fn reconcile_contains_parents(
         &self,
         _namespace: &str,
-        _parent: &str,
         _child: &str,
+        _keep: &[String],
     ) -> Result<usize> {
         Ok(0)
     }
