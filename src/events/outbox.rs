@@ -932,8 +932,9 @@ impl EventOutbox {
         // A read that fails fails the operation: going on with the stale
         // in-memory entries would let compaction rewrite the file without
         // another handle's newer entries, and let this handle reuse their
-        // sequences. A missing file is the exception, as before: the
-        // in-memory state stands and the next append creates the file.
+        // sequences. A missing file is the exception, as before: the next
+        // append creates it again, and entries that were only in the
+        // removed file are gone.
         match std::fs::read(&path) {
             Ok(raw) => {
                 let (entries, corrupt, corrupt_high_seq, opaque_lines, opaque_markers) =
@@ -949,7 +950,15 @@ impl EventOutbox {
                 inner.opaque_lines = opaque_lines;
                 inner.opaque_markers = opaque_markers;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !inner.entries.is_empty() {
+                    tracing::error!(
+                        "event outbox: {} is missing; its {} entries are lost",
+                        path.display(),
+                        inner.entries.len()
+                    );
+                }
+            }
             Err(e) => {
                 return Err(EventOutboxError::Io(std::io::Error::new(
                     e.kind(),
@@ -1258,6 +1267,13 @@ impl EventOutbox {
             "dead_lettered_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             "pulse": entry.pulse,
         });
+        // The acknowledgment below refreshes from disk and fails if the
+        // entries file cannot be read. Check that first, so a retry does not
+        // log the same entry again each time.
+        self.with_instance_lock(|| {
+            let mut inner = self.lock()?;
+            self.merge_disk_state(&mut inner)
+        })?;
         let mut file = open_private_append(&self.dir.join(Self::DEAD_LETTER_FILE))?;
         use std::io::Write;
         writeln!(file, "{record}")?;
@@ -2072,9 +2088,8 @@ mod tests {
         );
     }
 
-    /// A missing entries file is no error: as before, the handle keeps its
-    /// state and the next append creates the file, without reusing a
-    /// sequence.
+    /// A missing entries file is no error: as before, the next append
+    /// creates the file again, without reusing a sequence.
     #[test]
     fn a_missing_entries_file_is_created_again_by_the_next_append() {
         let dir = scratch("refresh-missing");
@@ -2093,6 +2108,35 @@ mod tests {
         outbox
             .advance(EventClass::Mesh, second)
             .expect("the acknowledgment works");
+    }
+
+    /// A dead letter whose acknowledgment cannot refresh writes nothing, so
+    /// retries do not log the entry again and again.
+    #[test]
+    fn a_dead_letter_writes_nothing_while_the_entries_file_cannot_be_read() {
+        let dir = scratch("dead-letter-unreadable");
+        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
+        let seq = outbox
+            .append(EventClass::Mesh, &created("failing"))
+            .expect("append");
+        let path = dir.join(OUTBOX_FILE_NAME);
+        let aside = dir.join("entries.aside");
+        std::fs::rename(&path, &aside).expect("move the entries file aside");
+        std::fs::create_dir(&path).expect("a folder where the file was");
+        for _ in 0..2 {
+            assert!(outbox.dead_letter(EventClass::Mesh, seq, 8).is_err());
+        }
+        std::fs::remove_dir(&path).expect("remove the folder");
+        std::fs::rename(&aside, &path).expect("put the entries file back");
+        let logged =
+            std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE)).unwrap_or_default();
+        assert_eq!(logged.lines().count(), 0, "{logged}");
+        assert!(outbox
+            .dead_letter(EventClass::Mesh, seq, 8)
+            .expect("dead letter"));
+        let logged =
+            std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE)).expect("the log");
+        assert_eq!(logged.lines().count(), 1, "{logged}");
     }
 
     /// A refresh never hands out a sequence an entry on disk holds, even
