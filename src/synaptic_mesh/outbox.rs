@@ -268,25 +268,6 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Append one line and sync it. If that fails, the file is cut back to its
-/// earlier length, so a retry starts at a clean boundary.
-fn append_line(file: &mut std::fs::File, line: &str) -> std::io::Result<()> {
-    let prior_len = file.metadata()?.len();
-    let Err(error) = file
-        .write_all(line.as_bytes())
-        .and_then(|()| file.sync_all())
-    else {
-        return Ok(());
-    };
-    match crate::util::truncate_open_file(file, prior_len).and_then(|()| file.sync_all()) {
-        Ok(()) => Err(error),
-        Err(undo) => Err(std::io::Error::new(
-            error.kind(),
-            format!("{error}; the partial line could not be removed: {undo}"),
-        )),
-    }
-}
-
 fn open_private_append(path: &Path) -> Result<std::fs::File, String> {
     reject_unsafe_path(path, false)?;
     let mut options = std::fs::OpenOptions::new();
@@ -450,7 +431,22 @@ impl Outbox {
             );
         }
         let mut file = open_private_append(&wal)?;
-        append_line(&mut file, &line).map_err(|e| format!("outbox WAL append failed: {e}"))?;
+        let prior_len = file
+            .metadata()
+            .map_err(|e| format!("outbox WAL metadata failed: {e}"))?
+            .len();
+        if let Err(error) = file
+            .write_all(line.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            // Roll back the partial line so a retry starts at a clean boundary
+            // instead of relying on this truncate-on-next-append repair.
+            if let Err(undo) = crate::util::truncate_open_file(&file, prior_len) {
+                tracing::error!("mesh outbox: a failed append could not be undone: {undo}");
+            }
+            let _ = file.sync_all();
+            return Err(format!("outbox WAL append failed: {error}"));
+        }
         Ok(())
     }
 
@@ -648,7 +644,8 @@ impl Outbox {
         line.push('\n');
         let wal = self.dir.join(FRAME_WAL_FILE_NAME);
         let mut file = open_private_append(&wal).map_err(anyhow::Error::msg)?;
-        append_line(&mut file, &line)?;
+        file.write_all(line.as_bytes())?;
+        file.sync_all()?;
         Ok(frame.seq)
     }
 
