@@ -166,11 +166,13 @@ Commit the verifier and its tests on `refactor/issue-858-ladybug-split`.
 - Modify: `src/store/ladybug.rs` (test helpers only)
 - Modify: `scripts/check-capability-ledger.mjs`
 - Modify: `scripts/test-capability-ledger.mjs`
+- Modify: `docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json`
+- Modify: `scripts/test_verify_store_split.py` (regenerate pinned M0 delta count/hash if scanned inline tests change)
 
 - [ ] **Step 1: Add failing negative controls proving comments or test modules cannot satisfy positive source contracts, symlinked module paths fail closed, and capability anchors never resolve `.rs.rs`; include moved-module positive fixtures.**
 - [ ] **Step 2: Run focused Node/Rust tests and verify RED.**
 - [ ] **Step 3: Use token/comment-aware production-only scanning for source guards, fail closed on symlinks and metadata errors (missing optional child dir allowed only when absent), and restrict capability sibling fallback to extensionless module-directory anchors with lstat symlink rejection.**
-- [ ] **Step 4: Run focused tests GREEN and record mutation proofs; commit only allowed files.**
+- [ ] **Step 4: Regenerate the exact M0 guard delta and pinned test expectations for any added/changed inline test items; run focused tests GREEN and record mutation proofs; commit only allowed files.**
 
 ### Task 9: M0 re-verification panel and checkpoint
 
