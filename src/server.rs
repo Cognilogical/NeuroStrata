@@ -25282,6 +25282,9 @@ mod tests {
             }),
         )
         .await;
+        // The link is only saved when the task exists; use a real task row so
+        // this fixture still exercises an editor merging into the existing row.
+        let editor_task = seed_task(&store, "the editable lesson task").await;
         let editor_reply = with_authenticated_principal_for_test(
             "editor-user",
             handle_add_memory(
@@ -25289,7 +25292,7 @@ mod tests {
                     "content": "the editable lesson",
                     "namespace": "probe",
                     "memory_type": "rule",
-                    "metadata": { "extracted_from": ["task-2"] },
+                    "metadata": { "extracted_from": [editor_task.clone()] },
                 }),
                 Arc::new(StubEmbedder),
                 store.clone(),
@@ -25305,7 +25308,7 @@ mod tests {
         let (_, editable_kept) = store.get("probe", &editable).await.unwrap().unwrap();
         assert_eq!(
             editable_kept.metadata["extracted_from"],
-            serde_json::json!(["task-2"])
+            serde_json::json!([editor_task])
         );
         assert_eq!(
             store
