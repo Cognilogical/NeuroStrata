@@ -2,6 +2,46 @@
 
 Schema and config defaults are upgraded automatically. **Upgrading from ≤1.17.x is not zero-touch for the index:** parser logic version 3 forces one full reparse/re-embed so pre-fix rows pass through the secret scanner and the type-change logic.
 
+## Verify a release before installing (ns-750)
+
+Release and nightly archives carry GitHub build-provenance attestations and
+`SHA256SUMS` (ns-750). Verify both before replacing a binary:
+
+```sh
+# Verify release archive provenance
+gh attestation verify neurostrata-mcp-linux-amd64.tar.gz \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/release.yml
+
+# Verify SHA256SUMS provenance
+gh attestation verify SHA256SUMS \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/release.yml
+
+# Verify archive checksums (Linux)
+sha256sum -c SHA256SUMS
+# Verify archive checksums (macOS; stock macOS ships shasum, not sha256sum)
+shasum -a 256 -c SHA256SUMS
+```
+
+For nightly assets, use the nightly signer workflow for both the archive and
+`SHA256SUMS` (ns-750):
+
+```sh
+gh attestation verify neurostrata-mcp-nightly-linux-amd64.tar.gz \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/nightly.yml
+
+gh attestation verify SHA256SUMS \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/nightly.yml
+```
+
+Expected signing identity: GitHub Actions build provenance for
+`Cognilogical/NeuroStrata`, signed by
+`Cognilogical/NeuroStrata/.github/workflows/release.yml` (versioned `v*` releases) or
+`Cognilogical/NeuroStrata/.github/workflows/nightly.yml` (the rolling `nightly` prerelease) (ns-750).
+
 ## Upgrade from ≤1.17.x (one-time reparse)
 
 - **Disk:** the old generation stays active while the new one stages, so plan for about **2× the store size** in free space. The ingest preflight refuses to start when the filesystem cannot hold the projection.

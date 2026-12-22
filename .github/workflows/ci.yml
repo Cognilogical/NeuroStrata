@@ -237,7 +237,6 @@ jobs:
       # The Lean parity test builds proofs/ via lake, so every shard needs
       # elan and the cached proof outputs, not only the formal job.
       - name: Cache Lean toolchain
-        id: cache-elan
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.elan
@@ -247,7 +246,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: proofs/.lake
-          key: ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json', 'proofs/**/*.lean') }}
+          # ns-842 V5: restore-keys must be literal prefixes of key.
+          key: ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json') }}-${{ hashFiles('proofs/**/*.lean') }}
           restore-keys: |
             ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json') }}-
 
@@ -313,7 +313,6 @@ jobs:
       # formal kernel with rustc and Kani, not the workspace cargo graph.
 
       - name: Cache Lean toolchain
-        id: cache-elan
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.elan
@@ -323,7 +322,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: proofs/.lake
-          key: ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json', 'proofs/**/*.lean') }}
+          # ns-842 V5: restore-keys must be literal prefixes of key.
+          key: ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json') }}-${{ hashFiles('proofs/**/*.lean') }}
           restore-keys: |
             ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json') }}-
 

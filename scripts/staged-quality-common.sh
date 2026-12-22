@@ -25,7 +25,7 @@ classify_shebang() {
 
 sq_is_data_artifact_path() {
     case "$1" in
-        *.map|*.lock|*.toml|*.png|*.jpg|*.jpeg|*.gif|*.webp|*.ico|*.woff|*.woff2|*.ttf|*.wasm|*.rlib|*.rmeta|*.d|dist/*|*/dist/*) return 0 ;;
+        *.map|*.lock|*.toml|*.png|*.jpg|*.jpeg|*.gif|*.webp|*.ico|*.woff|*.woff2|*.ttf|*.wasm|*.rlib|*.rmeta|*.d) return 0 ;;
     esac
     return 1
 }
