@@ -34,9 +34,11 @@ let failedEventName
 let currentEvent = null
 
 // Await the write callback so large responses flush before the runner ends.
+// Rejects when the write fails, so a reply that was not written is never
+// confirmed (hookReplyWritten runs only after a successful write).
 const writeStdout = (text) =>
-  new Promise((resolve) => {
-    process.stdout.write(text, () => resolve())
+  new Promise((resolve, reject) => {
+    process.stdout.write(text, (err) => (err ? reject(err) : resolve()))
   })
 
 function eventName(event) {
@@ -304,6 +306,8 @@ async function main() {
   })
   // Handler chain: execute.before-style handleHookEvent takes precedence, then
   // the Claude handleClaudeHookEvent alias, falling back to the default export.
+  // One event per process: confirm file memory only once the reply is out.
+  mod.deferHookReplyConfirmation?.()
   const handler =
     plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
   // A bundle without working-set helpers keeps the plugin's own handling of

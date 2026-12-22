@@ -153,6 +153,7 @@ import {
   resetClientForTesting,
   handleHookEvent,
   hookReplyWritten,
+  deferHookReplyConfirmation,
   handleClaudeHookEvent,
   buildSubagentContextHeader,
   injectSubagentPrompt,
@@ -2619,7 +2620,8 @@ describe('file touch through context_plan', () => {
         tool_input: { file_path: 'src/foo.ts' },
         session_id: session
       })
-    // A Claude Code read: the runner confirms after it wrote the reply.
+    // A Claude Code read: the runner defers, then confirms after its write.
+    deferHookReplyConfirmation(true)
     let mock = await touchDaemon({ ledger })
     try {
       const reply = await readFoo('s-read')
@@ -2686,61 +2688,113 @@ describe('file touch through context_plan', () => {
     } finally {
       mock.server.close()
       resetModuleState()
+      deferHookReplyConfirmation(false)
     }
   })
 
-  it('every per-hook runner confirms a handler reply after writing it', () => {
-    // The confirm must follow the stdout write: a runner that skips it leaves
-    // every read unconfirmed (sent again each touch), and one that confirms
-    // first can lose a reply the agent never got. The daemon writes its own
-    // runner for OpenCode, so that copy is checked too. (A spawned runner
-    // cannot be pointed at a mock daemon, so the call sites are checked.)
-    const sources = [
-      ...['claude', 'codex', 'github-cli', 'opencode'].map((harness) => [
-        harness,
-        `../${harness}/cli-hook.mjs`
-      ]),
-      ['embedded runner', '../../src/task/harness_plugins.rs']
-    ]
-    for (const [name, path] of sources) {
-      const source = readFileSync(
-        fileURLToPath(new URL(path, import.meta.url)),
-        'utf8'
-      )
-      const writes = [
-        ...source.matchAll(
-          /await writeStdout\(JSON\.stringify\((out|shaped)\)\);?\n(?:\s*\/\/[^\n]*\n)?\s*(.*)/g
-        )
-      ]
-      assert.ok(writes.length > 0, `${name}: no handler reply write found`)
-      for (const [, , next] of writes)
-        assert.match(
-          next,
-          /^await mod\.hookReplyWritten\?\.\(\);?$/,
-          `${name}: a handler reply is written without hookReplyWritten`
-        )
-    }
-  })
-
-  it('a reshaped reply is still confirmed once it is written', async () => {
-    const ledger = new Map()
-    const mock = await touchDaemon({ ledger })
+  it('an adapter that calls handleHookEvent alone still confirms its reads', async () => {
+    const mock = await touchDaemon({ ledger: new Map() })
     try {
-      const reply = await handleHookEvent({
+      await handleHookEvent({
         hook_event_name: 'PreToolUse',
         tool_name: 'Read',
         tool_input: { file_path: 'src/foo.ts' },
-        session_id: 's-shaped'
+        session_id: 's-adapter'
       })
-      // A runner may write a copy (the GitHub CLI runner reshapes it).
-      const written = { ...reply, hookSpecificOutput: {} }
-      await hookReplyWritten(written)
       const [touch, settle] = mock.counters.contextPlanArgs
-      assert.deepEqual(settle?.settled, [touch.request_id])
+      assert.equal(touch.pending, true)
+      assert.deepEqual(settle?.settled, [touch.request_id], 'confirmed at once')
     } finally {
       mock.server.close()
       resetModuleState()
     }
+  })
+
+  it('every per-hook runner confirms a read only after writing its reply', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const projectDir = mkdtempSync(join(tmpdir(), 'ns-runner-confirm-'))
+    try {
+      mkdirSync(join(projectDir, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(projectDir, '.NeuroStrata', 'neurostrata-plugin.json'),
+        JSON.stringify({
+          namespace: 'RunnerNs',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false
+        })
+      )
+      const env = { ...process.env }
+      delete env.NEUROSTRATA_NAMESPACE
+      for (const harness of ['claude', 'codex', 'github-cli', 'opencode']) {
+        const runner = fileURLToPath(
+          new URL(`../${harness}/cli-hook.mjs`, import.meta.url)
+        )
+        const session = `ses-runner-${harness}`
+        const event = JSON.stringify({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Read',
+          tool_input: { file_path: 'src/a.rs' },
+          session_id: session,
+          cwd: projectDir
+        })
+        // A reshaped reply (the GitHub CLI runner) must not lose it either.
+        const stdout = await new Promise((resolveRun, rejectRun) => {
+          let out = ''
+          const child = spawn(process.execPath, [runner], {
+            cwd: projectDir,
+            env,
+            stdio: ['pipe', 'pipe', 'ignore']
+          })
+          child.stdout.on('data', (chunk) => (out += chunk))
+          child.on('error', rejectRun)
+          child.on('close', () => resolveRun(out))
+          child.stdin.end(event)
+        })
+        assert.ok(stdout.trim().startsWith('{'), `${harness}: a reply`)
+        const calls = counters.contextPlanArgs.filter(
+          (args) => args.session_id === session
+        )
+        const touch = calls.find((args) => args.files?.length)
+        assert.equal(touch?.pending, true, `${harness}: the read is held`)
+        assert.ok(
+          calls.some((args) => (args.settled ?? []).includes(touch.request_id)),
+          `${harness}: and confirmed once the reply was written`
+        )
+      }
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(projectDir, { recursive: true, force: true })
+    }
+  })
+
+  it('the daemon-written runner defers and confirms after its write', () => {
+    // It imports a bundle the daemon writes beside it, so it is checked by
+    // source: deferral before the handler, confirm after each reply write.
+    const source = readFileSync(
+      fileURLToPath(
+        new URL('../../src/task/harness_plugins.rs', import.meta.url)
+      ),
+      'utf8'
+    )
+    const runner = source.slice(
+      source.indexOf('const CLI_HOOK_RUNNER_MJS'),
+      source.indexOf('"#;', source.indexOf('const CLI_HOOK_RUNNER_MJS'))
+    )
+    assert.match(
+      runner,
+      /mod\.deferHookReplyConfirmation\?\.\(\);\n\s*const handler/
+    )
+    assert.match(runner, /\(err\) => \(err \? reject\(err\) : resolve\(\)\)/)
+    const writes = [
+      ...runner.matchAll(
+        /await writeStdout\(JSON\.stringify\(out\)\);\n(?:\s*\/\/[^\n]*\n)?\s*(.*)/g
+      )
+    ]
+    assert.ok(writes.length > 0)
+    for (const [, next] of writes)
+      assert.match(next, /^await mod\.hookReplyWritten\?\.\(\);$/)
   })
 
   it('a memory mutation clears only the mutating session pending touches (F0465)', async () => {

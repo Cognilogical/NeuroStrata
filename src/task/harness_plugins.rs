@@ -60,9 +60,11 @@ const RUNNER_DIR = dirname(fileURLToPath(import.meta.url));
 const HARNESS = basename(RUNNER_DIR);
 let currentEvent = null;
 
+// Rejects when the write fails, so a reply that was not written is never
+// confirmed (hookReplyWritten runs only after a successful write).
 const writeStdout = (text) =>
-  new Promise((resolve) => {
-    process.stdout.write(text, () => resolve());
+  new Promise((resolve, reject) => {
+    process.stdout.write(text, (err) => (err ? reject(err) : resolve()));
   });
 
 function eventName(event) {
@@ -234,6 +236,8 @@ async function main() {
     const envConfig = namespace ? { namespace } : {};
     await init({ config: { ...envConfig, ...config }, projectDir });
   }
+  // One event per process: confirm file memory only once the reply is out.
+  mod.deferHookReplyConfirmation?.();
   const handler =
     mod.handleHookEvent ??
     plugin?.handleHookEvent ??

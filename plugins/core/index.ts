@@ -9701,25 +9701,35 @@ function takePending(namespace: string, recalls: RecallRef[]) {
   return taken
 }
 
-/** File-memory confirmations a hook reply carries, run once the reply is
- *  out: a per-hook runner (Claude Code, Codex, GitHub CLI, OpenCode CLI)
- *  handles one event per process and calls `hookReplyWritten` after its
- *  stdout write, so a hook that dies before the agent got the reply never
- *  confirms it and the next touch sends the memory again. Kept per process,
- *  not on the reply object, so a runner may reshape the reply it writes. */
+/** File-memory confirmations held back for a per-hook runner. By default
+ *  `handleHookEvent` confirms an allowed call's file memory itself, as
+ *  every adapter that calls it expects. A per-hook runner (Claude Code,
+ *  Codex, GitHub CLI, OpenCode CLI) handles one event per process: it calls
+ *  `deferHookReplyConfirmation` first and `hookReplyWritten` once its stdout
+ *  write succeeded, so a hook that dies before the agent got the reply never
+ *  confirms it and the next touch sends the memory again. A long-lived host
+ *  never defers, so one call cannot confirm another's reply. */
+let deferReplyConfirmations = false
 const replyConfirmations: Array<() => Promise<void>> = []
 
-function confirmAfterWrite<T extends object>(
+/** Called by a per-hook runner before it handles its one event; `false`
+ *  turns it back off (tests). */
+export function deferHookReplyConfirmation(on: boolean = true): void {
+  deferReplyConfirmations = on
+  if (!on) replyConfirmations.length = 0
+}
+
+async function confirmAfterWrite<T extends object>(
   reply: T,
   confirm: () => Promise<void>
-): T {
-  replyConfirmations.push(confirm)
+): Promise<T> {
+  if (deferReplyConfirmations) replyConfirmations.push(confirm)
+  else await confirm()
   return reply
 }
 
-/** Runs the confirmations of the replies this process handed out, once.
- *  The argument is accepted for callers that pass the reply; it is not
- *  needed. */
+/** Runs the confirmations held back for this process, once. The argument
+ *  is accepted for callers that pass the reply; it is not needed. */
 export async function hookReplyWritten(_reply?: unknown): Promise<void> {
   const pending = replyConfirmations.splice(0)
   for (const confirm of pending) await confirm()
@@ -12241,12 +12251,9 @@ export async function initialize(ctx: any): Promise<void> {
 
   // Claude Code style hook events.
   if (ctx?.hooks?.PreToolUse && typeof ctx.hooks.PreToolUse === 'function') {
-    await ctx.hooks.PreToolUse(async (event: Record<string, unknown>) => {
-      // In process there is no write step: the host has the reply now.
-      const reply = await handleHookEvent(event)
-      await hookReplyWritten(reply)
-      return reply
-    })
+    await ctx.hooks.PreToolUse(async (event: Record<string, unknown>) =>
+      handleHookEvent(event)
+    )
   }
 
   // Fix 2: Register beforeToolExec, beforeToolCall, beforeCommand, and onTurnEnd hooks
@@ -12588,7 +12595,7 @@ export async function handleHookEvent(
       if (!shellExempt)
         bumpMutationsSinceNote(session_id, active_task_id, worktree)
     }
-    // Confirmed only after the runner wrote this reply (hookReplyWritten).
+    // Confirmed now, or by a per-hook runner once it wrote this reply.
     return confirmAfterWrite(
       {
         ...(recallBlock ? { systemMessage: recallBlock } : {}),
