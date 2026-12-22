@@ -22,11 +22,13 @@ checks only that part.
 | `<agent> compact`        | Compacting the running session writes a handoff note on the task, with the right reason, and the claim stays live. |
 | `<agent> after-compact`  | The first request after the compaction carries the handoff note back to the agent.                                 |
 | `<agent> end`            | Ending the session writes another note and ends the claim.                                                         |
+| `<agent> session`        | The agent program ran its whole first session and ended without an error.                                          |
 | `restart`                | `neurostrata-mcp shutdown` stops the daemon, and the next MCP program starts a new one.                            |
 | `kept`                   | Rules, facts and tasks read back the same after the restart.                                                       |
 | `<agent> next`           | The agent's next session in the same folder gets the last handoff note.                                            |
 | `<agent> corrected-rule` | After a pinned rule is corrected, the next session gets the new text and never the old one.                        |
-| `upgrade`                | The program opens a store, rule, fact and task that the older release wrote.                                       |
+| `<agent> next-session`   | The agent program ran its next session and ended without an error.                                                 |
+| `upgrade`                | The program reads back the rule, fact and task that the older release wrote, unchanged.                            |
 
 `<agent>` is `claude`, `codex` or `opencode`. Every check looks for random
 words the script made up, never for NeuroStrata's wording. A check that needs
@@ -86,13 +88,13 @@ podman run --rm --init --memory 3g --cpus 2 \
 The first run with a new volume downloads the model, so it is also the only
 run that covers a slow first start.
 
-| Flag                 | Meaning                                                                                                                                                                      |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--binary PATH`      | The program to test. Required.                                                                                                                                               |
-| `--old-binary PATH`  | An older release, which writes the store for `upgrade`. Required, and must not be the same file.                                                                             |
-| `--model-cache DIR`  | A folder only this test uses, for the search model. Without it, the model is downloaded each run.                                                                            |
-| `--skip NAME[,NAME]` | Leaves out `claude`, `codex`, `opencode`, `handoff` (claims, notes, the handoff after compaction, next sessions, and Codex's file memory, which needs a claim) or `upgrade`. |
-| `--keep`             | Keeps the temporary folder after a pass. After a failure it is always kept.                                                                                                  |
+| Flag                 | Meaning                                                                                                                                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--binary PATH`      | The program to test. Required.                                                                                                                                                                                     |
+| `--old-binary PATH`  | An older release, which writes the store for `upgrade`. Required, and must not be the same file.                                                                                                                   |
+| `--model-cache DIR`  | A folder only this test uses, for the search model. Without it, the model is downloaded each run.                                                                                                                  |
+| `--skip NAME[,NAME]` | Leaves out `claude`, `codex`, `opencode`, `handoff` (claims, compaction, notes, next sessions, and Codex's file memory, which needs a claim; the first session then only reads and touches the file) or `upgrade`. |
+| `--keep`             | Keeps the temporary folder after a pass. After a failure it is always kept.                                                                                                                                        |
 
 Exit codes: 0 when nothing failed, 1 when a check failed, 2 when the script
 refused to run. After a failure the last line names the folder with the logs:

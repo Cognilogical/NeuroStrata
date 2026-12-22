@@ -300,9 +300,9 @@ async function check(name, needs, limit, fn, { ownClock = false } = {}) {
   } catch (e) {
     report(name, 'FAIL', seconds(), String(e.message).replace(/\s+/g, ' '))
     await run(
-      NEW,
+      diagnose.bin,
       ['status'],
-      { home: HOME, cwd: WORK, log: 'status.log' },
+      { home: diagnose.home, cwd: WORK, log: 'status.log' },
       20_000
     ).catch(() => {})
   }
@@ -312,6 +312,8 @@ async function check(name, needs, limit, fn, { ownClock = false } = {}) {
 
 const HOME = makeHome('home')
 const WORK = dir('work')
+/** Where a failed check's `status` is read: `upgrade` has its own home. */
+let diagnose = { home: HOME, bin: NEW }
 
 /** Fetches a daemon route with the token of `home`. */
 async function daemonFetch(home, route, body) {
@@ -916,7 +918,8 @@ function chatReply(id, body, turn) {
 // ------------------------------------------------------------ agent programs
 //
 // `setup` writes only what a user adds by hand: the model's address, the MCP
-// server, trust and permissions. Hooks and plugins come from NeuroStrata's own
+// server, trust and permissions, in the user-level config files, which
+// NeuroStrata's installer does not write (it writes the project's own). Hooks and plugins come from NeuroStrata's own
 // installer, so a broken installer fails the checks. `drive` runs one session;
 // with `whole` it is compacted halfway, inside the running program.
 
@@ -1195,8 +1198,8 @@ async function install(agents) {
 
 /** Runs a session and always returns its record: what went wrong in it is
  *  kept, so each check can still judge the part that it needs. */
-async function runSession(a, p, turns, whole) {
-  const model = await Model.start(`${a.name}${whole ? '' : '-next'}`, turns)
+async function runSession(a, p, turns, whole, label = whole ? '' : '-next') {
+  const model = await Model.start(`${a.name}${label}`, turns)
   const session = { model, at: {}, id: undefined, trouble: null }
   session.sawEnd = async () => (await readTask(client, HOME, p)).ended
   try {
@@ -1256,6 +1259,17 @@ async function firstSession(a) {
       session_id: 'made-up-id'
     })
   }
+  // With --skip handoff, the session only reads and touches the file: no
+  // claim, no compaction, no end to wait for.
+  if (options.skip.has('handoff')) {
+    const turns = [
+      () => a.look(p, p.plain),
+      touch(1),
+      touch(2),
+      { say: 'Done.' }
+    ]
+    return Object.assign(await runSession(a, p, turns, false, ''), s)
+  }
   const steps = a.edits
     ? [claim, touch(1), touch(2)]
     : [touch(1), touch(2), claim]
@@ -1286,16 +1300,25 @@ async function firstSession(a) {
   ]
   const session = await runSession(a, p, turns, true)
   Object.assign(session, s)
-  if (s.compacted)
-    session.closed = await poll(async () => {
-      const t = await readTask(client, HOME, p)
-      return t.ended && t.handoffs.length > s.compacted.handoffs.length && t
-    }, 30_000)
+  session.before = s.compacted?.handoffs.length ?? 0
+  session.closed = await poll(async () => {
+    const t = await readTask(client, HOME, p)
+    return t.ended && t.handoffs.length > session.before && t
+  }, 30_000)
   session.last = await readTask(client, HOME, p)
   return session
 }
 
+/** The agent program ran the whole session and ended without an error.
+ *  Each other check judges only its own part, so this one reports what
+ *  went wrong with the program itself. */
+function clean(s) {
+  need(!s.model.overLimit, 'capture limit reached')
+  need(!s.trouble, s.trouble)
+}
+
 const firstChecks = {
+  session: clean,
   rules(s, a, p) {
     const until = s.at.claim ?? s.model.work.length - 1
     let seen = false
@@ -1313,8 +1336,8 @@ const firstChecks = {
     judge(s, mine(s.claimed), 'the claim is not held by the real session')
     judge(
       s,
-      /claimed/i.test(s.madeUp.text) && mine(s.afterRefusal),
-      'another session could take the live claim'
+      s.madeUp.error && mine(s.afterRefusal) && s.afterRefusal.live,
+      `another session could take the live claim: ${s.madeUp.text.slice(0, 200)}`
     )
   },
   'file-memory'(s, a, p) {
@@ -1328,6 +1351,7 @@ const firstChecks = {
       'the fact was there before the file was touched'
     )
     judge(s, seen(touch1 + 1) > 0, 'touching the file did not bring its fact')
+    judge(s, seen(touch1 + 1) === 1, 'the fact came twice with the first touch')
     judge(
       s,
       seen(touch2 + 1) <= seen(touch2),
@@ -1397,7 +1421,7 @@ const firstChecks = {
     )
     judge(
       s,
-      s.closed.handoffs.length === s.compacted.handoffs.length + 1,
+      s.closed.handoffs.length === s.before + 1,
       'more than one new handoff note'
     )
   }
@@ -1423,6 +1447,7 @@ const reached = (s, word) =>
   s.model.work.some((_, i) => s.model.added(i, word) > 0)
 
 const nextChecks = {
+  'next-session': clean,
   async next(s, a, p) {
     const stored = (await readTask(client, HOME, p)).handoffs
     need(
@@ -1447,9 +1472,9 @@ const nextChecks = {
 }
 
 async function agentChecks(a, session, checks) {
+  // The first check of an agent also waits for its install and runs its
+  // session; the later ones only read what that session recorded.
   for (const [name, needs] of checks)
-    // The first check of an agent also waits for its install and runs its
-    // session; the later ones only read what that session recorded.
     await check(`${a.name} ${name}`, needs, 13 * MINUTE, async () => {
       const s = await session()
       await (firstChecks[name] ?? nextChecks[name])(s, a, a.project)
@@ -1537,10 +1562,13 @@ async function upgrade() {
   const home = makeHome('upgrade-home')
   let mcp = await Mcp.open(home, OLD)
   await daemon.adopt(home, OLD)
+  diagnose = { home, bin: OLD }
   const p = await makeProject(mcp, 'upgrade')
+  const was = await records(home, p)
   await mcp.close()
   await daemon.shutdown()
   migratePoolSetting(home)
+  diagnose = { home, bin: NEW }
   mcp = await Mcp.open(home, NEW)
   await daemon.adopt(home, NEW)
   await mcp.call(
@@ -1553,7 +1581,9 @@ async function upgrade() {
     { id: p.factId, namespace: p.ns },
     p.fact
   )
-  await records(home, p)
+  const now = await records(home, p)
+  for (const what of Object.keys(was))
+    need(isDeepStrictEqual(now[what], was[what]), `the ${what} changed`)
   await mcp.close()
 }
 
@@ -1614,7 +1644,8 @@ for (const a of [claude, codex, opencode]) {
         ]),
     ['compact', [id]],
     ['after-compact', [`${a.name} compact`]],
-    ['end', [id]]
+    ['end', [id]],
+    ['session', ['start']]
   ])
 }
 await check('restart', ['start'], 3 * MINUTE, restart)
@@ -1625,7 +1656,8 @@ for (const a of [claude, codex, opencode])
     once(() => nextSession(a)),
     [
       ['next', ['kept', `${a.name} end`]],
-      ['corrected-rule', ['kept']]
+      ['corrected-rule', ['kept']],
+      ['next-session', ['kept']]
     ]
   )
 
@@ -1635,7 +1667,9 @@ if (daemon.expected) {
   await daemon.shutdown().catch(() => {})
 }
 daemon.expected = null
-await stopAll(path.join(root, 'bin'))
+// A check that ran out of time may have left an agent running; nothing it
+// starts may reach the fixed port while `upgrade` runs.
+await stopAll()
 await check('upgrade', [], 10 * MINUTE, upgrade, { ownClock: true })
 if (daemon.expected) await daemon.shutdown().catch(() => {})
 
