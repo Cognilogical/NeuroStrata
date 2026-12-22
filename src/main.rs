@@ -3994,7 +3994,20 @@ mod runtime_tests {
         runtime.block_on(async {
             let threads = read_on_all_threads(&db).await;
             assert_eq!(threads.len(), THREADS);
-            let before = pool_bytes(&db);
+            // Each fresh connection plans a new statement, so the engine swaps
+            // result sets and bm_info's mem_usage is a monotonic high-water of
+            // concurrent temp pages; earlier batches can peak lower than later
+            // ones. Warm up until the high-water stops moving (capped) before
+            // sampling `before`; an expired thread still adds whole result sets.
+            let mut before = pool_bytes(&db);
+            for _ in 0..4 {
+                let _ = read_on_all_threads(&db).await;
+                let next = pool_bytes(&db);
+                if next == before {
+                    break;
+                }
+                before = next;
+            }
             tokio::time::sleep(std::time::Duration::from_secs(12)).await;
             assert_eq!(read_on_all_threads(&db).await, threads);
             let after = pool_bytes(&db);
