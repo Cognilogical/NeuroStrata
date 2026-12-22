@@ -176,7 +176,7 @@ EOF
 }
 
 # Test 5: missing flock fails closed instead of looping or invoking the fake compiler
-test_missing_flock_fails_closed() {
+test_missing_flock_and_python_fails_closed() {
     local tmpdir lockdir fakec out exit_code timeout_bin
     tmpdir=$(mktemp -d -p /var/tmp)
     lockdir="$tmpdir/locks"
@@ -193,9 +193,9 @@ EOF
     out=$(PATH="" "$timeout_bin" 10 /bin/bash "$WRAPPER_PATH" "$fakec" 2>&1)
     exit_code=$?
     set -e
-    [ "$exit_code" -ne 0 ] || { echo "Expected nonzero exit when flock is missing, got $exit_code"; echo "$out"; rm -rf "$tmpdir"; return 1; }
+    [ "$exit_code" -ne 0 ] || { echo "Expected nonzero exit when flock and python3 are missing, got $exit_code"; echo "$out"; rm -rf "$tmpdir"; return 1; }
     [ "$exit_code" -ne 124 ] || { echo "Wrapper looped on missing flock until timeout (124)"; rm -rf "$tmpdir"; return 1; }
-    [[ "$out" == *"flock is required but unavailable"* ]] || { echo "Diagnostic did not name missing flock: $out"; rm -rf "$tmpdir"; return 1; }
+    [[ "$out" == *"flock is unavailable and python3 is missing"* ]] || { echo "Diagnostic did not name both missing tools: $out"; rm -rf "$tmpdir"; return 1; }
     [[ "$out" != *"fake compiler invoked"* ]] || { echo "Fake compiler was invoked despite missing flock"; rm -rf "$tmpdir"; return 1; }
     rm -rf "$tmpdir"
     return 0
@@ -455,7 +455,44 @@ run_test "Argument preservation and exit code" test_argument_preservation_and_ex
 run_test "Concurrent limit two" test_concurrent_limit_two
 run_test "Termination releases both slots" test_termination_releases_both_slots
 run_test "Termination reaps descendants" test_termination_reaps_descendants
-run_test "Missing flock fails closed" test_missing_flock_fails_closed
+
+# Test 12: without the flock binary, the python3 fallback still runs the
+# compiler under the same cap -- this is the macOS shape, where util-linux
+# flock does not exist and RUSTC_WRAPPER used to be blanked instead.
+test_missing_flock_uses_python_fallback() {
+    local tmpdir lockdir fakec out exit_code bin tool path
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    bin="$tmpdir/bin"
+    mkdir -p "$lockdir" "$bin"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<'EOF'
+#!/usr/bin/env bash
+echo "fake compiler invoked" >&2
+exit 0
+EOF
+    chmod +x "$fakec"
+    # A PATH holding python3 but no flock, which is exactly what macOS has.
+    for tool in bash env python3; do
+        path=$(command -v "$tool" 2>/dev/null) && ln -sf "$path" "$bin/$tool"
+    done
+    if [ ! -e "$bin/python3" ]; then
+        echo "SKIP: python3 unavailable on this host"
+        rm -rf "$tmpdir"
+        return 0
+    fi
+    set +e
+    out=$(PATH="$bin" NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" /bin/bash "$WRAPPER_PATH" "$fakec" 2>&1)
+    exit_code=$?
+    set -e
+    rm -rf "$tmpdir"
+    [ "$exit_code" -eq 0 ] || { echo "fallback exited $exit_code: $out"; return 1; }
+    [[ "$out" == *"fake compiler invoked"* ]] || { echo "fallback never ran the compiler: $out"; return 1; }
+    return 0
+}
+
+run_test "No flock and no python3 fails closed" test_missing_flock_and_python_fails_closed
+run_test "No flock uses the python3 fallback" test_missing_flock_uses_python_fallback
 run_test "Unusable lock dir fails closed" test_unusable_lock_dir_fails_closed
 run_test "Cargo config sets two jobs and semaphore wrapper" test_cargo_config_sets_two_jobs_and_wrapper
 run_test "Windows override in workflows and build.ps1" test_windows_override_in_workflows_and_buildps1
