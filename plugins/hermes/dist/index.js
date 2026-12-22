@@ -10271,7 +10271,7 @@ export function lastAssistantExcerpt(transcriptPath, max = HANDOFF_EXCERPT_MAX) 
         if (!assistant)
             continue;
         const said = messageText(message.content).replace(/\s+/g, ' ').trim();
-        if (said)
+        if (said && !/^no response requested\.?$/i.test(said))
             return said.slice(0, max);
     }
     return undefined;

@@ -765,7 +765,7 @@ const FOLLOW_UP_ACTIVATED_NOTE: &str = "follow-up activated: its parent completi
 /// author kind, so the rows already stored can only be told by the move and
 /// the wording together. `from == to` alone is not enough: an agent's note can
 /// ride on a move. A new automatic note must be added here.
-fn is_automatic_note(entry: &Value, note: &str) -> bool {
+pub(crate) fn is_automatic_note(entry: &Value, note: &str) -> bool {
     let moved = |from: &str, to: &str| {
         entry.get("from").and_then(Value::as_str) == Some(from)
             && entry.get("to").and_then(Value::as_str) == Some(to)
@@ -9052,7 +9052,15 @@ pub(crate) async fn claim_into(
             // A legacy claim has no seen_at to renew: it keeps main's rule
             // until a write makes it a claim object.
             let due = !held.legacy && claim::seen_at_due(&held, now);
-            if !(revive || due || backfilled) {
+            // A repeat claim turns the holder back to this task. A subagent's
+            // call on its session's task says nothing about the session.
+            let again = !held.legacy
+                && held.holder.agent_id == holder.agent_id
+                && held.last_claimed_at.as_ref().or(held.claimed_at.as_ref()) != Some(&at);
+            if again {
+                claim::claim_again(&mut held, &at);
+            }
+            if !(revive || due || backfilled || again) {
                 return Ok(ClaimOutcome::Held {
                     wrote: false,
                     scope,
@@ -9064,7 +9072,9 @@ pub(crate) async fn claim_into(
                 held.claimed_at = Some(at.clone());
                 held.legacy = false;
             }
-            claim::revive(&mut held, &at);
+            if revive || due || backfilled {
+                claim::revive(&mut held, &at);
+            }
             held.branch = branch;
             held.worktree = worktree;
             claim::write_claim(obj, &held, None);
@@ -9256,6 +9266,10 @@ pub(crate) async fn claim_into(
         // carries on from when it was claimed.
         Some(mut c) if !c.legacy && c.ended.is_none() && c.holder.session_id == session => {
             claim::revive(&mut c, &at);
+            // As above: a subagent's call does not count for the session.
+            if c.holder.agent_id == holder.agent_id {
+                claim::claim_again(&mut c, &at);
+            }
             c
         }
         Some(mut c) => {
@@ -9293,8 +9307,12 @@ pub(crate) async fn claim_into(
             worktree: None,
             branch: None,
             claimed_at: Some(at.clone()),
+            last_claimed_at: None,
+            earlier_claims: vec![],
             seen_at: Some(at),
             ended: None,
+            revived_at: None,
+            end_event_ids: vec![],
             history: prior_history,
             legacy: false,
             corrupt_downgraded: false,
@@ -10846,10 +10864,17 @@ pub async fn task_get_with_delivery(
         .unwrap_or_default();
     if let Some(obj) = summary.as_object_mut() {
         if !include_history && notes.len() > TASK_GET_RECENT_NOTES {
-            obj.insert(
-                "history".to_string(),
-                json!(notes[notes.len() - TASK_GET_RECENT_NOTES..]),
-            );
+            let (cut, recent) = notes.split_at(notes.len() - TASK_GET_RECENT_NOTES);
+            // An older version kept the handoff in the history, where the cut
+            // would hide it.
+            let full = json!({ "history": notes });
+            let handoff = session_events::handoff_entry(&full)
+                .filter(|h| cut.contains(h) && !recent.contains(h))
+                .cloned();
+            if let Some(handoff) = handoff {
+                obj.insert("last_handoff".to_string(), handoff);
+            }
+            obj.insert("history".to_string(), json!(recent));
         }
         obj.insert("history_count".to_string(), json!(notes.len()));
     }
@@ -25509,6 +25534,71 @@ exit 0
         // Reading changed nothing: same holder, same history, same timestamp.
         let (_, after) = store.get("MyProj", &id).await.unwrap().unwrap();
         assert_eq!(before.metadata, after.metadata);
+    }
+
+    #[tokio::test]
+    async fn task_get_shows_an_old_handoff_the_cut_history_leaves_out() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let note = |text: String| {
+            handle_task_update(
+                json!({ "namespace": "MyProj", "id": id, "note": text }),
+                emb(),
+                store.clone(),
+            )
+        };
+        let old = "handoff (compact, 2026-12-09T10:00:00Z): status in_progress.";
+        note(old.to_string()).await;
+        for n in 1..TASK_GET_RECENT_NOTES {
+            note(format!("note {n}")).await;
+        }
+        let read = read_task(&store, &id).await;
+        assert_eq!(read["task"]["history"][0]["note"], old, "{read}");
+        assert!(read["task"].get("last_handoff").is_none(), "{read}");
+
+        note("one more".to_string()).await;
+        let read = read_task(&store, &id).await;
+        assert_eq!(read["task"]["last_handoff"]["note"], old, "{read}");
+        assert_eq!(
+            read["task"]["history"].as_array().unwrap().len(),
+            TASK_GET_RECENT_NOTES,
+            "{read}"
+        );
+
+        let fresh = "handoff (compact, 2026-12-09T11:00:00Z): status in_progress.";
+        note(fresh.to_string()).await;
+        let read = read_task(&store, &id).await;
+        assert!(read["task"].get("last_handoff").is_none(), "{read}");
+        assert_eq!(
+            read["task"]["history"][TASK_GET_RECENT_NOTES - 1]["note"],
+            fresh,
+            "{read}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_claim_shows_the_latest_handoff_in_its_history() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let old = "handoff (compact, 2026-12-09T10:00:00Z): status in_progress.";
+        handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": old }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": "plain note" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&claim_as(&store, &id, "ses_a").await).unwrap();
+        let history = reply["task"]["history"].as_array().expect("history");
+        assert!(
+            history.iter().any(|h| h["note"] == json!(old)),
+            "the fresh claim sees the handoff: {reply}"
+        );
     }
 
     #[tokio::test]
