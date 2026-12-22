@@ -7967,7 +7967,7 @@ async fn record_graph_query_inner(
         // NOTE (spec §6 R6.2): this is the PRE-dispatch legacy path. It writes
         // only the legacy `queries[]` row + the single task stamp above; it must
         // NOT write an `events[]` receipt, because no outcome exists yet. Receipts
-        // are written exclusively by `record_tool_receipt` after the handler returns.
+        // are written exclusively by `record_tool_receipt_renewing_in` after the handler returns.
         tool_receipts::mutate_session_ledger(&ledger_path, &ns, |doc| {
             if let Some(arr) = doc.get_mut("queries").and_then(|v| v.as_array_mut()) {
                 // Legacy rows stay for compatibility; every quality-metric
@@ -8011,19 +8011,14 @@ pub(crate) fn current_session_id() -> String {
 /// `queries[]` rows and the `graph_queries_count`/`graph_queried` stamps belong
 /// exclusively to the handler-internal recorders. Receipts stay in the local
 /// JSON ledger — never memory rows, so no ReBAC or mesh surface sees them.
-pub async fn record_tool_receipt(
-    store: &Arc<dyn VectorStore>,
-    fields: tool_receipts::ReceiptFields,
-    caller_root: Option<&str>,
-) {
-    record_tool_receipt_renewing_in(store, fields, caller_root, caller_root).await;
-}
-
-/// `record_tool_receipt` with the claim renewal's folder given apart from the
-/// attribution and ledger root. A file lookup renews with its explicit
-/// `project_root` only, as its handler did: the stdio proxy injects its own
-/// `cwd`, which need not be the claim's worktree, and `None` skips the folder
-/// check in `resolve::renew_seen_at`.
+///
+/// `caller_root` drives attribution and the ledger root. `renewal_folder`
+/// alone picks which of the session's claims a due renewal goes to and binds
+/// that renewal to the claim's folder; most tools pass `caller_root` again.
+/// A file lookup passes its explicit `project_root` only, as its handler did:
+/// the stdio proxy injects its own `cwd`, which need not be the claim's
+/// worktree, and `None` picks the session's claim without a folder and skips
+/// the folder check in `resolve::renew_seen_at`.
 pub async fn record_tool_receipt_renewing_in(
     store: &Arc<dyn VectorStore>,
     mut fields: tool_receipts::ReceiptFields,
@@ -8076,16 +8071,28 @@ pub async fn record_tool_receipt_renewing_in(
                         agent_id: None,
                     };
                     let own = resolve::active_task_for(&rows, &caller, is_active);
-                    if let Some(row) = own
-                        .filter(|r| resolve::renewal_due(r, &caller, now, claim::ReviveCall::Write))
-                    {
+                    // The renewal folder both picks the claim to renew and
+                    // binds the renewal to it, so a folder that may not
+                    // renew (a proxy `cwd`) cannot pick the claim either.
+                    let renewer = resolve::Caller {
+                        folder: renewal_folder.map(str::trim).filter(|w| !w.is_empty()),
+                        ..caller
+                    };
+                    let renewed = if renewer.folder == caller.folder {
+                        own
+                    } else {
+                        resolve::active_task_for(&rows, &renewer, is_active)
+                    };
+                    if let Some(row) = renewed.filter(|r| {
+                        resolve::renewal_due(r, &renewer, now, claim::ReviveCall::Write)
+                    }) {
                         resolve::renew_seen_at(
                             store,
                             &ns,
                             &row.id,
                             session_id,
                             now,
-                            renewal_folder.map(str::trim).filter(|w| !w.is_empty()),
+                            renewer.folder,
                             claim::ReviveCall::Write,
                         )
                         .await;
@@ -17326,7 +17333,7 @@ mod tests {
             "q",
             "r",
         );
-        record_tool_receipt(&store, fields, None).await;
+        record_tool_receipt_renewing_in(&store, fields, None, None).await;
 
         let ledger = worktree.join(".NeuroStrata").join("session_queries.json");
         assert!(
@@ -18721,7 +18728,7 @@ exit 0
     }
 
     /// Review fix round 2: one graph-tool dispatch must not double-count the
-    /// task counters. `record_tool_receipt` attributes the receipt to the active
+    /// task counters. `record_tool_receipt_renewing_in` attributes the receipt to the active
     /// in-progress task but must leave `graph_queries_count`, `graph_queried`,
     /// `recent_queries` and legacy `queries[]` untouched — those belong solely
     /// to the handler-internal ledger recorders.
@@ -18791,7 +18798,8 @@ exit 0
         // tempdir instead of walking out to the enclosing worktree root.
         std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
         let caller_root = tmp.path().to_str().unwrap().to_string();
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         // Counters and task metadata must be byte-identical after recording.
         let after = store
@@ -18803,7 +18811,7 @@ exit 0
             .metadata;
         assert_eq!(
             after, before,
-            "record_tool_receipt must not mutate task counters"
+            "record_tool_receipt_renewing_in must not mutate task counters"
         );
 
         // Attribution still lands on the receipt, and no legacy row is written.
@@ -19018,7 +19026,8 @@ exit 0
             1,
         );
         assert!(fields.task_id.is_empty());
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         let ledger: Value = serde_json::from_str(
             &std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json"))
@@ -19106,7 +19115,8 @@ exit 0
             1,
         );
         assert!(fields.task_id.is_empty());
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         assert_eq!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -19156,7 +19166,8 @@ exit 0
             false,
             1,
         );
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         assert_eq!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -19206,7 +19217,8 @@ exit 0
             false,
             1,
         );
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         assert_eq!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -19250,7 +19262,8 @@ exit 0
             false,
             1,
         );
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         assert_ne!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -19286,7 +19299,8 @@ exit 0
             1,
         );
         fields.task_id = "explicit-task".to_string();
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         assert_eq!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -24538,7 +24552,13 @@ exit 0
             "q",
             "r",
         );
-        record_tool_receipt(&store, fields, Some(nowhere.to_str().unwrap())).await;
+        record_tool_receipt_renewing_in(
+            &store,
+            fields,
+            Some(nowhere.to_str().unwrap()),
+            Some(nowhere.to_str().unwrap()),
+        )
+        .await;
         std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
         assert!(!nowhere.join(".NeuroStrata").exists());
         assert!(!ledger_at(&home).exists());
