@@ -6301,6 +6301,7 @@ fn cfg_test_struct_field_comparisons_preserve_following_fields() {
 #[test]
 fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() {
     let broken_override = "impl VectorStore for LadybugStore { fn missing_override(&self) {} }\n";
+    let valid_override = "impl VectorStore for LadybugStore { fn nearest_by_raw_distance(&self) {} fn find_active_exact_content(&self) {} }\n";
     let clean_child = "pub fn ok() {}\n";
 
     for (label, root_src, child_rel) in [
@@ -6337,10 +6338,17 @@ fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() 
             retained.iter().any(|(rel, _)| rel == child_rel),
             "{label}: surviving production declaration must retain {child_rel}"
         );
+        let Err(error) = check_contract_overrides(&bad_sources) else {
+            panic!("{label}: broken override in retained {child_rel} must be rejected");
+        };
         assert!(
-            check_contract_overrides(&bad_sources).is_err(),
-            "{label}: broken override in retained {child_rel} must be rejected"
+            error.contains("must override"),
+            "{label}: expected missing override error from retained {child_rel}, got: {error}"
         );
+        check_contract_overrides(&[("ladybug.rs", root_src), (child_rel, valid_override)])
+            .unwrap_or_else(|error| {
+                panic!("{label}: valid override in retained {child_rel} must pass: {error}")
+            });
 
         let clean_sources = [("ladybug.rs", root_src), (child_rel, clean_child)];
         let retained_clean = production_tokens_from_modules(&clean_sources)
@@ -6363,6 +6371,16 @@ fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() 
             .iter()
             .all(|(rel, _)| rel != "ladybug/shared.rs"),
         "test-only shared.rs must remain excluded"
+    );
+    let Err(error) = check_contract_overrides(&[
+        ("ladybug.rs", "pub fn keep() {}\n#[cfg(test)] mod shared;\n"),
+        ("ladybug/shared.rs", valid_override),
+    ]) else {
+        panic!("test-only shared.rs must remain excluded from override check");
+    };
+    assert!(
+        error.contains("missing from module tree"),
+        "test-only override must report missing impl, got: {error}"
     );
 
     // Ambiguous inline/external overlap must fail closed.

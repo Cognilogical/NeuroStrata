@@ -7045,10 +7045,11 @@ fn cfg_test_struct_field_comparisons_preserve_following_fields_in_recall_guard()
 
 #[test]
 fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() {
-    let bad_child = "pub fn bad() -> &'static str { \"LIKE\" }\n";
+    let valid_lane = valid_lane_source();
+    let bad_child = "pub fn bad() -> &'static str { \"AND m.content LIKE '{}'\" }\n";
     let clean_child = "pub fn ok() {}\n";
 
-    for (label, root_src, child_rel) in [
+    for (label, decls, child_rel) in [
         (
             "not(test) then test",
             "#[cfg(not(test))] mod shared;\n#[cfg(test)] pub mod shared;\n",
@@ -7075,7 +7076,8 @@ fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() 
             "ladybug/inner/shared.rs",
         ),
     ] {
-        let bad_sources = [("ladybug.rs", root_src), (child_rel, bad_child)];
+        let root_src = format!("{valid_lane}\n{decls}");
+        let bad_sources = [("ladybug.rs", root_src.as_str()), (child_rel, bad_child)];
         let Err(error) = check_raw_distance_semantic_contract(&bad_sources, valid_traits_source())
         else {
             panic!("{label}: surviving production declaration must keep {child_rel}");
@@ -7099,7 +7101,9 @@ fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() 
             );
         }
 
-        let clean_sources = [("ladybug.rs", root_src), (child_rel, clean_child)];
+        let clean_sources = [("ladybug.rs", root_src.as_str()), (child_rel, clean_child)];
+        check_raw_distance_semantic_contract(&clean_sources, valid_traits_source())
+            .unwrap_or_else(|error| panic!("{label}: clean control must pass: {error}"));
         for strip_opaque_macros in [true, false] {
             let projection = if strip_opaque_macros {
                 "positive"
@@ -7119,10 +7123,13 @@ fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() 
     }
 
     // Pure test-only declaration remains excluded.
+    let test_only_root = format!("{valid_lane}\npub fn keep() {{}}\n#[cfg(test)] mod shared;\n");
     let test_only = [
-        ("ladybug.rs", "pub fn keep() {}\n#[cfg(test)] mod shared;\n"),
+        ("ladybug.rs", test_only_root.as_str()),
         ("ladybug/shared.rs", bad_child),
     ];
+    check_raw_distance_semantic_contract(&test_only, valid_traits_source())
+        .expect("test-only module must remain excluded from semantic contract");
     for strip_opaque_macros in [true, false] {
         let projection = if strip_opaque_macros {
             "positive"
@@ -7201,13 +7208,14 @@ fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() 
     }
 
     // Function-body mod statement must not spoof a module-level production declaration.
+    let fn_spoof_root =
+        format!("{valid_lane}\nfn f() {{ mod shared; }}\n#[cfg(test)] mod shared;\n");
     let fn_spoof = [
-        (
-            "ladybug.rs",
-            "fn f() { mod shared; }\n#[cfg(test)] mod shared;\n",
-        ),
+        ("ladybug.rs", fn_spoof_root.as_str()),
         ("ladybug/shared.rs", bad_child),
     ];
+    check_raw_distance_semantic_contract(&fn_spoof, valid_traits_source())
+        .expect("function-body mod must not retain #[cfg(test)] mod shared");
     for strip_opaque_macros in [true, false] {
         let projection = if strip_opaque_macros {
             "positive"
