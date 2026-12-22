@@ -7884,10 +7884,19 @@ async fn record_graph_query_inner(
     // under the per-task claim lock from the claim path so concurrent dispatches
     // cannot lose increments across their `.await` points.
     if count_task {
-        let rows = store
-            .list(&ns, None, Some("task"))
-            .await
-            .unwrap_or_default();
+        // A failed listing skips only the count; the ledger row below is
+        // still written, so the pre-commit check keeps the lookup.
+        let rows = match store.list(&ns, None, Some("task")).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(
+                    namespace = %ns,
+                    error = %e,
+                    "graph lookup not counted on a task: listing tasks failed"
+                );
+                Vec::new()
+            }
+        };
         if let Some(r) = rows
             .iter()
             .filter(|r| gate::is_task(r) && gate::task_status(r) == Status::InProgress)
@@ -18612,11 +18621,6 @@ exit 0
         parsed["task"]["title"].as_str().expect("title").to_string()
     }
 
-    /// Review fix round 2: one graph-tool dispatch must not double-count the
-    /// task counters. `record_tool_receipt` attributes the receipt to the active
-    /// in-progress task but must leave `graph_queries_count`, `graph_queried`,
-    /// `recent_queries` and legacy `queries[]` untouched — those belong solely
-    /// to the handler-internal ledger recorders.
     /// A file lookup writes its ledger row without listing the namespace's
     /// tasks; only a counting recorder lists them. A task listing hoisted out
     /// of `count_task` would add one per looked-up file.
@@ -18676,6 +18680,37 @@ exit 0
         assert_eq!(task["task"]["graph_queries_count"], json!(1), "{task}");
     }
 
+    /// A counting lookup whose task listing fails still writes its ledger
+    /// row; only the count is skipped, and nothing panics.
+    #[tokio::test]
+    async fn a_failed_task_listing_still_writes_the_ledger_row() {
+        use crate::guard::testkit::{ListFailure, MockStore};
+
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let ns = "LookupListFails";
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let root = tmp.path().to_string_lossy().into_owned();
+
+        mock.fail_list(ns, "task", ListFailure::Other, 1);
+        let before = mock.list_calls();
+        record_graph_query_with_root(&store, ns, "neurostrata_locate", "src/lib.rs", Some(&root))
+            .await;
+        assert_eq!(mock.list_calls(), before + 1, "the task listing was tried");
+        let ledger = std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json"))
+            .expect("the ledger row is written although the listing failed");
+        let doc: Value = serde_json::from_str(&ledger).expect("valid ledger JSON");
+        let rows = doc["queries"].as_array().expect("queries[] exists");
+        assert_eq!(rows.len(), 1, "{doc}");
+        assert_eq!(rows[0]["query"], json!("src/lib.rs"), "{doc}");
+    }
+
+    /// Review fix round 2: one graph-tool dispatch must not double-count the
+    /// task counters. `record_tool_receipt` attributes the receipt to the active
+    /// in-progress task but must leave `graph_queries_count`, `graph_queried`,
+    /// `recent_queries` and legacy `queries[]` untouched — those belong solely
+    /// to the handler-internal ledger recorders.
     #[tokio::test]
     async fn tool_receipt_never_double_stamps_task_counters() {
         use crate::guard::testkit::MockStore;

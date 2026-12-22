@@ -620,6 +620,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
                                 "path": { "type": "string", "description": "The file path (e.g. src/lib.rs), normalized the same way ingestion normalizes it." },
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root." },
+                                "session_id": { "type": "string", "description": "The caller's session id. The call's receipt uses it to renew that session's claim; the lookup itself never changes the task." },
                                 "symbol": { "type": "string", "description": "Optional code symbol (e.g. startSync()) to look up governance for." },
                                 "include_ancestors": { "type": "boolean", "description": "Include memories governing ancestor directories. Default true." },
                                 "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
@@ -22352,6 +22353,56 @@ mod tests {
         }
     }
 
+    /// The lookup recorder itself renews no claim: called with the holder's
+    /// session while that claim is due, it leaves every task row as it was and
+    /// lists no tasks. Renewal belongs to the dispatch receipt alone, so a
+    /// handler-side renewal brought back would fail here.
+    #[tokio::test]
+    async fn file_lookup_recorder_leaves_a_due_claim_to_the_receipt() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let aged = (chrono::Utc::now() - chrono::Duration::seconds(600))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        seed_caller_and_bystander_claims(&store, tmp.path(), &aged).await;
+        let mut before = Vec::new();
+        for id in ["task-a-bystander", "task-b-caller"] {
+            before.push(store.get("probe", id).await.unwrap().unwrap().1.metadata);
+        }
+        let lists_before = mock.list_calls();
+
+        let root = tmp.path().to_string_lossy().into_owned();
+        for tool in ["neurostrata_memories_for_file", "neurostrata_context_plan"] {
+            record_graph_query_for_caller_root(
+                &store,
+                "probe",
+                tool,
+                "src/lib.rs",
+                Some(&root),
+                Some("sess-caller"),
+            )
+            .await;
+        }
+
+        assert_eq!(
+            mock.list_calls(),
+            lists_before,
+            "the recorder lists no tasks"
+        );
+        for (id, was) in ["task-a-bystander", "task-b-caller"].iter().zip(before) {
+            let now = store.get("probe", id).await.unwrap().unwrap().1.metadata;
+            assert_eq!(now, was, "{id}: the recorder leaves the task row as it was");
+        }
+        let doc: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json"))
+                .expect("session ledger written"),
+        )
+        .expect("valid ledger JSON");
+        assert_eq!(doc["queries"].as_array().map(Vec::len), Some(2), "{doc}");
+    }
+
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`
     /// into the response; `false` (or omission relies on the default `true`)
     /// controls their presence (Enhancement 4).
@@ -29890,6 +29941,47 @@ mod tests {
                 .iter()
                 .any(|v| v.as_str() == Some("staged_file_count")),
             "staged_file_count must stay optional (absent = no diff-tour trigger)"
+        );
+    }
+
+    /// The dispatch receipt renews the claim of the session a lookup names, so
+    /// a schema-driven client must be able to send `session_id`: the schema
+    /// declares it, and leaves it optional.
+    #[tokio::test]
+    async fn memories_for_file_schema_declares_optional_session_id() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response = process_mcp_request(
+            request,
+            Arc::new(StubEmbedder),
+            store,
+            Arc::new(crate::ingest_jobs::IngestJobs::new()),
+            None,
+            bus,
+        )
+        .await;
+        let tool = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array")
+            .iter()
+            .find(|t| t["name"] == "neurostrata_memories_for_file")
+            .expect("memories_for_file tool must be listed")
+            .clone();
+        let schema = &tool["inputSchema"];
+        assert_eq!(
+            schema["properties"]["session_id"]["type"], "string",
+            "{schema}"
+        );
+        let required = schema["required"].as_array().expect("required array");
+        assert!(
+            !required.iter().any(|v| v.as_str() == Some("session_id")),
+            "session_id stays optional: {schema}"
         );
     }
 
