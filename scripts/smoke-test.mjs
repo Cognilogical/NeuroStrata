@@ -637,15 +637,11 @@ async function records(home, p) {
       type: fact.memory_type,
       location: fact.location
     },
+    // The whole stored task state, so no field can change unseen.
     task: {
       content: task.content,
       kind: task.memory_type,
-      status,
-      type: task_type ?? null,
-      priority,
-      labels,
-      claim: claim ?? null,
-      history
+      state: task.metadata.task
     }
   }
 }
