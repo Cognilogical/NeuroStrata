@@ -100,6 +100,12 @@ pub(crate) fn validate_loopback_addr(raw: &str, origin: &str) -> anyhow::Result<
             socket.ip()
         );
     }
+    if socket.port() == 0 {
+        anyhow::bail!(
+            "daemon address {origin} must not use port 0: clients and health checks \
+             cannot reach the OS-assigned ephemeral port"
+        );
+    }
     Ok(socket)
 }
 
@@ -139,9 +145,15 @@ pub(crate) fn resolve_from(
     if let Some(raw) = non_empty(env_port) {
         let port: u16 = raw.trim().parse().map_err(|_| {
             anyhow::anyhow!(
-                "invalid {ENV_PORT} port {raw:?}: expected an integer port in 0..=65535"
+                "invalid {ENV_PORT} port {raw:?}: expected an integer port in 1..=65535"
             )
         })?;
+        if port == 0 {
+            anyhow::bail!(
+                "{ENV_PORT} must not use port 0: clients and health checks cannot reach \
+                 the OS-assigned ephemeral port"
+            );
+        }
         return Ok(DaemonAddr::new(
             SocketAddr::new(base.ip(), port),
             DaemonAddrSource::EnvPort,
@@ -344,6 +356,32 @@ mod tests {
         let bad_port = resolve_from(None, None, Some("not-a-port"), None).unwrap_err();
         let said = bad_port.to_string();
         assert!(said.contains(ENV_PORT) && said.contains("port"), "{said}");
+    }
+
+    #[test]
+    fn port_zero_is_refused_at_every_rung() {
+        for (label, value, source_name) in [
+            ("cli", "127.0.0.1:0", "--addr"),
+            ("env addr", "127.0.0.1:0", ENV_ADDR),
+            ("config", "127.0.0.1:0", "config daemon_addr"),
+            ("ipv6", "[::1]:0", "--addr"),
+        ] {
+            let err = match label {
+                "cli" | "ipv6" => resolve_from(Some(value), None, None, None).unwrap_err(),
+                "env addr" => resolve_from(None, Some(value), None, None).unwrap_err(),
+                "config" => resolve_from(None, None, None, Some(value)).unwrap_err(),
+                _ => unreachable!(),
+            };
+            let said = err.to_string();
+            assert!(
+                said.contains("port 0") && said.contains(source_name),
+                "{label}: port zero must be refused by name with its source: {said}"
+            );
+        }
+
+        let env_port = resolve_from(None, None, Some("0"), None).unwrap_err();
+        let said = env_port.to_string();
+        assert!(said.contains("port 0") && said.contains(ENV_PORT), "{said}");
     }
 
     #[test]
