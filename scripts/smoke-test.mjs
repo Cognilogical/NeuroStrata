@@ -835,6 +835,13 @@ class Model {
   /** How often `word` stands in work request `index`, outside the model's own
    *  calls and the replies of the NeuroStrata tools it called: that leaves
    *  what a hook or plugin added. */
+  added(index, word) {
+    const body = this.work[index]?.body
+    return body
+      ? this.countIn(body.messages ?? body.input, word) +
+          this.countIn(body.system ?? body.instructions, word)
+      : 0
+  }
   /** Counts of `word` (see `added`) in every request of any kind that came
    *  after work request `from` and before work request `to`, such as the
    *  compaction request. */
@@ -848,13 +855,6 @@ class Model {
           this.countIn(r.body.messages ?? r.body.input, word) +
           this.countIn(r.body.system ?? r.body.instructions, word)
       )
-  }
-  added(index, word) {
-    const body = this.work[index]?.body
-    return body
-      ? this.countIn(body.messages ?? body.input, word) +
-          this.countIn(body.system ?? body.instructions, word)
-      : 0
   }
   /** Whether one string added to work request `index` (see `added`) holds
    *  every one of `words`: a note delivered whole, not cut. */
@@ -1925,7 +1925,9 @@ const oldVersion = await versionOf(OLD)
 // `upgrade` reads what the older release wrote: a newer --old-binary would
 // test a downgrade. Equal versions (a nightly and its release) are allowed.
 const semver = (v) => {
-  const m = /(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(v.text)
+  // Only the program's own line, "neurostrata-mcp x.y.z[-pre]".
+  const m =
+    /^neurostrata-mcp (\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?\b/m.exec(v.text)
   return m && { core: m.slice(1, 4).map(BigInt), pre: m[4] }
 }
 /** Below 0 when a is older than b, by SemVer precedence. */
