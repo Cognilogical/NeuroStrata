@@ -8,7 +8,7 @@ Status: implemented
 This spec covers items 7 and 8 of issue #420:
 
 7. **Session-start snapshot:** a byte budget and named sections; the handoff
-   note, Golden Rules as whole rules, then the rest by first sentence.
+   note, Golden Rules as whole rules, then the ids of the rest (see 2.2).
 8. **Session start on every harness:** one injection per epoch on Claude Code,
    Codex, Copilot and OpenCode; rules that did not fit arrive on later tool
    calls; session start does not wait for a daemon that is still starting.
@@ -48,14 +48,18 @@ named sections written to `.NeuroStrata/active_session.json`:
 same budget: packed lines are shed, and counted as dropped, until the notice
 fits. A rule is never silently lost without its count.
 
-### 2.2 Whole rules first, then the first sentence
+### 2.2 Whole rules only, then the ids of the rest
 
-`pack_golden_rules` keeps a rule whole while its rendered line fits the
-remaining budget. When it does not, the rule is rendered from
-`first_sentence`, never a fixed-character slice, so a line never ends
-mid-sentence. `format_golden_rules_section` (the snapshot body) and the
-`active_session.json` writer use the same packer, so the two surfaces cannot
-diverge.
+Superseded: the first-sentence fallback is gone, because a rule cut to its
+first sentence loses the sentence that carries a correction. Golden Rules are
+never cut. `pack_golden_rules` keeps whole rules in list order while their
+rendered lines fit and stops at the first rule that does not fit but could fit
+the budget alone (only a rule too big to ever fit is skipped). The
+`active_session.json` writer then lists the ids of the rules left out while
+they fit (`(Golden Rules not shown: ...)`) and ends with the
+`(+N more Golden Rules: call neurostrata_get_snapshot)` pointer.
+`format_golden_rules_section` (the snapshot body) sends every rule whole with
+no byte cap: it is the complete source that pointer names.
 
 `persist_session_file_dropping_stale` writes `handoff_note` and the budgeted
 `golden_rules`. When the active task has no note, a previous task's

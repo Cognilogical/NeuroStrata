@@ -1012,9 +1012,11 @@ Rules:
 4. Add a line only when it fits completely. Continue scanning so a smaller
    subsequent line may use unused space.
 5. Shorten a pinned or young summary before omitting its line.
-6. If immortal content alone exhausts the frame, shorten each rule projection
-   while retaining its stable ID. If minimum projections still do not fit, emit
-   one deterministic manifest line:
+6. If immortal content alone exhausts the frame, show whole rules in list
+   order and name the rest in a `[NeuroStrata Golden Rules Not Shown]` line; a
+   rule is never shortened (superseded: this step used to shorten each rule
+   projection). If the task headers leave no room even for that line, emit one
+   deterministic manifest line and rotate a window of whole rules:
 
 ```text
 [NeuroStrata Golden Rule Manifest] count=<N> | ids_sha256=<64hex> | expand:neurostrata_get_snapshot

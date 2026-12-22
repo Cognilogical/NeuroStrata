@@ -1087,7 +1087,7 @@ test('a subagent PostToolUse does not consume the parent working-set frame', asy
   }
 })
 
-test('hook runner rotates the deferred Golden Rules window on PostToolUse', async () => {
+test('hook runner sends whole Golden Rules in order on PostToolUse and names the rest', async () => {
   const { spawnSync } = await import('node:child_process')
   const { fileURLToPath } = await import('node:url')
   const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
@@ -1170,15 +1170,19 @@ test('hook runner rotates the deferred Golden Rules window on PostToolUse', asyn
     }
     const first = run('call-1')
     const second = run('call-2')
-    assert.match(first, /\[NeuroStrata Golden Rule Manifest\]/)
-    assert.match(second, /\[NeuroStrata Golden Rule Manifest\]/)
-    const deferred = (frame) =>
-      frame.split('\n').find((line) => line.startsWith('  - rule:'))
-    assert.notEqual(
-      deferred(first),
-      deferred(second),
-      'consecutive tool calls must show the next deferred rule'
+    assert.doesNotMatch(first, /\[NeuroStrata Golden Rule Manifest\]/)
+    assert.match(first, /\[NeuroStrata Golden Rules Not Shown\] count=3 \|/)
+    const shown = (frame) =>
+      frame.split('\n').filter((line) => line.startsWith('  - rule:'))
+    // Whole rules in list order, never cut.
+    assert.deepEqual(
+      shown(first),
+      [0, 1].map(
+        (i) => `  - rule:deferred-${i}-${'x'.repeat(900)} | ${'s'.repeat(512)}`
+      )
     )
+    // The rules block is unchanged, so the next call does not send it again.
+    assert.equal(shown(second ?? '').length, 0, second)
     const saved = JSON.parse(
       readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
     )

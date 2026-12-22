@@ -794,7 +794,7 @@ export declare function renderWorkingSetFrame(state: WorkingSetState, activeSess
     goldenFingerprint: string;
     /** Which Golden Rule rendering arm produced the frame: a test-visible
      *  marker so a branch is asserted, never inferred from its output. */
-    goldenBranch: 'none' | 'full' | 'shortened' | 'manifest' | 'suppressed';
+    goldenBranch: 'none' | 'full' | 'partial' | 'manifest' | 'suppressed';
 };
 /** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
 export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {

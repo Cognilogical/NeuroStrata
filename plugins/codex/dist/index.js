@@ -5130,7 +5130,8 @@ export function renderWorkingSetFrame(state, activeSession, options) {
                 id,
                 kind: 'golden_rule',
                 label: id,
-                summary: wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
+                // A rule is sent whole or named, never cut (rule 7760cf16).
+                summary,
                 governing_ids: [],
                 byte_cost: 1,
                 last_touched_turn: state.turn_seq,
@@ -5153,9 +5154,9 @@ export function renderWorkingSetFrame(state, activeSession, options) {
     const goldenLines = [];
     let goldenBranch = 'none';
     // What the sent-mark fingerprint is taken over: the stable id plus the
-    // untruncated summary of each rule this call renders. A frame may shorten
-    // or rotate the text it shows, but an edit anywhere in a rule must still
-    // change the mark, or a changed tail is never resent (#703).
+    // full summary of each rule. A frame may leave rules out or rotate the ones
+    // it shows, but an edit anywhere in any rule must still change the mark, or
+    // the change is never resent (#703).
     const goldenMarkLines = [];
     const workingLines = [];
     if (immortal.every(({ line }) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES) &&
@@ -5213,33 +5214,20 @@ export function renderWorkingSetFrame(state, activeSession, options) {
     else if (golden.length > 0) {
         const availableBytes = WORKING_SET_MAX_FRAME_BYTES - baseBytes;
         const taskHeaders = immortal.filter((entry) => entry.node.kind === 'task_header');
-        const minimumGolden = golden.map((node) => wsGoldenProjection(node, ''));
         const taskHeaderBytes = taskHeaders.reduce((sum, entry) => sum + Buffer.byteLength(entry.line), 0);
-        const minimumBytes = taskHeaderBytes +
-            minimumGolden.reduce((sum, line) => sum + Buffer.byteLength(line), 0);
-        let shortenedGolden = null;
-        if (taskHeaders.every(({ line }) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES) &&
-            minimumGolden.every((line) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES) &&
-            minimumBytes <= availableBytes) {
-            let perRuleBudget = Math.floor((availableBytes - minimumBytes) / golden.length);
-            while (perRuleBudget >= 0) {
-                const candidate = golden.map((node) => wsGoldenProjection(node, wsTruncateUtf8(node.summary, perRuleBudget)));
-                const candidateBytes = taskHeaderBytes +
-                    candidate.reduce((sum, line) => sum + Buffer.byteLength(line), 0);
-                if (candidate.every((line) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES) &&
-                    candidateBytes <= availableBytes) {
-                    shortenedGolden = candidate;
-                    break;
-                }
-                perRuleBudget--;
-            }
-        }
-        if (shortenedGolden !== null) {
-            goldenBranch = 'shortened';
-            goldenLines.push(...shortenedGolden);
-            // The mark keeps each rule's full text: the frame shortened it, the
-            // change detection must not.
-            goldenMarkLines.push(...golden.map((node) => wsGoldenProjection(node, node.summary)));
+        const wholeGolden = golden.map((node) => wsGoldenProjection(node, node.summary));
+        const fitsFrame = (body) => taskHeaderBytes + Buffer.byteLength(body) <= availableBytes;
+        // Whole rules in list order, the rest named: a rule is never cut to make
+        // room (rule 7760cf16).
+        const fitted = taskHeaders.every(({ line }) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES)
+            ? wsFitWholeGoldenRules(golden.map((node) => ({ id: node.id, summary: node.summary })), wholeGolden, asString(activeSession.namespace) ?? state.namespace, fitsFrame)
+            : null;
+        if (fitted !== null && fitsFrame(fitted)) {
+            goldenBranch = 'partial';
+            goldenLines.push(fitted);
+            // The mark covers every rule, shown or named, so an edit to a rule the
+            // frame left out is still sent.
+            goldenMarkLines.push(...wholeGolden);
             workingLines.push(...taskHeaders.map((entry) => entry.line));
         }
         else {
@@ -5272,28 +5260,11 @@ export function renderWorkingSetFrame(state, activeSession, options) {
             const rotated = [...golden.slice(start), ...golden.slice(0, start)];
             let deferredUsed = 0;
             for (const node of rotated) {
-                // J-11: try a shorter projection instead of breaking on first oversize.
-                let summaryBudget = WORKING_SET_SUMMARY_MAX_BYTES;
-                let line = wsGoldenProjection(node, wsTruncateUtf8(node.summary, summaryBudget));
-                while (deferredUsed + Buffer.byteLength(line) > availableBytes &&
-                    summaryBudget > 0) {
-                    summaryBudget = Math.floor(summaryBudget / 2);
-                    line = wsGoldenProjection(node, wsTruncateUtf8(node.summary, summaryBudget));
-                }
-                if (deferredUsed + Buffer.byteLength(line) > availableBytes) {
-                    // F0461: guarantee progress — always place at least one rule per
-                    // window, even if it must be shrunk to the remaining bytes. Cut on
-                    // an escape boundary so a truncated line never exposes a partial
-                    // `%XX` token (F0227).
-                    if (deferredUsed === 0 && availableBytes > 0) {
-                        line = wsTruncateEscapedToken(line, availableBytes);
-                        if (Buffer.byteLength(line) > 0) {
-                            goldenLines.push(line);
-                            deferredUsed += Buffer.byteLength(line);
-                        }
-                    }
+                // Whole rules only: one that does not fit stays named by the manifest
+                // and is never cut (rule 7760cf16).
+                const line = wsGoldenProjection(node, node.summary);
+                if (deferredUsed + Buffer.byteLength(line) > availableBytes)
                     continue;
-                }
                 goldenLines.push(line);
                 deferredUsed += Buffer.byteLength(line);
             }
@@ -5396,6 +5367,40 @@ function wsRulesNotShownLine(rules, count, namespace) {
             : 'neurostrata_get_snapshot';
     return `[NeuroStrata Golden Rules Not Shown] count=${count} | ids:${ids.join(',')} | expand:${tool}\n`;
 }
+/** Whole Golden Rules in list order while they fit, then the line naming the
+ *  rest. `lines[i]` is the rendered line of `rules[i]`; `fits` says whether a
+ *  rules body fits the caller's budget.
+ *
+ *  Priority order, not maximum count. A rule is shown only when it fits
+ *  together with the reserve for the line naming everything still unshown, so
+ *  one that fits alone can still be deferred by that reserve. Once such a rule
+ *  is deferred the walk stops: a later smaller rule never jumps the queue.
+ *  Only a rule too large to fit alone is skipped and named, because waiting
+ *  for it can never pay off. No rule is ever cut (rules 9028ffc9, 7760cf16).
+ */
+function wsFitWholeGoldenRules(rules, lines, namespace, fits) {
+    let shown = '';
+    const left = [];
+    let i = 0;
+    for (; i < rules.length; i++) {
+        const restCount = left.length + rules.length - i - 1;
+        const named = restCount > 0
+            ? wsRulesNotShownLine(wsRuleView(left, rules, i + 1), restCount, namespace)
+            : '';
+        if (fits(shown + lines[i] + named)) {
+            shown += lines[i];
+            continue;
+        }
+        if (fits(lines[i]))
+            break;
+        left.push(rules[i]);
+    }
+    for (; i < rules.length; i++)
+        left.push(rules[i]);
+    // The reserve can leave nothing over: never print a `count=0` manifest.
+    return (shown +
+        (left.length > 0 ? wsRulesNotShownLine(left, left.length, namespace) : ''));
+}
 /** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
 export function renderWorkingSetTier0Prefix(state, activeSession) {
     const parent = wsRecord(activeSession) ?? {};
@@ -5410,35 +5415,7 @@ export function renderWorkingSetTier0Prefix(state, activeSession) {
     if (rulesLeftOut) {
         // Whole rules, in list order, so the text is the same on every call and
         // stays in the provider's prompt cache. The rest are named.
-        const namespace = asString(parent.namespace) ?? state.namespace;
-        let shown = '';
-        const left = [];
-        // Priority order, not maximum count. A rule is shown only when it fits
-        // together with the reserve for the line naming everything still unshown,
-        // so one that fits alone can still be deferred by that reserve. Once such
-        // a rule is deferred the walk stops: a later smaller rule never jumps the
-        // queue. Only a rule too large to fit alone is skipped and named, because
-        // waiting for it can never pay off.
-        let i = 0;
-        for (; i < rules.length; i++) {
-            const restCount = left.length + rules.length - i - 1;
-            const named = restCount > 0
-                ? wsRulesNotShownLine(wsRuleView(left, rules, i + 1), restCount, namespace)
-                : '';
-            if (fits(shown + lines[i] + named)) {
-                shown += lines[i];
-                continue;
-            }
-            if (fits(lines[i]))
-                break;
-            left.push(rules[i]);
-        }
-        for (; i < rules.length; i++)
-            left.push(rules[i]);
-        // The reserve can leave nothing over: never print a `count=0` manifest.
-        body =
-            shown +
-                (left.length > 0 ? wsRulesNotShownLine(left, left.length, namespace) : '');
+        body = wsFitWholeGoldenRules(rules, lines, asString(parent.namespace) ?? state.namespace, fits);
     }
     const text = open + body + close;
     return {

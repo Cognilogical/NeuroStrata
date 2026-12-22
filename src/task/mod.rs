@@ -729,8 +729,8 @@ fn first_sentence(content: &str) -> String {
 }
 
 /// Byte budget for the session-start memory sections: the handoff note and
-/// the Golden Rules block. Whole rules are kept while they fit; the rest fall
-/// back to their first sentence, so the block never ends mid-sentence. The
+/// the Golden Rules block. Whole rules are kept while they fit; the rest are
+/// named by id, never cut (rule 7760cf16). The
 /// subagent block ([`SUBAGENT_PROMPT_TARGET_CHARS`]) has no such limit: this
 /// session can fetch the rest, a blank subagent has only the block.
 pub const SESSION_START_SECTION_MAX_BYTES: usize = 4096;
@@ -814,46 +814,63 @@ pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
         })
 }
 
-/// Pack Golden Rules into a byte budget: whole rules while they fit, then the
-/// rest by first sentence. `render` shapes one line for the caller's surface
-/// (snapshot text, session file) and its bytes are what the budget charges.
-/// Returns the lines that fit and how many rules did not.
+/// Pack Golden Rules into a byte budget, whole rules only, in list order.
+/// `render` shapes one line for the caller's surface and its bytes are what
+/// the budget charges. A rule is never cut: the walk stops at the first rule
+/// that does not fit but could fit the budget alone, so a later smaller rule
+/// never jumps the queue; only a rule too big to ever fit is skipped (rule
+/// 9028ffc9). Returns the lines that fit and the indices of the rules left
+/// out, in list order.
 pub fn pack_golden_rules(
     golden_rules: &[SearchResult],
     max_bytes: usize,
     render: impl Fn(&SearchResult, &str) -> String,
-) -> (Vec<String>, usize) {
+) -> (Vec<String>, Vec<usize>) {
     let mut lines: Vec<String> = Vec::new();
+    let mut left_out: Vec<usize> = Vec::new();
     let mut used = 0usize;
-    let mut dropped = 0usize;
     for (idx, rule) in golden_rules.iter().enumerate() {
         let content = rule.payload.content.replace('\n', " ");
-        let room = max_bytes.saturating_sub(used);
+        let line = render(rule, &content);
         // Charge the joining newline up front: every consumer renders one
         // line per entry, so a line that exactly fills the raw room would
         // still overrun the budget by its separator.
-        // J-8: once no room remains for even a minimal line, stop scanning.
-        if room <= 1 {
-            dropped += golden_rules.len().saturating_sub(idx);
+        if line.len() < max_bytes.saturating_sub(used) {
+            used += line.len() + 1;
+            lines.push(line);
+            continue;
+        }
+        left_out.push(idx);
+        if line.len() < max_bytes {
+            left_out.extend(idx + 1..golden_rules.len());
             break;
         }
-        let fits = |line: &str| line.len() < room;
-        let whole = render(rule, &content);
-        let line = if fits(&whole) {
-            Some(whole)
-        } else {
-            let shortened = render(rule, &first_sentence(&content));
-            fits(&shortened).then_some(shortened)
-        };
-        match line {
-            Some(line) => {
-                used += line.len() + 1; // the newline joining it to the block
-                lines.push(line);
-            }
-            None => dropped += 1,
-        }
     }
-    (lines, dropped)
+    (lines, left_out)
+}
+
+/// The ids of Golden Rules left out, as one line of at most `max_bytes`
+/// (newline excluded): ids are listed while they fit, ", ..." marks the rest.
+/// `None` when not even one id fits.
+fn golden_rules_left_out_ids_line(ids: &[&str], max_bytes: usize) -> Option<String> {
+    const PREFIX: &str = "(Golden Rules not shown: ";
+    const MORE: &str = ", ...";
+    let mut line = String::from(PREFIX);
+    for (i, id) in ids.iter().enumerate() {
+        let sep = if i == 0 { "" } else { ", " };
+        let tail = if i + 1 < ids.len() { MORE.len() } else { 0 };
+        if line.len() + sep.len() + id.len() + tail + 1 > max_bytes {
+            if i == 0 {
+                return None;
+            }
+            line.push_str(MORE);
+            break;
+        }
+        line.push_str(sep);
+        line.push_str(id);
+    }
+    line.push(')');
+    Some(line)
 }
 
 fn golden_rules_dropped_notice(dropped: usize) -> String {
@@ -862,8 +879,9 @@ fn golden_rules_dropped_notice(dropped: usize) -> String {
 }
 
 /// The named session-start sections within one byte budget: `handoff_note`
-/// first, then `golden_rules` (whole rules while they fit, the rest by first
-/// sentence). This is the `active_session.json` pair a plugin injects.
+/// first, then `golden_rules`: whole rules while they fit, then the ids of
+/// the rules left out while they fit, then the `+N more` pointer. A rule is
+/// never cut. This is the `active_session.json` pair a plugin injects.
 pub fn session_start_sections(
     handoff_note: Option<&str>,
     golden_rules: &[SearchResult],
@@ -880,29 +898,48 @@ pub fn session_start_sections(
     } else {
         golden_rules_dropped_notice(golden_rules.len()).len() + 1
     };
-    let (mut golden, mut dropped) = pack_golden_rules(
+    let (mut golden, mut left_out) = pack_golden_rules(
         golden_rules,
         budget.saturating_sub(reserve),
         |r, snippet| format!("[{}] {}: {}", r.payload.memory_type, r.id, snippet),
     );
-    if dropped > 0 {
+    if !left_out.is_empty() {
         // The notice is part of the same budget: make room by shedding the
-        // last packed lines, counting them as dropped rather than pretending
+        // last packed lines, counting them as left out rather than pretending
         // they were delivered.
         let mut used = used + golden.iter().map(|line| line.len() + 1).sum::<usize>();
-        loop {
-            let notice = golden_rules_dropped_notice(dropped);
+        let mut delivered: Vec<usize> = (0..golden_rules.len())
+            .filter(|i| !left_out.contains(i))
+            .collect();
+        let notice = loop {
+            let notice = golden_rules_dropped_notice(left_out.len());
             if used + notice.len() < SESSION_START_SECTION_MAX_BYTES {
-                golden.push(notice);
-                break;
+                break Some(notice);
             }
             match golden.pop() {
                 Some(line) => {
                     used -= line.len() + 1;
-                    dropped += 1;
+                    left_out.extend(delivered.pop());
                 }
-                None => break,
+                None => break None,
             }
+        };
+        if let Some(notice) = notice {
+            // Shed lines were the delivered rules with the highest indices;
+            // keep the left-out ids in list order.
+            left_out.sort_unstable();
+            let ids: Vec<&str> = left_out
+                .iter()
+                .map(|&i| golden_rules[i].id.as_str())
+                .collect();
+            // The ids line pays its own joining newline too.
+            let room = SESSION_START_SECTION_MAX_BYTES
+                .saturating_sub(used + notice.len() + 1)
+                .saturating_sub(1);
+            if let Some(line) = golden_rules_left_out_ids_line(&ids, room) {
+                golden.push(line);
+            }
+            golden.push(notice);
         }
     }
     (handoff, golden)
@@ -944,21 +981,38 @@ mod session_start_section_tests {
         let rules = [rule("a", "first rule"), rule("b", "second rule")];
         let (lines, dropped) =
             pack_golden_rules(&rules, 4096, |r, snippet| format!("{}: {}", r.id, snippet));
-        assert_eq!(dropped, 0);
+        assert!(dropped.is_empty());
         assert_eq!(lines, vec!["a: first rule", "b: second rule"]);
     }
 
     #[test]
-    fn pack_falls_back_to_the_first_sentence_not_a_mid_sentence_cut() {
+    fn pack_never_falls_back_to_the_first_sentence() {
+        // Formerly pack_falls_back_to_the_first_sentence_not_a_mid_sentence_cut.
         let long_tail = "Second sentence that would be sliced in the middle. ".repeat(20);
         let rules = [rule("a", &format!("First sentence. {long_tail}"))];
-        // Room for the first sentence only, plus the newline that joins it.
+        // Room for the first sentence only: the rule is left out, not cut.
         let budget = "a: First sentence.".len() + 1;
-        let (lines, dropped) = pack_golden_rules(&rules, budget, |r, snippet| {
+        let (lines, left_out) = pack_golden_rules(&rules, budget, |r, snippet| {
             format!("{}: {}", r.id, snippet)
         });
-        assert_eq!(dropped, 0);
-        assert_eq!(lines, vec!["a: First sentence.".to_string()]);
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(left_out, vec![0]);
+    }
+
+    #[test]
+    fn pack_stops_at_the_first_rule_that_could_fit_alone() {
+        // A later smaller rule never jumps the queue; a rule too big to ever
+        // fit is skipped (rule 9028ffc9).
+        let rules = [
+            rule("a", &"a".repeat(50)),
+            rule("huge", &"h".repeat(500)),
+            rule("b", &"b".repeat(60)),
+            rule("c", "c"),
+        ];
+        let (lines, left_out) =
+            pack_golden_rules(&rules, 100, |r, snippet| format!("{}: {}", r.id, snippet));
+        assert_eq!(lines, vec![format!("a: {}", "a".repeat(50))]);
+        assert_eq!(left_out, vec![1, 2, 3]);
     }
 
     #[test]
@@ -974,7 +1028,7 @@ mod session_start_section_tests {
             format!("{}: {}", r.id, snippet)
         });
         assert_eq!(lines, vec![first.to_string()]);
-        assert_eq!(dropped, 1);
+        assert_eq!(dropped, vec![1]);
         let packed: usize = lines.iter().map(|line| line.len() + 1).sum();
         assert!(packed <= budget, "packed {packed} exceeds budget {budget}");
 
@@ -983,7 +1037,7 @@ mod session_start_section_tests {
             format!("{}: {}", r.id, snippet)
         });
         assert_eq!(lines.len(), 2);
-        assert_eq!(dropped, 0);
+        assert!(dropped.is_empty());
         let packed: usize = lines.iter().map(|line| line.len() + 1).sum();
         assert_eq!(packed, budget + 1);
     }
@@ -995,7 +1049,7 @@ mod session_start_section_tests {
         let (lines, dropped) =
             pack_golden_rules(&rules, 4010, |r, snippet| format!("{}: {}", r.id, snippet));
         assert_eq!(lines.len(), 1);
-        assert_eq!(dropped, 1);
+        assert_eq!(dropped, vec![1]);
     }
 
     #[test]
@@ -1034,6 +1088,9 @@ mod session_start_section_tests {
         let delivered = golden.iter().filter(|line| line.starts_with('[')).count();
         let dropped = rules.len() - delivered;
         assert_eq!(last, &golden_rules_dropped_notice(dropped));
+        // The ids of the rules left out come right before the pointer.
+        let ids = &golden[golden.len() - 2];
+        assert!(ids.starts_with("(Golden Rules not shown: r"), "{ids}");
     }
 
     /// F4/F0225: the delivered and dropped counts are asserted from a
@@ -1041,10 +1098,11 @@ mod session_start_section_tests {
     /// from the constants alone: the handoff is capped at 1024 bytes (1025
     /// with its newline), leaving 3071 of 4096. The 40-rule notice is 53
     /// bytes (+1 newline), so packing gets 3017. A whole 200-word rule line
-    /// is "[rule] rN: " + 1000 = 1011 bytes, so r0 and r1 fit whole (2024); a
-    /// shortened rule is the same prefix + 200 chars + "..." = 214 bytes, so
-    /// r2..r5 fit (856 more, 2884 total) and r6..r39 (34 rules) do not fit in
-    /// the remaining 133. The notice then fits (2884 + 1025 + 53 < 4096).
+    /// is "[rule] rN: " + 1000 = 1011 bytes, so r0 and r1 fit whole (2024);
+    /// r2 does not fit the 993 left but could fit alone, so packing stops and
+    /// r2..r39 (38 rules) are left out, never cut to their first sentence.
+    /// The 38-rule notice is 53 bytes; the ids line then lists r2..r39
+    /// (well under the 993 bytes left), and the pointer ends the block.
     /// Any shared formatting bug that changed a count would break this.
     #[test]
     fn session_start_sections_pins_the_independently_expected_counts() {
@@ -1054,107 +1112,120 @@ mod session_start_section_tests {
             .collect();
         let (handoff, golden) = session_start_sections(Some(&note), &rules);
         assert_eq!(handoff.unwrap().len(), SESSION_START_HANDOFF_MAX_BYTES);
-        assert_eq!(golden.len(), 7, "{golden:?}");
+        assert_eq!(golden.len(), 4, "{golden:?}");
         let whole = |i: usize| format!("[rule] r{i}: {}", "word ".repeat(200));
-        let shortened = |i: usize| format!("[rule] r{i}: {}...", "word ".repeat(40));
         assert_eq!(golden[0], whole(0));
         assert_eq!(golden[1], whole(1));
-        for (slot, i) in (2..6).enumerate() {
-            assert_eq!(golden[2 + slot], shortened(i), "rule {i}");
-        }
+        let ids: Vec<String> = (2..40).map(|i| format!("r{i}")).collect();
         assert_eq!(
-            golden[6],
-            "(+34 more Golden Rules: call neurostrata_get_snapshot)"
+            golden[2],
+            format!("(Golden Rules not shown: {})", ids.join(", "))
+        );
+        assert_eq!(
+            golden[3],
+            "(+38 more Golden Rules: call neurostrata_get_snapshot)"
         );
     }
 
     #[test]
-    fn format_golden_rules_section_reports_rules_left_out() {
-        let rules = [rule("a", &"x".repeat(3850)), rule("b", &"y".repeat(2000))];
-        let section = format_golden_rules_section(&rules);
-        assert!(section.contains("`a`: "), "{section}");
-        assert!(section.contains("more Golden Rules"), "{section}");
+    fn left_out_ids_line_lists_ids_while_they_fit() {
+        let ids = ["aaaa", "bbbb", "cccc"];
+        assert_eq!(
+            golden_rules_left_out_ids_line(&ids, 200).as_deref(),
+            Some("(Golden Rules not shown: aaaa, bbbb, cccc)")
+        );
+        let line = golden_rules_left_out_ids_line(&ids, 40).expect("one id fits");
+        assert_eq!(line, "(Golden Rules not shown: aaaa, ...)");
+        assert!(line.len() < 40);
+        assert_eq!(golden_rules_left_out_ids_line(&ids, 10), None);
+    }
+
+    /// A rule whose last sentence carries the point: cutting it to its first
+    /// sentence would keep the wrong half.
+    fn rule_with_point_last(id: &str) -> SearchResult {
+        rule(
+            id,
+            &format!(
+                "Builds go through the build script. {} Never run cargo directly.",
+                "Filler that explains why. ".repeat(20)
+            ),
+        )
     }
 
     #[test]
-    fn format_golden_rules_section_keeps_header_and_notice_inside_the_budget() {
-        // J-3: the header and the dropped-rules notice are charged to the same
-        // 4096-byte budget as the rule lines.
+    fn session_start_never_cuts_a_rule_whose_last_sentence_carries_the_point() {
+        let big = rule("big", &"word ".repeat(700));
+        let point = rule_with_point_last("point");
+        let rules = [big.clone(), point.clone(), rule("small", "short rule")];
+        let (_, golden) = session_start_sections(None, &rules);
+        let whole = |r: &SearchResult| {
+            format!(
+                "[{}] {}: {}",
+                r.payload.memory_type, r.id, r.payload.content
+            )
+        };
+        // Every rule line is a whole rule; "point" is never shortened.
+        for line in golden.iter().filter(|line| line.starts_with('[')) {
+            assert!(
+                rules.iter().any(|r| &whole(r) == line),
+                "a rule line was cut: {line}"
+            );
+        }
+        assert!(
+            !golden.iter().any(|line| line.contains("Builds go through")
+                && !line.contains("Never run cargo directly.")),
+            "{golden:?}"
+        );
+        // A rule left out is named by id, then the pointer ends the block.
+        let point_whole = golden.contains(&whole(&point));
+        let ids_line = golden
+            .iter()
+            .find(|line| line.starts_with("(Golden Rules not shown:"));
+        assert!(
+            point_whole || ids_line.is_some_and(|line| line.contains("point")),
+            "{golden:?}"
+        );
+        if !point_whole {
+            assert_eq!(
+                golden.last().map(String::as_str),
+                Some(golden_rules_dropped_notice(2).as_str()),
+                "{golden:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn get_snapshot_golden_rules_section_sends_every_rule_whole() {
+        let rules: Vec<SearchResult> = (0..12)
+            .map(|i| rule_with_point_last(&format!("r{i:02}")))
+            .collect();
+        let section = format_golden_rules_section(&rules);
+        for r in &rules {
+            assert!(
+                section.contains(&format!("`{}`: {}", r.id, r.payload.content)),
+                "rule {} is not whole: {section}",
+                r.id
+            );
+        }
+        assert!(!section.contains("more Golden Rules"), "{section}");
+    }
+
+    #[test]
+    fn format_golden_rules_section_has_no_byte_cap() {
+        // Formerly: ..._reports_rules_left_out and
+        // ..._keeps_header_and_notice_inside_the_budget. The snapshot is the
+        // complete source the pointer names, so it leaves no rule out.
         let rules: Vec<SearchResult> = (0..80)
             .map(|i| rule(&format!("r{i:02}"), &"word ".repeat(300)))
             .collect();
         let section = format_golden_rules_section(&rules);
-        assert!(
-            section.len() <= SESSION_START_SECTION_MAX_BYTES,
-            "section is {} bytes, over the {} budget",
-            section.len(),
-            SESSION_START_SECTION_MAX_BYTES
-        );
-        // J-13/J-21: the canonical notice names exactly the rules left out;
-        // the count comes from the rendered rule lines, never from the notice.
-        let last = section.rsplit('\n').next().expect("a last line");
+        assert!(section.len() > SESSION_START_SECTION_MAX_BYTES);
         let delivered = section
             .lines()
             .filter(|line| line.starts_with("  - ["))
             .count();
-        let dropped = rules.len() - delivered;
-        assert_eq!(
-            last,
-            format!("  - {}", golden_rules_dropped_notice(dropped))
-        );
-    }
-
-    #[test]
-    fn assemble_golden_rules_section_never_ships_past_the_budget() {
-        let header = "### Golden Rules:";
-        let lines = vec!["x".repeat(SESSION_START_SECTION_MAX_BYTES); 3];
-        let notice = "\n  - (+3 more Golden Rules: call neurostrata_get_snapshot)";
-        let section = assemble_golden_rules_section(header, &lines, notice);
-        assert!(
-            section.len() <= SESSION_START_SECTION_MAX_BYTES,
-            "section is {} bytes",
-            section.len()
-        );
-        assert!(section.starts_with(header));
-        assert!(section.ends_with(notice), "the notice survives the trim");
-    }
-
-    #[test]
-    fn assemble_golden_rules_section_trims_the_notice_before_the_header() {
-        let header = "### Golden Rules:";
-        let lines = vec!["x".repeat(SESSION_START_SECTION_MAX_BYTES); 3];
-
-        // Corner 1: the notice fits beside the header, no rule line does.
-        let notice = format!(
-            "\n  - {}",
-            "n".repeat(SESSION_START_SECTION_MAX_BYTES - header.len() - 10)
-        );
-        let section = assemble_golden_rules_section(header, &lines, &notice);
-        assert_eq!(section, format!("{header}{notice}"));
-        assert!(section.len() <= SESSION_START_SECTION_MAX_BYTES);
-
-        // Corner 2: header + notice alone overflow. The header survives whole,
-        // the notice is cut and marked, and the count is kept.
-        let huge_notice = format!(
-            "\n  - (+3 more Golden Rules: call neurostrata_get_snapshot) {}",
-            "y".repeat(SESSION_START_SECTION_MAX_BYTES)
-        );
-        let section = assemble_golden_rules_section(header, &lines, &huge_notice);
-        assert!(
-            section.starts_with(header),
-            "the header survives the trim: {}",
-            &section[..40.min(section.len())]
-        );
-        assert!(
-            section.len() <= SESSION_START_SECTION_MAX_BYTES,
-            "section is {} bytes",
-            section.len()
-        );
-        assert!(
-            section.contains("(+3 more Golden Rules"),
-            "the dropped count is not silently lost: {section}"
-        );
-        assert!(section.ends_with("..."), "a cut notice is marked");
+        assert_eq!(delivered, rules.len());
+        assert!(!section.contains("more Golden Rules"), "{section}");
     }
 
     #[test]
@@ -2310,61 +2381,22 @@ fn golden_rules_among(
     out
 }
 
-/// Render the Golden Rules block for `neurostrata_get_snapshot`. Whole rules
-/// fit first; the rest are named by their first sentence, and the count of
-/// rules the budget left out is never silently lost.
+/// Render the Golden Rules block for `neurostrata_get_snapshot`: every rule
+/// whole, with no byte cap. The snapshot is the one complete source of rules
+/// that the session-start pointer sends agents to (rule 7760cf16).
 pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     if golden_rules.is_empty() {
         return String::new();
     }
-    let header = "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):";
-    // J-3: the header and a possible dropped notice share the rule budget.
-    // Reserve the notice for the worst case (every rule dropped) so it can
-    // never be appended past the limit or silently lost (J-13, J-21). The
-    // reserve is the exact rendered notice, prefix included, not a magic pad.
-    let notice_prefix = "\n  - ";
-    let notice_reserve =
-        notice_prefix.len() + golden_rules_dropped_notice(golden_rules.len()).len();
-    let budget = SESSION_START_SECTION_MAX_BYTES
-        .saturating_sub(header.len())
-        .saturating_sub(notice_reserve);
-    let (lines, dropped) = pack_golden_rules(golden_rules, budget, |r, snippet| {
-        format!(
-            "  - [{}] `{}`: {}",
+    let mut out = String::from("### Golden Rules (Global & Pinned — ALWAYS ENFORCED):");
+    for r in golden_rules {
+        out.push_str(&format!(
+            "\n  - [{}] `{}`: {}",
             r.payload.memory_type,
             r.id,
-            snippet.replace('\n', " ")
-        )
-    });
-    let notice = if dropped > 0 {
-        format!("{notice_prefix}{}", golden_rules_dropped_notice(dropped))
-    } else {
-        String::new()
-    };
-    assemble_golden_rules_section(header, &lines, &notice)
-}
-
-/// Join the header, packed rule lines and notice under the hard budget.
-/// Packing already reserves the notice, so this normally adds every line. The
-/// header is charged first and is never cut: when a caller (or a pathological
-/// notice) leaves no room, the notice is what yields, marked by
-/// [`truncate_bytes`], never the header (P3-4).
-fn assemble_golden_rules_section(header: &str, lines: &[String], notice: &str) -> String {
-    let mut out = String::from(header);
-    for line in lines {
-        let addition = format!("\n{line}");
-        if out.len() + addition.len() + notice.len() > SESSION_START_SECTION_MAX_BYTES {
-            break;
-        }
-        out.push_str(&addition);
+            r.payload.content.replace('\n', " ")
+        ));
     }
-    let room_for_notice = SESSION_START_SECTION_MAX_BYTES.saturating_sub(out.len());
-    out.push_str(&truncate_bytes(notice, room_for_notice));
-    debug_assert!(
-        out.len() <= SESSION_START_SECTION_MAX_BYTES,
-        "the assembled section is {} bytes",
-        out.len()
-    );
     out
 }
 
@@ -4041,7 +4073,7 @@ fn persist_session_file_classified(
     }
 
     // Named sections within one byte budget: the handoff note first, then the
-    // Golden Rules, whole rules while they fit and the rest by first sentence.
+    // Golden Rules: whole rules while they fit, then the ids of the rest.
     let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), golden_rules);
     match handoff_note {
         Some(note) => {
