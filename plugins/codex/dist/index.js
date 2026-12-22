@@ -2378,10 +2378,12 @@ function expendablePendingEvent(e, list) {
 /** The pending reports still worth sending, oldest first: a report queued
  *  again after a failure must not go out after one queued meanwhile.
  *  Entries dated beyond the future skew are not live (P3-18). Past the cap
- *  the oldest expendable report goes first; when every report is one half
- *  of a pair, the oldest pair goes wholesale — never one half of a pair
- *  while the other stays (P2-4). `excludeId` removes one report before the
- *  cap is applied, so dropping an over-cap report cannot evict another. */
+ *  the oldest expendable report the caller owns goes first; reports bound
+ *  to another endpoint or token are never evicted and do not count toward
+ *  the cap; when every owned report is one half of a pair, the oldest pair
+ *  goes wholesale — never one half of a pair while the other stays (P2-4).
+ *  `excludeId` removes one report before the cap is applied, so dropping an
+ *  over-cap report cannot evict another. */
 function livePendingEvents(raw, now, cap = SESSION_EVENT_PENDING_MAX, excludeId, owned = () => true, protectedId) {
     if (!Array.isArray(raw))
         return [];
@@ -2396,15 +2398,14 @@ function livePendingEvents(raw, now, cap = SESSION_EVENT_PENDING_MAX, excludeId,
         e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
         now - e.at <= SESSION_EVENT_PENDING_TTL_MS)
         .sort((a, b) => a.at - b.at);
-    while (live.length > cap) {
+    while (live.filter(owned).length > cap) {
         // The newest entry is never the expendable one dropped here: a pair's
         // first half is an orphan only until its second half is queued next,
         // and dropping it now would lose the pair being built. The just-queued
         // entry is protected by identity as well, so a future-dated entry that
-        // sorts after it cannot make it the eviction victim. Reports the active
-        // client cannot flush (bound to another endpoint or token) are never
-        // evicted by it either: when they fill the cap, the new report stays
-        // queued over the cap.
+        // sorts after it cannot make it the eviction victim. The cap counts
+        // only reports the caller owns: reports bound to another endpoint or
+        // token are never evicted by it and never crowd out its own queue.
         const protectedAt = (e, k) => k === live.length - 1 || e.id === protectedId;
         const i = live.findIndex((e, k) => !protectedAt(e, k) && owned(e) && expendablePendingEvent(e, live));
         if (i >= 0) {
@@ -2486,13 +2487,13 @@ function readPendingSessionEvents(projectRoot, now, cap = SESSION_EVENT_PENDING_
     return pending;
 }
 /** Removes the report the daemon took (or will never take) from the file.
- *  Only reports the caller owns may be pruned over the cap: a drop never
- *  evicts a report bound to another endpoint or token. */
+ *  A drop never trims live reports over the cap, so it never evicts another
+ *  report bound to the same or a different endpoint or token. */
 function dropPendingSessionEvent(projectRoot, id, now, owned) {
     mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
         if (current === null || !('pending_events' in current))
             return undefined;
-        const rest = livePendingEvents(current.pending_events, now, SESSION_EVENT_PENDING_MAX + 1, id, owned);
+        const rest = livePendingEvents(current.pending_events, now, Number.POSITIVE_INFINITY, id, owned);
         if (rest.length > 0)
             return { ...current, pending_events: rest };
         const { pending_events: _done, ...state } = current;
@@ -2737,7 +2738,7 @@ export class NeuroStrataMCPClient {
         const now = Date.now();
         const binding = sessionEventAuthBinding(this.endpoint, this.token);
         const owned = (e) => sessionEventOwned(e, binding, !this.token);
-        const pending = readPendingSessionEvents(projectRoot, now, SESSION_EVENT_PENDING_MAX + 1, owned);
+        const pending = readPendingSessionEvents(projectRoot, now, Number.POSITIVE_INFINITY, owned);
         this.pendingRoot = null;
         // Only reports queued under this client's authority go out with its
         // token (P2-11): a planted or missing-auth entry is never delivered by a

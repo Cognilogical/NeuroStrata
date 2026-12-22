@@ -19117,32 +19117,134 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         'timed-out report stays queued for the next start'
       )
       assert.equal(after.length, 11)
-      // A second report while the daemon is away replaces the active
-      // client's own queued report at the over-cap slot, never a foreign one.
+      // A second report while the daemon is away keeps both own reports
+      // queued; it never evicts a foreign-bound or earlier own report.
       const second = await client.sendSessionEvent(
         report('end', 'ses-new2'),
         root
       )
       assert.deepEqual(second, { ok: false, status: 0 })
       const capped = pendingOf(root)
-      assert.equal(capped.length, 11, 'still one transient over-cap slot')
+      assert.equal(
+        capped.length,
+        12,
+        'both own reports are kept alongside foreign-bound ones'
+      )
       assert.deepEqual(
         capped
-          .filter(
-            (e) =>
-              e.body.session_id.startsWith('ses-') &&
-              e.body.session_id !== 'ses-new2'
-          )
+          .filter((e) => /^ses-\d+$/.test(e.body.session_id))
           .map((e) => e.body.session_id),
         Array.from({ length: 10 }, (_, i) => `ses-${i}`),
         'foreign-bound reports stay queued'
       )
-      assert.ok(
-        capped.some((e) => e.body.session_id === 'ses-new2'),
-        'the newest own report is kept'
+      assert.deepEqual(
+        capped
+          .filter(
+            (e) =>
+              e.body.session_id === 'ses-new' ||
+              e.body.session_id === 'ses-new2'
+          )
+          .map((e) => e.body.session_id),
+        ['ses-new', 'ses-new2'],
+        'neither deliverable own report is evicted'
       )
     } finally {
       d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a flush delivers the active client own report past the cap (neurostrata-a6q2)', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const now = Date.now()
+      queuePendingSessionEvent(
+        root,
+        report('end', 'own-oldest'),
+        now - 3000,
+        undefined,
+        sessionEventAuthBinding(d.endpoint, 'token-own')
+      )
+      for (let i = 0; i < 11; i++) {
+        queuePendingSessionEvent(
+          root,
+          report('end', `foreign-${i}`),
+          now - 2000 + i,
+          undefined,
+          sessionEventAuthBinding(d.endpoint, `token-foreign-${i}`)
+        )
+      }
+      assert.equal(pendingOf(root).length, 12)
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-own',
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports.map((r) => r.session_id),
+        ['own-oldest']
+      )
+      assert.equal(
+        pendingOf(root).length,
+        11,
+        'foreign-bound reports stay queued'
+      )
+      assert.ok(
+        pendingOf(root).every((e) => e.body.session_id.startsWith('foreign-')),
+        'the own report was delivered and removed'
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('enqueueing own reports keeps them when foreign-bound reports exceed the cap (neurostrata-a6q2)', () => {
+    const root = folder()
+    try {
+      const endpoint = 'http://127.0.0.1:1/mcp'
+      const now = Date.now()
+      for (let i = 0; i < 12; i++) {
+        queuePendingSessionEvent(
+          root,
+          report('end', `foreign-${i}`),
+          now - 3000 + i,
+          undefined,
+          sessionEventAuthBinding(endpoint, `token-foreign-${i}`)
+        )
+      }
+      const own = sessionEventAuthBinding(endpoint, 'token-own')
+      queuePendingSessionEvent(
+        root,
+        report('end', 'own-1'),
+        now - 1000,
+        undefined,
+        own
+      )
+      queuePendingSessionEvent(
+        root,
+        report('end', 'own-2'),
+        now - 500,
+        undefined,
+        own
+      )
+      const pending = pendingOf(root)
+      assert.equal(pending.length, 14)
+      assert.deepEqual(
+        pending
+          .filter((e) => e.body.session_id.startsWith('own-'))
+          .map((e) => e.body.session_id),
+        ['own-1', 'own-2'],
+        'both deliverable own reports are kept'
+      )
+      assert.equal(
+        pending.filter((e) => e.body.session_id.startsWith('foreign-')).length,
+        12,
+        'foreign-bound reports stay queued'
+      )
+    } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
