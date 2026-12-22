@@ -1794,24 +1794,15 @@ async function restart() {
   await daemon.adopt(HOME, NEW)
 }
 
-/** Every value `was` had, at any depth, stands unchanged in `now`. Fields
- *  `now` adds are allowed, unless they retire the row (see `RETIRING`). */
+/** Every value `was` had, at any depth, stands unchanged in `now`; fields
+ *  `now` adds are allowed. Whether the row is still live is the store's
+ *  call: see `stillLive`. */
 function survived(was, now) {
   return changedField(was, now) === null
 }
 
-/** Fields that can retire a row when they appear; `retires` reads the value. */
-const RETIRING = [
-  'archived',
-  'retired',
-  'valid_to',
-  'superseded_by',
-  'lifecycle_state'
-]
-
-/** The path of the first value of `was` that `now` lost or changed, or of a
- *  retiring field `now` gained; null when everything survived. Other added
- *  fields are allowed: a newer program may add its own. */
+/** The path of the first value of `was` that `now` lost or changed, or
+ *  null. Added fields are allowed: a newer program may add its own. */
 function changedField(was, now, at = '') {
   const show = (v) => JSON.stringify(v)?.slice(0, 80)
   if (Array.isArray(was)) {
@@ -1833,42 +1824,23 @@ function changedField(was, now, at = '') {
     const c = changedField(was[k], now[k], at ? `${at}.${k}` : k)
     if (c) return c
   }
-  for (const k of Object.keys(now))
-    if (!Object.hasOwn(was, k)) {
-      const r = retiring(now[k], k)
-      if (r) return `${at ? `${at}.` : ''}${r} appeared`
-    }
   return null
 }
 
 /** The path of a retiring field set anywhere in an added value, or null. */
-/** Whether field `k` with value `v` retires a row, as the store reads it:
- *  archived_flag() in src/lexical.rs, is_retired_at() in
- *  src/formal_kernel.rs, and lifecycle states other than "active". */
-function retires(k, v) {
-  const flag = (x) =>
-    x === true ||
-    (typeof x === 'number' && x !== 0) ||
-    x === 'true' ||
-    x === '1'
-  if (k === 'archived' || k === 'retired') return flag(v)
-  if (k === 'superseded_by') return v != null
-  if (k === 'valid_to') {
-    const t = typeof v === 'number' ? v * (v < 1e12 ? 1000 : 1) : Date.parse(v)
-    return v != null && !(t > Date.now())
+/** The rule and fact still come up in NeuroStrata's own search, which
+ *  leaves out retired rows, so the store itself judges that they are live. */
+async function stillLive(mcp, p) {
+  for (const [what, word, query] of [
+    ['rule', p.rule, `Keep the word ${p.rule} in mind.`],
+    ['fact', p.fact, `The linked file needs the word ${p.fact}.`]
+  ]) {
+    const text = await mcp.call('neurostrata_search_memory', {
+      namespace: p.ns,
+      query
+    })
+    need(text.includes(word), `the ${what} no longer comes up in search`)
   }
-  if (k === 'lifecycle_state') return v != null && v !== 'active'
-  return false
-}
-
-function retiring(v, at) {
-  if (retires(at.split('.').at(-1), v)) return `${at} = ${JSON.stringify(v)}`
-  if (!v || typeof v !== 'object') return null
-  for (const [k, x] of Object.entries(v)) {
-    const r = retiring(x, `${at}.${k}`)
-    if (r) return r
-  }
-  return null
 }
 
 async function kept() {
@@ -1880,6 +1852,7 @@ async function kept() {
         survived(was[what], now[what]),
         `the ${what} of ${p.ns} changed: ${changedField(was[what], now[what])}`
       )
+    await stillLive(client, p)
   }
 }
 
@@ -1927,6 +1900,7 @@ async function upgrade() {
       survived(was[what], now[what]),
       `the ${what} changed: ${changedField(was[what], now[what])}`
     )
+  await stillLive(mcp, p)
   await mcp.call(
     'neurostrata_get_memory',
     { id: p.ruleId, namespace: p.ns },
