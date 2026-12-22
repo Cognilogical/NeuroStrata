@@ -2515,15 +2515,15 @@ function dropPendingSessionEvent(projectRoot, id, now, owned) {
     });
 }
 /** The report as it is sent: its excerpt read again from the transcript,
- *  and (for entries queued before the stamp or the identity existed) its
- *  event time from when it was queued and the entry's id as its event_id. */
+ *  and (for entries queued before the stamp existed) its event time from
+ *  when it was queued. An entry an older plugin queued without an event_id
+ *  is sent without one: an id the daemon never saw would make a resent end
+ *  in a revival's second look like a new end and close the live claim. */
 function pendingBody(e) {
     const excerpt = lastAssistantExcerpt(e.transcript_path);
-    const body = {
-        ...e.body,
-        occurred_at: e.body.occurred_at || new Date(e.at).toISOString(),
-        event_id: e.body.event_id || e.id
-    };
+    const body = e.body.occurred_at
+        ? e.body
+        : { ...e.body, occurred_at: new Date(e.at).toISOString() };
     return excerpt ? { ...body, excerpt } : body;
 }
 export class NeuroStrataMCPClient {

@@ -19612,6 +19612,66 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  it('a report saved before its send already carries its event_id', async () => {
+    const d = await daemon('hang')
+    const root = folder()
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const sending = client.sendSessionEvent(report('end', 'ses-a'), root)
+      await new Promise((r) => setTimeout(r, 200))
+      const [saved] = pendingOf(root)
+      assert.equal(typeof saved.body.event_id, 'string', 'saved with its id')
+      assert.equal(saved.id, saved.body.event_id)
+      await sending
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // An older plugin queued reports without an event_id. An id the daemon
+  // never saw would make a resent end in a revival's second look like a new
+  // end, so such a report goes out without one, judged as before.
+  it('a report an older plugin queued without event_id is sent without one', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const now = Date.now()
+      writeFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        JSON.stringify({
+          pending_events: [
+            {
+              id: 'legacy-entry-1',
+              at: now - 1000,
+              body: {
+                ...report('end', 'ses-a'),
+                occurred_at: new Date(now - 1000).toISOString()
+              }
+            }
+          ]
+        })
+      )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.equal(d.reports.length, 1)
+      assert.equal(d.reports[0].kind, 'end')
+      assert.equal('event_id' in d.reports[0], false, 'no invented event_id')
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('a queued handoff keeps no transcript text in the checkout', () => {

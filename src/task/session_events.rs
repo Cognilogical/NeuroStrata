@@ -4982,27 +4982,35 @@ mod tests {
         );
     }
 
-    /// An end and the start that replaces it, both flushed 4 minutes late
-    /// (the plugin's queue keeps them just under 5), still hand over: both
-    /// keep their event times.
+    /// An end and the start that replaces it, flushed late (the plugin's
+    /// queue keeps them just under 5 minutes), still hand over: both keep
+    /// their event times, 5 s apart. Their receipt times are 70 s apart,
+    /// past the 60 s grace, so only event time lets the claim move.
     #[tokio::test]
     async fn an_end_and_start_flushed_four_minutes_late_still_hand_over() {
         let f = fixture().await;
         seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 200).await;
         let mut end = event("end", "ses-a", &f.root());
         end["occurred_at"] = json!(utc(NOW));
-        send(&f, "admin", end, NOW + 240).await;
+        send(&f, "admin", end, NOW + 220).await;
+        assert_eq!(
+            claim_of(&f.store, "t-1").await.ended.unwrap().at,
+            utc(NOW),
+            "the end is stamped when it happened"
+        );
         let mut start = event("start", "ses-c", &f.root());
         start["replaces"] = json!("ses-a");
         start["occurred_at"] = json!(utc(NOW + 5));
-        let reply = send(&f, "admin", start, NOW + 240).await;
+        let reply = send(&f, "admin", start, NOW + 290).await;
         let c = claim_of(&f.store, "t-1").await;
         assert_eq!(c.holder.session_id, "ses-c", "{reply}");
     }
 
     /// An end resent with its event_id after the claim revived is the end
-    /// already applied: within the window (timed) and past it (untimed, as
-    /// an older plugin's queue could send it), it leaves the claim live.
+    /// already applied: within the window (timed) and past it (untimed), it
+    /// leaves the claim live. A regression guard for existing behavior (the
+    /// timed check and #922's event_id replay check); the new same-second
+    /// condition is covered by an_end_in_the_revival_second_is_judged_by_its_event_id.
     #[tokio::test]
     async fn an_end_resent_with_its_event_id_spares_a_revived_claim() {
         let f = fixture().await;
