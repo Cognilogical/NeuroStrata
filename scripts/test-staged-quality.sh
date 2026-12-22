@@ -1753,6 +1753,10 @@ test_cache_falls_back_when_sha256_unavailable() {
     local node_bin
     node_bin=$(command -v node || true)
     [ -n "$node_bin" ] && ln -sf "$node_bin" "$rbin/node"
+    # Homebrew installs flock outside /usr/bin on macOS; the cache lock needs it.
+    local flock_bin
+    flock_bin=$(command -v flock || true)
+    [ -n "$flock_bin" ] && ln -sf "$flock_bin" "$rbin/flock"
 
     cat > "$rbin/cargo" <<'CARGO_EOF'
 #!/usr/bin/env bash
@@ -1799,6 +1803,7 @@ CARGO_EOF
 test_cache_path_glob_literal_not_expanded() {
     local tmpdir repo bindir outside
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     outside="$tmpdir/outside"
@@ -1851,6 +1856,7 @@ CARGO_EOF
 test_cache_post_mkdir_symlink_swap_rejected() {
     local tmpdir repo bindir outside
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     outside="$tmpdir/outside"
