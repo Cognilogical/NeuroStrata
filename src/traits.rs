@@ -687,6 +687,26 @@ pub trait VectorStore: Send + Sync + AsAny {
         Ok(Vec::new())
     }
 
+    /// Reconcile `CONTAINS` edges into one child row so only the declared
+    /// parent set remains, with both endpoints scoped to `namespace`.
+    ///
+    /// A task move rewrites the child's `contained_by`; any existing
+    /// `extractor = 'upsert'` `CONTAINS` edge from a parent not in `keep` is
+    /// deleted, and the child's stale `edge_sources` citations for those
+    /// removed parents (`CONTAINS`, `upsert`, `target_to_self`) are retired.
+    /// Scoping both endpoints keeps each parent's other edges -- including
+    /// ones declared by rows in another namespace -- untouched, and never
+    /// touches cross-namespace edges. Returns the number of edges deleted;
+    /// stores without a graph projection keep the no-op default.
+    async fn reconcile_contains_parents(
+        &self,
+        _namespace: &str,
+        _child: &str,
+        _keep: &[String],
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Reconcile the edges materialised from a previous declaration of
     /// `rel_type` against the caller's current declared target set.
     ///

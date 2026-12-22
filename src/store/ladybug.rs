@@ -27,7 +27,7 @@ use crate::traits::{
 /// shapes through this trait lets every row-consumption site compile
 /// unchanged against either version; an already-materialized row (from a
 /// collected `Vec`) passes through untouched.
-trait RowResult {
+pub(crate) trait RowResult {
     fn row_result(self) -> Result<Vec<lbug::Value>>;
 }
 
@@ -12395,6 +12395,115 @@ fn reconcile_declared_edges_on(
     Ok(stale.len())
 }
 
+/// Removes one parent -> child `CONTAINS` edge, with both endpoints scoped to
+/// `namespace`, and retires the child's `edge_sources` citation for it.
+///
+/// A task move rewrites the child's `contained_by`, and `upsert` only replaces
+/// `edge_sources` for a nonempty declaration -- so clearing a parent would
+/// leave both the edge and its provenance behind. The delete names the old
+/// parent and the child together, so the parent's other edges (and another
+/// namespace's rows) are never touched.
+fn reconcile_contains_parents_on(
+    conn: &Connection,
+    namespace: &str,
+    child: &str,
+    keep: &[String],
+) -> Result<usize> {
+    let safe_ns = escape_ladybug_string(namespace);
+    let safe_child = escape_ladybug_string(child);
+    // Find upsert-owned CONTAINS edges into this child within the same
+    // namespace; parents not in `keep` are stale after a parent move/retry.
+    let mut stale_query = format!(
+        "MATCH (a:Memory {{namespace: '{safe_ns}'}})-[r:CONTAINS]->(b:Memory {{id: '{safe_child}', namespace: '{safe_ns}'}}) \
+         WHERE r.extractor = 'upsert'"
+    );
+    if !keep.is_empty() {
+        let keep_list = keep
+            .iter()
+            .map(|t| format!("'{}'", escape_ladybug_string(t)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        stale_query.push_str(&format!(" AND NOT a.id IN [{keep_list}]"));
+    }
+    stale_query.push_str(" RETURN a.id");
+    let mut stale = Vec::new();
+    for row in conn.query(&stale_query)? {
+        let row = row.row_result()?;
+        stale.push(format!("{}", row[0]).trim_matches('"').to_string());
+    }
+    if stale.is_empty() {
+        return Ok(0);
+    }
+
+    let stale_list = stale
+        .iter()
+        .map(|t| format!("'{}'", escape_ladybug_string(t)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let endpoints = format!(
+        "(a:Memory {{namespace: '{safe_ns}'}})-[r:CONTAINS]->(b:Memory {{id: '{safe_child}', namespace: '{safe_ns}'}})"
+    );
+    let mut rows = conn.query(&format!(
+        "MATCH {endpoints} WHERE r.extractor = 'upsert' AND a.id IN [{stale_list}] RETURN count(r)"
+    ))?;
+    let removed = rows
+        .next()
+        .map(|row| row.row_result())
+        .transpose()?
+        .map(|row| format!("{}", row[0]).parse::<usize>().unwrap_or(0))
+        .unwrap_or(0);
+    if removed > 0 {
+        conn.query(&format!(
+            "MATCH {endpoints} WHERE r.extractor = 'upsert' AND a.id IN [{stale_list}] DELETE r"
+        ))?;
+    }
+
+    // The entry `upsert` writes for a `contained_by` declaration lives on the
+    // declaring (child) row: CONTAINS, upsert, target_to_self, resolved to the
+    // parent. Retire entries whose resolved target is no longer kept.
+    let meta_query = format!(
+        "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_child}' RETURN m.metadata"
+    );
+    let mut rows = conn.query(&meta_query)?;
+    if let Some(row) = rows.next().map(|r| r.row_result()).transpose()? {
+        if let lbug::Value::String(meta_str) = &row[0] {
+            if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str) {
+                let mut changed = false;
+                if let Some(sources) = meta.get_mut("edge_sources").and_then(|v| v.as_array_mut()) {
+                    let before = sources.len();
+                    let keep_set: std::collections::HashSet<&str> =
+                        keep.iter().map(String::as_str).collect();
+                    sources.retain(|source| {
+                        let owns_edge = source.get("rel_type").and_then(Value::as_str)
+                            == Some("CONTAINS")
+                            && source.get("extractor").and_then(Value::as_str) == Some("upsert")
+                            && source.get("orientation").and_then(Value::as_str)
+                                == Some("target_to_self");
+                        if !owns_edge {
+                            return true;
+                        }
+                        match source.get("resolved_target").and_then(Value::as_str) {
+                            Some(target) => keep_set.contains(target),
+                            None => true,
+                        }
+                    });
+                    changed = sources.len() != before;
+                }
+                if changed {
+                    if let Ok(new_meta) = serde_json::to_string(&meta) {
+                        let update_query = format!(
+                            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_child}' SET m.metadata = '{}'",
+                            escape_ladybug_string(&new_meta)
+                        );
+                        conn.query(&update_query)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
 impl LadybugStore {
     /// Public wrapper for internal list — used by SPARQL projection.
     pub async fn list_memories(
@@ -12486,6 +12595,48 @@ impl LadybugStore {
                 .map(|row| format!("{}", row[0]).len() as u64)
                 .unwrap_or(0))
         })
+        .await
+    }
+
+    /// Preflight stale upsert-owned CONTAINS parent ids for a child so
+    /// reconciliation can size WAL admission conservatively before the write.
+    /// Read errors propagate rather than shrinking the estimate.
+    async fn stale_contains_parent_ids_for_estimate(
+        &self,
+        namespace: &str,
+        child: &str,
+        keep: &[String],
+    ) -> Result<Vec<String>> {
+        let namespace = namespace.to_string();
+        let child = child.to_string();
+        let keep = keep.to_vec();
+        self.read_with_turn_within(
+            "estimating stale containment edges",
+            READ_TURN_BUDGET,
+            move |conn| {
+                let safe_ns = escape_ladybug_string(&namespace);
+                let safe_child = escape_ladybug_string(&child);
+                let mut q = format!(
+                    "MATCH (a:Memory {{namespace: '{safe_ns}'}})-[r:CONTAINS]->(b:Memory {{id: '{safe_child}', namespace: '{safe_ns}'}}) \
+                     WHERE r.extractor = 'upsert'"
+                );
+                if !keep.is_empty() {
+                    let keep_list = keep
+                        .iter()
+                        .map(|t| format!("'{}'", escape_ladybug_string(t)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    q.push_str(&format!(" AND NOT a.id IN [{keep_list}]"));
+                }
+                q.push_str(" RETURN a.id");
+                let mut out = Vec::new();
+                for row in conn.query(&q)? {
+                    let row = row.row_result()?;
+                    out.push(format!("{}", row[0]).trim_matches('"').to_string());
+                }
+                Ok(out)
+            },
+        )
         .await
     }
 
@@ -23719,6 +23870,37 @@ impl VectorStore for LadybugStore {
 
     async fn list_edges(&self, namespace: &str) -> Result<Vec<ProvenancedEdge>> {
         LadybugStore::list_edges(self, namespace).await
+    }
+
+    async fn reconcile_contains_parents(
+        &self,
+        namespace: &str,
+        child: &str,
+        keep: &[String],
+    ) -> Result<usize> {
+        reject_quarantine_namespace(namespace, "containment edge reconciliation")?;
+        reject_embedded_namespace(namespace, "containment edge reconciliation")?;
+        let namespace = namespace.to_string();
+        let child = child.to_string();
+        let keep = keep.to_vec();
+        // Preflight stale edges and metadata size so WAL admission is
+        // conservative for unbounded stale deletions + metadata rewrite.
+        // Read errors propagate rather than shrinking the estimate.
+        let stale_parents = self
+            .stale_contains_parent_ids_for_estimate(&namespace, &child, &keep)
+            .await?;
+        let metadata_len = self.metadata_len_for_estimate(&namespace, &child).await?;
+        let mut sized: Vec<&str> = vec![&namespace, &child];
+        sized.extend(keep.iter().map(String::as_str));
+        sized.extend(stale_parents.iter().map(String::as_str));
+        let incoming = estimate_maintenance_wal_bytes(&sized, stale_parents.len().max(1) as usize)
+            .saturating_add(metadata_len);
+        self.write_with_deadline_within_cap(
+            "reconciling containment edges",
+            Some(incoming),
+            move |conn| reconcile_contains_parents_on(conn, &namespace, &child, &keep),
+        )
+        .await
     }
 
     async fn reconcile_declared_edges(
