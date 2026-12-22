@@ -1822,6 +1822,8 @@ function migratePoolSetting(home) {
 
 async function upgrade() {
   need(oldVersion.ok, `the older release's --version: ${oldVersion.text}`)
+  // Without both versions the release order is not known.
+  need(newVersion.ok, `--version: ${newVersion.text}`)
   const home = makeHome('upgrade-home')
   let mcp = await Mcp.open(home, OLD)
   await daemon.adopt(home, OLD)
@@ -1927,7 +1929,9 @@ const oldVersion = await versionOf(OLD)
 const semver = (v) => {
   // Only the program's own line, "neurostrata-mcp x.y.z[-pre]".
   const m =
-    /^neurostrata-mcp (\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?\b/m.exec(v.text)
+    /^neurostrata-mcp (\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?\s*$/m.exec(
+      v.text
+    )
   return m && { core: m.slice(1, 4).map(BigInt), pre: m[4] }
 }
 /** Below 0 when a is older than b, by SemVer precedence. */
