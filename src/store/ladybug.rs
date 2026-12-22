@@ -28,7 +28,7 @@ use crate::traits::{
 /// shapes through this trait lets every row-consumption site compile
 /// unchanged against either version; an already-materialized row (from a
 /// collected `Vec`) passes through untouched.
-trait RowResult {
+pub(crate) trait RowResult {
     fn row_result(self) -> Result<Vec<lbug::Value>>;
 }
 
@@ -306,6 +306,47 @@ fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result
         }
     }
     exact_prefixed_bare_row(conn, namespace, id)
+}
+
+/// Rows read per store turn while a lexical search loads its hits, so a
+/// waiting writer gets in between.
+const LEXICAL_ROWS_PER_TURN: usize = 128;
+
+/// The rows stored under the ids of lexical hits, read in batches. Take them
+/// out with [`take_lexical_row`], which also finds the others.
+async fn lexical_rows<'a>(
+    store: &LadybugStore,
+    namespace: &str,
+    ids: impl Iterator<Item = &'a str>,
+) -> Result<HashMap<String, MemoryPayload>> {
+    let ids: Vec<String> = ids.map(str::to_string).collect();
+    let mut rows = HashMap::with_capacity(ids.len());
+    for turn in ids.chunks(LEXICAL_ROWS_PER_TURN) {
+        let (namespace, turn) = (namespace.to_string(), turn.to_vec());
+        rows.extend(
+            store
+                .with_conn(move |conn| {
+                    rows_by_id(conn, Some(&namespace), turn.iter().map(String::as_str))
+                })
+                .await?,
+        );
+    }
+    Ok(rows)
+}
+
+/// The row of one hit. An id no row carries is asked for alone, and only once
+/// the search needs it: `get` also finds a legacy row by the id it is known by
+/// and repairs the list of those ids.
+async fn take_lexical_row(
+    store: &LadybugStore,
+    namespace: &str,
+    rows: &mut HashMap<String, MemoryPayload>,
+    id: &str,
+) -> Result<Option<MemoryPayload>> {
+    match rows.remove(id) {
+        Some(row) => Ok(Some(row)),
+        None => Ok(store.get(namespace, id).await?.map(|(_, row)| row)),
+    }
 }
 
 /// Brings rows picked in an earlier store turn up to date: each gets its
@@ -633,7 +674,7 @@ async fn search_inner_with_prefilter(
             // Active generations for this namespace, resolved per source so a
             // row is validated against the source that owns it (not just any
             // active generation in the namespace). Read once per search.
-            let active = ActiveGenerations::read(conn, &namespace);
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
 
             // Types the caller did not ask for are excluded in the queries, so
             // they are never read and never consume the candidate budget.
@@ -685,6 +726,13 @@ async fn search_inner_with_prefilter(
                                 let id: String = format!("{}", row[0]);
                                 let payload = payload_of_row(&row);
                                 if row_filter.excludes(&payload, now) { continue; }
+                                // ns-748: exact pre-pass must honor active generation /
+                                // scoped-row filtering like the vector scan, so
+                                // superseded or staged/unpublished rows cannot become
+                                // exact results or graph-expansion seeds.
+                                if !active.reaches(&id, &namespace, &payload.memory_type, &payload.metadata) {
+                                    continue;
+                                }
                                 let metadata_val = &payload.metadata;
                                 if !domain_keys.is_empty() && !crate::domain::domain_keys(metadata_val).iter().any(|k| domain_keys.contains(k)) { continue; }
                                 let symbol = metadata_val.get("symbol").and_then(|v| v.as_str()).map(|s| s.to_lowercase());
@@ -1151,7 +1199,7 @@ async fn search_inner_with_prefilter(
             // Read again: a row retired while this turn was awaited carries a
             // later stamp than the first turn's clock.
             let now = chrono::Utc::now().timestamp();
-            let active = ActiveGenerations::read(conn, &namespace);
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
             let rejections = |row: &SearchResult, when_picked: bool| {
                 let (active, at) = if when_picked {
                     (&picked_active, picked_at)
@@ -2393,10 +2441,10 @@ pub(crate) struct StoreCaller {
 impl StoreCaller {
     /// The full tag, for the daemon log only.
     pub(crate) fn full(&self) -> String {
-        one_line(match &self.namespace {
-            Some(ns) => format!("{} ns={ns}", self.label),
-            None => self.label.clone(),
-        })
+        match &self.namespace {
+            None => one_line(self.label.clone()),
+            Some(ns) => one_line_compose(&self.label, " ns=", ns),
+        }
     }
 
     /// The tag as told to `viewer`, the caller that is waiting. A busy error
@@ -2404,15 +2452,15 @@ impl StoreCaller {
     /// it names someone else's project, not anything the waiter asked about.
     fn as_seen_by(&self, viewer: Option<&StoreCaller>) -> String {
         let viewer_ns = viewer.and_then(|v| v.namespace.as_deref());
-        one_line(match &self.namespace {
-            None => self.label.clone(),
+        match &self.namespace {
+            None => one_line(self.label.clone()),
             Some(ns)
                 if viewer_ns.is_some_and(|v| crate::context::source::same_namespace(v, ns)) =>
             {
-                format!("{} ns={ns}", self.label)
+                one_line_compose(&self.label, " ns=", ns)
             }
-            Some(_) => format!("{}, another namespace", self.label),
-        })
+            Some(_) => one_line_compose(&self.label, ", another namespace", ""),
+        }
     }
 }
 
@@ -2420,11 +2468,20 @@ impl StoreCaller {
 const MAX_TAG_CHARS: usize = 200;
 
 /// Escapes control characters, Unicode line separators, direction/format marks,
-/// invisible zero-width characters, non-ASCII whitespace, and the backslash
-/// that marks an escape, and cuts an overlong tag. The namespace is the
-/// request's raw argument, tagged before any handler validates it, so a crafted
-/// value could otherwise forge a log line or spoof field structure.
+/// invisible zero-width characters, non-ASCII whitespace, the backslash that
+/// marks an escape, and field-structure characters (ASCII space, `(`, `)`, `=`),
+/// and cuts an overlong tag. The namespace is the request's raw argument,
+/// tagged before any handler validates it, so a crafted value could otherwise
+/// forge a log line or spoof field structure. Structural characters render as
+/// `\u{..}` so the output stays unambiguous and printable ASCII is never left
+/// to look like field punctuation.
 fn one_line(tag: String) -> String {
+    one_line_compose(&tag, "", "")
+}
+
+/// Escapes user-controlled components (`left`, `right`) while keeping `frame`
+/// literal, cutting the whole composed tag at `MAX_TAG_CHARS` input chars.
+fn one_line_compose(left: &str, frame: &str, right: &str) -> String {
     let escaped = |c: char| {
         c.is_control()
             || matches!(c, '\\')
@@ -2455,19 +2512,53 @@ fn one_line(tag: String) -> String {
                     | '\u{e0000}'..='\u{e0fff}'
             )
     };
-    if !tag.contains(escaped) && tag.chars().nth(MAX_TAG_CHARS).is_none() {
-        return tag;
+    let structural = |c: char| matches!(c, ' ' | '(' | ')' | '=');
+    let needs_escape = |c: char| escaped(c) || structural(c);
+    let total = left.chars().count() + frame.chars().count() + right.chars().count();
+    let has_any = left.chars().any(needs_escape) || right.chars().any(needs_escape);
+    if !has_any && total <= MAX_TAG_CHARS {
+        let mut s = String::with_capacity(left.len() + frame.len() + right.len());
+        s.push_str(left);
+        s.push_str(frame);
+        s.push_str(right);
+        return s;
     }
-    let mut line = String::with_capacity(tag.len());
-    for (i, c) in tag.chars().enumerate() {
-        if i == MAX_TAG_CHARS {
+    let mut line = String::new();
+    let mut i = 0usize;
+    let push = |c: char, line: &mut String, i: &mut usize, esc: bool| -> bool {
+        if *i == MAX_TAG_CHARS {
             line.push_str("...");
-            break;
+            return true;
         }
-        if escaped(c) {
+        if esc && escaped(c) {
             line.extend(c.escape_default());
+        } else if esc && structural(c) {
+            match c {
+                ' ' => line.push_str("\\u{20}"),
+                '(' => line.push_str("\\u{28}"),
+                ')' => line.push_str("\\u{29}"),
+                '=' => line.push_str("\\u{3d}"),
+                _ => line.push(c),
+            }
         } else {
             line.push(c);
+        }
+        *i += 1;
+        false
+    };
+    for c in left.chars() {
+        if push(c, &mut line, &mut i, true) {
+            return line;
+        }
+    }
+    for c in frame.chars() {
+        if push(c, &mut line, &mut i, false) {
+            return line;
+        }
+    }
+    for c in right.chars() {
+        if push(c, &mut line, &mut i, true) {
+            return line;
         }
     }
     line
@@ -2577,6 +2668,11 @@ const BUSY_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5
 struct TurnSlot {
     holder: std::sync::Mutex<Option<TurnHolder>>,
     last_busy_warn: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Test-only: each released holder's operation and measured hold time.
+    /// Lets migration tests measure the actual writer-turn hold instead of
+    /// inferring it from the surrounding call's wall clock.
+    #[cfg(test)]
+    released_holds: std::sync::Mutex<Vec<(String, std::time::Duration)>>,
 }
 
 type HolderSlot = Arc<TurnSlot>;
@@ -2630,7 +2726,16 @@ impl HolderMark {
         }
         let mut slot = self.slot.holder.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|h| h.token == token) {
-            slot.take()
+            let holder = slot.take();
+            #[cfg(test)]
+            if let Some(released) = &holder {
+                self.slot
+                    .released_holds
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((released.what.to_string(), released.since.elapsed()));
+            }
+            holder
         } else {
             None
         }
@@ -8023,6 +8128,15 @@ impl LadybugStore {
                 // a race where a concurrent upsert sees recovered namespaces but
                 // a stale complete alias ledger and caches a missing alias.
                 //
+                // Owner decision F0583 keeps this one-turn shape as an
+                // accepted trade: the longest continuous writer-turn hold
+                // covers both legs when both are heavy. Splitting the legs
+                // would require ledger invalidation to preserve the same
+                // no-stale-observation guarantee, so both legs stay in one
+                // turn; the held-turn watcher warns on long holds, and
+                // `one_turn_migration_holds_writer_turn_for_both_heavy_legs`
+                // measures the combined hold.
+                //
                 // No explicit BEGIN/COMMIT spans this work: both legs may run
                 // DDL (ALTER TABLE / CREATE NODE TABLE), which the engine does
                 // not roll back as one transaction, and a 600 s transaction
@@ -9131,9 +9245,10 @@ impl LadybugStore {
         let dirty = Arc::clone(&self.dirty);
 
         // Split queue wait from execution. The queue wait uses a short,
-        // independent bound so a writer queued behind a stuck holder reports
-        // store-busy promptly instead of consuming the full migration budget
-        // (600s). The execution phase gets a FRESH deadline after turn
+        // independent bound for EVERY admitted write (owner decision F0568):
+        // a writer queued behind a stuck holder reports store-busy promptly
+        // instead of consuming its full execution budget (30s default, 600s
+        // migration). The execution phase gets a FRESH deadline after turn
         // acquisition so queue wait does not consume execution budget.
         // The turn guard stays alive across both phases; no statement is
         // started before the turn is acquired.
@@ -10755,8 +10870,9 @@ fn clear_abandoned_staging(conn: &Connection, namespace: &str, now: i64) -> Resu
 /// just any active generation in the namespace.
 ///
 /// A failed read warns and counts as no pointers: a partial set would let
-/// generation filters hide current rows or expose superseded ones. A caller
-/// that keeps the answer uses [`checked_generations_by_source_of`].
+/// generation filters hide current rows or expose superseded ones. Production
+/// readers use [`checked_generations_by_source_of`] instead.
+#[cfg(test)]
 pub(crate) fn active_generations_by_source_of(
     conn: &Connection,
     namespace: &str,
@@ -10774,7 +10890,7 @@ type GenerationsBySource = (
 );
 
 /// [`active_generations_by_source_of`], with a failed read reported as such.
-fn checked_generations_by_source_of(
+pub(crate) fn checked_generations_by_source_of(
     conn: &Connection,
     namespace: &str,
 ) -> Result<GenerationsBySource> {
@@ -10895,6 +11011,7 @@ pub(crate) struct ActiveGenerations {
 }
 
 impl ActiveGenerations {
+    #[cfg(test)]
     pub(crate) fn read(conn: &Connection, namespace: &str) -> Self {
         Self::of(active_generations_by_source_of(conn, namespace))
     }
@@ -11260,6 +11377,30 @@ fn all_active_generations(conn: &Connection) -> std::collections::HashSet<(Strin
     pairs
 }
 
+/// Namespace prefix of a qualified id (`ns::path` / `ns::G::path`).
+fn known_id_namespace(id: &str) -> &str {
+    id.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
+        .map(|(namespace, _)| namespace)
+        .unwrap_or(id)
+}
+
+/// Deterministic candidate for several ids sharing one (namespace, path):
+/// prefer a generation-scoped id, then the lowest generation, then the
+/// lexicographically smallest id. Row-return order never decides the target.
+fn known_path_candidate<'a>(current: &'a str, candidate: &'a str) -> &'a str {
+    fn rank(id: &str) -> (u8, u64, &str) {
+        match crate::parser::ingest::split_scoped_id(id) {
+            Some((_, generation, _)) => (0, generation, id),
+            None => (1, u64::MAX, id),
+        }
+    }
+    if rank(candidate) < rank(current) {
+        candidate
+    } else {
+        current
+    }
+}
+
 /// The ids a namespace actually holds, indexed so a declaration can be resolved
 /// without scanning them.
 ///
@@ -11280,34 +11421,55 @@ pub struct KnownIds<'a> {
     /// `src/lib.rs` finds `NeuroStrata::src/lib.rs` without scanning. A path
     /// held by more than one namespace is recorded as ambiguous and resolves to
     /// neither: a GOVERNS edge into another project's file is worse than none.
+    /// A path held by several generations of one namespace keeps the
+    /// deterministic lowest-generation candidate (F0181) so a plain target is
+    /// classified as Declared rather than Orphaned.
     by_path: std::collections::HashMap<&'a str, Option<&'a str>>,
     /// Qualified ids indexed by (namespace, logical path), so `ns::path` (a
     /// rule target stored without a generation) resolves only to a node of
-    /// that namespace. A path held by two nodes of one namespace (two
-    /// generations) is ambiguous and resolves to neither.
+    /// that namespace. Several generations of one namespace keep the
+    /// deterministic lowest-generation candidate (F0181); a namespace never
+    /// resolves to another namespace's path.
     by_ns_path: std::collections::HashMap<(&'a str, &'a str), Option<&'a str>>,
-    /// The generation scope the caller asked for. One enum, so "active" and
-    /// "pinned" can never disagree: the shapes are mutually exclusive by
-    /// construction rather than by a debug assertion.
-    pinned_generations: GenerationPin<'a>,
+    /// The generation scope the caller asked for. One scope enum built through
+    /// [`KnownIds::for_scope`], so consumers share construction while stating
+    /// their policy explicitly instead of ad-hoc filtering.
+    generation_scope: GenerationScope<'a>,
     /// The mention candidate map, derived once on first use. Rebuilding it
     /// per memory was O(memories x ids) on the edge-replay pass.
     candidates_cache: std::sync::OnceLock<std::collections::HashMap<String, String>>,
 }
 
 /// How [`KnownIds`] scopes generation numbers.
+///
+/// Generation numbers are per source (#746 F0160), so the two consumers
+/// deliberately use different scopes:
+///
+/// - Relink uses [`GenerationScope::SourceActive`] over one source's rows: a
+///   declaration relinked for a source must attach only to that source's
+///   published generation, never to another source's row at another generation.
+/// - Doctor/AC4 classification uses [`GenerationScope::NamespacePinned`] over
+///   the namespace's live generation set: it classifies targets across every
+///   source in the namespace, and pins still-live generations so a declaration
+///   is not rebound onto another source's newer row.
+///
+/// Both scopes are built through [`KnownIds::for_scope`], the single shared
+/// construction point; callers choose the scope that matches their ownership
+/// boundary.
 #[derive(Clone, Copy)]
-enum GenerationPin<'a> {
+pub enum GenerationScope<'a> {
     /// No filter: tests and callers that already narrowed their ids.
     Unpinned,
-    /// Only this published generation is reachable; unscoped ids are not.
-    Active(u64),
-    /// Only generations in the set are reachable. `settled` says the set is
-    /// the complete truth: an empty settled set filters every
-    /// generation-scoped id, while an empty unsettled set keeps the legacy
-    /// no-filter behavior (the caller had no pin to give).
-    Pinned {
-        generations: &'a std::collections::HashSet<u64>,
+    /// Only one source's active published generation is reachable; unscoped
+    /// ids and rows from other sources or generations are not. Callers pass
+    /// the ids already filtered to that source (see relink).
+    SourceActive(u64),
+    /// Only generations in the namespace-wide live set are reachable.
+    /// `settled` says the set is the complete truth: an empty settled set
+    /// filters every generation-scoped id, while an empty unsettled set keeps
+    /// the legacy no-filter behavior (the caller had no pin to give).
+    NamespacePinned {
+        active_generations: &'a std::collections::HashSet<u64>,
         settled: bool,
     },
 }
@@ -11325,15 +11487,17 @@ impl<'a> KnownIds<'a> {
     /// generation-scoped id is reachable by its logical path. No generation
     /// filter: used by tests and by callers that have already narrowed the set.
     pub fn new(ids: impl IntoIterator<Item = &'a str>) -> Self {
-        Self::build(ids, GenerationPin::Unpinned)
+        Self::for_scope(ids, GenerationScope::Unpinned)
     }
 
-    /// Index only the active generation's nodes. A generation-scoped id whose
-    /// generation is not `active_gen` is left out, and so is any id that is not
+    /// Index only one source's active generation nodes. Callers must pass the
+    /// rows scoped to that source; a generation-scoped id whose generation is
+    /// not `active_gen` is left out, and so is any id that is not
     /// generation-scoped at all (a rule/task UUID, or a pre-generation
-    /// qualified id) -- only the published generation is reachable.
+    /// qualified id) -- only that source's published generation is reachable.
+    /// This is relink's `GenerationScope::SourceActive` policy (#746 F0160).
     pub fn active(ids: impl IntoIterator<Item = &'a str>, active_gen: u64) -> Self {
-        Self::build(ids, GenerationPin::Active(active_gen))
+        Self::for_scope(ids, GenerationScope::SourceActive(active_gen))
     }
 
     /// Index every id except a generation-scoped id whose generation is not in
@@ -11344,7 +11508,8 @@ impl<'a> KnownIds<'a> {
     /// unreachable through edge resolution, so they must not count as live
     /// targets. Pinning also keeps `resolve` from rebinding a declaration that
     /// is *not* superseded onto another source's newer row: generation numbers
-    /// are per source, so a higher number alone proves nothing (#632).
+    /// are per source, so a higher number alone proves nothing (#632). This is
+    /// classification's `GenerationScope::NamespacePinned` policy (#746 F0160).
     ///
     /// Non-scoped ids (rules, tasks, UUIDs, legacy qualified ids) are indexed
     /// exactly as [`KnownIds::new`] indexes them. This is the settled form, so
@@ -11356,16 +11521,24 @@ impl<'a> KnownIds<'a> {
         ids: impl IntoIterator<Item = &'a str>,
         active_generations: &'a std::collections::HashSet<u64>,
     ) -> Self {
-        Self::build(
+        Self::for_scope(
             ids,
-            GenerationPin::Pinned {
-                generations: active_generations,
+            GenerationScope::NamespacePinned {
+                active_generations,
                 settled: true,
             },
         )
     }
 
-    fn build(ids: impl IntoIterator<Item = &'a str>, pin: GenerationPin<'a>) -> Self {
+    /// Shared construction point for every [`KnownIds`] scope. Relink passes
+    /// [`GenerationScope::SourceActive`] and classification passes
+    /// [`GenerationScope::NamespacePinned`]; see [`GenerationScope`] for why
+    /// their policies deliberately differ.
+    pub fn for_scope(ids: impl IntoIterator<Item = &'a str>, scope: GenerationScope<'a>) -> Self {
+        Self::build(ids, scope)
+    }
+
+    fn build(ids: impl IntoIterator<Item = &'a str>, scope: GenerationScope<'a>) -> Self {
         let mut id_set: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
         let mut by_path: std::collections::HashMap<&'a str, Option<&'a str>> =
             std::collections::HashMap::new();
@@ -11373,18 +11546,20 @@ impl<'a> KnownIds<'a> {
             std::collections::HashMap::new();
 
         for id in ids.into_iter().filter(|id| !id.is_empty()) {
-            match pin {
-                GenerationPin::Active(active) => match crate::parser::ingest::split_scoped_id(id) {
-                    Some((_, gen, _)) => {
-                        if gen != active {
-                            continue; // a stale generation is not reachable
+            match scope {
+                GenerationScope::SourceActive(active) => {
+                    match crate::parser::ingest::split_scoped_id(id) {
+                        Some((_, gen, _)) => {
+                            if gen != active {
+                                continue; // a stale generation is not reachable
+                            }
                         }
+                        // Not generation-scoped: not part of any active generation.
+                        None => continue,
                     }
-                    // Not generation-scoped: not part of any active generation.
-                    None => continue,
-                },
-                GenerationPin::Pinned {
-                    generations,
+                }
+                GenerationScope::NamespacePinned {
+                    active_generations: generations,
                     settled,
                 } => {
                     if settled || !generations.is_empty() {
@@ -11395,7 +11570,7 @@ impl<'a> KnownIds<'a> {
                         }
                     }
                 }
-                GenerationPin::Unpinned => {}
+                GenerationScope::Unpinned => {}
             }
 
             id_set.insert(id);
@@ -11407,17 +11582,44 @@ impl<'a> KnownIds<'a> {
                     id.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
                 {
                     if !path.is_empty() {
-                        by_ns_path
-                            .entry((namespace, path))
-                            .and_modify(|slot| *slot = None)
-                            .or_insert(Some(id));
+                        match by_ns_path.entry((namespace, path)) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(Some(id));
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                // F0181: several generations of one namespace keep
+                                // a deterministic candidate (lowest generation,
+                                // then smallest id) instead of collapsing to None
+                                // (which misclassifies as Orphaned) or depending on
+                                // row-return order.
+                                if let Some(existing) = *slot.get() {
+                                    slot.insert(Some(known_path_candidate(existing, id)));
+                                }
+                            }
+                        }
                     }
                 }
                 if !path.is_empty() {
-                    by_path
-                        .entry(path)
-                        .and_modify(|slot| *slot = None)
-                        .or_insert(Some(id));
+                    match by_path.entry(path) {
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(Some(id));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut slot) => {
+                            if let Some(existing) = *slot.get() {
+                                if known_id_namespace(existing) == known_id_namespace(id) {
+                                    // F0181: same-namespace generations keep a
+                                    // deterministic candidate; row order from the
+                                    // store never decides the worktree.
+                                    slot.insert(Some(known_path_candidate(existing, id)));
+                                } else {
+                                    // A path held by two namespaces stays
+                                    // ambiguous: a GOVERNS edge into another
+                                    // project's file is worse than none.
+                                    slot.insert(None);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -11426,7 +11628,7 @@ impl<'a> KnownIds<'a> {
             ids: id_set,
             by_path,
             by_ns_path,
-            pinned_generations: pin,
+            generation_scope: scope,
             candidates_cache: std::sync::OnceLock::new(),
         }
     }
@@ -11493,11 +11695,14 @@ impl<'a> KnownIds<'a> {
                             // source, so a higher one may belong to another
                             // source entirely. Rebinding would point this
                             // source's edge at that source's row (#632).
-                            let declaration_is_pinned = match self.pinned_generations {
-                                GenerationPin::Pinned { generations, .. } => {
-                                    generations.contains(&declared_gen)
+                            let declaration_is_pinned = match self.generation_scope {
+                                GenerationScope::NamespacePinned {
+                                    active_generations: generations,
+                                    ..
+                                } => generations.contains(&declared_gen),
+                                GenerationScope::SourceActive(_) | GenerationScope::Unpinned => {
+                                    false
                                 }
-                                _ => false,
                             };
                             if declaration_is_pinned {
                                 return None;
@@ -11601,12 +11806,36 @@ pub fn has_exact_edge_targets(metadata: &serde_json::Value) -> bool {
     exact && vault
 }
 
-/// The only in-tree writer trusted to mint vault provenance at the store
-/// boundary. Vault-sync stamps this agent name on every payload it writes
-/// (`vault_ld::vault_sync`); the external handlers strip the stamps before
-/// `upsert`, so a caller who merely names this agent still cannot mint a
-/// vault row through a handler.
+/// F0549: legacy exact-only vault row shape (exact_edge_targets=true but no
+/// verified vault_source provenance). Explicitly defined so sync/normalize legs
+/// do not confuse it with trusted vault-provenance exact rows.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn is_legacy_exact_only_vault_row(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("exact_edge_targets")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && metadata
+            .get("vault_source")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+}
+
+/// Agent name label used by the VaultLD importer path (informational, NOT trust).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const VAULT_IMPORTER_AGENT: &str = "NeuroStrata-VaultLD";
+/// Internal-only capability marker proving a write came from the trusted vault
+/// importer path. Public entry points strip it; only internal vault-sync code
+/// may set it. Store trust is based on this marker, not the spoofable
+/// `agent_name` string (F0547/F0548/F0556).
+pub(crate) const TRUSTED_VAULT_IMPORT_MARKER: &str = "_ns_trusted_vault_import";
+
+fn is_trusted_vault_import(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get(TRUSTED_VAULT_IMPORT_MARKER)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
 
 /// Whether metadata claims trusted vault provenance (either stamp).
 fn metadata_claims_vault_provenance(metadata: &serde_json::Value) -> bool {
@@ -11620,27 +11849,22 @@ fn metadata_claims_vault_provenance(metadata: &serde_json::Value) -> bool {
             == Some(true)
 }
 
-/// Strip both vault provenance stamps from metadata in place.
+/// Strip caller-controlled vault provenance/capability markers in place.
+///
+/// F0555 write-path census (metadata-writing entry points that accept caller
+/// payload metadata): `upsert()` honors only the trusted importer marker inside
+/// the write transaction (F0553); `commit_action_batch()` unconditionally strips
+/// all vault provenance and the marker because no kinetic action batch is a
+/// trusted vault importer path; `write_machine_record()` (append/put) enforces
+/// it before its write turn. `increment_metadata_counter()` mutates a single
+/// counter key and does not accept caller vault provenance stamps.
+/// Relocate/migration rewrites preserve existing row metadata rather than
+/// minting new caller-supplied vault stamps.
 fn strip_vault_provenance(metadata: &mut serde_json::Value) {
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("exact_edge_targets");
         obj.remove("vault_source");
-    }
-}
-
-/// Whether the row the store already holds for `id` is a vault row. Used to
-/// preserve provenance on updates to an existing vault row while refusing
-/// to mint it on a fresh row.
-async fn existing_row_is_vault(store: &LadybugStore, namespace: &str, id: &str) -> bool {
-    match store.get_row(namespace, id, false).await {
-        Ok(Some((_, payload))) => {
-            payload
-                .metadata
-                .get("vault_source")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        }
-        _ => false,
+        obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
     }
 }
 
@@ -12188,6 +12412,115 @@ fn reconcile_declared_edges_on(
     Ok(stale.len())
 }
 
+/// Removes one parent -> child `CONTAINS` edge, with both endpoints scoped to
+/// `namespace`, and retires the child's `edge_sources` citation for it.
+///
+/// A task move rewrites the child's `contained_by`, and `upsert` only replaces
+/// `edge_sources` for a nonempty declaration -- so clearing a parent would
+/// leave both the edge and its provenance behind. The delete names the old
+/// parent and the child together, so the parent's other edges (and another
+/// namespace's rows) are never touched.
+fn reconcile_contains_parents_on(
+    conn: &Connection,
+    namespace: &str,
+    child: &str,
+    keep: &[String],
+) -> Result<usize> {
+    let safe_ns = escape_ladybug_string(namespace);
+    let safe_child = escape_ladybug_string(child);
+    // Find upsert-owned CONTAINS edges into this child within the same
+    // namespace; parents not in `keep` are stale after a parent move/retry.
+    let mut stale_query = format!(
+        "MATCH (a:Memory {{namespace: '{safe_ns}'}})-[r:CONTAINS]->(b:Memory {{id: '{safe_child}', namespace: '{safe_ns}'}}) \
+         WHERE r.extractor = 'upsert'"
+    );
+    if !keep.is_empty() {
+        let keep_list = keep
+            .iter()
+            .map(|t| format!("'{}'", escape_ladybug_string(t)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        stale_query.push_str(&format!(" AND NOT a.id IN [{keep_list}]"));
+    }
+    stale_query.push_str(" RETURN a.id");
+    let mut stale = Vec::new();
+    for row in conn.query(&stale_query)? {
+        let row = row.row_result()?;
+        stale.push(format!("{}", row[0]).trim_matches('"').to_string());
+    }
+    if stale.is_empty() {
+        return Ok(0);
+    }
+
+    let stale_list = stale
+        .iter()
+        .map(|t| format!("'{}'", escape_ladybug_string(t)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let endpoints = format!(
+        "(a:Memory {{namespace: '{safe_ns}'}})-[r:CONTAINS]->(b:Memory {{id: '{safe_child}', namespace: '{safe_ns}'}})"
+    );
+    let mut rows = conn.query(&format!(
+        "MATCH {endpoints} WHERE r.extractor = 'upsert' AND a.id IN [{stale_list}] RETURN count(r)"
+    ))?;
+    let removed = rows
+        .next()
+        .map(|row| row.row_result())
+        .transpose()?
+        .map(|row| format!("{}", row[0]).parse::<usize>().unwrap_or(0))
+        .unwrap_or(0);
+    if removed > 0 {
+        conn.query(&format!(
+            "MATCH {endpoints} WHERE r.extractor = 'upsert' AND a.id IN [{stale_list}] DELETE r"
+        ))?;
+    }
+
+    // The entry `upsert` writes for a `contained_by` declaration lives on the
+    // declaring (child) row: CONTAINS, upsert, target_to_self, resolved to the
+    // parent. Retire entries whose resolved target is no longer kept.
+    let meta_query = format!(
+        "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_child}' RETURN m.metadata"
+    );
+    let mut rows = conn.query(&meta_query)?;
+    if let Some(row) = rows.next().map(|r| r.row_result()).transpose()? {
+        if let lbug::Value::String(meta_str) = &row[0] {
+            if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str) {
+                let mut changed = false;
+                if let Some(sources) = meta.get_mut("edge_sources").and_then(|v| v.as_array_mut()) {
+                    let before = sources.len();
+                    let keep_set: std::collections::HashSet<&str> =
+                        keep.iter().map(String::as_str).collect();
+                    sources.retain(|source| {
+                        let owns_edge = source.get("rel_type").and_then(Value::as_str)
+                            == Some("CONTAINS")
+                            && source.get("extractor").and_then(Value::as_str) == Some("upsert")
+                            && source.get("orientation").and_then(Value::as_str)
+                                == Some("target_to_self");
+                        if !owns_edge {
+                            return true;
+                        }
+                        match source.get("resolved_target").and_then(Value::as_str) {
+                            Some(target) => keep_set.contains(target),
+                            None => true,
+                        }
+                    });
+                    changed = sources.len() != before;
+                }
+                if changed {
+                    if let Ok(new_meta) = serde_json::to_string(&meta) {
+                        let update_query = format!(
+                            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_child}' SET m.metadata = '{}'",
+                            escape_ladybug_string(&new_meta)
+                        );
+                        conn.query(&update_query)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
 impl LadybugStore {
     /// Public wrapper for internal list — used by SPARQL projection.
     pub async fn list_memories(
@@ -12279,6 +12612,48 @@ impl LadybugStore {
                 .map(|row| format!("{}", row[0]).len() as u64)
                 .unwrap_or(0))
         })
+        .await
+    }
+
+    /// Preflight stale upsert-owned CONTAINS parent ids for a child so
+    /// reconciliation can size WAL admission conservatively before the write.
+    /// Read errors propagate rather than shrinking the estimate.
+    async fn stale_contains_parent_ids_for_estimate(
+        &self,
+        namespace: &str,
+        child: &str,
+        keep: &[String],
+    ) -> Result<Vec<String>> {
+        let namespace = namespace.to_string();
+        let child = child.to_string();
+        let keep = keep.to_vec();
+        self.read_with_turn_within(
+            "estimating stale containment edges",
+            READ_TURN_BUDGET,
+            move |conn| {
+                let safe_ns = escape_ladybug_string(&namespace);
+                let safe_child = escape_ladybug_string(&child);
+                let mut q = format!(
+                    "MATCH (a:Memory {{namespace: '{safe_ns}'}})-[r:CONTAINS]->(b:Memory {{id: '{safe_child}', namespace: '{safe_ns}'}}) \
+                     WHERE r.extractor = 'upsert'"
+                );
+                if !keep.is_empty() {
+                    let keep_list = keep
+                        .iter()
+                        .map(|t| format!("'{}'", escape_ladybug_string(t)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    q.push_str(&format!(" AND NOT a.id IN [{keep_list}]"));
+                }
+                q.push_str(" RETURN a.id");
+                let mut out = Vec::new();
+                for row in conn.query(&q)? {
+                    let row = row.row_result()?;
+                    out.push(format!("{}", row[0]).trim_matches('"').to_string());
+                }
+                Ok(out)
+            },
+        )
         .await
     }
 
@@ -12846,7 +13221,7 @@ impl LadybugStore {
             // row is validated against the source that owns it (not just any
             // active generation in the namespace). Read once per search.
             let (by_source, active_set, max_code_gen) =
-                active_generations_by_source_of(conn, &namespace);
+                checked_generations_by_source_of(conn, &namespace)?;
 
             let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
 
@@ -13756,9 +14131,12 @@ impl LadybugStore {
                         location_lines,
                         metadata,
                     };
-                    let active = snapshots
-                        .entry(ns.clone())
-                        .or_insert_with(|| ActiveGenerations::read(conn, &ns));
+                    let active = match snapshots.entry(ns.clone()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(ActiveGenerations::read_checked(conn, &ns)?)
+                        }
+                    };
                     let source = row_source_key(&payload.metadata);
                     if !active.reaches_source(&id, &ns, &payload.memory_type, source) {
                         continue;
@@ -13837,15 +14215,15 @@ impl LadybugStore {
         active: &ActiveGenerations,
         options: &LexicalHydrationOptions<'_>,
     ) -> Result<Vec<crate::traits::SearchResult>> {
+        // Defense in depth: the index query already scopes to `namespace`,
+        // but a hit whose stored namespace drifted (stale cross-namespace
+        // row) must not surface outside its own namespace.
+        let hits = hits.iter().filter(|hit| hit.namespace == namespace);
+        let mut rows =
+            lexical_rows(self, namespace, hits.clone().map(|hit| hit.id.as_str())).await?;
         let mut candidates = Vec::new();
         for hit in hits {
-            // Defense in depth: the index query already scopes to `namespace`,
-            // but a hit whose stored namespace drifted (stale cross-namespace
-            // row) must not surface outside its own namespace.
-            if hit.namespace != namespace {
-                continue;
-            }
-            let Some((_, payload)) = self.get(namespace, &hit.id).await? else {
+            let Some(payload) = take_lexical_row(self, namespace, &mut rows, &hit.id).await? else {
                 continue;
             };
             // #149 C2.4: a superseded or still-staged row must not surface
@@ -14014,12 +14392,18 @@ impl LadybugStore {
         // snapshot for the query clause (no stale row consumes a slot) and
         // for hydration (per-source re-check).
         let ns_owned = namespace.to_string();
+        // ns-748: fail closed on read errors. A swallowed read error used to
+        // look like "no pointers" and skipped generation filtering, admitting
+        // staged/superseded docs.
         let active = self
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &ns_owned)))
+            .with_conn(move |conn| ActiveGenerations::read_checked(conn, &ns_owned))
             .await?;
-        // With no pointer rows, the predicate keeps every scoped row, so the
-        // query filter must be skipped too: passing an empty set would admit
-        // only generation 0 and make those rows unsearchable.
+        // ns-748: match shared reachability. With no pointer rows at all
+        // (`is_empty`), nothing is superseded and `reaches` keeps scoped rows,
+        // so pass None to keep them searchable. Once pointer rows exist, apply
+        // the generation clause so staged/superseded scoped docs are excluded
+        // before TopDocs even when the active set is empty (scoped gen>0 rows
+        // drop, unscoped gen0 rows stay).
         let active_set = if active.is_empty() {
             None
         } else {
@@ -14139,7 +14523,7 @@ impl LadybugStore {
         // ACL revoke cannot survive into the response.
         let recheck_ns = namespace.to_string();
         let current = self
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
             .await?;
         let before_revalidation = results.len();
         let results = revalidate_lexical_results(
@@ -19697,15 +20081,24 @@ async fn hydrate_lexical_hits(
     let mut accepted = Vec::new();
     let mut domain_vetoed = std::collections::HashSet::new();
     let mut examined = 0usize;
-    for hit in hits {
+    let mut rows = HashMap::new();
+    for (position, hit) in hits.iter().enumerate() {
         if accepted.len() >= remaining {
             break;
+        }
+        if position % LEXICAL_ROWS_PER_TURN == 0 {
+            let turn = &hits[position..hits.len().min(position + LEXICAL_ROWS_PER_TURN)];
+            let unread = turn
+                .iter()
+                .map(|hit| hit.id.as_str())
+                .filter(|id| !skip.contains(*id) && !seen.contains(*id));
+            rows = lexical_rows(store, namespace, unread).await?;
         }
         examined += 1;
         if skip.contains(&hit.id) || !seen.insert(hit.id.clone()) {
             continue;
         }
-        let Some((_, payload)) = store.get(namespace, &hit.id).await? else {
+        let Some(payload) = take_lexical_row(store, namespace, &mut rows, &hit.id).await? else {
             continue;
         };
         if !active.reaches_source(
@@ -19723,11 +20116,11 @@ async fn hydrate_lexical_hits(
             continue;
         }
         if check_domain && !crate::fts::domain_matches(&derived, &options.domains) {
-            domain_vetoed.insert(hit.id);
+            domain_vetoed.insert(hit.id.clone());
             continue;
         }
         accepted.push(crate::traits::SearchResult {
-            id: hit.id,
+            id: hit.id.clone(),
             score: hit.score,
             payload,
             evidence: Some(vec![crate::traits::SearchEvidence {
@@ -19795,7 +20188,7 @@ pub(crate) async fn revalidate_lexical_snapshot_page(
 ) -> Result<Vec<crate::traits::SearchResult>> {
     let recheck_ns = namespace.to_string();
     let active = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+        .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
         .await?;
     let expanded = expanded_lexical_domains(store, namespace, domains).await;
     revalidate_lexical_results(
@@ -19847,12 +20240,10 @@ async fn revalidate_lexical_results(
         domains,
         check_domain,
     } = request;
-    // Fresh at the seam: a row that expires while hydration is in flight must
-    // not be admitted against a timestamp captured before that work.
-    let now = chrono::Utc::now().timestamp();
+    let mut rows = lexical_rows(store, namespace, results.iter().map(|r| r.id.as_str())).await?;
     let mut kept = Vec::with_capacity(results.len());
     for mut result in results {
-        let Some((_, payload)) = store.get(namespace, &result.id).await? else {
+        let Some(payload) = take_lexical_row(store, namespace, &mut rows, &result.id).await? else {
             continue;
         };
         if !active.reaches_source(
@@ -19877,7 +20268,9 @@ async fn revalidate_lexical_results(
         if is_registry_row(&payload.metadata) || is_mesh_conflicting(&payload.metadata) {
             continue;
         }
-        if is_retired_at(&payload.metadata, now) {
+        // Fresh here: a row that expires while others are read must not be
+        // admitted against a timestamp captured before that work.
+        if is_retired_at(&payload.metadata, chrono::Utc::now().timestamp()) {
             continue;
         }
         // The refreshed payload is authoritative: a row that changed domain
@@ -19935,7 +20328,7 @@ pub(crate) async fn search_lexical_paged(
     let cap_restricted = requested_limit > limit;
     let ns_owned = namespace.to_string();
     let mut active = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &ns_owned)))
+        .with_conn(move |conn| ActiveGenerations::read_checked(conn, &ns_owned))
         .await?;
     let expanded = expanded_lexical_domains(store, namespace, domains).await;
     let now = chrono::Utc::now().timestamp();
@@ -20010,7 +20403,7 @@ pub(crate) async fn search_lexical_paged(
         // flipped an active generation in the meantime.
         let recheck_ns = namespace.to_string();
         let current = store
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
             .await?;
         let removed = retain_reachable_lexical_results(&mut results, &current, namespace);
         active = current;
@@ -20077,7 +20470,7 @@ pub(crate) async fn search_lexical_paged(
         examined = offset.saturating_add(fallback_examined);
         let recheck_ns = namespace.to_string();
         let current = store
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
             .await?;
         retain_reachable_lexical_results(&mut fallback_results, &current, namespace);
         results = fallback_results;
@@ -20090,7 +20483,7 @@ pub(crate) async fn search_lexical_paged(
 
     let recheck_ns = namespace.to_string();
     let current = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+        .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
         .await?;
     let before_revalidation = results.len();
     let results = revalidate_lexical_results(
@@ -20351,7 +20744,7 @@ impl LadybugStore {
         namespace: &str,
         id: &str,
         vector: Vec<f32>,
-        payload: MemoryPayload,
+        mut payload: MemoryPayload,
         replace: bool,
     ) -> Result<()> {
         crate::domain::validate_id_for_namespace(id, namespace)?;
@@ -20394,6 +20787,19 @@ impl LadybugStore {
         }
         self.guard_first_write()?;
         self.check_data_bearing_identity()?;
+
+        // F0547/F0548/F0555: strip spoofed vault provenance/capability markers.
+        // Trust only the internal vault import marker (not spoofable agent_name,
+        // not mutable existing-row vault_source metadata).
+        if is_trusted_vault_import(&payload.metadata) {
+            if let Some(obj) = payload.metadata.as_object_mut() {
+                obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+            }
+        } else if metadata_claims_vault_provenance(&payload.metadata) {
+            strip_vault_provenance(&mut payload.metadata);
+        } else if let Some(obj) = payload.metadata.as_object_mut() {
+            obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+        }
 
         // An empty vector means what an all-zero one means: no embedder
         // produced it, so the record carries metadata only. Normalizing it to
@@ -21193,20 +21599,13 @@ impl VectorStore for LadybugStore {
         namespace: &str,
         id: &str,
         vector: Vec<f32>,
-        mut payload: MemoryPayload,
+        payload: MemoryPayload,
     ) -> Result<crate::traits::UpsertReport> {
-        // Store-boundary vault provenance: caller-supplied `vault_source` /
-        // `exact_edge_targets` are stripped here so no handler that forgot
-        // can mint a vault-owned row. The trusted vault importer (stamped
-        // agent) and updates to a row that is already vault-owned keep
-        // their stamps; every external handler strips before this point,
-        // so naming the importer agent through a handler gains nothing.
-        if metadata_claims_vault_provenance(&payload.metadata)
-            && payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
-            && !existing_row_is_vault(self, namespace, id).await
-        {
-            strip_vault_provenance(&mut payload.metadata);
-        }
+        // Store-boundary vault provenance is enforced inside the write
+        // transaction (F0553): caller-supplied stamps are stripped there
+        // unless the trusted vault importer wrote them or the existing row is
+        // already vault-owned, so the check and mutation share one write turn.
+        //
         // A zero vector carries metadata only: it is not embedder output and
         // must not record a producer identity (#409 re-review). An empty vector
         // means the same thing as an all-zero one -- no embedder produced it --
@@ -21688,7 +22087,22 @@ impl VectorStore for LadybugStore {
         validate_managed_payload(&namespace, &id, &payload)?;
         // Catalog handle for the managed-projection sync inside the row tx.
         let catalog_context = self.ontobug_catalog_on_conn();
+        let payload_for_write = payload;
         let outcome = self.write_with_deadline_within_cap("writing a memory", Some(incoming_bytes), move |conn| {
+            let mut payload = payload_for_write.clone();
+            // F0547/F0548/F0553: vault provenance decision inside the write
+            // transaction so a concurrent write cannot race the check. Trust
+            // only internal import marker (not spoofable agent_name, not
+            // mutable existing-row vault_source metadata).
+            if is_trusted_vault_import(&payload.metadata) {
+                if let Some(obj) = payload.metadata.as_object_mut() {
+                    obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+                }
+            } else if metadata_claims_vault_provenance(&payload.metadata) {
+                strip_vault_provenance(&mut payload.metadata);
+            } else if let Some(obj) = payload.metadata.as_object_mut() {
+                obj.remove(TRUSTED_VAULT_IMPORT_MARKER);
+            }
             // `#8`/`#15`: an unverified recovery open must fail closed before
             // touching `Memory` when a qualified write would depend on migration
             // state it cannot verify — an interrupted alias ledger, or a legacy
@@ -22692,6 +23106,10 @@ impl VectorStore for LadybugStore {
             let safe_ns = escape_ladybug_string(&namespace);
             let vec_str = cypher_float_array(&vector);
             let now = chrono::Utc::now().timestamp();
+            // ns-748: dedup candidates must honor active-generation/scoped-row
+            // filtering so superseded or staged/unpublished rows cannot block
+            // writes or be linked as existing memories.
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
 
             const FETCH_MULTIPLIER: usize = 10;
             let fetch_limit = limit.max(1) * FETCH_MULTIPLIER;
@@ -22767,6 +23185,10 @@ impl VectorStore for LadybugStore {
                 if memory_type != "procedure" && user_id == "auto-ingestor" {
                     continue;
                 }
+                // ns-748: exclude superseded/staged-unpublished scoped rows.
+                if !active.reaches(&id, &namespace, &memory_type, &metadata_val) {
+                    continue;
+                }
 
                 // Procedure scope: trigger match, not lapsed, not spent.
                 if is_procedure_scope {
@@ -22840,6 +23262,10 @@ impl VectorStore for LadybugStore {
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_content = escape_ladybug_string(&exact_content);
             let now = chrono::Utc::now().timestamp();
+            // ns-748: dedup candidates must honor active-generation/scoped-row
+            // filtering so superseded or staged/unpublished rows cannot block
+            // writes or be linked as existing memories.
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
 
             let type_filter = if is_procedure_scope {
                 "AND m.memory_type = 'procedure'".to_string()
@@ -22888,6 +23314,10 @@ impl VectorStore for LadybugStore {
                     continue;
                 }
                 if memory_type != "procedure" && user_id == "auto-ingestor" {
+                    continue;
+                }
+                // ns-748: exclude superseded/staged-unpublished scoped rows.
+                if !active.reaches(&id, &namespace, &memory_type, &metadata_val) {
                     continue;
                 }
 
@@ -23500,6 +23930,37 @@ impl VectorStore for LadybugStore {
         LadybugStore::list_edges(self, namespace).await
     }
 
+    async fn reconcile_contains_parents(
+        &self,
+        namespace: &str,
+        child: &str,
+        keep: &[String],
+    ) -> Result<usize> {
+        reject_quarantine_namespace(namespace, "containment edge reconciliation")?;
+        reject_embedded_namespace(namespace, "containment edge reconciliation")?;
+        let namespace = namespace.to_string();
+        let child = child.to_string();
+        let keep = keep.to_vec();
+        // Preflight stale edges and metadata size so WAL admission is
+        // conservative for unbounded stale deletions + metadata rewrite.
+        // Read errors propagate rather than shrinking the estimate.
+        let stale_parents = self
+            .stale_contains_parent_ids_for_estimate(&namespace, &child, &keep)
+            .await?;
+        let metadata_len = self.metadata_len_for_estimate(&namespace, &child).await?;
+        let mut sized: Vec<&str> = vec![&namespace, &child];
+        sized.extend(keep.iter().map(String::as_str));
+        sized.extend(stale_parents.iter().map(String::as_str));
+        let incoming = estimate_maintenance_wal_bytes(&sized, stale_parents.len().max(1) as usize)
+            .saturating_add(metadata_len);
+        self.write_with_deadline_within_cap(
+            "reconciling containment edges",
+            Some(incoming),
+            move |conn| reconcile_contains_parents_on(conn, &namespace, &child, &keep),
+        )
+        .await
+    }
+
     async fn reconcile_declared_edges(
         &self,
         namespace: &str,
@@ -23787,6 +24248,16 @@ impl VectorStore for LadybugStore {
         // at the same generation number satisfy this source's declarations.
         // Legacy unscoped rows stay in scope, as they always were -- a store
         // written before rows carried a source key still relinks.
+        //
+        // F0160: relink deliberately stays source-scoped
+        // (`GenerationScope::SourceActive`) over rows filtered to this source
+        // (plus legacy unscoped rows). Generation pointers are per source, so
+        // a citation or declaration relinked for one source must bind only to
+        // that source's published generation, never to another source's row
+        // that happens to share the namespace or a generation number. Doctor
+        // classification deliberately pins namespace-wide live generations
+        // (`GenerationScope::NamespacePinned`); both scopes share construction
+        // through `KnownIds::for_scope`.
         let known = KnownIds::active(
             memories
                 .iter()
@@ -25000,7 +25471,7 @@ impl VectorStore for LadybugStore {
         }
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
-            let active = ActiveGenerations::read(conn, &namespace);
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
             let prefix = crate::parser::ingest::generation_scoped_id(&namespace, generation, "");
             let query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id STARTS WITH '{}' RETURN m.id, m.memory_type, m.location, m.metadata",
@@ -25085,6 +25556,52 @@ impl VectorStore for LadybugStore {
                     payload,
                     evidence: None,
                 });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// F0342 (#746): two bounded queries instead of listing the namespace.
+    /// The target row is fetched by id (so its presence is decided without a
+    /// scan), then at most `limit` other task rows, ordered by id so the
+    /// candidate set is deterministic. Candidates only: `related_rulings`
+    /// still filters retirement, archive and relevance in Rust.
+    async fn list_task_row_candidates(
+        &self,
+        namespace: &str,
+        keep_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        let namespace = namespace.to_string();
+        let keep_id = keep_id.to_string();
+        let lim = limit.max(1) as i64;
+        self.with_conn(move |conn| {
+            let safe_ns = escape_ladybug_string(&namespace);
+            let safe_keep = escape_ladybug_string(&keep_id);
+            let select = "m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata";
+            let queries = [
+                format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.memory_type = 'task' AND m.id = '{safe_keep}' RETURN {select} LIMIT 1"
+                ),
+                format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.memory_type = 'task' AND m.id <> '{safe_keep}' RETURN {select} ORDER BY m.id LIMIT {lim}"
+                ),
+            ];
+            let mut out = Vec::new();
+            for query in queries {
+                let rows = conn.query(&query).map_err(|e| anyhow::anyhow!("{e}"))?;
+                for row in rows {
+                    let r = row.row_result().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let id = r.first().map(|v| format!("{v}")).unwrap_or_default();
+                    let payload = memory_payload_from_row(&r[1..]);
+                    out.push(crate::traits::SearchResult {
+                        id,
+                        score: 0.0,
+                        payload,
+                        evidence: None,
+                    });
+                }
             }
             Ok(out)
         })
@@ -25789,7 +26306,7 @@ fn edge_hits_from_rows(
             },
             conn,
             now,
-        ) {
+        )? {
             census.note(&id, key, fan_type == "directory");
         }
         // The join read this hit's fan-out in full, whether or not the hit
@@ -26328,7 +26845,7 @@ fn census_target_key(
     census_target: CensusTarget<'_>,
     conn: &Connection,
     now: i64,
-) -> Option<(String, String, String)> {
+) -> Result<Option<(String, String, String)>> {
     let CensusTarget {
         target,
         target_ns,
@@ -26342,7 +26859,7 @@ fn census_target_key(
         || is_mesh_conflicting(metadata)
         || is_registry_row(metadata)
     {
-        return None;
+        return Ok(None);
     }
     let owner_ns = split_scoped_id(target)
         .map(|(ns, _, _)| ns)
@@ -26352,11 +26869,14 @@ fn census_target_key(
                 .map(|(ns, _)| ns.to_string())
         })
         .unwrap_or_else(|| target_ns.to_string());
-    let active = active_by_ns
-        .entry(owner_ns.clone())
-        .or_insert_with(|| ActiveGenerations::read(conn, &owner_ns));
+    let active = match active_by_ns.entry(owner_ns.clone()) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(ActiveGenerations::read_checked(conn, &owner_ns)?)
+        }
+    };
     if !active.reaches(target, &owner_ns, target_type, metadata) {
-        return None;
+        return Ok(None);
     }
     let source_key = row_source_key(metadata).unwrap_or("").to_string();
     let raw_path = if location.is_empty() {
@@ -26369,7 +26889,7 @@ fn census_target_key(
         .map(|(f, _)| f)
         .unwrap_or(raw_path)
         .to_string();
-    Some((owner_ns, source_key, file_path))
+    Ok(Some((owner_ns, source_key, file_path)))
 }
 
 /// The distinct-file census of a hit set.
@@ -26461,7 +26981,8 @@ fn read_fan_out(
                 },
                 conn,
                 now,
-            ) else {
+            )?
+            else {
                 continue;
             };
             census.note(&id, key, target_type == "directory");
@@ -26568,7 +27089,8 @@ fn read_fallback_fan_out(
             },
             conn,
             now,
-        ) else {
+        )?
+        else {
             continue;
         };
         census.note(&id, key, target_type == "directory");
@@ -27567,6 +28089,34 @@ impl LadybugStore {
 /// the in-memory traversal applies the tighter `MAX_NODES`/`MAX_EDGES` budget).
 const RELATED_FETCH_LIMIT: usize = 500;
 
+fn related_links_query(
+    link: &str,
+    start: &str,
+    ns_filter: &str,
+    row_columns: &str,
+    limit: usize,
+) -> String {
+    format!(
+        "MATCH (a:Memory){link}(b:Memory) WHERE {start}{ns_filter} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, e.valid_from, e.valid_to{row_columns} LIMIT {limit}"
+    )
+}
+
+/// The links of one row without the text of its neighbors. One start row is an
+/// index lookup; an `IN` list scans the table. `None` when there are more links
+/// than the limit: then the list decides which are kept, as it does for several
+/// start rows, because another plan would keep other links.
+fn links_by_key<'a>(
+    conn: &'a Connection,
+    link: &str,
+    start: &str,
+    ns_filter: &str,
+) -> Result<Option<lbug::QueryResult<'a>>> {
+    let start = format!("a.id = '{}'", escape_ladybug_string(start));
+    let limit = RELATED_FETCH_LIMIT + 1;
+    let found = conn.query(&related_links_query(link, &start, ns_filter, "", limit))?;
+    Ok((found.get_num_tuples() as usize <= RELATED_FETCH_LIMIT).then_some(found))
+}
+
 /// Fetch the bounded subgraph within `max_hops` of `seed`: the seed node plus
 /// its neighbours out to the hop limit, each row-class-filtered (retired /
 /// archived / mesh-conflicting / registry / superseded generation). Returns the
@@ -27759,32 +28309,31 @@ fn fetch_related_subgraph(
             format!(" AND b.namespace = '{}'", safe_ns)
         };
 
-        let out_q = format!(
-            "MATCH (a:Memory)-[e]->(b:Memory) WHERE a.id IN [{}]{} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, b.content, b.metadata, e.valid_from, e.valid_to LIMIT {}",
-            id_list, ns_filter, RELATED_FETCH_LIMIT
-        );
-        {
-            let rows = conn.query(&out_q)?;
-            for row in rows {
+        for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
+            let keyed = match frontier.as_slice() {
+                [only] => links_by_key(conn, link, only, &ns_filter)?,
+                _ => None,
+            };
+            let light = keyed.is_some();
+            let found = match keyed {
+                Some(found) => found,
+                None => conn.query(&related_links_query(
+                    link,
+                    &format!("a.id IN [{id_list}]"),
+                    &ns_filter,
+                    ", b.content, b.metadata",
+                    RELATED_FETCH_LIMIT,
+                ))?,
+            };
+            let mut unread: Vec<String> = Vec::new();
+            for row in found {
                 let row = row.row_result()?;
                 let frontier_id = format!("{}", row[0]);
                 let relation = format!("{}", row[1]);
                 let neighbor_id = format!("{}", row[2]);
                 let neighbor_ns = format!("{}", row[3]);
-                let neighbor_type = format!("{}", row[4]);
-                let neighbor_content = format!("{}", row[5]);
-                let neighbor_meta_str = format!("{}", row[6]);
-                let neighbor_meta: Value = match serde_json::from_str(&neighbor_meta_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !neighbor_meta_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
-                let valid_from = format!("{}", row[7]).parse::<i64>().unwrap_or(0);
-                let valid_to = format!("{}", row[8]).parse::<i64>().unwrap_or(0);
+                let valid_from = format!("{}", row[5]).parse::<i64>().unwrap_or(0);
+                let valid_to = format!("{}", row[6]).parse::<i64>().unwrap_or(0);
                 if !allowed.contains(relation.as_str()) {
                     continue;
                 }
@@ -27801,95 +28350,43 @@ fn fetch_related_subgraph(
                 if !cross_namespace.is_allowed(namespace, target_ns) {
                     continue;
                 }
+                let (source, target) = if outgoing {
+                    (frontier_id, neighbor_id.clone())
+                } else {
+                    (neighbor_id.clone(), frontier_id)
+                };
                 edges.push(EdgeSpec {
-                    source: frontier_id.clone(),
-                    relation: relation.clone(),
-                    target: neighbor_id.clone(),
+                    source,
+                    relation,
+                    target,
                     valid_from,
                     valid_to,
                 });
                 if !nodes.contains_key(&neighbor_id) {
-                    nodes.insert(
-                        neighbor_id.clone(),
-                        to_node_spec(
+                    if light {
+                        unread.push(neighbor_id.clone());
+                    } else {
+                        let metadata = parse_metadata_or_warn(&format!("{}", row[8]), "metadata");
+                        nodes.insert(
                             neighbor_id.clone(),
-                            neighbor_type,
-                            neighbor_content,
-                            &neighbor_meta,
-                        ),
-                    );
+                            to_node_spec(
+                                neighbor_id.clone(),
+                                format!("{}", row[4]),
+                                format!("{}", row[7]),
+                                &metadata,
+                            ),
+                        );
+                    }
                 }
-                if !seen.contains(&neighbor_id) {
-                    seen.insert(neighbor_id.clone());
+                if seen.insert(neighbor_id.clone()) {
                     next_frontier.push(neighbor_id);
                 }
             }
-        }
-
-        let in_q = format!(
-            "MATCH (a:Memory)<-[e]-(b:Memory) WHERE a.id IN [{}]{} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, b.content, b.metadata, e.valid_from, e.valid_to LIMIT {}",
-            id_list, ns_filter, RELATED_FETCH_LIMIT
-        );
-        {
-            let rows = conn.query(&in_q)?;
-            for row in rows {
-                let row = row.row_result()?;
-                let frontier_id = format!("{}", row[0]);
-                let relation = format!("{}", row[1]);
-                let neighbor_id = format!("{}", row[2]);
-                let neighbor_ns = format!("{}", row[3]);
-                let neighbor_type = format!("{}", row[4]);
-                let neighbor_content = format!("{}", row[5]);
-                let neighbor_meta_str = format!("{}", row[6]);
-                let neighbor_meta: Value = match serde_json::from_str(&neighbor_meta_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !neighbor_meta_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
-                let valid_from = format!("{}", row[7]).parse::<i64>().unwrap_or(0);
-                let valid_to = format!("{}", row[8]).parse::<i64>().unwrap_or(0);
-                if !allowed.contains(relation.as_str()) {
-                    continue;
-                }
-                // `#8`: skip a quarantined neighbour BEFORE reading its
-                // namespace prefix. A quarantined row keeps its id, which may
-                // still begin with `"alpha::"`, so `extract_namespace_prefix`
-                // would read it as a tenant and let `is_allowed` admit it.
-                if neighbor_ns == QUARANTINE_NAMESPACE {
-                    continue;
-                }
-                let target_ns =
-                    crate::graph_read::traversal::extract_namespace_prefix(&neighbor_id)
-                        .unwrap_or(neighbor_ns.as_str());
-                if !cross_namespace.is_allowed(namespace, target_ns) {
-                    continue;
-                }
-                edges.push(EdgeSpec {
-                    source: neighbor_id.clone(),
-                    relation: relation.clone(),
-                    target: frontier_id.clone(),
-                    valid_from,
-                    valid_to,
-                });
-                if !nodes.contains_key(&neighbor_id) {
-                    nodes.insert(
-                        neighbor_id.clone(),
-                        to_node_spec(
-                            neighbor_id.clone(),
-                            neighbor_type,
-                            neighbor_content,
-                            &neighbor_meta,
-                        ),
-                    );
-                }
-                if !seen.contains(&neighbor_id) {
-                    seen.insert(neighbor_id.clone());
-                    next_frontier.push(neighbor_id);
-                }
+            for (id, row) in rows_by_id(conn, None, unread.iter().map(String::as_str))? {
+                nodes.insert(
+                    id.clone(),
+                    to_node_spec(id, row.memory_type, row.content, &row.metadata),
+                );
             }
         }
 
@@ -29371,8 +29868,15 @@ fn parse_write_queue_wait_ms(raw: Option<&str>) -> u64 {
 /// full 600 s migration budget. Any configured value is capped at 60 s, so one
 /// admitted write waits at most 60 s for the turn plus its own execution
 /// budget -- up to 660 s for a migration, since the two phases are budgeted
-/// separately on purpose (F0578). The same short bound applies to every
-/// admitted write, not only migrations (F0568: an owner decision still open).
+/// separately on purpose (F0578).
+///
+/// Owner decision F0568 keeps this short fail-fast queue wait global for ALL
+/// admitted writes, not only migrations: ordinary writes, recovery writes and
+/// migrations all report store-busy within the same queue bound while leaving
+/// the execution deadline to start fresh after turn acquisition. A caller
+/// queued behind a stuck holder therefore cannot consume its whole execution
+/// budget waiting for the turn; the bound is configurable through
+/// `NEUROSTRATA_WRITE_QUEUE_WAIT_MS` and capped at 60 s.
 fn write_queue_wait_budget() -> std::time::Duration {
     #[cfg(test)]
     if let Ok(wait) = TURN_WAIT.try_with(|wait| *wait) {
@@ -29522,7 +30026,11 @@ mod valid_to_tests {
 ///
 /// Metadata-only by design: whether a row is published at all is generation
 /// state, decided by the callers that pin generations, not by rewriting the
-/// expiry this predicate reports.
+/// expiry this predicate reports. There is no "staged-effective" exception
+/// here: staged rows are hidden by generation state (publish/promote), not by
+/// `valid_to`/`effective_valid_to`. If a staged row must be hidden before
+/// promotion, that decision belongs at the generation/staging boundary, not in
+/// this metadata predicate.
 pub(crate) fn effective_valid_to(metadata: &Value, now: i64) -> Option<i64> {
     let valid_to = parse_valid_to_epoch(metadata);
     if is_superseded(metadata) || explicit_retirement_marker(metadata) {
@@ -30950,14 +31458,33 @@ eurostrata\src\daemon.rs",
             "caller stamps must be stripped at the store boundary: {:?}",
             p.metadata
         );
-        // The trusted vault importer keeps its stamps.
+        // F0547: spoofed importer agent_name alone must NOT keep stamps.
         store
             .upsert(
                 "probe",
-                "imported-vault",
+                "spoofed-agent",
                 vec![1.0, 0.0, 0.0, 0.0],
                 payload(Some(VAULT_IMPORTER_AGENT)),
             )
+            .await
+            .unwrap();
+        let (_, p) = store.get("probe", "spoofed-agent").await.unwrap().unwrap();
+        assert!(
+            p.metadata.get("vault_source").is_none()
+                && p.metadata.get("exact_edge_targets").is_none(),
+            "agent_name string must not be trusted (F0547): {:?}",
+            p.metadata
+        );
+
+        // Trusted internal vault import marker keeps stamps.
+        let mut trusted = payload(None);
+        trusted
+            .metadata
+            .as_object_mut()
+            .unwrap()
+            .insert(TRUSTED_VAULT_IMPORT_MARKER.to_string(), json!(true));
+        store
+            .upsert("probe", "imported-vault", vec![1.0, 0.0, 0.0, 0.0], trusted)
             .await
             .unwrap();
         let (_, p) = store.get("probe", "imported-vault").await.unwrap().unwrap();
@@ -30973,7 +31500,14 @@ eurostrata\src\daemon.rs",
             "{:?}",
             p.metadata
         );
+        assert!(
+            p.metadata.get(TRUSTED_VAULT_IMPORT_MARKER).is_none(),
+            "marker must not persist: {:?}",
+            p.metadata
+        );
         // An ordinary update to an already-vault row preserves provenance.
+        // F0548: existing-row vault_source must not launder provenance on a
+        // non-trusted write; next write strips.
         store
             .upsert(
                 "probe",
@@ -30984,12 +31518,56 @@ eurostrata\src\daemon.rs",
             .await
             .unwrap();
         let (_, p) = store.get("probe", "imported-vault").await.unwrap().unwrap();
-        assert_eq!(
-            p.metadata.get("vault_source"),
-            Some(&json!(true)),
-            "vault row update must keep provenance: {:?}",
+        assert!(
+            p.metadata.get("vault_source").is_none()
+                && p.metadata.get("exact_edge_targets").is_none(),
+            "F0548: non-trusted update must strip laundered vault provenance: {:?}",
             p.metadata
         );
+    }
+
+    /// F0549: legacy exact-only vault row shape is explicit and never treated as
+    /// trusted provenance; sync/normalize/store boundary strips it on non-trusted write.
+    #[tokio::test]
+    async fn f0549_legacy_exact_only_row_is_explicit_and_not_trusted_provenance() {
+        let legacy = serde_json::json!({"exact_edge_targets": true, "related_to": ["x"]});
+        assert!(is_legacy_exact_only_vault_row(&legacy));
+        assert!(!has_exact_edge_targets(&legacy));
+
+        let store = retired_test_store().await;
+        let p = retired_test_payload("fact", "agent", legacy.clone());
+        store
+            .upsert("probe", "legacy-exact", vec![1.0, 0.0, 0.0, 0.0], p)
+            .await
+            .unwrap();
+        let (_, got) = store.get("probe", "legacy-exact").await.unwrap().unwrap();
+        assert!(
+            got.metadata.get("exact_edge_targets").is_none(),
+            "legacy exact-only stamp must be stripped on non-trusted write: {:?}",
+            got.metadata
+        );
+        assert!(got.metadata.get("vault_source").is_none());
+
+        // Trusted internal import marker may carry exact+vault provenance.
+        let trusted = retired_test_payload(
+            "fact",
+            "agent",
+            serde_json::json!({"exact_edge_targets": true, "vault_source": true, "_ns_trusted_vault_import": true}),
+        );
+        store
+            .upsert("probe", "trusted-exact", vec![1.0, 0.0, 0.0, 0.0], trusted)
+            .await
+            .unwrap();
+        let (_, got2) = store.get("probe", "trusted-exact").await.unwrap().unwrap();
+        assert_eq!(
+            got2.metadata.get("exact_edge_targets"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            got2.metadata.get("vault_source"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(got2.metadata.get("_ns_trusted_vault_import").is_none());
     }
 
     /// Candidates created in the same second tie on created_at, so the id
@@ -31986,6 +32564,316 @@ eurostrata\src\daemon.rs",
         );
         assert_eq!(bridges(&cached), bridges(&reference));
     }
+
+    /// Source, relation, target and validity of each link. Sorted by the first
+    /// three; links that share them keep the order they were read in, because
+    /// the first one gives `related` its evidence.
+    type HopLinks = Vec<(String, String, String, i64, i64)>;
+    /// Id, then type and content of each neighbor.
+    type HopRows = std::collections::BTreeMap<String, (String, String)>;
+
+    fn sort_links(links: &mut HopLinks) {
+        links.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+    }
+
+    fn hop_links<'a>(
+        edges: impl Iterator<Item = &'a crate::graph_read::related::EdgeSpec>,
+    ) -> HopLinks {
+        let mut links = edges
+            .map(|e| {
+                let (source, target) = (e.source.clone(), e.target.clone());
+                (source, e.relation.clone(), target, e.valid_from, e.valid_to)
+            })
+            .collect::<HopLinks>();
+        sort_links(&mut links);
+        links
+    }
+
+    /// One hop from `starts` read the old way, kept as the oracle for
+    /// `fetch_related_subgraph`: an `IN` list with every row column, in the
+    /// order it had. Returns the links and the neighbor rows.
+    fn one_hop_by_list_scan(conn: &Connection, starts: &[&str]) -> Result<(HopLinks, HopRows)> {
+        let mut links = HopLinks::new();
+        let mut rows = std::collections::BTreeMap::new();
+        let list = starts
+            .iter()
+            .map(|id| format!("'{}'", escape_ladybug_string(id)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
+            for row in conn.query(&format!(
+                "MATCH (a:Memory){link}(b:Memory) WHERE a.id IN [{list}] AND b.namespace = 'probe' RETURN a.id, label(e), b.id, b.namespace, b.memory_type, b.content, b.metadata, e.valid_from, e.valid_to LIMIT {RELATED_FETCH_LIMIT}"
+            ))? {
+                let row = row.row_result()?;
+                let text = |i: usize| format!("{}", row[i]);
+                if !crate::graph_read::related::is_allowed_relation(&text(1))
+                    || text(2).starts_with("other::")
+                {
+                    continue;
+                }
+                let (from, to) = if outgoing { (0, 2) } else { (2, 0) };
+                let stamp = |i: usize| text(i).parse::<i64>().unwrap_or(0);
+                links.push((text(from), text(1), text(to), stamp(7), stamp(8)));
+                rows.insert(text(2), (text(4), text(5)));
+            }
+        }
+        sort_links(&mut links);
+        Ok((links, rows))
+    }
+
+    /// The first hop looks its start node up by key and reads the neighbor
+    /// rows afterwards. It must find the links and rows the list scan found,
+    /// and `related` must still cut, order and hide them the same way.
+    #[tokio::test]
+    async fn related_reads_the_same_links_and_rows_as_a_list_scan() {
+        let store = retired_test_store().await;
+        let past = chrono::Utc::now().timestamp() - 60;
+        store
+            .with_conn(move |conn| {
+                let row = |id: &str, kind: &str, meta: Value| {
+                    create_form_scan_row(conn, id, kind, "", meta)
+                };
+                for id in ["few", "many", "o'hub", "alone"] {
+                    row(id, "fact", json!({}))?;
+                }
+                row("gone", "fact", json!({"valid_to": past}))?;
+                for (id, meta) in [
+                    ("n-archived", json!({"archived": true})),
+                    ("n-conflict", json!({"mesh": {"conflict": true}})),
+                    ("n-plain", json!({"domain": "ui"})),
+                    ("n-registry", json!({"domain_registry": {"domains": []}})),
+                    ("n-retired", json!({"valid_to": past})),
+                    ("other::n-foreign", json!({})),
+                    ("probe::9::src/old.rs", json!({})),
+                    ("z-in", json!({})),
+                ] {
+                    row(id, "rule", meta)?;
+                }
+                for i in 0..45 {
+                    // Every third row is retired, so the cut falls after it.
+                    let meta = if i % 3 == 0 {
+                        json!({"valid_to": past})
+                    } else {
+                        json!({})
+                    };
+                    row(
+                        &format!("m-{i:02}"),
+                        if i % 2 == 0 { "rule" } else { "context" },
+                        meta,
+                    )?;
+                }
+                for id in [
+                    "n-archived",
+                    "n-conflict",
+                    "n-plain",
+                    "n-registry",
+                    "n-retired",
+                    "other::n-foreign",
+                    "probe::9::src/old.rs",
+                ] {
+                    create_form_scan_edge(conn, "few", id, "RELATES_TO")?;
+                }
+                // Both directions, and two relations to one node.
+                create_form_scan_edge(conn, "z-in", "few", "GOVERNS")?;
+                create_form_scan_edge(conn, "few", "z-in", "DEPENDS_ON")?;
+                create_form_scan_edge(conn, "few", "gone", "RELATES_TO")?;
+                create_form_scan_edge(conn, "o'hub", "n-plain", "CONTAINS")?;
+                conn.query("MATCH (:Memory {id: 'few'})-[e]->(b:Memory) SET e.valid_from = 10 + size(b.id), e.valid_to = 9000000000 + size(b.id)")?;
+                for from in [7, 3, 5] {
+                    conn.query(&format!("MATCH (a:Memory {{id: 'few'}}), (b:Memory {{id: 'n-plain'}}) CREATE (a)-[:RELATES_TO {{valid_from: {from}, valid_to: 9000000000}}]->(b)"))?;
+                }
+                for i in 0..45 {
+                    let id = format!("m-{i:02}");
+                    if i % 2 == 0 {
+                        create_form_scan_edge(conn, "many", &id, "CONTAINS")?;
+                    } else {
+                        create_form_scan_edge(conn, &id, "many", "EXTRACTED_FROM")?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let policy = crate::graph_read::traversal::CrossNamespacePolicy::default();
+        for (seed, count) in [
+            ("few", 3),
+            ("many", crate::graph_read::related::MAX_NODES),
+            ("o'hub", 2),
+            ("alone", 1),
+            ("gone", 0),
+        ] {
+            let p = policy.clone();
+            store
+                .with_conn(move |conn| {
+                    let (nodes, edges, _, _) = fetch_related_subgraph(
+                        conn,
+                        "probe",
+                        seed,
+                        &[],
+                        1,
+                        &p,
+                        &Default::default(),
+                    )?;
+                    let links = hop_links(edges.iter());
+                    let rows = nodes
+                        .into_iter()
+                        .filter(|n| n.id != seed)
+                        .map(|n| (n.id, (n.memory_type, n.content)))
+                        .collect::<HopRows>();
+                    assert_eq!(
+                        (links, rows),
+                        one_hop_by_list_scan(conn, &[seed])?,
+                        "{seed}"
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let shown: Vec<String> = store
+                .related(crate::traits::RelatedRequest {
+                    namespace: "probe",
+                    seed,
+                    relations: &[],
+                    direction: crate::graph_read::related::Direction::Both,
+                    max_hops: 1,
+                    memory_types: &[],
+                    limit: 50,
+                    cursor: None,
+                    cross_namespace: &policy,
+                })
+                .await
+                .unwrap()
+                .nodes
+                .into_iter()
+                .map(|n| n.id)
+                .collect();
+            assert_eq!(shown.len(), count, "shown from {seed}: {shown:?}");
+            for hidden in ["n-archived", "n-conflict", "n-registry", "n-retired"] {
+                assert!(
+                    !shown.iter().any(|id| id == hidden),
+                    "{seed} shows {hidden}"
+                );
+            }
+            assert!(
+                shown.iter().skip(1).is_sorted(),
+                "neighbors come in id order: {shown:?}"
+            );
+        }
+    }
+
+    /// Above the fetch limit the old query decides which links are kept: for a
+    /// start row, for one neighbor on the way, and for several.
+    #[tokio::test]
+    async fn related_cuts_a_hub_where_the_list_scan_cut_it() {
+        let store = retired_test_store().await;
+        store
+            .with_conn(|conn| {
+                for id in ["full", "over", "under", "near-full", "near-over", "near-all"] {
+                    create_form_scan_row(conn, id, "fact", "", json!({}))?;
+                }
+                conn.query(&format!("UNWIND range(1, {}) AS n CREATE (:Memory {{id: 'h-' + string(n), namespace: 'probe', content: 'row ' + string(n), user_id: 'agent', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}', embedding: [1.0, 0.0, 0.0, 0.0]}})", RELATED_FETCH_LIMIT + 60))?;
+                for (rest, meta) in [
+                    (0, json!({"domain": "ui"})),
+                    (1, json!({"archived": true})),
+                    (2, json!({"valid_to": 1})),
+                ] {
+                    conn.query(&format!("UNWIND range(1, {}) AS n WITH n WHERE n % 3 = {rest} MATCH (b:Memory) WHERE b.id = 'h-' + string(n) SET b.metadata = '{meta}'", RELATED_FETCH_LIMIT + 60))?;
+                }
+                for (hub, links) in [
+                    ("over", RELATED_FETCH_LIMIT + 60),
+                    ("full", RELATED_FETCH_LIMIT),
+                ] {
+                    conn.query(&format!("UNWIND range(1, {links}) AS n MATCH (a:Memory {{id: '{hub}'}}), (b:Memory) WHERE b.id = 'h-' + string(n) CREATE (a)-[:CONTAINS]->(b)"))?;
+                }
+                conn.query("MATCH (a:Memory), (b:Memory {id: 'under'}) WHERE a.id STARTS WITH 'h-' CREATE (a)-[:RELATES_TO]->(b)")?;
+                for (near, hub) in [
+                    ("near-full", "full"),
+                    ("near-over", "over"),
+                    ("near-all", "full"),
+                    ("near-all", "over"),
+                ] {
+                    create_form_scan_edge(conn, near, hub, "DEPENDS_ON")?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store
+            .with_conn(|conn| {
+                for (link, start, by_key) in [
+                    ("-[e]->", "full", true),
+                    ("-[e]->", "over", false),
+                    ("<-[e]-", "under", false),
+                ] {
+                    let found = links_by_key(conn, link, start, "")?;
+                    assert_eq!(found.is_some(), by_key, "{start}");
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for (seed, hops, starts) in [
+            ("full", 1, vec!["full"]),
+            ("over", 1, vec!["over"]),
+            ("under", 1, vec!["under"]),
+            ("near-full", 2, vec!["full"]),
+            ("near-over", 2, vec!["over"]),
+            ("near-all", 2, vec!["full", "over"]),
+        ] {
+            store
+                .with_conn(move |conn| {
+                    let policy = crate::graph_read::traversal::CrossNamespacePolicy::default();
+                    let (nodes, edges, _, _) = fetch_related_subgraph(
+                        conn,
+                        "probe",
+                        seed,
+                        &[],
+                        hops,
+                        &policy,
+                        &Default::default(),
+                    )?;
+                    let to_rows = |e: &&crate::graph_read::related::EdgeSpec| {
+                        e.source.starts_with("h-") || e.target.starts_with("h-")
+                    };
+                    let links = hop_links(edges.iter().filter(to_rows));
+                    assert_eq!(links.len(), RELATED_FETCH_LIMIT, "{seed}");
+                    let (mut expected, expected_rows) = one_hop_by_list_scan(conn, &starts)?;
+                    expected.retain(|l| l.0.starts_with("h-") || l.2.starts_with("h-"));
+                    assert_eq!(links, expected, "{seed}");
+                    // Two of three rows are archived or retired, which only their
+                    // metadata says.
+                    for node in nodes.iter().filter(|n| n.id.starts_with("h-")) {
+                        let n: usize = node.id["h-".len()..].parse()?;
+                        let expected = if n.is_multiple_of(3) {
+                            (true, Some("ui"))
+                        } else {
+                            (false, None)
+                        };
+                        assert_eq!(
+                            (node.visible, node.domain.as_deref()),
+                            expected,
+                            "{seed}: {}",
+                            node.id
+                        );
+                    }
+                    let hub_rows = |rows: HopRows| -> HopRows {
+                        rows.into_iter()
+                            .filter(|(id, _)| id.starts_with("h-"))
+                            .collect()
+                    };
+                    let rows = nodes
+                        .into_iter()
+                        .map(|n| (n.id, (n.memory_type, n.content)))
+                        .collect::<HopRows>();
+                    assert_eq!(hub_rows(rows), hub_rows(expected_rows), "{seed}");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    }
+
     /// Composite Recommendation #11: the first embedding descriptor recorded
     /// per namespace is authoritative; an incompatible descriptor (different
     /// dimensions or model) follows with an Err, a compatible one with Ok.
@@ -33822,8 +34710,8 @@ eurostrata\src\daemon.rs",
             ),
             ("empty", json!({"visible_to": []}), &["*"]),
             ("absent", json!({}), &["*"]),
-            ("legacy-null", json!({"visible_to": null}), &["*"]),
-            ("legacy-nonarray", json!({"visible_to": 42}), &["*"]),
+            ("legacy-null", json!({"visible_to": null}), &[]),
+            ("legacy-nonarray", json!({"visible_to": 42}), &[]),
         ];
         for (id, metadata, _) in &cases {
             let mut payload = retired_test_payload("rule", "owner", metadata.clone());
@@ -37814,6 +38702,113 @@ eurostrata\src\daemon.rs",
         assert!(!store.lexical_loaded.read().unwrap().contains("probe"));
     }
 
+    /// A lexical search must fail closed when the active-generation pointers
+    /// cannot be read: an empty snapshot would otherwise skip generation
+    /// filtering and admit superseded or staged rows.
+    #[tokio::test]
+    async fn lexical_search_fails_closed_when_generations_cannot_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(root.path().join("no-gen.lbug"), 4)
+            .expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        // Warm the loaded partition first, so the read under test is the
+        // search path's own generation snapshot rather than the index load.
+        let initial = store
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "anything",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
+            .await
+            .expect("initial search loads the partition");
+        assert!(initial.results.is_empty());
+        store
+            .write_with_deadline("dropping the pointers", |conn| {
+                conn.query("DROP TABLE IngestGeneration")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let result = store
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "anything",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "lexical search must not skip generation filtering on read error"
+        );
+    }
+
+    /// List, generation summary, and the linked-files census must all report
+    /// a generation-pointer read error instead of filtering with an empty
+    /// snapshot that admits superseded or staged rows.
+    #[tokio::test]
+    async fn generation_readers_fail_closed_when_pointers_cannot_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(root.path().join("no-gen.lbug"), 4)
+            .expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        store
+            .write_with_deadline("dropping the pointers", |conn| {
+                conn.query("DROP TABLE IngestGeneration")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            store.list("probe", None, None).await.is_err(),
+            "list must not skip generation filtering on read error"
+        );
+        assert!(
+            store.generation_summary("probe", 1).await.is_err(),
+            "generation summary must report a read error"
+        );
+        let census_err = store
+            .with_conn(|conn| {
+                let metadata = serde_json::json!({});
+                let mut active_by_ns = std::collections::HashMap::new();
+                census_target_key(
+                    CensusTarget {
+                        target: "probe:1:foo",
+                        target_ns: "probe",
+                        location: "foo.rs",
+                        target_type: "file",
+                        metadata: &metadata,
+                        active_by_ns: &mut active_by_ns,
+                    },
+                    conn,
+                    0,
+                )
+                .map(|_| ())
+            })
+            .await;
+        assert!(
+            census_err.is_err(),
+            "linked-files census must not skip generation filtering on read error"
+        );
+        let sparql_err = crate::rdf::sparql::project_sparql_dataset_with_meta_async(
+            "probe", false, false, &store,
+        )
+        .await;
+        assert!(
+            sparql_err.is_err(),
+            "SPARQL projection must not skip generation filtering on read error"
+        );
+    }
+
     /// Superseded-generation targets left behind after re-ingestion do not
     /// inflate a rule's `linked_files` fan-out count.
     #[tokio::test]
@@ -38687,6 +39682,7 @@ eurostrata\src\daemon.rs",
                     "exact_edge_targets": exact,
                     "vault_source": exact,
                     "valid_from": 1_700_000_000,
+                    "_ns_trusted_vault_import": exact,
                 }),
             );
             if exact {
@@ -38787,13 +39783,26 @@ eurostrata\src\daemon.rs",
             Some("ns::4::src/hello.rs")
         );
 
-        // Two generations hold the path (two worktrees): ambiguous, no target.
+        // Two generations hold the path (two worktrees): F0181 keeps a
+        // deterministic candidate instead of collapsing the collision to None,
+        // so a pointer-less plain target still resolves (Declared, not
+        // Orphaned).
         let both = KnownIds::new(["ns::4::src/hello.rs", "ns::5::src/hello.rs"]);
-        assert_eq!(both.resolve("ns::src/hello.rs"), None);
-        assert_eq!(both.resolve("src/hello.rs"), None);
-        // A superseded declaration against two live generations stays ambiguous:
-        // there is no single active row to remap onto (#556).
-        assert_eq!(both.resolve("ns::3::src/hello.rs"), None);
+        assert_eq!(
+            both.resolve("ns::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        assert_eq!(
+            both.resolve("src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        // A superseded declaration remaps onto the same deterministic candidate
+        // (#556 + F0181). The pinned scope still refuses that remap (see
+        // `known_ids_pinned_scopes_generations_and_settled_empty_filters_all`).
+        assert_eq!(
+            both.resolve("ns::3::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
 
         // `ns::path` never leaves its namespace.
         let two_ns = KnownIds::new(["a::1::x.rs", "b::1::y.rs", "b::1::x.rs"]);
@@ -38801,7 +39810,41 @@ eurostrata\src\daemon.rs",
         assert_eq!(two_ns.resolve("a::x.rs").as_deref(), Some("a::1::x.rs"));
         assert_eq!(two_ns.resolve("b::x.rs").as_deref(), Some("b::1::x.rs"));
         let two_gens = KnownIds::new(["a::1::x.rs", "a::2::x.rs", "b::1::x.rs"]);
-        assert_eq!(two_gens.resolve("a::x.rs"), None);
+        assert_eq!(two_gens.resolve("a::x.rs").as_deref(), Some("a::1::x.rs"));
+
+        // The deterministic candidate is independent of row-return order: the
+        // lowest generation wins however the store lists the rows.
+        let reversed = KnownIds::new(["ns::5::src/hello.rs", "ns::4::src/hello.rs"]);
+        assert_eq!(
+            reversed.resolve("ns::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        assert_eq!(
+            reversed.resolve("src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        // Cross-namespace ambiguity stays ambiguous in either order.
+        let cross_a = KnownIds::new(["ProjectA::src/main.rs", "ProjectB::src/main.rs"]);
+        let cross_b = KnownIds::new(["ProjectB::src/main.rs", "ProjectA::src/main.rs"]);
+        assert_eq!(cross_a.resolve("src/main.rs"), None);
+        assert_eq!(cross_b.resolve("src/main.rs"), None);
+        // Two generations of one namespace plus a foreign holder stays
+        // ambiguous for the bare path, while the namespace-scoped target still
+        // resolves deterministically to its lowest generation.
+        let mixed = KnownIds::new([
+            "ProjectA::5::src/main.rs",
+            "ProjectA::4::src/main.rs",
+            "ProjectB::4::src/main.rs",
+        ]);
+        assert_eq!(mixed.resolve("src/main.rs"), None);
+        assert_eq!(
+            mixed.resolve("ProjectA::src/main.rs").as_deref(),
+            Some("ProjectA::4::src/main.rs")
+        );
+        assert_eq!(
+            mixed.resolve("ProjectB::src/main.rs").as_deref(),
+            Some("ProjectB::4::src/main.rs")
+        );
     }
 
     /// A pinned set drops superseded generation rows; the settled form also
@@ -40008,6 +41051,123 @@ eurostrata\src\daemon.rs",
         );
     }
 
+    /// #746 F0160: relink and classification deliberately use different
+    /// generation scopes. Generation numbers are per source, so a
+    /// namespace-wide pinned set (classification) resolves a source-b target
+    /// at its active generation, while relink for src-a stays source-scoped
+    /// (`KnownIds::active`) over src-a's rows and never binds another
+    /// source's row.
+    #[tokio::test]
+    async fn relink_source_scope_and_classification_namespace_pin_disagree_across_sources() {
+        let store = retired_test_store().await;
+
+        // Both sources own their own active generation 1; generation numbers
+        // are per source, so each symbol is live for its own source.
+        let sym_b = crate::parser::ingest::generation_scoped_id("probe", 1, "src/b.rs");
+        store
+            .upsert(
+                "probe",
+                &sym_b,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-b" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-b", 1).await.unwrap();
+
+        let sym_a = crate::parser::ingest::generation_scoped_id("probe", 1, "src/a.rs");
+        store
+            .upsert(
+                "probe",
+                &sym_a,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-a" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-a", 1).await.unwrap();
+
+        // A src-a rule declares the plain target `probe::src/b.rs`, which only
+        // src-b's active generation holds. Seed the declaration raw after
+        // upsert so the write path's namespace-wide canonicalization cannot
+        // materialize the cross-source edge before relink runs.
+        store
+            .upsert(
+                "probe",
+                "rule-a",
+                vec![0.0; 4],
+                retired_test_payload("rule", "agent", json!({ "source_key": "src-a" })),
+            )
+            .await
+            .unwrap();
+        store
+            .overwrite_row_metadata_for_test(
+                "probe",
+                "rule-a",
+                json!({ "source_key": "src-a", "governs": ["probe::src/b.rs"] }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .has_edge("probe", "rule-a", "GOVERNS", &sym_b)
+                .await
+                .unwrap(),
+            "the seeded rule must start with no materialized edge"
+        );
+
+        let memories = store.list("probe", None, None).await.unwrap();
+        let active_generations = store.active_generations_public("probe").await.unwrap();
+        let target = "probe::src/b.rs";
+
+        // Namespace-wide pinned (classification) resolves src-b's live row.
+        let pinned =
+            KnownIds::pinned_settled(memories.iter().map(|m| m.id.as_str()), &active_generations);
+        assert_eq!(
+            pinned.resolve(target).as_deref(),
+            Some(sym_b.as_str()),
+            "namespace-wide pinned scope resolves another source's active row"
+        );
+
+        // Source-scoped active (relink) over src-a's rows cannot reach it.
+        let source_a_ids: Vec<&str> = memories
+            .iter()
+            .filter(|m| row_source_key(&m.payload.metadata).is_none_or(|sk| sk == "src-a"))
+            .map(|m| m.id.as_str())
+            .collect();
+        let source_scoped = KnownIds::active(source_a_ids, 1);
+        assert_eq!(
+            source_scoped.resolve(target),
+            None,
+            "source-scoped active scope must not resolve another source's row"
+        );
+
+        // Classification (namespace-wide pinned) treats the declaration as
+        // materialized against src-b's live row...
+        let summary = crate::diagnostic::classify::classify_namespace_targets(
+            "probe",
+            &memories,
+            &active_generations,
+        );
+        assert_eq!(summary.materialized, 1, "{summary:?}");
+        assert_eq!(summary.declared, 0, "{summary:?}");
+        assert_eq!(summary.orphaned, 0, "{summary:?}");
+
+        // ...while the chosen policy keeps relink source-scoped: relinking
+        // src-a creates no edge into src-b's row.
+        store
+            .relink_edges("probe", "src-a")
+            .await
+            .expect("relink src-a");
+        assert!(
+            !store
+                .has_edge("probe", "rule-a", "GOVERNS", &sym_b)
+                .await
+                .unwrap(),
+            "src-a relink must not bind its declaration to src-b's row"
+        );
+    }
+
     /// #587: the mention pass of `relink_edges` is scoped to the requested
     /// source. A row explicitly owned by another source keeps its
     /// mention-detector edge and its `metadata.mentions` even while `src-a`
@@ -40418,34 +41578,18 @@ eurostrata\src\daemon.rs",
     /// 8 TiB default BEFORE the binding overlay -- so leaving the Rust
     /// value at `Default::default()` re-enables the 8 TiB).
     ///
-    /// Scoped to the `for_testing` function body so the assertion does not
-    /// match its own search string (an earlier version of this guard was
-    /// fooled by exactly that -- a self-referential assertion in the test
-    /// code itself).
+    /// Scoped to the production module tree (root plus child modules, with
+    /// `#[cfg(test)]` items and externally declared `#[cfg(test)]` module
+    /// subtrees excluded), so the assertion cannot match its own search
+    /// string or test-only text.
     #[test]
     fn for_testing_uses_small_max_db_size() {
-        let src = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store/ladybug.rs"),
-        )
-        .expect("read self");
-        let start = src
-            .find("pub fn for_testing")
-            .expect("for_testing exists in this file");
-        let end_marker = "Self::with_system_config";
-        let end_rel = src[start..]
-            .find(end_marker)
-            .expect("end of for_testing call found");
-        let body = &src[start..start + end_rel + end_marker.len()];
-        assert!(
-            body.contains(".max_db_size(max_db_size)"),
-            "for_testing must shrink max_db_size below the C++ default \
-             (8 TiB on Linux x64); parallel test opens trip the mmap limit \
-             -- task neurostrata-c8te regression guard"
-        );
-        assert!(
-            body.contains(".buffer_pool_size(buffer_pool_size)"),
-            "for_testing must cap buffer_pool_size for parallel tests"
-        );
+        let root_file =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store/ladybug.rs");
+        let production = production_ladybug_source_from_tree(&root_file)
+            .expect("production module tree readable");
+        check_for_testing_uses_small_max_db_size(&production)
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 
     /// A declaration naming something that was never ingested links nothing,
@@ -50428,47 +51572,14 @@ eurostrata\src\daemon.rs",
     /// assertions (`#228` C2). Raw strings, byte strings and char literals
     /// are carried over verbatim; a lifetime (`'a`) is not a char literal and
     /// survives untouched.
-    fn strip_rust_comments(src: &str) -> String {
+    fn strip_rust_comments(src: &str) -> Result<String, String> {
         let bytes = src.as_bytes();
         let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
         let mut i = 0usize;
         while i < bytes.len() {
             let b = bytes[i];
-            // A raw string: `r"..."` or `r#"..."#`.
-            if b == b'r' && i + 1 < bytes.len() {
-                let mut hashes = 0usize;
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j] == b'#' {
-                    hashes += 1;
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'"' {
-                    let mut k = j + 1;
-                    while k < bytes.len() {
-                        if bytes[k] == b'"' {
-                            let mut seen = 0usize;
-                            while seen < hashes
-                                && k + 1 + seen < bytes.len()
-                                && bytes[k + 1 + seen] == b'#'
-                            {
-                                seen += 1;
-                            }
-                            if seen == hashes {
-                                let end = k + 1 + hashes;
-                                out.extend_from_slice(&bytes[i..end]);
-                                i = end;
-                                break;
-                            }
-                        }
-                        k += 1;
-                    }
-                    if i >= bytes.len() {
-                        break;
-                    }
-                    continue;
-                }
-            }
             if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
@@ -50476,6 +51587,7 @@ eurostrata\src\daemon.rs",
             }
             if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
                 let mut depth = 1usize;
+                let mut saw_newline = false;
                 i += 2;
                 while i < bytes.len() && depth > 0 {
                     if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
@@ -50487,47 +51599,28 @@ eurostrata\src\daemon.rs",
                     } else {
                         if bytes[i] == b'\n' {
                             out.push(b'\n');
+                            saw_newline = true;
                         }
                         i += 1;
                     }
                 }
+                if depth > 0 {
+                    return Err("unterminated block comment".to_string());
+                }
+                if !saw_newline {
+                    out.push(b' ');
+                }
                 continue;
             }
-            if b == b'"' {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                let end = i.min(bytes.len());
-                out.extend_from_slice(&bytes[start..end]);
+            if let Some(end) = rust_literal_end(bytes, i)? {
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
                 continue;
-            }
-            if b == b'\'' {
-                if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
-                    let end = (i + 4).min(bytes.len());
-                    out.extend_from_slice(&bytes[i..end]);
-                    i = end;
-                    continue;
-                }
-                if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
-                    out.extend_from_slice(&bytes[i..i + 3]);
-                    i += 3;
-                    continue;
-                }
             }
             out.push(b);
             i += 1;
         }
-        String::from_utf8_lossy(&out).into_owned()
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     /// #209: a no-open export of a crashed checkpoint copies the frozen WAL
@@ -50877,7 +51970,7 @@ eurostrata\src\daemon.rs",
     /// mentioned an arm was enough — the `.corrupted.` arm, for one, was
     /// "found" in a doc comment while the rename itself lives in another
     /// function. This census reads the **comment-stripped** production code
-    /// and the dispatch table itself:
+    /// across the module tree and the dispatch table itself:
     ///
     /// * every production `Database::new` lives in the one shared opener, so
     ///   no arm opens the database behind the table's back;
@@ -50887,40 +51980,11 @@ eurostrata\src\daemon.rs",
     /// * every opener really opens a database (the runtime probe).
     #[test]
     fn wal_recovery_arms_census_and_corrupted_rename() {
-        let src = include_str!("ladybug.rs");
-        let code = strip_rust_comments(src);
-        let tests_start = code
-            .find("mod tests {")
-            .expect("the unit test module is in this file");
-        let production = &code[..tests_start];
-
-        // 1. Every production open goes through the table's shared opener.
-        let opener_at = production
-            .find("fn open_in_mode(")
-            .expect("the shared opener is defined");
-        let open_sites: Vec<usize> = production
-            .match_indices("Database::new")
-            .map(|(i, _)| i)
-            .collect();
-        assert_eq!(
-            open_sites.len(),
-            1,
-            "every production open must go through the arm table's shared opener, found {open_sites:?}"
-        );
-        assert!(
-            open_sites[0] > opener_at,
-            "the only production Database::new must live in the shared opener"
-        );
-
-        // 2. Every arm is dispatched in the funnel, not merely listed.
-        for arm in RECOVERY_ARMS.iter() {
-            let path = format!("RecoveryArmId::{:?}", arm.id);
-            assert!(
-                production.matches(path.as_str()).count() >= 2,
-                "the arm {} must be dispatched in the funnel, not only listed in the table",
-                arm.name
-            );
-        }
+        let root_file =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store/ladybug.rs");
+        let modules =
+            read_ladybug_module_tree(&root_file).expect("production module tree readable");
+        check_wal_recovery_modules_contract(&modules).unwrap_or_else(|error| panic!("{error}"));
 
         // 3. The table is the arm list: pinned names, in order, one row per id.
         let names: Vec<&str> = RECOVERY_ARMS.iter().map(|arm| arm.name).collect();
@@ -50981,36 +52045,6 @@ eurostrata\src\daemon.rs",
             drop(db);
             let _ = std::fs::remove_dir_all(&root);
         }
-
-        // 5. The funnel's behaviour, read from code and not from a comment.
-        for needle in [
-            "enableChecksums",
-            "strict_wal_verification",
-            "unverified_replay_config_for",
-            "classify_pair",
-            "disposition",
-            "verifying_config()",
-            "CHECKPOINT;",
-            "preserve_wal_pair",
-            "preserve_wal_side",
-            "force_checkpoint_on_close=false",
-            "consumed_sides(",
-            ".consumed(",
-            "lenient_failure_action(",
-            "clean_foreign_action(",
-            "release_handle(",
-            "allocate_wal_artifact_path(&target, \"corrupted\")",
-            "std::fs::rename",
-        ] {
-            assert!(
-                production.contains(needle),
-                "the funnel must contain {needle} in code, not in a comment"
-            );
-        }
-        assert!(
-            !production.contains("SideSet::BOTH"),
-            "no arm may mark both sides consumed (#207)"
-        );
     }
 
     #[tokio::test]
@@ -56360,6 +57394,290 @@ eurostrata\src\daemon.rs",
             assert_eq!(kept[0].payload.content, "current");
         }
 
+        /// Lexical search reads its hits in batches. Each must come out as `get`
+        /// returns it, past the first batch too, and a legacy row under the id it
+        /// is known by.
+        #[tokio::test]
+        async fn lexical_rows_read_in_batches_are_the_rows_get_returns() {
+            let (_dir, store) = searchable_store().await;
+            store
+                .write_with_deadline("seeding", |conn| {
+                    for n in 0..=LEXICAL_ROWS_PER_TURN {
+                        conn.query(&format!("CREATE (:Memory {{id: 'row-{n}', namespace: 'probe', content: 'text {n}', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}'}})"))?;
+                    }
+                    conn.query("CREATE (:Memory {id: 'src/a.rs', namespace: 'probe', content: 'legacy', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{}'})")?;
+                    conn.query("CREATE (:LegacyIdAlias {canonical_id: 'probe::src/a.rs', id: 'src/a.rs', namespace: 'probe'})")?;
+                    conn.query("CREATE (:Memory {id: 'elsewhere', namespace: 'other', content: 'other', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{}'})")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let mut ids: Vec<String> = (0..=LEXICAL_ROWS_PER_TURN)
+                .map(|n| format!("row-{n}"))
+                .collect();
+            ids.extend(
+                ["probe::src/a.rs", "probe::src/gone.rs", "gone", "elsewhere"].map(String::from),
+            );
+            let mut rows = lexical_rows(&store, "probe", ids.iter().map(String::as_str))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), LEXICAL_ROWS_PER_TURN + 1);
+            for id in ids.iter().filter(|id| *id != "probe::src/a.rs") {
+                let row = take_lexical_row(&store, "probe", &mut rows, id)
+                    .await
+                    .unwrap();
+                let alone = store.get("probe", id).await.unwrap().map(|(_, row)| row);
+                assert_eq!(
+                    serde_json::to_value(row).unwrap(),
+                    serde_json::to_value(alone).unwrap(),
+                    "{id}"
+                );
+            }
+
+            // The legacy row goes the way of `get`, with its repairs and errors.
+            store.invalidate_legacy_aliases();
+            store
+                .legacy_alias_load_failures
+                .store(1, std::sync::atomic::Ordering::Relaxed);
+            take_lexical_row(&store, "probe", &mut rows, "probe::src/a.rs")
+                .await
+                .unwrap_err();
+            let legacy = take_lexical_row(&store, "probe", &mut rows, "probe::src/a.rs")
+                .await
+                .unwrap();
+            assert_eq!(legacy.unwrap().content, "legacy");
+
+            // One turn for each batch, not for each row.
+            let stored = &ids[..=LEXICAL_ROWS_PER_TURN];
+            store
+                .read_attempts
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            lexical_rows(&store, "probe", stored.iter().map(String::as_str))
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .read_attempts
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                2
+            );
+
+            // The same for each search path that reads hits: both engines'
+            // hydration and the final recheck.
+            let active = store
+                .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+                .await
+                .unwrap();
+            let turns = |store: &LadybugStore| {
+                store
+                    .read_attempts
+                    .swap(0, std::sync::atomic::Ordering::Relaxed)
+            };
+            turns(&store);
+            let tantivy_hits: Vec<crate::lexical::TantivyHit> = stored
+                .iter()
+                .map(|id| crate::lexical::TantivyHit {
+                    id: id.clone(),
+                    namespace: "probe".to_string(),
+                    score: 1.0,
+                    raw_bm25: 1.0,
+                })
+                .collect();
+            let options = LexicalHydrationOptions {
+                include_tasks: false,
+                include_archived: false,
+                include_code_ast: true,
+                principal: "admin",
+            };
+            let found = store
+                .hydrate_lexical_hits("probe", &tantivy_hits, &active, &options)
+                .await
+                .unwrap();
+            assert_eq!((found.len(), turns(&store)), (stored.len(), 2));
+            let hits = stored
+                .iter()
+                .map(|id| crate::fts::LexicalHit {
+                    id: id.clone(),
+                    score: 1.0,
+                })
+                .collect();
+            let (kept, _, _) = hydrate_lexical_hits(
+                &store,
+                "probe",
+                hits,
+                &crate::fts::SearchOptions::default(),
+                &active,
+                false,
+                &HashSet::new(),
+                &mut HashSet::new(),
+                stored.len(),
+            )
+            .await
+            .unwrap();
+            assert_eq!((kept.len(), turns(&store)), (stored.len(), 2));
+            let rechecked = revalidate_lexical_results(
+                &store,
+                RevalidateRequest {
+                    namespace: "probe",
+                    results: kept,
+                    active: &active,
+                    principal: "admin",
+                    include_tasks: false,
+                    include_archived: false,
+                    include_code_ast: true,
+                    domains: &[],
+                    check_domain: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!((rechecked.len(), turns(&store)), (stored.len(), 2));
+
+            // A writer waiting since the first batch gets in before the second.
+            let held = store.hold_turn_for_tests().await;
+            let finished = std::sync::Mutex::new(Vec::new());
+            let both = async {
+                tokio::join!(
+                    async {
+                        lexical_rows(&store, "probe", ids.iter().map(String::as_str))
+                            .await
+                            .unwrap();
+                        finished.lock().unwrap().push("rows");
+                    },
+                    async {
+                        store
+                            .write_with_deadline("writing between", |_| Ok(()))
+                            .await
+                            .unwrap();
+                        finished.lock().unwrap().push("write");
+                    },
+                    async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        drop(held);
+                    }
+                );
+            };
+            // As long as it takes: a slow machine must not refuse either one.
+            TURN_WAIT.scope(Duration::from_secs(60), both).await;
+            assert_eq!(finished.into_inner().unwrap(), ["write", "rows"]);
+
+            // Hits past the first batch are kept, in rank order, when that
+            // batch was skipped or already seen.
+            let hits = ids
+                .iter()
+                .map(|id| crate::fts::LexicalHit {
+                    id: id.clone(),
+                    score: 1.0,
+                })
+                .collect();
+            let active = store
+                .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+                .await
+                .unwrap();
+            let skip = ids[..100].iter().cloned().collect();
+            let mut seen = ids[100..LEXICAL_ROWS_PER_TURN - 1]
+                .iter()
+                .cloned()
+                .collect();
+            let (kept, _, examined) = hydrate_lexical_hits(
+                &store,
+                "probe",
+                hits,
+                &crate::fts::SearchOptions::default(),
+                &active,
+                false,
+                &skip,
+                &mut seen,
+                10,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found_ids(&kept), ["row-127", "row-128", "probe::src/a.rs"]);
+            assert_eq!(examined, ids.len());
+
+            // Missing hits behind a full page are not looked up.
+            let hits = ["row-0", "gone", "probe::src/gone.rs"]
+                .map(|id| crate::fts::LexicalHit {
+                    id: id.to_string(),
+                    score: 1.0,
+                })
+                .to_vec();
+            store
+                .read_attempts
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            let (kept, _, _) = hydrate_lexical_hits(
+                &store,
+                "probe",
+                hits,
+                &crate::fts::SearchOptions::default(),
+                &active,
+                false,
+                &HashSet::new(),
+                &mut HashSet::new(),
+                1,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found_ids(&kept), ["row-0"]);
+            assert_eq!(
+                store
+                    .read_attempts
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+        }
+
+        /// A batch that gets no turn fails the whole read; the rows of the
+        /// batches before it are not passed off as the result.
+        #[tokio::test]
+        async fn a_refused_batch_of_lexical_rows_is_an_error() {
+            let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
+            let (_dir, store) = searchable_store().await;
+            store
+                .write_with_deadline("seeding", |conn| {
+                    conn.query(&format!("UNWIND range(0, {LEXICAL_ROWS_PER_TURN}) AS n CREATE (:Memory {{id: 'row-' + string(n), namespace: 'probe', content: 'text', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}'}})"))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let hits = (0..=LEXICAL_ROWS_PER_TURN)
+                .map(|n| crate::fts::LexicalHit {
+                    id: format!("row-{n}"),
+                    score: 1.0,
+                })
+                .collect();
+            let active = store
+                .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+                .await
+                .unwrap();
+            let (options, skip, mut seen) = (
+                crate::fts::SearchOptions::default(),
+                HashSet::new(),
+                HashSet::new(),
+            );
+            let held = store.hold_turn_for_tests().await;
+            let write = store.write_with_deadline("writing between", |_| {
+                std::thread::sleep(READ_TURN_BUDGET * 3);
+                Ok(())
+            });
+            let (found, written, ()) = tokio::join!(
+                hydrate_lexical_hits(
+                    &store, "probe", hits, &options, &active, false, &skip, &mut seen, 1000,
+                ),
+                TURN_WAIT.scope(Duration::from_secs(60), write),
+                async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    drop(held);
+                }
+            );
+            written.unwrap();
+            let Err(err) = found else {
+                panic!("the second batch was refused");
+            };
+            assert!(is_store_busy_pre_dispatch(&err), "{err:?}");
+            assert!(err.to_string().contains("writing between"), "{err}");
+        }
+
         /// The server checks access on the payload a search hands back, so the
         /// payload must be the row as it stands when the search ends.
         #[tokio::test]
@@ -57001,6 +58319,9426 @@ eurostrata\src\daemon.rs",
             );
         }
     }
+
+    fn check_module_path_components(path: &std::path::Path) -> Result<(), String> {
+        let manifest_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let temp_root = std::env::temp_dir();
+        let current = std::env::current_dir().ok();
+        let mut anchors = vec![
+            manifest_root.to_path_buf(),
+            temp_root,
+            std::path::PathBuf::from("/tmp"),
+            std::path::PathBuf::from("/private/tmp"),
+        ];
+        if let Some(cwd) = current {
+            anchors.push(cwd);
+        }
+        let mut anchor_rel = None;
+        for anchor in anchors {
+            let Ok(canonical_anchor) = std::fs::canonicalize(&anchor) else {
+                continue;
+            };
+            if let Ok(rel) = path.strip_prefix(&anchor) {
+                anchor_rel = Some((canonical_anchor, rel.to_path_buf()));
+                break;
+            }
+            if let Ok(rel) = path.strip_prefix(&canonical_anchor) {
+                anchor_rel = Some((canonical_anchor, rel.to_path_buf()));
+                break;
+            }
+        }
+        let (anchor, rel) = match anchor_rel {
+            Some(value) => value,
+            None => {
+                if path.is_absolute() {
+                    return Err(format!(
+                        "module path is an unanchored absolute path and cannot be checked for symlinks: {}",
+                        path.display()
+                    ));
+                }
+                let current = std::env::current_dir()
+                    .map_err(|e| format!("module path current directory is unreadable: {e}"))?;
+                let canonical_current = std::fs::canonicalize(&current).map_err(|e| {
+                    format!(
+                        "module path anchor {} is unreadable: {e}",
+                        current.display()
+                    )
+                })?;
+                (canonical_current, path.to_path_buf())
+            }
+        };
+        let mut anchor_cur = std::path::PathBuf::new();
+        for component in anchor.components() {
+            anchor_cur.push(component.as_os_str());
+            let meta = std::fs::symlink_metadata(&anchor_cur).map_err(|e| {
+                format!(
+                    "module path anchor component {} is unreadable: {e}",
+                    anchor_cur.display()
+                )
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "module path anchor component is a symlink and will not be followed: {}",
+                    anchor_cur.display()
+                ));
+            }
+        }
+        let mut cur = anchor;
+        for component in rel.components() {
+            cur.push(component.as_os_str());
+            let meta = std::fs::symlink_metadata(&cur).map_err(|e| {
+                format!("module path component {} is unreadable: {e}", cur.display())
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "module path component is a symlink and will not be followed: {}",
+                    cur.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the active Ladybug module tree: root `ladybug.rs` plus every
+    /// regular `.rs` file beneath sibling `ladybug/` recursively. Symlinks are
+    /// never followed.
+    fn read_ladybug_module_tree(
+        root_file: &std::path::Path,
+    ) -> Result<Vec<(String, String)>, String> {
+        let root_meta = std::fs::symlink_metadata(root_file).map_err(|e| {
+            format!(
+                "module root {} is missing or unreadable: {e}",
+                root_file.display()
+            )
+        })?;
+        if root_meta.file_type().is_symlink() {
+            return Err(format!(
+                "module root is a symlink and will not be followed: {}",
+                root_file.display()
+            ));
+        }
+        if !root_meta.is_file() {
+            return Err(format!(
+                "module root is not a regular file: {}",
+                root_file.display()
+            ));
+        }
+        check_module_path_components(root_file)?;
+        let parent = root_file
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let root_name = root_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("module root has no UTF-8 name: {}", root_file.display()))?
+            .to_string();
+        let root_text = std::fs::read_to_string(root_file)
+            .map_err(|e| format!("module root {} is unreadable: {e}", root_file.display()))?;
+        let mut out = vec![(root_name, root_text)];
+        let module_dir = root_file.with_extension("");
+        match std::fs::symlink_metadata(&module_dir) {
+            Ok(dir_meta) => {
+                if dir_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "module directory is a symlink and will not be followed: {}",
+                        module_dir.display()
+                    ));
+                }
+                if !dir_meta.is_dir() {
+                    return Err(format!(
+                        "module directory is not a directory: {}",
+                        module_dir.display()
+                    ));
+                }
+                walk_ladybug_module_dir(&module_dir, parent, &mut out)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "module directory {} is unreadable: {e}",
+                    module_dir.display()
+                ));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    fn walk_ladybug_module_dir(
+        dir: &std::path::Path,
+        base_parent: &std::path::Path,
+        out: &mut Vec<(String, String)>,
+    ) -> Result<(), String> {
+        let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .map_err(|e| format!("module directory {} is unreadable: {e}", dir.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("module directory {} is unreadable: {e}", dir.display()))?
+            .into_iter()
+            .map(|entry| entry.path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("module entry {} is unreadable: {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "module entry is a symlink and will not be followed: {}",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                walk_ladybug_module_dir(&path, base_parent, out)?;
+            } else if meta.is_file() {
+                if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let rel = path
+                        .strip_prefix(base_parent)
+                        .map_err(|e| {
+                            format!("module path {} escapes its tree: {e}", path.display())
+                        })?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let text = std::fs::read_to_string(&path).map_err(|e| {
+                        format!("module file {} is unreadable: {e}", path.display())
+                    })?;
+                    out.push((rel, text));
+                }
+            } else {
+                return Err(format!(
+                    "module entry is not a regular file or directory: {}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_rust_ws(bytes: &[u8], mut i: usize) -> usize {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    }
+
+    fn starts_with_bytes_at(bytes: &[u8], at: usize, pat: &[u8]) -> bool {
+        bytes.get(at..at + pat.len()) == Some(pat)
+    }
+
+    fn raw_string_end(bytes: &[u8], at: usize) -> Result<Option<usize>, String> {
+        let mut j = at + 1;
+        let mut hashes = 0usize;
+        while j < bytes.len() && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'"' {
+            return Ok(None);
+        }
+        j += 1;
+        while j < bytes.len() {
+            if bytes[j] == b'"' {
+                let mut seen = 0usize;
+                while seen < hashes && j + 1 + seen < bytes.len() && bytes[j + 1 + seen] == b'#' {
+                    seen += 1;
+                }
+                if seen == hashes {
+                    return Ok(Some(j + 1 + hashes));
+                }
+            }
+            j += 1;
+        }
+        Err("unterminated raw string literal".to_string())
+    }
+
+    fn normal_string_end(bytes: &[u8], quote: usize) -> Result<usize, String> {
+        let mut j = quote + 1;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return Ok(j + 1);
+            }
+            j += 1;
+        }
+        Err("unterminated string literal".to_string())
+    }
+
+    fn label_keyword_before_quote(bytes: &[u8], quote: usize) -> bool {
+        let mut end = quote;
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            start -= 1;
+        }
+        matches!(&bytes[start..end], b"break" | b"continue")
+    }
+
+    fn char_literal_end(bytes: &[u8], quote: usize) -> Result<Option<usize>, String> {
+        let j = quote + 1;
+        if j >= bytes.len() {
+            return Err("unterminated char literal".to_string());
+        }
+        if bytes[j] == b'\\' {
+            let mut k = j + 2;
+            while k < bytes.len() && k <= quote + 16 {
+                if bytes[k] == b'\'' {
+                    return Ok(Some(k + 1));
+                }
+                if bytes[k] == b'\n' {
+                    return Err("unterminated char literal".to_string());
+                }
+                k += 1;
+            }
+            return Err("unterminated char literal".to_string());
+        }
+        let width = if bytes[j] < 0x80 {
+            1
+        } else if bytes[j] & 0xE0 == 0xC0 {
+            2
+        } else if bytes[j] & 0xF0 == 0xE0 {
+            3
+        } else if bytes[j] & 0xF8 == 0xF0 {
+            4
+        } else {
+            1
+        };
+        if j + width < bytes.len() && bytes[j + width] == b'\'' {
+            return Ok(Some(j + width + 1));
+        }
+        if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+            let mut k = j + 1;
+            while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+                k += 1;
+            }
+            let lifetime_tail = k < bytes.len()
+                && matches!(
+                    bytes[k],
+                    b' ' | b'\t'
+                        | b'\n'
+                        | b'\r'
+                        | b'>'
+                        | b','
+                        | b')'
+                        | b'+'
+                        | b':'
+                        | b']'
+                        | b'='
+                        | b'{'
+                        | b'&'
+                );
+            let label_tail =
+                k < bytes.len() && bytes[k] == b';' && label_keyword_before_quote(bytes, quote);
+            if lifetime_tail || label_tail {
+                return Ok(None);
+            }
+            return Err("unterminated char literal".to_string());
+        }
+        Err("unterminated char literal".to_string())
+    }
+
+    /// End of a Rust string/raw-string/char literal starting at `i`, if one
+    /// starts there. Lifetimes (`'a`) are not literals and return `Ok(None)`.
+    fn rust_literal_end(bytes: &[u8], i: usize) -> Result<Option<usize>, String> {
+        if i >= bytes.len() {
+            return Ok(None);
+        }
+        if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'r' {
+                return raw_string_end(bytes, i + 1);
+            }
+            if bytes[i + 1] == b'"' {
+                return normal_string_end(bytes, i + 1).map(Some);
+            }
+            if bytes[i + 1] == b'\'' {
+                return char_literal_end(bytes, i + 1);
+            }
+            return Ok(None);
+        }
+        match bytes[i] {
+            b'r' => raw_string_end(bytes, i),
+            b'"' => normal_string_end(bytes, i).map(Some),
+            b'\'' => char_literal_end(bytes, i),
+            _ => Ok(None),
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CfgValue {
+        True,
+        False,
+        Unknown,
+    }
+
+    fn bytes_contain_ident(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+        name: &[u8],
+    ) -> Result<bool, String> {
+        let mut i = start;
+        while i < end {
+            if let Some(lit_end) = rust_literal_end(bytes, i)? {
+                i = lit_end.min(end);
+                continue;
+            }
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let ident_start = i;
+                let Some(ident_end) = rust_ident_end(bytes, ident_start) else {
+                    i += 1;
+                    continue;
+                };
+                if ident_end > end {
+                    i = end;
+                    continue;
+                }
+                let ident = bytes[ident_start..ident_end]
+                    .strip_prefix(b"r#")
+                    .unwrap_or(&bytes[ident_start..ident_end]);
+                if ident == name {
+                    return Ok(true);
+                }
+                i = ident_end;
+                continue;
+            }
+            i += 1;
+        }
+        Ok(false)
+    }
+
+    fn parse_cfg_byte_expr(
+        bytes: &[u8],
+        pos: &mut usize,
+        end: usize,
+        contains_test: &mut bool,
+    ) -> Result<CfgValue, String> {
+        *pos = skip_rust_ws(bytes, *pos);
+        let ident_start = *pos;
+        let Some(ident_end) = rust_ident_end(bytes, ident_start) else {
+            return Err("expected cfg predicate name".to_string());
+        };
+        if ident_end > end {
+            return Err("malformed cfg predicate".to_string());
+        }
+        let raw_ident = &bytes[ident_start..ident_end];
+        let ident = raw_ident.strip_prefix(b"r#").unwrap_or(raw_ident);
+        *pos = skip_rust_ws(bytes, ident_end);
+        if ident == b"test" {
+            *contains_test = true;
+            if bytes.get(*pos) == Some(&b'=') {
+                return Err("unsupported cfg(test) value predicate".to_string());
+            }
+            return Ok(CfgValue::False);
+        }
+        if ident == b"any" || ident == b"all" || ident == b"not" {
+            if bytes.get(*pos) != Some(&b'(') {
+                return Err(format!("malformed cfg {}", String::from_utf8_lossy(ident)));
+            }
+            *pos = skip_rust_ws(bytes, *pos + 1);
+            if ident == b"not" {
+                let value = parse_cfg_byte_expr(bytes, pos, end, contains_test)?;
+                *pos = skip_rust_ws(bytes, *pos);
+                if bytes.get(*pos) != Some(&b')') {
+                    return Err("malformed cfg not".to_string());
+                }
+                *pos += 1;
+                return Ok(match value {
+                    CfgValue::True => CfgValue::False,
+                    CfgValue::False => CfgValue::True,
+                    CfgValue::Unknown => CfgValue::Unknown,
+                });
+            }
+            let mut values = Vec::new();
+            loop {
+                *pos = skip_rust_ws(bytes, *pos);
+                if *pos >= end {
+                    return Err(format!("unclosed cfg {}", String::from_utf8_lossy(ident)));
+                }
+                if bytes[*pos] == b')' {
+                    *pos += 1;
+                    break;
+                }
+                values.push(parse_cfg_byte_expr(bytes, pos, end, contains_test)?);
+                *pos = skip_rust_ws(bytes, *pos);
+                if bytes.get(*pos) == Some(&b',') {
+                    *pos += 1;
+                    continue;
+                }
+                if bytes.get(*pos) == Some(&b')') {
+                    *pos += 1;
+                    break;
+                }
+                return Err(format!(
+                    "malformed cfg {} list",
+                    String::from_utf8_lossy(ident)
+                ));
+            }
+            let value = if ident == b"all" {
+                if values.contains(&CfgValue::False) {
+                    CfgValue::False
+                } else if values.iter().all(|value| *value == CfgValue::True) {
+                    CfgValue::True
+                } else {
+                    CfgValue::Unknown
+                }
+            } else if values.contains(&CfgValue::True) {
+                CfgValue::True
+            } else if values.iter().all(|value| *value == CfgValue::False) {
+                CfgValue::False
+            } else {
+                CfgValue::Unknown
+            };
+            return Ok(value);
+        }
+        if bytes.get(*pos) == Some(&b'=') {
+            *pos = skip_rust_ws(bytes, *pos + 1);
+            if let Some(lit_end) = rust_literal_end(bytes, *pos)? {
+                *pos = lit_end;
+            } else {
+                return Err(format!(
+                    "malformed cfg {} value",
+                    String::from_utf8_lossy(ident)
+                ));
+            }
+            return Ok(CfgValue::Unknown);
+        }
+        if bytes.get(*pos) == Some(&b'(') {
+            return Err(format!(
+                "unsupported cfg predicate {}(...)",
+                String::from_utf8_lossy(ident)
+            ));
+        }
+        Ok(CfgValue::Unknown)
+    }
+
+    fn skip_rust_trivia(bytes: &[u8], mut pos: usize) -> Result<usize, String> {
+        loop {
+            pos = skip_rust_ws(bytes, pos);
+            if bytes.get(pos) == Some(&b'/') && bytes.get(pos + 1) == Some(&b'/') {
+                pos += 2;
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            if bytes.get(pos) == Some(&b'/') && bytes.get(pos + 1) == Some(&b'*') {
+                pos += 2;
+                let mut depth = 1usize;
+                while pos < bytes.len() && depth > 0 {
+                    if bytes.get(pos) == Some(&b'/') && bytes.get(pos + 1) == Some(&b'*') {
+                        depth += 1;
+                        pos += 2;
+                    } else if bytes.get(pos) == Some(&b'*') && bytes.get(pos + 1) == Some(&b'/') {
+                        depth -= 1;
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                if depth > 0 {
+                    return Err("unterminated block comment in attribute".to_string());
+                }
+                continue;
+            }
+            break;
+        }
+        Ok(pos)
+    }
+
+    fn cfg_attribute_bracket(bytes: &[u8], at: usize) -> Result<Option<(usize, bool)>, String> {
+        if bytes.get(at) != Some(&b'#') {
+            return Ok(None);
+        }
+        let mut pos = skip_rust_trivia(bytes, at + 1)?;
+        let is_inner = bytes.get(pos) == Some(&b'!');
+        if is_inner {
+            pos = skip_rust_trivia(bytes, pos + 1)?;
+        }
+        if bytes.get(pos) == Some(&b'[') {
+            Ok(Some((pos, is_inner)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn is_cfg_attribute_start(bytes: &[u8], at: usize) -> Result<bool, String> {
+        Ok(cfg_attribute_bracket(bytes, at)?.is_some())
+    }
+
+    fn is_benign_cfg_attr_segment(segment: &[u8]) -> bool {
+        let normalized = segment.strip_prefix(b"r#").unwrap_or(segment);
+        !matches!(normalized, b"cfg" | b"cfg_attr" | b"path")
+    }
+
+    fn scan_cfg_attr_emitted_attr_end(
+        bytes: &[u8],
+        mut pos: usize,
+        outer_close: usize,
+    ) -> Result<usize, String> {
+        let malformed = || "malformed cfg_attr attribute".to_string();
+        pos = skip_rust_trivia(bytes, pos)?;
+        if pos > outer_close {
+            return Err(malformed());
+        }
+        if pos == outer_close || bytes.get(pos) == Some(&b',') {
+            return Ok(pos);
+        }
+        match bytes.get(pos) {
+            Some(b'(') | Some(b'[') | Some(b'{') => {
+                let (open, close) = match bytes[pos] {
+                    b'(' => (b'(', b')'),
+                    b'[' => (b'[', b']'),
+                    _ => (b'{', b'}'),
+                };
+                let end = matching_delim_end(bytes, pos, open, close)?.ok_or_else(malformed)?;
+                if end > outer_close {
+                    return Err(malformed());
+                }
+                pos = skip_rust_trivia(bytes, end)?;
+                if pos > outer_close {
+                    return Err(malformed());
+                }
+                if pos == outer_close || bytes.get(pos) == Some(&b',') {
+                    return Ok(pos);
+                }
+                Err(malformed())
+            }
+            Some(b'=') => {
+                pos = skip_rust_trivia(bytes, pos + 1)?;
+                if pos >= outer_close {
+                    return Err(malformed());
+                }
+                if let Some(lit_end) = rust_literal_end(bytes, pos)? {
+                    if lit_end > outer_close {
+                        return Err(malformed());
+                    }
+                    pos = skip_rust_trivia(bytes, lit_end)?;
+                } else if bytes[pos].is_ascii_alphabetic() || bytes[pos] == b'_' {
+                    let Some(mut ident_end) = rust_ident_end(bytes, pos) else {
+                        return Err(malformed());
+                    };
+                    if ident_end > outer_close {
+                        return Err(malformed());
+                    }
+                    loop {
+                        let next = skip_rust_trivia(bytes, ident_end)?;
+                        if bytes.get(next) == Some(&b':') && bytes.get(next + 1) == Some(&b':') {
+                            let seg_start = skip_rust_trivia(bytes, next + 2)?;
+                            let Some(seg_end) = rust_ident_end(bytes, seg_start) else {
+                                return Err(malformed());
+                            };
+                            if seg_end > outer_close {
+                                return Err(malformed());
+                            }
+                            ident_end = seg_end;
+                            continue;
+                        }
+                        break;
+                    }
+                    let mut after_path = skip_rust_trivia(bytes, ident_end)?;
+                    if bytes.get(after_path) == Some(&b'!') {
+                        after_path = skip_rust_trivia(bytes, after_path + 1)?;
+                    }
+                    match bytes.get(after_path) {
+                        Some(b'(') | Some(b'[') | Some(b'{') => {
+                            let (open, close) = match bytes[after_path] {
+                                b'(' => (b'(', b')'),
+                                b'[' => (b'[', b']'),
+                                _ => (b'{', b'}'),
+                            };
+                            let delimiter_end = matching_delim_end(bytes, after_path, open, close)?
+                                .ok_or_else(malformed)?;
+                            if delimiter_end > outer_close {
+                                return Err(malformed());
+                            }
+                            pos = skip_rust_trivia(bytes, delimiter_end)?;
+                        }
+                        _ => pos = after_path,
+                    }
+                } else {
+                    return Err(malformed());
+                }
+                if pos > outer_close {
+                    return Err(malformed());
+                }
+                if pos == outer_close || bytes.get(pos) == Some(&b',') {
+                    return Ok(pos);
+                }
+                Err(malformed())
+            }
+            _ => Err(malformed()),
+        }
+    }
+
+    fn parse_benign_non_test_cfg_attr(
+        bytes: &[u8],
+        after_ident: usize,
+        inner_end: usize,
+    ) -> Result<bool, String> {
+        let malformed = || "malformed cfg_attr attribute containing test".to_string();
+        let pos = skip_rust_trivia(bytes, after_ident)?;
+        if bytes.get(pos) != Some(&b'(') {
+            return Err(malformed());
+        }
+        let paren_end = matching_delim_end(bytes, pos, b'(', b')')?.ok_or_else(malformed)?;
+        if paren_end > inner_end || skip_rust_trivia(bytes, paren_end)? != inner_end {
+            return Err(malformed());
+        }
+        let outer_close = paren_end - 1;
+        let mut pred_pos = skip_rust_ws(bytes, pos + 1);
+        let mut contains_test = false;
+        let value = match parse_cfg_byte_expr(bytes, &mut pred_pos, outer_close, &mut contains_test)
+        {
+            Ok(value) => value,
+            Err(_) => return Err("unsupported cfg_attr attribute containing test".to_string()),
+        };
+        if value == CfgValue::False {
+            return Err("unsupported cfg_attr attribute containing test".to_string());
+        }
+        let mut scan = skip_rust_trivia(bytes, pred_pos)?;
+        if bytes.get(scan) != Some(&b',') {
+            return Err(malformed());
+        }
+        scan += 1;
+        loop {
+            scan = skip_rust_trivia(bytes, scan)?;
+            if scan > outer_close {
+                return Err(malformed());
+            }
+            if scan == outer_close {
+                return Ok(true);
+            }
+            if bytes.get(scan) == Some(&b',') {
+                return Err(malformed());
+            }
+            if bytes.get(scan) == Some(&b':') && bytes.get(scan + 1) == Some(&b':') {
+                scan = skip_rust_trivia(bytes, scan + 2)?;
+            }
+            let Some(ident_end) = rust_ident_end(bytes, scan) else {
+                return Err(malformed());
+            };
+            if ident_end > outer_close || !is_benign_cfg_attr_segment(&bytes[scan..ident_end]) {
+                return Err("unsupported cfg_attr attribute containing test".to_string());
+            }
+            scan = ident_end;
+            loop {
+                let next = skip_rust_trivia(bytes, scan)?;
+                if bytes.get(next) == Some(&b':') && bytes.get(next + 1) == Some(&b':') {
+                    scan = skip_rust_trivia(bytes, next + 2)?;
+                    let Some(segment_end) = rust_ident_end(bytes, scan) else {
+                        return Err(malformed());
+                    };
+                    if segment_end > outer_close
+                        || !is_benign_cfg_attr_segment(&bytes[scan..segment_end])
+                    {
+                        return Err("unsupported cfg_attr attribute containing test".to_string());
+                    }
+                    scan = segment_end;
+                    continue;
+                }
+                break;
+            }
+            scan = scan_cfg_attr_emitted_attr_end(bytes, scan, outer_close)?;
+            if bytes.get(scan) == Some(&b',') {
+                scan += 1;
+            }
+        }
+    }
+
+    fn parse_cfg_attribute_end(
+        bytes: &[u8],
+        start: usize,
+    ) -> Result<Option<(usize, bool, bool)>, String> {
+        let Some((bracket, is_inner)) = cfg_attribute_bracket(bytes, start)? else {
+            return Ok(None);
+        };
+        let close = matching_delim_end(bytes, bracket, b'[', b']')?
+            .ok_or_else(|| format!("unclosed attribute at byte {start}"))?;
+        let inner_start = skip_rust_ws(bytes, bracket + 1);
+        let Some(ident_end) = rust_ident_end(bytes, inner_start) else {
+            return Ok(Some((close, false, is_inner)));
+        };
+        let inner_end = close - 1;
+        let raw_attr_name = &bytes[inner_start..ident_end];
+        let attr_name = raw_attr_name.strip_prefix(b"r#").unwrap_or(raw_attr_name);
+        if attr_name != b"cfg" {
+            let after_name = skip_rust_ws(bytes, ident_end);
+            if attr_name == b"path" && cfg_path_sep_end(bytes, after_name).is_none() {
+                return Err("unsupported #[path] module attribute".to_string());
+            }
+            if attr_name == b"cfg_attr" {
+                let has_test = bytes_contain_ident(bytes, ident_end, inner_end, b"test")?;
+                let has_path = bytes_contain_ident(bytes, ident_end, inner_end, b"path")?;
+                if (has_test || has_path)
+                    && !parse_benign_non_test_cfg_attr(bytes, ident_end, inner_end)?
+                {
+                    return Err(
+                        "unsupported cfg_attr attribute containing test or path".to_string()
+                    );
+                }
+            }
+            return Ok(Some((close, false, is_inner)));
+        }
+        let mut pos = skip_rust_ws(bytes, ident_end);
+        if bytes.get(pos) != Some(&b'(') {
+            if bytes_contain_ident(bytes, bracket + 1, inner_end, b"test")? {
+                return Err("malformed cfg attribute containing test".to_string());
+            }
+            return Ok(Some((close, false, is_inner)));
+        }
+        pos = skip_rust_ws(bytes, pos + 1);
+        let mut contains_test = false;
+        let parsed = parse_cfg_byte_expr(bytes, &mut pos, inner_end, &mut contains_test);
+        match parsed {
+            Ok(value) => {
+                pos = skip_rust_ws(bytes, pos);
+                if bytes.get(pos) != Some(&b')') {
+                    if contains_test || bytes_contain_ident(bytes, bracket + 1, inner_end, b"test")?
+                    {
+                        return Err("malformed cfg attribute containing test".to_string());
+                    }
+                    return Ok(Some((close, false, is_inner)));
+                }
+                pos = skip_rust_ws(bytes, pos + 1);
+                if pos != inner_end {
+                    if contains_test || bytes_contain_ident(bytes, bracket + 1, inner_end, b"test")?
+                    {
+                        return Err("malformed cfg attribute containing test".to_string());
+                    }
+                    return Ok(Some((close, false, is_inner)));
+                }
+                Ok(Some((close, value == CfgValue::False, is_inner)))
+            }
+            Err(error) => {
+                if contains_test || bytes_contain_ident(bytes, bracket + 1, inner_end, b"test")? {
+                    Err(format!("unsupported cfg(test) predicate: {error}"))
+                } else {
+                    Ok(Some((close, false, is_inner)))
+                }
+            }
+        }
+    }
+
+    fn is_non_executable_attribute(
+        bytes: &[u8],
+        start: usize,
+        attr_end: usize,
+    ) -> Result<bool, String> {
+        let Some((bracket, _)) = cfg_attribute_bracket(bytes, start)? else {
+            return Ok(false);
+        };
+        if attr_end <= bracket + 1 {
+            return Ok(false);
+        }
+        let inner_start = skip_rust_ws(bytes, bracket + 1);
+        let inner_end = attr_end - 1;
+        let Some(ident_end) = rust_ident_end(bytes, inner_start) else {
+            return Ok(false);
+        };
+        if ident_end > inner_end {
+            return Ok(false);
+        }
+        let raw_attr_name = &bytes[inner_start..ident_end];
+        let attr_name = raw_attr_name.strip_prefix(b"r#").unwrap_or(raw_attr_name);
+        let after_name = skip_rust_ws(bytes, ident_end);
+        if cfg_path_sep_end(bytes, after_name).is_some() {
+            return Ok(false);
+        }
+        if attr_name == b"doc" {
+            if bytes.get(after_name) != Some(&b'=') {
+                return Ok(false);
+            }
+            let value_start = skip_rust_ws(bytes, after_name + 1);
+            let Some(lit_end) = rust_literal_end(bytes, value_start)? else {
+                return Ok(false);
+            };
+            return Ok(lit_end <= inner_end && skip_rust_ws(bytes, lit_end) == inner_end);
+        }
+        Ok(matches!(
+            attr_name,
+            b"allow"
+                | b"warn"
+                | b"deny"
+                | b"forbid"
+                | b"expect"
+                | b"cfg"
+                | b"must_use"
+                | b"inline"
+                | b"cold"
+                | b"track_caller"
+                | b"deprecated"
+                | b"repr"
+                | b"non_exhaustive"
+                | b"no_mangle"
+                | b"automatically_derived"
+        ))
+    }
+
+    fn keyword_at(bytes: &[u8], at: usize, keyword: &[u8]) -> bool {
+        if !starts_with_bytes_at(bytes, at, keyword) {
+            return false;
+        }
+        let after = at + keyword.len();
+        after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_')
+    }
+
+    fn matching_delim_end(
+        bytes: &[u8],
+        open: usize,
+        open_ch: u8,
+        close_ch: u8,
+    ) -> Result<Option<usize>, String> {
+        let mut depth = 0usize;
+        let mut k = open;
+        while k < bytes.len() {
+            if let Some(lit_end) = rust_literal_end(bytes, k)? {
+                k = lit_end;
+                continue;
+            }
+            if bytes[k] == open_ch {
+                depth += 1;
+            } else if bytes[k] == close_ch {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Ok(Some(k + 1));
+                }
+            }
+            k += 1;
+        }
+        Ok(None)
+    }
+
+    fn find_item_block_or_semi_end(bytes: &[u8], start: usize) -> Result<Option<usize>, String> {
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut angle = 0usize;
+        let mut prev_was_macro_ident = false;
+        let mut prev_was_macro_bang = false;
+        let mut j = start;
+        while j < bytes.len() {
+            if bytes[j].is_ascii_whitespace() {
+                j += 1;
+                continue;
+            }
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
+                prev_was_macro_ident = false;
+                prev_was_macro_bang = false;
+                j = lit_end;
+                continue;
+            }
+            if paren == 0 && bracket == 0 && angle == 0 {
+                if bytes[j] == b'\'' {
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                    if let Some(lt_end) = rust_ident_end(bytes, j + 1) {
+                        j = lt_end;
+                    } else {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if let Some(ident_end) = rust_ident_end(bytes, j) {
+                    let raw = String::from_utf8_lossy(&bytes[j..ident_end]);
+                    prev_was_macro_ident = is_valid_macro_path_segment(&raw, true);
+                    prev_was_macro_bang = false;
+                    j = ident_end;
+                    continue;
+                }
+            }
+            match bytes[j] {
+                b'(' => {
+                    paren += 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
+                b')' => {
+                    if paren == 0 {
+                        return Ok(None);
+                    }
+                    paren -= 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
+                b'[' => {
+                    bracket += 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
+                b']' => {
+                    if bracket == 0 {
+                        return Ok(None);
+                    }
+                    bracket -= 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
+                b'<' if paren == 0 && bracket == 0 => {
+                    angle += 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
+                b'>' if paren == 0 && bracket == 0 => {
+                    if j == 0 || bytes[j - 1] != b'-' {
+                        if angle == 0 {
+                            return Ok(None);
+                        }
+                        angle -= 1;
+                    }
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
+                b'!' if paren == 0 && bracket == 0 && angle == 0 => {
+                    prev_was_macro_bang = prev_was_macro_ident;
+                    prev_was_macro_ident = false;
+                }
+                b';' if paren == 0 && bracket == 0 && angle == 0 => return Ok(Some(j + 1)),
+                b'{' => {
+                    let Some(close) = matching_delim_end(bytes, j, b'{', b'}')? else {
+                        return Ok(None);
+                    };
+                    if paren == 0 && bracket == 0 && angle == 0 && !prev_was_macro_bang {
+                        return Ok(Some(close));
+                    }
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                    j = close;
+                    continue;
+                }
+                b'}' if paren == 0 && bracket == 0 => return Ok(None),
+                _ if paren == 0 && bracket == 0 && angle == 0 => {
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        Ok(None)
+    }
+
+    fn find_item_semi_end(bytes: &[u8], start: usize) -> Result<Option<usize>, String> {
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
+        let mut j = start;
+        while j < bytes.len() {
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
+                j = lit_end;
+                continue;
+            }
+            match bytes[j] {
+                b'(' => paren += 1,
+                b')' => paren = paren.saturating_sub(1),
+                b'[' => bracket += 1,
+                b']' => bracket = bracket.saturating_sub(1),
+                b'{' => brace += 1,
+                b'}' => brace = brace.saturating_sub(1),
+                b';' if paren == 0 && bracket == 0 && brace == 0 => return Ok(Some(j + 1)),
+                _ => {}
+            }
+            j += 1;
+        }
+        Ok(None)
+    }
+
+    fn rust_ident_end(bytes: &[u8], at: usize) -> Option<usize> {
+        let mut j = at;
+        if bytes.get(j) == Some(&b'r') && bytes.get(j + 1) == Some(&b'#') {
+            j += 2;
+        }
+        if j >= bytes.len() || !(bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+            return None;
+        }
+        j += 1;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        Some(j)
+    }
+
+    fn cfg_path_sep_end(bytes: &[u8], j: usize) -> Option<usize> {
+        if bytes.get(j) != Some(&b':') {
+            return None;
+        }
+        let k = skip_rust_ws(bytes, j + 1);
+        if bytes.get(k) == Some(&b':') {
+            Some(skip_rust_ws(bytes, k + 1))
+        } else {
+            None
+        }
+    }
+
+    fn cfg_test_macro_invocation_end(bytes: &[u8], start: usize) -> Result<Option<usize>, String> {
+        let mut j = skip_rust_ws(bytes, start);
+        if let Some(next) = cfg_path_sep_end(bytes, j) {
+            j = next;
+        }
+        let mut raw_segments: Vec<String> = Vec::new();
+        match rust_ident_end(bytes, j) {
+            Some(end) => {
+                let raw = String::from_utf8_lossy(&bytes[j..end]).into_owned();
+                if !is_valid_macro_path_segment(&raw, false) {
+                    return Ok(None);
+                }
+                raw_segments.push(raw);
+                j = skip_rust_ws(bytes, end);
+            }
+            None => return Ok(None),
+        }
+        loop {
+            if let Some(next) = cfg_path_sep_end(bytes, j) {
+                if let Some(end) = rust_ident_end(bytes, next) {
+                    let raw = String::from_utf8_lossy(&bytes[next..end]).into_owned();
+                    if !is_valid_macro_path_segment(&raw, false) {
+                        return Ok(None);
+                    }
+                    raw_segments.push(raw);
+                    j = skip_rust_ws(bytes, end);
+                    continue;
+                }
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(last_raw) = raw_segments.last() {
+            if !is_valid_macro_path_segment(last_raw, true) {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        }
+        if bytes.get(j) != Some(&b'!') {
+            return Ok(None);
+        }
+        j = skip_rust_ws(bytes, j + 1);
+        let (open, close) = match bytes.get(j) {
+            Some(&b'{') => (b'{', b'}'),
+            Some(&b'(') => (b'(', b')'),
+            Some(&b'[') => (b'[', b']'),
+            _ => {
+                return Err(format!(
+                    "malformed #[cfg(test)] macro invocation missing delimiter at byte {j}"
+                ));
+            }
+        };
+        let close_end = matching_delim_end(bytes, j, open, close)?
+            .ok_or_else(|| format!("unclosed #[cfg(test)] macro invocation at byte {j}"))?;
+        if open == b'{' {
+            return consume_cfg_test_block_tail(bytes, close_end, bytes.len(), start, false);
+        }
+        let k = skip_rust_ws(bytes, close_end);
+        if bytes.get(k) == Some(&b';') {
+            return Ok(Some(k + 1));
+        }
+        if cfg_test_tail_continuation_start(bytes, k, bytes.len()) {
+            return consume_cfg_test_block_tail(bytes, close_end, bytes.len(), start, true);
+        }
+        Err(format!(
+            "malformed #[cfg(test)] macro invocation missing semicolon at byte {k}"
+        ))
+    }
+
+    fn cfg_test_tail_continuation_start(bytes: &[u8], j: usize, end: usize) -> bool {
+        matches!(
+            bytes.get(j),
+            Some(b'.') | Some(b'?') | Some(b'(') | Some(b'[')
+        ) || (keyword_at(bytes, j, b"as")
+            && (j == 0 || !(bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_')))
+            || cfg_test_binary_op_len(bytes, j, end).is_some()
+    }
+
+    fn reject_test_subtree_path_attribute(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+    ) -> Result<Option<usize>, String> {
+        let Some((bracket, _)) = cfg_attribute_bracket(bytes, start)? else {
+            return Ok(None);
+        };
+        let close = matching_delim_end(bytes, bracket, b'[', b']')?
+            .ok_or_else(|| format!("unclosed attribute at byte {start}"))?;
+        if close > end {
+            return Err(format!(
+                "attribute at byte {start} escapes its module range"
+            ));
+        }
+        let inner_start = skip_rust_ws(bytes, bracket + 1);
+        let Some(ident_end) = rust_ident_end(bytes, inner_start) else {
+            return Ok(Some(close));
+        };
+        let inner_end = close - 1;
+        let raw_attr_name = &bytes[inner_start..ident_end];
+        let attr_name = raw_attr_name.strip_prefix(b"r#").unwrap_or(raw_attr_name);
+        let after_name = skip_rust_ws(bytes, ident_end);
+        if attr_name == b"path" && cfg_path_sep_end(bytes, after_name).is_none() {
+            return Err("unsupported #[path] module attribute".to_string());
+        }
+        if attr_name == b"cfg_attr" && bytes_contain_ident(bytes, ident_end, inner_end, b"path")? {
+            return Err(
+                "unsupported cfg_attr path attribute inside #[cfg(test)] module".to_string(),
+            );
+        }
+        Ok(Some(close))
+    }
+
+    fn collect_test_subtree_external_modules(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+        prefix: &[String],
+        out: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let mut i = start;
+        while i < end {
+            if let Some(lit_end) = rust_literal_end(bytes, i)? {
+                i = lit_end.min(end);
+                continue;
+            }
+            if let Some(attr_end) = reject_test_subtree_path_attribute(bytes, i, end)? {
+                i = attr_end;
+                continue;
+            }
+            if inline_mod_keyword_at(bytes, i) {
+                let after_mod = skip_rust_ws(bytes, i + 3);
+                if let Some(name_end) = rust_ident_end(bytes, after_mod) {
+                    let name = normalized_raw_ident(&bytes[after_mod..name_end]);
+                    let after_name = skip_rust_ws(bytes, name_end);
+                    if bytes.get(after_name) == Some(&b';') {
+                        let mut parts = prefix.to_vec();
+                        parts.push(name);
+                        out.push(parts.join("/"));
+                        i = after_name + 1;
+                        continue;
+                    }
+                    if bytes.get(after_name) == Some(&b'{') {
+                        let close = matching_delim_end(bytes, after_name, b'{', b'}')?
+                            .ok_or_else(|| format!("unclosed inline mod at byte {i}"))?;
+                        if close > end {
+                            return Err(format!("inline mod at byte {i} escapes its module range"));
+                        }
+                        let mut child_prefix = prefix.to_vec();
+                        child_prefix.push(name);
+                        collect_test_subtree_external_modules(
+                            bytes,
+                            after_name + 1,
+                            close - 1,
+                            &child_prefix,
+                            out,
+                        )?;
+                        i = close;
+                        continue;
+                    }
+                }
+            }
+            if bytes[i] == b'(' {
+                i = matching_delim_end(bytes, i, b'(', b')')?
+                    .ok_or_else(|| format!("unclosed attributed #[cfg(test)] item at byte {i}"))?;
+                continue;
+            }
+            if bytes[i] == b'[' {
+                i = matching_delim_end(bytes, i, b'[', b']')?
+                    .ok_or_else(|| format!("unclosed attributed #[cfg(test)] item at byte {i}"))?;
+                continue;
+            }
+            if bytes[i] == b'{' {
+                i = matching_delim_end(bytes, i, b'{', b'}')?
+                    .ok_or_else(|| format!("unclosed attributed #[cfg(test)] item at byte {i}"))?;
+                continue;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn cfg_test_statement_start(bytes: &[u8], j: usize) -> Result<bool, String> {
+        let Some(&byte) = bytes.get(j) else {
+            return Ok(false);
+        };
+        if byte.is_ascii_digit() || rust_literal_end(bytes, j)?.is_some() {
+            return Ok(true);
+        }
+        for keyword in [
+            b"let".as_slice(),
+            b"if",
+            b"match",
+            b"for",
+            b"while",
+            b"loop",
+            b"return",
+            b"break",
+            b"continue",
+            b"move",
+            b"true",
+            b"false",
+        ] {
+            if keyword_at(bytes, j, keyword) {
+                return Ok(true);
+            }
+        }
+        for keyword in [b"else".as_slice(), b"in", b"as", b"where", b"await"] {
+            if keyword_at(bytes, j, keyword) {
+                return Ok(false);
+            }
+        }
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let Some(ident_end) = rust_ident_end(bytes, j) else {
+                return Ok(false);
+            };
+            let next = skip_rust_ws(bytes, ident_end);
+            if let Some(&next_byte) = bytes.get(next) {
+                if matches!(
+                    next_byte,
+                    b'.' | b':'
+                        | b'('
+                        | b'='
+                        | b','
+                        | b')'
+                        | b';'
+                        | b'?'
+                        | b'['
+                        | b']'
+                        | b'{'
+                        | b'!'
+                        | b'+'
+                        | b'-'
+                        | b'*'
+                        | b'/'
+                        | b'%'
+                        | b'<'
+                        | b'>'
+                        | b'&'
+                        | b'|'
+                        | b'^'
+                ) {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        Ok(matches!(
+            byte,
+            b'&' | b'('
+                | b'['
+                | b'{'
+                | b'*'
+                | b'!'
+                | b'-'
+                | b'|'
+                | b'?'
+                | b','
+                | b'.'
+                | b':'
+                | b'+'
+        ))
+    }
+
+    fn previous_non_ws_byte(bytes: &[u8], pos: usize) -> Option<(usize, u8)> {
+        let mut i = pos;
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i > 0 {
+            Some((i - 1, bytes[i - 1]))
+        } else {
+            None
+        }
+    }
+
+    fn skip_cfg_test_angle_group(bytes: &[u8], open: usize, end: usize) -> Result<usize, String> {
+        let unclosed =
+            || format!("unclosed attributed #[cfg(test)] generic argument list at byte {open}");
+        let mut depth = 0usize;
+        let mut j = open;
+        while j < end {
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
+                j = lit_end.min(end);
+                continue;
+            }
+            match bytes[j] {
+                b'<' => depth += 1,
+                b'>' => {
+                    let prev_arrow_or_fat = matches!(
+                        previous_non_ws_byte(bytes, j),
+                        Some((_, b'-')) | Some((_, b'='))
+                    );
+                    if !prev_arrow_or_fat {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Ok(j + 1);
+                        }
+                    }
+                }
+                b'(' => {
+                    j = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
+                    continue;
+                }
+                b'[' => {
+                    j = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
+                    continue;
+                }
+                b'{' => {
+                    j = matching_delim_end(bytes, j, b'{', b'}')?.ok_or_else(unclosed)?;
+                    continue;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        Err(unclosed())
+    }
+
+    fn skip_cfg_test_operand(bytes: &[u8], start: usize, end: usize) -> Result<usize, String> {
+        let malformed =
+            || format!("malformed attributed #[cfg(test)] expression operand at byte {start}");
+        let unclosed =
+            || format!("unclosed attributed #[cfg(test)] expression operand at byte {start}");
+        let mut j = skip_rust_ws(bytes, start);
+        while j < end && matches!(bytes[j], b'-' | b'!' | b'*' | b'&' | b'+') {
+            j = skip_rust_ws(bytes, j + 1);
+        }
+        if j >= end {
+            return Err(malformed());
+        }
+        if matches!(bytes[j], b'(' | b'[' | b'{') {
+            let (open, close) = match bytes[j] {
+                b'(' => (b'(', b')'),
+                b'[' => (b'[', b']'),
+                _ => (b'{', b'}'),
+            };
+            j = matching_delim_end(bytes, j, open, close)?.ok_or_else(unclosed)?;
+        } else if let Some(lit_end) = rust_literal_end(bytes, j)? {
+            j = lit_end.min(end);
+        } else if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+            let Some(ident_end) = rust_ident_end(bytes, j) else {
+                return Err(malformed());
+            };
+            j = ident_end;
+            loop {
+                let k = skip_rust_ws(bytes, j);
+                if bytes.get(k) == Some(&b':')
+                    && bytes.get(skip_rust_ws(bytes, k + 1)) == Some(&b':')
+                {
+                    let second = skip_rust_ws(bytes, k + 1);
+                    let after = skip_rust_ws(bytes, second + 1);
+                    if bytes.get(after) == Some(&b'<') {
+                        j = skip_cfg_test_angle_group(bytes, after, end)?;
+                    } else if let Some(next_end) = rust_ident_end(bytes, after) {
+                        j = next_end;
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        } else if bytes[j].is_ascii_digit() {
+            j += 1;
+            while j < end
+                && (bytes[j].is_ascii_alphanumeric()
+                    || bytes[j] == b'_'
+                    || (bytes[j] == b'.' && bytes.get(j + 1).is_some_and(|b| b.is_ascii_digit())))
+            {
+                j += 1;
+            }
+        } else {
+            return Err(malformed());
+        }
+        loop {
+            let k = skip_rust_ws(bytes, j);
+            if bytes.get(k) == Some(&b'.') {
+                let m = skip_rust_ws(bytes, k + 1);
+                if let Some(ident_end) = rust_ident_end(bytes, m) {
+                    j = ident_end;
+                } else if matches!(bytes.get(m), Some(b) if b.is_ascii_digit()) {
+                    let mut digits = m;
+                    while digits < end && bytes[digits].is_ascii_digit() {
+                        digits += 1;
+                    }
+                    j = digits;
+                } else {
+                    return Err(malformed());
+                }
+                continue;
+            }
+            if bytes.get(k) == Some(&b'?') {
+                j = k + 1;
+                continue;
+            }
+            if bytes.get(k) == Some(&b'(') {
+                j = matching_delim_end(bytes, k, b'(', b')')?.ok_or_else(unclosed)?;
+                continue;
+            }
+            if bytes.get(k) == Some(&b'[') {
+                j = matching_delim_end(bytes, k, b'[', b']')?.ok_or_else(unclosed)?;
+                continue;
+            }
+            break;
+        }
+        Ok(j)
+    }
+
+    fn skip_cfg_test_type(bytes: &[u8], start: usize, end: usize) -> Result<usize, String> {
+        let malformed = || format!("malformed attributed #[cfg(test)] cast type at byte {start}");
+        let unclosed = || format!("unclosed attributed #[cfg(test)] cast type at byte {start}");
+        let mut j = skip_rust_ws(bytes, start);
+        loop {
+            match bytes.get(j) {
+                Some(b'&') | Some(b'*') => {
+                    j = skip_rust_ws(bytes, j + 1);
+                }
+                Some(b'\'') => {
+                    let ident_start = skip_rust_ws(bytes, j + 1);
+                    let Some(ident_end) = rust_ident_end(bytes, ident_start) else {
+                        return Err(malformed());
+                    };
+                    j = skip_rust_ws(bytes, ident_end);
+                }
+                _ => break,
+            }
+        }
+        if j >= end {
+            return Err(malformed());
+        }
+        if bytes[j] == b'(' {
+            j = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
+        } else if bytes[j] == b'[' {
+            j = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
+        } else if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+            let Some(ident_end) = rust_ident_end(bytes, j) else {
+                return Err(malformed());
+            };
+            j = ident_end;
+            loop {
+                let k = skip_rust_ws(bytes, j);
+                if bytes.get(k) == Some(&b':')
+                    && bytes.get(skip_rust_ws(bytes, k + 1)) == Some(&b':')
+                {
+                    let second = skip_rust_ws(bytes, k + 1);
+                    let after = skip_rust_ws(bytes, second + 1);
+                    if bytes.get(after) == Some(&b'<') {
+                        j = skip_cfg_test_angle_group(bytes, after, end)?;
+                    } else if let Some(next_end) = rust_ident_end(bytes, after) {
+                        j = next_end;
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+                if bytes.get(k) == Some(&b'<') {
+                    j = skip_cfg_test_angle_group(bytes, k, end)?;
+                    continue;
+                }
+                if bytes.get(k) == Some(&b'(') {
+                    j = matching_delim_end(bytes, k, b'(', b')')?.ok_or_else(unclosed)?;
+                    continue;
+                }
+                break;
+            }
+        } else {
+            return Err(malformed());
+        }
+        Ok(j)
+    }
+
+    fn cfg_test_binary_op_len(bytes: &[u8], j: usize, end: usize) -> Option<usize> {
+        let byte = *bytes.get(j)?;
+        let next = if j + 1 < end {
+            bytes.get(j + 1).copied()
+        } else {
+            None
+        };
+        match byte {
+            b'=' => match next {
+                Some(b'=') => Some(2),
+                Some(b'>') => None,
+                _ => Some(1),
+            },
+            b'!' => (next == Some(b'=')).then_some(2),
+            b'<' => {
+                if matches!(next, Some(b'=') | Some(b'<')) {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            b'>' => {
+                if matches!(next, Some(b'=') | Some(b'>')) {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            b'&' => {
+                if matches!(next, Some(b'&') | Some(b'=')) {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            b'|' => {
+                if matches!(next, Some(b'|') | Some(b'=')) {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'^' => {
+                if next == Some(b'=') {
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn cfg_test_statement_start_binary_op(bytes: &[u8], j: usize, op_len: usize) -> bool {
+        match bytes.get(j) {
+            Some(b'-') | Some(b'*') => op_len == 1,
+            Some(b'&') => op_len == 1 || (op_len == 2 && bytes.get(j + 1) == Some(&b'&')),
+            Some(b'|') => op_len == 1 || (op_len == 2 && bytes.get(j + 1) == Some(&b'|')),
+            _ => false,
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CfgDelimKind {
+        Other,
+        StructBody,
+        EnumBody,
+        FnParams,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CfgDeclContext {
+        Expr,
+        TypeDecl,
+        GenericParams,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CfgPendingDecl {
+        None,
+        StructOrUnion,
+        Enum,
+        FnParams,
+        GenericHeader,
+    }
+
+    #[derive(Clone, Copy)]
+    struct CfgDelimFrame {
+        kind: CfgDelimKind,
+        pending_decl: CfgPendingDecl,
+        in_where: bool,
+        header_angle_depth: usize,
+        enum_expect_variant_brace: bool,
+        enum_in_discriminant: bool,
+    }
+
+    impl CfgDelimFrame {
+        fn new(kind: CfgDelimKind) -> Self {
+            Self {
+                kind,
+                pending_decl: CfgPendingDecl::None,
+                in_where: false,
+                header_angle_depth: 0,
+                enum_expect_variant_brace: false,
+                enum_in_discriminant: false,
+            }
+        }
+    }
+
+    fn is_union_item_header(bytes: &[u8], ident_end: usize) -> Result<bool, String> {
+        let name_start = skip_rust_trivia(bytes, ident_end)?;
+        let Some(name_end) = rust_ident_end(bytes, name_start) else {
+            return Ok(false);
+        };
+        let after_name = skip_rust_trivia(bytes, name_end)?;
+        Ok(matches!(bytes.get(after_name), Some(b'{' | b'<'))
+            || bare_keyword_at(bytes, after_name, b"where"))
+    }
+
+    fn next_depth0_is_fat_arrow(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+        statement_start: usize,
+    ) -> Result<bool, String> {
+        let unclosed =
+            || format!("unclosed attributed #[cfg(test)] expression at byte {statement_start}");
+        let malformed =
+            || format!("malformed attributed #[cfg(test)] expression at byte {statement_start}");
+        let mut angle_depth = 0usize;
+        let mut can_end_expr = false;
+        let mut j = start;
+        while j < end {
+            j = skip_rust_trivia(bytes, j)?;
+            if j >= end {
+                break;
+            }
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
+                j = lit_end.min(end);
+                if angle_depth == 0 {
+                    can_end_expr = true;
+                }
+                continue;
+            }
+            if bytes[j].is_ascii_digit() {
+                j += 1;
+                while j < end
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || bytes[j] == b'_'
+                        || (bytes[j] == b'.'
+                            && bytes.get(j + 1).is_some_and(|b| b.is_ascii_digit())))
+                {
+                    j += 1;
+                }
+                if angle_depth == 0 {
+                    can_end_expr = true;
+                }
+                continue;
+            }
+            if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+                let Some(ident_end) = rust_ident_end(bytes, j) else {
+                    return Err(malformed());
+                };
+                let ident = &bytes[j..ident_end];
+                let is_raw = ident.starts_with(b"r#");
+                if angle_depth == 0 {
+                    can_end_expr = is_raw
+                        || !matches!(
+                            ident,
+                            b"return"
+                                | b"break"
+                                | b"continue"
+                                | b"move"
+                                | b"let"
+                                | b"if"
+                                | b"else"
+                                | b"match"
+                                | b"for"
+                                | b"while"
+                                | b"loop"
+                                | b"in"
+                                | b"ref"
+                                | b"mut"
+                                | b"dyn"
+                                | b"const"
+                                | b"unsafe"
+                                | b"async"
+                                | b"try"
+                                | b"yield"
+                                | b"box"
+                                | b"become"
+                                | b"do"
+                                | b"crate"
+                                | b"super"
+                        );
+                }
+                j = ident_end;
+                continue;
+            }
+            match bytes[j] {
+                b'(' => {
+                    let close = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
+                    if close > end {
+                        return Err(unclosed());
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
+                    j = close;
+                    continue;
+                }
+                b'[' => {
+                    let close = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
+                    if close > end {
+                        return Err(unclosed());
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
+                    j = close;
+                    continue;
+                }
+                b'{' => {
+                    let close = matching_delim_end(bytes, j, b'{', b'}')?.ok_or_else(unclosed)?;
+                    if close > end {
+                        return Err(unclosed());
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
+                    j = close;
+                    continue;
+                }
+                b'<' => {
+                    let turbofish = match previous_non_ws_byte(bytes, j) {
+                        Some((colon, b':')) => {
+                            matches!(previous_non_ws_byte(bytes, colon), Some((_, b':')))
+                        }
+                        _ => false,
+                    };
+                    if angle_depth > 0 || turbofish || !can_end_expr {
+                        angle_depth += 1;
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'>' => {
+                    let prev_arrow_or_fat = matches!(
+                        previous_non_ws_byte(bytes, j),
+                        Some((_, b'-')) | Some((_, b'='))
+                    );
+                    if angle_depth > 0 && !prev_arrow_or_fat {
+                        angle_depth -= 1;
+                        if angle_depth == 0 {
+                            can_end_expr = true;
+                        }
+                    } else if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'?' => {
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'=' if bytes.get(j + 1) == Some(&b'>') => return Ok(true),
+                b';' | b'}' | b')' | b']' => return Ok(false),
+                b',' if angle_depth == 0 => return Ok(false),
+                _ => {
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn consume_cfg_test_block_tail(
+        bytes: &[u8],
+        start_after_block: usize,
+        end: usize,
+        statement_start: usize,
+        allow_statement_start_tail: bool,
+    ) -> Result<Option<usize>, String> {
+        let malformed =
+            || format!("malformed attributed #[cfg(test)] expression at byte {statement_start}");
+        let unclosed =
+            || format!("unclosed attributed #[cfg(test)] expression at byte {statement_start}");
+        let mut j = skip_rust_ws(bytes, start_after_block);
+        let mut continued = false;
+        loop {
+            j = skip_rust_ws(bytes, j);
+            let Some(&byte) = bytes.get(j) else {
+                break;
+            };
+            if byte == b'.' {
+                let m = skip_rust_ws(bytes, j + 1);
+                if !allow_statement_start_tail && !continued && bytes.get(m) == Some(&b'.') {
+                    break;
+                }
+                if let Some(ident_end) = rust_ident_end(bytes, m) {
+                    j = ident_end;
+                } else if matches!(bytes.get(m), Some(b) if b.is_ascii_digit()) {
+                    let mut digits = m;
+                    while digits < end && bytes[digits].is_ascii_digit() {
+                        digits += 1;
+                    }
+                    j = digits;
+                } else {
+                    return Err(malformed());
+                }
+                continued = true;
+                continue;
+            }
+            if byte == b'?' {
+                j += 1;
+                continued = true;
+                continue;
+            }
+            if byte == b'(' {
+                if !allow_statement_start_tail && !continued {
+                    break;
+                }
+                j = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
+                continued = true;
+                continue;
+            }
+            if byte == b'[' {
+                if !allow_statement_start_tail && !continued {
+                    break;
+                }
+                j = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
+                continued = true;
+                continue;
+            }
+            if keyword_at(bytes, j, b"as") {
+                let after = skip_rust_ws(bytes, j + 2);
+                j = skip_cfg_test_type(bytes, after, end)?;
+                continued = true;
+                continue;
+            }
+            if let Some(op_len) = cfg_test_binary_op_len(bytes, j, end) {
+                if !allow_statement_start_tail
+                    && !continued
+                    && cfg_test_statement_start_binary_op(bytes, j, op_len)
+                {
+                    break;
+                }
+                let after = skip_rust_ws(bytes, j + op_len);
+                j = skip_cfg_test_operand(bytes, after, end)?;
+                continued = true;
+                continue;
+            }
+            break;
+        }
+        let k = skip_rust_ws(bytes, j);
+        if continued {
+            if k < end && (bytes[k] == b';' || bytes[k] == b',') {
+                return Ok(Some(k + 1));
+            }
+            if k < end && matches!(bytes[k], b'}' | b')' | b']') {
+                return Ok(Some(k));
+            }
+            if k >= end {
+                return Err(unclosed());
+            }
+            return Err(malformed());
+        }
+        if k < end && (bytes[k] == b';' || bytes[k] == b',') {
+            return Ok(Some(k + 1));
+        }
+        let may_continue_match_arm = k < end
+            && ((bytes[k] == b'=' && bytes.get(k + 1) == Some(&b'>'))
+                || bytes[k] == b'|'
+                || (bytes[k] == b'.' && bytes.get(skip_rust_ws(bytes, k + 1)) == Some(&b'.'))
+                || bare_keyword_at(bytes, k, b"if"));
+        if may_continue_match_arm && next_depth0_is_fat_arrow(bytes, k, end, statement_start)? {
+            return Err(format!(
+                "unsupported attributed #[cfg(test)] match arm at byte {k}"
+            ));
+        }
+        Ok(Some(k))
+    }
+
+    fn cfg_test_simple_comma_terminated(
+        bytes: &[u8],
+        start: usize,
+        comma: usize,
+    ) -> Result<bool, String> {
+        let mut j = skip_rust_ws(bytes, start);
+        if matches!(
+            bytes.get(j),
+            Some(b'&') | Some(b'*') | Some(b'!') | Some(b'-') | Some(b'+')
+        ) {
+            j = skip_rust_ws(bytes, j + 1);
+        }
+        if j >= comma {
+            return Ok(false);
+        }
+        let end = if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+            let Some(ident_end) = rust_ident_end(bytes, j) else {
+                return Ok(false);
+            };
+            ident_end
+        } else if bytes[j].is_ascii_digit() || rust_literal_end(bytes, j)?.is_some() {
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
+                lit_end.min(comma)
+            } else {
+                let mut k = j;
+                while k < comma
+                    && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_' || bytes[k] == b'.')
+                {
+                    k += 1;
+                }
+                k
+            }
+        } else {
+            return Ok(false);
+        };
+        Ok(skip_rust_ws(bytes, end) == comma)
+    }
+
+    fn find_cfg_test_control_body_start(
+        bytes: &[u8],
+        header_start: usize,
+        end: usize,
+        is_for: bool,
+        allow_let: bool,
+        statement_start: usize,
+    ) -> Result<usize, String> {
+        let unclosed =
+            || format!("unclosed attributed #[cfg(test)] statement at byte {statement_start}");
+        let malformed =
+            || format!("malformed attributed #[cfg(test)] statement at byte {statement_start}");
+        let mut in_pattern = is_for;
+        let mut angle_depth = 0usize;
+        let mut can_end_expr = false;
+        let mut j = header_start;
+        while j < end {
+            j = skip_rust_trivia(bytes, j)?;
+            if j >= end {
+                break;
+            }
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
+                j = lit_end.min(end);
+                if angle_depth == 0 {
+                    can_end_expr = !in_pattern;
+                }
+                continue;
+            }
+            if bytes[j].is_ascii_digit() {
+                j += 1;
+                while j < end
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || bytes[j] == b'_'
+                        || (bytes[j] == b'.'
+                            && bytes.get(j + 1).is_some_and(|b| b.is_ascii_digit())))
+                {
+                    j += 1;
+                }
+                if angle_depth == 0 {
+                    can_end_expr = !in_pattern;
+                }
+                continue;
+            }
+            match bytes[j] {
+                b'(' => {
+                    j = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
+                    if angle_depth == 0 {
+                        can_end_expr = !in_pattern;
+                    }
+                    continue;
+                }
+                b'[' => {
+                    j = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
+                    if angle_depth == 0 {
+                        can_end_expr = !in_pattern;
+                    }
+                    continue;
+                }
+                b'{' => {
+                    if angle_depth > 0 {
+                        j = matching_delim_end(bytes, j, b'{', b'}')?.ok_or_else(unclosed)?;
+                        continue;
+                    }
+                    if in_pattern || !can_end_expr {
+                        return Err(format!(
+                            "unsupported attributed #[cfg(test)] control-flow condition block at byte {j}"
+                        ));
+                    }
+                    return Ok(j);
+                }
+                b';' | b'}' | b')' | b']' => {
+                    return Err(malformed());
+                }
+                b'#' => {
+                    let bracket = skip_rust_trivia(bytes, j + 1)?;
+                    if bytes.get(bracket) == Some(&b'[') {
+                        j = matching_delim_end(bytes, bracket, b'[', b']')?.ok_or_else(unclosed)?;
+                        if angle_depth == 0 {
+                            can_end_expr = false;
+                        }
+                        continue;
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'-' if angle_depth == 0 && bytes.get(j + 1) == Some(&b'>') => {
+                    return Err(format!(
+                        "unsupported attributed #[cfg(test)] control-flow header arrow at byte {j}"
+                    ));
+                }
+                b'<' => {
+                    let turbofish = match previous_non_ws_byte(bytes, j) {
+                        Some((colon, b':')) => {
+                            matches!(previous_non_ws_byte(bytes, colon), Some((_, b':')))
+                        }
+                        _ => false,
+                    };
+                    if angle_depth > 0 {
+                        angle_depth += 1;
+                    } else if turbofish {
+                        angle_depth = 1;
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'>' => {
+                    let prev_arrow_or_fat = matches!(
+                        previous_non_ws_byte(bytes, j),
+                        Some((_, b'-')) | Some((_, b'='))
+                    );
+                    if angle_depth > 0 && !prev_arrow_or_fat {
+                        angle_depth -= 1;
+                        if angle_depth == 0 {
+                            can_end_expr = !in_pattern;
+                        }
+                    } else if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'\'' => {
+                    j += 1;
+                    if let Some(ident_end) = rust_ident_end(bytes, j) {
+                        j = ident_end;
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    continue;
+                }
+                b'=' if angle_depth == 0 => {
+                    let prev_b = j.checked_sub(1).map(|p| bytes[p]);
+                    let next_b = bytes.get(j + 1).copied();
+                    let standalone_eq = !matches!(
+                        prev_b,
+                        Some(
+                            b'!' | b'<'
+                                | b'>'
+                                | b'='
+                                | b'+'
+                                | b'-'
+                                | b'*'
+                                | b'/'
+                                | b'%'
+                                | b'&'
+                                | b'|'
+                                | b'^'
+                                | b'.'
+                        )
+                    ) && !matches!(next_b, Some(b'=' | b'>'));
+                    if in_pattern && standalone_eq {
+                        in_pattern = false;
+                    }
+                    can_end_expr = false;
+                    j += 1;
+                    continue;
+                }
+                b'?' if angle_depth == 0 => {
+                    can_end_expr = !in_pattern;
+                    j += 1;
+                    continue;
+                }
+                b if b.is_ascii_alphabetic() || b == b'_' => {
+                    let Some(ident_end) = rust_ident_end(bytes, j) else {
+                        return Err(malformed());
+                    };
+                    let ident = &bytes[j..ident_end];
+                    let is_raw = ident.starts_with(b"r#");
+                    j = ident_end;
+                    if angle_depth > 0 {
+                        continue;
+                    }
+                    if is_raw {
+                        can_end_expr = !in_pattern;
+                    } else if ident == b"let" && allow_let {
+                        in_pattern = true;
+                        can_end_expr = false;
+                    } else if ident == b"in" && is_for && in_pattern {
+                        in_pattern = false;
+                        can_end_expr = false;
+                    } else if matches!(
+                        ident,
+                        b"if"
+                            | b"else"
+                            | b"while"
+                            | b"for"
+                            | b"match"
+                            | b"loop"
+                            | b"unsafe"
+                            | b"async"
+                            | b"const"
+                            | b"move"
+                            | b"try"
+                            | b"return"
+                            | b"break"
+                            | b"continue"
+                            | b"yield"
+                            | b"let"
+                            | b"in"
+                            | b"macro"
+                            | b"macro_rules"
+                            | b"fn"
+                            | b"struct"
+                            | b"enum"
+                            | b"union"
+                            | b"trait"
+                            | b"impl"
+                            | b"mod"
+                            | b"static"
+                            | b"use"
+                            | b"extern"
+                            | b"pub"
+                            | b"where"
+                            | b"do"
+                            | b"box"
+                            | b"become"
+                    ) {
+                        return Err(format!(
+                            "unsupported attributed #[cfg(test)] control-flow condition keyword at byte {j}: {}",
+                            String::from_utf8_lossy(ident)
+                        ));
+                    } else if matches!(
+                        ident,
+                        b"as" | b"mut" | b"ref" | b"dyn" | b"crate" | b"super"
+                    ) {
+                        can_end_expr = false;
+                    } else {
+                        can_end_expr = !in_pattern;
+                    }
+                    continue;
+                }
+                _ => {
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                }
+            }
+        }
+        Err(unclosed())
+    }
+
+    fn find_cfg_test_statement_end(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+        decl_context: CfgDeclContext,
+    ) -> Result<Option<usize>, String> {
+        let in_type_decl = decl_context != CfgDeclContext::Expr;
+        let in_generic_params = decl_context == CfgDeclContext::GenericParams;
+        if !cfg_test_statement_start(bytes, start)? {
+            return Ok(None);
+        }
+        let first_end = rust_ident_end(bytes, start);
+        let first: &[u8] = first_end
+            .map(|ident_end| &bytes[start..ident_end])
+            .unwrap_or(b"");
+        let is_if = first == b"if";
+        let control =
+            is_if || first == b"match" || first == b"for" || first == b"while" || first == b"loop";
+        let unclosed = || format!("unclosed attributed #[cfg(test)] statement at byte {start}");
+        let malformed = || format!("malformed attributed #[cfg(test)] statement at byte {start}");
+        if control {
+            let after_first = skip_rust_trivia(bytes, start + first.len())?;
+            let mut j = if first == b"loop" {
+                if bytes.get(after_first) != Some(&b'{') {
+                    return Err(malformed());
+                }
+                matching_delim_end(bytes, after_first, b'{', b'}')?.ok_or_else(unclosed)?
+            } else {
+                let body_open = find_cfg_test_control_body_start(
+                    bytes,
+                    after_first,
+                    end,
+                    first == b"for",
+                    is_if || first == b"while",
+                    start,
+                )?;
+                matching_delim_end(bytes, body_open, b'{', b'}')?.ok_or_else(unclosed)?
+            };
+            if is_if {
+                loop {
+                    let k = skip_rust_trivia(bytes, j)?;
+                    if !keyword_at(bytes, k, b"else") {
+                        break;
+                    }
+                    let after_else = skip_rust_trivia(bytes, k + 4)?;
+                    if keyword_at(bytes, after_else, b"if") {
+                        let after_else_if = skip_rust_trivia(bytes, after_else + 2)?;
+                        let body_open = find_cfg_test_control_body_start(
+                            bytes,
+                            after_else_if,
+                            end,
+                            false,
+                            true,
+                            start,
+                        )?;
+                        j = matching_delim_end(bytes, body_open, b'{', b'}')?
+                            .ok_or_else(unclosed)?;
+                    } else if bytes.get(after_else) == Some(&b'{') {
+                        j = matching_delim_end(bytes, after_else, b'{', b'}')?
+                            .ok_or_else(unclosed)?;
+                        break;
+                    } else {
+                        return Err(malformed());
+                    }
+                }
+            }
+            return consume_cfg_test_block_tail(bytes, j, end, start, false);
+        }
+        let is_colon_prefixed = matches!(bytes.get(start), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
+            && first_end.is_some_and(|ident_end| {
+                let colon = skip_rust_ws(bytes, ident_end);
+                bytes.get(colon) == Some(&b':')
+                    && bytes.get(skip_rust_ws(bytes, colon + 1)) != Some(&b':')
+            });
+        let is_type_decl = in_generic_params || (is_colon_prefixed && in_type_decl);
+        let block_led = bytes.get(start) == Some(&b'{');
+        let is_assignment = !in_generic_params
+            && matches!(bytes.get(start), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
+            && first_end.is_some_and(|ident_end| {
+                let eq = skip_rust_ws(bytes, ident_end);
+                if bytes.get(eq) != Some(&b'=') {
+                    return false;
+                }
+                let after = skip_rust_ws(bytes, eq + 1);
+                !matches!(bytes.get(after), Some(b'=') | Some(b'>'))
+            });
+        let allow_comma = !is_assignment
+            && !(first == b"let"
+                || first == b"return"
+                || first == b"break"
+                || first == b"continue"
+                || first == b"move");
+        let mut angle_depth = 0usize;
+        let mut can_end_expr = false;
+        let mut saw_ambiguous_comma_expr = false;
+        let mut j = start;
+        while j < end {
+            j = skip_rust_trivia(bytes, j)?;
+            if j >= end {
+                break;
+            }
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
+                j = lit_end.min(end);
+                if angle_depth == 0 {
+                    can_end_expr = true;
+                }
+                continue;
+            }
+            if bytes[j].is_ascii_digit() {
+                j += 1;
+                while j < end
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || bytes[j] == b'_'
+                        || (bytes[j] == b'.'
+                            && bytes.get(j + 1).is_some_and(|b| b.is_ascii_digit())))
+                {
+                    j += 1;
+                }
+                if angle_depth == 0 {
+                    can_end_expr = true;
+                }
+                continue;
+            }
+            if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+                let Some(ident_end) = rust_ident_end(bytes, j) else {
+                    return Err(malformed());
+                };
+                let ident = &bytes[j..ident_end];
+                let is_raw = ident.starts_with(b"r#");
+                if !is_raw && ident == b"as" {
+                    return Err(format!(
+                        "unsupported attributed #[cfg(test)] cast expression at byte {j}"
+                    ));
+                }
+                if angle_depth == 0 {
+                    can_end_expr = is_raw
+                        || !matches!(
+                            ident,
+                            b"return"
+                                | b"break"
+                                | b"continue"
+                                | b"move"
+                                | b"let"
+                                | b"if"
+                                | b"else"
+                                | b"match"
+                                | b"for"
+                                | b"while"
+                                | b"loop"
+                                | b"in"
+                                | b"ref"
+                                | b"mut"
+                                | b"dyn"
+                                | b"const"
+                                | b"unsafe"
+                                | b"async"
+                                | b"try"
+                                | b"yield"
+                                | b"box"
+                                | b"become"
+                                | b"do"
+                                | b"crate"
+                                | b"super"
+                        );
+                }
+                j = ident_end;
+                continue;
+            }
+            match bytes[j] {
+                b'=' if bytes.get(j + 1) == Some(&b'>') => {
+                    return Err(format!(
+                        "unsupported attributed #[cfg(test)] match arm at byte {j}"
+                    ));
+                }
+                b'-' if angle_depth == 0 && !is_type_decl && bytes.get(j + 1) == Some(&b'>') => {
+                    saw_ambiguous_comma_expr = true;
+                    can_end_expr = false;
+                    j += 2;
+                    continue;
+                }
+                b'|' if angle_depth == 0 && !is_type_decl => {
+                    if !can_end_expr {
+                        saw_ambiguous_comma_expr = true;
+                    }
+                    can_end_expr = false;
+                    j += 1;
+                    continue;
+                }
+                b'<' => {
+                    let turbofish = match previous_non_ws_byte(bytes, j) {
+                        Some((colon, b':')) => {
+                            matches!(previous_non_ws_byte(bytes, colon), Some((_, b':')))
+                        }
+                        _ => false,
+                    };
+                    if is_type_decl || angle_depth > 0 || turbofish {
+                        angle_depth += 1;
+                    } else if !can_end_expr {
+                        saw_ambiguous_comma_expr = true;
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'>' => {
+                    let prev_arrow_or_fat = matches!(
+                        previous_non_ws_byte(bytes, j),
+                        Some((_, b'-')) | Some((_, b'='))
+                    );
+                    if angle_depth > 0 && !prev_arrow_or_fat {
+                        angle_depth -= 1;
+                        if angle_depth == 0 {
+                            can_end_expr = true;
+                        }
+                    } else if angle_depth == 0 {
+                        if !prev_arrow_or_fat && in_generic_params && allow_comma {
+                            return Ok(Some(j));
+                        }
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'(' => {
+                    j = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
+                    continue;
+                }
+                b'[' => {
+                    j = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
+                    continue;
+                }
+                b'{' => {
+                    j = matching_delim_end(bytes, j, b'{', b'}')?.ok_or_else(unclosed)?;
+                    if block_led && angle_depth == 0 {
+                        return consume_cfg_test_block_tail(bytes, j, end, start, false);
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
+                    continue;
+                }
+                b'?' => {
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'}' | b')' | b']' => {
+                    if angle_depth > 0 {
+                        return Err(malformed());
+                    }
+                    if allow_comma {
+                        return Ok(Some(j));
+                    }
+                    return Err(unclosed());
+                }
+                b';' => {
+                    if angle_depth > 0 {
+                        return Err(malformed());
+                    }
+                    return Ok(Some(j + 1));
+                }
+                b',' if allow_comma && angle_depth == 0 => {
+                    if saw_ambiguous_comma_expr {
+                        return Err(format!(
+                            "unsupported attributed #[cfg(test)] comma-terminated expression at byte {j}"
+                        ));
+                    }
+                    if is_colon_prefixed
+                        || in_generic_params
+                        || cfg_test_simple_comma_terminated(bytes, start, j)?
+                    {
+                        return Ok(Some(j + 1));
+                    }
+                    return Err(format!(
+                        "unsupported attributed #[cfg(test)] comma-terminated expression at byte {j}"
+                    ));
+                }
+                _ => {
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                }
+            }
+            j += 1;
+        }
+        Err(unclosed())
+    }
+
+    fn parse_cfg_test_item(
+        bytes: &[u8],
+        attr_end: usize,
+        decl_context: CfgDeclContext,
+    ) -> Result<Option<(usize, Vec<String>)>, String> {
+        let mut j = skip_rust_ws(bytes, attr_end);
+        loop {
+            j = skip_rust_trivia(bytes, j)?;
+            if !is_cfg_attribute_start(bytes, j)? {
+                break;
+            }
+            let (end, _, _) = parse_cfg_attribute_end(bytes, j)?
+                .ok_or_else(|| format!("malformed #[cfg(test)] attribute at byte {j}"))?;
+            j = end;
+        }
+        if j >= bytes.len() {
+            return Err("malformed #[cfg(test)] item: unexpected end of input".to_string());
+        }
+        let mut saw_item_qualifier = false;
+        loop {
+            j = skip_rust_ws(bytes, j);
+            if keyword_at(bytes, j, b"pub") {
+                saw_item_qualifier = true;
+                j = skip_rust_ws(bytes, j + 3);
+                if bytes.get(j) == Some(&b'(') {
+                    j = matching_delim_end(bytes, j, b'(', b')')?
+                        .ok_or_else(|| "malformed #[cfg(test)] visibility".to_string())?;
+                }
+                continue;
+            }
+            break;
+        }
+        loop {
+            j = skip_rust_ws(bytes, j);
+            if keyword_at(bytes, j, b"unsafe") {
+                saw_item_qualifier = true;
+                j += 6;
+                continue;
+            }
+            if keyword_at(bytes, j, b"async") {
+                let after = skip_rust_trivia(bytes, j + 5)?;
+                if !saw_item_qualifier && keyword_at(bytes, after, b"move") {
+                    let after_move = skip_rust_trivia(bytes, after + 4)?;
+                    if bytes.get(after_move) == Some(&b'{') {
+                        j = after_move;
+                        break;
+                    }
+                }
+                saw_item_qualifier = true;
+                j = after;
+                continue;
+            }
+            if keyword_at(bytes, j, b"default") {
+                saw_item_qualifier = true;
+                j += 7;
+                continue;
+            }
+            if keyword_at(bytes, j, b"extern") {
+                let after = skip_rust_ws(bytes, j + 6);
+                if keyword_at(bytes, after, b"crate") {
+                    break;
+                }
+                saw_item_qualifier = true;
+                j = after;
+                if bytes.get(j) == Some(&b'"') {
+                    j = rust_literal_end(bytes, j)?
+                        .ok_or_else(|| "unclosed #[cfg(test)] extern ABI".to_string())?;
+                }
+                continue;
+            }
+            if keyword_at(bytes, j, b"const") {
+                let after = skip_rust_trivia(bytes, j + 5)?;
+                let is_const_extern_item = keyword_at(bytes, after, b"extern")
+                    && !keyword_at(bytes, skip_rust_trivia(bytes, after + 6)?, b"crate");
+                if keyword_at(bytes, after, b"fn")
+                    || keyword_at(bytes, after, b"unsafe")
+                    || keyword_at(bytes, after, b"async")
+                    || is_const_extern_item
+                {
+                    saw_item_qualifier = true;
+                    j = after;
+                    continue;
+                }
+                if !saw_item_qualifier && bytes.get(after) == Some(&b'{') {
+                    j = after;
+                    break;
+                }
+                if !saw_item_qualifier && decl_context == CfgDeclContext::GenericParams {
+                    let end = find_cfg_test_statement_end(bytes, after, bytes.len(), decl_context)?
+                        .ok_or_else(|| {
+                            format!(
+                                "malformed attributed #[cfg(test)] const generic parameter at byte {j}"
+                            )
+                        })?;
+                    return Ok(Some((end, Vec::new())));
+                }
+                break;
+            }
+            break;
+        }
+        j = skip_rust_ws(bytes, j);
+        if j >= bytes.len() {
+            return Err("malformed #[cfg(test)] item: unexpected end of input".to_string());
+        }
+        for keyword in [
+            b"let".as_slice(),
+            b"if",
+            b"match",
+            b"for",
+            b"while",
+            b"loop",
+            b"return",
+            b"break",
+            b"continue",
+            b"move",
+            b"true",
+            b"false",
+        ] {
+            if keyword_at(bytes, j, keyword) {
+                let end = find_cfg_test_statement_end(bytes, j, bytes.len(), decl_context)?
+                    .ok_or_else(|| {
+                        format!("malformed attributed #[cfg(test)] statement at byte {j}")
+                    })?;
+                return Ok(Some((end, Vec::new())));
+            }
+        }
+        for keyword in [b"else".as_slice(), b"in", b"as", b"where", b"await"] {
+            if keyword_at(bytes, j, keyword) {
+                return Err(format!(
+                    "unsupported attributed #[cfg(test)] keyword at byte {j}: {}",
+                    String::from_utf8_lossy(keyword)
+                ));
+            }
+        }
+        if keyword_at(bytes, j, b"mod") {
+            j = skip_rust_ws(bytes, j + 3);
+            let name_start = j;
+            let name_end = rust_ident_end(bytes, j)
+                .ok_or_else(|| format!("malformed #[cfg(test)] mod item at byte {name_start}"))?;
+            let name = normalized_raw_ident(&bytes[name_start..name_end]);
+            j = skip_rust_ws(bytes, name_end);
+            if bytes.get(j) == Some(&b';') {
+                return Ok(Some((j + 1, vec![name])));
+            }
+            if bytes.get(j) == Some(&b'{') {
+                let close = matching_delim_end(bytes, j, b'{', b'}')?
+                    .ok_or_else(|| "unclosed #[cfg(test)] mod item".to_string())?;
+                let mut nested = Vec::new();
+                let prefix = vec![name];
+                collect_test_subtree_external_modules(
+                    bytes,
+                    j + 1,
+                    close - 1,
+                    &prefix,
+                    &mut nested,
+                )?;
+                return Ok(Some((close, nested)));
+            }
+            return Err(format!("malformed #[cfg(test)] mod item at byte {j}"));
+        }
+        let block_items: &[&[u8]] = &[
+            b"impl",
+            b"fn",
+            b"struct",
+            b"enum",
+            b"union",
+            b"trait",
+            b"macro_rules",
+        ];
+        for keyword in block_items {
+            if keyword_at(bytes, j, keyword) {
+                let end =
+                    find_item_block_or_semi_end(bytes, j + keyword.len())?.ok_or_else(|| {
+                        format!(
+                            "malformed #[cfg(test)] {} item at byte {j}",
+                            String::from_utf8_lossy(keyword)
+                        )
+                    })?;
+                return Ok(Some((end, Vec::new())));
+            }
+        }
+        let semi_items: &[&[u8]] = &[b"const", b"static", b"type", b"use", b"extern"];
+        for keyword in semi_items {
+            if keyword_at(bytes, j, keyword) {
+                let end = find_item_semi_end(bytes, j + keyword.len())?.ok_or_else(|| {
+                    format!(
+                        "malformed #[cfg(test)] {} item at byte {j}",
+                        String::from_utf8_lossy(keyword)
+                    )
+                })?;
+                return Ok(Some((end, Vec::new())));
+            }
+        }
+        if keyword_at(bytes, j, b"macro") {
+            return Err(format!("unsupported #[cfg(test)] item 'macro' at byte {j}"));
+        }
+        if let Some(end) = cfg_test_macro_invocation_end(bytes, j)? {
+            return Ok(Some((end, Vec::new())));
+        }
+        if cfg_test_statement_start(bytes, j)? {
+            let end = find_cfg_test_statement_end(bytes, j, bytes.len(), decl_context)?
+                .ok_or_else(|| {
+                    format!("malformed attributed #[cfg(test)] statement at byte {j}")
+                })?;
+            return Ok(Some((end, Vec::new())));
+        }
+        Err(format!("unsupported #[cfg(test)] item at byte {j}"))
+    }
+
+    fn normalized_raw_ident(bytes: &[u8]) -> String {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        if let Some(stripped) = text.strip_prefix("r#") {
+            stripped.to_string()
+        } else {
+            text
+        }
+    }
+
+    fn is_rust_non_path_keyword(ident: &str) -> bool {
+        matches!(
+            ident,
+            "as" | "async"
+                | "await"
+                | "break"
+                | "const"
+                | "continue"
+                | "dyn"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "in"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "return"
+                | "Self"
+                | "static"
+                | "struct"
+                | "trait"
+                | "true"
+                | "type"
+                | "unsafe"
+                | "use"
+                | "where"
+                | "while"
+                | "abstract"
+                | "become"
+                | "box"
+                | "do"
+                | "final"
+                | "macro"
+                | "override"
+                | "priv"
+                | "try"
+                | "typeof"
+                | "unsized"
+                | "virtual"
+                | "yield"
+        )
+    }
+
+    fn is_valid_macro_path_segment(raw: &str, is_final: bool) -> bool {
+        if let Some(stripped) = raw.strip_prefix("r#") {
+            !matches!(stripped, "self" | "super" | "crate" | "Self")
+        } else if is_rust_non_path_keyword(raw) {
+            false
+        } else {
+            !(is_final && matches!(raw, "self" | "super" | "crate"))
+        }
+    }
+
+    fn inline_mod_keyword_at(bytes: &[u8], at: usize) -> bool {
+        if !keyword_at(bytes, at, b"mod") {
+            return false;
+        }
+        if at > 0 {
+            let previous = bytes[at - 1];
+            if previous.is_ascii_alphanumeric() || previous == b'_' {
+                return false;
+            }
+            if previous == b'#'
+                && at >= 2
+                && bytes[at - 2] == b'r'
+                && (at == 2 || !(bytes[at - 3].is_ascii_alphanumeric() || bytes[at - 3] == b'_'))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn bare_keyword_at(bytes: &[u8], at: usize, keyword: &[u8]) -> bool {
+        if !keyword_at(bytes, at, keyword) {
+            return false;
+        }
+        if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_') {
+            return false;
+        }
+        if at >= 2
+            && bytes[at - 1] == b'#'
+            && bytes[at - 2] == b'r'
+            && (at == 2 || !(bytes[at - 3].is_ascii_alphanumeric() || bytes[at - 3] == b'_'))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn is_validated_macro_path(segments: &[String]) -> bool {
+        let Some(last) = segments.last().map(String::as_str) else {
+            return false;
+        };
+        if !matches!(
+            last,
+            "format"
+                | "format_args"
+                | "vec"
+                | "concat"
+                | "println"
+                | "print"
+                | "eprintln"
+                | "eprint"
+                | "write"
+                | "writeln"
+                | "assert"
+                | "assert_eq"
+                | "assert_ne"
+                | "debug_assert"
+                | "debug_assert_eq"
+                | "debug_assert_ne"
+                | "matches"
+                | "panic"
+                | "unreachable"
+                | "todo"
+                | "dbg"
+        ) {
+            return false;
+        }
+        segments.len() == 1 || segments[0] == "std" || segments[0] == "core"
+    }
+
+    fn skip_production_macro_rules_definition(
+        bytes: &[u8],
+        start: usize,
+    ) -> Result<Option<usize>, String> {
+        if !bare_keyword_at(bytes, start, b"macro_rules") {
+            return Ok(None);
+        }
+        let mut j = skip_rust_trivia(bytes, start + "macro_rules".len())?;
+        if bytes.get(j) != Some(&b'!') {
+            return Ok(None);
+        }
+        j = skip_rust_trivia(bytes, j + 1)?;
+        let Some(name_end) = rust_ident_end(bytes, j) else {
+            return Err(format!(
+                "malformed macro_rules definition missing name at byte {start}"
+            ));
+        };
+        j = skip_rust_trivia(bytes, name_end)?;
+        let (open, close) = match bytes.get(j) {
+            Some(b'{') => (b'{', b'}'),
+            Some(b'(') => (b'(', b')'),
+            Some(b'[') => (b'[', b']'),
+            _ => {
+                return Err(format!(
+                    "malformed macro_rules definition missing delimiter at byte {start}"
+                ));
+            }
+        };
+        let mut end = matching_delim_end(bytes, j, open, close)?
+            .ok_or_else(|| format!("unclosed macro_rules definition at byte {start}"))?;
+        let after = skip_rust_ws(bytes, end);
+        if bytes.get(after) == Some(&b';') {
+            end = after + 1;
+        }
+        Ok(Some(end))
+    }
+
+    fn production_macro_invocation_end(
+        bytes: &[u8],
+        start: usize,
+    ) -> Result<Option<(usize, Vec<String>)>, String> {
+        if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            return Ok(None);
+        }
+        if start >= 2
+            && bytes[start - 1] == b'#'
+            && bytes[start - 2] == b'r'
+            && (start == 2
+                || !(bytes[start - 3].is_ascii_alphanumeric() || bytes[start - 3] == b'_'))
+        {
+            return Ok(None);
+        }
+        let Some(ident_end) = rust_ident_end(bytes, start) else {
+            return Ok(None);
+        };
+        let first_raw = String::from_utf8_lossy(&bytes[start..ident_end]).into_owned();
+        if !is_valid_macro_path_segment(&first_raw, false) {
+            return Ok(None);
+        }
+        let mut last_raw = first_raw;
+        let mut segments = vec![normalized_raw_ident(&bytes[start..ident_end])];
+        let mut j = ident_end;
+        loop {
+            let sep = skip_rust_trivia(bytes, j)?;
+            if let Some(next) = cfg_path_sep_end(bytes, sep) {
+                if let Some(end) = rust_ident_end(bytes, next) {
+                    let raw = String::from_utf8_lossy(&bytes[next..end]).into_owned();
+                    if !is_valid_macro_path_segment(&raw, false) {
+                        return Ok(None);
+                    }
+                    segments.push(normalized_raw_ident(&bytes[next..end]));
+                    last_raw = raw;
+                    j = end;
+                    continue;
+                }
+            }
+            j = sep;
+            break;
+        }
+        if !is_valid_macro_path_segment(&last_raw, true) {
+            return Ok(None);
+        }
+        let bang = skip_rust_trivia(bytes, j)?;
+        if bytes.get(bang) != Some(&b'!') {
+            return Ok(None);
+        }
+        let delim = skip_rust_trivia(bytes, bang + 1)?;
+        let (open, close) = match bytes.get(delim) {
+            Some(b'{') => (b'{', b'}'),
+            Some(b'(') => (b'(', b')'),
+            Some(b'[') => (b'[', b']'),
+            _ => return Ok(None),
+        };
+        let mut end = matching_delim_end(bytes, delim, open, close)?
+            .ok_or_else(|| format!("unclosed macro invocation at byte {start}"))?;
+        let after = skip_rust_ws(bytes, end);
+        if bytes.get(after) == Some(&b';') {
+            end = after + 1;
+        }
+        Ok(Some((end, segments)))
+    }
+
+    fn strip_cfg_test_range(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+        module_path: &mut Vec<String>,
+        out: &mut Vec<u8>,
+        external: &mut Vec<String>,
+        prod_external: &mut Vec<String>,
+        prod_inline: &mut Vec<String>,
+        strip_opaque_macros: bool,
+    ) -> Result<(), String> {
+        let mut delim_stack = vec![CfgDelimFrame::new(CfgDelimKind::Other)];
+        // A module declaration belongs to this module file unless a brace block
+        // encloses it. Balanced delimiters would make the root-frame test
+        // equivalent, but the scan also sees text whose delimiters do not
+        // balance (test fixtures, partially stripped items), and a missed
+        // declaration would hand the child module to the test-only declaration.
+        let mut brace_depth = 0usize;
+        let mut i = start;
+        while i < end {
+            if let Some(lit_end) = rust_literal_end(bytes, i)? {
+                let capped = lit_end.min(end);
+                out.extend_from_slice(&bytes[i..capped]);
+                i = capped;
+                continue;
+            }
+            let attr_start = is_cfg_attribute_start(bytes, i)?;
+            if attr_start {
+                let chain_start = i;
+                let mut cursor = i;
+                let mut saw_cfg_test = false;
+                let mut executable_before_cfg_test: Vec<(usize, usize)> = Vec::new();
+                let mut executable_all: Vec<(usize, usize)> = Vec::new();
+                while let Some((attr_end, is_cfg_test, is_inner)) =
+                    parse_cfg_attribute_end(bytes, cursor)?
+                {
+                    if attr_end > end {
+                        return Err(format!(
+                            "attribute at byte {cursor} escapes its module range"
+                        ));
+                    }
+                    if is_cfg_test {
+                        if is_inner {
+                            return Err(format!(
+                                "unsupported inner #[cfg(test)] attribute at byte {cursor}"
+                            ));
+                        }
+                        saw_cfg_test = true;
+                    } else if !strip_opaque_macros
+                        && !is_non_executable_attribute(bytes, cursor, attr_end)?
+                    {
+                        executable_all.push((cursor, attr_end));
+                        if !saw_cfg_test {
+                            executable_before_cfg_test.push((cursor, attr_end));
+                        }
+                    }
+                    cursor = attr_end;
+                    let next = skip_rust_trivia(bytes, cursor)?;
+                    if is_cfg_attribute_start(bytes, next)? {
+                        cursor = next;
+                        continue;
+                    }
+                    break;
+                }
+                if cursor > chain_start {
+                    if saw_cfg_test {
+                        for (a_start, a_end) in executable_before_cfg_test {
+                            out.extend_from_slice(&bytes[a_start..a_end]);
+                            out.push(b'\n');
+                        }
+                        let decl_context = match delim_stack.last() {
+                            Some(frame) if frame.header_angle_depth > 0 => {
+                                CfgDeclContext::GenericParams
+                            }
+                            Some(frame)
+                                if matches!(
+                                    frame.kind,
+                                    CfgDelimKind::StructBody | CfgDelimKind::FnParams
+                                ) =>
+                            {
+                                CfgDeclContext::TypeDecl
+                            }
+                            _ => CfgDeclContext::Expr,
+                        };
+                        let (item_end, external_modules) =
+                            parse_cfg_test_item(bytes, cursor, decl_context)?.ok_or_else(|| {
+                                format!(
+                                    "malformed #[cfg(test)] item after attributes at byte {chain_start}"
+                                )
+                            })?;
+                        if item_end > end {
+                            return Err(format!(
+                                "cfg(test) item at byte {chain_start} escapes its module range"
+                            ));
+                        }
+                        for name in external_modules {
+                            let mut parts = module_path.clone();
+                            parts.push(name);
+                            external.push(parts.join("/"));
+                        }
+                        i = item_end;
+                        continue;
+                    }
+                    for (a_start, a_end) in executable_all {
+                        out.extend_from_slice(&bytes[a_start..a_end]);
+                        out.push(b'\n');
+                    }
+                    i = cursor;
+                    continue;
+                }
+            }
+            if brace_depth == 0 && inline_mod_keyword_at(bytes, i) {
+                let after_mod = skip_rust_ws(bytes, i + 3);
+                if let Some(name_end) = rust_ident_end(bytes, after_mod) {
+                    let name = normalized_raw_ident(&bytes[after_mod..name_end]);
+                    let after_name = skip_rust_ws(bytes, name_end);
+                    if bytes.get(after_name) == Some(&b';') {
+                        let mut parts = module_path.clone();
+                        parts.push(name);
+                        prod_external.push(parts.join("/"));
+                        out.extend_from_slice(&bytes[i..after_name + 1]);
+                        i = after_name + 1;
+                        continue;
+                    }
+                    if bytes.get(after_name) == Some(&b'{') {
+                        let close = matching_delim_end(bytes, after_name, b'{', b'}')?
+                            .ok_or_else(|| format!("unclosed inline mod at byte {i}"))?;
+                        if close > end {
+                            return Err(format!("inline mod at byte {i} escapes its module range"));
+                        }
+                        let mut parts = module_path.clone();
+                        parts.push(name.clone());
+                        prod_inline.push(parts.join("/"));
+                        out.extend_from_slice(&bytes[i..after_name + 1]);
+                        module_path.push(name);
+                        strip_cfg_test_range(
+                            bytes,
+                            after_name + 1,
+                            close - 1,
+                            module_path,
+                            out,
+                            external,
+                            prod_external,
+                            prod_inline,
+                            strip_opaque_macros,
+                        )?;
+                        module_path.pop();
+                        out.push(b'}');
+                        i = close;
+                        continue;
+                    }
+                }
+            }
+            if let Some(def_end) = skip_production_macro_rules_definition(bytes, i)? {
+                if !strip_opaque_macros {
+                    out.extend_from_slice(&bytes[i..def_end]);
+                }
+                i = def_end;
+                continue;
+            }
+            if let Some((macro_end, segments)) = production_macro_invocation_end(bytes, i)? {
+                if !is_validated_macro_path(&segments) {
+                    if !strip_opaque_macros {
+                        out.extend_from_slice(&bytes[i..macro_end]);
+                    }
+                    i = macro_end;
+                    continue;
+                }
+            }
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                if let Some(ident_end) = rust_ident_end(bytes, i) {
+                    let raw_ident = &bytes[i..ident_end];
+                    let is_raw = raw_ident.starts_with(b"r#");
+                    let is_union =
+                        !is_raw && raw_ident == b"union" && is_union_item_header(bytes, ident_end)?;
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if !is_raw {
+                        match raw_ident {
+                            b"struct" => {
+                                if top.header_angle_depth == 0 && !top.in_where {
+                                    top.pending_decl = CfgPendingDecl::StructOrUnion;
+                                    top.in_where = false;
+                                }
+                            }
+                            b"enum" => {
+                                if top.header_angle_depth == 0 && !top.in_where {
+                                    top.pending_decl = CfgPendingDecl::Enum;
+                                    top.in_where = false;
+                                }
+                            }
+                            b"union" if is_union => {
+                                if top.header_angle_depth == 0 && !top.in_where {
+                                    top.pending_decl = CfgPendingDecl::StructOrUnion;
+                                    top.in_where = false;
+                                }
+                            }
+                            b"fn" => {
+                                if top.header_angle_depth == 0 && !top.in_where {
+                                    top.pending_decl = CfgPendingDecl::FnParams;
+                                    top.in_where = false;
+                                }
+                            }
+                            b"impl" | b"trait" | b"type" => {
+                                if top.header_angle_depth == 0 && !top.in_where {
+                                    top.pending_decl = CfgPendingDecl::GenericHeader;
+                                    top.in_where = false;
+                                }
+                            }
+                            b"where" => {
+                                if top.header_angle_depth == 0
+                                    && top.pending_decl != CfgPendingDecl::None
+                                {
+                                    top.in_where = true;
+                                }
+                            }
+                            _ => {
+                                if top.kind == CfgDelimKind::EnumBody && !top.enum_in_discriminant {
+                                    top.enum_expect_variant_brace = true;
+                                }
+                            }
+                        }
+                    } else if top.kind == CfgDelimKind::EnumBody && !top.enum_in_discriminant {
+                        top.enum_expect_variant_brace = true;
+                    }
+                    out.extend_from_slice(raw_ident);
+                    i = ident_end;
+                    continue;
+                }
+            }
+            let byte = bytes[i];
+            out.push(byte);
+            match byte {
+                b'<' => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.pending_decl != CfgPendingDecl::None {
+                        top.header_angle_depth += 1;
+                    }
+                }
+                b'>' => {
+                    let prev_arrow_or_fat = matches!(
+                        previous_non_ws_byte(bytes, i),
+                        Some((_, b'-')) | Some((_, b'='))
+                    );
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.pending_decl != CfgPendingDecl::None
+                        && top.header_angle_depth > 0
+                        && !prev_arrow_or_fat
+                    {
+                        top.header_angle_depth -= 1;
+                    }
+                }
+                b';' => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    top.pending_decl = CfgPendingDecl::None;
+                    top.in_where = false;
+                    top.header_angle_depth = 0;
+                }
+                b',' => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.kind == CfgDelimKind::EnumBody {
+                        top.enum_expect_variant_brace = false;
+                        top.enum_in_discriminant = false;
+                    }
+                }
+                b'=' => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.kind == CfgDelimKind::EnumBody {
+                        top.enum_expect_variant_brace = false;
+                        top.enum_in_discriminant = true;
+                    }
+                    if top.pending_decl == CfgPendingDecl::GenericHeader
+                        && top.header_angle_depth == 0
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        top.in_where = false;
+                    }
+                }
+                b'(' => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    let child_kind = if top.header_angle_depth == 0
+                        && top.pending_decl == CfgPendingDecl::FnParams
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        top.in_where = false;
+                        CfgDelimKind::FnParams
+                    } else if top.header_angle_depth == 0
+                        && top.pending_decl == CfgPendingDecl::StructOrUnion
+                        && !top.in_where
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        CfgDelimKind::Other
+                    } else {
+                        CfgDelimKind::Other
+                    };
+                    if top.kind == CfgDelimKind::EnumBody {
+                        top.enum_expect_variant_brace = false;
+                    }
+                    delim_stack.push(CfgDelimFrame::new(child_kind));
+                }
+                b'[' => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.kind == CfgDelimKind::EnumBody {
+                        top.enum_expect_variant_brace = false;
+                    }
+                    delim_stack.push(CfgDelimFrame::new(CfgDelimKind::Other));
+                }
+                b'{' => {
+                    brace_depth += 1;
+                    let top = delim_stack.last_mut().expect("root frame");
+                    let child_kind = if top.header_angle_depth == 0
+                        && top.pending_decl == CfgPendingDecl::StructOrUnion
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        top.in_where = false;
+                        CfgDelimKind::StructBody
+                    } else if top.header_angle_depth == 0
+                        && top.pending_decl == CfgPendingDecl::Enum
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        top.in_where = false;
+                        CfgDelimKind::EnumBody
+                    } else if top.kind == CfgDelimKind::EnumBody
+                        && top.enum_expect_variant_brace
+                        && !top.enum_in_discriminant
+                    {
+                        top.enum_expect_variant_brace = false;
+                        CfgDelimKind::StructBody
+                    } else {
+                        if top.header_angle_depth == 0 {
+                            top.pending_decl = CfgPendingDecl::None;
+                            top.in_where = false;
+                        }
+                        CfgDelimKind::Other
+                    };
+                    delim_stack.push(CfgDelimFrame::new(child_kind));
+                }
+                b')' | b']' | b'}' => {
+                    if byte == b'}' {
+                        brace_depth = brace_depth.saturating_sub(1);
+                    }
+                    if delim_stack.len() > 1 {
+                        delim_stack.pop();
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Removes every `#[cfg(test)]`-annotated item (modules, impls, fns,
+    /// consts, statics, structs, enums, traits, types, uses, ...) from
+    /// comment-stripped Rust code, returning the remaining code and the
+    /// fully qualified externally declared test-module paths relative to the
+    /// current module file.
+    fn strip_cfg_test_modules_from_code(code: &str) -> Result<(String, Vec<String>), String> {
+        strip_cfg_test_modules_from_code_with_macro_mode(code, true)
+    }
+
+    fn resolve_test_only_external_modules(
+        test_external: Vec<String>,
+        prod_external: &[String],
+        prod_inline: &[String],
+    ) -> Result<Vec<String>, String> {
+        let mut resolved = Vec::new();
+        for test_path in test_external {
+            if prod_external.iter().any(|prod| prod == &test_path) {
+                continue;
+            }
+            let test_prefix = format!("{test_path}/");
+            if prod_external.iter().any(|prod| {
+                let prod_prefix = format!("{prod}/");
+                test_path.starts_with(&prod_prefix) || prod.starts_with(&test_prefix)
+            }) || prod_inline
+                .iter()
+                .any(|prod| prod == &test_path || prod.starts_with(&test_prefix))
+            {
+                return Err(format!(
+                    "ambiguous production and #[cfg(test)] module subtree for '{test_path}'"
+                ));
+            }
+            resolved.push(test_path);
+        }
+        Ok(resolved)
+    }
+
+    fn strip_cfg_test_modules_from_code_with_macro_mode(
+        code: &str,
+        strip_opaque_macros: bool,
+    ) -> Result<(String, Vec<String>), String> {
+        let (out, external, _prod_external) =
+            strip_cfg_test_modules_from_code_with_macro_mode_and_prod(code, strip_opaque_macros)?;
+        Ok((out, external))
+    }
+
+    fn strip_cfg_test_modules_from_code_with_macro_mode_and_prod(
+        code: &str,
+        strip_opaque_macros: bool,
+    ) -> Result<(String, Vec<String>, Vec<String>), String> {
+        let bytes = code.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut external = Vec::new();
+        let mut prod_external = Vec::new();
+        let mut prod_inline = Vec::new();
+        let mut module_path = Vec::new();
+        strip_cfg_test_range(
+            bytes,
+            0,
+            bytes.len(),
+            &mut module_path,
+            &mut out,
+            &mut external,
+            &mut prod_external,
+            &mut prod_inline,
+            strip_opaque_macros,
+        )?;
+        let external = resolve_test_only_external_modules(external, &prod_external, &prod_inline)?;
+        Ok((
+            String::from_utf8_lossy(&out).into_owned(),
+            external,
+            prod_external,
+        ))
+    }
+
+    fn module_logical_path(rel: &str) -> &str {
+        rel.strip_suffix("/mod.rs")
+            .or_else(|| rel.strip_suffix(".rs"))
+            .unwrap_or(rel)
+    }
+
+    fn module_logical_depth(rel: &str) -> usize {
+        module_logical_path(rel).split('/').count()
+    }
+
+    fn is_excluded_module_path(rel: &str, excluded: &[String]) -> bool {
+        excluded.iter().any(|prefix| {
+            if prefix.ends_with('/') {
+                rel.starts_with(prefix.as_str())
+            } else {
+                rel == prefix.as_str()
+            }
+        })
+    }
+
+    fn module_child_base(rel: &str) -> String {
+        if let Some(dir) = rel.strip_suffix("/mod.rs") {
+            format!("{dir}/")
+        } else if let Some(stem) = rel.strip_suffix(".rs") {
+            format!("{stem}/")
+        } else {
+            format!("{rel}/")
+        }
+    }
+
+    /// Filters a Ladybug module tree down to comment-stripped production
+    /// sources: every `#[cfg(test)]`-annotated item (modules, impls, fns,
+    /// consts, statics, structs, ...) and every externally declared
+    /// `#[cfg(test)]` module subtree are excluded.
+    fn production_ladybug_sources(
+        modules: &[(String, String)],
+    ) -> Result<Vec<(String, String)>, String> {
+        production_ladybug_sources_with_macro_mode(modules, true)
+    }
+
+    fn production_ladybug_negative_sources(
+        modules: &[(String, String)],
+    ) -> Result<Vec<(String, String)>, String> {
+        production_ladybug_sources_with_macro_mode(modules, false)
+    }
+
+    fn production_ladybug_sources_with_macro_mode(
+        modules: &[(String, String)],
+        strip_opaque_macros: bool,
+    ) -> Result<Vec<(String, String)>, String> {
+        if modules.is_empty() {
+            return Err("no Ladybug module sources found".to_string());
+        }
+        let mut order: Vec<usize> = (0..modules.len()).collect();
+        order.sort_by(|&a, &b| {
+            module_logical_depth(&modules[a].0)
+                .cmp(&module_logical_depth(&modules[b].0))
+                .then_with(|| modules[a].0.cmp(&modules[b].0))
+        });
+        let mut retained: Vec<(usize, String, String)> = Vec::new();
+        let mut excluded: Vec<String> = Vec::new();
+        let mut allowed: Vec<String> = Vec::new();
+        if let Some(&root_idx) = order.first() {
+            allowed.push(modules[root_idx].0.clone());
+        }
+        for idx in order {
+            let (rel, src) = &modules[idx];
+            if is_excluded_module_path(rel, &excluded) {
+                continue;
+            }
+            if !allowed.iter().any(|allowed_rel| allowed_rel == rel) {
+                return Err(format!(
+                    "orphan module file {rel}: not declared by any reachable module"
+                ));
+            }
+            let commented = strip_rust_comments(src).map_err(|error| format!("{rel}: {error}"))?;
+            let (code, external, prod_external) =
+                strip_cfg_test_modules_from_code_with_macro_mode_and_prod(
+                    &commented,
+                    strip_opaque_macros,
+                )
+                .map_err(|error| format!("{rel}: {error}"))?;
+            let base = module_child_base(rel);
+            for external_path in &prod_external {
+                for candidate in [
+                    format!("{base}{external_path}.rs"),
+                    format!("{base}{external_path}/mod.rs"),
+                ] {
+                    if !allowed.iter().any(|allowed_rel| allowed_rel == &candidate) {
+                        allowed.push(candidate);
+                    }
+                }
+            }
+            for external_path in external {
+                excluded.push(format!("{base}{external_path}.rs"));
+                excluded.push(format!("{base}{external_path}/"));
+            }
+            if !code.trim().is_empty() {
+                retained.push((idx, rel.clone(), code));
+            }
+        }
+        if retained.is_empty() {
+            return Err("no production Ladybug module sources found".to_string());
+        }
+        retained.sort_by_key(|(idx, _, _)| *idx);
+        Ok(retained
+            .into_iter()
+            .map(|(_, rel, code)| (rel, code))
+            .collect())
+    }
+
+    fn production_ladybug_source_from_tree(root_file: &std::path::Path) -> Result<String, String> {
+        let modules = read_ladybug_module_tree(root_file)?;
+        let production = production_ladybug_sources(&modules)?;
+        Ok(production
+            .into_iter()
+            .map(|(_, code)| code)
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    fn production_ladybug_negative_source_from_tree(
+        root_file: &std::path::Path,
+    ) -> Result<String, String> {
+        let modules = read_ladybug_module_tree(root_file)?;
+        let production = production_ladybug_negative_sources(&modules)?;
+        Ok(production
+            .into_iter()
+            .map(|(_, code)| code)
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    fn mask_rust_literals_and_comments(src: &str) -> Result<String, String> {
+        let bytes = src.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    out.push(b' ');
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                let start = i;
+                let mut depth = 1usize;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth > 0 {
+                    return Err("unterminated block comment".to_string());
+                }
+                for &byte in &bytes[start..i] {
+                    out.push(if byte == b'\n' { b'\n' } else { b' ' });
+                }
+                continue;
+            }
+            if let Some(end) = rust_literal_end(bytes, i)? {
+                for &byte in &bytes[i..end] {
+                    out.push(if byte == b'\n' { b'\n' } else { b' ' });
+                }
+                i = end;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GuardTokKind {
+        Ident,
+        Literal,
+        Punct,
+    }
+
+    struct GuardTok {
+        kind: GuardTokKind,
+        text: String,
+    }
+
+    fn guard_tokens(src: &str) -> Result<Vec<GuardTok>, String> {
+        let bytes = src.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            if byte.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if byte == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                let mut depth = 1usize;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth > 0 {
+                    return Err("unterminated block comment".to_string());
+                }
+                continue;
+            }
+            if let Some(end) = rust_literal_end(bytes, i)? {
+                out.push(GuardTok {
+                    kind: GuardTokKind::Literal,
+                    text: String::from_utf8_lossy(&bytes[i..end]).into_owned(),
+                });
+                i = end;
+                continue;
+            }
+            if byte == b'r'
+                && bytes.get(i + 1) == Some(&b'#')
+                && i + 2 < bytes.len()
+                && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
+            {
+                let start = i + 2;
+                i += 2;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push(GuardTok {
+                    kind: GuardTokKind::Ident,
+                    text: String::from_utf8_lossy(&bytes[start..i]).into_owned(),
+                });
+                continue;
+            }
+            if byte.is_ascii_alphabetic() || byte == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push(GuardTok {
+                    kind: GuardTokKind::Ident,
+                    text: String::from_utf8_lossy(&bytes[start..i]).into_owned(),
+                });
+                continue;
+            }
+            if byte.is_ascii_digit() {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || bytes[i] == b'_'
+                        || (bytes[i] == b'.'
+                            && bytes.get(i + 1).is_some_and(|next| next.is_ascii_digit())))
+                {
+                    i += 1;
+                }
+                out.push(GuardTok {
+                    kind: GuardTokKind::Literal,
+                    text: String::from_utf8_lossy(&bytes[start..i]).into_owned(),
+                });
+                continue;
+            }
+            out.push(GuardTok {
+                kind: GuardTokKind::Punct,
+                text: (byte as char).to_string(),
+            });
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    fn guard_needle_tokens(needle: &str) -> Vec<GuardTok> {
+        guard_tokens(needle)
+            .unwrap_or_else(|error| panic!("invalid static guard needle {needle:?}: {error}"))
+    }
+
+    fn matching_brace_end_in_code(code: &str, open: usize) -> Option<usize> {
+        let bytes = code.as_bytes();
+        if bytes.get(open) != Some(&b'{') {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut idx = open;
+        while idx < bytes.len() {
+            match bytes[idx] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(idx + 1);
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    fn guard_matching_brace_end(tokens: &[GuardTok], open: usize) -> Option<usize> {
+        if tokens
+            .get(open)
+            .map(|tok| tok.kind != GuardTokKind::Punct || tok.text != "{")
+            != Some(false)
+        {
+            return None;
+        }
+        let mut depth = 0usize;
+        for (idx, tok) in tokens.iter().enumerate().skip(open) {
+            if tok.kind != GuardTokKind::Punct {
+                continue;
+            }
+            if tok.text == "{" {
+                depth += 1;
+            } else if tok.text == "}" {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx + 1);
+                }
+            }
+        }
+        None
+    }
+
+    fn guard_find_sequence(tokens: &[GuardTok], needle: &str) -> Option<usize> {
+        let seq = guard_needle_tokens(needle);
+        if seq.is_empty() || seq.len() > tokens.len() {
+            return None;
+        }
+        (0..=tokens.len() - seq.len()).find(|&idx| {
+            tokens[idx..idx + seq.len()]
+                .iter()
+                .zip(seq.iter())
+                .all(|(left, right)| left.kind == right.kind && left.text == right.text)
+        })
+    }
+
+    fn guard_count_sequence(tokens: &[GuardTok], needle: &str) -> usize {
+        let seq = guard_needle_tokens(needle);
+        if seq.is_empty() || seq.len() > tokens.len() {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut idx = 0usize;
+        while idx + seq.len() <= tokens.len() {
+            if tokens[idx..idx + seq.len()]
+                .iter()
+                .zip(seq.iter())
+                .all(|(left, right)| left.kind == right.kind && left.text == right.text)
+            {
+                count += 1;
+                idx += seq.len();
+            } else {
+                idx += 1;
+            }
+        }
+        count
+    }
+
+    fn guard_tokens_contain(tokens: &[GuardTok], needle: &str) -> bool {
+        match needle {
+            "enableChecksums" => {
+                return tokens.windows(4).any(|window| {
+                    window[0].kind == GuardTokKind::Ident
+                        && window[0].text == "contains"
+                        && window[1].kind == GuardTokKind::Punct
+                        && window[1].text == "("
+                        && window[2].kind == GuardTokKind::Literal
+                        && window[2].text == "\"enableChecksums\""
+                        && window[3].kind == GuardTokKind::Punct
+                        && window[3].text == ")"
+                });
+            }
+            "CHECKPOINT;" => {
+                return tokens.windows(4).any(|window| {
+                    window[0].kind == GuardTokKind::Ident
+                        && window[0].text == "query"
+                        && window[1].kind == GuardTokKind::Punct
+                        && window[1].text == "("
+                        && window[2].kind == GuardTokKind::Literal
+                        && window[2].text == "\"CHECKPOINT;\""
+                        && window[3].kind == GuardTokKind::Punct
+                        && window[3].text == ")"
+                });
+            }
+            "force_checkpoint_on_close=false" => {
+                return tokens.windows(4).any(|window| {
+                    window[0].kind == GuardTokKind::Ident
+                        && window[0].text == "query"
+                        && window[1].kind == GuardTokKind::Punct
+                        && window[1].text == "("
+                        && window[2].kind == GuardTokKind::Literal
+                        && window[2].text == "\"CALL force_checkpoint_on_close=false\""
+                        && window[3].kind == GuardTokKind::Punct
+                        && window[3].text == ")"
+                });
+            }
+            _ => {}
+        }
+        let seq = guard_needle_tokens(needle);
+        if seq.is_empty() || seq.len() > tokens.len() {
+            return false;
+        }
+        tokens.windows(seq.len()).any(|window| {
+            window
+                .iter()
+                .zip(seq.iter())
+                .all(|(left, right)| left.kind == right.kind && left.text == right.text)
+        })
+    }
+
+    fn check_for_testing_uses_small_max_db_size(production: &str) -> Result<(), String> {
+        let code = mask_rust_literals_and_comments(production)?;
+        let signature_prefix = "pub fn for_testing";
+        let mut search_from = 0usize;
+        let start = loop {
+            let relative = code[search_from..]
+                .find(signature_prefix)
+                .ok_or_else(|| "for_testing exists in the production module tree".to_string())?;
+            let candidate = search_from + relative;
+            let after = candidate + signature_prefix.len();
+            let boundary_ok = match code.as_bytes().get(after) {
+                Some(&byte) => !(byte.is_ascii_alphanumeric() || byte == b'_'),
+                None => true,
+            };
+            if boundary_ok {
+                break candidate;
+            }
+            search_from = after;
+        };
+        let open = code[start..]
+            .find('{')
+            .map(|offset| start + offset)
+            .ok_or_else(|| {
+                "for_testing body not found in the production module tree".to_string()
+            })?;
+        let close = matching_brace_end_in_code(&code, open)
+            .ok_or_else(|| "unclosed for_testing body in the production module tree".to_string())?;
+        let body = &code[open..close];
+        if !body.contains(".max_db_size(max_db_size)") {
+            return Err("for_testing must shrink max_db_size below the C++ default \
+                 (8 TiB on Linux x64); parallel test opens trip the mmap limit \
+                 -- task neurostrata-c8te regression guard"
+                .to_string());
+        }
+        if !body.contains(".buffer_pool_size(buffer_pool_size)") {
+            return Err("for_testing must cap buffer_pool_size for parallel tests".to_string());
+        }
+        if !body.contains("Self::with_system_config") {
+            return Err("end of for_testing call found in the production module tree".to_string());
+        }
+        Ok(())
+    }
+
+    fn write_temp_ladybug_tree(label: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "ns-ladybug-inline-guard-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for (rel, text) in files {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create fixture directory");
+            }
+            std::fs::write(&path, text).expect("write fixture module");
+        }
+        root
+    }
+
+    #[test]
+    fn for_testing_guard_rejects_missing_size_overrides() {
+        let valid = "pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> {\n    let max_db_size = 4;\n    let buffer_pool_size = 4;\n    let cfg = SystemConfig::default()\n        .max_db_size(max_db_size)\n        .buffer_pool_size(buffer_pool_size);\n    Self::with_system_config(local_path, cfg, dimensions)\n}\n";
+        check_for_testing_uses_small_max_db_size(valid).expect("control fixture must pass");
+        let missing_max = valid.replace(".max_db_size(max_db_size)", "");
+        let error = check_for_testing_uses_small_max_db_size(&missing_max)
+            .expect_err("missing max_db_size override must fail");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+        let missing_pool = valid.replace(".buffer_pool_size(buffer_pool_size)", "");
+        let error = check_for_testing_uses_small_max_db_size(&missing_pool)
+            .expect_err("missing buffer_pool_size override must fail");
+        assert!(
+            error.contains("buffer_pool_size"),
+            "error must name buffer_pool_size: {error}"
+        );
+    }
+
+    #[test]
+    fn for_testing_guard_rejects_overrides_outside_function_body() {
+        let cross_function = "pub fn for_testing() {}\n\
+            fn helper() -> Config {\n\
+                let cfg = SystemConfig::default()\n\
+                    .max_db_size(max_db_size)\n\
+                    .buffer_pool_size(buffer_pool_size);\n\
+                Self::with_system_config();\n\
+                cfg\n\
+            }\n";
+        let error = check_for_testing_uses_small_max_db_size(cross_function)
+            .expect_err("overrides in a helper outside for_testing must not satisfy the guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        let nested_block_helper = "pub fn for_testing() {\n    if false {\n        let cfg = SystemConfig::default();\n        cfg\n    } else {\n        Config::default()\n    }\n}\n\
+            fn helper() { let _ = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }\n";
+        let error = check_for_testing_uses_small_max_db_size(nested_block_helper)
+            .expect_err("nested braces must not leak the body past for_testing's closing brace");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+    }
+
+    #[test]
+    fn for_testing_guard_rejects_missing_system_config_call() {
+        let missing_marker = "pub fn for_testing() {\n\
+            let cfg = SystemConfig::default()\n\
+                .max_db_size(max_db_size)\n\
+                .buffer_pool_size(buffer_pool_size);\n\
+            cfg\n\
+        }\n\
+        fn helper() { Self::with_system_config(); }\n";
+        let error = check_for_testing_uses_small_max_db_size(missing_marker)
+            .expect_err("missing in-body Self::with_system_config call must fail");
+        assert!(
+            error.contains("end of for_testing call"),
+            "error must name the missing for_testing call: {error}"
+        );
+    }
+
+    #[test]
+    fn for_testing_guard_excludes_test_modules_and_finds_moved_production() {
+        let tree = write_temp_ladybug_tree(
+            "relocated-for-testing",
+            &[
+                (
+                    "ladybug.rs",
+                    "pub mod limits;\n#[cfg(test)]\nmod tests {\n    mod fake;\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n",
+                ),
+                (
+                    "ladybug/limits.rs",
+                    "pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> {\n    let max_db_size = 4;\n    let buffer_pool_size = 4;\n    let cfg = SystemConfig::default()\n        .max_db_size(max_db_size)\n        .buffer_pool_size(buffer_pool_size);\n    Self::with_system_config(local_path, cfg, dimensions)\n}\n",
+                ),
+                (
+                    "ladybug/tests/fake.rs",
+                    "pub fn for_testing() { Self::with_system_config(); }\n",
+                ),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        check_for_testing_uses_small_max_db_size(&production)
+            .expect("moved production for_testing must be found");
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    #[test]
+    fn for_testing_guard_ignores_test_only_tokens() {
+        let tree = write_temp_ladybug_tree(
+            "test-only-overrides",
+            &[
+                (
+                    "ladybug.rs",
+                    "pub mod limits;\n#[cfg(test)]\nmod inline_tests {\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n#[cfg(test)]\nmod tests;\n",
+                ),
+                (
+                    "ladybug/limits.rs",
+                    "pub fn for_testing() {\n    Self::with_system_config();\n}\n",
+                ),
+                (
+                    "ladybug/tests.rs",
+                    "mod nested;\npub fn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
+                ),
+                (
+                    "ladybug/tests/nested.rs",
+                    "pub fn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
+                ),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        assert!(
+            !production.contains("max_db_size(max_db_size)"),
+            "test-only override text must not leak into production source"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&production)
+            .expect_err("production for_testing missing overrides must fail");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    #[test]
+    fn production_scan_rejects_empty_comment_only_and_test_only_trees() {
+        let error = production_ladybug_sources(&[]).expect_err("empty tree must fail");
+        assert!(
+            error.contains("no Ladybug"),
+            "error must say no sources were found: {error}"
+        );
+
+        let comment_only = vec![(
+            "ladybug.rs".to_string(),
+            "// pub fn for_testing() { Self::with_system_config(); }\n// Database::new\n"
+                .to_string(),
+        )];
+        let error =
+            production_ladybug_sources(&comment_only).expect_err("comment-only tree must fail");
+        assert!(
+            error.contains("no production"),
+            "error must say no production sources were found: {error}"
+        );
+
+        let test_only = vec![(
+            "ladybug.rs".to_string(),
+            "#[cfg(test)]\nmod tests {\n    pub fn for_testing() {\n        Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    }\n}\n"
+                .to_string(),
+        )];
+        let error =
+            production_ladybug_sources(&test_only).expect_err("test-module-only tree must fail");
+        assert!(
+            error.contains("no production"),
+            "error must say no production sources were found: {error}"
+        );
+
+        let external_test_only = vec![
+            (
+                "ladybug.rs".to_string(),
+                "pub mod limits;\n#[cfg(test)]\nmod store_limits_tests;\npub fn other() {}\n"
+                    .to_string(),
+            ),
+            (
+                "ladybug/store_limits_tests.rs".to_string(),
+                "pub fn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n"
+                    .to_string(),
+            ),
+        ];
+        let production = production_ladybug_sources(&external_test_only)
+            .expect("root production code remains after excluding the external test module");
+        assert!(
+            !production
+                .iter()
+                .any(|(rel, _)| rel == "ladybug/store_limits_tests.rs"),
+            "externally declared #[cfg(test)] module must be excluded"
+        );
+        let error = check_for_testing_uses_small_max_db_size(
+            &production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect_err("test-only external module must not satisfy the for_testing guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+    }
+
+    #[test]
+    fn nested_external_cfg_test_modules_do_not_supply_inline_guards() {
+        let for_testing_child = "pub fn for_testing() {\n\
+            let cfg = SystemConfig::default()\n\
+                .max_db_size(max_db_size)\n\
+                .buffer_pool_size(buffer_pool_size);\n\
+            Self::with_system_config();\n\
+        }\n";
+        let cases = [
+            (
+                "nested-inline-fake",
+                "mod inline {\n    #[cfg(test)]\n    mod fake;\n}\npub fn keep_production() {}\n",
+                "ladybug/inline/fake.rs",
+            ),
+            (
+                "deeply-nested-inline-fake",
+                "mod outer {\n    mod inner {\n        #[cfg(test)]\n        mod fake;\n    }\n}\npub fn keep_production() {}\n",
+                "ladybug/outer/inner/fake.rs",
+            ),
+        ];
+        for (label, root_source, child_rel) in cases {
+            let tree = write_temp_ladybug_tree(
+                label,
+                &[("ladybug.rs", root_source), (child_rel, for_testing_child)],
+            );
+            let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+                .expect("production module tree readable");
+            let result = check_for_testing_uses_small_max_db_size(&production);
+            let _ = std::fs::remove_dir_all(&tree);
+            assert!(
+                !production.contains("max_db_size(max_db_size)"),
+                "{label}: nested cfg(test) external module must be excluded: {production}"
+            );
+            let error = result.expect_err(&format!(
+                "{label}: test-only nested child must not satisfy for_testing"
+            ));
+            assert!(
+                error.contains("for_testing exists"),
+                "{label}: error must say production for_testing is missing: {error}"
+            );
+        }
+
+        let tree = write_temp_ladybug_tree(
+            "nested-cfg-test-dir-fake",
+            &[
+                (
+                    "ladybug.rs",
+                    "mod inline {\n    #[cfg(test)]\n    mod fake;\n}\npub fn keep_production() {}\n",
+                ),
+                (
+                    "ladybug/inline/fake/nested.rs",
+                    "pub fn for_testing() {\n    let _ = \".max_db_size(max_db_size)\";\n    Self::with_system_config();\n}\n",
+                ),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_for_testing_uses_small_max_db_size(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("max_db_size(max_db_size)"),
+            "nested cfg(test) module directory must be excluded: {production}"
+        );
+        let error = result.expect_err("test-only nested directory must not satisfy for_testing");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+
+        let tree = write_temp_ladybug_tree(
+            "nested-cfg-test-wal-fake",
+            &[
+                (
+                    "ladybug.rs",
+                    "mod inline {\n    #[cfg(test)]\n    mod fake;\n}\npub fn keep_production() {}\n",
+                ),
+                ("ladybug/inline/fake.rs", &wal_recovery_source_fixture()),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_wal_recovery_source_contract(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("Database::new"),
+            "nested cfg(test) module must not leak WAL needles: {production}"
+        );
+        let error = result.expect_err("test-only nested module must not satisfy the WAL guard");
+        assert!(
+            error.contains("the shared opener is defined"),
+            "error must say the production opener is missing: {error}"
+        );
+
+        let tree = write_temp_ladybug_tree(
+            "nested-production-inline-good",
+            &[
+                (
+                    "ladybug.rs",
+                    "mod inline {\n    mod good;\n}\npub fn keep_production() {}\n",
+                ),
+                ("ladybug/inline/good.rs", for_testing_child),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        assert!(
+            production.contains("max_db_size(max_db_size)"),
+            "production child under a real nested module must remain: {production}"
+        );
+        check_for_testing_uses_small_max_db_size(&production)
+            .expect("nested production module must satisfy the for_testing guard");
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    #[test]
+    fn cfg_test_inline_parent_subtree_does_not_supply_inline_guards() {
+        let for_testing_child = "pub fn for_testing() {\n\
+            let cfg = SystemConfig::default()\n\
+                .max_db_size(max_db_size)\n\
+                .buffer_pool_size(buffer_pool_size);\n\
+            Self::with_system_config();\n\
+        }\n";
+        let cases = [
+            (
+                "cfg-tests-inline-fake",
+                "#[cfg(test)]\nmod cfg_tests {\n    mod fake;\n}\npub fn keep_production() {}\n",
+                "ladybug/cfg_tests/fake.rs",
+            ),
+            (
+                "cfg-tests-inline-dir-fake",
+                "#[cfg(test)]\nmod cfg_tests {\n    mod fake;\n}\npub fn keep_production() {}\n",
+                "ladybug/cfg_tests/fake/deeper.rs",
+            ),
+            (
+                "cfg-tests-deep-inline",
+                "#[cfg(test)]\nmod outer {\n    mod inner {\n        mod fake;\n    }\n}\npub fn keep_production() {}\n",
+                "ladybug/outer/inner/fake.rs",
+            ),
+        ];
+        for (label, root_source, child_rel) in cases {
+            let tree = write_temp_ladybug_tree(
+                label,
+                &[("ladybug.rs", root_source), (child_rel, for_testing_child)],
+            );
+            let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+                .expect("production module tree readable");
+            let result = check_for_testing_uses_small_max_db_size(&production);
+            let _ = std::fs::remove_dir_all(&tree);
+            assert!(
+                !production.contains("max_db_size(max_db_size)"),
+                "{label}: test-only inline-module subtree must be excluded: {production}"
+            );
+            let error = result.expect_err(&format!(
+                "{label}: test-only subtree must not satisfy for_testing guard"
+            ));
+            assert!(
+                error.contains("for_testing exists"),
+                "{label}: error must say production for_testing is missing: {error}"
+            );
+        }
+
+        let tree = write_temp_ladybug_tree(
+            "cfg-tests-inline-wal-fake",
+            &[
+                (
+                    "ladybug.rs",
+                    "#[cfg(test)]\nmod cfg_tests {\n    mod fake;\n}\npub fn keep_production() {}\n",
+                ),
+                ("ladybug/cfg_tests/fake.rs", &wal_recovery_source_fixture()),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_wal_recovery_source_contract(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("Database::new"),
+            "test-only inline-module subtree must not leak WAL opens: {production}"
+        );
+        let error = result.expect_err("test-only inline subtree must not satisfy WAL guard");
+        assert!(
+            error.contains("the shared opener is defined"),
+            "error must say the production opener is missing: {error}"
+        );
+    }
+
+    #[test]
+    fn attributed_cfg_test_statements_do_not_supply_inline_guards() {
+        let attributed_for_testing = "pub fn for_testing() {\n\
+            #[cfg(test)]\n\
+            let _ = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n\
+            Self::with_system_config();\n\
+        }\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            attributed_for_testing.to_string(),
+        )])
+        .expect("attributed cfg(test) statement should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("max_db_size(max_db_size)"),
+            "attributed cfg(test) let must not leak override tokens: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text)
+            .expect_err("attributed cfg(test) let must not satisfy for_testing guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        let valid_wal = wal_recovery_source_fixture();
+        let attributed_wal = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#[cfg(test)]\n    let _ = Database::new(request.local_path, config);\n    Ok(missing_open(request)?)",
+        );
+        assert_ne!(attributed_wal, valid_wal);
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)])
+            .expect("attributed cfg(test) WAL statement should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("Database::new"),
+            "attributed cfg(test) let must not leak WAL opens: {text}"
+        );
+        let error = check_wal_recovery_source_contract(&text)
+            .expect_err("attributed cfg(test) let must not satisfy WAL guard");
+        assert!(
+            error.contains("every production open"),
+            "error must name the shared-opener invariant: {error}"
+        );
+        assert!(
+            error.contains("inside open_in_mode"),
+            "error must show the opener has no real open: {error}"
+        );
+
+        let production_for_testing =
+            attributed_for_testing.replace("#[cfg(test)]", "#[cfg(not(test))]");
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), production_for_testing)])
+                .expect("non-test attributed statement should remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("max_db_size(max_db_size)"),
+            "non-test attributed statement must remain production code: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("non-test attributed statement must satisfy for_testing guard");
+
+        let production_wal = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#[cfg(not(test))]\n    let _ = Database::new(request.local_path, config);\n    Ok(missing_open(request)?)",
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), production_wal)])
+            .expect("non-test attributed WAL statement should remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Database::new"),
+            "non-test attributed statement must remain production WAL evidence: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("non-test attributed statement must stay production WAL evidence");
+    }
+
+    #[test]
+    fn attributed_cfg_test_expression_statements_do_not_supply_inline_guards() {
+        for (label, statement) in [
+            (
+                "assignment",
+                "x = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+            ),
+            (
+                "punctuation",
+                "&SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+            ),
+        ] {
+            let source = format!(
+                "pub fn for_testing() {{\n\
+                 #[cfg(test)]\n\
+                 {statement}\n\
+                 Self::with_system_config();\n\
+                 }}\n"
+            );
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .unwrap_or_else(|error| {
+                    panic!("{label}: attributed cfg(test) statement should strip cleanly: {error}")
+                });
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("max_db_size(max_db_size)"),
+                "{label}: attributed cfg(test) statement must not leak override tokens: {text}"
+            );
+            let error = check_for_testing_uses_small_max_db_size(&text).expect_err(&format!(
+                "{label}: attributed cfg(test) statement must not satisfy for_testing guard"
+            ));
+            assert!(
+                error.contains("max_db_size"),
+                "{label}: error must name max_db_size: {error}"
+            );
+        }
+
+        let literal_source = "pub fn keep_production() {}\n#[cfg(test)]\n\"FORBIDDEN_LITERAL max_db_size(max_db_size)\";\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), literal_source.to_string())])
+                .expect("literal attributed statement should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("FORBIDDEN_LITERAL"),
+            "literal-led attributed cfg(test) statement must be stripped: {text}"
+        );
+
+        let balanced_source = "pub fn for_testing() {\n\
+            Self::with_system_config();\n\
+        }\n\
+        #[cfg(test)]\n\
+        if flag == \"{\" {\n\
+        } else if other == \"{}\" {\n\
+            let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n\
+        } else {\n\
+        }\n\
+        pub fn keep_production() {\n\
+            let _ = \"MARKER\";\n\
+        }\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), balanced_source.to_string())])
+                .expect("balanced-brace string condition should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("max_db_size(max_db_size)"),
+            "balanced-brace string condition must not leak condition/body: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text)
+            .expect_err("balanced-brace string condition must not satisfy for_testing guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, statement) in [
+            (
+                "assignment",
+                "x = Database::new(request.local_path, config);",
+            ),
+            ("punctuation", "&Database::new(request.local_path, config);"),
+        ] {
+            let attributed_wal = valid_wal.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                &format!("#[cfg(test)]\n    {statement}\n    Ok(missing_open(request)?)"),
+            );
+            assert_ne!(attributed_wal, valid_wal);
+            let production = production_ladybug_sources(&[(
+                "ladybug.rs".to_string(),
+                attributed_wal,
+            )])
+            .unwrap_or_else(|error| {
+                panic!("{label}: attributed cfg(test) WAL statement should strip cleanly: {error}")
+            });
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("Database::new"),
+                "{label}: attributed cfg(test) statement must not leak WAL opens: {text}"
+            );
+            let error = check_wal_recovery_source_contract(&text).expect_err(&format!(
+                "{label}: attributed cfg(test) statement must not satisfy WAL guard"
+            ));
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name the shared-opener invariant: {error}"
+            );
+            assert!(
+                error.contains("inside open_in_mode"),
+                "{label}: error must show the opener has no real open: {error}"
+            );
+        }
+
+        let balanced_wal = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#[cfg(test)]\n    if flag == \"{\" {\n    } else if other == \"{}\" {\n        let _ = Database::new(request.local_path, config);\n    } else {\n    }\n    Ok(missing_open(request)?)",
+        );
+        assert_ne!(balanced_wal, valid_wal);
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), balanced_wal)])
+            .expect("balanced-brace string WAL condition should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("Database::new"),
+            "balanced-brace string condition must not leak WAL body: {text}"
+        );
+        let error = check_wal_recovery_source_contract(&text)
+            .expect_err("balanced-brace string condition must not satisfy WAL guard");
+        assert!(
+            error.contains("every production open"),
+            "error must name the shared-opener invariant: {error}"
+        );
+        assert!(
+            error.contains("inside open_in_mode"),
+            "error must show the opener has no real open: {error}"
+        );
+
+        let production_for_testing = "pub fn for_testing() {\n\
+            #[cfg(not(test))]\n\
+            x = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n\
+            Self::with_system_config();\n\
+        }\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            production_for_testing.to_string(),
+        )])
+        .expect("non-test attributed assignment should remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("max_db_size(max_db_size)"),
+            "non-test attributed assignment must remain production code: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("non-test attributed assignment must satisfy for_testing guard");
+
+        let production_wal = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#[cfg(not(test))]\n    x = Database::new(request.local_path, config);\n    Ok(missing_open(request)?)",
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), production_wal)])
+            .expect("non-test attributed WAL assignment should remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Database::new"),
+            "non-test attributed assignment must remain production WAL evidence: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("non-test attributed assignment must stay production WAL evidence");
+    }
+
+    #[test]
+    fn attributed_cfg_test_generics_and_block_expressions_do_not_supply_inline_guards() {
+        let generic_fields = "struct Holder {\n\
+            #[cfg(test)]\n\
+            field: HashMap<String, Vec<(fn forged() -> usize, u16)>>,\n\
+            production: HashMap<u8, u16>,\n\
+        }\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), generic_fields.to_string())])
+                .expect("generic field fixture should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("forged") && !text.contains("String"),
+            "generic field remainder leaked into production: {text}"
+        );
+        assert!(
+            text.contains("production") && text.contains("u16"),
+            "production generic field after test field must remain: {text}"
+        );
+
+        let non_test_field = "struct Holder {\n\
+            #[cfg(not(test))]\n\
+            field: HashMap<String, usize>,\n\
+        }\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), non_test_field.to_string())])
+                .expect("non-test generic field fixture should remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("HashMap") && text.contains("usize"),
+            "non-test generic field must remain production: {text}"
+        );
+
+        let turbofish_for_testing = "pub fn for_testing() {\n\
+            #[cfg(test)]\n\
+            x = foo::<Vec<HashMap<u8, u16>>, { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 1 }>();\n\
+            Self::with_system_config();\n\
+        }\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            turbofish_for_testing.to_string(),
+        )])
+        .expect("turbofish for_testing statement should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("max_db_size(max_db_size)"),
+            "turbofish assignment must not leak override tokens: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text)
+            .expect_err("turbofish assignment must not satisfy for_testing guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        for (label, statement) in [
+            (
+                "block method chain",
+                "{}.max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+            ),
+            (
+                "block operator chain",
+                "{ 0 } + { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 0 };",
+            ),
+            (
+                "block cast chain",
+                "{ 0 } as usize + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+            ),
+            (
+                "control operator chain",
+                "if flag { 0 } else { 1 } + { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 0 };",
+            ),
+            (
+                "control cast chain",
+                "if flag { 0 } else { 1 } as usize + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+            ),
+        ] {
+            let source = format!(
+                "pub fn for_testing() {{\n    #[cfg(test)]\n    {statement}\n    Self::with_system_config();\n}}\n"
+            );
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .unwrap_or_else(|error| panic!("{label}: statement should strip cleanly: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("max_db_size(max_db_size)"),
+                "{label}: expression must not leak override tokens: {text}"
+            );
+            let error = check_for_testing_uses_small_max_db_size(&text)
+                .expect_err(&format!("{label}: expression must not satisfy for_testing guard"));
+            assert!(
+                error.contains("max_db_size"),
+                "{label}: error must name max_db_size: {error}"
+            );
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        let wal_turbofish = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#[cfg(test)]\n    x = foo::<Vec<HashMap<u8, u16>>, { Database::new(request.local_path, config); 1 }>();\n    Ok(missing_open(request)?)",
+        );
+        assert_ne!(wal_turbofish, valid_wal);
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_turbofish)])
+            .expect("turbofish WAL statement should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("Database::new"),
+            "turbofish assignment must not leak WAL opens: {text}"
+        );
+        let error = check_wal_recovery_source_contract(&text)
+            .expect_err("turbofish assignment must not satisfy WAL guard");
+        assert!(
+            error.contains("every production open") && error.contains("inside open_in_mode"),
+            "error must name the shared-opener invariant: {error}"
+        );
+
+        for (label, statement) in [
+            (
+                "wal block method chain",
+                "{}.open(Database::new(request.local_path, config));",
+            ),
+            (
+                "wal block operator chain",
+                "{ 0 } + { Database::new(request.local_path, config); 0 };",
+            ),
+            (
+                "wal control operator chain",
+                "if flag { 0 } else { 1 } as usize + { Database::new(request.local_path, config); 0 };",
+            ),
+        ] {
+            let attributed_wal = valid_wal.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                &format!("#[cfg(test)]\n    {statement}\n    Ok(missing_open(request)?)"),
+            );
+            assert_ne!(attributed_wal, valid_wal);
+            let production =
+                production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)])
+                    .unwrap_or_else(|error| panic!("{label}: statement should strip cleanly: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("Database::new"),
+                "{label}: expression must not leak WAL opens: {text}"
+            );
+            let error = check_wal_recovery_source_contract(&text)
+                .expect_err(&format!("{label}: expression must not satisfy WAL guard"));
+            assert!(
+                error.contains("every production open") && error.contains("inside open_in_mode"),
+                "{label}: error must name the shared-opener invariant: {error}"
+            );
+        }
+
+        for (label, source) in [
+            (
+                "block-led missing terminator",
+                "pub fn for_testing() {\n    #[cfg(test)]\n    {}.method(1) let x = 1;\n    Self::with_system_config();\n}\n",
+            ),
+            (
+                "control missing terminator",
+                "pub fn for_testing() {\n    #[cfg(test)]\n    if flag { } + 1 let x = 1;\n    Self::with_system_config();\n}\n",
+            ),
+            (
+                "block-led EOF",
+                "pub fn for_testing() {\n    #[cfg(test)]\n    {}.method(1)\n",
+            ),
+        ] {
+            let error = production_ladybug_sources(&[(
+                "ladybug.rs".to_string(),
+                source.to_string(),
+            )])
+            .expect_err(&format!("{label}: missing terminator must fail closed"));
+            assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label}: error must name cfg(test): {error}"
+            );
+        }
+        let wal_missing = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#[cfg(test)]\n    {}.method(1) let x = 1;\n    Ok(Database::new(request.local_path, config)?)",
+        );
+        let error = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_missing)])
+            .expect_err("WAL block-led missing terminator must fail closed");
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "WAL missing terminator error must name cfg(test): {error}"
+        );
+
+        let production_turbofish = "pub fn for_testing() {\n\
+            #[cfg(not(test))]\n\
+            x = foo::<Vec<HashMap<u8, u16>>, { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 1 }>();\n\
+            Self::with_system_config();\n\
+        }\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            production_turbofish.to_string(),
+        )])
+        .expect("non-test turbofish assignment should remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("max_db_size(max_db_size)") && text.contains(">"),
+            "non-test turbofish assignment must remain production code: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("non-test turbofish assignment must satisfy for_testing guard");
+    }
+
+    #[test]
+    fn attributed_cfg_test_generic_cast_statements_fail_closed_without_leaking_inline_guard_evidence(
+    ) {
+        let needles = "{ SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 1 }";
+        for (label, expression) in [
+            (
+                "parenthesized cast",
+                format!("(ptr) as *const Foo<u8, {needles}>;"),
+            ),
+            (
+                "reference cast",
+                format!("&ptr as *const Foo<u8, {needles}>;"),
+            ),
+            (
+                "literal cast",
+                format!("\"literal\" as *const Foo<u8, {needles}>;"),
+            ),
+            ("call cast", format!("foo() as *const Foo<u8, {needles}>;")),
+            (
+                "method cast",
+                format!("ptr.method() as *const Foo<u8, {needles}>;"),
+            ),
+            (
+                "closure generic return",
+                format!("|x| -> Foo<u8, {needles}> {{ x }};"),
+            ),
+        ] {
+            let source = format!(
+                "pub fn for_testing() {{\n    #[cfg(test)]\n    {expression}\n    Self::with_system_config();\n}}\n"
+            );
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source.clone())]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg(test)"),
+                    "{label}: fail-closed error must name cfg(test): {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("max_db_size(max_db_size)")
+                            && !text.contains("buffer_pool_size(buffer_pool_size)"),
+                        "{label}: generic cast/expression body leaked override tokens: {text}"
+                    );
+                    let error = check_for_testing_uses_small_max_db_size(&text)
+                        .expect_err("generic cast type must not satisfy for_testing guard");
+                    assert!(
+                        error.contains("max_db_size"),
+                        "{label}: error must name max_db_size: {error}"
+                    );
+                }
+            }
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        let wal_needles = "{ Database::new(request.local_path, config); 1 }";
+        for (label, expression) in [
+            (
+                "wal parenthesized cast",
+                format!("(ptr) as *const Foo<u8, {wal_needles}>;"),
+            ),
+            (
+                "wal reference cast",
+                format!("&ptr as *const Foo<u8, {wal_needles}>;"),
+            ),
+            (
+                "wal literal cast",
+                format!("\"literal\" as *const Foo<u8, {wal_needles}>;"),
+            ),
+            (
+                "wal call cast",
+                format!("foo() as *const Foo<u8, {wal_needles}>;"),
+            ),
+            (
+                "wal method cast",
+                format!("ptr.method() as *const Foo<u8, {wal_needles}>;"),
+            ),
+            (
+                "wal closure generic return",
+                format!("|x| -> Foo<u8, {wal_needles}> {{ x }};"),
+            ),
+        ] {
+            let attributed_wal = valid_wal.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                &format!("#[cfg(test)]\n    {expression}\n    Ok(missing_open(request)?)"),
+            );
+            assert_ne!(attributed_wal, valid_wal);
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg(test)"),
+                    "{label}: fail-closed error must name cfg(test): {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("Database::new"),
+                        "{label}: generic cast/expression body leaked WAL opens: {text}"
+                    );
+                    let error = check_wal_recovery_source_contract(&text)
+                        .expect_err("generic cast type must not satisfy WAL guard");
+                    assert!(
+                        error.contains("every production open"),
+                        "{label}: error must name the shared-opener invariant: {error}"
+                    );
+                }
+            }
+        }
+
+        let non_test = format!(
+            "pub fn for_testing() {{\n    #[cfg(not(test))]\n    (ptr) as *const Foo<u8, {needles}>;\n    Self::with_system_config();\n}}\n"
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), non_test)])
+            .expect("non-test cast must remain readable production");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("max_db_size(max_db_size)") && text.contains("as"),
+            "non-test cast expression must remain production: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("non-test cast expression must not fail the for_testing guard");
+
+        let non_test_wal = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            &format!("#[cfg(not(test))]\n    (ptr) as *const Foo<u8, {wal_needles}>;\n    Ok(missing_open(request)?)"),
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), non_test_wal)])
+            .expect("non-test WAL cast must remain readable production");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Database::new") && text.contains("as"),
+            "non-test WAL cast expression must remain production: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("non-test WAL cast expression must not fail the WAL guard");
+    }
+
+    #[test]
+    fn attributed_cfg_test_macro_tail_expressions_do_not_supply_inline_guard_evidence() {
+        for (label, statement) in [
+            (
+                "for_testing brace method chain",
+                "mac! {}.max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+            ),
+            (
+                "for_testing brace operator chain",
+                "mac! {} + { SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); 0 };",
+            ),
+            (
+                "for_testing paren method chain",
+                "mac!(1).method(SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size));",
+            ),
+            (
+                "for_testing paren operator chain",
+                "mac!(1) + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+            ),
+            (
+                "for_testing bracket method chain",
+                "mac![1].method(SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size));",
+            ),
+            (
+                "for_testing bracket operator chain",
+                "mac![1] + SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);",
+            ),
+        ] {
+            let source = format!(
+                "pub fn for_testing() {{\n    #[cfg(test)]\n    {statement}\n    Self::with_system_config();\n}}\n"
+            );
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source)]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg(test)"),
+                    "{label}: fail-closed error must name cfg(test): {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("max_db_size(max_db_size)")
+                            && !text.contains("buffer_pool_size(buffer_pool_size)"),
+                        "{label}: macro tail leaked override tokens: {text}"
+                    );
+                    let error = check_for_testing_uses_small_max_db_size(&text)
+                        .expect_err("macro tail must not satisfy for_testing guard");
+                    assert!(
+                        error.contains("max_db_size"),
+                        "{label}: error must name max_db_size: {error}"
+                    );
+                }
+            }
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, statement) in [
+            (
+                "wal brace method chain",
+                "mac! {}.open(Database::new(request.local_path, config));",
+            ),
+            (
+                "wal brace operator chain",
+                "mac! {} + { Database::new(request.local_path, config); 0 };",
+            ),
+            (
+                "wal paren method chain",
+                "mac!(1).method(Database::new(request.local_path, config));",
+            ),
+            (
+                "wal paren operator chain",
+                "mac!(1) + Database::new(request.local_path, config);",
+            ),
+            (
+                "wal bracket method chain",
+                "mac![1].method(Database::new(request.local_path, config));",
+            ),
+            (
+                "wal bracket operator chain",
+                "mac![1] + Database::new(request.local_path, config);",
+            ),
+        ] {
+            let attributed_wal = valid_wal.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                &format!("#[cfg(test)]\n    {statement}\n    Ok(missing_open(request)?)"),
+            );
+            assert_ne!(attributed_wal, valid_wal);
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg(test)"),
+                    "{label}: fail-closed error must name cfg(test): {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("Database::new"),
+                        "{label}: macro tail leaked WAL opens: {text}"
+                    );
+                    let error = check_wal_recovery_source_contract(&text)
+                        .expect_err("macro tail must not satisfy WAL guard");
+                    assert!(
+                        error.contains("every production open")
+                            && error.contains("inside open_in_mode"),
+                        "{label}: error must name the shared-opener invariant: {error}"
+                    );
+                }
+            }
+        }
+
+        for (label, source) in [
+            (
+                "for_testing brace macro method missing terminator",
+                "pub fn for_testing() {\n    #[cfg(test)]\n    mac! {}.method(1) let x = 1;\n    Self::with_system_config();\n}\n",
+            ),
+            (
+                "for_testing brace macro operator missing terminator",
+                "pub fn for_testing() {\n    #[cfg(test)]\n    mac! {} + 1 let x = 1;\n    Self::with_system_config();\n}\n",
+            ),
+        ] {
+            let error =
+                production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())])
+                    .expect_err(&format!("{label}: missing terminator must fail closed"));
+            assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label}: error must name cfg(test): {error}"
+            );
+        }
+        let wal_missing = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#[cfg(test)]\n    mac! {}.method(1) let x = 1;\n    Ok(missing_open(request)?)",
+        );
+        let error = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_missing)])
+            .expect_err("WAL brace macro missing terminator must fail closed");
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "WAL macro missing terminator error must name cfg(test): {error}"
+        );
+
+        let positive = "#[cfg(test)]\ntokio::task_local! { static MAC_TAIL_ITEM: i32; }\n#[cfg(test)]\nparen_mac!(MAC_TAIL_PAREN);\n#[cfg(test)]\nbracket_mac![MAC_TAIL_BRACKET];\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), positive.to_string())])
+                .expect("valid macro positives must strip");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("MAC_TAIL")
+                && !text.contains("paren_mac")
+                && !text.contains("bracket_mac")
+                && !text.contains("task_local"),
+            "valid macro invocations must be stripped: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("production for_testing must remain after stripping valid macros");
+
+        let wal_positive = format!(
+            "#[cfg(test)]\nmacros! {{ static WAL_MACRO_TAIL: i32 = 0; }}\n{}",
+            valid_wal
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_positive)])
+            .expect("valid WAL macro positive must strip");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("WAL_MACRO_TAIL"),
+            "valid WAL macro invocation must be stripped: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("production WAL must remain after stripping valid macro");
+    }
+
+    #[test]
+    fn attributed_cfg_test_block_tails_stop_before_statement_starting_tokens() {
+        let valid_wal = wal_recovery_source_fixture();
+        let mut accepted = Vec::new();
+        for (label, statement) in [
+            (
+                "paren open",
+                "#[cfg(test)] if true {} (Database::new(path, config));",
+            ),
+            (
+                "bracket open",
+                "#[cfg(test)] if true {} [Database::new(path, config)];",
+            ),
+            (
+                "ref open",
+                "#[cfg(test)] if true {} &Database::new(path, config);",
+            ),
+            (
+                "double-ref open",
+                "#[cfg(test)] if true {} &&Database::new(path, config);",
+            ),
+            (
+                "deref open",
+                "#[cfg(test)] if true {} *ptr(Database::new(path, config));",
+            ),
+            (
+                "neg open",
+                "#[cfg(test)] if true {} -val(Database::new(path, config));",
+            ),
+            (
+                "closure open",
+                "#[cfg(test)] if true {} || Database::new(path, config);",
+            ),
+            (
+                "closure-arg open",
+                "#[cfg(test)] if true {} |_| Database::new(path, config);",
+            ),
+            (
+                "block open",
+                "#[cfg(test)] {} (Database::new(path, config));",
+            ),
+            (
+                "brace macro open",
+                "#[cfg(test)] decoy! {} (Database::new(path, config));",
+            ),
+        ] {
+            let fixture = format!("{valid_wal}\nfn production_extra() {{\n    {statement}\n}}\n");
+            let modules = [("ladybug.rs".to_string(), fixture)];
+            match check_wal_recovery_modules_contract(&modules) {
+                Ok(()) => accepted.push(format!("{label}: accepted")),
+                Err(error) if error.contains("every production open") => {}
+                Err(error) => accepted.push(format!("{label}: wrong error: {error}")),
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "statement-starting tails must leave the extra open in production: {accepted:?}"
+        );
+        for (label, statement) in [
+            (
+                "test block control",
+                "#[cfg(test)] if true { let _ = Database::new(path, config); }",
+            ),
+            (
+                "paren macro control",
+                "#[cfg(test)] decoy!()(Database::new(path, config));",
+            ),
+            (
+                "method chain control",
+                "#[cfg(test)] {}.open(Database::new(path, config));",
+            ),
+        ] {
+            let fixture = format!("{valid_wal}\nfn production_extra() {{\n    {statement}\n}}\n");
+            let modules = [("ladybug.rs".to_string(), fixture)];
+            check_wal_recovery_modules_contract(&modules)
+                .unwrap_or_else(|error| panic!("{label}: control must strip cleanly: {error}"));
+        }
+    }
+
+    #[test]
+    fn raw_ident_cfg_cfg_attr_and_range_tails_are_normalized_and_tightened() {
+        let for_testing_body = "pub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        for (label, attr) in [
+            ("raw cfg attribute name", "#[r#cfg(test)]"),
+            ("raw test predicate", "#[cfg(r#test)]"),
+            ("raw all test predicate", "#[cfg(r#all(r#test))]"),
+        ] {
+            let wal_source = format!(
+                "pub fn other() {{}}\n{attr}\n{}",
+                wal_recovery_source_fixture()
+            );
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_source)])
+                .unwrap_or_else(|error| panic!("{label}: raw test-only cfg must strip: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("Database::new")
+                    && !text.contains("open_in_mode")
+                    && !text.contains("r#cfg")
+                    && !text.contains("r#test"),
+                "{label}: raw test-only cfg leaked into production evidence: {text}"
+            );
+            let error = check_wal_recovery_source_contract(&text)
+                .expect_err("raw test-only cfg must not satisfy the WAL guard");
+            assert!(
+                error.contains("the shared opener is defined"),
+                "{label}: error must say production opener is missing: {error}"
+            );
+
+            let source = format!("pub fn other() {{}}\n{attr}\n{for_testing_body}");
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .unwrap_or_else(|error| {
+                    panic!("{label}: raw test-only cfg on for_testing must strip: {error}")
+                });
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("for_testing") && !text.contains("max_db_size"),
+                "{label}: raw test-only cfg let for_testing leak into production evidence: {text}"
+            );
+            let error = check_for_testing_uses_small_max_db_size(&text)
+                .expect_err("raw test-only cfg must not satisfy the for_testing guard");
+            assert!(
+                error.contains("for_testing exists"),
+                "{label}: error must say production for_testing is missing: {error}"
+            );
+        }
+
+        for (label, attr) in [
+            ("raw not test predicate", "#[cfg(r#not(r#test))]"),
+            (
+                "raw cfg_attr attribute name",
+                "#[r#cfg_attr(not(test), allow(dead_code))]",
+            ),
+        ] {
+            let source = format!("{attr}\n{for_testing_body}");
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .unwrap_or_else(|error| panic!("{label}: non-test raw cfg must strip: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("r#")
+                    && !text.contains("#[cfg")
+                    && !text.contains("allow")
+                    && !text.contains("dead_code")
+                    && !text.contains("not(test)"),
+                "{label}: non-test raw cfg attribute tokens leaked: {text}"
+            );
+            assert!(
+                text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+                "{label}: production for_testing must remain evidence: {text}"
+            );
+            check_for_testing_uses_small_max_db_size(&text)
+                .unwrap_or_else(|error| panic!("{label}: production guard must pass: {error}"));
+
+            let wal_source = format!("{attr}\n{}", wal_recovery_source_fixture());
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_source)])
+                .unwrap_or_else(|error| {
+                    panic!("{label}: non-test raw cfg on WAL must strip: {error}")
+                });
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("#[cfg") && !text.contains("allow") && !text.contains("dead_code"),
+                "{label}: non-test raw cfg on WAL leaked attribute tokens: {text}"
+            );
+            assert!(
+                text.contains("Database::new"),
+                "{label}: production WAL opener must remain evidence: {text}"
+            );
+            check_wal_recovery_source_contract(&text)
+                .unwrap_or_else(|error| panic!("{label}: WAL guard must pass: {error}"));
+        }
+
+        for (label, attr) in [
+            (
+                "raw cfg_attr emitted path",
+                "#[r#cfg_attr(not(test), path = \"other.rs\")]\n",
+            ),
+            (
+                "raw test predicate cfg_attr",
+                "#[cfg_attr(r#test, allow(dead_code))]\n",
+            ),
+            (
+                "raw test predicate cfg_attr path",
+                "#[cfg_attr(r#test, path = \"other.rs\")]\n",
+            ),
+            (
+                "missing comma between emitted meta items",
+                "#[cfg_attr(not(test), allow(dead_code) cfg(test))]\n",
+            ),
+        ] {
+            let source = format!("{attr}pub fn keep_production() {{}}\n");
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source)]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg/cfg_attr: {error}"
+                ),
+                Ok(production) => panic!(
+                    "{label}: dangerous or malformed cfg_attr must fail closed, got: {production:?}"
+                ),
+            }
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, statement, needle) in [
+            (
+                "range tail",
+                "#[cfg(test)] if true {} ..Database::new(path, config);",
+                "..Database::new(path, config);",
+            ),
+            (
+                "inclusive range tail",
+                "#[cfg(test)] if true {} ..=Database::new(path, config);",
+                "..=Database::new(path, config);",
+            ),
+        ] {
+            let fixture = format!("{valid_wal}\nfn production_extra() {{\n    {statement}\n}}\n");
+            let modules = [("ladybug.rs".to_string(), fixture)];
+            let production = production_ladybug_sources(&modules)
+                .unwrap_or_else(|error| panic!("{label}: range tail must strip cleanly: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains(needle),
+                "{label}: range statement must remain production evidence: {text}"
+            );
+            let error = check_wal_recovery_modules_contract(&modules)
+                .expect_err("range tail must leave the extra production open visible");
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name the shared opener invariant: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn for_testing_guard_requires_exact_function_identifier() {
+        for renamed in ["for_testing_helper", "for_testing2"] {
+            let helper_only = format!(
+                "pub fn {renamed}() {{\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}}\n"
+            );
+            let error = check_for_testing_uses_small_max_db_size(&helper_only)
+                .expect_err("renamed helper must not satisfy for_testing guard");
+            assert!(
+                error.contains("for_testing exists"),
+                "{renamed}: error must say production for_testing is missing: {error}"
+            );
+        }
+
+        let helper_then_real = "pub fn for_testing_helper() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\npub fn for_testing() {\n    Self::with_system_config();\n}\n";
+        let error = check_for_testing_uses_small_max_db_size(helper_then_real)
+            .expect_err("helper overrides must not stand in for the exact for_testing body");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size from the exact function: {error}"
+        );
+
+        let real_positive = "pub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        check_for_testing_uses_small_max_db_size(real_positive)
+            .expect("exact for_testing positive must pass");
+    }
+
+    #[test]
+    fn attributed_cfg_test_preceding_attributes_do_not_leak_inline_guard_evidence() {
+        for (label, source) in [
+            (
+                "for_testing doc before cfg(test)",
+                "#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+            ),
+            (
+                "for_testing allow and doc before cfg(test)",
+                "#[allow(dead_code)]\n#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+            ),
+            (
+                "for_testing allow code attr before cfg(test)",
+                "#[allow(pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); })]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+            ),
+            (
+                "for_testing mixed non-test cfg before cfg(test)",
+                "#[cfg(not(test))]\n#[cfg(test)]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+            ),
+            (
+                "for_testing cfg_attr test mixed chain",
+                "#[cfg_attr(test, doc = \"FORBIDDEN_ATTR_LITERAL\")]\nconst FAKE: i32 = 0;\npub fn other() {}\n",
+            ),
+        ] {
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("FORBIDDEN_ATTR_LITERAL")
+                            && !text.contains("dead_code")
+                            && !text.contains("max_db_size(max_db_size)")
+                            && !text.contains("FAKE")
+                            && !text.contains("allow")
+                            && !text.contains("cfg_attr")
+                            && !text.contains("not(test)")
+                            && !text.contains("#[cfg"),
+                        "{label}: preceding or mixed attributes leaked: {text}"
+                    );
+                    let error = check_for_testing_uses_small_max_db_size(&text)
+                        .expect_err("preceding attributes must not satisfy for_testing guard");
+                    assert!(
+                        error.contains("for_testing exists"),
+                        "{label}: error must say production for_testing is missing: {error}"
+                    );
+                }
+            }
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, replacement) in [
+            (
+                "wal doc before cfg(test)",
+                "#[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n    #[cfg(test)]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+            (
+                "wal allow Database before cfg(test)",
+                "#[allow(Database::new)]\n    #[doc = \"FORBIDDEN_ATTR_LITERAL\"]\n    #[cfg(test)]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+            (
+                "wal mixed non-test cfg before cfg(test)",
+                "#[cfg(not(test))]\n    #[cfg(test)]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+            (
+                "wal cfg_attr test mixed chain",
+                "#[cfg_attr(test, doc = \"Database::new\")]\n    const FAKE: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+        ] {
+            let attributed_wal = valid_wal.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                replacement,
+            );
+            assert_ne!(attributed_wal, valid_wal);
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("Database::new")
+                            && !text.contains("FORBIDDEN_ATTR_LITERAL")
+                            && !text.contains("FAKE")
+                            && !text.contains("dead_code")
+                            && !text.contains("allow")
+                            && !text.contains("cfg_attr")
+                            && !text.contains("not(test)")
+                            && !text.contains("#[cfg"),
+                        "{label}: preceding or mixed attributes leaked: {text}"
+                    );
+                    let error = check_wal_recovery_source_contract(&text)
+                        .expect_err("preceding attributes must not satisfy WAL guard");
+                    assert!(
+                        error.contains("every production open")
+                            && error.contains("inside open_in_mode"),
+                        "{label}: error must name the shared-opener invariant: {error}"
+                    );
+                }
+            }
+        }
+
+        let positive_for_testing = "#[doc = \"kept production attr\"]\n#[allow(dead_code)]\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            positive_for_testing.to_string(),
+        )])
+        .expect("non-test preceding attributes must remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept production attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "non-test attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+            "attributed production item body must remain evidence: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("production for_testing with non-test attributes must pass");
+
+        let mixed_positive = "#[cfg(not(test))]\n#[allow(dead_code)]\n#[doc = \"kept mixed attr\"]\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), mixed_positive.to_string())])
+                .expect("non-test mixed cfg attribute chain must remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept mixed attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code")
+                && !text.contains("#["),
+            "non-test mixed attribute chain must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+            "attributed production item body must remain evidence: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("production for_testing with non-test cfg chain must pass");
+
+        let wal_positive = format!(
+            "#[doc = \"kept wal attr\"]\n#[allow(dead_code)]\n{}",
+            valid_wal
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_positive)])
+            .expect("non-test WAL attributes must remain readable");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept wal attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "non-test WAL attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("open_in_mode"),
+            "attributed WAL production item body must remain evidence: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("production WAL with non-test attributes must pass");
+    }
+
+    #[test]
+    fn benign_non_test_cfg_attr_strips_attribute_and_retains_inline_guard_evidence() {
+        let for_testing_body = "pub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        for (label, attr) in [
+            ("single allow", "#[cfg_attr(not(test), allow(dead_code))]\n"),
+            (
+                "multiple benign emitted attributes",
+                "#[cfg_attr(not(test), allow(dead_code), must_use)]\n",
+            ),
+            (
+                "all not(test) unix predicate",
+                "#[cfg_attr(all(not(test), unix), allow(dead_code))]\n",
+            ),
+        ] {
+            let source = format!("{attr}{for_testing_body}");
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .unwrap_or_else(|error| {
+                    panic!("{label}: benign non-test cfg_attr must strip: {error}")
+                });
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("cfg_attr")
+                    && !text.contains("allow")
+                    && !text.contains("dead_code")
+                    && !text.contains("must_use")
+                    && !text.contains("not(test)")
+                    && !text.contains("unix"),
+                "{label}: benign cfg_attr attribute tokens leaked into production evidence: {text}"
+            );
+            assert!(
+                text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+                "{label}: production item after benign cfg_attr must remain evidence: {text}"
+            );
+            check_for_testing_uses_small_max_db_size(&text).unwrap_or_else(|error| {
+                panic!("{label}: production for_testing after benign cfg_attr must pass: {error}")
+            });
+        }
+
+        let upstream_pattern = "#[cfg_attr(not(test), allow(dead_code))]\npub fn is_legacy_exact_only_vault_row(metadata: &serde_json::Value) -> bool {\n    metadata.is_null()\n}\n#[cfg_attr(not(test), allow(dead_code))]\npub(crate) const VAULT_IMPORTER_AGENT: &str = \"NeuroStrata-VaultLD\";\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), upstream_pattern.to_string())])
+                .expect("upstream benign non-test cfg_attr pattern must strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("cfg_attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code")
+                && !text.contains("not(test)"),
+            "upstream benign cfg_attr tokens leaked into production evidence: {text}"
+        );
+        assert!(
+            text.contains("is_legacy_exact_only_vault_row")
+                && text.contains("VAULT_IMPORTER_AGENT")
+                && text.contains("\"NeuroStrata-VaultLD\""),
+            "production items after benign cfg_attr must remain evidence: {text}"
+        );
+
+        let inner_source = format!("#![cfg_attr(not(test), allow(dead_code))]\n{for_testing_body}");
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), inner_source)])
+            .expect("inner benign non-test cfg_attr must strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("cfg_attr")
+                && !text.contains("dead_code")
+                && !text.contains("allow")
+                && !text.contains("#!["),
+            "inner benign cfg_attr tokens leaked into production evidence: {text}"
+        );
+        assert!(
+            text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+            "production item after inner benign cfg_attr must remain evidence: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("production for_testing after inner benign cfg_attr must pass");
+
+        let valid_wal = wal_recovery_source_fixture();
+        let wal_positive = format!("#[cfg_attr(not(test), allow(dead_code))]\n{valid_wal}");
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_positive)])
+            .expect("benign non-test cfg_attr on WAL opener must strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("cfg_attr") && !text.contains("allow") && !text.contains("dead_code"),
+            "benign WAL cfg_attr tokens leaked into production evidence: {text}"
+        );
+        assert!(
+            text.contains("open_in_mode"),
+            "production WAL opener after benign cfg_attr must remain evidence: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("production WAL with benign cfg_attr must pass");
+
+        let doc_needle_wal = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#[cfg_attr(not(test), doc = \"Database::new\")]\n    const DOC: i32 = 0;\n    Ok(missing_open(request)?)",
+        );
+        assert_ne!(doc_needle_wal, valid_wal);
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), doc_needle_wal)])
+            .expect("benign doc cfg_attr in WAL fixture must strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("Database::new")
+                && !text.contains("cfg_attr")
+                && !text.contains("doc =")
+                && text.contains("DOC"),
+            "benign cfg_attr doc needle must not leak evidence but item must remain: {text}"
+        );
+        let error = check_wal_recovery_source_contract(&text)
+            .expect_err("benign cfg_attr doc needle must not satisfy WAL guard");
+        assert!(
+            error.contains("every production open") && error.contains("inside open_in_mode"),
+            "error must name shared-opener invariant: {error}"
+        );
+    }
+
+    #[test]
+    fn dangerous_or_malformed_cfg_attr_containing_test_fails_closed() {
+        for (label, attr) in [
+            ("test predicate", "#[cfg_attr(test, allow(dead_code))]\n"),
+            (
+                "all test predicate",
+                "#[cfg_attr(all(test, unix), allow(dead_code))]\n",
+            ),
+            ("emitted cfg", "#[cfg_attr(not(test), cfg(any()))]\n"),
+            (
+                "second emitted cfg",
+                "#[cfg_attr(not(test), allow(dead_code), cfg(test))]\n",
+            ),
+            (
+                "qualified emitted cfg",
+                "#[cfg_attr(not(test), core::prelude::v1::cfg(any()))]\n",
+            ),
+            (
+                "nested cfg_attr",
+                "#[cfg_attr(not(test), cfg_attr(all(), allow(dead_code)))]\n",
+            ),
+            (
+                "emitted path",
+                "#[cfg_attr(not(test), path = \"other.rs\")]\n",
+            ),
+            (
+                "all predicate emitted cfg",
+                "#[cfg_attr(all(), cfg(test))]\n",
+            ),
+            ("missing comma", "#[cfg_attr(not(test))]\n"),
+            ("non-ident emitted", "#[cfg_attr(not(test), 123)]\n"),
+            ("raw cfg segment", "#[cfg_attr(not(test), r#cfg(any()))]\n"),
+            (
+                "inner test predicate",
+                "#![cfg_attr(test, allow(dead_code))]\n",
+            ),
+        ] {
+            let source = format!("{attr}pub fn keep_production() {{}}\n");
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source)]) {
+                Err(error) => {
+                    let lowered = error.to_ascii_lowercase();
+                    assert!(
+                        lowered.contains("cfg_attr") || lowered.contains("cfg"),
+                        "{label}: fail-closed error must name cfg/cfg_attr: {error}"
+                    );
+                }
+                Ok(production) => {
+                    panic!("{label}: dangerous cfg_attr must fail closed, got: {production:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_test_attribute_evidence_does_not_supply_inline_guard_evidence() {
+        let custom_for_testing = "pub fn for_testing() {\n    #[allow(.max_db_size(max_db_size), .buffer_pool_size(buffer_pool_size))]\n    const DOC: i32 = 0;\n    Self::with_system_config();\n}\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            custom_for_testing.to_string(),
+        )])
+        .expect("non-test attribute fixture should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains(".max_db_size(max_db_size)")
+                && !text.contains(".buffer_pool_size(buffer_pool_size)")
+                && !text.contains("allow")
+                && text.contains("DOC"),
+            "non-test attribute tokens must not leak but item must remain: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text)
+            .expect_err("attribute-only overrides must not satisfy for_testing guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        let doc_for_testing = "pub fn for_testing() {\n    #[doc = \"SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size)\"]\n    const DOC: i32 = 0;\n    Self::with_system_config();\n}\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), doc_for_testing.to_string())])
+                .expect("non-test doc attribute fixture should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("max_db_size(max_db_size)")
+                && !text.contains("buffer_pool_size(buffer_pool_size)")
+                && text.contains("DOC"),
+            "non-test doc attribute needles must not leak but item must remain: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text)
+            .expect_err("attribute-only doc needles must not satisfy for_testing guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, replacement) in [
+            (
+                "custom WAL attribute",
+                "#[allow(Database::new)]\n    const DOC: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+            (
+                "doc WAL attribute",
+                "#[doc = \"Database::new\"]\n    const DOC: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+        ] {
+            let attributed_wal = valid_wal.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                replacement,
+            );
+            assert_ne!(attributed_wal, valid_wal);
+            let production =
+                production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)])
+                    .unwrap_or_else(|error| panic!("{label}: fixture should strip: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("Database::new")
+                    && !text.contains("allow")
+                    && text.contains("DOC"),
+                "{label}: non-test attribute tokens must not leak but item must remain: {text}"
+            );
+            let error = check_wal_recovery_source_contract(&text)
+                .expect_err("attribute-only WAL opens must not satisfy WAL guard");
+            assert!(
+                error.contains("every production open") && error.contains("inside open_in_mode"),
+                "{label}: error must name shared-opener invariant: {error}"
+            );
+        }
+
+        let positive_for_testing = "#[doc = \"kept production attr\"]\n#[allow(dead_code)]\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            positive_for_testing.to_string(),
+        )])
+        .expect("positive attributed production fixture should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept production attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "non-test attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+            "attributed production item body must remain evidence: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("attributed production for_testing item body must pass");
+
+        let wal_positive = format!(
+            "#[doc = \"kept wal attr\"]\n#[allow(dead_code)]\n{}",
+            valid_wal
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_positive)])
+            .expect("positive attributed WAL fixture should strip cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept wal attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "non-test WAL attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("open_in_mode"),
+            "attributed WAL production item body must remain evidence: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("attributed production WAL item body must pass");
+    }
+
+    #[test]
+    fn inner_attribute_evidence_does_not_supply_inline_guard_evidence() {
+        let inner_for_testing = "#![allow(pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); })]\npub fn other() {}\n";
+        match production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            inner_for_testing.to_string(),
+        )]) {
+            Err(error) => assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "inner attribute fail-closed error must name cfg(test): {error}"
+            ),
+            Ok(production) => {
+                let text = production
+                    .iter()
+                    .map(|(_, code)| code.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    !text.contains("max_db_size")
+                        && !text.contains("for_testing")
+                        && !text.contains("allow")
+                        && text.contains("other"),
+                    "inner attribute tokens must not leak but production item must remain: {text}"
+                );
+                let error = check_for_testing_uses_small_max_db_size(&text)
+                    .expect_err("inner attribute code must not satisfy for_testing guard");
+                assert!(
+                    error.contains("for_testing exists"),
+                    "error must say production for_testing is missing: {error}"
+                );
+            }
+        }
+
+        let inner_doc = "#![doc = \"SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size)\"]\npub fn other() {}\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), inner_doc.to_string())])
+                .expect("inner doc fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("max_db_size") && text.contains("other"),
+            "inner doc attribute needles leaked into production: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text)
+            .expect_err("inner doc needles must not satisfy for_testing guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+
+        let inner_body = "pub fn for_testing() {\n    #![allow(.max_db_size(max_db_size), .buffer_pool_size(buffer_pool_size))]\n    const DOC: i32 = 0;\n    Self::with_system_config();\n}\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), inner_body.to_string())])
+                .expect("inner body attribute fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains(".max_db_size(max_db_size)")
+                && !text.contains(".buffer_pool_size(buffer_pool_size)")
+                && text.contains("DOC"),
+            "inner body attribute override tokens leaked: {text}"
+        );
+        let error = check_for_testing_uses_small_max_db_size(&text)
+            .expect_err("inner body attribute overrides must not satisfy for_testing guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        let valid_wal = wal_recovery_source_fixture();
+        let wal_inner_attribute = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "#![allow(Database::new)]\n    const DOC: i32 = 0;\n    Ok(missing_open(request)?)",
+        );
+        assert_ne!(wal_inner_attribute, valid_wal);
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), wal_inner_attribute)])
+                .expect("inner WAL attribute fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("Database::new") && !text.contains("allow") && text.contains("DOC"),
+            "inner WAL attribute tokens must not leak but production item must remain: {text}"
+        );
+        let error = check_wal_recovery_source_contract(&text)
+            .expect_err("inner attribute WAL opens must not satisfy WAL guard");
+        assert!(
+            error.contains("every production open") && error.contains("inside open_in_mode"),
+            "error must name shared-opener invariant: {error}"
+        );
+
+        let wal_inner_doc = format!(
+            "#![doc = \"FORBIDDEN_WAL_INNER Database::new\"]\n{}",
+            valid_wal
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), wal_inner_doc)])
+            .expect("inner WAL doc attribute fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("FORBIDDEN_WAL_INNER")
+                && !text.contains("#![")
+                && text.contains("open_in_mode"),
+            "inner WAL doc attribute leaked into production: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("production WAL after inner doc attribute must pass");
+
+        for (label, source) in [
+            (
+                "inner cfg(test) attribute",
+                "#![cfg(test)]\npub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }\n",
+            ),
+            (
+                "inner cfg_attr test attribute",
+                "#![cfg_attr(test, doc = \"FORBIDDEN_INNER\")]\npub fn other() {}\n",
+            ),
+        ] {
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("FORBIDDEN_INNER")
+                            && !text.contains("#![cfg")
+                            && !text.contains("for_testing"),
+                        "{label}: inner test cfg attribute leaked into production: {text}"
+                    );
+                    check_for_testing_uses_small_max_db_size(&text)
+                        .expect_err("inner cfg(test) attribute must not supply production");
+                }
+            }
+        }
+
+        let positive_for_testing = "#![doc = \"kept inner attr\"]\n#![allow(dead_code)]\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            positive_for_testing.to_string(),
+        )])
+        .expect("inner positive for_testing fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept inner attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "inner non-test attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+            "production for_testing body after inner attributes must remain evidence: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("production for_testing after inner attributes must pass");
+
+        let positive_wal = format!(
+            "#![doc = \"kept inner wal attr\"]\n#![allow(dead_code)]\n{}",
+            valid_wal
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), positive_wal)])
+            .expect("inner positive WAL fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept inner wal attr")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "inner non-test WAL attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("open_in_mode"),
+            "production WAL body after inner attributes must remain evidence: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("production WAL after inner attributes must pass");
+    }
+
+    #[test]
+    fn spaced_attribute_syntax_does_not_supply_inline_guard_evidence() {
+        let fake_body = "pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }";
+        for (label, source) in [
+            (
+                "spaced inner fake for_testing",
+                format!("# ! [allow({fake_body})]\npub fn other() {{}}\n"),
+            ),
+            (
+                "newline inner fake for_testing",
+                format!("#\n! [allow({fake_body})]\npub fn other() {{}}\n"),
+            ),
+            (
+                "spaced outer doc needle",
+                "# [doc = \"SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size)\"]\npub fn other() {}\n".to_string(),
+            ),
+            (
+                "newline outer doc needle",
+                "#\n[doc = \"SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size)\"]\npub fn other() {}\n".to_string(),
+            ),
+        ] {
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source)]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("max_db_size")
+                            && !text.contains("for_testing")
+                            && !text.contains("allow")
+                            && text.contains("other"),
+                        "{label}: spaced attribute evidence leaked or item dropped: {text}"
+                    );
+                    let error = check_for_testing_uses_small_max_db_size(&text)
+                        .expect_err("spaced attribute code must not satisfy for_testing guard");
+                    assert!(
+                        error.contains("for_testing exists"),
+                        "{label}: error must say production for_testing is missing: {error}"
+                    );
+                }
+            }
+        }
+
+        for (label, source) in [
+            (
+                "spaced inner cfg(test)",
+                "# ! [cfg(test)]\npub fn other() {}\n",
+            ),
+            (
+                "newline inner cfg(test)",
+                "#\n! [cfg(test)]\npub fn other() {}\n",
+            ),
+            (
+                "spaced inner cfg_attr(test)",
+                "# ! [cfg_attr(test, doc = \"FORBIDDEN_SPACED_CFG\")]\npub fn other() {}\n",
+            ),
+            (
+                "newline inner cfg_attr(test)",
+                "#\n! [cfg_attr(test, doc = \"FORBIDDEN_SPACED_CFG\")]\npub fn other() {}\n",
+            ),
+        ] {
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("FORBIDDEN_SPACED_CFG")
+                            && !text.contains("cfg")
+                            && text.contains("other"),
+                        "{label}: spaced inner test cfg attribute leaked: {text}"
+                    );
+                    let error = check_for_testing_uses_small_max_db_size(&text)
+                        .expect_err("spaced inner cfg(test) must not supply production");
+                    assert!(
+                        error.contains("for_testing exists"),
+                        "{label}: error must say production for_testing is missing: {error}"
+                    );
+                }
+            }
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, replacement) in [
+            (
+                "spaced inner WAL allow",
+                "# ! [allow(Database::new)]\n    const DOC: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+            (
+                "newline inner WAL allow",
+                "#\n! [allow(Database::new)]\n    const DOC: i32 = 0;\n    Ok(missing_open(request)?)",
+            ),
+        ] {
+            let attributed_wal = valid_wal.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                replacement,
+            );
+            assert_ne!(attributed_wal, valid_wal);
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), attributed_wal)]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("Database::new")
+                            && !text.contains("allow")
+                            && text.contains("DOC"),
+                        "{label}: spaced inner WAL attribute leaked or item dropped: {text}"
+                    );
+                    let error = check_wal_recovery_source_contract(&text)
+                        .expect_err("spaced inner WAL attribute opens must not satisfy WAL guard");
+                    assert!(
+                        error.contains("every production open")
+                            && error.contains("inside open_in_mode"),
+                        "{label}: error must name shared-opener invariant: {error}"
+                    );
+                }
+            }
+        }
+
+        let spaced_wal_doc = format!(
+            "# [doc = \"FORBIDDEN_WAL_SPACED Database::new\"]\n{}",
+            valid_wal
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), spaced_wal_doc)])
+            .expect("spaced outer WAL doc fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("FORBIDDEN_WAL_SPACED")
+                && !text.contains("# [")
+                && text.contains("open_in_mode"),
+            "spaced outer WAL doc attribute leaked into production: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("production WAL after spaced outer doc attribute must pass");
+
+        for (label, source) in [
+            (
+                "spaced WAL inner cfg(test)",
+                "# ! [cfg(test)]\npub fn other() {}\n",
+            ),
+            (
+                "newline WAL inner cfg(test)",
+                "#\n! [cfg(test)]\npub fn other() {}\n",
+            ),
+            (
+                "spaced WAL inner cfg_attr(test)",
+                "# ! [cfg_attr(test, doc = \"FORBIDDEN_SPACED_CFG\")]\npub fn other() {}\n",
+            ),
+        ] {
+            match production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())]) {
+                Err(error) => assert!(
+                    error.to_ascii_lowercase().contains("cfg"),
+                    "{label}: fail-closed error must name cfg: {error}"
+                ),
+                Ok(production) => {
+                    let text = production
+                        .iter()
+                        .map(|(_, code)| code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !text.contains("FORBIDDEN_SPACED_CFG") && !text.contains("cfg"),
+                        "{label}: spaced inner test cfg attribute leaked: {text}"
+                    );
+                }
+            }
+        }
+
+        let positive_for_testing = "# ! [doc = \"kept spaced inner\"]\n# [allow(dead_code)]\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            positive_for_testing.to_string(),
+        )])
+        .expect("spaced positive for_testing fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept spaced inner")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "spaced non-test attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("for_testing") && text.contains("max_db_size(max_db_size)"),
+            "production for_testing after spaced attributes must remain evidence: {text}"
+        );
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("production for_testing after spaced attributes must pass");
+
+        let positive_wal = format!(
+            "# ! [doc = \"kept spaced wal\"]\n# [allow(dead_code)]\n{}",
+            valid_wal
+        );
+        let production = production_ladybug_sources(&[("ladybug.rs".to_string(), positive_wal)])
+            .expect("spaced positive WAL fixture strips cleanly");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("kept spaced wal")
+                && !text.contains("allow")
+                && !text.contains("dead_code"),
+            "spaced non-test WAL attributes must be stripped from production evidence: {text}"
+        );
+        assert!(
+            text.contains("open_in_mode"),
+            "production WAL after spaced attributes must remain evidence: {text}"
+        );
+        check_wal_recovery_source_contract(&text)
+            .expect("production WAL after spaced attributes must pass");
+    }
+
+    #[test]
+    fn raw_module_identifiers_are_normalized_for_inline_guard_exclusion() {
+        let for_testing_child = "pub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let wal_child = wal_recovery_source_fixture();
+        for (label, child_rel) in [
+            ("file", "ladybug/type/fake.rs"),
+            ("directory", "ladybug/type/fake/deeper.rs"),
+        ] {
+            let tree = write_temp_ladybug_tree(
+                "raw-ident-for-testing",
+                &[
+                    (
+                        "ladybug.rs",
+                        "mod r#type {\n    #[cfg(test)]\n    mod fake;\n}\npub fn other() {}\n",
+                    ),
+                    (child_rel, for_testing_child),
+                ],
+            );
+            let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+                .expect("production module tree readable");
+            let result = check_for_testing_uses_small_max_db_size(&production);
+            let _ = std::fs::remove_dir_all(&tree);
+            assert!(
+                !production.contains("max_db_size(max_db_size)"),
+                "{label}: raw-ident cfg(test) child must be excluded: {production}"
+            );
+            let error =
+                result.expect_err("raw-ident cfg(test) child must not satisfy for_testing guard");
+            assert!(
+                error.contains("for_testing exists"),
+                "{label}: error must say production for_testing is missing: {error}"
+            );
+
+            let tree = write_temp_ladybug_tree(
+                "raw-ident-wal",
+                &[
+                    (
+                        "ladybug.rs",
+                        "mod r#type {\n    #[cfg(test)]\n    mod fake;\n}\npub fn other() {}\n",
+                    ),
+                    (child_rel, wal_child.as_str()),
+                ],
+            );
+            let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+                .expect("production module tree readable");
+            let result = check_wal_recovery_source_contract(&production);
+            let _ = std::fs::remove_dir_all(&tree);
+            assert!(
+                !production.contains("Database::new"),
+                "{label}: raw-ident cfg(test) WAL child must be excluded: {production}"
+            );
+            let error = result.expect_err("raw-ident cfg(test) child must not satisfy WAL guard");
+            assert!(
+                error.contains("the shared opener is defined"),
+                "{label}: error must say production opener is missing: {error}"
+            );
+        }
+
+        let nested_root = "mod r#type {\n    mod inner {\n        #[cfg(test)]\n        mod fake;\n    }\n}\npub fn other() {}\n";
+        let nested_tree = write_temp_ladybug_tree(
+            "raw-ident-nested",
+            &[
+                ("ladybug.rs", nested_root),
+                ("ladybug/type/inner/fake.rs", for_testing_child),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&nested_tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_for_testing_uses_small_max_db_size(&production);
+        let _ = std::fs::remove_dir_all(&nested_tree);
+        assert!(
+            !production.contains("max_db_size(max_db_size)"),
+            "nested raw-ident cfg(test) child must be excluded: {production}"
+        );
+        let error = result.expect_err("nested raw-ident cfg(test) child must not satisfy guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "nested: error must say production for_testing is missing: {error}"
+        );
+
+        let production_root = "mod r#type {\n    pub mod real;\n}\npub fn other() {}\n";
+        let positive_tree = write_temp_ladybug_tree(
+            "raw-ident-positive",
+            &[
+                ("ladybug.rs", production_root),
+                ("ladybug/type/real.rs", for_testing_child),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&positive_tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let _ = std::fs::remove_dir_all(&positive_tree);
+        assert!(
+            production.contains("max_db_size(max_db_size)"),
+            "production child under raw-ident module must remain evidence: {production}"
+        );
+        check_for_testing_uses_small_max_db_size(&production)
+            .expect("production child under raw-ident module must satisfy guard");
+
+        let positive_wal_tree = write_temp_ladybug_tree(
+            "raw-ident-positive-wal",
+            &[
+                ("ladybug.rs", production_root),
+                ("ladybug/type/real.rs", wal_child.as_str()),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&positive_wal_tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let _ = std::fs::remove_dir_all(&positive_wal_tree);
+        assert!(
+            production.contains("Database::new"),
+            "production WAL child under raw-ident module must remain evidence: {production}"
+        );
+        check_wal_recovery_source_contract(&production)
+            .expect("production WAL child under raw-ident module must satisfy guard");
+    }
+
+    #[test]
+    fn macro_bodies_and_invocations_do_not_supply_inline_guard_evidence() {
+        let for_testing_body = "pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }";
+        for (label, source) in [
+            (
+                "for_testing macro_rules decoy",
+                format!("macro_rules! decoy {{ () => {{ {for_testing_body} }}; }}\npub fn other() {{}}\n"),
+            ),
+            (
+                "for_testing macro invocation decoy",
+                format!("decoy! {{ {for_testing_body} }}\npub fn other() {{}}\n"),
+            ),
+        ] {
+            let production = production_ladybug_sources(&[(
+                "ladybug.rs".to_string(),
+                source,
+            )])
+            .expect("macro decoy fixture strips to other production item");
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("for_testing") && !text.contains("max_db_size"),
+                "{label}: macro decoy leaked into production: {text}"
+            );
+            let error = check_for_testing_uses_small_max_db_size(&text)
+                .expect_err("macro decoy must not satisfy for_testing guard");
+            assert!(
+                error.contains("for_testing exists"),
+                "{label}: error must say production for_testing is missing: {error}"
+            );
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, source) in [
+            (
+                "WAL macro_rules decoy",
+                format!("macro_rules! decoy {{ () => {{ {valid_wal} }}; }}\npub fn other() {{}}\n"),
+            ),
+            (
+                "WAL macro invocation decoy",
+                format!("decoy! {{ {valid_wal} }}\npub fn other() {{}}\n"),
+            ),
+        ] {
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .expect("WAL macro decoy fixture strips to other production item");
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("Database::new") && !text.contains("open_in_mode"),
+                "{label}: WAL macro decoy leaked into production: {text}"
+            );
+            let error = check_wal_recovery_source_contract(&text)
+                .expect_err("macro decoy must not satisfy WAL guard");
+            assert!(
+                error.contains("the shared opener is defined"),
+                "{label}: error must say production opener is missing: {error}"
+            );
+        }
+
+        let positive_for_testing = "pub fn other() {}\npub fn for_testing() {\n    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n    Self::with_system_config();\n}\n";
+        let production = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            positive_for_testing.to_string(),
+        )])
+        .expect("normal for_testing code must remain production");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        check_for_testing_uses_small_max_db_size(&text)
+            .expect("normal for_testing code must satisfy the guard");
+
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), valid_wal.clone())])
+                .expect("normal WAL code must remain production");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        check_wal_recovery_source_contract(&text).expect("normal WAL code must satisfy the guard");
+    }
+
+    #[test]
+    fn comment_only_for_testing_body_does_not_satisfy_guard() {
+        let tree = write_temp_ladybug_tree(
+            "comment-only-for-testing",
+            &[(
+                "ladybug.rs",
+                "pub fn other() {}\n// pub fn for_testing() {\n//     Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n// }\n",
+            )],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let error = check_for_testing_uses_small_max_db_size(&production)
+            .expect_err("comment-only for_testing must not satisfy the guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    #[test]
+    fn cfg_test_non_module_items_do_not_satisfy_inline_guards() {
+        let all_kinds = "pub fn keep_production() {}\n\
+            #[cfg(test)] impl GoneImpl { fn gone_method() {} }\n\
+            #[cfg(test)] fn gone_fn() {}\n\
+            #[cfg(test)] const GONE_CONST: &str = \"gone\";\n\
+            #[cfg(test)] static GONE_STATIC: usize = 0;\n\
+            #[cfg(test)] struct GoneStruct;\n\
+            #[cfg(test)] enum GoneEnum { A }\n\
+            #[cfg(test)] type GoneType = usize;\n\
+            #[cfg(test)] trait GoneTrait { fn gone_trait_fn(); }\n\
+            #[cfg(test)] use std::fmt::Debug as GoneUse;\n\
+            #[cfg(test)] mod gone_module;\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), all_kinds.to_string())])
+                .expect("production item remains after stripping every cfg(test) item kind");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("keep_production"),
+            "production item must remain"
+        );
+        for removed in [
+            "GoneImpl",
+            "gone_method",
+            "gone_fn",
+            "GONE_CONST",
+            "GONE_STATIC",
+            "GoneStruct",
+            "GoneEnum",
+            "GoneType",
+            "GoneTrait",
+            "gone_trait_fn",
+            "GoneUse",
+            "gone_module",
+        ] {
+            assert!(
+                !text.contains(removed),
+                "cfg(test) item {removed} must be stripped: {text}"
+            );
+        }
+
+        let tree = write_temp_ladybug_tree(
+            "cfg-test-fn-for-testing",
+            &[(
+                "ladybug.rs",
+                "pub fn other() {}\n#[cfg(test)]\nfn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
+            )],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_for_testing_uses_small_max_db_size(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("for_testing"),
+            "cfg(test) fn must be removed from production source: {production}"
+        );
+        let error = result.expect_err("cfg(test) fn for_testing must not satisfy the guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+
+        let tree = write_temp_ladybug_tree(
+            "cfg-test-const-for-testing",
+            &[(
+                "ladybug.rs",
+                "pub fn other() {}\n#[cfg(test)]\nconst FOR_TESTING: &str = \"pub fn for_testing() { Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); }\";\n",
+            )],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_for_testing_uses_small_max_db_size(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        let error = result.expect_err("cfg(test) const must not satisfy the for_testing guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+
+        let fake_wal = format!(
+            "pub fn other() {{}}\n#[cfg(test)]\nfn fake_wal_contract() {{\n{}\n}}\n#[cfg(test)]\nconst RENAME: &str = \"std::fs::rename\";\n",
+            wal_recovery_source_fixture()
+        );
+        let tree = write_temp_ladybug_tree("cfg-test-fn-wal", &[("ladybug.rs", &fake_wal)]);
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_wal_recovery_source_contract(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("Database::new"),
+            "cfg(test) fn must not leak WAL opens into production source: {production}"
+        );
+        assert!(
+            !production.contains("std::fs::rename"),
+            "cfg(test) const must not leak WAL needles into production source: {production}"
+        );
+        let error = result.expect_err("cfg(test) fn/const must not satisfy the WAL census");
+        assert!(
+            error.contains("the shared opener is defined"),
+            "error must say the production opener is missing: {error}"
+        );
+    }
+
+    #[test]
+    fn cfg_test_macro_items_do_not_satisfy_inline_guards() {
+        let macro_items = "pub fn keep_production() {}\n\
+            #[cfg(test)] tokio::task_local! { static SEARCH: i32; }\n\
+            #[cfg(test)] thread_local! { static THREAD: i32 = const { 0 }; }\n\
+            #[cfg(test)] std::thread_local! { static PATH_THREAD: i32 = const { 0 }; }\n\
+            #[cfg(test)] some::item_mac! { fn gone_macro_fn() {} }\n\
+            #[cfg(test)] spaced :: path :: mac ! { fn gone_spaced_macro_fn() {} }\n";
+        let production =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), macro_items.to_string())])
+                .expect("production item remains after stripping cfg(test) macro invocations");
+        let text = production
+            .iter()
+            .map(|(_, code)| code.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("keep_production"),
+            "production item must remain"
+        );
+        for removed in [
+            "SEARCH",
+            "THREAD",
+            "PATH_THREAD",
+            "gone_macro_fn",
+            "gone_spaced_macro_fn",
+        ] {
+            assert!(
+                !text.contains(removed),
+                "cfg(test) macro item {removed} must be stripped: {text}"
+            );
+        }
+
+        let for_testing_macro = "pub fn other() {}\n\
+            #[cfg(test)]\n\
+            tokio::task_local! {\n\
+                static FOR_TESTING_MAC: () = pub fn for_testing() {\n\
+                    let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n\
+                    Self::with_system_config();\n\
+                };\n\
+            }\n";
+        let tree = write_temp_ladybug_tree(
+            "cfg-test-macro-for-testing",
+            &[("ladybug.rs", for_testing_macro)],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_for_testing_uses_small_max_db_size(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("for_testing"),
+            "cfg(test) macro item must be removed from production source: {production}"
+        );
+        let error =
+            result.expect_err("cfg(test) macro item must not satisfy the for_testing guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+
+        let fake_wal = format!(
+            "pub fn other() {{}}\n#[cfg(test)]\ntokio::task_local! {{\n    static FAKE_WAL: () = {{ {} }};\n}}\n",
+            wal_recovery_source_fixture()
+        );
+        let tree = write_temp_ladybug_tree("cfg-test-macro-wal", &[("ladybug.rs", &fake_wal)]);
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let result = check_wal_recovery_source_contract(&production);
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            !production.contains("Database::new"),
+            "cfg(test) macro item must not leak WAL opens into production source: {production}"
+        );
+        let error = result.expect_err("cfg(test) macro item must not satisfy the WAL census");
+        assert!(
+            error.contains("the shared opener is defined"),
+            "error must say the production opener is missing: {error}"
+        );
+    }
+
+    #[test]
+    fn equivalent_cfg_test_predicates_are_stripped_inline() {
+        for predicate in ["cfg(any(test))", "cfg(all(test))", "cfg(all(test, unix))"] {
+            let source = format!(
+                "#[{predicate}]\n\
+                 pub fn for_testing() {{\n\
+                     let cfg = SystemConfig::default()\n\
+                         .max_db_size(max_db_size)\n\
+                         .buffer_pool_size(buffer_pool_size);\n\
+                     Self::with_system_config();\n\
+                 }}\n\
+                 pub fn keep_production() {{}}\n"
+            );
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .unwrap_or_else(|error| panic!("{predicate} should strip cleanly: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("for_testing"),
+                "{predicate} test-only item must be stripped: {text}"
+            );
+            let error = check_for_testing_uses_small_max_db_size(&text)
+                .expect_err("test-only cfg predicate must not satisfy for_testing guard");
+            assert!(
+                error.contains("for_testing exists"),
+                "{predicate}: error must say production for_testing is missing: {error}"
+            );
+        }
+
+        for predicate in ["cfg(not(test))", "cfg(unix)", "cfg(any(test, unix))"] {
+            let source = format!(
+                "#[{predicate}]\n\
+                 pub fn for_testing() {{\n\
+                     let cfg = SystemConfig::default()\n\
+                         .max_db_size(max_db_size)\n\
+                         .buffer_pool_size(buffer_pool_size);\n\
+                     Self::with_system_config();\n\
+                 }}\n"
+            );
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .unwrap_or_else(|error| panic!("{predicate} must be readable: {error}"));
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("for_testing"),
+                "{predicate} must remain production code: {text}"
+            );
+            check_for_testing_uses_small_max_db_size(&text)
+                .unwrap_or_else(|error| panic!("{predicate} production item must pass: {error}"));
+        }
+
+        for source in [
+            "#[cfg(foo(test))]\npub fn other() {}\n",
+            "#[cfg(test = \"x\")]\npub fn other() {}\n",
+            "#[cfg(foo = test)]\npub fn other() {}\n",
+        ] {
+            let error =
+                production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())])
+                    .expect_err("unsupported test-containing cfg form must fail closed");
+            assert!(
+                error.to_ascii_lowercase().contains("cfg"),
+                "error must name the cfg failure: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn unterminated_rust_lexemes_are_rejected_inline() {
+        let cases = [
+            (
+                "raw string",
+                "pub fn other() { let _ = r#\"unterminated; }\n",
+            ),
+            (
+                "block comment",
+                "pub fn other() {}\n/* unterminated comment\n",
+            ),
+            (
+                "normal string",
+                "pub fn other() { let _ = \"unterminated; }\n",
+            ),
+            (
+                "byte string",
+                "pub fn other() { let _ = b\"unterminated; }\n",
+            ),
+            ("C string", "pub fn other() { let _ = c\"unterminated; }\n"),
+            (
+                "raw byte string",
+                "pub fn other() { let _ = br#\"unterminated; }\n",
+            ),
+            (
+                "raw C string",
+                "pub fn other() { let _ = cr#\"unterminated; }\n",
+            ),
+            ("char literal", "pub fn other() { let _ = 'x; }\n"),
+        ];
+        for (label, source) in cases {
+            let error =
+                production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())])
+                    .expect_err(&format!("{label} must fail production scanning"));
+            assert!(
+                error.to_ascii_lowercase().contains("unterminated"),
+                "{label}: error must say unterminated: {error}"
+            );
+            let direct_for_testing = check_for_testing_uses_small_max_db_size(source)
+                .expect_err(&format!("{label} must fail for_testing guard lexing"));
+            assert!(
+                direct_for_testing
+                    .to_ascii_lowercase()
+                    .contains("unterminated"),
+                "{label}: for_testing guard error must say unterminated: {direct_for_testing}"
+            );
+            let direct_wal = check_wal_recovery_source_contract(source)
+                .expect_err(&format!("{label} must fail WAL guard lexing"));
+            assert!(
+                direct_wal.to_ascii_lowercase().contains("unterminated"),
+                "{label}: WAL guard error must say unterminated: {direct_wal}"
+            );
+        }
+    }
+
+    #[test]
+    fn unparseable_cfg_test_items_fail_closed_inline() {
+        for (label, source) in [
+            (
+                "unclosed item macro",
+                "pub fn other() {}\n#[cfg(test)]\ntokio::task_local! {\n    static X: i32;\n",
+            ),
+            (
+                "macro missing delimiter",
+                "pub fn other() {}\n#[cfg(test)]\ntokio::task_local!\n",
+            ),
+            (
+                "malformed fn item",
+                "pub fn other() {}\n#[cfg(test)]\nfn broken(\n",
+            ),
+            (
+                "unknown item-like syntax",
+                "pub fn other() {}\n#[cfg(test)]\nunsupported_junk item;\n",
+            ),
+        ] {
+            let error =
+                production_ladybug_sources(&[("ladybug.rs".to_string(), source.to_string())])
+                    .expect_err(&format!("{label} must fail closed"));
+            assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label}: error must name the cfg(test) parse failure: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn production_string_literals_do_not_satisfy_inline_guards() {
+        let literal_only = "pub fn other() {}\n\
+            const FAKE: &str = \"pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }\";\n";
+        let error = check_for_testing_uses_small_max_db_size(literal_only)
+            .expect_err("string-literal-only for_testing must not satisfy the guard");
+        assert!(
+            error.contains("for_testing exists"),
+            "error must say production for_testing is missing: {error}"
+        );
+
+        let literal_overrides = "pub fn for_testing() {\n\
+            let _ = \".max_db_size(max_db_size)\";\n\
+            let _ = r#\".buffer_pool_size(buffer_pool_size)\"#;\n\
+            Self::with_system_config();\n\
+        }\n";
+        let error = check_for_testing_uses_small_max_db_size(literal_overrides)
+            .expect_err("string-literal overrides must not satisfy the for_testing guard");
+        assert!(
+            error.contains("max_db_size"),
+            "error must name max_db_size: {error}"
+        );
+
+        let valid = wal_recovery_source_fixture();
+        check_wal_recovery_source_contract(&valid).expect("control fixture must pass");
+
+        let no_db_open = valid.replace(
+            "Database::new(request.local_path, config)?",
+            "Database::open(request.local_path, config)?",
+        );
+        assert_ne!(no_db_open, valid);
+        let literal_db = format!("{no_db_open}\nconst FAKE_DB: &str = \"Database::new\";\n");
+        let error = check_wal_recovery_source_contract(&literal_db)
+            .expect_err("string-literal Database::new must not satisfy the WAL census");
+        assert!(
+            error.contains("every production open"),
+            "error must name the single-opener invariant: {error}"
+        );
+
+        let no_quarantine_dispatch = valid.replace(
+            "RecoveryArmId::QuarantineReopen",
+            "RecoveryArmId::VerifiedOpen",
+        );
+        assert_ne!(no_quarantine_dispatch, valid);
+        let literal_arm = format!(
+            "{no_quarantine_dispatch}\nconst FAKE_ARM: &str = \"RecoveryArmId::QuarantineReopen RecoveryArmId::QuarantineReopen\";\n"
+        );
+        let error = check_wal_recovery_source_contract(&literal_arm)
+            .expect_err("string-literal arm dispatch must not satisfy the WAL census");
+        assert!(
+            error.contains("quarantine-reopen"),
+            "error must name the arm: {error}"
+        );
+
+        for needle in WAL_RECOVERY_NEEDLES {
+            let stripped = valid.replacen(needle, "removed_needle", 1);
+            assert_ne!(stripped, valid, "fixture must contain needle {needle}");
+            let literal_only = format!("{stripped}\nconst FAKE_NEEDLE: &str = r#\"{needle}\"#;\n");
+            let error = check_wal_recovery_source_contract(&literal_only).expect_err(&format!(
+                "string-literal-only needle {needle} must not satisfy the WAL census"
+            ));
+            assert!(
+                error.contains(needle),
+                "error must name the missing needle {needle}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn orphan_child_module_does_not_supply_inline_guard_evidence() {
+        let wal = wal_recovery_source_fixture();
+        let tree = write_temp_ladybug_tree(
+            "orphan-inline-child",
+            &[
+                ("ladybug.rs", "pub mod live;\n"),
+                ("ladybug/live.rs", "pub fn live() {}\n"),
+                ("ladybug/aaa.rs", wal.as_str()),
+            ],
+        );
+        let error = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect_err("an undeclared orphan child module must be rejected");
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            error.contains("orphan module file ladybug/aaa.rs"),
+            "error must name the orphan module: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn module_tree_reader_fails_closed_on_symlinks_and_non_directory_child() {
+        use std::os::unix::fs::symlink;
+
+        let root_only = write_temp_ladybug_tree(
+            "reader-root-only",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        let root_result = read_ladybug_module_tree(&root_only.join("ladybug.rs"));
+        let _ = std::fs::remove_dir_all(&root_only);
+        let modules =
+            root_result.expect("missing optional child directory is allowed only when NotFound");
+        assert_eq!(modules.len(), 1);
+
+        let link_root_tree = write_temp_ladybug_tree(
+            "reader-link-root",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        let linked_root = link_root_tree.join("linked.rs");
+        symlink("ladybug.rs", &linked_root).expect("symlink root fixture");
+        let result = read_ladybug_module_tree(&linked_root);
+        let _ = std::fs::remove_dir_all(&link_root_tree);
+        let error = result.expect_err("symlinked root must fail");
+        assert!(
+            error.contains("symlink"),
+            "error must name the symlink root: {error}"
+        );
+
+        let link_dir_tree = write_temp_ladybug_tree(
+            "reader-link-dir",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        let real_dir = write_temp_ladybug_tree(
+            "reader-link-dir-target",
+            &[("ladybug/child.rs", "fn child() {}\n")],
+        );
+        symlink(real_dir.join("ladybug"), link_dir_tree.join("ladybug"))
+            .expect("symlink module directory fixture");
+        let result = read_ladybug_module_tree(&link_dir_tree.join("ladybug.rs"));
+        let _ = std::fs::remove_dir_all(&link_dir_tree);
+        let _ = std::fs::remove_dir_all(&real_dir);
+        let error = result.expect_err("symlinked module directory must fail");
+        assert!(
+            error.contains("symlink"),
+            "error must name the symlink module directory: {error}"
+        );
+
+        let link_child_tree = write_temp_ladybug_tree(
+            "reader-link-child",
+            &[
+                ("ladybug.rs", "pub struct LadybugStore;\n"),
+                ("ladybug/real.rs", "fn real() {}\n"),
+            ],
+        );
+        symlink("real.rs", link_child_tree.join("ladybug/linked.rs"))
+            .expect("symlink child fixture");
+        let result = read_ladybug_module_tree(&link_child_tree.join("ladybug.rs"));
+        let _ = std::fs::remove_dir_all(&link_child_tree);
+        let error = result.expect_err("symlinked child file must fail");
+        assert!(
+            error.contains("symlink"),
+            "error must name the symlink child file: {error}"
+        );
+
+        let link_subdir_tree = write_temp_ladybug_tree(
+            "reader-link-subdir",
+            &[
+                ("ladybug.rs", "pub struct LadybugStore;\n"),
+                ("ladybug/real.rs", "fn real() {}\n"),
+            ],
+        );
+        let subdir_target = write_temp_ladybug_tree(
+            "reader-link-subdir-target",
+            &[("ladybug/child.rs", "fn child() {}\n")],
+        );
+        symlink(
+            subdir_target.join("ladybug"),
+            link_subdir_tree.join("ladybug/linked"),
+        )
+        .expect("symlink directory fixture");
+        let result = read_ladybug_module_tree(&link_subdir_tree.join("ladybug.rs"));
+        let _ = std::fs::remove_dir_all(&link_subdir_tree);
+        let _ = std::fs::remove_dir_all(&subdir_target);
+        let error = result.expect_err("symlinked child directory must fail");
+        assert!(
+            error.contains("symlink"),
+            "error must name the symlink child directory: {error}"
+        );
+
+        let non_dir_tree = write_temp_ladybug_tree(
+            "reader-non-dir",
+            &[
+                ("ladybug.rs", "pub struct LadybugStore;\n"),
+                ("ladybug", "not a directory\n"),
+            ],
+        );
+        let result = read_ladybug_module_tree(&non_dir_tree.join("ladybug.rs"));
+        let _ = std::fs::remove_dir_all(&non_dir_tree);
+        let error = result.expect_err("a non-directory sibling ladybug path must fail closed");
+        assert!(
+            error.contains("not a directory"),
+            "error must explain the non-directory module path: {error}"
+        );
+
+        let parent_target = write_temp_ladybug_tree(
+            "reader-parent-target",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        let parent_tree = write_temp_ladybug_tree("reader-parent-link", &[("placeholder.txt", "")]);
+        symlink(&parent_target, parent_tree.join("linked_parent"))
+            .expect("symlink parent directory fixture");
+        let result = read_ladybug_module_tree(&parent_tree.join("linked_parent/ladybug.rs"));
+        let _ = std::fs::remove_dir_all(&parent_tree);
+        let _ = std::fs::remove_dir_all(&parent_target);
+        let error = result.expect_err("symlinked parent component must fail");
+        assert!(
+            error.contains("symlink"),
+            "error must name the symlinked parent component: {error}"
+        );
+
+        let outside_base = ["/private/var/tmp", "/var/tmp"]
+            .into_iter()
+            .map(std::path::Path::new)
+            .find(|path| path.is_dir())
+            .map(|path| {
+                path.join(format!(
+                    "ns-inline-unanchored-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ))
+            })
+            .expect("outside-anchor temp directory");
+        std::fs::create_dir_all(&outside_base).expect("create outside-anchor fixture directory");
+        std::fs::write(outside_base.join("real.rs"), "fn real() {}\n")
+            .expect("write outside-anchor fixture");
+        symlink("real.rs", outside_base.join("linked.rs")).expect("outside-anchor symlink fixture");
+        let error = check_module_path_components(&outside_base.join("linked.rs"))
+            .expect_err("unanchored absolute symlink path must fail closed");
+        let _ = std::fs::remove_dir_all(&outside_base);
+        assert!(
+            error.to_ascii_lowercase().contains("unanchor")
+                || error.to_ascii_lowercase().contains("symlink"),
+            "error must name unanchored or symlink rejection: {error}"
+        );
+
+        let valid_tree = write_temp_ladybug_tree(
+            "reader-valid-anchor",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        check_module_path_components(&valid_tree.join("ladybug.rs"))
+            .expect("canonicalized temp anchor path must pass");
+        let _ = std::fs::remove_dir_all(&valid_tree);
+
+        let metadata_tree = write_temp_ladybug_tree(
+            "reader-missing-meta",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        let error = check_module_path_components(&metadata_tree.join("missing.rs"))
+            .expect_err("missing path component metadata must fail closed");
+        let _ = std::fs::remove_dir_all(&metadata_tree);
+        assert!(
+            error.to_ascii_lowercase().contains("unreadable"),
+            "error must name metadata failure: {error}"
+        );
+
+        let symlink_anchor_tree =
+            write_temp_ladybug_tree("reader-symlink-anchor", &[("placeholder.txt", "")]);
+        let symlink_anchor_target = write_temp_ladybug_tree(
+            "reader-symlink-anchor-target",
+            &[("ladybug.rs", "pub struct LadybugStore;\n")],
+        );
+        symlink(
+            &symlink_anchor_target,
+            symlink_anchor_tree.join("linked_anchor"),
+        )
+        .expect("symlinked anchor fixture");
+        let error =
+            check_module_path_components(&symlink_anchor_tree.join("linked_anchor/ladybug.rs"))
+                .expect_err("symlinked anchor directory must fail closed");
+        let _ = std::fs::remove_dir_all(&symlink_anchor_tree);
+        let _ = std::fs::remove_dir_all(&symlink_anchor_target);
+        assert!(
+            error.contains("symlink"),
+            "error must name the symlinked anchor directory: {error}"
+        );
+    }
+
+    #[test]
+    fn char_literal_end_handles_escaped_quote_and_escape_sequences() {
+        assert_eq!(char_literal_end(b"'\\''", 0), Ok(Some(4)));
+        assert_eq!(char_literal_end(b"'\\\\'", 0), Ok(Some(4)));
+        assert_eq!(char_literal_end(b"'\\n'", 0), Ok(Some(4)));
+        assert_eq!(char_literal_end(b"'\\x7f'", 0), Ok(Some(6)));
+        assert_eq!(char_literal_end(b"'a'", 0), Ok(Some(3)));
+        assert_eq!(char_literal_end(b"'a>", 0), Ok(None));
+        assert_eq!(
+            char_literal_end(b"'a", 0),
+            Err("unterminated char literal".to_string())
+        );
+        let stripped =
+            strip_rust_comments("let c = '\\''; // comment\nlet d = 1;").expect("fixture strips");
+        assert!(
+            stripped.contains("let c = '\\'';"),
+            "escaped quote char literal must survive comment stripping: {stripped}"
+        );
+        assert!(
+            !stripped.contains("comment"),
+            "trailing comment must be stripped: {stripped}"
+        );
+    }
+
+    const WAL_RECOVERY_NEEDLES: &[&str] = &[
+        "enableChecksums",
+        "strict_wal_verification",
+        "unverified_replay_config_for",
+        "classify_pair",
+        "disposition",
+        "verifying_config()",
+        "CHECKPOINT;",
+        "preserve_wal_pair",
+        "preserve_wal_side",
+        "force_checkpoint_on_close=false",
+        "consumed_sides(",
+        ".consumed(",
+        "lenient_failure_action(",
+        "clean_foreign_action(",
+        "release_handle(",
+        "allocate_wal_artifact_path(&target, \"corrupted\")",
+        "std::fs::rename",
+    ];
+
+    /// Comment-stripped, production-only source census for the recovery-arm
+    /// funnel (the table rows and runtime opener probes are checked separately).
+    fn check_wal_recovery_source_contract(production: &str) -> Result<(), String> {
+        check_wal_recovery_source_contract_with_negative(production, production)
+    }
+
+    fn check_wal_recovery_source_contract_with_negative(
+        positive: &str,
+        negative: &str,
+    ) -> Result<(), String> {
+        let tokens = guard_tokens(positive)?;
+        let negative_tokens = guard_tokens(negative)?;
+        // 1. Every production open goes through the table's shared opener,
+        // and the shared opener contains exactly that one open.
+        let opener_at = guard_find_sequence(&tokens, "fn open_in_mode(")
+            .ok_or_else(|| "the shared opener is defined".to_string())?;
+        let opener_body_open = match (opener_at..tokens.len()).find(|&idx| {
+            tokens[idx].kind == GuardTokKind::Punct
+                && (tokens[idx].text == "{" || tokens[idx].text == ";")
+        }) {
+            Some(idx) if tokens[idx].text == "{" => idx,
+            Some(_) => {
+                return Err("the shared opener must have a body (declaration only)".to_string());
+            }
+            None => return Err("the shared opener body is missing".to_string()),
+        };
+        let opener_body_close = guard_matching_brace_end(&tokens, opener_body_open)
+            .ok_or_else(|| "the shared opener body is unclosed".to_string())?;
+        let opener_body = &tokens[opener_body_open + 1..opener_body_close - 1];
+        let inside_open_count = guard_count_sequence(opener_body, "Database::new");
+        let positive_open_count = guard_count_sequence(&tokens, "Database::new");
+        let negative_open_count = guard_count_sequence(&negative_tokens, "Database::new");
+        let negative_inside_open_count = if let Some(negative_opener_at) =
+            guard_find_sequence(&negative_tokens, "fn open_in_mode(")
+        {
+            let negative_body_open = (negative_opener_at..negative_tokens.len()).find(|&idx| {
+                negative_tokens[idx].kind == GuardTokKind::Punct
+                    && (negative_tokens[idx].text == "{" || negative_tokens[idx].text == ";")
+            });
+            match negative_body_open {
+                Some(idx) if negative_tokens[idx].text == "{" => {
+                    match guard_matching_brace_end(&negative_tokens, idx) {
+                        Some(close) => guard_count_sequence(
+                            &negative_tokens[idx + 1..close - 1],
+                            "Database::new",
+                        ),
+                        None => inside_open_count,
+                    }
+                }
+                _ => inside_open_count,
+            }
+        } else {
+            inside_open_count
+        };
+        let total_open_count = positive_open_count.max(negative_open_count);
+        let reported_inside_count = if inside_open_count == 0 {
+            0
+        } else {
+            inside_open_count.max(negative_inside_open_count)
+        };
+        let outside_open_count = total_open_count.saturating_sub(reported_inside_count);
+        if inside_open_count != 1 || negative_inside_open_count > 1 || outside_open_count != 0 {
+            return Err(format!(
+                "every production open must go through the arm table's shared opener, found {total_open_count} occurrence(s) ({reported_inside_count} inside open_in_mode, {outside_open_count} outside)"
+            ));
+        }
+
+        // 2. Every arm is dispatched in the funnel, not merely listed.
+        for arm in RECOVERY_ARMS.iter() {
+            let path = format!("RecoveryArmId::{:?}", arm.id);
+            if guard_count_sequence(&tokens, &path) < 2 {
+                return Err(format!(
+                    "the arm {} must be dispatched in the funnel, not only listed in the table",
+                    arm.name
+                ));
+            }
+        }
+
+        // 5. The funnel's behaviour, read from tokenized code and not from a
+        // comment or an unrelated string literal.
+        for needle in WAL_RECOVERY_NEEDLES {
+            if !guard_tokens_contain(&tokens, needle) {
+                return Err(format!(
+                    "the funnel must contain {needle} in code, not in a comment or string literal"
+                ));
+            }
+        }
+        if guard_count_sequence(&tokens, "SideSet::BOTH") > 0
+            || guard_count_sequence(&negative_tokens, "SideSet::BOTH") > 0
+        {
+            return Err("no arm may mark both sides consumed (#207)".to_string());
+        }
+        Ok(())
+    }
+
+    fn check_wal_recovery_modules_contract(modules: &[(String, String)]) -> Result<(), String> {
+        let positive = production_ladybug_sources(modules)?
+            .into_iter()
+            .map(|(_, code)| code)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let negative = production_ladybug_negative_sources(modules)?
+            .into_iter()
+            .map(|(_, code)| code)
+            .collect::<Vec<_>>()
+            .join("\n");
+        check_wal_recovery_source_contract_with_negative(&positive, &negative)
+    }
+
+    fn wal_recovery_source_fixture() -> String {
+        let mut src = String::from(
+            "fn open_in_mode(mode: ArmMode, request: &ArmRequest) -> Result<Database> {\n    Ok(Database::new(request.local_path, config)?)\n}\n",
+        );
+        for arm in RECOVERY_ARMS.iter() {
+            let path = format!("RecoveryArmId::{:?}", arm.id);
+            src.push_str(&format!(
+                "const _: () = |arm| {{ let _ = {path}; let _ = {path}; }};\n"
+            ));
+        }
+        for needle in WAL_RECOVERY_NEEDLES {
+            match *needle {
+                "enableChecksums" => {
+                    src.push_str("let _ = err_msg.contains(\"enableChecksums\");\n")
+                }
+                "CHECKPOINT;" => {
+                    src.push_str("let _ = conn.query(\"CHECKPOINT;\");\n");
+                }
+                "force_checkpoint_on_close=false" => {
+                    src.push_str("let _ = conn.query(\"CALL force_checkpoint_on_close=false\");\n")
+                }
+                _ => src.push_str(&format!("let _ = {needle};\n")),
+            }
+        }
+        src
+    }
+
+    #[test]
+    fn wal_recovery_census_rejects_mutations() {
+        let valid = wal_recovery_source_fixture();
+        check_wal_recovery_source_contract(&valid).expect("control fixture must pass");
+
+        let second_open = format!(
+            "{valid}\nfn second_open() -> Result<Database> {{ Database::new(path, cfg) }}\n"
+        );
+        let error = check_wal_recovery_source_contract(&second_open)
+            .expect_err("a second Database::new must fail");
+        assert!(
+            error.contains("every production open"),
+            "error must name the single-opener invariant: {error}"
+        );
+
+        let raw_ident_second_open = format!(
+            "{valid}\nfn second_open() -> Result<Database> {{ r#Database::new(path, cfg) }}\n"
+        );
+        let error = check_wal_recovery_source_contract(&raw_ident_second_open)
+            .expect_err("a raw-identifier second Database::new must fail");
+        assert!(
+            error.contains("every production open"),
+            "raw-identifier open must name the single-opener invariant: {error}"
+        );
+
+        let moved_sole_open = format!(
+            "{}\nfn later_open() -> Result<Database> {{ Ok(Database::new(path, cfg)?) }}\n",
+            valid.replace(
+                "Ok(Database::new(request.local_path, config)?)",
+                "Ok(missing_open(request)?)"
+            )
+        );
+        assert_ne!(moved_sole_open, valid);
+        let error = check_wal_recovery_source_contract(&moved_sole_open)
+            .expect_err("a sole Database::new moved outside open_in_mode must fail");
+        assert!(
+            error.contains("every production open"),
+            "error must name the shared-opener invariant: {error}"
+        );
+        assert!(
+            error.contains("inside open_in_mode"),
+            "error must name the containment failure: {error}"
+        );
+
+        let missing_dispatch = valid.replace(
+            "RecoveryArmId::QuarantineReopen",
+            "RecoveryArmId::VerifiedOpen",
+        );
+        let error = check_wal_recovery_source_contract(&missing_dispatch)
+            .expect_err("an undispached arm must fail");
+        assert!(
+            error.contains("quarantine-reopen"),
+            "error must name the arm: {error}"
+        );
+
+        let both_sides = format!("{valid}\nlet _ = SideSet::BOTH;\n");
+        let error =
+            check_wal_recovery_source_contract(&both_sides).expect_err("SideSet::BOTH must fail");
+        assert!(
+            error.contains("both sides"),
+            "error must name SideSet::BOTH: {error}"
+        );
+    }
+
+    #[test]
+    fn wal_recovery_census_rejects_malformed_opener_shapes() {
+        let declaration_only =
+            "fn open_in_mode(mode: ArmMode, request: &ArmRequest) -> Result<Database>;\n";
+        let error = check_wal_recovery_source_contract(declaration_only)
+            .expect_err("declaration-only shared opener must fail");
+        assert!(
+            error.contains("declaration only"),
+            "error must identify the declaration-only opener: {error}"
+        );
+
+        let missing_body =
+            "fn open_in_mode(mode: ArmMode, request: &ArmRequest) -> Result<Database>\n";
+        let error = check_wal_recovery_source_contract(missing_body)
+            .expect_err("shared opener without a body must fail");
+        assert!(
+            error.contains("body is missing"),
+            "error must identify the missing body: {error}"
+        );
+
+        let unclosed_body = "fn open_in_mode(mode: ArmMode, request: &ArmRequest) -> Result<Database> {\n    Ok(Database::new(request.local_path, config)?)\n";
+        let error = check_wal_recovery_source_contract(unclosed_body)
+            .expect_err("unclosed shared opener body must fail");
+        assert!(
+            error.contains("unclosed"),
+            "error must identify the unclosed body: {error}"
+        );
+    }
+
+    #[test]
+    fn wal_recovery_census_rejects_each_missing_needle() {
+        let valid = wal_recovery_source_fixture();
+        for needle in WAL_RECOVERY_NEEDLES {
+            let mutated = valid.replacen(needle, "removed_needle", 1);
+            assert_ne!(mutated, valid, "fixture must contain needle {needle}");
+            let result = check_wal_recovery_source_contract(&mutated);
+            assert!(
+                result.is_err(),
+                "removing needle {needle} must fail the census"
+            );
+        }
+    }
+
+    #[test]
+    fn wal_recovery_census_finds_relocated_child_and_excludes_test_modules() {
+        let tree = write_temp_ladybug_tree(
+            "relocated-wal",
+            &[
+                (
+                    "ladybug.rs",
+                    "pub mod wal_recovery;\n#[cfg(test)]\nmod tests {\n    mod injected;\n    fn test_only_open() { let _ = Database::new(\"test\", cfg); }\n}\n",
+                ),
+                ("ladybug/wal_recovery.rs", &wal_recovery_source_fixture()),
+                (
+                    "ladybug/tests/injected.rs",
+                    "fn open_in_mode() { let _ = Database::new(\"test\", cfg); }\n",
+                ),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        check_wal_recovery_source_contract(&production)
+            .expect("relocated production census must pass while test modules are excluded");
+        assert!(
+            !production.contains("injected"),
+            "test-only modules must not appear in production source"
+        );
+        let child = tree.join("ladybug/wal_recovery.rs");
+        let extra = format!(
+            "{}\nfn second_open() -> Result<Database> {{ Database::new(path, cfg) }}\n",
+            wal_recovery_source_fixture()
+        );
+        std::fs::write(&child, extra).expect("append second open to child module");
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        let error = check_wal_recovery_source_contract(&production)
+            .expect_err("second Database::new in another module must fail");
+        assert!(
+            error.contains("every production open"),
+            "error must name the single-opener invariant: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    #[test]
+    fn wal_recovery_census_strips_comments_before_checks() {
+        let tree = write_temp_ladybug_tree(
+            "comment-evasion",
+            &[
+                ("ladybug.rs", "pub mod wal_recovery;\n"),
+                (
+                    "ladybug/wal_recovery.rs",
+                    &wal_recovery_source_fixture().replace(
+                        "let _ = std::fs::rename;",
+                        "// std::fs::rename only in a comment\nlet _ = placeholder;",
+                    ),
+                ),
+            ],
+        );
+        let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("production module tree readable");
+        assert!(!production.contains("std::fs::rename"));
+        let error = check_wal_recovery_source_contract(&production)
+            .expect_err("comment-only needle must fail");
+        assert!(
+            error.contains("std::fs::rename"),
+            "error must name the missing needle: {error}"
+        );
+        let _ = std::fs::remove_dir_all(&tree);
+    }
+
+    #[test]
+    fn control_flow_negation_is_not_a_macro_invocation() {
+        let valid_wal = wal_recovery_source_fixture();
+        let extras = [
+            "if !(Database::new(path, config).is_ok()) {}",
+            "while !(Database::new(path, config).is_ok()) {}",
+            "match !(Database::new(path, config).is_ok()) { _ => {} }",
+            "return !(Database::new(path, config).is_ok());",
+            "for _ in !(Database::new(path, config).is_ok()) {}",
+            "else !{ let _ = Database::new(path, config); }",
+            "impl Trait for ! { fn sneaky() { let _ = Database::new(path, config); } }",
+        ];
+        for extra in extras {
+            let source = format!("{valid_wal}\n{extra}\n");
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .expect("production source readable");
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("!(Database::new(path, config).is_ok())")
+                    || text.contains("let _ = Database::new(path, config);"),
+                "control-flow negation must survive production filtering: {extra}"
+            );
+            let error = check_wal_recovery_source_contract(&text)
+                .expect_err("control-flow negation must not hide an open");
+            assert!(
+                error.contains("every production open"),
+                "error must name the single-opener invariant for {extra}: {error}"
+            );
+        }
+        assert!(
+            production_macro_invocation_end(b"self!(path, config)", 0)
+                .expect("macro scan must not fail")
+                .is_none(),
+            "self! is not a macro invocation"
+        );
+    }
+
+    #[test]
+    fn control_flow_macro_path_controls() {
+        let body = "pub fn for_testing() { let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); Self::with_system_config(); }";
+        for (label, prefix) in [
+            ("raw-keyword macro", "r#if!"),
+            ("crate-path decoy macro", "crate::decoy!"),
+            ("self-path decoy macro", "self::decoy!"),
+            ("super-path decoy macro", "super::decoy!"),
+        ] {
+            let source = format!("pub fn other() {{}}\n{prefix} {{ {body} }}\n");
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), source)])
+                .expect("production source readable");
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains("for_testing"),
+                "{label}: opaque macro must not supply positive evidence: {text}"
+            );
+            let error = check_for_testing_uses_small_max_db_size(&text)
+                .expect_err("opaque macro must not satisfy for_testing guard");
+            assert!(
+                error.contains("for_testing exists"),
+                "{label}: error must say production for_testing is missing: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_flow_macro_path_edge_cases_fail_closed() {
+        for (label, source) in [
+            ("standalone super", "super!(Database::new(path, config))"),
+            ("standalone crate", "crate!(Database::new(path, config))"),
+            (
+                "non-raw keyword path",
+                "foo::if!(Database::new(path, config))",
+            ),
+        ] {
+            assert!(
+                production_macro_invocation_end(source.as_bytes(), 0)
+                    .expect("macro scan must not fail")
+                    .is_none(),
+                "{label}: invalid macro path must not be treated as a macro: {source}"
+            );
+            let fixture = format!(
+                "{}\nfn extra() {{ {source}; }}\n",
+                wal_recovery_source_fixture()
+            );
+            let production = production_ladybug_sources(&[("ladybug.rs".to_string(), fixture)])
+                .expect("production source readable");
+            let text = production
+                .iter()
+                .map(|(_, code)| code.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let error = check_wal_recovery_source_contract(&text).expect_err(&format!(
+                "{label}: unclassified macro path must stay visible"
+            ));
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name the single-opener invariant: {error}"
+            );
+        }
+        assert!(
+            production_macro_invocation_end(b"r#if! { Database::new(path, config) }", 2)
+                .expect("mid-raw-ident scan must not fail")
+                .is_none(),
+            "r#if scanned from the `if` offset must not be treated as a macro"
+        );
+    }
+
+    #[test]
+    fn wal_recovery_negative_census_preserves_macro_arguments() {
+        let valid_wal = wal_recovery_source_fixture();
+        let modules = |source: &str| vec![("ladybug.rs".to_string(), source.to_string())];
+
+        let external_debug_open = format!(
+            "{valid_wal}\nfn extra() {{ tracing::debug!(opened = Database::new(path, config).is_ok()); }}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&external_debug_open))
+            .expect_err("Database::new inside a macro argument must fail the negative census");
+        assert!(error.contains("every production open"), "{error}");
+
+        let both_sides =
+            format!("{valid_wal}\nfn extra() {{ tracing::info!(side = ?SideSet::BOTH); }}\n");
+        let error = check_wal_recovery_modules_contract(&modules(&both_sides))
+            .expect_err("SideSet::BOTH inside a macro argument must fail");
+        assert!(error.contains("both sides"), "{error}");
+
+        let custom_open =
+            format!("{valid_wal}\nfn extra() {{ custom_macro!(Database::new(path, config)); }}\n");
+        let error = check_wal_recovery_modules_contract(&modules(&custom_open))
+            .expect_err("Database::new inside an opaque macro must fail the negative census");
+        assert!(error.contains("every production open"), "{error}");
+
+        let opened_inside_opener = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "tracing::debug!(opened = Database::new(request.local_path, config).is_ok());\n    Ok(Database::new(request.local_path, config)?)",
+        );
+        assert_ne!(opened_inside_opener, valid_wal);
+        let error = check_wal_recovery_modules_contract(&modules(&opened_inside_opener))
+            .expect_err("extra open hidden inside a macro in open_in_mode must fail");
+        assert!(error.contains("every production open"), "{error}");
+        assert!(error.contains("found 2"), "{error}");
+        assert!(
+            error.contains("2 inside open_in_mode, 0 outside"),
+            "{error}"
+        );
+
+        let macro_only_opener = valid_wal.replace(
+            "Ok(Database::new(request.local_path, config)?)",
+            "custom_macro!(Database::new(request.local_path, config))",
+        );
+        assert_ne!(macro_only_opener, valid_wal);
+        let error = check_wal_recovery_modules_contract(&modules(&macro_only_opener))
+            .expect_err("an opaque macro must not satisfy positive evidence");
+        assert!(error.contains("0 inside open_in_mode"), "{error}");
+
+        let decoy = format!("decoy! {{ {valid_wal} }}\npub fn other() {{}}\n");
+        let error = check_wal_recovery_modules_contract(&modules(&decoy))
+            .expect_err("a decoy macro must not satisfy the positive WAL evidence");
+        assert!(error.contains("the shared opener is defined"), "{error}");
+
+        let literal_in_macro = format!(
+            "{valid_wal}\nfn extra() {{ tracing::debug!(\"Database::new SideSet::BOTH\"); }}\n"
+        );
+        check_wal_recovery_modules_contract(&modules(&literal_in_macro))
+            .expect("a string literal inside a macro is not executable code evidence");
+
+        let cfg_test_macro = format!(
+            "{valid_wal}\n#[cfg(test)] fn t() {{ tracing::debug!(opened = Database::new(path, config).is_ok()); }}\n"
+        );
+        check_wal_recovery_modules_contract(&modules(&cfg_test_macro))
+            .expect("cfg(test) macro arguments are excluded from both projections");
+
+        let macro_rules_decoy = format!(
+            "{valid_wal}\nmacro_rules! decoy {{ () => {{ Database::new(path, config); SideSet::BOTH }}; }}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&macro_rules_decoy))
+            .expect_err("production macro_rules bodies remain in the negative census");
+        assert!(error.contains("every production open"), "{error}");
+
+        let tree = write_temp_ladybug_tree(
+            "negative-macro-open",
+            &[("ladybug.rs", external_debug_open.as_str())],
+        );
+        let negative = production_ladybug_negative_source_from_tree(&tree.join("ladybug.rs"))
+            .expect("negative module tree readable");
+        assert_eq!(
+            negative.matches("Database::new").count(),
+            2,
+            "negative projection must preserve executable macro arguments: {negative}"
+        );
+        let tree_modules = read_ladybug_module_tree(&tree.join("ladybug.rs"))
+            .expect("fixture module tree readable");
+        let tree_error = check_wal_recovery_modules_contract(&tree_modules)
+            .expect_err("module-tree negative census must fail on macro-hidden open");
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(tree_error.contains("every production open"), "{tree_error}");
+    }
+
+    #[test]
+    fn wal_recovery_negative_census_retains_production_macro_rules_bodies() {
+        let valid_wal = wal_recovery_source_fixture();
+        let modules = |source: &str| vec![("ladybug.rs".to_string(), source.to_string())];
+
+        let second_open = format!(
+            "{valid_wal}\nmacro_rules! second_open {{ ($path:expr, $config:expr) => {{ Database::new($path, $config) }}; }}\nfn extra() {{ let _ = second_open!(path, config); }}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&second_open))
+            .expect_err("invoked macro_rules expanding to Database::new must fail");
+        assert!(error.contains("every production open"), "{error}");
+
+        let hide_both = format!(
+            "{valid_wal}\nmacro_rules! hide_both {{ () => {{ SideSet::BOTH }}; }}\nfn extra() {{ let _ = hide_both!(); }}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&hide_both))
+            .expect_err("macro_rules expanding to SideSet::BOTH must fail");
+        assert!(error.contains("both sides"), "{error}");
+
+        let inner_cfg_open = format!(
+            "{valid_wal}\nmacro_rules! inner_cfg_open {{ () => {{ #[cfg(test)] let _ = Database::new(path, config); }}; }}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&inner_cfg_open))
+            .expect_err("cfg(test) inside a production macro_rules body must stay negative");
+        assert!(error.contains("every production open"), "{error}");
+
+        let unclosed = "macro_rules! broken { () => { Database::new(path, config)".to_string();
+        let error = production_ladybug_negative_sources(&[("ladybug.rs".to_string(), unclosed)])
+            .expect_err("unclosed production macro_rules must fail closed");
+        assert!(error.contains("unclosed"), "{error}");
+
+        let cfg_test_only = format!(
+            "{valid_wal}\n#[cfg(test)] macro_rules! test_only {{ () => {{ Database::new(path, config); SideSet::BOTH }}; }}\n"
+        );
+        check_wal_recovery_modules_contract(&modules(&cfg_test_only))
+            .expect("cfg(test) macro_rules definitions are excluded from both projections");
+
+        let harmless = format!("{valid_wal}\nmacro_rules! helper {{ () => {{ 1 + 1 }}; }}\n");
+        check_wal_recovery_modules_contract(&modules(&harmless))
+            .expect("harmless production macro_rules bodies pass the negative census");
+
+        let positive_decoy =
+            format!("macro_rules! decoy {{ () => {{ {valid_wal} }}; }}\npub fn other() {{}}\n");
+        let error = check_wal_recovery_modules_contract(&modules(&positive_decoy))
+            .expect_err("production macro_rules bodies must not satisfy positive WAL evidence");
+        assert!(error.contains("the shared opener is defined"), "{error}");
+    }
+
+    #[test]
+    fn wal_recovery_negative_census_preserves_opaque_macro_tokens() {
+        let valid_wal = wal_recovery_source_fixture();
+        let modules = |source: &str| vec![("ladybug.rs".to_string(), source.to_string())];
+
+        let cfg_test_statement_open = format!(
+            "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        let _ = Database::new(path, config);\n    }}\n}}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&cfg_test_statement_open))
+            .expect_err(
+                "an opaque macro must preserve cfg(test) statement tokens in negative census",
+            );
+        assert!(error.contains("every production open"), "{error}");
+
+        let cfg_test_statement_both = format!(
+            "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        let _ = SideSet::BOTH;\n    }}\n}}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&cfg_test_statement_both))
+            .expect_err(
+                "an opaque macro must preserve cfg(test) SideSet tokens in negative census",
+            );
+        assert!(error.contains("both sides"), "{error}");
+
+        let macro_rules_open = format!(
+            "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        macro_rules! inner {{ () => {{ Database::new(path, config) }}; }}\n    }}\n}}\n"
+        );
+        let error = check_wal_recovery_modules_contract(&modules(&macro_rules_open)).expect_err(
+            "an opaque macro must preserve nested macro_rules tokens in negative census",
+        );
+        assert!(error.contains("every production open"), "{error}");
+
+        let hidden_root = format!(
+            "{valid_wal}\npub mod hidden;\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        mod hidden;\n    }}\n}}\n"
+        );
+        let hidden_tree = write_temp_ladybug_tree(
+            "negative-opaque-macro-hidden-mod",
+            &[
+                ("ladybug.rs", hidden_root.as_str()),
+                (
+                    "ladybug/hidden.rs",
+                    "fn extra() { tracing::debug!(opened = Database::new(path, config).is_ok()); }\n",
+                ),
+            ],
+        );
+        let hidden_modules = read_ladybug_module_tree(&hidden_tree.join("ladybug.rs"))
+            .expect("fixture module tree readable");
+        let error = check_wal_recovery_modules_contract(&hidden_modules).expect_err(
+            "opaque macro cfg(test) mod must not exclude hidden.rs from negative census",
+        );
+        let _ = std::fs::remove_dir_all(&hidden_tree);
+        assert!(error.contains("every production open"), "{error}");
+
+        let unclosed = "erase_cfg! { Database::new(path, config)";
+        let error = production_ladybug_negative_sources(&modules(unclosed))
+            .expect_err("unclosed opaque macro must fail negative projection");
+        assert!(
+            error.contains("unclosed") && error.contains("macro"),
+            "error must name the unclosed macro: {error}"
+        );
+    }
+
+    #[test]
+    fn cfg_test_item_const_expr_braces_do_not_swallow_production() {
+        let exact_source = "#[cfg(test)]\nstruct Marker<const B: bool = { 1 < 2 }>;\nfn production(path: &std::path::Path, cfg: SystemConfig) -> Result<Database> {\n    let _ = Database::new(path, cfg);\n    let _ = 1 > 0;\n}\n";
+        let exact_modules = vec![("ladybug.rs".to_string(), exact_source.to_string())];
+        for negative in [false, true] {
+            let production = if negative {
+                production_ladybug_negative_sources(&exact_modules)
+            } else {
+                production_ladybug_sources(&exact_modules)
+            };
+            let production = production.expect("const-expr cfg(test) struct must strip cleanly");
+            let code = &production[0].1;
+            assert!(
+                !code.contains("Marker"),
+                "cfg(test) marker must be stripped: {code}"
+            );
+            assert!(
+                code.contains("Database::new(path, cfg)"),
+                "production open must remain evidence: {code}"
+            );
+            assert!(
+                code.contains("let _ = 1 > 0"),
+                "trailing comparison must remain production evidence: {code}"
+            );
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        let wal_source = format!(
+            "#[cfg(test)]\nstruct Marker<const B: bool = {{ 1 < 2 }}>;\n{valid_wal}let _ = 1 > 0;\n"
+        );
+        let wal_modules = vec![("ladybug.rs".to_string(), wal_source)];
+        check_wal_recovery_modules_contract(&wal_modules)
+            .expect("WAL fixture after const-expr cfg(test) struct must remain intact");
+        let production = production_ladybug_sources(&wal_modules)
+            .expect("WAL fixture production scan must succeed");
+        assert!(
+            production[0]
+                .1
+                .contains("Database::new(request.local_path, config)")
+                && production[0].1.contains("let _ = 1 > 0"),
+            "WAL production code must survive const-expr cfg(test) stripping: {}",
+            production[0].1
+        );
+
+        let wal_attack = format!(
+            "{valid_wal}\n#[cfg(test)]\nstruct Marker<const B: bool = {{ 1 < 2 }}>;\nfn sneaky(path: &std::path::Path, cfg: SystemConfig) -> Result<Database> {{\n    let _ = Database::new(path, cfg);\n    let _ = 1 > 0;\n    unreachable!()\n}}\n"
+        );
+        let wal_attack_modules = vec![("ladybug.rs".to_string(), wal_attack)];
+        let error = check_wal_recovery_modules_contract(&wal_attack_modules).expect_err(
+            "extra production Database::new after const-expr cfg(test) struct must fail census",
+        );
+        assert!(
+            error.contains("every production open"),
+            "error must name the single-opener invariant: {error}"
+        );
+
+        let cases = [
+            (
+                "struct unit",
+                "struct MarkerUnit<const B: bool = { 1 < 2 }>;",
+                "MarkerUnit",
+            ),
+            (
+                "struct tuple",
+                "struct MarkerTuple<const B: bool = { 1 > 2 }>(u8);",
+                "MarkerTuple",
+            ),
+            (
+                "struct braced",
+                "struct MarkerBraced<const B: bool = { 1 <= 2 }> { field: u8 }",
+                "MarkerBraced",
+            ),
+            (
+                "nested braces",
+                "struct MarkerNested<const B: bool = { { 1 >= 2 } }>;",
+                "MarkerNested",
+            ),
+            (
+                "shifts",
+                "struct MarkerShifts<const B: bool = { (1 << 2) > (1 >> 3) }>;",
+                "MarkerShifts",
+            ),
+            (
+                "fat arrow",
+                "struct MarkerArrow<const B: bool = { match 1 { _ => 2 } == 2 }>;",
+                "MarkerArrow",
+            ),
+            (
+                "semicolon",
+                "struct MarkerSemi<const B: bool = { let _ = 1; 1 < 2 }>;",
+                "MarkerSemi",
+            ),
+            (
+                "fn item",
+                "fn marker_fn<const B: bool = { 1 < 2 }>() {}",
+                "marker_fn",
+            ),
+            ("impl item", "impl MarkerImpl<{ 1 < 2 }> {}", "MarkerImpl"),
+            (
+                "trait item",
+                "trait MarkerTrait<const B: bool = { 1 < 2 }> { fn m(); }",
+                "MarkerTrait",
+            ),
+            (
+                "enum item",
+                "enum MarkerEnum<const B: bool = { 1 < 2 }> { A }",
+                "MarkerEnum",
+            ),
+            (
+                "where fn",
+                "fn marker_where<T>() where T: Marker<{ 1 < 2 }> {}",
+                "marker_where",
+            ),
+            (
+                "where struct",
+                "struct MarkerWhere<T> where T: Marker<{ 1 < 2 }> { field: T }",
+                "MarkerWhere",
+            ),
+        ];
+        for (label, item, needle) in cases {
+            let source =
+                format!("#[cfg(test)]\n{item}\npub fn keep_production() {{ let _ = 1 > 0; }}\n");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let production = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let production = production.unwrap_or_else(|error| {
+                    panic!(
+                        "{label} ({projection}): const-expr cfg(test) item must strip cleanly: {error}"
+                    )
+                });
+                let code = &production[0].1;
+                assert!(
+                    !code.contains(needle),
+                    "{label} ({projection}): cfg(test) item must be stripped: {code}"
+                );
+                assert!(
+                    code.contains("keep_production"),
+                    "{label} ({projection}): production item must remain: {code}"
+                );
+                assert!(
+                    code.contains("let _ = 1 > 0"),
+                    "{label} ({projection}): production comparison must remain: {code}"
+                );
+            }
+        }
+
+        for (label, statement) in [
+            (
+                "turbofish const brace",
+                "#[cfg(test)]\nif Foo::<{ 1 < 2 }>::ok() {}\npub fn keep_production() {}\n",
+            ),
+            (
+                "nested turbofish const brace",
+                "#[cfg(test)]\nif Foo::<{ { 1 < 2 } }>::ok() {}\npub fn keep_production() {}\n",
+            ),
+        ] {
+            let modules = vec![("ladybug.rs".to_string(), statement.to_string())];
+            let production = production_ladybug_sources(&modules).unwrap_or_else(|error| {
+                panic!("{label}: attributed if statement must strip cleanly: {error}")
+            });
+            let code = &production[0].1;
+            assert!(
+                !code.contains("Foo") && !code.contains("::ok"),
+                "{label}: cfg(test) turbofish statement must be stripped: {code}"
+            );
+            assert!(
+                code.contains("keep_production"),
+                "{label}: production item must remain: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg_test_item_const_expr_braces_fail_closed() {
+        for (label, item) in [
+            (
+                "unclosed const-expr brace",
+                "struct Bad<const B: bool = { 1 < 2>;",
+            ),
+            (
+                "extra closing angle",
+                "struct Bad<const B: bool = { 1 < 2 }>>;",
+            ),
+            ("unmatched close paren", "struct Bad);"),
+            ("unmatched close bracket", "struct Bad];"),
+            ("unmatched close angle", "struct Bad>;"),
+            ("unmatched close brace", "struct Bad};"),
+        ] {
+            let source = format!("#[cfg(test)]\n{item}\npub fn keep() {{}}\n");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            let Err(error) = production_ladybug_sources(&modules) else {
+                panic!("{label} must fail closed");
+            };
+            assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label}: error must name the cfg(test) parse failure: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn production_scan_cfg_gated_test_modules_exclude_without_parse_errors() {
+        let valid_wal = wal_recovery_source_fixture();
+        let hidden = "#![cfg(test)]\n#[cfg_attr(test, allow(unused))]\nfn hidden() { let _ = Database::new(\"hidden\", cfg); }\n";
+        let helper_production = format!("{valid_wal}\n#[cfg(test)]\nmod tests;\n");
+        let mod_production =
+            format!("{valid_wal}\n#[cfg(test)]\nmod tests;\n#[cfg(test)]\nmod alpha;\n");
+        let cases = [
+            (
+                "helper.rs gated tests module",
+                vec![
+                    ("ladybug.rs".to_string(), "pub mod helper;\n".to_string()),
+                    (
+                        "ladybug/helper/tests/alpha.rs".to_string(),
+                        hidden.to_string(),
+                    ),
+                    ("ladybug/helper/tests.rs".to_string(), hidden.to_string()),
+                    ("ladybug/helper.rs".to_string(), helper_production),
+                ],
+            ),
+            (
+                "helper/mod.rs gated tests and sibling alpha",
+                vec![
+                    ("ladybug.rs".to_string(), "pub mod helper;\n".to_string()),
+                    ("ladybug/helper/alpha.rs".to_string(), hidden.to_string()),
+                    (
+                        "ladybug/helper/tests/alpha.rs".to_string(),
+                        hidden.to_string(),
+                    ),
+                    ("ladybug/helper/tests.rs".to_string(), hidden.to_string()),
+                    ("ladybug/helper/mod.rs".to_string(), mod_production),
+                ],
+            ),
+        ];
+        for (label, modules) in cases {
+            check_wal_recovery_modules_contract(&modules).unwrap_or_else(|error| {
+                panic!("{label}: cfg(test)-gated child modules must be excluded cleanly: {error}")
+            });
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let production = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let production = production.unwrap_or_else(|error| {
+                    panic!("{label} ({projection}): production scan must succeed: {error}")
+                });
+                for (rel, code) in &production {
+                    assert!(
+                        !rel.ends_with("tests.rs")
+                            && !rel.ends_with("alpha.rs")
+                            && !rel.ends_with("test.rs"),
+                        "{label} ({projection}): cfg(test) child leaked into production: {rel}"
+                    );
+                    assert!(
+                        !code.contains("hidden"),
+                        "{label} ({projection}): hidden child contents leaked: {code}"
+                    );
+                }
+                assert!(
+                    production.iter().any(|(rel, _)| {
+                        rel == "ladybug/helper.rs" || rel == "ladybug/helper/mod.rs"
+                    }),
+                    "{label} ({projection}): production parent module must remain"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn production_scan_unconditional_tests_modules_remain_production_evidence() {
+        let valid_wal = wal_recovery_source_fixture();
+        let hidden = "#![cfg(test)]\n#[cfg_attr(test, allow(unused))]\nfn hidden() { let _ = Database::new(\"hidden\", cfg); }\n";
+
+        let tests_rs = vec![
+            ("ladybug.rs".to_string(), "pub mod tests;\n".to_string()),
+            ("ladybug/tests.rs".to_string(), valid_wal.clone()),
+        ];
+        check_wal_recovery_modules_contract(&tests_rs)
+            .expect("unconditionally declared tests.rs must remain production evidence");
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let production = if negative {
+                production_ladybug_negative_sources(&tests_rs)
+            } else {
+                production_ladybug_sources(&tests_rs)
+            };
+            let production = production.expect("unconditional tests.rs");
+            assert!(
+                production.iter().any(|(rel, _)| rel == "ladybug/tests.rs"),
+                "{projection}: unconditional tests.rs must not be excluded by path"
+            );
+        }
+
+        let nested_tests = vec![
+            ("ladybug.rs".to_string(), "pub mod tests;\n".to_string()),
+            (
+                "ladybug/tests/mod.rs".to_string(),
+                "pub mod nested;\n".to_string(),
+            ),
+            ("ladybug/tests/nested.rs".to_string(), valid_wal.clone()),
+        ];
+        check_wal_recovery_modules_contract(&nested_tests)
+            .expect("unconditional tests/nested.rs must remain production evidence");
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let production = if negative {
+                production_ladybug_negative_sources(&nested_tests)
+            } else {
+                production_ladybug_sources(&nested_tests)
+            };
+            let production = production.expect("unconditional nested");
+            let rels: Vec<&str> = production.iter().map(|(rel, _)| rel.as_str()).collect();
+            assert!(
+                rels.contains(&"ladybug/tests/mod.rs") && rels.contains(&"ladybug/tests/nested.rs"),
+                "{projection}: unconditional nested test directory must not be excluded: {rels:?}"
+            );
+        }
+
+        let non_collision = vec![
+            (
+                "ladybug.rs".to_string(),
+                "#[cfg(test)]\nmod test;\npub mod tests;\n".to_string(),
+            ),
+            ("ladybug/test.rs".to_string(), hidden.to_string()),
+            ("ladybug/tests.rs".to_string(), valid_wal.clone()),
+        ];
+        check_wal_recovery_modules_contract(&non_collision)
+            .expect("cfg(test) mod test must not exclude unconditional tests.rs");
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let production = if negative {
+                production_ladybug_negative_sources(&non_collision)
+            } else {
+                production_ladybug_sources(&non_collision)
+            };
+            let production = production.expect("non-collision");
+            let rels: Vec<&str> = production.iter().map(|(rel, _)| rel.as_str()).collect();
+            assert!(
+                rels.contains(&"ladybug/tests.rs") && !rels.contains(&"ladybug/test.rs"),
+                "{projection}: only cfg(test) mod test.rs may be excluded: {rels:?}"
+            );
+        }
+
+        let helper_tests = vec![
+            (
+                "ladybug.rs".to_string(),
+                "pub mod helper;\npub mod wal_recovery;\n".to_string(),
+            ),
+            (
+                "ladybug/helper.rs".to_string(),
+                "pub mod tests;\n".to_string(),
+            ),
+            (
+                "ladybug/helper/tests.rs".to_string(),
+                "fn extra_open() { let _ = Database::new(path, cfg); }\n".to_string(),
+            ),
+            ("ladybug/wal_recovery.rs".to_string(), valid_wal.clone()),
+        ];
+        let error = check_wal_recovery_modules_contract(&helper_tests).expect_err(
+            "unconditional helper/tests.rs must not be excluded from the single-opener census",
+        );
+        assert!(
+            error.contains("every production open"),
+            "error must name the single-opener invariant: {error}"
+        );
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let production = if negative {
+                production_ladybug_negative_sources(&helper_tests)
+            } else {
+                production_ladybug_sources(&helper_tests)
+            };
+            let production = production.expect("exact repro production scan");
+            assert!(
+                production
+                    .iter()
+                    .any(|(rel, _)| rel == "ladybug/helper/tests.rs"),
+                "{projection}: unconditional helper/tests.rs must remain production"
+            );
+        }
+
+        let helper_with_wal = format!("pub mod tests;\n{valid_wal}");
+        let unconditional_inner_attr = vec![
+            ("ladybug.rs".to_string(), "pub mod helper;\n".to_string()),
+            ("ladybug/helper.rs".to_string(), helper_with_wal),
+            ("ladybug/helper/tests.rs".to_string(), hidden.to_string()),
+        ];
+        let error = production_ladybug_sources(&unconditional_inner_attr)
+            .expect_err("unconditional child with test-only inner attrs must fail closed");
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "error must name cfg(test): {error}"
+        );
+    }
+
+    #[test]
+    fn cfg_test_path_attribute_modules_fail_closed() {
+        let valid_wal = wal_recovery_source_fixture();
+        let exact_repro = vec![
+            (
+                "ladybug.rs".to_string(),
+                "#[cfg(test)]\n#[path = \"ladybug/custom.rs\"]\nmod tests;\n".to_string(),
+            ),
+            ("ladybug/custom.rs".to_string(), valid_wal.clone()),
+        ];
+        let Err(error) = production_ladybug_sources(&exact_repro) else {
+            panic!("exact #[cfg(test)] #[path = ...] repro must fail closed");
+        };
+        assert!(error.contains("path"), "error must name path: {error}");
+        let Err(error) = production_ladybug_negative_sources(&exact_repro) else {
+            panic!("negative projection must fail closed on #[path]");
+        };
+        assert!(error.contains("path"), "error must name path: {error}");
+        let Err(error) = check_wal_recovery_modules_contract(&exact_repro) else {
+            panic!("WAL census must fail closed on #[path]");
+        };
+        assert!(error.contains("path"), "error must name path: {error}");
+
+        let cases = [
+            (
+                "path before cfg(test)",
+                "#[path = \"ladybug/custom.rs\"]\n#[cfg(test)]\nmod tests;\n",
+                "path",
+            ),
+            (
+                "raw r#path attribute",
+                "#[cfg(test)]\n#[r#path = \"ladybug/custom.rs\"]\nmod tests;\n",
+                "path",
+            ),
+            (
+                "cfg_attr path",
+                "#[cfg(test)]\n#[cfg_attr(all(), path = \"ladybug/custom.rs\")]\nmod tests;\n",
+                "cfg_attr",
+            ),
+            (
+                "inline cfg(test) mod with path",
+                "#[cfg(test)]\nmod tests {\n    #[path = \"custom.rs\"]\n    mod sub;\n}\n",
+                "path",
+            ),
+            (
+                "inline cfg(test) mod with cfg_attr path",
+                "#[cfg(test)]\nmod tests {\n    #[cfg_attr(all(), path = \"custom.rs\")]\n    mod sub;\n}\n",
+                "path",
+            ),
+            (
+                "parent module with path",
+                "#[path = \"other/mod.rs\"]\nmod helper {\n    #[cfg(test)]\n    mod tests;\n}\n",
+                "path",
+            ),
+        ];
+        for (label, root_source, expected) in cases {
+            let modules = vec![
+                ("ladybug.rs".to_string(), root_source.to_string()),
+                ("ladybug/custom.rs".to_string(), valid_wal.clone()),
+            ];
+            let Err(error) = production_ladybug_sources(&modules) else {
+                panic!("{label} must fail closed");
+            };
+            assert!(
+                error.contains(expected),
+                "{label}: expected error containing {expected:?}, got: {error}"
+            );
+        }
+
+        let positive = vec![(
+            "ladybug.rs".to_string(),
+            format!("#[path::custom_attr]\n{valid_wal}"),
+        )];
+        check_wal_recovery_modules_contract(&positive)
+            .expect("namespaced #[path::custom_attr] must not be rejected as #[path]");
+    }
+
+    #[test]
+    fn negative_projection_preserves_executable_attribute_arguments() {
+        let valid_wal = wal_recovery_source_fixture();
+        let exact_repro = format!(
+            "{valid_wal}\n#[tracing::instrument(skip_all, fields(opened = Database::new(path, cfg).is_ok()))]\nfn traced() {{}}\n"
+        );
+        let modules = vec![("ladybug.rs".to_string(), exact_repro)];
+        let positive = production_ladybug_sources(&modules)
+            .expect("positive projection must strip tracing::instrument");
+        assert!(
+            !positive[0].1.contains("tracing::instrument"),
+            "positive projection must strip attribute: {}",
+            positive[0].1
+        );
+        let negative = production_ladybug_negative_sources(&modules)
+            .expect("negative projection must keep executable attribute");
+        assert!(
+            negative[0].1.contains("Database::new(path, cfg)"),
+            "negative projection must preserve executable attribute argument: {}",
+            negative[0].1
+        );
+        let Err(error) = check_wal_recovery_modules_contract(&modules) else {
+            panic!("exact tracing::instrument repro must fail WAL census");
+        };
+        assert!(
+            error.contains("every production open"),
+            "error must name the single-opener invariant: {error}"
+        );
+
+        for (label, snippet) in [
+            (
+                "single-segment proc macro",
+                "#[instrument(fields(opened = Database::new(path, cfg).is_ok()))]\nfn traced() {}\n",
+            ),
+            (
+                "cfg_attr wrapping executable attribute",
+                "#[cfg_attr(not(test), tracing::instrument(fields(opened = Database::new(path, cfg).is_ok())))]\nfn traced() {}\n",
+            ),
+            (
+                "executable attribute before cfg(test)",
+                "#[tracing::instrument(fields(opened = Database::new(path, cfg).is_ok()))]\n#[cfg(test)]\nfn sneaky() {}\n",
+            ),
+            (
+                "doc macro expression",
+                "#[doc = my_macro!(Database::new(path, cfg))]\nfn documented() {}\n",
+            ),
+        ] {
+            let source = format!("{valid_wal}\n{snippet}");
+            let case_modules = vec![("ladybug.rs".to_string(), source)];
+            let Err(error) = check_wal_recovery_modules_contract(&case_modules) else {
+                panic!("{label} must fail WAL census");
+            };
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name single-opener invariant: {error}"
+            );
+        }
+
+        for (label, snippet) in [
+            (
+                "cfg(test) before executable attribute",
+                "#[cfg(test)]\n#[tracing::instrument(fields(opened = Database::new(path, cfg).is_ok()))]\nfn real_test() {}\n",
+            ),
+            (
+                "plain doc literal",
+                "#[doc = \"Database::new(path, cfg)\"]\nconst DOC: &str = \"\";\n",
+            ),
+        ] {
+            let source = format!("{valid_wal}\n{snippet}");
+            let case_modules = vec![("ladybug.rs".to_string(), source)];
+            check_wal_recovery_modules_contract(&case_modules)
+                .unwrap_or_else(|error| panic!("{label} must pass WAL census: {error}"));
+        }
+    }
+
+    #[test]
+    fn cfg_test_inline_const_and_async_move_blocks_preserve_following_statements() {
+        let valid_wal = wal_recovery_source_fixture();
+        let needle = "    Ok(Database::new(request.local_path, config)?)";
+        assert!(
+            valid_wal.contains(needle),
+            "fixture must contain shared opener line"
+        );
+
+        for (label, snippet) in [
+            (
+                "inline const block without semicolon",
+                "#[cfg(test)] const { () } Database::new(request.local_path, config);",
+            ),
+            (
+                "inline const block with semicolon",
+                "#[cfg(test)] const { () }; Database::new(request.local_path, config);",
+            ),
+            (
+                "inline const block before parenthesized statement",
+                "#[cfg(test)] const { () } (Database::new(request.local_path, config));",
+            ),
+            (
+                "inline async move block without semicolon",
+                "#[cfg(test)] async move { () } Database::new(request.local_path, config);",
+            ),
+            (
+                "inline async/**/move block without semicolon",
+                "#[cfg(test)] async/**/move/**/{ () } Database::new(request.local_path, config);",
+            ),
+            (
+                "inline const/**/block without semicolon",
+                "#[cfg(test)] const/**/{ () } Database::new(request.local_path, config);",
+            ),
+        ] {
+            let source = valid_wal.replace(needle, &format!("    {snippet}\n{needle}"));
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let scanned = scanned
+                    .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+                let open_count = scanned[0].1.matches("Database::new(").count();
+                assert_eq!(
+                    open_count, 2,
+                    "{label} ({projection}): expected both opens preserved, got: {}",
+                    scanned[0].1
+                );
+            }
+            let Err(error) = check_wal_recovery_modules_contract(&modules) else {
+                panic!("{label}: WAL census must reject added production open");
+            };
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name single-opener invariant: {error}"
+            );
+        }
+
+        for (label, snippet, expected_kept, expected_dropped) in [
+            (
+                "inline const block method tail",
+                "fn f() {\n    #[cfg(test)] const { 1 }.to_string(); pub fn keep() {}\n}\n",
+                "keep",
+                "to_string",
+            ),
+            (
+                "inline const block internal open stripped",
+                "fn f() {\n    #[cfg(test)] const { Database::new(request.local_path, config); } pub fn keep() {}\n}\n",
+                "keep",
+                "Database::new(",
+            ),
+            (
+                "const item with brace initializer",
+                "#[cfg(test)] const X: usize = { 1 + 2 }; pub fn keep() {}\n",
+                "keep",
+                "usize",
+            ),
+            (
+                "const underscore item",
+                "#[cfg(test)] const _: () = { () }; pub fn keep() {}\n",
+                "keep",
+                "const",
+            ),
+            (
+                "const fn item",
+                "#[cfg(test)] const fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+                "keep",
+                "Database::new(",
+            ),
+            (
+                "const/**/fn item",
+                "#[cfg(test)] const/**/fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+                "keep",
+                "Database::new(",
+            ),
+            (
+                "const unsafe fn item",
+                "#[cfg(test)] const unsafe fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+                "keep",
+                "Database::new(",
+            ),
+            (
+                "const async fn item",
+                "#[cfg(test)] const async fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+                "keep",
+                "Database::new(",
+            ),
+            (
+                "const extern fn item",
+                "#[cfg(test)] const extern \"C\" fn helper() { let _ = Database::new(request.local_path, config); } pub fn keep() {}\n",
+                "keep",
+                "Database::new(",
+            ),
+        ] {
+            let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let scanned = scanned
+                    .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+                assert!(
+                    scanned[0].1.contains(expected_kept),
+                    "{label} ({projection}): expected {expected_kept:?} preserved, got: {}",
+                    scanned[0].1
+                );
+                assert!(
+                    !scanned[0].1.contains(expected_dropped),
+                    "{label} ({projection}): expected {expected_dropped:?} stripped, got: {}",
+                    scanned[0].1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cfg_test_control_flow_condition_blocks_fail_closed() {
+        assert_eq!(
+            strip_rust_comments("async/**/move/**/{ () }").expect("strips"),
+            "async move { () }"
+        );
+        assert_eq!(
+            strip_rust_comments("else/**/if").expect("strips"),
+            "else if"
+        );
+        assert_eq!(
+            strip_rust_comments("else/*\n*/if").expect("strips"),
+            "else\nif"
+        );
+
+        let else_comment_repro = "pub fn for_testing() {\n    #[cfg(test)]\n    if false {} else/**/if true {\n        let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n        Self::with_system_config();\n    }\n}\n";
+        let else_comment_prod = production_ladybug_sources(&[(
+            "ladybug.rs".to_string(),
+            else_comment_repro.to_string(),
+        )])
+        .expect("else/**/if control must parse");
+        let Err(error) = check_for_testing_uses_small_max_db_size(&else_comment_prod[0].1) else {
+            panic!("else/**/if control must fail for_testing guard");
+        };
+        assert!(
+            error.contains("max_db_size"),
+            "else/**/if control error must name max_db_size: {error}"
+        );
+
+        let exact_repro = "pub fn for_testing() {\n    #[cfg(test)]\n    if { true } {\n        let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n        Self::with_system_config();\n    }\n}\n";
+        let repro_modules = vec![("ladybug.rs".to_string(), exact_repro.to_string())];
+        let Err(error) = production_ladybug_sources(&repro_modules) else {
+            panic!("exact if {{ true }} repro must fail closed");
+        };
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "error must name cfg(test): {error}"
+        );
+
+        let if_true_control = exact_repro.replace("if { true }", "if true");
+        let control_prod =
+            production_ladybug_sources(&[("ladybug.rs".to_string(), if_true_control)])
+                .expect("if true control must parse");
+        let Err(error) = check_for_testing_uses_small_max_db_size(&control_prod[0].1) else {
+            panic!("if true control must fail for_testing guard");
+        };
+        assert!(
+            error.contains("max_db_size"),
+            "if true control error must name max_db_size: {error}"
+        );
+
+        for (label, snippet) in [
+            ("if block condition", "#[cfg(test)] if { true } { () }"),
+            (
+                "if negated block condition",
+                "#[cfg(test)] if !{ false } { () }",
+            ),
+            (
+                "if rhs block condition",
+                "#[cfg(test)] if a && { true } { () }",
+            ),
+            (
+                "if const block condition",
+                "#[cfg(test)] if const { true } { () }",
+            ),
+            (
+                "if unsafe block condition",
+                "#[cfg(test)] if unsafe { true } { () }",
+            ),
+            (
+                "if labeled block condition",
+                "#[cfg(test)] if 'a: { true } { () }",
+            ),
+            (
+                "if attr block condition",
+                "#[cfg(test)] if #[allow(unused)] { true } { () }",
+            ),
+            (
+                "if let struct pattern",
+                "#[cfg(test)] if let Foo { a } = x { () }",
+            ),
+            (
+                "if let block rhs",
+                "#[cfg(test)] if let Some(x) = { opt } { () }",
+            ),
+            (
+                "while block condition",
+                "#[cfg(test)] while { true } { () }",
+            ),
+            (
+                "match block scrutinee",
+                "#[cfg(test)] match { x } { _ => () }",
+            ),
+            (
+                "match closure return arrow",
+                "#[cfg(test)] match |x: i32| -> i32 { x } { _ => () }",
+            ),
+            (
+                "for block iterator",
+                "#[cfg(test)] for x in { items } { () }",
+            ),
+            (
+                "for struct pattern",
+                "#[cfg(test)] for Foo { a } in items { () }",
+            ),
+            (
+                "else if block condition",
+                "#[cfg(test)] if false {} else if { true } { () }",
+            ),
+            (
+                "else/**/if block condition",
+                "#[cfg(test)] if false {} else/**/if { true } { () }",
+            ),
+        ] {
+            let source = format!("fn f() {{\n    {snippet}\n}}\n");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let Err(error) = scanned else {
+                    panic!("{label} ({projection}): must fail closed");
+                };
+                assert!(
+                    error.to_ascii_lowercase().contains("cfg(test)"),
+                    "{label} ({projection}): error must name cfg(test): {error}"
+                );
+            }
+        }
+
+        let valid_wal = wal_recovery_source_fixture();
+        let needle = "    Ok(Database::new(request.local_path, config)?)";
+        let following_block = valid_wal.replace(
+            needle,
+            &format!(
+                "    #[cfg(test)] if true {{ () }} {{ Database::new(request.local_path, config); }}\n{needle}"
+            ),
+        );
+        let Err(error) =
+            check_wal_recovery_modules_contract(&[("ladybug.rs".to_string(), following_block)])
+        else {
+            panic!("following production block after if true must be preserved and rejected");
+        };
+        assert!(
+            error.contains("every production open"),
+            "error must name single-opener invariant: {error}"
+        );
+
+        for (label, snippet) in [
+            (
+                "if let range pattern and turbofish const block",
+                "fn f() {\n    #[cfg(test)] if let 1..=3 = x { () } else if foo::<{ 1 }>() { () } else { () } pub fn keep() {}\n}\n",
+            ),
+            (
+                "if cast with static lifetime",
+                "fn f() {\n    #[cfg(test)] if x as &'static str == \"\" { () } pub fn keep() {}\n}\n",
+            ),
+            (
+                "if raw match identifier",
+                "fn f() {\n    #[cfg(test)] if r#match { () } pub fn keep() {}\n}\n",
+            ),
+        ] {
+            let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let scanned = scanned
+                    .unwrap_or_else(|error| panic!("{label} ({projection}): must parse: {error}"));
+                assert!(
+                    scanned[0].1.contains("keep"),
+                    "{label} ({projection}): expected keep preserved, got: {}",
+                    scanned[0].1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cfg_test_match_arm_boundaries_fail_closed() {
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, snippet) in [
+            (
+                "exact block-bodied match arm repro",
+                "match value { #[cfg(test)] None => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "guarded match arm",
+                "match value { #[cfg(test)] Some(x) if x > 0 => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "leading or-pattern match arm",
+                "match value { #[cfg(test)] | None | Some(_) => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "inline const block pattern arm",
+                "match value { #[cfg(test)] const { 1 } => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "inline const block or-pattern arm",
+                "match value { #[cfg(test)] const { 1 } | const { 2 } => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "inline const block guarded arm",
+                "match value { #[cfg(test)] const { 1 } if flag => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "inline const block range arm",
+                "match value { #[cfg(test)] const { 1 }..=const { 2 } => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "brace macro pattern arm",
+                "match value { #[cfg(test)] pat_mac! {} => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "brace macro guarded turbofish arm",
+                "match value { #[cfg(test)] pat_mac! {} if foo::<u8, u16>() => { Database::new(path, cfg); } _ => {} }",
+            ),
+            (
+                "inline const block guarded turbofish arm",
+                "match value { #[cfg(test)] const { 1 } if foo::<u8, u16>() => { Database::new(path, cfg); } _ => {} }",
+            ),
+            (
+                "brace macro guarded qualified path arm",
+                "match value { #[cfg(test)] pat_mac! {} if <A<B, C> as Trait>::check() => { Database::new(path, cfg); } _ => {} }",
+            ),
+            (
+                "comma-terminated match arm",
+                "match value { #[cfg(test)] None => 1, _ => { Database::new(path, cfg); } }",
+            ),
+        ] {
+            let source = format!("{valid_wal}\nfn production_extra() {{\n    {snippet}\n}}\n");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let Err(error) = scanned else {
+                    panic!("{label} ({projection}): match arm must fail closed");
+                };
+                assert!(
+                    error.to_ascii_lowercase().contains("cfg(test)"),
+                    "{label} ({projection}): error must name cfg(test): {error}"
+                );
+            }
+        }
+
+        for (label, snippet) in [
+            (
+                "non-test match arm control",
+                "match value { #[cfg(not(test))] None => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "direct open control",
+                "match value { None => {} _ => { Database::new(path, cfg); } }",
+            ),
+        ] {
+            let source = format!("{valid_wal}\nfn production_extra() {{\n    {snippet}\n}}\n");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            let Err(error) = check_wal_recovery_modules_contract(&modules) else {
+                panic!("{label}: WAL census must reject extra production open");
+            };
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name single-opener invariant: {error}"
+            );
+        }
+
+        let nested_control = format!(
+            "{valid_wal}\nfn production_extra() {{\n    match value {{ None => {{ #[cfg(test)] if true {{}} Database::new(path, cfg); }} _ => {{}} }}\n}}\n"
+        );
+        let nested_modules = vec![("ladybug.rs".to_string(), nested_control)];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let scanned = if negative {
+                production_ladybug_negative_sources(&nested_modules)
+            } else {
+                production_ladybug_sources(&nested_modules)
+            }
+            .unwrap_or_else(|error| panic!("nested block control ({projection}): {error}"));
+            assert_eq!(
+                scanned[0].1.matches("Database::new(").count(),
+                2,
+                "nested block control ({projection}) must preserve production open: {}",
+                scanned[0].1
+            );
+        }
+        let Err(error) = check_wal_recovery_modules_contract(&nested_modules) else {
+            panic!("nested block control must reject extra production open");
+        };
+        assert!(
+            error.contains("every production open"),
+            "nested block control error must name single-opener invariant: {error}"
+        );
+
+        for (label, snippet) in [
+            (
+                "sequential if turbofish control",
+                "fn production_extra() {\n    #[cfg(test)] if true {} if foo::<u8, u16>() { Database::new(path, cfg); }\n}\n",
+            ),
+            (
+                "sequential if comparison control",
+                "fn production_extra() {\n    #[cfg(test)] if true {} if a < b { Database::new(path, cfg); }\n}\n",
+            ),
+        ] {
+            let source = format!("{valid_wal}\n{snippet}");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                }
+                .unwrap_or_else(|error| panic!("{label} ({projection}): {error}"));
+                assert_eq!(
+                    scanned[0].1.matches("Database::new(").count(),
+                    2,
+                    "{label} ({projection}) must preserve following if block open: {}",
+                    scanned[0].1
+                );
+            }
+            let Err(error) = check_wal_recovery_modules_contract(&modules) else {
+                panic!("{label}: WAL census must reject extra production open");
+            };
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name single-opener invariant: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn cfg_test_struct_field_comparisons_preserve_following_fields() {
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, snippet) in [
+            (
+                "exact struct-field comparison repro",
+                "fn production_extra() {\n    let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 };\n}\n",
+            ),
+            (
+                "identifier struct-field comparison",
+                "fn production_extra() {\n    let _ = State { #[cfg(test)] test: a < b, db: Database::new(path, cfg), active: c > d };\n}\n",
+            ),
+            (
+                "true literal control",
+                "fn production_extra() {\n    let _ = State { #[cfg(test)] test: true, db: Database::new(path, cfg), active: 2 > 1 };\n}\n",
+            ),
+            (
+                "turbofish inside struct literal",
+                "fn production_extra() {\n    let _ = State { #[cfg(test)] test: foo::<HashMap<u8, u16>>(), db: Database::new(path, cfg) };\n}\n",
+            ),
+            (
+                "contextual union expression guard",
+                "fn production_extra() {\n    if union { let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }; }\n}\n",
+            ),
+            (
+                "nested struct const array literal",
+                "struct Outer {\n    arr: [u8; { let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }; 1 }],\n}\n",
+            ),
+            (
+                "enum discriminant struct literal",
+                "enum Outer {\n    Disc = { let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }; 1 }\n}\n",
+            ),
+        ] {
+            let source = format!("{valid_wal}\n{snippet}");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                }
+                .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+                let text = &scanned[0].1;
+                assert!(
+                    text.contains("db: Database::new(")
+                        && !text.contains("1 < 2")
+                        && !text.contains("a < b")
+                        && !text.contains("HashMap"),
+                    "{label} ({projection}): expected test field stripped and db preserved, got: {text}"
+                );
+            }
+            let Err(error) = check_wal_recovery_modules_contract(&modules) else {
+                panic!("{label}: WAL census must reject extra production open in db field");
+            };
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name single-opener invariant: {error}"
+            );
+        }
+
+        for (label, snippet) in [
+            (
+                "qualified path in struct field",
+                "fn extra() { let _ = State { #[cfg(test)] test: <HashMap<u8, u16> as Trait>::VALUE, db: Database::new(path, cfg) }; }",
+            ),
+            (
+                "multi-arg closure in struct field",
+                "fn extra() { let _ = State { #[cfg(test)] test: |x, y| x + y, db: Database::new(path, cfg) }; }",
+            ),
+            (
+                "closure return type in struct field",
+                "fn extra() { let _ = State { #[cfg(test)] test: |x| -> HashMap<u8, u16> { x }, db: Database::new(path, cfg) }; }",
+            ),
+            (
+                "bit-shift in struct field",
+                "fn extra() { let _ = State { #[cfg(test)] test: a << 1, db: Database::new(path, cfg), active: b >> 1 }; }",
+            ),
+        ] {
+            let source = format!("{valid_wal}\n{snippet}\n");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let Err(error) = scanned else {
+                    panic!("{label} ({projection}): ambiguous struct field must fail closed");
+                };
+                assert!(
+                    error.to_ascii_lowercase().contains("cfg(test)"),
+                    "{label} ({projection}): error must name cfg(test): {error}"
+                );
+            }
+        }
+
+        for (label, snippet, expected_preserved, forbidden) in [
+            (
+                "generic struct with where clause",
+                "struct Holder<F> where F: Fn(u8) -> u8 { #[cfg(test)] field: HashMap<String, usize>, production: HashMap<u8, u16>, }",
+                "production",
+                &["String", "usize"][..],
+            ),
+            (
+                "struct-like enum variant",
+                "enum Holder { Variant { #[cfg(test)] field: HashMap<String, usize>, production: u8 } }",
+                "production",
+                &["HashMap", "String", "usize"][..],
+            ),
+            (
+                "union declaration",
+                "union Holder { #[cfg(test)] field: std::mem::ManuallyDrop<HashMap<String, usize>>, production: u8 }",
+                "production",
+                &["ManuallyDrop", "HashMap", "String", "usize"][..],
+            ),
+            (
+                "fn parameter list",
+                "fn helper(#[cfg(test)] field: HashMap<String, usize>, production: u8) {}",
+                "production",
+                &["HashMap", "String", "usize"][..],
+            ),
+            (
+                "generic param with trait bound commas",
+                "struct Holder<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> { production: u8 }",
+                "production",
+                &["Trait", "AlphaArg", "BetaArg"][..],
+            ),
+            (
+                "final generic param before closing angle",
+                "struct Holder<U, #[cfg(test)] T: Trait<AlphaArg, BetaArg>> { production: u8 }",
+                "production",
+                &["Trait", "AlphaArg", "BetaArg"][..],
+            ),
+            (
+                "generic param default type",
+                "struct Holder<#[cfg(test)] T = DefaultType<AlphaArg, BetaArg>, U> { production: u8 }",
+                "production",
+                &["DefaultType", "AlphaArg", "BetaArg"][..],
+            ),
+            (
+                "const generic param",
+                "struct Holder<#[cfg(test)] const N: usize, U> { production: u8 }",
+                "production",
+                &["const", "usize"][..],
+            ),
+            (
+                "impl header generic param",
+                "impl<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> Holder<U> { fn production(&self) {} }",
+                "production",
+                &["Trait", "AlphaArg", "BetaArg"][..],
+            ),
+            (
+                "trait header generic param",
+                "trait Bound<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> { fn production(&self); }",
+                "production",
+                &["Trait", "AlphaArg", "BetaArg"][..],
+            ),
+            (
+                "type alias generic param",
+                "type Alias<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> = Production<U>;",
+                "Production",
+                &["Trait", "AlphaArg", "BetaArg"][..],
+            ),
+        ] {
+            let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                }
+                .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+                let text = &scanned[0].1;
+                assert!(
+                    text.contains(expected_preserved),
+                    "{label} ({projection}): expected {expected_preserved:?} preserved, got: {text}"
+                );
+                for needle in forbidden {
+                    assert!(
+                        !text.contains(needle),
+                        "{label} ({projection}): leaked test token {needle:?}: {text}"
+                    );
+                }
+            }
+        }
+
+        let combined = format!(
+            "{valid_wal}\nfn helper<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U>(#[cfg(test)] field: HashMap<String, usize>, production: U) {{\n    let _ = State {{ #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }};\n}}\n"
+        );
+        let combined_modules = vec![("ladybug.rs".to_string(), combined)];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let scanned = if negative {
+                production_ladybug_negative_sources(&combined_modules)
+            } else {
+                production_ladybug_sources(&combined_modules)
+            }
+            .unwrap_or_else(|error| panic!("combined ({projection}): scan failed: {error}"));
+            let text = &scanned[0].1;
+            assert!(
+                text.contains("production")
+                    && text.contains("db: Database::new(")
+                    && !text.contains("Trait")
+                    && !text.contains("AlphaArg")
+                    && !text.contains("BetaArg")
+                    && !text.contains("HashMap")
+                    && !text.contains("1 < 2"),
+                "combined ({projection}): unexpected projection: {text}"
+            );
+        }
+        let Err(error) = check_wal_recovery_modules_contract(&combined_modules) else {
+            panic!("combined fixture must reject extra production open in db field");
+        };
+        assert!(
+            error.contains("every production open"),
+            "combined fixture error must name single-opener invariant: {error}"
+        );
+    }
+
+    #[test]
+    fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() {
+        let valid_wal = wal_recovery_source_fixture();
+        let extra_open = "pub fn extra_open(path: &str, cfg: SystemConfig) { let _ = Database::new(path, cfg); }\n";
+        let clean_child = "pub fn ok() {}\n";
+
+        // Exact Codex Review 12 repro + reversed order + raw idents + nested inline module.
+        for (label, root_src, child_rel) in [
+            (
+                "not(test) then test",
+                format!("{valid_wal}\n#[cfg(not(test))] mod shared;\n#[cfg(test)] pub mod shared;\n"),
+                "ladybug/shared.rs",
+            ),
+            (
+                "test then not(test)",
+                format!("{valid_wal}\n#[cfg(test)] pub mod shared;\n#[cfg(not(test))] mod shared;\n"),
+                "ladybug/shared.rs",
+            ),
+            (
+                "raw not(test) then plain test",
+                format!("{valid_wal}\n#[cfg(not(test))] mod r#shared;\n#[cfg(test)] pub mod shared;\n"),
+                "ladybug/shared.rs",
+            ),
+            (
+                "plain not(test) then raw test",
+                format!("{valid_wal}\n#[cfg(not(test))] mod shared;\n#[cfg(test)] pub mod r#shared;\n"),
+                "ladybug/shared.rs",
+            ),
+            (
+                "nested inline mutually exclusive",
+                format!(
+                    "{valid_wal}\nmod inner {{\n    #[cfg(not(test))] mod shared;\n    #[cfg(test)] pub mod shared;\n}}\n"
+                ),
+                "ladybug/inner/shared.rs",
+            ),
+        ] {
+            let bad_modules = vec![
+                ("ladybug.rs".to_string(), root_src.clone()),
+                (child_rel.to_string(), extra_open.to_string()),
+            ];
+            let Err(error) = check_wal_recovery_modules_contract(&bad_modules) else {
+                panic!("{label}: surviving production declaration must keep {child_rel}");
+            };
+            assert!(
+                error.contains("every production open"),
+                "{label}: expected single-opener error, got: {error}"
+            );
+
+            let ok_modules = vec![
+                ("ladybug.rs".to_string(), root_src),
+                (child_rel.to_string(), clean_child.to_string()),
+            ];
+            check_wal_recovery_modules_contract(&ok_modules)
+                .unwrap_or_else(|error| panic!("{label}: clean child must pass: {error}"));
+        }
+
+        // Pure test-only declaration remains excluded.
+        let test_only = vec![
+            (
+                "ladybug.rs".to_string(),
+                format!("{valid_wal}\n#[cfg(test)] mod shared;\n"),
+            ),
+            ("ladybug/shared.rs".to_string(), extra_open.to_string()),
+        ];
+        check_wal_recovery_modules_contract(&test_only)
+            .expect("test-only module must remain excluded");
+
+        // Ambiguous inline/external overlap must fail closed in both projections.
+        for (label, root_src) in [
+            (
+                "inline prod vs external test",
+                format!("{valid_wal}\n#[cfg(not(test))] mod shared {{ mod leaf; }}\n#[cfg(test)] mod shared;\n"),
+            ),
+            (
+                "external prod vs inline test",
+                format!("{valid_wal}\n#[cfg(not(test))] mod shared;\n#[cfg(test)] mod shared {{ mod sub; }}\n"),
+            ),
+        ] {
+            let modules = vec![
+                ("ladybug.rs".to_string(), root_src),
+                ("ladybug/shared.rs".to_string(), clean_child.to_string()),
+            ];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let result = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let Err(error) = result else {
+                    panic!("{label} ({projection}): ambiguous module ownership must fail closed");
+                };
+                assert!(
+                    error.contains("ambiguous"),
+                    "{label} ({projection}): expected ambiguous error, got: {error}"
+                );
+            }
+        }
+
+        // Disjoint inline children retain prod_leaf and exclude test_leaf.
+        let disjoint = vec![
+            (
+                "ladybug.rs".to_string(),
+                format!(
+                    "{valid_wal}\n#[cfg(not(test))] mod shared {{ mod prod_leaf; }}\n#[cfg(test)] mod shared {{ mod test_leaf; }}\n"
+                ),
+            ),
+            (
+                "ladybug/shared/prod_leaf.rs".to_string(),
+                "pub fn prod_marker() {}\n".to_string(),
+            ),
+            (
+                "ladybug/shared/test_leaf.rs".to_string(),
+                extra_open.to_string(),
+            ),
+        ];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let retained = if negative {
+                production_ladybug_negative_sources(&disjoint)
+            } else {
+                production_ladybug_sources(&disjoint)
+            }
+            .unwrap_or_else(|error| panic!("disjoint ({projection}): scan failed: {error}"));
+            assert!(
+                retained
+                    .iter()
+                    .any(|(rel, _)| rel == "ladybug/shared/prod_leaf.rs"),
+                "disjoint ({projection}): prod_leaf.rs must be retained"
+            );
+            assert!(
+                retained
+                    .iter()
+                    .all(|(rel, _)| rel != "ladybug/shared/test_leaf.rs"),
+                "disjoint ({projection}): test_leaf.rs must be excluded"
+            );
+        }
+
+        // Function-body mod statement must not spoof a module-level production declaration.
+        let fn_spoof = vec![
+            (
+                "ladybug.rs".to_string(),
+                format!("{valid_wal}\nfn f() {{ mod shared; }}\n#[cfg(test)] mod shared;\n"),
+            ),
+            ("ladybug/shared.rs".to_string(), extra_open.to_string()),
+        ];
+        check_wal_recovery_modules_contract(&fn_spoof)
+            .expect("function-body mod must not retain #[cfg(test)] mod shared");
+    }
+
+    #[test]
+    fn cfg_test_type_position_macro_braces_are_stripped_with_item_body() {
+        let default_for_testing = "pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> { Self::with_system_config(local_path, SystemConfig::default(), dimensions) }";
+        let spoof_body = "{ let max_db_size = 4; let buffer_pool_size = 4; let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); let _ = cfg; }";
+
+        // Codex Review 14.2 exact repro: return-type macro brace must be skipped.
+        let repro_src = format!(
+            "#[cfg(test)] fn helper() -> output_type!{{}} {spoof_body}\n{default_for_testing}\n"
+        );
+        let repro_tree = write_temp_ladybug_tree("type-pos-macro", &[("ladybug.rs", &repro_src)]);
+        let tree_prod = production_ladybug_source_from_tree(&repro_tree.join("ladybug.rs"))
+            .expect("tree scan succeeds");
+        let _ = std::fs::remove_dir_all(&repro_tree);
+        assert!(
+            !tree_prod.contains("buffer_pool_size"),
+            "tree production projection leaked test body: {tree_prod}"
+        );
+        assert!(
+            check_for_testing_uses_small_max_db_size(&tree_prod).is_err(),
+            "check_for_testing_uses_small_max_db_size must reject default for_testing"
+        );
+
+        let positive_cases = [
+            (
+                "exact-repro",
+                format!("#[cfg(test)] fn helper() -> output_type!{{}} {spoof_body}\n"),
+            ),
+            (
+                "qualified-spaced",
+                format!("#[cfg(test)] fn helper() -> ::foo::bar!  {{ usize }} {spoof_body}\n"),
+            ),
+            (
+                "raw-ident-nested",
+                format!("#[cfg(test)] fn helper() -> r#type! {{ nested {{}} }} {spoof_body}\n"),
+            ),
+            (
+                "where-clause-fn",
+                format!("#[cfg(test)] fn helper<T>() where T: bound_macro!{{}} {spoof_body}\n"),
+            ),
+            (
+                "struct-where-macro",
+                "#[cfg(test)] struct S where T: bound!{} { max_db_size: i32, buffer_pool_size: i32 }\n".to_string(),
+            ),
+            (
+                "impl-trait-and-target-macro",
+                format!("#[cfg(test)] impl trait_macro!{{}} for target_macro!{{}} {spoof_body}\n"),
+            ),
+            (
+                "bodyless-semi",
+                "#[cfg(test)] fn helper() -> output_type!{};\n".to_string(),
+            ),
+            (
+                "rust2021-gen-macro",
+                format!("#[cfg(test)] fn helper() -> gen!{{}} {spoof_body}\n"),
+            ),
+        ];
+        for (label, gated_item) in positive_cases {
+            let src = format!("{gated_item}{default_for_testing}\npub fn prod_marker() {{}}\n");
+            let mods = [("ladybug.rs".to_string(), src)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let retained = if negative {
+                    production_ladybug_negative_sources(&mods)
+                } else {
+                    production_ladybug_sources(&mods)
+                }
+                .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+                let text = &retained[0].1;
+                assert!(
+                    text.contains("prod_marker"),
+                    "{label} ({projection}): production marker must survive: {text}"
+                );
+                assert!(
+                    !text.contains("buffer_pool_size") && !text.contains("max_db_size"),
+                    "{label} ({projection}): leaked test-only body: {text}"
+                );
+                if !negative && label != "bodyless-semi" {
+                    assert!(
+                        check_for_testing_uses_small_max_db_size(text).is_err(),
+                        "{label} ({projection}): spoofed guard must fail"
+                    );
+                }
+            }
+        }
+
+        // Never-type, lifetime, paren/bracket macros, and macro_rules! must stop at real item body.
+        let control_cases = [
+            ("never-fn", "#[cfg(test)] fn diverger() -> ! { let leaked_tok = 1; panic!() }\n"),
+            (
+                "ref-never-fn",
+                "#[cfg(test)] fn ref_diverger<'a>() -> &'a ! { let leaked_tok = 1; panic!() }\n",
+            ),
+            (
+                "static-ref-never-fn",
+                "#[cfg(test)] fn static_ref_diverger() -> &'static ! { let leaked_tok = 1; panic!() }\n",
+            ),
+            (
+                "impl-trait-for-never",
+                "#[cfg(test)] impl Trait for ! { fn f() { let leaked_tok = 1; } }\n",
+            ),
+            (
+                "impl-never",
+                "#[cfg(test)] impl ! { fn f() { let leaked_tok = 1; } }\n",
+            ),
+            (
+                "paren-macro-ret",
+                "#[cfg(test)] fn paren_macro() -> output_type!() { let leaked_tok = 1; }\n",
+            ),
+            (
+                "bracket-macro-ret",
+                "#[cfg(test)] fn bracket_macro() -> output_type![] { let leaked_tok = 1; }\n",
+            ),
+            (
+                "macro-rules",
+                "#[cfg(test)] macro_rules! m { () => { let leaked_tok = 1; } }\n",
+            ),
+        ];
+        for (label, gated_item) in control_cases {
+            let src = format!("{gated_item}pub fn prod_marker() {{}}\n");
+            let mods = [("ladybug.rs".to_string(), src)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let retained = if negative {
+                    production_ladybug_negative_sources(&mods)
+                } else {
+                    production_ladybug_sources(&mods)
+                }
+                .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+                let text = &retained[0].1;
+                assert!(
+                    text.contains("prod_marker"),
+                    "{label} ({projection}): following prod_marker was swallowed: {text}"
+                );
+                assert!(
+                    !text.contains("leaked_tok"),
+                    "{label} ({projection}): leaked test body token: {text}"
+                );
+            }
+        }
+
+        // Bodyless gated fn with type-position macro brace at EOF must fail closed.
+        let truncated = [(
+            "ladybug.rs".to_string(),
+            "pub fn keep() {}\n#[cfg(test)] fn helper() -> output_type!{}".to_string(),
+        )];
+        let Err(pos_err) = production_ladybug_sources(&truncated) else {
+            panic!("positive: bodyless macro-return fn at EOF must fail closed");
+        };
+        assert!(
+            pos_err.contains("malformed"),
+            "positive: expected malformed error, got: {pos_err}"
+        );
+        let Err(neg_err) = production_ladybug_negative_sources(&truncated) else {
+            panic!("negative: bodyless macro-return fn at EOF must fail closed");
+        };
+        assert!(
+            neg_err.contains("malformed"),
+            "negative: expected malformed error, got: {neg_err}"
+        );
+    }
 }
 
 /// The store turn holder slot: who a busy error and a long-turn warning name.
@@ -57328,11 +68066,12 @@ mod turn_holder_tests {
         assert_eq!(logged.lines().count(), 1, "{logged}");
         let told = store_busy_message(&err).expect("still a busy error");
         for text in [&logged, &told] {
-            assert!(text.contains(r"ns=a\nWARN forged\r)"), "{text}");
+            // The fixed frame stays literal; only user-controlled components are escaped.
+            assert!(text.contains(r"ns=a\nWARN\u{20}forged\r)"), "{text}");
         }
         // Ordinary names, accented ones included, print unchanged.
         let plain = caller("mcp:x", Some("caf\u{e9} \"p\"")).expect("a caller");
-        assert_eq!(plain.full(), "mcp:x ns=caf\u{e9} \"p\"");
+        assert_eq!(plain.full(), "mcp:x ns=caf\u{e9}\\u{20}\"p\"");
         // So do other line breaks, direction marks and a literal backslash.
         let odd = caller("mcp:x", Some("a\u{2028}b\u{202e}c\\n")).expect("a caller");
         assert_eq!(odd.full(), r"mcp:x ns=a\u{2028}b\u{202e}c\\n");
@@ -57354,8 +68093,18 @@ mod turn_holder_tests {
             invis_ranges.full(),
             r"mcp:x ns=a\u{180b}b\u{fe0f}c\u{fff0}d\u{1bca0}e\u{1d173}f\u{e0001}g\u{e0100}h\u{e0fff}"
         );
+        // Field-structure chars (parens, equals) in the namespace value must
+        // not survive raw, or a crafted namespace can spoof the frame.
+        let field = caller("mcp:x", Some("a (b)=c")).expect("a caller");
+        assert_eq!(field.full(), r"mcp:x ns=a\u{20}\u{28}b\u{29}\u{3d}c");
+        // Raw label is user-controlled too.
+        let crafted_label = caller("mcp:x y", Some("ns")).expect("a caller");
+        assert_eq!(crafted_label.full(), "mcp:x\\u{20}y ns=ns");
         let long = caller("mcp:x", Some(&"n".repeat(5_000))).expect("a caller");
-        assert_eq!(long.full().chars().count(), MAX_TAG_CHARS + 3);
+        let long_full = long.full();
+        assert!(long_full.ends_with("..."), "{long_full}");
+        // 200 input chars are kept; frame stays literal.
+        assert_eq!(long_full.chars().count(), MAX_TAG_CHARS + 3);
     }
 
     /// The error names the turn the caller waited on from the start, and a
@@ -57528,36 +68277,497 @@ mod turn_holder_tests {
         );
     }
 
-    /// Spawned tasks that never use the store, by file, with how many.
-    const SPAWNS_WITHOUT_STORE: &[(&str, usize, &str)] = &[
+    /// Whether a source line starts a task or thread spawn. Any `spawn` with
+    /// arguments counts (`tokio::spawn`, `spawn_blocking`, `spawn_local`,
+    /// `thread::spawn`, a `JoinSet`'s `.spawn`, ...), but a bare
+    /// `Command::spawn()` starts a process, not a task.
+    fn is_spawn_call(code: &str) -> bool {
+        let mut rest = code;
+        while let Some(at) = rest.find("spawn") {
+            let before = rest[..at].chars().next_back();
+            let after = &rest[at + "spawn".len()..];
+            let at_word_start = !matches!(before, Some(c) if c.is_alphanumeric() || c == '_');
+            // A function *named* spawn is a definition, not a call site.
+            let definition = rest[..at].trim_end().ends_with("fn");
+            let calls = after
+                .strip_prefix('(')
+                .is_some_and(|args| !args.trim_start().starts_with(')'))
+                || ["_blocking(", "_local(", "_unchecked("]
+                    .iter()
+                    .any(|suffix| after.starts_with(suffix));
+            if at_word_start && calls && !definition {
+                return true;
+            }
+            rest = after;
+        }
+        false
+    }
+
+    /// Whether an attribute line is a `cfg` that holds under test, so a module
+    /// it precedes is test-only. `#[cfg(not(test))]` is not.
+    fn is_cfg_test(attr: &str) -> bool {
+        let Some(cond) = attr
+            .trim()
+            .strip_prefix("#[cfg(")
+            .and_then(|rest| rest.strip_suffix(")]"))
+        else {
+            return false;
+        };
+        let cond: String = cond.chars().filter(|c| !c.is_whitespace()).collect();
+        let mentions_test = cond
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| word == "test");
+        mentions_test && !cond.contains("not(test)")
+    }
+
+    /// The source with comments, strings and char literals blanked to spaces,
+    /// one line each, so a scan sees only code. Lengths and line breaks stay.
+    fn mask_source(text: &str) -> Vec<String> {
+        #[derive(Clone, Copy)]
+        enum State {
+            Normal,
+            LineComment,
+            BlockComment(usize),
+            Str { escaped: bool },
+            RawStr { hashes: usize },
+            Char { escaped: bool },
+        }
+        fn spaces(n: usize) -> String {
+            " ".repeat(n)
+        }
+        let mut state = State::Normal;
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let chars: Vec<char> = line.chars().collect();
+            let mut masked = String::with_capacity(line.len());
+            let mut i = 0;
+            while i < chars.len() {
+                let c = chars[i];
+                match state {
+                    State::Normal => match c {
+                        '/' if chars.get(i + 1) == Some(&'/') => {
+                            state = State::LineComment;
+                            masked.push_str("  ");
+                            i += 2;
+                        }
+                        '/' if chars.get(i + 1) == Some(&'*') => {
+                            state = State::BlockComment(1);
+                            masked.push_str("  ");
+                            i += 2;
+                        }
+                        '"' => {
+                            state = State::Str { escaped: false };
+                            masked.push(' ');
+                            i += 1;
+                        }
+                        '\'' => {
+                            // A lifetime (`'a`) is code; `'a'` is a char.
+                            let next = chars.get(i + 1);
+                            let after = chars.get(i + 2);
+                            let lifetime = matches!(next, Some(n) if n.is_alphanumeric() || *n == '_')
+                                && after != Some(&'\'');
+                            if lifetime {
+                                masked.push('\'');
+                            } else {
+                                state = State::Char { escaped: false };
+                                masked.push(' ');
+                            }
+                            i += 1;
+                        }
+                        'r' | 'b' => {
+                            // A raw string: `r"..."`, `r#"..."#`, `br#"..."#`.
+                            let mut j = i + 1;
+                            if c == 'b' && chars.get(j) == Some(&'r') {
+                                j += 1;
+                            }
+                            let is_raw = c == 'r' || chars.get(i + 1) == Some(&'r');
+                            let mut hashes = 0;
+                            while is_raw && chars.get(j) == Some(&'#') {
+                                hashes += 1;
+                                j += 1;
+                            }
+                            if is_raw && chars.get(j) == Some(&'"') {
+                                state = State::RawStr { hashes };
+                                masked.push_str(&spaces(j + 1 - i));
+                                i = j + 1;
+                                continue;
+                            }
+                            masked.push(c);
+                            i += 1;
+                        }
+                        _ => {
+                            masked.push(c);
+                            i += 1;
+                        }
+                    },
+                    State::LineComment => {
+                        masked.push(' ');
+                        i += 1;
+                    }
+                    State::BlockComment(depth) => {
+                        if c == '/' && chars.get(i + 1) == Some(&'*') {
+                            state = State::BlockComment(depth + 1);
+                            masked.push_str("  ");
+                            i += 2;
+                        } else if c == '*' && chars.get(i + 1) == Some(&'/') {
+                            state = if depth == 1 {
+                                State::Normal
+                            } else {
+                                State::BlockComment(depth - 1)
+                            };
+                            masked.push_str("  ");
+                            i += 2;
+                        } else {
+                            masked.push(' ');
+                            i += 1;
+                        }
+                    }
+                    State::Str { escaped } => {
+                        masked.push(' ');
+                        state = if escaped {
+                            State::Str { escaped: false }
+                        } else if c == '\\' {
+                            State::Str { escaped: true }
+                        } else if c == '"' {
+                            State::Normal
+                        } else {
+                            State::Str { escaped: false }
+                        };
+                        i += 1;
+                    }
+                    State::RawStr { hashes } => {
+                        let closed = c == '"'
+                            && chars[i + 1..]
+                                .iter()
+                                .take(hashes)
+                                .filter(|h| **h == '#')
+                                .count()
+                                == hashes;
+                        if closed {
+                            state = State::Normal;
+                            masked.push_str(&spaces(hashes + 1));
+                            i += hashes + 1;
+                        } else {
+                            masked.push(' ');
+                            i += 1;
+                        }
+                    }
+                    State::Char { escaped } => {
+                        masked.push(' ');
+                        state = if escaped || c == '\\' {
+                            State::Char { escaped: !escaped }
+                        } else if c == '\'' {
+                            State::Normal
+                        } else {
+                            State::Char { escaped: false }
+                        };
+                        i += 1;
+                    }
+                }
+            }
+            // A line comment ends with its line; so does an unclosed char
+            // literal (a lifetime whose quote we mistook for a literal).
+            state = match state {
+                State::LineComment | State::Char { .. } => State::Normal,
+                other => other,
+            };
+            out.push(masked);
+        }
+        out
+    }
+
+    /// The spawn call sites in one source text, as (line number, code), in
+    /// order. Inline test modules are skipped only when a `cfg` that holds
+    /// under test precedes their `mod`, so production modules are still
+    /// scanned however they are nested.
+    fn spawn_sites(text: &str) -> Vec<(usize, String)> {
+        fn bracket_delta(code: &str) -> i32 {
+            let opens = code.chars().filter(|c| matches!(c, '(' | '[')).count() as i32;
+            let closes = code.chars().filter(|c| matches!(c, ')' | ']')).count() as i32;
+            opens - closes
+        }
+        let masked = mask_source(text);
+        let lines: Vec<&str> = text.lines().collect();
+        let mut sites = Vec::new();
+        let mut test_module: Option<usize> = None;
+        let mut cfg_test = false;
+        // An attribute may span lines (`#[allow(` ... `)]`): stay with it.
+        let mut attribute_depth = 0;
+        for (i, code) in masked.iter().enumerate() {
+            let code = code.trim_start();
+            let indent = masked[i].len() - code.len();
+            if let Some(module_indent) = test_module {
+                // rustfmt closes the module at its own indentation; nested
+                // blocks and items close deeper.
+                if code == "}" && indent == module_indent {
+                    test_module = None;
+                }
+                continue;
+            }
+            if cfg_test {
+                if attribute_depth > 0 {
+                    attribute_depth += bracket_delta(code);
+                    continue;
+                }
+                if code.contains("mod ") && code.ends_with('{') {
+                    test_module = Some(indent);
+                    cfg_test = false;
+                    continue;
+                }
+                if code.starts_with("#[") {
+                    attribute_depth = bracket_delta(code);
+                    continue;
+                }
+                if !code.starts_with("//") && !code.is_empty() {
+                    cfg_test = false;
+                }
+            }
+            if is_cfg_test(code) {
+                cfg_test = true;
+                continue;
+            }
+            if !is_spawn_call(code) {
+                continue;
+            }
+            sites.push((i + 1, lines[i].trim_start().to_string()));
+        }
+        sites
+    }
+
+    /// Spawned tasks that never use the store, by file and the exact source
+    /// line that spawns them, with why each is safe. Naming each site, not a
+    /// per-file count, means one unnamed spawn cannot replace another.
+    const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
+        (
+            "src/community.rs",
+            "tokio::task::spawn_blocking(move || detect_communities_with_resolution(&edges, resolution))",
+            "Leiden detection over an in-memory edge list",
+        ),
         (
             "src/daemon.rs",
-            2,
-            "the judgment provider probe, and the turn watch itself",
+            "tokio::spawn({",
+            "the judgment provider health probe: it logs a result",
         ),
-        ("src/guard/sandbox.rs", 2, "pipes of a sandbox run"),
-        ("src/parser/ingest.rs", 1, "parser threads"),
-        ("src/procmem.rs", 2, "memory sampler"),
-        ("src/rdf/sparql.rs", 4, "query timers"),
-        ("src/semantic_eval/competency.rs", 1, "query timer"),
+        (
+            "src/daemon.rs",
+            "turn_watch.spawn(store.watch_held_turn());",
+            "the turn watch: it reads the holder slot and takes no turn",
+        ),
+        (
+            "src/embed.rs",
+            "let mut embeddings = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {",
+            "fastembed inference on the blocking pool",
+        ),
+        (
+            "src/embed.rs",
+            "let embeddings = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {",
+            "fastembed inference on the blocking pool",
+        ),
+        (
+            "src/ingest_jobs.rs",
+            "tokio::task::spawn_blocking(move || {",
+            "canonicalizing a directory path",
+        ),
+        (
+            "src/procmem.rs",
+            "Some(every) => tokio::spawn(run_sampler(log_path(), every, stop)),",
+            "the memory sampler task",
+        ),
+        (
+            "src/procmem.rs",
+            "None => tokio::spawn(async {}),",
+            "the memory sampler task when sampling is off",
+        ),
+        (
+            "src/procmem.rs",
+            "match tokio::task::spawn_blocking(move || {",
+            "sampling and appending memory statistics",
+        ),
+        (
+            "src/server.rs",
+            "let train_res = tokio::task::spawn_blocking(move || {",
+            "KGE training reads the graph export and writes model files",
+        ),
         (
             "src/synaptic_mesh/cli.rs",
-            2,
-            "mesh node start and its inbound frames",
+            "mesh_runtime().spawn(async move {",
+            "a blocking bridge onto the mesh runtime",
+        ),
+        (
+            "src/synaptic_mesh/cli.rs",
+            "tokio::spawn(async move {",
+            "the mesh reactor loop",
         ),
         (
             "src/synaptic_mesh/mesh_service.rs",
-            1,
-            "a remote daemon's reply",
+            "s.spawn(|| {",
+            "a scoped thread joining one federated mesh request",
         ),
-        ("src/synaptic_mesh/nats.rs", 1, "a mesh connection"),
-        ("src/synaptic_mesh/p2p.rs", 2, "mesh connections"),
+        (
+            "src/synaptic_mesh/nats.rs",
+            "tokio::spawn(async move {",
+            "serving one mesh peer connection",
+        ),
+        (
+            "src/synaptic_mesh/p2p.rs",
+            "tokio::spawn(async move {",
+            "accepting mesh connections",
+        ),
+        (
+            "src/synaptic_mesh/p2p.rs",
+            "tokio::spawn(async move {",
+            "handling one inbound mesh stream",
+        ),
         (
             "src/synaptic_mesh/storage.rs",
-            3,
-            "output and exit of a git process",
+            "let stdout_reader = match std::thread::Builder::new().spawn(move || {",
+            "draining a git child's stdout pipe",
         ),
-        ("src/task/mod.rs", 1, "embedding a note"),
+        (
+            "src/synaptic_mesh/storage.rs",
+            "let stderr_reader = match std::thread::Builder::new().spawn(move || {",
+            "draining a git child's stderr pipe",
+        ),
+        (
+            "src/synaptic_mesh/storage.rs",
+            "let _ = std::thread::Builder::new().spawn(move || {",
+            "reaping a git child",
+        ),
+        (
+            "src/judgment/laya_onnx.rs",
+            "tokio::task::spawn_blocking(move || {",
+            "fetching a model artifact",
+        ),
+        (
+            "src/judgment/laya_onnx.rs",
+            "let judgments = tokio::task::spawn_blocking(move || {",
+            "ONNX inference",
+        ),
+        (
+            "src/judgment/laya_onnx.rs",
+            "match tokio::task::spawn_blocking(move || {",
+            "probing a model artifact",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "let timer_handle = tokio::spawn({",
+            "a query deadline timer",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "let timer_handle = tokio::spawn({",
+            "a query deadline timer",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "let timer_handle = tokio::spawn({",
+            "a query deadline timer",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "let timer_handle = tokio::spawn({",
+            "a query deadline timer",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "tokio::task::spawn_blocking(move || -> Result<(String, usize, bool, bool), String> {",
+            "SPARQL evaluation over an in-memory dataset",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "tokio::task::spawn_blocking(move || -> Result<(String, usize, bool, bool), String> {",
+            "SPARQL evaluation over an in-memory dataset",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "let eval_join = tokio::task::spawn_blocking(move || -> Result<bool, String> {",
+            "SPARQL evaluation over an in-memory dataset",
+        ),
+        (
+            "src/rdf/sparql.rs",
+            "let eval_join = tokio::task::spawn_blocking(move || -> Result<bool, String> {",
+            "SPARQL evaluation over an in-memory dataset",
+        ),
+        (
+            "src/guard/sandbox.rs",
+            "let _ = tokio::task::spawn_blocking(move || {",
+            "parking leftover sandbox containers once per process",
+        ),
+        (
+            "src/guard/sandbox.rs",
+            "let result = match tokio::task::spawn_blocking(move || {",
+            "removing one sandbox container",
+        ),
+        (
+            "src/guard/sandbox.rs",
+            "let mut stdout_task = tokio::spawn(read_pipe(child.stdout.take()));",
+            "reading a sandbox child's stdout pipe",
+        ),
+        (
+            "src/guard/sandbox.rs",
+            "let mut stderr_task = tokio::spawn(read_pipe(child.stderr.take()));",
+            "reading a sandbox child's stderr pipe",
+        ),
+        (
+            "src/task/mod.rs",
+            "let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });",
+            "embedding a note",
+        ),
+        (
+            "src/task/mod.rs",
+            "match tokio::time::timeout(budget, tokio::task::spawn_blocking(work)).await {",
+            "the bounded blocking helper: its callers pass compute closures",
+        ),
+        (
+            "src/task/mod.rs",
+            "if let Err(err) = tokio::task::spawn_blocking(move || {",
+            "persisting the session file",
+        ),
+        (
+            "src/task/mod.rs",
+            "let named = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Named>> {",
+            "reading the session file",
+        ),
+        (
+            "src/task/mod.rs",
+            "match tokio::task::spawn_blocking(move || -> std::io::Result<()> {",
+            "writing the session file",
+        ),
+        (
+            "src/store/ladybug.rs",
+            "match tokio::task::spawn_blocking(move || {",
+            "acquiring the cross-process cap lock",
+        ),
+        (
+            "src/store/ladybug.rs",
+            "tokio::task::spawn_blocking(move || {",
+            "an engine call under a turn the async caller already holds and names",
+        ),
+        (
+            "src/store/ladybug.rs",
+            "tokio::task::spawn_blocking(move || {",
+            "an engine call under a turn the async caller already holds and names",
+        ),
+        (
+            "src/semantic_eval/competency.rs",
+            "let timer = tokio::spawn({",
+            "a query deadline timer",
+        ),
+        (
+            "src/semantic_eval/competency.rs",
+            "let eval_join = tokio::task::spawn_blocking(move || -> Result<ActualOutcome> {",
+            "competency evaluation over an in-memory dataset",
+        ),
+        (
+            "src/parser/ingest.rs",
+            "scope.spawn(move || {",
+            "a scoped parser thread",
+        ),
+        (
+            "src/parser/ingest.rs",
+            "let producer = tokio::task::spawn_blocking(move || {",
+            "the blocking producer walks and parses files",
+        ),
     ];
 
     /// Every spawn in production code names its store caller, or is listed
@@ -57577,26 +68787,15 @@ mod turn_holder_tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
         rust_files(&root.join("src"), &mut files);
-        let mut found = std::collections::BTreeMap::<String, Vec<usize>>::new();
+        let mut found = std::collections::BTreeMap::<String, Vec<(usize, String)>>::new();
         for file in files {
             let text = std::fs::read_to_string(&file).expect("read a source file");
-            let lines: Vec<&str> = text.lines().collect();
-            let mut in_tests = false;
-            for (i, line) in lines.iter().enumerate() {
-                // Inline modules hold tests or code without the store. rustfmt
-                // opens and closes a top-level one in column 0.
-                in_tests = (in_tests && *line != "}")
-                    || (!line.starts_with(' ') && line.contains("mod ") && line.ends_with('{'));
-                let code = line.trim_start();
-                let spawns = code.contains("tokio::spawn(")
-                    || code.contains("task::spawn(")
-                    || (code.contains(".spawn(") && !code.contains(".spawn()"));
-                if in_tests || code.starts_with("//") || !spawns {
-                    continue;
-                }
+            let masked = mask_source(&text);
+            for (line_no, code) in spawn_sites(&text) {
+                let i = line_no - 1;
                 // rustfmt breaks after the parenthesis when the call is long.
                 let next = if code.ends_with('(') { i + 2 } else { i + 1 };
-                let named = lines[i..lines.len().min(next)].iter().any(|l| {
+                let named = masked[i..masked.len().min(next)].iter().any(|l| {
                     ["as_current_caller(", "in_background("]
                         .iter()
                         .any(|f| l.contains(f))
@@ -57604,19 +68803,165 @@ mod turn_holder_tests {
                 if !named {
                     let rel = file.strip_prefix(root).expect("under the root");
                     let rel = rel.to_string_lossy().replace('\\', "/");
-                    found.entry(rel).or_default().push(i + 1);
+                    found.entry(rel).or_default().push((line_no, code));
                 }
             }
         }
-        let counted: Vec<(&str, usize)> =
-            found.iter().map(|(f, l)| (f.as_str(), l.len())).collect();
-        let listed: Vec<(&str, usize)> = SPAWNS_WITHOUT_STORE
+        let listed: Vec<(&str, &str)> = SPAWNS_WITHOUT_STORE
             .iter()
-            .map(|(file, count, _)| (*file, *count))
+            .map(|(file, site, _)| (*file, *site))
             .collect();
+        let (unlisted, stale) = unlisted_spawns(&found, &listed);
+        assert!(
+            unlisted.is_empty() && stale.is_empty(),
+            "wrap store work in as_current_caller or in_background, or list it \
+             in SPAWNS_WITHOUT_STORE.\nUnlisted spawns: {unlisted:#?}\n\
+             Listed but no longer present: {stale:#?}"
+        );
+    }
+
+    /// Pairs each found spawn with an allowlist entry of the same file and
+    /// source line, consuming each entry once. Returns the spawns nothing
+    /// listed, and the entries no spawn used.
+    fn unlisted_spawns(
+        found: &std::collections::BTreeMap<String, Vec<(usize, String)>>,
+        listed: &[(&str, &str)],
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        let mut listed: Vec<(&str, &str)> = listed.to_vec();
+        let mut unlisted = Vec::new();
+        for (file, sites) in found {
+            for (line, site) in sites {
+                match listed.iter().position(|(listed_file, listed_site)| {
+                    listed_file == file && listed_site == site
+                }) {
+                    Some(at) => {
+                        listed.remove(at);
+                    }
+                    None => unlisted.push(format!("{file}:{line}: {site}")),
+                }
+            }
+        }
+        let stale = listed
+            .into_iter()
+            .map(|(file, site)| (file.to_string(), site.to_string()))
+            .collect();
+        (unlisted, stale)
+    }
+
+    /// Issue #815: a per-file count let one unnamed spawn stand in for
+    /// another, so each site is matched by its source line.
+    #[test]
+    fn one_unnamed_spawn_cannot_stand_in_for_another() {
+        let mut found = std::collections::BTreeMap::new();
+        found.insert(
+            "src/task/mod.rs".to_string(),
+            vec![(
+                356,
+                "let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });"
+                    .to_string(),
+            )],
+        );
+        let listed = [(
+            "src/task/mod.rs",
+            "tokio::spawn(async move { persist(&root).await });",
+        )];
+        let (unlisted, stale) = unlisted_spawns(&found, &listed);
+        assert_eq!(unlisted.len(), 1, "the new spawn is not the listed one");
+        assert_eq!(stale.len(), 1, "the listed spawn is gone");
+    }
+
+    /// The unlisted spawns of one synthetic source, with nothing allowlisted.
+    fn unlisted_in(text: &str) -> Vec<String> {
+        let mut found = std::collections::BTreeMap::new();
+        found.insert("src/example.rs".to_string(), spawn_sites(text));
+        unlisted_spawns(&found, &[]).0
+    }
+
+    /// Issue #815: blocking-pool and plain thread spawns were invisible, so a
+    /// store-using one could go unnamed.
+    #[test]
+    fn the_spawn_scan_sees_blocking_and_thread_spawns() {
         assert_eq!(
-            counted, listed,
-            "wrap store work in as_current_caller or in_background, or list it: {found:?}"
+            unlisted_in(
+                "fn f(store: &Store) {\n    tokio::task::spawn_blocking(move || store.read());\n}"
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            unlisted_in("fn f(store: &Store) {\n    std::thread::spawn(move || store.read());\n}")
+                .len(),
+            1
+        );
+        assert!(is_spawn_call(
+            "tokio::task::spawn_blocking(move || store.read());"
+        ));
+        assert!(is_spawn_call(
+            "std::thread::spawn(move || store.read_for_test());"
+        ));
+        assert!(is_spawn_call("let task = tokio::spawn(work());"));
+        assert!(is_spawn_call(
+            "let task = handles.spawn(async move { work().await });"
+        ));
+        // A process spawn is not a task.
+        assert!(!is_spawn_call("let child = Command::new(\"git\").spawn();"));
+        assert!(!is_spawn_call("let child = cmd.spawn().expect(\"runs\");"));
+        assert!(!is_spawn_call("respawning the scanner"));
+        // A function named spawn is a definition, not a call site.
+        assert!(!is_spawn_call("pub fn spawn(worker: Worker) -> Handle {"));
+    }
+
+    /// Issue #815: a production module at column 0 is not test code; only a
+    /// `cfg` that holds under test makes a module test-only.
+    #[test]
+    fn the_spawn_scan_reads_production_modules_and_skips_test_ones() {
+        let text = "\
+pub mod community_inner {
+    pub async fn detect() {
+        tokio::task::spawn_blocking(move || detect_communities());
+    }
+}
+
+#[cfg(test)]
+// A multi-line attribute between the cfg and its module.
+#[allow(clippy::await_holding_lock)]
+mod tests {
+    #[test]
+    fn detects() {
+        tokio::spawn(async { });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    fn helper() {
+        std::thread::spawn(|| { });
+    }
+}
+
+fn production_again() {
+    tokio::spawn(async { });
+}
+";
+        let sites = spawn_sites(text);
+        assert_eq!(
+            sites,
+            vec![
+                (
+                    3,
+                    "tokio::task::spawn_blocking(move || detect_communities());".to_string()
+                ),
+                (25, "tokio::spawn(async { });".to_string()),
+            ],
+            "{sites:#?}"
+        );
+        // Both are unlisted with nothing allowlisted: the spawn inside the
+        // production module counts, the ones in test modules do not.
+        let unlisted = unlisted_in(text);
+        assert_eq!(unlisted.len(), 2, "{unlisted:#?}");
+        assert!(
+            unlisted[0].starts_with("src/example.rs:3: "),
+            "{unlisted:#?}"
         );
     }
 
@@ -62036,17 +73381,6 @@ impl LadybugStore {
         // else. Checked before any read, identity gate or write turn.
         reject_embedded_namespace(namespace, "a kinetic action batch")
             .map_err(|e| ActionError::Storage(e.to_string()))?;
-        // Store-boundary vault provenance, as in `upsert`: a staged write
-        // may not mint vault stamps unless it comes from the trusted vault
-        // importer or updates a row that is already vault-owned.
-        for write in &mut batch.writes {
-            if metadata_claims_vault_provenance(&write.payload.metadata)
-                && write.payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
-                && !existing_row_is_vault(self, namespace, &write.id).await
-            {
-                strip_vault_provenance(&mut write.payload.metadata);
-            }
-        }
         // Validate ownership/syntax here and retain BOTH spellings: the one the
         // caller used and the exact one this namespace canonicalizes to. The
         // transaction resolves which spelling names a live row; rewriting the
@@ -62108,6 +73442,16 @@ impl LadybugStore {
                     });
                 }
                 ExpectedHead::RowFingerprint { row_id, .. } => {
+                    crate::domain::validate_id_for_read(row_id)
+                        .map_err(|e| ActionError::Storage(e.to_string()))?;
+                    id_pairs.push(ActionIdPair {
+                        raw: row_id.clone(),
+                        canonical: crate::domain::canonicalize_id_for_namespace(row_id, namespace)
+                            .map_err(|e| ActionError::Storage(e.to_string()))?,
+                        is_write: false,
+                    });
+                }
+                ExpectedHead::RowPresent { row_id } => {
                     crate::domain::validate_id_for_read(row_id)
                         .map_err(|e| ActionError::Storage(e.to_string()))?;
                     id_pairs.push(ActionIdPair {
@@ -62245,15 +73589,16 @@ impl LadybugStore {
         let fail_after = self.action_batch_fail_limit();
         let ns_for_tx = ns.clone();
         let expected_heads = batch.expected_heads;
-        let writes = batch.writes;
+        let writes_for_tx = batch.writes;
         let edge_deltas = batch.edge_deltas;
-        let incoming_bytes = estimate_action_write_bytes(&writes, &edge_deltas, &ns);
+        let incoming_bytes = estimate_action_write_bytes(&writes_for_tx, &edge_deltas, &ns);
 
         let tx_outcome = self
             .write_with_deadline_within_cap(
                 "committing a kinetic action batch",
                 Some(incoming_bytes),
                 move |conn| {
+                let mut writes = writes_for_tx.clone();
                 // `CALL table_info` is a catalog read that ends an explicit
                 // transaction, so the probe and any DDL happen before BEGIN.
                 let catalog_tables = if post_managed {
@@ -62275,6 +73620,16 @@ impl LadybugStore {
 
                 let inner: std::result::Result<Vec<String>, ActionError> = (|| {
                     let safe_ns = escape_ladybug_string(&ns_for_tx);
+
+                    // F0547/F0548/F0553/P1: no kinetic action batch is a trusted
+                    // vault importer path. Every write strips vault provenance and
+                    // the capability marker unconditionally so action metadata
+                    // templates (or any other staged write) cannot mint
+                    // vault_source/exact_edge_targets or carry the marker into
+                    // provenance-dependent resolution and AC4 classification.
+                    for write in &mut writes {
+                        strip_vault_provenance(&mut write.payload.metadata);
+                    }
 
                     let owner_of = |conn: &Connection,
                                     candidate: &str|
@@ -62373,6 +73728,7 @@ impl LadybugStore {
                         match head {
                             ExpectedHead::ActiveRow { row_id, .. }
                             | ExpectedHead::AbsentOrInactive { row_id }
+                            | ExpectedHead::RowPresent { row_id }
                             | ExpectedHead::RowFingerprint { row_id, .. } => {
                                 if let Some(effective) = resolved.get(row_id) {
                                     *row_id = effective.clone();
@@ -62611,6 +73967,27 @@ impl LadybugStore {
                                             superseded_by: row_id.clone(),
                                         });
                                     }
+                                }
+                            }
+                            ExpectedHead::RowPresent { row_id } => {
+                                let safe_id = escape_ladybug_string(row_id);
+                                let q = format!(
+                                    "MATCH (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}'}}) RETURN m.id LIMIT 1"
+                                );
+                                let mut res = conn
+                                    .query(&q)
+                                    .map_err(|e| ActionError::Storage(e.to_string()))?;
+                                let present = res
+                                    .next()
+                                    .map(|r| r.row_result())
+                                    .transpose()
+                                    .map_err(|e| ActionError::Storage(e.to_string()))?
+                                    .is_some();
+                                if !present {
+                                    return Err(ActionError::ConflictWithNewerVersion {
+                                        receipt_id: row_id.clone(),
+                                        superseded_by: "missing".to_string(),
+                                    });
                                 }
                             }
                             ExpectedHead::RowFingerprint { row_id, expected_fingerprint } => {
@@ -63373,6 +74750,24 @@ mod store_migration {
             })
             .await
             .expect("edge count query")
+    }
+
+    async fn alias_count(store: &LadybugStore) -> i64 {
+        store
+            .with_conn(|conn| {
+                let mut rows = conn.query("MATCH (a:LegacyIdAlias) RETURN count(a)")?;
+                Ok(rows
+                    .next()
+                    .map(|row| row.row_result())
+                    .transpose()?
+                    .and_then(|row| match row.first() {
+                        Some(lbug::Value::Int64(n)) => Some(*n),
+                        _ => None,
+                    })
+                    .unwrap_or(-1))
+            })
+            .await
+            .expect("alias count query")
     }
 
     async fn alias_target(store: &LadybugStore, canonical_id: &str) -> Option<String> {
@@ -68692,6 +80087,107 @@ mod store_migration {
         );
     }
 
+    /// F0583 owner decision: one-turn migration is accepted, so the writer
+    /// turn is held through BOTH heavy legs (NULL-namespace recovery and alias
+    /// refresh). Seed many rows so both legs do real work, assert the single
+    /// migration turn and both legs' effects, and record the measured hold of
+    /// that writer turn.
+    #[tokio::test]
+    async fn one_turn_migration_holds_writer_turn_for_both_heavy_legs() {
+        const ROWS: usize = 250;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let statements: Vec<String> = (0..ROWS)
+            .map(|index| {
+                insert_row(
+                    &format!("legacy/file-{index:03}.rs"),
+                    None,
+                    r#"{"namespace":"alpha"}"#,
+                )
+            })
+            .collect();
+        let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &refs);
+        let store = open(&db);
+
+        let started = std::time::Instant::now();
+        store
+            .load_legacy_aliases()
+            .await
+            .expect("both migration legs run in one writer turn");
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            store
+                .migration_write_deadline_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "recovery and alias refresh share one migration writer turn"
+        );
+        assert!(
+            store
+                .legacy_aliases_loaded
+                .load(std::sync::atomic::Ordering::Acquire),
+            "alias map is published after the combined migration turn"
+        );
+
+        // Both heavy legs took effect: every row recovered its namespace and
+        // every bare row gained a qualified alias.
+        assert_eq!(
+            count_memory(&store, "m.namespace = 'alpha'").await,
+            ROWS as i64,
+            "namespace recovery leg must recover every seeded legacy row"
+        );
+        assert_eq!(
+            alias_count(&store).await,
+            ROWS as i64,
+            "alias refresh leg must record an alias for every recovered row"
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::legacy/file-000.rs")
+                .await
+                .as_deref(),
+            Some("legacy/file-000.rs")
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::legacy/file-249.rs")
+                .await
+                .as_deref(),
+            Some("legacy/file-249.rs")
+        );
+
+        // Measure the actual writer-turn hold recorded when the single
+        // migration turn released.
+        let holds = store
+            .turn_holder
+            .released_holds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let migration_holds: Vec<std::time::Duration> = holds
+            .iter()
+            .filter(|(what, _)| what == "migrate_legacy_aliases_and_namespaces")
+            .map(|(_, held)| *held)
+            .collect();
+        assert_eq!(
+            migration_holds.len(),
+            1,
+            "the one-turn migration must hold the writer turn exactly once: {holds:?}"
+        );
+        let held = migration_holds[0];
+        assert!(
+            held > std::time::Duration::ZERO,
+            "the measured writer-turn hold must be positive; elapsed={elapsed:?}"
+        );
+        assert!(
+            held <= elapsed,
+            "the turn hold cannot exceed the whole migration call: held={held:?}, elapsed={elapsed:?}"
+        );
+        eprintln!(
+            "F0583 measured one-turn migration writer hold: {held:?} for {ROWS} heavy rows (whole call {elapsed:?})"
+        );
+    }
+
     /// Finding 2 (#590): a writer queued behind a held turn must report busy
     /// within the short queue-wait bound, not the full migration budget.
     #[tokio::test]
@@ -68733,6 +80229,59 @@ mod store_migration {
             .write_with_deadline_migration("after release", |_conn| Ok(()))
             .await
             .expect("migration write should succeed after holder releases");
+    }
+
+    /// F0568 owner decision: the short queue-wait bound is global for every
+    /// admitted write, independent of that write's execution budget. A
+    /// long-budget ordinary write queued behind a held turn reports store-busy
+    /// at the queue-wait bound, not after its 30 s execution budget.
+    #[tokio::test]
+    async fn long_budget_admitted_write_queue_wait_uses_the_global_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("busy.lbug");
+        let store = open(&db);
+        store.init("ns").await.expect("init store");
+
+        let held = store.write_lock.clone().lock_owned().await;
+        let start = std::time::Instant::now();
+        let err = store
+            .write_with_deadline_admitted(
+                "long-budget held write",
+                None,
+                false,
+                std::time::Duration::from_secs(30),
+                std::panic::Location::caller(),
+                |_conn| Ok(()),
+            )
+            .await
+            .expect_err("queued long-budget write must report busy while turn is held");
+        let elapsed = start.elapsed();
+
+        assert!(
+            is_store_busy(&err),
+            "expected store-busy error, got: {err:#}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(200),
+            "the writer must really wait for the held turn; elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "queue wait must stay near the global 250ms bound, not the 30s execution budget; elapsed={elapsed:?}"
+        );
+
+        drop(held);
+        store
+            .write_with_deadline_admitted(
+                "after release",
+                None,
+                false,
+                std::time::Duration::from_secs(30),
+                std::panic::Location::caller(),
+                |_conn| Ok(()),
+            )
+            .await
+            .expect("long-budget write should succeed after holder releases");
     }
 
     /// Finding 2 (#741 P2): queue wait must not consume the execution budget.
@@ -69195,6 +80744,7 @@ mod store_migration {
         vault_payload.metadata = json!({
             "exact_edge_targets": true,
             "vault_source": true,
+            "_ns_trusted_vault_import": true,
             "related_to": ["orphan", "alpha::live-target"],
         });
         // Vault-owned seed: only the trusted importer keeps its stamps

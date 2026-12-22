@@ -111,6 +111,9 @@ pub async fn archive_memory(
             return ArchiveOutcome::Invalid("ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the namespace the memory lives in.".to_string())
         }
     };
+    let principal = crate::server::resolve_request_principal(
+        arguments.get("principal").and_then(|v| v.as_str()),
+    );
     // Both addresses are checked before resolve_namespace consults the
     // catalog; a malformed caller id must never reach a store read.
     if let Err(e) = crate::domain::validate_namespace(namespace_arg) {
@@ -149,6 +152,14 @@ pub async fn archive_memory(
                 return ArchiveOutcome::Failed(format!("Failed to read memory {}: {}", id, e))
             }
         };
+    // A row that carries an access list is writable only by a principal the
+    // list admits. A refusal is indistinguishable from a missing row, and it
+    // happens before any mutation so the stored row cannot change.
+    if crate::rebac::has_access_list(&payload.metadata)
+        && !crate::rebac::can_write_memory(&principal, &payload.user_id, &payload.metadata)
+    {
+        return ArchiveOutcome::NotFound { namespace, id };
+    }
     // A legacy scalar/string metadata cannot carry the tombstone without
     // discarding whatever it did hold, so it is refused rather than clobbered.
     if !payload.metadata.is_object() {
@@ -557,6 +568,78 @@ mod tests {
             .expect("the canonical row is still readable");
         assert!(is_archived(&canonical));
         assert!(store.get("probe", "Probe::row-2").await.unwrap().is_none());
+    }
+
+    /// A row that carries an access list is writable only by a principal the
+    /// list admits. A viewer may read it but not archive it: the refusal is
+    /// the missing-row sentence and the row stays live. An editor entry is
+    /// admitted, and a row without an access list keeps today's behavior.
+    #[tokio::test]
+    async fn archiving_gates_on_write_permission_only_when_an_access_list_exists() {
+        use crate::traits::VectorStore;
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        let mut restricted = payload_fixture();
+        restricted.user_id = "owner-user".to_string();
+        restricted.metadata = json!({
+            "visible_to": ["viewer-user", { "principal": "editor-user", "role": "editor" }]
+        });
+        store
+            .upsert("probe", "row-1", vec![0.1, 0.2, 0.3, 0.4], restricted)
+            .await
+            .unwrap();
+        let bus = || Arc::new(ThalamicBus::new(8));
+
+        let outcome = crate::server::with_authenticated_principal(
+            "viewer-user",
+            archive_memory(
+                json!({ "namespace": "probe", "id": "row-1" }),
+                store.clone(),
+                bus(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            outcome.to_string(),
+            "No memory with id row-1 in namespace probe.",
+            "a viewer gets the missing-row answer, not a hint that the row exists"
+        );
+        let (_, kept) = store.get("probe", "row-1").await.unwrap().unwrap();
+        assert!(
+            !is_archived(&kept),
+            "a refused archive must not tombstone the row"
+        );
+
+        let outcome = crate::server::with_authenticated_principal(
+            "editor-user",
+            archive_memory(
+                json!({ "namespace": "probe", "id": "row-1" }),
+                store.clone(),
+                bus(),
+            ),
+        )
+        .await;
+        assert!(outcome.is_archived(), "{outcome:?}");
+
+        // No access list: any principal archives exactly as before.
+        store
+            .upsert(
+                "probe",
+                "row-2",
+                vec![0.1, 0.2, 0.3, 0.4],
+                payload_fixture(),
+            )
+            .await
+            .unwrap();
+        let outcome = crate::server::with_authenticated_principal(
+            "stranger",
+            archive_memory(
+                json!({ "namespace": "probe", "id": "row-2" }),
+                store.clone(),
+                bus(),
+            ),
+        )
+        .await;
+        assert!(outcome.is_archived(), "{outcome:?}");
     }
 
     fn payload_fixture() -> MemoryPayload {

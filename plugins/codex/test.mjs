@@ -800,6 +800,93 @@ test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes',
   }
 })
 
+test('a Stop with a pending rule advances the turn but preserves the sent marks (F0512)', () => {
+  const root = canonicalTempDir('ns-codex-ws-stop-')
+  try {
+    writeCodexWorkingSetParent(root)
+    const path = join(root, '.NeuroStrata', 'active_session.json')
+    const read = () => JSON.parse(readFileSync(path, 'utf8')).working_set
+    const touch = (id, file) =>
+      runCodexReply(
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: 'ses-codex-gc',
+          tool_name: 'Read',
+          tool_use_id: id,
+          tool_input: { file_path: file },
+          tool_response: 'ok',
+          cwd: root
+        },
+        root
+      ).reply
+    const start = runCodexReply(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-codex-gc',
+        cwd: root
+      },
+      root
+    ).reply
+    assert.match(
+      start.hookSpecificOutput.additionalContext,
+      /claim before editing/
+    )
+    touch('t1', 'src/a.ts')
+    const before = read()
+    // A rule lands after the frame was rendered: the Stop frame is stale.
+    const parent = JSON.parse(readFileSync(path, 'utf8'))
+    parent.golden_rules = ['pending stop rule']
+    writeFileSync(path, JSON.stringify(parent))
+    assert.deepEqual(
+      runCodexReply(
+        {
+          hook_event_name: 'Stop',
+          session_id: 'ses-codex-gc',
+          turn_id: 'turn-stop-1',
+          cwd: root
+        },
+        root
+      ).reply,
+      { continue: true }
+    )
+    const stopped = read()
+    // The turn advanced (the boundary ran), but nothing was delivered: the
+    // marks and the byte count must be the ones the next call will compare.
+    assert.ok(stopped.turn_seq > before.turn_seq)
+    assert.equal(stopped.frame_fingerprint, before.frame_fingerprint)
+    assert.equal(
+      stopped.last_injected_fingerprint,
+      before.last_injected_fingerprint
+    )
+    assert.equal(
+      stopped.golden_injected_fingerprint,
+      before.golden_injected_fingerprint
+    )
+    assert.equal(stopped.used_frame_bytes, before.used_frame_bytes)
+    const next = touch('t2', 'src/b.ts')
+    assert.match(
+      next.hookSpecificOutput.additionalContext,
+      /pending stop rule/,
+      'the pending rule is still owed after Stop'
+    )
+    const delivered = read()
+    assert.notEqual(
+      delivered.golden_injected_fingerprint,
+      before.golden_injected_fingerprint
+    )
+    // The delivered rules are marked: a quiet tool call adds no second copy.
+    const quiet = touch('t3', 'src/c.ts')
+    assert.ok(
+      !(quiet.hookSpecificOutput.additionalContext ?? '').includes(
+        'pending stop rule'
+      )
+    )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('UserPromptSubmit preserves typed edges in the working set', () => {
   const root = canonicalTempDir('ns-codex-ws-edges-')
   try {

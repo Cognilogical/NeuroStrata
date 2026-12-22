@@ -127,69 +127,75 @@ pub fn resolve_principal(
 
 /// §5.6 / metadata helper — extract visible_to array as Vec<String>.
 pub fn extract_visible_to(metadata: &Value) -> Vec<String> {
-    metadata
-        .get("visible_to")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            let parsed: Vec<String> = arr
-                .iter()
-                .filter_map(|v| {
-                    if let Some(s) = v.as_str() {
-                        Some(s.to_string())
-                    } else {
-                        v.get("principal")
-                            .and_then(|p| p.as_str())
-                            .map(|p| p.to_string())
-                    }
-                })
-                .collect();
-            // A non-empty array that parsed to nothing is malformed data, not
-            // an unrestricted ACL: the empty Vec means public viewer access in
-            // allowed_with_roles, so fail closed instead.
-            if !arr.is_empty() && parsed.is_empty() {
-                tracing::warn!("malformed non-empty visible_to ACL; failing closed");
-                return vec!["__invalid_acl__".to_string()];
+    let Some(v) = metadata.get("visible_to") else {
+        return Vec::new(); // absent => unrestricted
+    };
+    let Some(arr) = v.as_array() else {
+        // Present but malformed type (string/object/null/number/bool): fail
+        // closed so a mis-shaped ACL never grants access. ns-748.
+        tracing::warn!("malformed visible_to (not an array); failing closed");
+        return vec!["__invalid_acl__".to_string()];
+    };
+    let parsed: Vec<String> = arr
+        .iter()
+        .filter_map(|v| {
+            if let Some(s) = v.as_str() {
+                Some(s.to_string())
+            } else {
+                v.get("principal")
+                    .and_then(|p| p.as_str())
+                    .map(|p| p.to_string())
             }
-            parsed
         })
-        .unwrap_or_default()
+        .collect();
+    // A non-empty array that parsed to nothing is malformed data, not
+    // an unrestricted ACL: the empty Vec means public viewer access in
+    // allowed_with_roles, so fail closed instead.
+    if !arr.is_empty() && parsed.is_empty() {
+        tracing::warn!("malformed non-empty visible_to ACL; failing closed");
+        return vec!["__invalid_acl__".to_string()];
+    }
+    parsed
 }
 
 /// §5.6 — extract visible_to as (principal, role) pairs. Plain string entries
 /// default to role "viewer"; {principal, role} objects carry their role
 /// (unknown/missing roles coerce to "viewer").
 pub fn extract_acl_with_roles(metadata: &Value) -> Vec<(String, String)> {
-    metadata
-        .get("visible_to")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            let parsed: Vec<(String, String)> = arr
-                .iter()
-                .filter_map(|v| {
-                    if let Some(s) = v.as_str() {
-                        Some((s.to_string(), "viewer".to_string()))
-                    } else if let Some(p) = v.get("principal").and_then(|p| p.as_str()) {
-                        let role = v
-                            .get("role")
-                            .and_then(|r| r.as_str())
-                            .filter(|r| matches!(*r, "viewer" | "editor" | "owner"))
-                            .unwrap_or("viewer");
-                        Some((p.to_string(), role.to_string()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            // Same fail-closed rule as extract_visible_to: every element of a
-            // non-empty array being malformed must not look like an
-            // unrestricted ACL.
-            if !arr.is_empty() && parsed.is_empty() {
-                tracing::warn!("malformed non-empty visible_to ACL; failing closed");
-                return vec![("__invalid_acl__".to_string(), "viewer".to_string())];
+    let Some(v) = metadata.get("visible_to") else {
+        return Vec::new(); // absent => unrestricted
+    };
+    let Some(arr) = v.as_array() else {
+        // Present but malformed type (string/object/null/number/bool): fail
+        // closed so a mis-shaped ACL never grants access. ns-748.
+        tracing::warn!("malformed visible_to (not an array); failing closed");
+        return vec![("__invalid_acl__".to_string(), "viewer".to_string())];
+    };
+    let parsed: Vec<(String, String)> = arr
+        .iter()
+        .filter_map(|v| {
+            if let Some(s) = v.as_str() {
+                Some((s.to_string(), "viewer".to_string()))
+            } else if let Some(p) = v.get("principal").and_then(|p| p.as_str()) {
+                let role = v
+                    .get("role")
+                    .and_then(|r| r.as_str())
+                    .filter(|r| matches!(*r, "viewer" | "editor" | "owner"))
+                    .unwrap_or("viewer");
+                Some((p.to_string(), role.to_string()))
+            } else {
+                None
             }
-            parsed
         })
-        .unwrap_or_default()
+        .collect();
+    // Same fail-closed rule as extract_visible_to: every element of a
+    // non-empty array being malformed must not look like an
+    // unrestricted ACL.
+    if !arr.is_empty() && parsed.is_empty() {
+        tracing::warn!("malformed non-empty visible_to ACL; failing closed");
+        return vec![("__invalid_acl__".to_string(), "viewer".to_string())];
+    }
+    parsed
 }
 
 /// Validate `metadata.visible_to` shape for SHACL (`src/rdf/shacl.rs`).
@@ -293,6 +299,14 @@ pub fn can_write_memory(principal: &str, user_id: &str, metadata: &Value) -> boo
         "editor",
         &extract_acl_with_roles(metadata),
     )
+}
+
+/// True when a row carries an access list: `metadata.visible_to` is present,
+/// even when JSON null. A malformed list (including null or a non-array)
+/// still counts -- callers that gate writes on this must fail closed rather
+/// than fall back to the no-access-list behavior.
+pub fn has_access_list(metadata: &Value) -> bool {
+    metadata.get("visible_to").is_some()
 }
 
 /// §5.4 / §5.6 — namespace write permission via ReBAC.
@@ -692,6 +706,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn has_access_list_is_presence_not_permissiveness() {
+        assert!(!has_access_list(&serde_json::json!({})));
+        assert!(has_access_list(&serde_json::json!({ "visible_to": null })));
+        assert!(has_access_list(&serde_json::json!({ "visible_to": [] })));
+        assert!(has_access_list(
+            &serde_json::json!({ "visible_to": "alice" })
+        ));
+    }
+
+    #[test]
     fn can_read_memory_restricted_stranger_denied() {
         let meta = serde_json::json!({"visible_to":["alice"],"user_id":"alice"});
         assert!(!can_read_memory("bob", "alice", &meta));
@@ -804,6 +828,37 @@ pub(crate) mod tests {
         let mixed = serde_json::json!({"user_id":"alice","visible_to":[42,"bob"]});
         assert!(can_read_memory("bob", "alice", &mixed));
         assert!(!can_read_memory("carol", "alice", &mixed));
+    }
+
+    // P1 (ns-748): a present but malformed visible_to (scalar/object/null) must
+    // fail closed, not collapse to an unrestricted ACL. Absent visible_to keeps
+    // the backward-compatible unrestricted read behavior.
+    #[test]
+    fn present_malformed_visible_to_scalar_fails_closed() {
+        let meta = serde_json::json!({"user_id":"alice","visible_to":"alice"});
+        assert_eq!(extract_visible_to(&meta), vec!["__invalid_acl__"]);
+        assert_eq!(
+            extract_acl_with_roles(&meta),
+            vec![("__invalid_acl__".to_string(), "viewer".to_string())]
+        );
+        assert!(!can_read_memory("bob", "alice", &meta));
+        // Owner/admin bypasses are independent of ACL parsing.
+        assert!(can_read_memory("alice", "alice", &meta));
+        assert!(can_read_memory("admin", "alice", &meta));
+    }
+
+    #[test]
+    fn present_malformed_visible_to_object_fails_closed() {
+        let meta = serde_json::json!({"user_id":"alice","visible_to":{"principal":"alice"}});
+        assert_eq!(extract_visible_to(&meta), vec!["__invalid_acl__"]);
+        assert!(!can_read_memory("bob", "alice", &meta));
+    }
+
+    #[test]
+    fn present_malformed_visible_to_null_fails_closed() {
+        let meta = serde_json::json!({"user_id":"alice","visible_to":null});
+        assert_eq!(extract_visible_to(&meta), vec!["__invalid_acl__"]);
+        assert!(!can_read_memory("bob", "alice", &meta));
     }
 
     // §5.4 / §5.6 namespace write gate must fail closed on blank credentials:

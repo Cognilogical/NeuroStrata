@@ -10,6 +10,9 @@ use serde::Serialize;
 pub struct TaskIntentSignal {
     pub marker: &'static str,
     pub excerpt: String,
+    /// Byte span of the matched excerpt in the scanned text.
+    pub start: usize,
+    pub end: usize,
 }
 
 /// Closed table of high-signal task phrases (lowercase). Order is the
@@ -104,9 +107,12 @@ pub fn detect_task_intents(text: &str) -> Vec<TaskIntentSignal> {
         }
 
         seen.insert(canonical);
+        let (excerpt, end) = excerpt_at(text, idx);
         out.push(TaskIntentSignal {
             marker: canonical,
-            excerpt: excerpt_at(text, idx),
+            excerpt,
+            start: idx,
+            end,
         });
     }
     // stable order = MARKERS order (already iterated in order)
@@ -114,14 +120,15 @@ pub fn detect_task_intents(text: &str) -> Vec<TaskIntentSignal> {
 }
 
 /// From the marker at `idx` to the end of its line, capped at 160 chars.
-fn excerpt_at(text: &str, idx: usize) -> String {
+fn excerpt_at(text: &str, idx: usize) -> (String, usize) {
     let rest = &text[idx..];
     let end = rest.find('\n').unwrap_or(rest.len()).min(160);
     let mut excerpt: String = safe_prefix(rest, end).trim_end().to_string();
     if excerpt.chars().count() > 160 {
         excerpt = excerpt.chars().take(160).collect();
     }
-    excerpt
+    let end = idx + excerpt.len();
+    (excerpt, end)
 }
 
 /// Phrases that record an owner's decision (lowercase). Order is the
@@ -188,6 +195,55 @@ pub fn names_an_owner(text: &str) -> bool {
     RULING_OWNER_MARKERS
         .iter()
         .any(|marker| contains_marker_phrase(&text, marker))
+}
+
+/// Whether the ruling clause (the clause carrying a ruling marker) attributes
+/// the ruling to an owner (F0443). Scans only marker-bearing clauses so an
+/// owner named elsewhere in the note does not attribute an unrelated ruling.
+pub fn names_an_owner_for_ruling(text: &str) -> bool {
+    let text = &plain_apostrophes(text);
+    for &marker in RULING_MARKERS {
+        let mut from = 0;
+        while let Some(rel) = find_ascii_ci(&text[from..], marker) {
+            let idx = from + rel;
+            from = idx + 1;
+            let end = idx + marker.len();
+            let mid_word = text[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+                || (marker.ends_with(|c: char| c.is_ascii_alphanumeric())
+                    && text[end..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphanumeric));
+            if mid_word {
+                continue;
+            }
+            if RULING_MARKERS_NEEDING_ACTION.contains(&marker)
+                && !starts_with_action_verb(&text[end..])
+            {
+                continue;
+            }
+            let clause_start = ruling_clause_start(text, idx);
+            let clause = text[clause_start..idx].to_lowercase();
+            let negated = clause.split_whitespace().any(|w| {
+                RULING_NEGATIONS
+                    .contains(&w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
+            });
+            if negated {
+                continue;
+            }
+            let clause_end = text[end..]
+                .find(['.', '!', '?', '\n'])
+                .map(|i| end + i + 1)
+                .unwrap_or(text.len());
+            if names_an_owner(&text[clause_start..clause_end]) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The verbs that make a [`RULING_MARKERS_NEEDING_ACTION`] marker a ruling.
@@ -270,13 +326,33 @@ fn ruling_clause_start(text: &str, idx: usize) -> usize {
 /// `text` with every apostrophe form written as ASCII `'`: text pasted from
 /// chat, GitHub or a word processor writes "haven't" with a typographic,
 /// modifier-letter or full-width apostrophe, and markers are ASCII.
+fn plain_apostrophe(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{02BC}' | '\u{FF07}' => '\'',
+        c => c,
+    }
+}
+
 fn plain_apostrophes(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\u{2018}' | '\u{2019}' | '\u{201B}' | '\u{02BC}' | '\u{FF07}' => '\'',
-            c => c,
-        })
-        .collect()
+    text.chars().map(plain_apostrophe).collect()
+}
+
+/// Normalized text plus, for each normalized byte offset at a char boundary,
+/// the matching byte offset in the original `text`. Normalization only
+/// replaces a multi-byte apostrophe with one ASCII byte, so the offsets shift
+/// and callers that slice the original note must translate through this map.
+fn plain_apostrophes_with_map(text: &str) -> (String, Vec<usize>) {
+    let mut normalized = String::with_capacity(text.len());
+    let mut map = Vec::with_capacity(text.len() + 1);
+    for (orig_off, c) in text.char_indices() {
+        let plain = plain_apostrophe(c);
+        for _ in 0..plain.len_utf8() {
+            map.push(orig_off);
+        }
+        normalized.push(plain);
+    }
+    map.push(text.len());
+    (normalized, map)
 }
 
 /// Detect a recorded decision in `text`: the same scan as
@@ -285,21 +361,22 @@ fn plain_apostrophes(text: &str) -> String {
 /// when no negation word stands before it in its clause; a negated mention
 /// does not hide a later one. Every apostrophe form reads as `'`.
 pub fn detect_ruling_signals(text: &str) -> Vec<TaskIntentSignal> {
-    let text = &plain_apostrophes(text);
+    let (plain, map) = plain_apostrophes_with_map(text);
+    let plain = plain.as_str();
     let mut out = Vec::new();
     for &marker in RULING_MARKERS {
         let mut from = 0;
-        while let Some(rel) = find_ascii_ci(&text[from..], marker) {
+        while let Some(rel) = find_ascii_ci(&plain[from..], marker) {
             let idx = from + rel;
             // Markers start with an ASCII byte, so idx + 1 is a char boundary.
             from = idx + 1;
             let end = idx + marker.len();
-            let mid_word = text[..idx]
+            let mid_word = plain[..idx]
                 .chars()
                 .next_back()
                 .is_some_and(char::is_alphanumeric)
                 || (marker.ends_with(|c: char| c.is_ascii_alphanumeric())
-                    && text[end..]
+                    && plain[end..]
                         .chars()
                         .next()
                         .is_some_and(char::is_alphanumeric));
@@ -307,11 +384,11 @@ pub fn detect_ruling_signals(text: &str) -> Vec<TaskIntentSignal> {
                 continue;
             }
             if RULING_MARKERS_NEEDING_ACTION.contains(&marker)
-                && !starts_with_action_verb(&text[end..])
+                && !starts_with_action_verb(&plain[end..])
             {
                 continue;
             }
-            let clause = text[ruling_clause_start(text, idx)..idx].to_lowercase();
+            let clause = plain[ruling_clause_start(plain, idx)..idx].to_lowercase();
             let negated = clause.split_whitespace().any(|w| {
                 RULING_NEGATIONS
                     .contains(&w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\''))
@@ -319,9 +396,14 @@ pub fn detect_ruling_signals(text: &str) -> Vec<TaskIntentSignal> {
             if negated {
                 continue;
             }
+            let (_, excerpt_end) = excerpt_at(plain, idx);
+            let orig_start = map[idx];
+            let orig_end = map[excerpt_end];
             out.push(TaskIntentSignal {
                 marker,
-                excerpt: excerpt_at(text, idx),
+                excerpt: text[orig_start..orig_end].to_string(),
+                start: orig_start,
+                end: orig_end,
             });
             break;
         }
@@ -396,6 +478,19 @@ mod tests {
         ] {
             assert!(names_an_owner(note), "{note:?} names the owner");
         }
+    }
+
+    /// F0443: owner attribution follows the ruling clause, not the whole note.
+    #[test]
+    fn names_an_owner_for_ruling_is_scoped_to_the_ruling_clause() {
+        assert!(
+            !names_an_owner_for_ruling("the owner mentioned it, but decided to rerun"),
+            "owner in a different clause must not attribute the ruling"
+        );
+        assert!(names_an_owner_for_ruling(
+            "owner: decided to skip the rerun"
+        ));
+        assert!(!names_an_owner_for_ruling("decided to rerun"));
     }
 
     #[test]
@@ -484,6 +579,23 @@ mod tests {
         let sigs = detect_ruling_signals("Won\u{2019}t fix: the race stays");
         assert_eq!(sigs.len(), 1);
         assert_eq!(sigs[0].marker, "won't fix");
+    }
+
+    #[test]
+    fn ruling_spans_map_to_original_text_across_curly_apostrophes() {
+        let prefix = "I haven\u{2019}t decided yet. ".repeat(20);
+        let text = format!("{prefix}Owner ruled: keep the index.");
+        let sigs = detect_ruling_signals(&text);
+        let sig = sigs
+            .iter()
+            .find(|s| s.marker == "owner ruled")
+            .expect("late ruling");
+        let expected_start = text.find("Owner ruled").expect("marker");
+        assert_eq!(
+            sig.start, expected_start,
+            "span must point into the original note, not the apostrophe-normalized copy"
+        );
+        assert_eq!(&text[sig.start..sig.end], sig.excerpt);
     }
 
     #[test]

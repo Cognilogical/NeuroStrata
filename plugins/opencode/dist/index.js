@@ -18,8 +18,8 @@
 // ──────────────────────────────────────────────────────────────────────
 // Node built-ins only (ESM). Zero require(), zero external runtime deps.
 // ──────────────────────────────────────────────────────────────────────
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, chmodSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 // ──────────────────────────────────────────────────────────────────────
@@ -2348,6 +2348,14 @@ export function sessionEventAuthBinding(endpoint, token) {
         .update(`${endpoint}\n${token ?? ''}`, 'utf8')
         .digest('hex');
 }
+/** Whether a queued report belongs to this client: one bound to its own
+ *  endpoint/token, or a legacy unbound report when the client has no token.
+ *  A caller with no binding owns only unbound reports. */
+function sessionEventOwned(e, binding, tokenless) {
+    if (binding === undefined)
+        return !e.auth;
+    return e.auth === binding || (tokenless && !e.auth);
+}
 /** Whether `a` and `b` are the two halves of one handover: an end of the
  *  session a queued start replaces (#672 PR #631 P3-20). */
 function pendingPairPartner(a, b) {
@@ -2369,11 +2377,14 @@ function expendablePendingEvent(e, list) {
 }
 /** The pending reports still worth sending, oldest first: a report queued
  *  again after a failure must not go out after one queued meanwhile.
- *  Entries dated beyond the future skew are not live (P3-18). Past
- *  SESSION_EVENT_PENDING_MAX the oldest expendable report goes first; when
- *  every report is one half of a pair, the oldest pair goes wholesale —
- *  never one half of a pair while the other stays (P2-4). */
-function livePendingEvents(raw, now) {
+ *  Entries dated beyond the future skew are not live (P3-18). Past the cap
+ *  the oldest expendable report the caller owns goes first; reports bound
+ *  to another endpoint or token are never evicted and do not count toward
+ *  the cap; when every owned report is one half of a pair, the oldest pair
+ *  goes wholesale — never one half of a pair while the other stays (P2-4).
+ *  `excludeId` removes one report before the cap is applied, so dropping an
+ *  over-cap report cannot evict another. */
+function livePendingEvents(raw, now, cap = SESSION_EVENT_PENDING_MAX, excludeId, owned = () => true, protectedId) {
     if (!Array.isArray(raw))
         return [];
     const live = raw
@@ -2383,25 +2394,41 @@ function livePendingEvents(raw, now) {
         typeof e.body === 'object' &&
         e.body !== null)
         .map((e, i) => typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` })
-        .filter((e) => e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
+        .filter((e) => e.id !== excludeId &&
+        e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
         now - e.at <= SESSION_EVENT_PENDING_TTL_MS)
         .sort((a, b) => a.at - b.at);
-    while (live.length > SESSION_EVENT_PENDING_MAX) {
+    while (live.filter(owned).length > cap) {
         // The newest entry is never the expendable one dropped here: a pair's
         // first half is an orphan only until its second half is queued next,
-        // and dropping it now would lose the pair being built.
-        const i = live.findIndex((e, k) => k < live.length - 1 && expendablePendingEvent(e, live));
+        // and dropping it now would lose the pair being built. The just-queued
+        // entry is protected by identity as well, so a future-dated entry that
+        // sorts after it cannot make it the eviction victim. The cap counts
+        // only reports the caller owns: reports bound to another endpoint or
+        // token are never evicted by it and never crowd out its own queue.
+        const protectedAt = (e, k) => k === live.length - 1 || e.id === protectedId;
+        const i = live.findIndex((e, k) => !protectedAt(e, k) && owned(e) && expendablePendingEvent(e, live));
         if (i >= 0) {
             live.splice(i, 1);
             continue;
         }
-        const partner = live.findIndex((e, k) => k > 0 && pendingPairPartner(live[0], e));
-        if (partner > 0) {
-            live.splice(partner, 1);
-            live.splice(0, 1);
-            continue;
+        let droppedPair = false;
+        for (let first = 0; first < live.length - 1 && !droppedPair; first++) {
+            if (!owned(live[first]) || protectedAt(live[first], first))
+                continue;
+            const partner = live.findIndex((e, k) => k !== first &&
+                !protectedAt(e, k) &&
+                owned(e) &&
+                pendingPairPartner(live[first], e));
+            if (partner >= 0) {
+                live.splice(Math.max(first, partner), 1);
+                live.splice(Math.min(first, partner), 1);
+                droppedPair = true;
+            }
         }
-        live.pop();
+        if (droppedPair)
+            continue;
+        break;
     }
     return live;
 }
@@ -2411,9 +2438,11 @@ function sessionStatePath(projectRoot) {
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out.
+ * it again when the report goes out. Returns the queued entry, or null
+ * when it could not be saved.
  */
-export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth) {
+function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth, cap = SESSION_EVENT_PENDING_MAX, tokenless = false) {
+    const owned = (e) => sessionEventOwned(e, auth, tokenless);
     const { excerpt: _notKept, ...stored } = body;
     // The event time is stamped at queueing (P2-5): a report flushed much
     // later still carries when it happened, so the daemon's handover grace
@@ -2425,7 +2454,7 @@ export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), tr
         entry.transcript_path = transcriptPath;
     if (auth)
         entry.auth = auth;
-    return mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
+    const saved = mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
         const state = current ?? {};
         return {
             ...state,
@@ -2434,26 +2463,37 @@ export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), tr
                     ? state.pending_events
                     : []),
                 entry
-            ], now)
+            ], now, cap, undefined, owned, entry.id)
         };
     });
+    return saved ? entry : null;
+}
+/**
+ * Keeps a report for a retry in `active_session.json` (#467's lock). Its
+ * excerpt is not written: `transcriptPath` is, and the excerpt is read from
+ * it again when the report goes out.
+ */
+export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth, tokenless = false) {
+    return (enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, SESSION_EVENT_PENDING_MAX, tokenless) !== null);
 }
 /** The live pending reports, oldest first; the file keeps them until the
  *  daemon takes each one, so a runner killed mid-send loses none. */
-function readPendingSessionEvents(projectRoot, now) {
+function readPendingSessionEvents(projectRoot, now, cap = SESSION_EVENT_PENDING_MAX, owned) {
     let pending = [];
     mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
-        pending = livePendingEvents(current?.pending_events, now);
+        pending = livePendingEvents(current?.pending_events, now, cap, undefined, owned);
         return undefined;
     });
     return pending;
 }
-/** Removes the report the daemon took (or will never take) from the file. */
-function dropPendingSessionEvent(projectRoot, id, now) {
+/** Removes the report the daemon took (or will never take) from the file.
+ *  A drop never trims live reports over the cap, so it never evicts another
+ *  report bound to the same or a different endpoint or token. */
+function dropPendingSessionEvent(projectRoot, id, now, owned) {
     mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
         if (current === null || !('pending_events' in current))
             return undefined;
-        const rest = livePendingEvents(current.pending_events, now).filter((e) => e.id !== id);
+        const rest = livePendingEvents(current.pending_events, now, Number.POSITIVE_INFINITY, id, owned);
         if (rest.length > 0)
             return { ...current, pending_events: rest };
         const { pending_events: _done, ...state } = current;
@@ -2480,6 +2520,13 @@ export class NeuroStrataMCPClient {
     pendingRoot = null;
     /** Lifecycle reports that empty the context, sent but not answered yet. */
     reportsInFlight = 0;
+    /** The daemon's context epoch last seen per bounded session key. The
+     *  epoch is the daemon's generation counter, not this process's guess:
+     *  a clear or compaction in another process advances it, so a touch
+     *  sends the stale known_epoch and the daemon re-sends what the caller
+     *  may have lost (F0373). Empty after a restart, so the first touch
+     *  re-derives it from the daemon's reply instead of trusting memory. */
+    contextEpochs = new Map();
     /** Daemon memory advisory captured on the last errored tool call, drained by
      *  the plugin's execute.after handler so the agent sees it as a suffix line
      *  rather than an opaque throw. Cleared on every callTool. */
@@ -2554,6 +2601,26 @@ export class NeuroStrataMCPClient {
             await this.flushSessionEvents(this.pendingRoot);
         return this.pendingRoot !== null || this.reportsInFlight > 0;
     }
+    /** The daemon's context epoch this process last saw for a session, if
+     *  any. Unknown after a restart: the first touch sends 0 as known_epoch,
+     *  which no real epoch equals, so the daemon re-sends everything once and
+     *  its reply re-derives the value (F0373). */
+    knownContextEpoch(key) {
+        return this.contextEpochs.get(key);
+    }
+    /** Adopts the daemon's epoch from a file-touch reply. */
+    noteContextEpoch(key, epoch) {
+        if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0)
+            return;
+        this.contextEpochs.delete(key);
+        this.contextEpochs.set(key, epoch);
+        while (this.contextEpochs.size > FAILED_GIVE_BACKS_MAX_KEYS) {
+            const oldest = this.contextEpochs.keys().next().value;
+            if (oldest === undefined)
+                break;
+            this.contextEpochs.delete(oldest);
+        }
+    }
     async postSessionEventOnce(body) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), SESSION_EVENT_TIMEOUT_MS);
@@ -2590,10 +2657,17 @@ export class NeuroStrataMCPClient {
     }
     /**
      * Sends a lifecycle report after any earlier ones still pending for
-     * `projectRoot`, keeping order. A report the daemon did not answer is
-     * kept for a retry before this session's next NeuroStrata call. When an
-     * earlier report finds the daemon still away, this one is queued without
-     * a second request, so a hook waits for one timeout at most.
+     * `projectRoot`, keeping order. The report is persisted before it is
+     * posted so a hook killed mid-request leaves it in `pending_events` for
+     * the next start to flush. Once the daemon answers, the exact queued
+     * entry is removed (including a non-retriable answer such as 404 from an
+     * older daemon); only a retriable failure keeps it queued. When the
+     * queue is at its cap, earlier reports go out first so persisting this
+     * one cannot evict a report the daemon can take now. A queue still full
+     * of reports bound to another endpoint or token lets this one sit over
+     * the cap rather than evicting them. When an earlier report
+     * finds the daemon still away, this one stays queued without a second
+     * request, so a hook waits for one timeout at most.
      */
     async sendSessionEvent(rawBody, projectRoot, transcriptPath) {
         // Every report carries its event time, direct or queued: the daemon
@@ -2602,17 +2676,51 @@ export class NeuroStrataMCPClient {
         const body = rawBody.occurred_at
             ? rawBody
             : { ...rawBody, occurred_at: new Date().toISOString() };
-        const keep = () => {
-            if (queuePendingSessionEvent(projectRoot, body, Date.now(), transcriptPath, sessionEventAuthBinding(this.endpoint, this.token)))
+        const now = Date.now();
+        const auth = sessionEventAuthBinding(this.endpoint, this.token);
+        // At the cap, deliver the older queued reports before persisting this
+        // one: enqueueing first would evict a report the daemon can now take.
+        // Reports bound to another endpoint or token are skipped by the flush
+        // and still fill the queue; when the cap is still full after the flush,
+        // this one report is persisted over the cap instead of evicting a
+        // live report the active token cannot send. It is still saved before
+        // posting, so a killed runner loses nothing.
+        let entry = null;
+        const pendingAtCap = readPendingSessionEvents(projectRoot, now).length >=
+            SESSION_EVENT_PENDING_MAX;
+        if (pendingAtCap) {
+            if (!(await this.flushSessionEvents(projectRoot))) {
+                const queued = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, SESSION_EVENT_PENDING_MAX, !this.token);
+                if (queued)
+                    this.pendingRoot = projectRoot;
+                return { ok: false, status: 0 };
+            }
+        }
+        const stillAtCap = pendingAtCap &&
+            readPendingSessionEvents(projectRoot, now).length >=
+                SESSION_EVENT_PENDING_MAX;
+        // Persist before posting: a runner killed mid-request must not lose
+        // the report (issue #767 / neurostrata-a6q2).
+        entry = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, stillAtCap ? SESSION_EVENT_PENDING_MAX + 1 : SESSION_EVENT_PENDING_MAX, !this.token);
+        if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
+            if (entry)
                 this.pendingRoot = projectRoot;
-        };
-        if (!(await this.flushSessionEvents(projectRoot))) {
-            keep();
             return { ok: false, status: 0 };
         }
         const result = await this.postSessionEvent(body);
-        if (!result.ok && sessionEventRetriable(result.status))
-            keep();
+        if (entry) {
+            if (result.ok || !sessionEventRetriable(result.status)) {
+                dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) => sessionEventOwned(e, auth, !this.token));
+            }
+            else {
+                this.pendingRoot = projectRoot;
+            }
+        }
+        else if (!result.ok && sessionEventRetriable(result.status)) {
+            // Best effort: persist failed before the post, so try once more.
+            if (queuePendingSessionEvent(projectRoot, body, Date.now(), transcriptPath, auth, !this.token))
+                this.pendingRoot = projectRoot;
+        }
         return result;
     }
     /**
@@ -2621,26 +2729,32 @@ export class NeuroStrataMCPClient {
      * is away; that report and the later ones stay. Two runners may send the
      * same report: the daemon applies a replay as a no-op (an end finds the
      * claim already ended, a start finds it already moved).
+     *
+     * `excludeId` skips one entry that the caller is already sending, so the
+     * same report is not posted twice in one call while still letting earlier
+     * pending reports go first.
      */
-    async flushSessionEvents(projectRoot) {
+    async flushSessionEvents(projectRoot, excludeId) {
         const now = Date.now();
-        const pending = readPendingSessionEvents(projectRoot, now);
+        const binding = sessionEventAuthBinding(this.endpoint, this.token);
+        const owned = (e) => sessionEventOwned(e, binding, !this.token);
+        const pending = readPendingSessionEvents(projectRoot, now, Number.POSITIVE_INFINITY, owned);
         this.pendingRoot = null;
         // Only reports queued under this client's authority go out with its
         // token (P2-11): a planted or missing-auth entry is never delivered by a
         // tokened client. Legacy no-auth entries are accepted only for no-token
         // clients (cannot bypass a real token binding).
-        const binding = sessionEventAuthBinding(this.endpoint, this.token);
         for (const e of pending) {
-            const legacyNoToken = !this.token && !e.auth;
-            if (!legacyNoToken && e.auth !== binding)
+            if (excludeId && e.id === excludeId)
+                continue;
+            if (!sessionEventOwned(e, binding, !this.token))
                 continue;
             const result = await this.postSessionEvent(pendingBody(e));
             if (!result.ok && sessionEventRetriable(result.status)) {
                 this.pendingRoot = projectRoot;
                 return false;
             }
-            dropPendingSessionEvent(projectRoot, e.id, now);
+            dropPendingSessionEvent(projectRoot, e.id, now, owned);
             rememberStartHandoffs(e.body, result);
         }
         return true;
@@ -3078,6 +3192,8 @@ const STATE_KEYS = [
     'frame_fingerprint',
     'last_injected_fingerprint',
     'golden_injected_fingerprint',
+    'golden_injected_mac',
+    'last_delivered_fingerprint',
     'roots',
     'young_gen',
     'evicted_stubs',
@@ -3222,6 +3338,12 @@ export const __workingSetTest = {
     },
     truncateEscapedToken(text, maxBytes) {
         return wsTruncateEscapedToken(text, maxBytes);
+    },
+    goldenMarkMac(projectRoot, sessionId, golden) {
+        return wsGoldenMarkMac(projectRoot, sessionId, golden);
+    },
+    injectionKeyPath(projectRoot) {
+        return wsInjectionKeyPath(projectRoot);
     }
 };
 function wsScope(value) {
@@ -3251,6 +3373,122 @@ function wsScope(value) {
 function wsEmptyFingerprint() {
     return '0'.repeat(64);
 }
+/** The mark of a frame carrying no Golden Rules at all: an empty rule set. */
+function wsNoRulesFingerprint() {
+    return wsSha('');
+}
+/** The mark of "rules exist but the frame could not carry them" (oversize
+ *  fallback). It is deliberately not the empty-set mark, so a suppressed
+ *  frame never reads as "there are no rules" (F0469/F0528/F0592). */
+function wsSuppressedFingerprint() {
+    return wsSha('working-set:golden-rules-suppressed');
+}
+const wsInjectionSecrets = new Map();
+function wsInjectionKeyPath(projectRoot) {
+    return join(projectRoot, '.NeuroStrata', 'injection.key');
+}
+/** The project's Golden Rule mark key: 32 random bytes, file mode 0600.
+ *
+ *  A persisted mark is trusted only with the MAC this key produces for the
+ *  session (F0587), so a hand-written HEX64 mark cannot suppress the rules.
+ *  This is keyed integrity, not authentication of the user: a process that
+ *  runs as the same user and can read the project folder can read the key
+ *  too. It binds a mark to one project and session (a copied mark fails) and
+ *  it makes silent suppression impossible: a mark without provenance is
+ *  named in a warning and the rules are sent again.
+ */
+function wsInjectionSecret(projectRoot) {
+    // `~/.NeuroStrata` belongs to SynapticMesh: never write a key there.
+    if (isHomeWithoutGit(projectRoot))
+        return null;
+    const cached = wsInjectionSecrets.get(projectRoot);
+    if (cached !== undefined)
+        return cached;
+    const path = wsInjectionKeyPath(projectRoot);
+    const read = () => {
+        try {
+            const value = readFileSync(path, 'utf8').trim();
+            return HEX64.test(value) ? value : null;
+        }
+        catch {
+            return null;
+        }
+    };
+    let secret = read();
+    if (secret === null) {
+        try {
+            mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+            const created = randomBytes(32).toString('hex');
+            writeFileSync(path, `${created}\n`, { mode: 0o600, flag: 'wx' });
+            secret = created;
+        }
+        catch {
+            // Another hook won the create race, or the folder is read-only.
+            secret = read();
+        }
+    }
+    if (secret !== null) {
+        try {
+            if ((statSync(path).mode & 0o777) !== 0o600)
+                chmodSync(path, 0o600);
+        }
+        catch {
+            // A mode we cannot tighten is reported by the missing provenance,
+            // never silently accepted.
+        }
+    }
+    wsInjectionSecrets.set(projectRoot, secret);
+    return secret;
+}
+function wsGoldenMarkMac(projectRoot, sessionId, golden) {
+    const secret = wsInjectionSecret(projectRoot);
+    if (secret === null)
+        return '';
+    return createHmac('sha256', Buffer.from(secret, 'hex'))
+        .update(`${sessionId}\n${golden}`)
+        .digest('hex');
+}
+/** Whether a persisted Golden mark carries a MAC this project and session
+ *  produced. Both legs are HEX64, so a malformed mark never throws. */
+function wsGoldenMarkHasProvenance(scope, mark, mac) {
+    if (!HEX64.test(mark) || !HEX64.test(mac))
+        return false;
+    const expected = wsGoldenMarkMac(scope.projectRoot, scope.sessionId, mark);
+    if (!HEX64.test(expected))
+        return false;
+    return timingSafeEqual(Buffer.from(mac, 'hex'), Buffer.from(expected, 'hex'));
+}
+/** Never let a stale snapshot's never-delivered sentinel erase a mark another
+ *  writer already delivered: the file's mark is the newer one (F0523/F0586).
+ *  A non-empty incoming mark always wins -- it names the current frame. */
+function wsKeepDeliveredMark(incoming, held, empty = wsEmptyFingerprint()) {
+    const existing = held ?? empty;
+    return incoming === empty && existing !== empty ? existing : incoming;
+}
+function wsMergeDeliveredMarks(next, held) {
+    const golden = wsKeepDeliveredMark(next.golden_injected_fingerprint, held.golden_injected_fingerprint);
+    // A stale snapshot can carry the same golden mark with no MAC (for example
+    // state written before the MAC existed); the held MAC for that exact mark
+    // is still the provenance, so keep it instead of erasing it.
+    const keepHeldMac = next.golden_injected_mac === '' &&
+        golden === next.golden_injected_fingerprint &&
+        held.golden_injected_fingerprint === golden &&
+        HEX64.test(held.golden_injected_mac);
+    return {
+        ...next,
+        golden_injected_fingerprint: golden,
+        // The MAC names one mark: a kept mark keeps the MAC that came with it.
+        golden_injected_mac: golden !== next.golden_injected_fingerprint
+            ? held.golden_injected_mac
+            : keepHeldMac
+                ? held.golden_injected_mac
+                : next.golden_injected_mac,
+        last_injected_fingerprint: wsKeepDeliveredMark(next.last_injected_fingerprint, held.last_injected_fingerprint),
+        // `last_delivered_fingerprint` uses '' as its never-delivered sentinel
+        // (not the 64-zero frame fingerprint).
+        last_delivered_fingerprint: wsKeepDeliveredMark(next.last_delivered_fingerprint, held.last_delivered_fingerprint, '')
+    };
+}
 function wsBlankState(scope) {
     return {
         version: 1,
@@ -3268,6 +3506,8 @@ function wsBlankState(scope) {
         frame_fingerprint: wsEmptyFingerprint(),
         last_injected_fingerprint: wsEmptyFingerprint(),
         golden_injected_fingerprint: wsEmptyFingerprint(),
+        golden_injected_mac: '',
+        last_delivered_fingerprint: '',
         roots: [],
         young_gen: [],
         evicted_stubs: [],
@@ -3549,7 +3789,15 @@ function wsValidateState(value, scope) {
     if (!rec ||
         !wsExactKeys(rec, STATE_KEYS.filter((key) => key !== 'edges' &&
             key !== 'rule_window_seq' &&
-            key !== 'golden_injected_fingerprint'), ['edges', 'rule_window_seq', 'golden_injected_fingerprint']))
+            key !== 'golden_injected_fingerprint' &&
+            key !== 'golden_injected_mac' &&
+            key !== 'last_delivered_fingerprint'), [
+            'edges',
+            'rule_window_seq',
+            'golden_injected_fingerprint',
+            'golden_injected_mac',
+            'last_delivered_fingerprint'
+        ]))
         return null;
     if (rec.version !== 1 ||
         rec.project_id !== scope.projectId ||
@@ -3569,7 +3817,13 @@ function wsValidateState(value, scope) {
     if (!HEX64.test(rec.frame_fingerprint) ||
         !HEX64.test(rec.last_injected_fingerprint) ||
         (Object.hasOwn(rec, 'golden_injected_fingerprint') &&
-            !HEX64.test(rec.golden_injected_fingerprint)))
+            !HEX64.test(rec.golden_injected_fingerprint)) ||
+        (Object.hasOwn(rec, 'golden_injected_mac') &&
+            rec.golden_injected_mac !== '' &&
+            !HEX64.test(rec.golden_injected_mac)) ||
+        (Object.hasOwn(rec, 'last_delivered_fingerprint') &&
+            rec.last_delivered_fingerprint !== '' &&
+            !HEX64.test(rec.last_delivered_fingerprint)))
         return null;
     if (rec.active_turn_id !== null && !wsText(rec.active_turn_id, 128))
         return null;
@@ -3655,6 +3909,8 @@ function wsValidateState(value, scope) {
         last_injected_fingerprint: rec.last_injected_fingerprint,
         golden_injected_fingerprint: rec.golden_injected_fingerprint ??
             wsEmptyFingerprint(),
+        golden_injected_mac: rec.golden_injected_mac ?? '',
+        last_delivered_fingerprint: rec.last_delivered_fingerprint ?? '',
         roots: rootNodes,
         young_gen: youngNodes,
         evicted_stubs: stubNodes,
@@ -3688,6 +3944,8 @@ function wsAdoptPersistedWorkingSet(raw, active, persisted) {
     adopted.frame_fingerprint = wsEmptyFingerprint();
     adopted.last_injected_fingerprint = wsEmptyFingerprint();
     adopted.golden_injected_fingerprint = wsEmptyFingerprint();
+    adopted.golden_injected_mac = '';
+    adopted.last_delivered_fingerprint = '';
     return adopted;
 }
 /**
@@ -4001,7 +4259,7 @@ export async function persistWorkingSet(scopeInput, stateInput) {
             if (held === null)
                 return undefined;
             wsSetChildWorkingSet(parent, scope.sessionId, {
-                ...state,
+                ...wsMergeDeliveredMarks(state, held),
                 tool_output_stubs: held.tool_output_stubs,
                 tool_output_digests: held.tool_output_digests
             });
@@ -4016,7 +4274,7 @@ export async function persistWorkingSet(scopeInput, stateInput) {
         if (held === null)
             return undefined;
         parent.working_set = {
-            ...state,
+            ...wsMergeDeliveredMarks(state, held),
             tool_output_stubs: held.tool_output_stubs,
             tool_output_digests: held.tool_output_digests
         };
@@ -4503,6 +4761,8 @@ export async function advanceWorkingSetTurn(stateInput, namespace, sessionId, pr
         state.frame_fingerprint = wsEmptyFingerprint();
         state.last_injected_fingerprint = wsEmptyFingerprint();
         state.golden_injected_fingerprint = wsEmptyFingerprint();
+        state.golden_injected_mac = '';
+        state.last_delivered_fingerprint = '';
         workingSetInjectionFingerprints.delete(workingSetInjectionKey(scope));
         for (const node of [...state.roots, ...state.young_gen])
             node.last_touched_turn = 0;
@@ -4795,9 +5055,14 @@ function wsHeaderValue(value, maxBytes) {
     const escaped = wsEscapeFrameToken(clean || '-');
     // maxBytes bounds the rendered value. Escaping expands a token up to 3x, so
     // a value that fits raw can still overflow once escaped and eat the handoff
-    // reserve. Such a value keeps its stable SHA-256 identity instead.
-    if (Buffer.byteLength(escaped) > maxBytes)
-        return wsSha(clean);
+    // reserve. Such a value keeps a stable SHA-256 identity instead, clamped to
+    // the caller's byte budget so a status slot never exceeds its documented cap.
+    if (Buffer.byteLength(escaped) > maxBytes) {
+        const hash = wsSha(clean);
+        return Buffer.byteLength(hash) <= maxBytes
+            ? hash
+            : wsTruncateUtf8(hash, maxBytes);
+    }
     return escaped;
 }
 function wsRenderNodeLine(node, collection, summary = node.summary) {
@@ -4886,6 +5151,7 @@ export function renderWorkingSetFrame(state, activeSession, options) {
     ];
     const baseBytes = Buffer.byteLength(header + handoff + goldenHeading + workingHeading + close);
     const goldenLines = [];
+    let goldenBranch = 'none';
     // What the sent-mark fingerprint is taken over: the stable id plus the
     // untruncated summary of each rule this call renders. A frame may shorten
     // or rotate the text it shows, but an edit anywhere in a rule must still
@@ -4898,6 +5164,8 @@ export function renderWorkingSetFrame(state, activeSession, options) {
             WORKING_SET_MAX_FRAME_BYTES) {
         const shownGolden = immortal.filter((entry) => entry.node.kind === 'golden_rule');
         goldenLines.push(...shownGolden.map((entry) => entry.line));
+        if (shownGolden.length > 0)
+            goldenBranch = 'full';
         goldenMarkLines.push(...shownGolden.map((entry) => wsGoldenProjection(entry.node, entry.node.summary)));
         workingLines.push(...immortal
             .filter((entry) => entry.node.kind === 'task_header')
@@ -4967,6 +5235,7 @@ export function renderWorkingSetFrame(state, activeSession, options) {
             }
         }
         if (shortenedGolden !== null) {
+            goldenBranch = 'shortened';
             goldenLines.push(...shortenedGolden);
             // The mark keeps each rule's full text: the frame shortened it, the
             // change detection must not.
@@ -4974,6 +5243,7 @@ export function renderWorkingSetFrame(state, activeSession, options) {
             workingLines.push(...taskHeaders.map((entry) => entry.line));
         }
         else {
+            goldenBranch = 'manifest';
             const idsHash = wsSha(golden
                 .map((node) => node.id)
                 .sort()
@@ -5030,22 +5300,32 @@ export function renderWorkingSetFrame(state, activeSession, options) {
         }
     }
     const assemble = (golden) => header + handoff + golden + workingHeading + workingLines.join('') + close;
-    const fullGolden = goldenHeading + goldenLines.join('');
+    // A heading over an empty rule section would name rules that are not there
+    // (F0599): the heading exists only when a rule line does.
+    const fullGolden = goldenLines.length > 0 ? goldenHeading + goldenLines.join('') : '';
     let fullText = assemble(fullGolden);
-    let goldenFingerprint = wsSha(goldenMarkLines.join(''));
+    let goldenFingerprint = goldenMarkLines.length > 0
+        ? wsSha(goldenMarkLines.join(''))
+        : wsNoRulesFingerprint();
     let text = options?.omitGoldenRules ? assemble('') : fullText;
     if (Buffer.byteLength(fullText) > WORKING_SET_MAX_FRAME_BYTES) {
-        // Oversize fallback: the frame carries no rules at all.
+        // Oversize fallback: the frame carries no rules at all. If rules exist
+        // they were suppressed, not absent: say so with a mark of its own.
+        const suppressed = golden.length > 0;
         const fallback = (golden) => `${WORKING_SET_FRAME_OPEN}\n${handoff}${golden}${workingHeading}${close}`;
-        fullText = fallback(goldenHeading);
-        goldenFingerprint = wsSha('');
+        fullText = fallback(suppressed ? goldenHeading : '');
+        goldenFingerprint = suppressed
+            ? wsSuppressedFingerprint()
+            : wsNoRulesFingerprint();
+        goldenBranch = suppressed ? 'suppressed' : 'none';
         text = options?.omitGoldenRules ? fallback('') : fullText;
     }
     return {
         text,
         usedBytes: Buffer.byteLength(text),
         fingerprint: wsSha(fullText),
-        goldenFingerprint
+        goldenFingerprint,
+        goldenBranch
     };
 }
 function wsGoldenRules(state, activeSession) {
@@ -5351,40 +5631,75 @@ function wsIsOwnPart(value) {
     return wsRecord(wsRecord(value)?.metadata)?.[WS_OWN_PART_KEY] === true;
 }
 function wsIsOwnMessage(value) {
-    return wsRecord(value)?.id === WS_OWN_MESSAGE_ID;
+    return (wsRecord(value)?.id === WS_OWN_MESSAGE_ID &&
+        wsMessageText(value).startsWith(WORKING_SET_FRAME_OPEN));
 }
 /** Append the immutable-prefix system part, or replace the one added before. */
 export function upsertWorkingSetSystemPrefix(system, tier0Text, marker = WORKING_SET_TIER0_OPEN) {
     if (!Array.isArray(system))
         return false;
-    const index = system.findIndex((value) => wsIsOwnPart(value) && wsPartText(value).startsWith(marker));
-    if (index !== -1 && wsPartText(system[index]) === tier0Text)
+    const isOwnTagged = (value) => wsIsOwnPart(value) && wsPartText(value).startsWith(marker);
+    const isLegacyOwn = (value) => {
+        if (wsIsOwnPart(value))
+            return false;
+        const t = wsPartText(value);
+        if (!t.startsWith(marker))
+            return false;
+        // Sweep only exact legacy plugin-owned tier0 blocks (open+close, no host tail).
+        if (marker === WORKING_SET_TIER0_OPEN) {
+            const trimmed = t.trimEnd();
+            return (trimmed.endsWith(WORKING_SET_TIER0_CLOSE) &&
+                t.indexOf(WORKING_SET_TIER0_CLOSE) ===
+                    t.lastIndexOf(WORKING_SET_TIER0_CLOSE));
+        }
+        return false;
+    };
+    const taggedIndex = system.findIndex(isOwnTagged);
+    const legacyIndexes = [];
+    for (let i = 0; i < system.length; i++) {
+        if (i !== taggedIndex && isLegacyOwn(system[i]))
+            legacyIndexes.push(i);
+    }
+    if (taggedIndex !== -1 &&
+        wsPartText(system[taggedIndex]) === tier0Text &&
+        legacyIndexes.length === 0)
         return false;
     const part = {
         type: 'text',
         text: tier0Text,
         metadata: { [WS_OWN_PART_KEY]: true }
     };
-    if (index !== -1)
-        system[index] = part;
-    else
+    if (taggedIndex !== -1) {
+        system[taggedIndex] = part;
+    }
+    else if (legacyIndexes.length > 0) {
+        const firstLegacy = legacyIndexes.shift();
+        system[firstLegacy] = part;
+    }
+    else {
         system.push(part);
+        return true;
+    }
+    for (let j = legacyIndexes.length - 1; j >= 0; j--) {
+        system.splice(legacyIndexes[j], 1);
+    }
     return true;
 }
 /** Put the one volatile delta last, without touching the host's messages. */
 export function upsertWorkingSetMessageTailDelta(messages, deltaText) {
     if (!Array.isArray(messages))
         return false;
-    const index = messages.findIndex(wsIsOwnMessage);
-    if (index !== -1 &&
-        index === messages.length - 1 &&
-        wsMessageText(messages[index]) === deltaText)
+    const taggedIndex = messages.findIndex(wsIsOwnMessage);
+    if (taggedIndex !== -1 &&
+        taggedIndex === messages.length - 1 &&
+        wsMessageText(messages[taggedIndex]) === deltaText)
         return false;
     const message = Object.assign(wsUserMessage(messages, deltaText), {
         id: WS_OWN_MESSAGE_ID
     });
-    if (index !== -1)
-        messages.splice(index, 1);
+    // Replace only the tagged own frame; untagged frame-shaped text could be user input.
+    if (taggedIndex !== -1)
+        messages.splice(taggedIndex, 1);
     messages.push(message);
     return true;
 }
@@ -5759,19 +6074,29 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, pre
     }
     else {
         // #668: a native Stop must leave both fingerprints unchanged so the next
-        // tool reply still detects the frame as uninjected.
+        // tool reply still detects the frame as uninjected. The byte count belongs
+        // to the mark, so it is restored with it: the returned identity is the one
+        // actually persisted (F0531).
         final.state.frame_fingerprint = before.frame_fingerprint;
         final.state.last_injected_fingerprint = before.last_injected_fingerprint;
+        final.state.used_frame_bytes = before.used_frame_bytes;
     }
     await persistWorkingSet(scope, final.state);
+    if (preserveFingerprints)
+        return {
+            // Nothing was delivered: return the persisted identity, not the
+            // advanced one, so a caller can never mark as sent what the file
+            // does not record.
+            frame: '',
+            fingerprint: final.state.frame_fingerprint,
+            goldenFingerprint: final.state.golden_injected_fingerprint,
+            changed: false
+        };
     return {
         frame: final.frame,
         fingerprint: final.fingerprint,
         goldenFingerprint: final.goldenFingerprint,
-        // A preserved boundary marks nothing sent: the next call re-delivers the
-        // frame, so a pre-preserve difference must not be reported as delivered
-        // (F0472). Without the flag the ordinary comparison stands.
-        changed: preserveFingerprints ? false : changedBeforePreserve
+        changed: changedBeforePreserve
     };
 }
 async function runWorkingSetContextCycleInternal(scopeInput, markInjected) {
@@ -6003,18 +6328,27 @@ export async function runWorkingSetToolCycle(input) {
             dehydrated: false
         };
     const current = await loadWorkingSet(scope);
-    const beforeFingerprint = current.frame_fingerprint;
     const beforeInjected = current.last_injected_fingerprint;
     if (input.eventId &&
         wsText(input.eventId, 256) &&
         !isSyntheticFallbackEventId(input.eventId) &&
         current.recent_event_ids.includes(input.eventId)) {
-        const rendered = renderWorkingSetFrame(current, wsActiveParent(scope));
+        // A replayed event must not defer a frame the first call left pending:
+        // finalize and persist here, and report "changed" from the same
+        // not-injected rule the live path uses (F0521).
+        const parent = wsActiveParent(scope);
+        const final = wsFinalize(current, scope, parent);
+        const changed = final.fingerprint !== beforeInjected;
+        if (changed && !input.advanceTurn && !input.subagent) {
+            final.state.last_injected_fingerprint = final.fingerprint;
+            rememberWorkingSetInjection(scope, final.fingerprint);
+        }
+        await persistWorkingSet(scope, final.state);
         return {
-            frame: rendered.text,
-            fingerprint: rendered.fingerprint,
-            goldenFingerprint: rendered.goldenFingerprint,
-            changed: false,
+            frame: final.frame,
+            fingerprint: final.fingerprint,
+            goldenFingerprint: final.goldenFingerprint,
+            changed,
             replacementText: null,
             dehydrated: false
         };
@@ -6050,11 +6384,14 @@ export async function runWorkingSetToolCycle(input) {
         state.rule_window_seq =
             state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1;
     const final = wsFinalize(state, scope, parent);
-    const changed = input.advanceTurn
-        ? final.fingerprint !== beforeFingerprint &&
-            final.fingerprint !== beforeInjected
-        : final.fingerprint !== beforeInjected ||
-            final.fingerprint !== beforeFingerprint;
+    // The send decision is "this frame was never injected", nothing else: a
+    // stale frame_fingerprint leg must not resend an already-injected frame
+    // (F0471), and an unsent frame must go out even when the frame itself is
+    // unchanged from the last render (F0474). wsFinalize has already refreshed
+    // frame_fingerprint to this frame, so the stale leg self-heals on persist.
+    // The full composite invariant (changed, marks, subagent, sessionStart):
+    // docs/extend/harness-plugins.md#composite-delivery-invariant.
+    const changed = final.fingerprint !== beforeInjected;
     // A subagent shares its parent's session file: recording the mark here
     // would tell the main agent that its still-owed rule was already sent.
     if (changed && !input.advanceTurn && !input.subagent) {
@@ -6089,9 +6426,20 @@ export async function workingSetInjection(scope, cycle, options) {
     try {
         return await workingSetInjectionInner(scope, cycle, options);
     }
-    catch {
-        const send = cycle.changed || !!options?.sessionStart;
-        return send && typeof cycle.frame === 'string' ? cycle.frame : '';
+    catch (error) {
+        // Never lose an owed rule to a failed state read: when the cycle names a
+        // non-empty Golden Rule mark, send its frame even if `changed` is false
+        // (a duplicate beats a lost rule). Both silent outcomes are logged, one
+        // flattened bounded line each (F0593).
+        const hasRules = typeof cycle.goldenFingerprint === 'string' &&
+            cycle.goldenFingerprint !== wsNoRulesFingerprint();
+        const send = cycle.changed || !!options?.sessionStart || hasRules;
+        const text = send && typeof cycle.frame === 'string' ? cycle.frame : '';
+        const detail = String(error?.message ?? error ?? 'unknown error')
+            .replace(/[\r\n]+/gu, ' ')
+            .slice(0, 200);
+        console.error(`[NeuroStrata] warning: working-set injection failed (${detail}); ${text ? 'sending the cycle frame' : 'no frame to send'}`);
+        return text;
     }
 }
 async function workingSetInjectionInner(scope, cycle, options) {
@@ -6105,31 +6453,47 @@ async function workingSetInjectionInner(scope, cycle, options) {
     const state = await loadWorkingSet(active);
     const parent = wsActiveParent(active);
     const full = renderWorkingSetFrame(state, parent);
-    // Send the cycle's own frame only with the rules fingerprint of that very
-    // text, so what is marked sent is always what was sent.
-    // A cycle's fingerprints are caller-supplied: accept only the HEX64 shape
-    // the persisted marks use, so an arbitrary string can never be marked sent.
-    // (A crafted HEX64 mark is still trusted: the session file is the caller's
-    // own storage and carries no integrity secret.)
+    // Send the cycle's own frame only when its fingerprint is the hash of that
+    // very text: a caller-supplied HEX64 that does not name the frame is
+    // rejected and the fresh render is used instead (F0526/F0590).
     const useCycle = typeof cycle.frame === 'string' &&
         cycle.frame !== '' &&
         typeof cycle.fingerprint === 'string' &&
         HEX64.test(cycle.fingerprint) &&
+        cycle.fingerprint === wsSha(cycle.frame) &&
         typeof cycle.goldenFingerprint === 'string' &&
         HEX64.test(cycle.goldenFingerprint);
     const fullText = useCycle ? cycle.frame : full.text;
     const fullFingerprint = useCycle ? cycle.fingerprint : full.fingerprint;
     const golden = useCycle ? cycle.goldenFingerprint : full.goldenFingerprint;
-    // A subagent's cycle can take the frame change that carried a new rule; the
-    // main agent still owes that rule, so an unchanged cycle sends it then.
-    if (!sessionStart &&
-        !cycle.changed &&
-        (golden === state.golden_injected_fingerprint || golden === wsSha('')))
+    // A persisted mark suppresses the rules only when it carries the MAC the
+    // project key produces for this session. A bare HEX64 a local writer planted
+    // is not trusted, and the refusal is said out loud (F0587).
+    const rulesAlreadySent = golden === state.golden_injected_fingerprint &&
+        wsGoldenMarkHasProvenance(active, state.golden_injected_fingerprint, state.golden_injected_mac);
+    if (!sessionStart && golden === state.golden_injected_fingerprint) {
+        if (!rulesAlreadySent)
+            warnSessionFile(`golden-mark-provenance:${active.projectRoot}:${active.sessionId}`, 'the Golden Rule mark in the session file has no valid provenance; it is not trusted and the rules will be sent again.');
+        else if (!cycle.changed)
+            // A subagent's cycle can take the frame change that carried a new rule;
+            // the main agent still owes that rule, so an unchanged cycle sends it.
+            // A trusted mark means the rules are already in the conversation: an
+            // unchanged cycle has nothing to add.
+            return '';
+    }
+    if (!sessionStart && golden === wsNoRulesFingerprint() && !cycle.changed)
         return '';
     if (subagent)
         return fullText;
-    if (!sessionStart && golden === state.golden_injected_fingerprint)
-        return renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text;
+    if (!sessionStart && rulesAlreadySent) {
+        const omitted = renderWorkingSetFrame(state, parent, {
+            omitGoldenRules: true
+        });
+        // The lean text is what is delivered, so record a mark for that exact
+        // text: the rules mark describes only the rules it omits (F0524/F0591).
+        await persistInjectionMarks(active, golden, null, state, wsSha(omitted.text));
+        return omitted.text;
+    }
     await persistInjectionMarks(active, golden, sessionStart ? fullFingerprint : null, state);
     return fullText;
 }
@@ -6137,7 +6501,7 @@ async function workingSetInjectionInner(scope, cycle, options) {
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-export async function persistInjectionMarks(scope, golden, last, fallback) {
+export async function persistInjectionMarks(scope, golden, last, fallback, delivered) {
     const active = wsScope(scope);
     if (active === null)
         return;
@@ -6165,7 +6529,6 @@ export async function persistInjectionMarks(scope, golden, last, fallback) {
         ran = true;
         const parent = current ?? {};
         let base;
-        let baseScope = active;
         const raw = childSlot
             ? wsChildWorkingSetRaw(parent, active.sessionId)
             : Object.hasOwn(parent, 'working_set')
@@ -6182,24 +6545,22 @@ export async function persistInjectionMarks(scope, golden, last, fallback) {
             base = held;
         }
         else {
-            const fallbackScope = {
-                ...active,
-                epoch: wsU32(fallback.epoch) ? fallback.epoch : active.epoch
-            };
-            const validFallback = wsValidateState(fallback, fallbackScope);
-            if (validFallback !== null) {
-                base = validFallback;
-                baseScope = fallbackScope;
-            }
-            else {
-                base = wsBlankState(active);
-            }
+            // Absent at lock time: another writer removed or replaced the record
+            // since this call loaded its snapshot. Write only the fields this mark
+            // owns onto a fresh state -- never the stale snapshot wholesale, or a
+            // deleted record is resurrected (F0594).
+            base = wsBlankState(active);
         }
-        const next = wsValidateState({
+        const next = wsValidateState(wsMergeDeliveredMarks({
             ...base,
             golden_injected_fingerprint: golden,
-            ...(last === null ? {} : { last_injected_fingerprint: last })
-        }, baseScope);
+            // Bind the mark to this project and session: the MAC names both.
+            golden_injected_mac: wsGoldenMarkMac(active.projectRoot, active.sessionId, golden),
+            ...(last === null ? {} : { last_injected_fingerprint: last }),
+            ...(delivered === undefined
+                ? {}
+                : { last_delivered_fingerprint: delivered })
+        }, base), active);
         if (next === null)
             return parent;
         validated = true;
@@ -6728,7 +7089,33 @@ const settledPending = new Map();
  * so a brief outage does not leave a rule marked as sent. Bounded.
  */
 const failedGiveBacks = new Map();
-const FAILED_GIVE_BACKS_MAX = 64;
+/** Per-key budget for a give-back/settle queue, in characters of request
+ *  ids. A request id is a short UUID, so a count cap of 64 dropped healthy
+ *  retries after a brief daemon outage (F0382/V24); a byte budget keeps
+ *  thousands of them while still bounding a pathological payload. */
+const FAILED_GIVE_BACKS_MAX_BYTES = 64 * 1024;
+/** Hard entry cap per key: a second bound for ids shorter than budget math
+ *  assumes, so the queue stays bounded whatever the payload shape. */
+const FAILED_GIVE_BACKS_MAX_ENTRIES = 4096;
+/** The most keys the settled-pending queue keeps: one per live session,
+ *  oldest evicted; the daemon's settle window releases its keys. Failed
+ *  give-backs keep the same key bound: an eviction is remembered per key so
+ *  only that session sends a wildcard `forget_request: "*"` on its next
+ *  touch, and it still forgets what it delivered instead of keeping memories
+ *  suppressed. */
+const FAILED_GIVE_BACKS_MAX_KEYS = 1024;
+/** How long an eviction record stays fresh: matches the daemon's request
+ *  retention (one hour). */
+const FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS = 60 * 60 * 1000;
+/** Recovery marker for a failed give-back queue that overflowed its per-key
+ *  bound: the daemon forgets everything it recorded for that session. */
+const FORGET_ALL_MARKER = '*';
+/** Keys whose failed give-back queue was evicted at the key bound, with the
+ *  eviction time: that key's next touch sends one wildcard, so the daemon
+ *  forgets what the evicted queue would have given back. Bounded like the
+ *  failed queue and expired lazily; a record is consumed by a successful
+ *  wildcard, so a later eviction of the same key recovers again. */
+const evictedGiveBackKeys = new Map();
 function boundedSessionKey(session) {
     // Bounded deterministic key (F0377/V15): never embed raw session strings.
     // SHA-256 of the tuple, truncated to 64 bits: collisions are far below the
@@ -6742,15 +7129,91 @@ function boundedSessionKey(session) {
 function giveBackKey(namespace, session) {
     return `${namespace}\u0000${boundedSessionKey(session)}`;
 }
-/** Adds `requests` to `map`'s list for `key`, once each, newest kept. */
-function appendBounded(map, key, requests) {
-    // Merge and dedupe before the cap: a retried request keeps its newest
-    // position instead of appearing twice. The cap drops the oldest requests;
-    // that is safe because the daemon's own settle window releases an
-    // unsettled pending request's keys anyway (SETTLE_AFTER), so a lost
-    // give-back cannot keep a rule marked as sent forever.
-    const kept = [...(map.get(key) ?? []), ...requests];
-    map.set(key, [...new Set(kept)].slice(-FAILED_GIVE_BACKS_MAX));
+/** Adds `requests` to `map`'s list for `key`, once each, newest kept, and
+ *  bounds the list by bytes rather than by a small entry count: an outage
+ *  that fails 65 give-backs must not lose the oldest one silently (F0382).
+ *  `collapseOnOverflow` replaces an overflowing queue with a recovery marker
+ *  instead of dropping ids that may have no other way to be forgotten, and
+ *  `evictKeys: false` keeps every session key. */
+function appendBounded(map, key, requests, options = {}) {
+    const { collapseOnOverflow, evictKeys = true, onKeyEvict } = options;
+    // Merge and dedupe before the cap: a retried request moves to its newest
+    // position instead of appearing twice or aging in place.
+    let kept = [...(map.get(key) ?? [])];
+    if (collapseOnOverflow !== undefined &&
+        (kept.includes(collapseOnOverflow) || requests.includes(collapseOnOverflow))) {
+        // A queued wildcard already covers every request that failed after it.
+        kept = [collapseOnOverflow];
+    }
+    else {
+        for (const request of requests) {
+            const at = kept.indexOf(request);
+            if (at >= 0)
+                kept.splice(at, 1);
+            kept.push(request);
+        }
+    }
+    let bytes = kept.reduce((n, request) => n + request.length + 1, 0);
+    let drop = 0;
+    while (drop < kept.length &&
+        (bytes > FAILED_GIVE_BACKS_MAX_BYTES ||
+            kept.length - drop > FAILED_GIVE_BACKS_MAX_ENTRIES)) {
+        bytes -= kept[drop].length + 1;
+        drop += 1;
+    }
+    if (drop > 0) {
+        if (collapseOnOverflow !== undefined) {
+            kept = [collapseOnOverflow];
+            warnSessionFile(`giveBackOverflow:${key}`, `give-back queue for one session exceeded ${FAILED_GIVE_BACKS_MAX_BYTES} bytes; queued a wildcard forget so the next touch forgets all memories delivered to this session.`);
+        }
+        else {
+            kept = kept.slice(drop);
+            warnSessionFile(`giveBackOverflow:${key}`, `give-back queue for one session exceeded ${FAILED_GIVE_BACKS_MAX_BYTES} bytes; ${drop} oldest request(s) were dropped. The daemon's settle window releases their keys.`);
+        }
+    }
+    // Move a re-used key to the newest position so key eviction is LRU.
+    map.delete(key);
+    map.set(key, kept);
+    if (evictKeys) {
+        while (map.size > FAILED_GIVE_BACKS_MAX_KEYS) {
+            const oldest = map.keys().next().value;
+            if (oldest === undefined)
+                break;
+            map.delete(oldest);
+            onKeyEvict?.(oldest);
+        }
+    }
+}
+/** Remembers that `key`'s failed give-back queue was evicted at the session
+ *  key bound, bounded by key count, so its next touch sends one wildcard. */
+function noteGiveBackEvicted(key, now = Date.now()) {
+    evictedGiveBackKeys.delete(key);
+    evictedGiveBackKeys.set(key, now);
+    while (evictedGiveBackKeys.size > FAILED_GIVE_BACKS_MAX_KEYS) {
+        const oldest = evictedGiveBackKeys.keys().next().value;
+        if (oldest === undefined)
+            break;
+        evictedGiveBackKeys.delete(oldest);
+    }
+}
+/** Whether `key` should send an eviction wildcard on this touch: its queue
+ *  was evicted and the record is still fresh, expired lazily. A queued
+ *  give-back does not suppress it: the wildcard covers those requests too,
+ *  so a new failed request queued before the next touch is not lost. */
+function giveBackOverflowRecovery(key, now = Date.now()) {
+    const evictedAt = evictedGiveBackKeys.get(key);
+    if (evictedAt === undefined)
+        return false;
+    if (now - evictedAt > FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS) {
+        evictedGiveBackKeys.delete(key);
+        return false;
+    }
+    return true;
+}
+/** Consumes `key`'s eviction record once its wildcard was accepted, so the
+ *  recovery wildcard is sent once per eviction. */
+function forgetGiveBackEvicted(key) {
+    evictedGiveBackKeys.delete(key);
 }
 /** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
 export const __giveBackTest = {
@@ -6758,7 +7221,17 @@ export const __giveBackTest = {
     giveBackKey,
     appendBounded,
     failed: () => failedGiveBacks,
-    max: FAILED_GIVE_BACKS_MAX
+    maxBytes: FAILED_GIVE_BACKS_MAX_BYTES,
+    maxEntries: FAILED_GIVE_BACKS_MAX_ENTRIES,
+    maxKeys: FAILED_GIVE_BACKS_MAX_KEYS,
+    forgetAllMarker: FORGET_ALL_MARKER,
+    evicted: () => evictedGiveBackKeys,
+    noteEvicted: noteGiveBackEvicted,
+    recovery: giveBackOverflowRecovery,
+    resetEvicted: () => {
+        evictedGiveBackKeys.clear();
+    },
+    recoveryWindowMs: FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS
 };
 /** Gives `requests` back; on failure they are kept for the next call. */
 async function giveBackRequests(namespace, session, requests) {
@@ -6772,9 +7245,14 @@ async function giveBackRequests(namespace, session, requests) {
             ...session,
             forget_request: requests
         });
+        if (requests.includes(FORGET_ALL_MARKER))
+            forgetGiveBackEvicted(giveBackKey(namespace, session));
     }
     catch {
-        appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests);
+        appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests, {
+            collapseOnOverflow: FORGET_ALL_MARKER,
+            onKeyEvict: noteGiveBackEvicted
+        });
     }
 }
 /** Settles `requests` on daemon; on failure queues for next touch. */
@@ -6796,26 +7274,114 @@ async function settleRequests(namespace, session, requests) {
 }
 /**
  * Files the before-handler looked up for a call it let run, by
- * `namespace\0absolute path`, with the time it was recorded. The
- * after-handler consumes an entry once within [`TOUCH_PAIR_TTL_MS`].
+ * `namespace\0memory id\0content revision`, with the time it was recorded.
+ * The after-handler consumes one entry within [`TOUCH_PAIR_TTL_MS`].
  *
- * The pair belongs to one tool call, and hosts report the session on only
- * one side (the before event often has none while the after event names
- * one), so a session- or memory-keyed entry could never match. Memory-level
- * dedup is the daemon's delivery-key ledger; this only avoids repeating the
- * lookup, and the TTL keeps a stale entry from suppressing a later call.
+ * Keying by the resolved memory id (not only the path) means two memories
+ * behind paths that normalize to one key are separate entries: one call can
+ * never consume the other's record (F0372). An entry also carries the
+ * session and epoch it was recorded in, so a stale or cross-session entry
+ * does not suppress a later call's lookup. The pair belongs to one tool
+ * call, and hosts report the session on only one side, so a missing
+ * session on either side still pairs. Memory-level dedup is the daemon's
+ * delivery-key ledger; this only avoids repeating the lookup.
  */
 const beforeHandledTouches = new Map();
+let beforeHandledLookupSeq = 0;
 /** How long a before-handler record may suppress one after-handler lookup. */
 const TOUCH_PAIR_TTL_MS = 60_000;
-/** Key of one file-touch lookup pair (F0372). */
-function beforeHandledKey(namespace, path) {
-    return `${namespace}\u0000${path}`;
+/** Bound on remembered pairs: stale ones are pruned first. */
+const TOUCH_PAIR_MAX_ENTRIES = 256;
+/** Key of one remembered memory: namespace, id and content revision. */
+function beforeHandledKey(namespace, memoryId, revision = '') {
+    return `${namespace}\u0000${memoryId}\u0000${revision}`;
+}
+/** Key of a path-level pair: the before handler delivered snippets for this
+ *  path (pointers only), so the after handler need not look it up again. */
+function beforeHandledPathKey(namespace, path) {
+    return `${namespace}\u0000\u0001path\u0000${path}`;
+}
+/** Records the memories a before-handler lookup delivered for `path`. An
+ *  entry without `memoryKey` pairs a pointer-only delivery by path. */
+function recordBeforeHandled(namespace, entries, session, epoch = 0) {
+    const now = Date.now();
+    const lookupId = ++beforeHandledLookupSeq;
+    for (const [key, entry] of beforeHandledTouches) {
+        if (now - entry.at > TOUCH_PAIR_TTL_MS)
+            beforeHandledTouches.delete(key);
+    }
+    for (const entry of entries) {
+        // `memoryKey` is `id:valid_from`: the id names the memory, the revision
+        // the content version it was shown at.
+        let key;
+        if (entry.memoryKey) {
+            const sep = entry.memoryKey.indexOf(':');
+            key = beforeHandledKey(namespace, sep < 0 ? entry.memoryKey : entry.memoryKey.slice(0, sep), sep < 0 ? '' : entry.memoryKey.slice(sep + 1));
+        }
+        else {
+            key = beforeHandledPathKey(namespace, entry.path);
+        }
+        // Re-record at the newest position so the bound evicts the stalest.
+        beforeHandledTouches.delete(key);
+        beforeHandledTouches.set(key, {
+            at: now,
+            path: entry.path,
+            session,
+            epoch,
+            lookupId
+        });
+    }
+    while (beforeHandledTouches.size > TOUCH_PAIR_MAX_ENTRIES) {
+        const oldest = beforeHandledTouches.keys().next().value;
+        if (oldest === undefined)
+            break;
+        beforeHandledTouches.delete(oldest);
+    }
+}
+/** Consumes one fresh record for `path` that `session` and `epoch` may pair
+ *  with; true when the after handler can skip its duplicate lookup. */
+function consumeBeforeHandled(namespace, path, session, epoch = 0) {
+    const now = Date.now();
+    const prefix = `${namespace}\u0000`;
+    let matched;
+    for (const [key, entry] of beforeHandledTouches) {
+        if (!key.startsWith(prefix) || entry.path !== path)
+            continue;
+        if (now - entry.at > TOUCH_PAIR_TTL_MS) {
+            beforeHandledTouches.delete(key);
+            continue;
+        }
+        if (entry.epoch !== epoch)
+            continue;
+        if (entry.session !== undefined &&
+            session !== undefined &&
+            entry.session !== session)
+            continue;
+        // Keep scanning: a later record is the newer one.
+        matched = key;
+    }
+    if (matched === undefined)
+        return false;
+    // One before-handler lookup with several memories is one pair: consume
+    // every entry that lookup recorded for this path, leaving records from
+    // separate lookups alone.
+    const matchedLookup = beforeHandledTouches.get(matched)?.lookupId;
+    for (const [key, entry] of beforeHandledTouches) {
+        if (entry.lookupId === matchedLookup && entry.path === path) {
+            beforeHandledTouches.delete(key);
+        }
+    }
+    return true;
 }
 /** Test handle for the file-touch pair bookkeeping. */
 export const __fileTouchDedupTest = {
     key: beforeHandledKey,
-    ttlMs: TOUCH_PAIR_TTL_MS
+    ttlMs: TOUCH_PAIR_TTL_MS,
+    maxEntries: TOUCH_PAIR_MAX_ENTRIES,
+    record: recordBeforeHandled,
+    consume: consumeBeforeHandled,
+    size: () => beforeHandledTouches.size,
+    reset: () => beforeHandledTouches.clear()
 };
 export function parseFileMemoryHits(text) {
     const start = text.indexOf('{');
@@ -7048,6 +7614,13 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             ...(opts?.agentId ? { agent_id: opts.agentId } : {})
         }
         : {};
+    // The epoch this process last saw from the daemon. 0 when unknown (after
+    // a restart or a first touch): no real epoch equals it, so the daemon
+    // re-sends everything once and its reply re-derives the value (F0373).
+    const epochKey = giveBackKey(namespace, session);
+    const knownEpoch = sessionId
+        ? (mcpClient.knownContextEpoch(epochKey) ?? 0)
+        : undefined;
     // The caller's worktree, so the daemon reads that checkout's generation
     // and credits its task, as task_claim's `worktree` does.
     const projectRoot = opts?.projectRoot ?? effectiveProjectRoot(config);
@@ -7065,7 +7638,9 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     };
     const requestId = randomUUID();
     const retryKey = giveBackKey(namespace, session);
-    const retry = sessionId ? (failedGiveBacks.get(retryKey) ?? []) : [];
+    const queuedRetry = sessionId ? (failedGiveBacks.get(retryKey) ?? []) : [];
+    const overflowRecovery = Boolean(sessionId && giveBackOverflowRecovery(retryKey));
+    const retry = overflowRecovery ? [FORGET_ALL_MARKER] : queuedRetry;
     const settled = sessionId ? (settledPending.get(retryKey) ?? []) : [];
     const pending = Boolean(sessionId && opts?.pending);
     let body;
@@ -7074,14 +7649,22 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             ...call,
             files,
             request_id: requestId,
+            ...(knownEpoch !== undefined ? { known_epoch: knownEpoch } : {}),
             ...(pending ? { pending: true } : {}),
             ...(retry.length > 0 ? { forget_request: retry } : {}),
             ...(settled.length > 0 ? { settled } : {})
         })));
-        if (retry.length > 0)
+        if (retry.length > 0) {
             failedGiveBacks.delete(retryKey);
+            if (retry.includes(FORGET_ALL_MARKER))
+                forgetGiveBackEvicted(retryKey);
+        }
         if (settled.length > 0)
             settledPending.delete(retryKey);
+        // Adopt the daemon's epoch: the next touch compares against it, not
+        // against this process's memory of an older one (F0373).
+        if (sessionId && mcpClient)
+            mcpClient.noteContextEpoch(epochKey, body.context_epoch);
         // A daemon older than file_touch answers as the old planner: each file
         // is looked up as a plain memories_for_file call, as before.
         if (!Array.isArray(body.files)) {
@@ -7127,7 +7710,13 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
         const projectRoot = opts?.projectRoot ?? opts?.recordLedgerDir;
         if (projectRoot) {
             try {
-                const bridges = extractConceptualBridges(memories);
+                // Bridges arrive both per hit and, from the planner, at the top level
+                // of the reply: persist both or an out-of-band bridge set is dropped
+                // (F0604).
+                const bridges = extractConceptualBridges([
+                    ...(Array.isArray(body.conceptual_bridges) ? [body] : []),
+                    ...memories
+                ]);
                 if (bridges.length > 0)
                     persistConceptualBridges(projectRoot, bridges);
             }
@@ -7147,7 +7736,10 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
                 session,
                 ...(pending ? { pending: true } : {})
             });
-        const snippets = parseRawFileRecallEntries(JSON.stringify(entry), path).map((e) => e.snippet);
+        const parsed = parseRawFileRecallEntries(JSON.stringify(entry), path);
+        const snippets = parsed.map((e) => e.snippet);
+        const hasPointer = parsed.some((e) => e.pointer === true);
+        const memoryIds = parsed.flatMap((e) => e.dedupKey && !e.pointer ? [e.dedupKey] : []);
         // A lookup that failed or was skipped is named: it is not a file with
         // nothing found.
         const notLookedUp = asString(entry.not_looked_up);
@@ -7166,14 +7758,22 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             path,
             request: requestId,
             label: asString(entry.resolved_path) ?? path,
-            snippets
+            snippets,
+            memoryIds,
+            hasPointer
         });
     }
     // What the daemon left out (files past its cap, pointers past the
     // budget), as one line of its own.
     const overflow = asString(body.overflow);
     if (overflow)
-        out.push({ path: '', label: '', snippets: [overflow] });
+        out.push({
+            path: '',
+            label: '',
+            snippets: [overflow],
+            memoryIds: [],
+            hasPointer: false
+        });
     return out;
 }
 /**
@@ -8158,15 +8758,21 @@ function rememberWorkingSetInjection(scope, fingerprint) {
     }
 }
 function forgetWorkingSetInjections(sessionId) {
-    const sid = sessionId ?? '__default__';
+    // Injection keys are only ever written for a real session id (the scope
+    // rejects an empty one), so a sessionless call has nothing to forget. It
+    // must not match a real session literally named '__default__' (F0467).
+    if (!sessionId)
+        return;
     for (const key of workingSetInjectionFingerprints.keys()) {
         const scope = JSON.parse(key);
-        if (scope[2] === sid)
+        if (scope[2] === sessionId)
             workingSetInjectionFingerprints.delete(key);
     }
 }
 function sessionEpochState(sessionId) {
-    const sid = sessionId ?? '__default__';
+    // One key type for "no session": a unique symbol can never collide with a
+    // real session id, not even one literally named '__default__' (F0467).
+    const sid = sessionId ?? SESSIONLESS_PENDING_KEY;
     let state = sessionEpochs.get(sid);
     if (!state) {
         state = { epoch: 0, baselineInjectedEpoch: -1, seenFiles: new Set() };
@@ -8193,7 +8799,7 @@ export function sessionSeenFiles(sessionId) {
     return sessionEpochState(sessionId).seenFiles;
 }
 export function resetSessionEpoch(sessionId) {
-    sessionEpochs.delete(sessionId ?? '__default__');
+    sessionEpochs.delete(sessionId ?? SESSIONLESS_PENDING_KEY);
     forgetWorkingSetInjections(sessionId);
     clearPendingPrefetchForSession(sessionId);
 }
@@ -8893,14 +9499,13 @@ const executeAfterHandler = async (output, secondArg) => {
             // (F0388/F0390).
             const dedupKey = `${sessionId ?? '__no_session__'}:${agentId ?? ''}:${epoch}:${fp}`;
             const seen = sessionSeenFiles(sessionId);
-            // A before-handler record for this path, still fresh, means the lookup
-            // for this call already happened: consume it once (F0372).
-            const pairKey = beforeHandledKey(config.namespace, fp);
-            const pairedAt = beforeHandledTouches.get(pairKey);
-            if (pairedAt !== undefined)
-                beforeHandledTouches.delete(pairKey);
-            if (pairedAt !== undefined &&
-                Date.now() - pairedAt <= TOUCH_PAIR_TTL_MS) {
+            // A before-handler record for one of this path's memories, still
+            // fresh and from this session and epoch, means the lookup for this
+            // call already happened: consume it once (F0372).
+            const pairSession = sessionId
+                ? callerSession(sessionId).sessionId
+                : undefined;
+            if (consumeBeforeHandled(config.namespace, fp, pairSession, currentSessionEpoch(pairSession))) {
                 // The before-handler already looked this file up for the call.
             }
             else if (!seen.has(dedupKey)) {
@@ -9078,6 +9683,9 @@ const executeBeforeHandler = async (input) => {
     }
     // Bug 5: file-touch recall, for every file the call touches.
     let recalls = [];
+    // The top-level session the recall ran for: the pair key the after
+    // handler pairs with (F0372).
+    let recallPairSession;
     if (isFileTouchTool(toolName)) {
         const files = extractFilePaths(args, altArgs, input?.input).map((f) => absoluteToolPath(f, agentDirFromCtx(pluginCtx)));
         const sessionId = hostSessionId ?? activeSessionId;
@@ -9090,6 +9698,7 @@ const executeBeforeHandler = async (input) => {
         const prefetchSessionId = sessionId
             ? callerSession(sessionId).sessionId
             : sessionId;
+        recallPairSession = prefetchSessionId ?? undefined;
         recalls = await prefetchMemoriesForFiles(config.namespace, files, {
             recordLedgerDir: config.projectRoot,
             projectRoot: config.projectRoot,
@@ -9104,16 +9713,20 @@ const executeBeforeHandler = async (input) => {
     // The call runs: its recall is delivered, and the after-handler need not
     // look these files up again.
     const delivered = async () => {
-        if (beforeHandledTouches.size > 256)
-            beforeHandledTouches.clear();
         await confirmPrefetchDelivery(config.namespace, recalls);
-        // Keyed by absolute path (F0372): the after event may name a session the
-        // before event did not, so a session-scoped key could never match. The
-        // entry is consumed once and expires.
-        const now = Date.now();
-        for (const r of recalls)
-            if (r.path)
-                beforeHandledTouches.set(beforeHandledKey(config.namespace, r.path), now);
+        // Keyed by memory id and content revision (F0372): the after event may
+        // name a session the before event did not, so a missing session still
+        // pairs, but a record from another session or epoch never suppresses.
+        recordBeforeHandled(config.namespace, recalls.flatMap((r) => {
+            if (!r.path)
+                return [];
+            // A pointer-only delivery pairs by path; an error or not-looked-up
+            // line is a snippet but not a pointer, so the after handler retries
+            // that lookup instead of trusting a failed one.
+            if (r.memoryIds.length === 0)
+                return r.hasPointer ? [{ path: r.path }] : [];
+            return r.memoryIds.map((memoryKey) => ({ memoryKey, path: r.path }));
+        }), recallPairSession, currentSessionEpoch(recallPairSession));
     };
     if (block) {
         input.additionalContext = block;
@@ -9658,7 +10271,7 @@ export function lastAssistantExcerpt(transcriptPath, max = HANDOFF_EXCERPT_MAX) 
         if (!assistant)
             continue;
         const said = messageText(message.content).replace(/\s+/g, ' ').trim();
-        if (said)
+        if (said && !/^no response requested\.?$/i.test(said))
             return said.slice(0, max);
     }
     return undefined;

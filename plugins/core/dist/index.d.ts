@@ -361,7 +361,7 @@ export declare function sessionEventAuthBinding(endpoint: string, token: string 
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
  * it again when the report goes out.
  */
-export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string): boolean;
+export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, tokenless?: boolean): boolean;
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
     private readonly token;
@@ -372,6 +372,13 @@ export declare class NeuroStrataMCPClient {
     private pendingRoot;
     /** Lifecycle reports that empty the context, sent but not answered yet. */
     private reportsInFlight;
+    /** The daemon's context epoch last seen per bounded session key. The
+     *  epoch is the daemon's generation counter, not this process's guess:
+     *  a clear or compaction in another process advances it, so a touch
+     *  sends the stale known_epoch and the daemon re-sends what the caller
+     *  may have lost (F0373). Empty after a restart, so the first touch
+     *  re-derives it from the daemon's reply instead of trusting memory. */
+    private contextEpochs;
     /** Daemon memory advisory captured on the last errored tool call, drained by
      *  the plugin's execute.after handler so the agent sees it as a suffix line
      *  rather than an opaque throw. Cleared on every callTool. */
@@ -397,13 +404,27 @@ export declare class NeuroStrataMCPClient {
      * of the old epoch.
      */
     recallEpochUnsure(): Promise<boolean>;
+    /** The daemon's context epoch this process last saw for a session, if
+     *  any. Unknown after a restart: the first touch sends 0 as known_epoch,
+     *  which no real epoch equals, so the daemon re-sends everything once and
+     *  its reply re-derives the value (F0373). */
+    knownContextEpoch(key: string): number | undefined;
+    /** Adopts the daemon's epoch from a file-touch reply. */
+    noteContextEpoch(key: string, epoch: unknown): void;
     private postSessionEventOnce;
     /**
      * Sends a lifecycle report after any earlier ones still pending for
-     * `projectRoot`, keeping order. A report the daemon did not answer is
-     * kept for a retry before this session's next NeuroStrata call. When an
-     * earlier report finds the daemon still away, this one is queued without
-     * a second request, so a hook waits for one timeout at most.
+     * `projectRoot`, keeping order. The report is persisted before it is
+     * posted so a hook killed mid-request leaves it in `pending_events` for
+     * the next start to flush. Once the daemon answers, the exact queued
+     * entry is removed (including a non-retriable answer such as 404 from an
+     * older daemon); only a retriable failure keeps it queued. When the
+     * queue is at its cap, earlier reports go out first so persisting this
+     * one cannot evict a report the daemon can take now. A queue still full
+     * of reports bound to another endpoint or token lets this one sit over
+     * the cap rather than evicting them. When an earlier report
+     * finds the daemon still away, this one stays queued without a second
+     * request, so a hook waits for one timeout at most.
      */
     sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
     /**
@@ -412,8 +433,12 @@ export declare class NeuroStrataMCPClient {
      * is away; that report and the later ones stay. Two runners may send the
      * same report: the daemon applies a replay as a no-op (an end finds the
      * claim already ended, a start finds it already moved).
+     *
+     * `excludeId` skips one entry that the caller is already sending, so the
+     * same report is not posted twice in one call while still letting earlier
+     * pending reports go first.
      */
-    flushSessionEvents(projectRoot: string): Promise<boolean>;
+    flushSessionEvents(projectRoot: string, excludeId?: string): Promise<boolean>;
     /** Bind the folder whose pending reports go out before the next call. */
     watchPendingSessionEvents(projectRoot: string): void;
     listToolNames(timeoutMs?: number): Promise<string[]>;
@@ -660,6 +685,14 @@ export interface WorkingSetState {
     /** sha of the Golden Rule lines last sent to the agent (empty fingerprint
      *  when never sent); lets later frames omit an unchanged rules block. */
     golden_injected_fingerprint: string;
+    /** Keyed integrity of `golden_injected_fingerprint` (HMAC under the
+     *  project's injection key, bound to the session id). A mark without a
+     *  matching MAC is treated as never sent (F0587). Empty when unset. */
+    golden_injected_mac: string;
+    /** sha of the exact text the injection gate last delivered, after any
+     *  omitted-rules re-render. Audit mark only: send decisions read
+     *  `last_injected_fingerprint` (F0524/F0591). Empty when never delivered. */
+    last_delivered_fingerprint: string;
     roots: WorkingSetNode[];
     young_gen: WorkingSetNode[];
     evicted_stubs: WorkingSetStub[];
@@ -684,6 +717,8 @@ export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promi
 export declare const __workingSetTest: {
     projectId(projectRoot: string): string | null;
     truncateEscapedToken(text: string, maxBytes: number): string;
+    goldenMarkMac(projectRoot: string, sessionId: string, golden: string): string;
+    injectionKeyPath(projectRoot: string): string;
 };
 /** Mirrors the first-match Rust/Lean working-set decision table exactly. */
 export declare function evaluateWorkingSetEviction(input: {
@@ -757,6 +792,9 @@ export declare function renderWorkingSetFrame(state: WorkingSetState, activeSess
     usedBytes: number;
     fingerprint: string;
     goldenFingerprint: string;
+    /** Which Golden Rule rendering arm produced the frame: a test-visible
+     *  marker so a branch is asserted, never inferred from its output. */
+    goldenBranch: 'none' | 'full' | 'shortened' | 'manifest' | 'suppressed';
 };
 /** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
 export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
@@ -857,6 +895,14 @@ export declare function runWorkingSetToolCycle(input: {
     /** @deprecated Results are never shortened; always false. */
     dehydrated: false;
 }>;
+/** What a working-set cycle tells the injection gate about the frame it
+ *  decided on. */
+interface WorkingSetInjectionCycle {
+    changed: boolean;
+    frame?: string;
+    fingerprint?: string;
+    goldenFingerprint?: string;
+}
 /**
  * Decide what a hook appends for the working-set frame. Golden Rule text is
  * sent whole at session start and again only when the rule lines themselves
@@ -871,12 +917,7 @@ export declare function runWorkingSetToolCycle(input: {
  * It never throws: a Stop hook that fails blocks the turn end, so any error
  * falls back to the cycle's own frame, rules included.
  */
-export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
-    changed: boolean;
-    frame?: string;
-    fingerprint?: string;
-    goldenFingerprint?: string;
-}, options?: {
+export declare function workingSetInjection(scope: WorkingSetScope, cycle: WorkingSetInjectionCycle, options?: {
     sessionStart?: boolean;
     subagent?: boolean;
 }): Promise<string>;
@@ -884,7 +925,7 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, fallback: WorkingSetState): Promise<void>;
+export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, fallback: WorkingSetState, delivered?: string): Promise<void>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 /**
@@ -940,22 +981,61 @@ type TouchSession = {
 };
 declare function boundedSessionKey(session: TouchSession): string;
 declare function giveBackKey(namespace: string, session: TouchSession): string;
-/** Adds `requests` to `map`'s list for `key`, once each, newest kept. */
-declare function appendBounded(map: Map<string, string[]>, key: string, requests: string[]): void;
+/** Adds `requests` to `map`'s list for `key`, once each, newest kept, and
+ *  bounds the list by bytes rather than by a small entry count: an outage
+ *  that fails 65 give-backs must not lose the oldest one silently (F0382).
+ *  `collapseOnOverflow` replaces an overflowing queue with a recovery marker
+ *  instead of dropping ids that may have no other way to be forgotten, and
+ *  `evictKeys: false` keeps every session key. */
+declare function appendBounded(map: Map<string, string[]>, key: string, requests: string[], options?: {
+    collapseOnOverflow?: string;
+    evictKeys?: boolean;
+    onKeyEvict?: (key: string) => void;
+}): void;
+/** Remembers that `key`'s failed give-back queue was evicted at the session
+ *  key bound, bounded by key count, so its next touch sends one wildcard. */
+declare function noteGiveBackEvicted(key: string, now?: number): void;
+/** Whether `key` should send an eviction wildcard on this touch: its queue
+ *  was evicted and the record is still fresh, expired lazily. A queued
+ *  give-back does not suppress it: the wildcard covers those requests too,
+ *  so a new failed request queued before the next touch is not lost. */
+declare function giveBackOverflowRecovery(key: string, now?: number): boolean;
 /** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
 export declare const __giveBackTest: {
     sessionKey: typeof boundedSessionKey;
     giveBackKey: typeof giveBackKey;
     appendBounded: typeof appendBounded;
     failed: () => Map<string, string[]>;
-    max: number;
+    maxBytes: number;
+    maxEntries: number;
+    maxKeys: number;
+    forgetAllMarker: string;
+    evicted: () => Map<string, number>;
+    noteEvicted: typeof noteGiveBackEvicted;
+    recovery: typeof giveBackOverflowRecovery;
+    resetEvicted: () => void;
+    recoveryWindowMs: number;
 };
-/** Key of one file-touch lookup pair (F0372). */
-declare function beforeHandledKey(namespace: string, path: string): string;
+/** Key of one remembered memory: namespace, id and content revision. */
+declare function beforeHandledKey(namespace: string, memoryId: string, revision?: string): string;
+/** Records the memories a before-handler lookup delivered for `path`. An
+ *  entry without `memoryKey` pairs a pointer-only delivery by path. */
+declare function recordBeforeHandled(namespace: string, entries: {
+    memoryKey?: string;
+    path: string;
+}[], session?: string, epoch?: number): void;
+/** Consumes one fresh record for `path` that `session` and `epoch` may pair
+ *  with; true when the after handler can skip its duplicate lookup. */
+declare function consumeBeforeHandled(namespace: string, path: string, session?: string, epoch?: number): boolean;
 /** Test handle for the file-touch pair bookkeeping. */
 export declare const __fileTouchDedupTest: {
     key: typeof beforeHandledKey;
     ttlMs: number;
+    maxEntries: number;
+    record: typeof recordBeforeHandled;
+    consume: typeof consumeBeforeHandled;
+    size: () => number;
+    reset: () => void;
 };
 export interface FileMemoryHit {
     id: string;
@@ -970,6 +1050,14 @@ export interface FileRecall {
     /** The name the block is shown under: the daemon's resolved_path. */
     label: string;
     snippets: string[];
+    /** The memories shown whole, as `id:valid_from`: the pair key the after
+     *  handler consumes (F0372). Pointers are not delivered content. */
+    memoryIds: string[];
+    /** A pointer (`not_shown`) was among the snippets: a path-level pair lets
+     *  the after handler skip its duplicate lookup. Error and not-looked-up
+     *  lines are snippets too, but they are not pointers: their lookup still
+     *  has to happen. */
+    hasPointer: boolean;
     /** The file-touch call that recorded it as sent. */
     request?: string;
 }

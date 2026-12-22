@@ -24,6 +24,12 @@ pub struct MemoryWriteReport {
     pub decision: DedupDecision,
     pub dedup_hint: Option<DedupHint>,
     pub linked_existing_id: Option<String>,
+    /// Exact-copy reuse: the task ids whose `extracted_from` link is now saved
+    /// on the reused row (already present, or merged by this call).
+    pub linked_task_ids: Vec<String>,
+    /// Exact-copy reuse: the declared task ids that name no row, so no link was
+    /// saved for them. Never silently dropped: the reply names each one.
+    pub missing_task_ids: Vec<String>,
     /// The embedding of the content that was offered, so a caller can look up
     /// its nearest neighbours without embedding the text a second time.
     pub vector: Vec<f32>,

@@ -237,7 +237,6 @@ jobs:
       # The Lean parity test builds proofs/ via lake, so every shard needs
       # elan and the cached proof outputs, not only the formal job.
       - name: Cache Lean toolchain
-        id: cache-elan
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.elan
@@ -247,7 +246,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: proofs/.lake
-          key: ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json', 'proofs/**/*.lean') }}
+          # ns-842 V5: restore-keys must be literal prefixes of key.
+          key: ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json') }}-${{ hashFiles('proofs/**/*.lean') }}
           restore-keys: |
             ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json') }}-
 
@@ -313,7 +313,6 @@ jobs:
       # formal kernel with rustc and Kani, not the workspace cargo graph.
 
       - name: Cache Lean toolchain
-        id: cache-elan
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.elan
@@ -323,7 +322,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: proofs/.lake
-          key: ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json', 'proofs/**/*.lean') }}
+          # ns-842 V5: restore-keys must be literal prefixes of key.
+          key: ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json') }}-${{ hashFiles('proofs/**/*.lean') }}
           restore-keys: |
             ${{ runner.os }}-lake-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.lean', 'proofs/lake-manifest.json') }}-
 
@@ -719,6 +719,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The store-split verifier pins the clean M0 baseline commit and its
+          # git history; the default shallow checkout does not carry either.
+          fetch-depth: 0
 
       - name: Install tools
         shell: bash
@@ -750,6 +754,32 @@ jobs:
       - name: Task coverage gate self-test
         shell: bash
         run: bash scripts/test-task-coverage-gate.sh
+
+      # The verifier and source guards are the mechanical contract for the
+      # ladybug store split (#858). Run its self-test and the approved-delta
+      # gate here so drift fails CI instead of depending on a hand run.
+      - name: Store split verifier self-test
+        shell: bash
+        run: bash scripts/test-verify-store-split.sh
+
+      - name: Store split M0 approved-delta gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_dir="$RUNNER_TEMP/ladybug-module-split-base-45b91cbd"
+          mkdir -p "$base_dir"
+          git archive 45b91cbd16069b11cb723de87dffb5e02c0c6165 | tar -x -C "$base_dir"
+          python3 scripts/verify-store-split.py inventory \
+            --root "$base_dir" \
+            --out "$RUNNER_TEMP/ladybug-module-split-baseline-inventory.json"
+          python3 scripts/verify-store-split.py verify \
+            --base "$RUNNER_TEMP/ladybug-module-split-baseline-inventory.json" \
+            --approved-delta docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json \
+            --root .
+
+      - name: Store split layout report
+        shell: bash
+        run: python3 scripts/verify-store-split.py layout --root .
 
   # The staged-quality gate is a local pre-commit path. These tests keep the
   # gate honest, and a shell-only run exercises it server-side so `--no-verify`
@@ -841,6 +871,32 @@ jobs:
           echo "gate files:"
           git diff --cached --name-only
           bash scripts/check-staged-quality.sh
+
+  # S9 (ns-822): Bash 3.2 compatibility evidence for staged-quality scripts.
+  staged-quality-bash32:
+    name: staged-quality (macos bash 3.2)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Bash version
+        shell: bash
+        run: /bin/bash --version
+
+      - name: Install tools
+        shell: bash
+        run: |
+          brew install shellcheck jq coreutils flock
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Gate fixture tests (system bash 3.2)
+        shell: bash
+        run: /bin/bash scripts/test-staged-quality.sh
+
+      - name: Auto-fix fixture tests (system bash 3.2)
+        shell: bash
+        run: /bin/bash scripts/test-fix-staged-quality.sh
 
   # The dependency graph carries known advisories, so the audit is a gate
   # rather than a report: cargo-audit fails the job on any vulnerability that

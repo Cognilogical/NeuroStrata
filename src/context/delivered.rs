@@ -30,6 +30,27 @@ impl EpochStart {
     }
 }
 
+/// Outcome of [`DeliveredLedger::record`] and
+/// [`DeliveredLedger::record_with_generation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum RecordOutcome {
+    /// Keys were recorded for the scope/request.
+    Recorded,
+    /// The planned epoch no longer matches the scope's current epoch.
+    StaleEpoch,
+    /// A wildcard recovery landed after the reply began planning.
+    StaleGeneration,
+    /// The request was already given up by its caller.
+    GivenUp,
+}
+
+impl RecordOutcome {
+    pub fn is_recorded(self) -> bool {
+        matches!(self, Self::Recorded)
+    }
+}
+
 /// One delivery scope. A subagent (`agent_id` set) has its own context, so it
 /// is its own scope. A session id is trusted only within one identity: the
 /// same id sent by another principal is another scope.
@@ -118,6 +139,10 @@ pub struct OnceOnlyPlanIndexed {
 pub struct ReplyContext {
     pub scope: SessionScope,
     pub epoch: u64,
+    /// The scope's wildcard-recovery generation when this reply was opened:
+    /// [`DeliveredLedger::record_with_generation`] refuses the record if a
+    /// `forget_request: "*"` landed while the reply was being planned.
+    pub generation: u64,
     pub request: Option<String>,
     pub pending: bool,
 }
@@ -253,6 +278,10 @@ struct RequestRecord {
 #[derive(Default)]
 struct ScopeState {
     epoch: u64,
+    /// Bumped by wildcard recovery (`forget_all`), which keeps the epoch but
+    /// invalidates every reply that was already being planned: its record
+    /// must not re-add keys the recovery just released.
+    forget_generation: u64,
     /// Each delivered key with the requests that recorded it; `None` is a
     /// record with no request, settled at once.
     delivered: HashMap<String, HashSet<Option<String>>>,
@@ -640,7 +669,8 @@ impl DeliveredLedger {
     /// the session or it has ended: the reply then leaves nothing out and records nothing.
     /// Lifecycle reports name no agent, so a subagent's own compaction can
     /// go unheard.
-    /// Call it when the request begins and pass the epoch to [`Self::record`]:
+    /// Call it when the request begins and pass the epoch and generation to
+    /// [`Self::record_with_generation`]:
     /// a clear or compact in between then records nothing.
     pub fn open_reply(
         &self,
@@ -718,9 +748,11 @@ impl DeliveredLedger {
             }
             _ => {}
         }
+        let generation = self.forget_generation(&scope);
         Ok(Some(ReplyContext {
             scope,
             epoch,
+            generation,
             request,
             pending,
         }))
@@ -728,6 +760,16 @@ impl DeliveredLedger {
 
     pub fn epoch(&self, scope: &SessionScope) -> u64 {
         self.lock().scopes.get(scope).map_or(0, |s| s.epoch)
+    }
+
+    /// The scope's wildcard-recovery generation: a reply captures it before
+    /// planning and passes it to [`Self::record_with_generation`], so a
+    /// `forget_all` that lands while it is in flight refuses its record.
+    pub fn forget_generation(&self, scope: &SessionScope) -> u64 {
+        self.lock()
+            .scopes
+            .get(scope)
+            .map_or(0, |s| s.forget_generation)
     }
 
     /// Whether `key` went out to this scope's context and counts now: a
@@ -754,7 +796,7 @@ impl DeliveredLedger {
 
     #[cfg(test)]
     pub fn mark_delivered(&self, scope: &SessionScope, keys: &[String]) {
-        self.record(scope, None, None, false, keys);
+        let _ = self.record(scope, None, None, false, keys);
     }
 
     /// The guard allowed a pending request: its keys now count.
@@ -768,14 +810,21 @@ impl DeliveredLedger {
         }
     }
 
-    /// Records `keys` as sent. A request its caller already gave up on
-    /// records nothing, and one given up later is forgotten. A reply planned
-    /// in `epoch` records nothing once a clear, compact or end has ended that
-    /// epoch: the new context never got it, and `false` is returned so the
-    /// caller can put back what it left out. A `pending` request (the guard
-    /// may still deny the call) never counts as delivered until
-    /// [`Self::settle`]; if settlement does not arrive within
+    /// Records `keys` as sent.
+    ///
+    /// Returns [`RecordOutcome::Recorded`] when the keys are recorded.
+    /// Returns [`RecordOutcome::StaleEpoch`] when `epoch` does not match the
+    /// scope's current epoch (a clear/compact/end happened after planning): the
+    /// new context never got these keys, so the caller must restore what it
+    /// left out. Returns [`RecordOutcome::GivenUp`] when the request was
+    /// already given up: the request is forgotten and nothing is recorded.
+    /// Returns [`RecordOutcome::StaleGeneration`] when a wildcard recovery
+    /// landed after planning began.
+    ///
+    /// A `pending` request (the guard may still deny the call) never counts as
+    /// delivered until [`Self::settle`]; if settlement does not arrive within
     /// [`SETTLE_AFTER`], the request expires and its keys are resent.
+    #[cfg(test)]
     pub fn record(
         &self,
         scope: &SessionScope,
@@ -783,18 +832,37 @@ impl DeliveredLedger {
         request: Option<&str>,
         pending: bool,
         keys: &[String],
-    ) -> bool {
+    ) -> RecordOutcome {
+        self.record_with_generation(scope, epoch, None, request, pending, keys)
+    }
+
+    /// Like `record` for a reply that began planning at `generation`: a
+    /// wildcard recovery (`forget_request: "*"`) that landed in between
+    /// refuses the record ([`RecordOutcome::StaleGeneration`]), so the late
+    /// reply cannot suppress keys the recovery released.
+    pub fn record_with_generation(
+        &self,
+        scope: &SessionScope,
+        epoch: Option<u64>,
+        generation: Option<u64>,
+        request: Option<&str>,
+        pending: bool,
+        keys: &[String],
+    ) -> RecordOutcome {
         let mut inner = self.lock();
         let max_requests = inner.max_requests;
         let state = inner.touch(scope);
         if epoch.is_some_and(|e| e != state.epoch) {
-            return false;
+            return RecordOutcome::StaleEpoch;
+        }
+        if generation.is_some_and(|g| g != state.forget_generation) {
+            return RecordOutcome::StaleGeneration;
         }
         if let Some(request) = request {
             match state.requests.get(request).map(|record| &record.what) {
                 Some(Request::GivenUp) => {
                     state.requests.remove(request);
-                    return false;
+                    return RecordOutcome::GivenUp;
                 }
                 // A replayed request id: its earlier record is taken back
                 // first, so one give-back covers it.
@@ -818,7 +886,19 @@ impl DeliveredLedger {
                 .or_default()
                 .insert(holder.clone());
         }
-        true
+        RecordOutcome::Recorded
+    }
+
+    /// Forget everything recorded for this scope in its current epoch (the
+    /// `forget_request: "*"` recovery path when a caller lost a request id):
+    /// the next touch sends its memories again. Keeps the epoch and lifecycle
+    /// state.
+    pub fn forget_all(&self, scope: &SessionScope) {
+        if let Some(state) = self.lock().scopes.get_mut(scope) {
+            state.delivered.clear();
+            state.requests.clear();
+            state.forget_generation = state.forget_generation.wrapping_add(1);
+        }
     }
 
     /// The caller gave up waiting for `request`, or the agent never got its
@@ -889,11 +969,11 @@ mod tests {
         // A scope's first call opens epoch 1 even as a resume.
         let planned = l.begin_epoch(&s, EpochStart::Resume);
         assert_eq!(planned, 1);
-        l.record(&s, Some(1), Some("r1"), false, &keys("m1#a"));
+        let _ = l.record(&s, Some(1), Some("r1"), false, &keys("m1#a"));
         assert_eq!(l.begin_epoch(&s, EpochStart::Clear), 2);
-        l.record(&s, Some(planned), None, false, &keys("m1#a"));
+        let _ = l.record(&s, Some(planned), None, false, &keys("m1#a"));
         assert!(!l.is_delivered(&s, "m1#a"));
-        l.record(&s, Some(2), None, false, &keys("m1#a"));
+        let _ = l.record(&s, Some(2), None, false, &keys("m1#a"));
         assert!(l.is_delivered(&s, "m1#a"));
         l.forget_request(&s, "r1");
         assert!(l.is_delivered(&s, "m1#a"), "an old-epoch give-back");
@@ -1002,12 +1082,12 @@ mod tests {
             // A reply planned before the clear still records nothing. The
             // give-up belonged to the old epoch and is gone with it, so a
             // reused request id records normally in the new one (F0376/V14).
-            l.record(&of(calls, None), Some(epoch), None, false, &keys("m1#a"));
+            let _ = l.record(&of(calls, None), Some(epoch), None, false, &keys("m1#a"));
             assert!(
                 !l.is_delivered(&of(calls, None), "m1#a"),
                 "a reply planned before the clear records nothing"
             );
-            l.record(&of(calls, None), None, Some("r1"), false, &keys("m1#a"));
+            let _ = l.record(&of(calls, None), None, Some("r1"), false, &keys("m1#a"));
             assert!(
                 l.is_delivered(&of(calls, None), "m1#a"),
                 "the old epoch's give-up does not poison the reused id"
@@ -1220,10 +1300,36 @@ mod tests {
         assert!(e2 > e1);
         // Same request id in the new epoch must be recordable (old GivenUp cleared).
         let recorded = l.record(&s, None, Some("req-1"), false, &keys("m1#a"));
-        assert!(recorded, "reused request id must record in the new epoch");
+        assert_eq!(
+            recorded,
+            RecordOutcome::Recorded,
+            "reused request id must record in the new epoch"
+        );
         assert!(l.is_delivered(&s, "m1#a"));
         // Suppression follows normal delivery rules (reported session).
         let _ = e2;
+    }
+
+    #[test]
+    fn record_reports_stale_epoch_and_given_up_separately() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e1 = l.begin_session_epoch(&s, EpochStart::Startup);
+        // stale epoch refusal
+        l.begin_session_epoch(&s, EpochStart::Clear);
+        let stale = l.record(&s, Some(e1), Some("r1"), false, &keys("m1#a"));
+        assert_eq!(stale, RecordOutcome::StaleEpoch);
+        assert!(!l.is_delivered(&s, "m1#a"));
+
+        // given-up request refusal (in current epoch)
+        l.forget_request(&s, "r2");
+        let given_up = l.record(&s, None, Some("r2"), false, &keys("m2#b"));
+        assert_eq!(given_up, RecordOutcome::GivenUp);
+        assert!(!l.is_delivered(&s, "m2#b"));
+
+        // normal record
+        let ok = l.record(&s, None, Some("r3"), false, &keys("m3#c"));
+        assert_eq!(ok, RecordOutcome::Recorded);
+        assert!(l.is_delivered(&s, "m3#c"));
     }
 
     #[test]
@@ -1241,7 +1347,7 @@ mod tests {
         l.begin_session_epoch(&s, EpochStart::Resume);
         assert!(l.suppresses_delivery(&s, "m1#a"), "resume keeps the set");
 
-        l.record(&s, Some(lease.epoch), Some("stale"), false, &keys("m2#b"));
+        let _ = l.record(&s, Some(lease.epoch), Some("stale"), false, &keys("m2#b"));
         assert!(!l.is_delivered(&s, "m2#b"), "pre-end reply is stale");
         assert!(
             !l.suppresses_delivery(&s, "m2#b"),
@@ -1292,7 +1398,7 @@ mod tests {
         let l = DeliveredLedger::new(8);
         let sc = scope("s1", None);
         l.begin_session_epoch(&sc, EpochStart::Resume);
-        l.record(&sc, Some(l.epoch(&sc)), Some("r1"), true, &keys("m1#a"));
+        let _ = l.record(&sc, Some(l.epoch(&sc)), Some("r1"), true, &keys("m1#a"));
         assert!(!l.is_delivered(&sc, "m1#a")); // pending
         let lease = l
             .open_reply(
@@ -1302,7 +1408,7 @@ mod tests {
             .unwrap()
             .expect("lease");
         assert!(l.is_delivered(&sc, "m1#a"));
-        l.record(&sc, Some(lease.epoch), Some("r2"), false, &keys("m2#b"));
+        let _ = l.record(&sc, Some(lease.epoch), Some("r2"), false, &keys("m2#b"));
         let lease2 = l
             .open_reply(
                 &serde_json::json!({"session_id":"s1","forget_request":"r2"}),
@@ -1325,10 +1431,10 @@ mod tests {
     fn a_request_given_up_before_it_finished_records_nothing() {
         let (l, s) = (settled_at_once(), scope("s1", None));
         l.forget_request(&s, "req-1");
-        l.record(&s, None, Some("req-1"), false, &keys("m1#a"));
+        let _ = l.record(&s, None, Some("req-1"), false, &keys("m1#a"));
         assert!(!l.is_delivered(&s, "m1#a"));
         // Another request still records.
-        l.record(&s, None, Some("req-2"), false, &keys("m1#a"));
+        let _ = l.record(&s, None, Some("req-2"), false, &keys("m1#a"));
         assert!(l.is_delivered(&s, "m1#a"));
     }
 
@@ -1341,8 +1447,8 @@ mod tests {
     #[test]
     fn a_request_given_up_after_it_finished_sends_its_keys_again() {
         let (l, s) = (settled_at_once(), scope("s1", None));
-        l.record(&s, None, Some("req-1"), false, &keys("m1#a"));
-        l.record(&s, None, Some("req-2"), false, &keys("m2#b"));
+        let _ = l.record(&s, None, Some("req-1"), false, &keys("m1#a"));
+        let _ = l.record(&s, None, Some("req-2"), false, &keys("m2#b"));
         l.forget_request(&s, "req-1");
         assert!(!l.is_delivered(&s, "m1#a"));
         assert!(l.is_delivered(&s, "m2#b"));
@@ -1377,17 +1483,17 @@ mod tests {
     fn a_pending_request_does_not_suppress_another() {
         let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.record(&s, Some(e), Some("edit"), true, &keys("r#a"));
+        let _ = l.record(&s, Some(e), Some("edit"), true, &keys("r#a"));
         assert!(!l.is_delivered(&s, "r#a"), "an edit the guard may deny");
-        l.record(&s, Some(e), Some("read"), false, &keys("r#a"));
+        let _ = l.record(&s, Some(e), Some("read"), false, &keys("r#a"));
         assert!(l.is_delivered(&s, "r#a"), "a read counts at once");
         l.forget_request(&s, "edit");
         assert!(l.is_delivered(&s, "r#a"), "the read still holds it");
         let settled =
             DeliveredLedger::with_timing(8, SESSION_IDLE_EXPIRY, SETTLE_AFTER, REQUEST_RETENTION);
         let e = settled.begin_epoch(&s, EpochStart::Startup);
-        settled.record(&s, Some(e), Some("edit"), true, &keys("r#a"));
-        settled.record(&s, Some(e), Some("read"), true, &keys("r#a"));
+        let _ = settled.record(&s, Some(e), Some("edit"), true, &keys("r#a"));
+        let _ = settled.record(&s, Some(e), Some("read"), true, &keys("r#a"));
         settled.forget_request(&s, "edit");
         assert!(
             !settled.is_delivered(&s, "r#a"),
@@ -1405,9 +1511,9 @@ mod tests {
     fn a_give_back_finds_its_request_after_many_others() {
         let (l, s) = (settled_at_once(), scope("s1", None));
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.record(&s, Some(e), Some("lost"), false, &keys("r#a"));
+        let _ = l.record(&s, Some(e), Some("lost"), false, &keys("r#a"));
         for n in 0..100 {
-            l.record(&s, Some(e), Some(&format!("r{n}")), false, &keys("x#b"));
+            let _ = l.record(&s, Some(e), Some(&format!("r{n}")), false, &keys("x#b"));
         }
         l.forget_request(&s, "lost");
         assert!(!l.is_delivered(&s, "r#a"));
@@ -1424,9 +1530,9 @@ mod tests {
         );
         let s = scope("s1", None);
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.record(&s, Some(e), Some("old"), false, &keys("r#a"));
+        let _ = l.record(&s, Some(e), Some("old"), false, &keys("r#a"));
         std::thread::sleep(Duration::from_millis(20));
-        l.record(&s, Some(e), Some("new"), false, &keys("x#b"));
+        let _ = l.record(&s, Some(e), Some("new"), false, &keys("x#b"));
         assert!(l.is_delivered(&s, "r#a"));
     }
 
@@ -1462,10 +1568,10 @@ mod tests {
     fn evicting_a_request_keeps_settled_keys_and_reopens_pending_ones() {
         let (l, s) = (small_requests(4), scope("s1", None));
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.record(&s, Some(e), Some("settled"), false, &keys("s#done"));
-        l.record(&s, Some(e), Some("pending"), true, &keys("p#held"));
+        let _ = l.record(&s, Some(e), Some("settled"), false, &keys("s#done"));
+        let _ = l.record(&s, Some(e), Some("pending"), true, &keys("p#held"));
         for n in 0..4 {
-            l.record(
+            let _ = l.record(
                 &s,
                 Some(e),
                 Some(&format!("r{n}")),
@@ -1505,7 +1611,7 @@ mod tests {
         let (l, s) = (small_requests(2), scope("s1", None));
         let e = l.begin_epoch(&s, EpochStart::Startup);
         for (request, key) in [("first", "a#1"), ("second", "b#2"), ("third", "c#3")] {
-            l.record(&s, Some(e), Some(request), false, &keys(key));
+            let _ = l.record(&s, Some(e), Some(request), false, &keys(key));
         }
         assert!(
             !l.inner
@@ -1574,14 +1680,16 @@ mod tests {
         let l = DeliveredLedger::with_timing(8, SESSION_IDLE_EXPIRY, window, REQUEST_RETENTION);
         let s = scope("s1", None);
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.record(&s, Some(e), Some("edit"), true, &keys("r#a"));
+        let _ = l.record(&s, Some(e), Some("edit"), true, &keys("r#a"));
         assert!(!l.is_delivered(&s, "r#a"), "held back inside the window");
-        std::thread::sleep(window + Duration::from_millis(20));
+        // F0478: age the request stamp instead of sleeping so the settle window
+        // is deterministic and not sensitive to scheduler slack.
+        age_request(&l, &s, "edit", window + Duration::from_millis(20));
         assert!(
             !l.is_delivered(&s, "r#a"),
             "an unsettled request never counts as delivered"
         );
-        l.record(&s, Some(e), Some("next"), false, &keys("x#b"));
+        let _ = l.record(&s, Some(e), Some("next"), false, &keys("x#b"));
         assert!(
             !l.is_delivered(&s, "r#a"),
             "expired pending request releases its key for resend"
@@ -1616,10 +1724,10 @@ mod tests {
             Duration::from_millis(1),
         );
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.record(&s, Some(e), Some("edit"), true, &keys("p#held"));
+        let _ = l.record(&s, Some(e), Some("edit"), true, &keys("p#held"));
         assert!(!l.is_delivered(&s, "p#held"), "held back inside the window");
         age_request(&l, &s, "edit", Duration::from_millis(5));
-        l.record(&s, Some(e), Some("next"), false, &keys("x#b"));
+        let _ = l.record(&s, Some(e), Some("next"), false, &keys("x#b"));
         assert!(
             !l.is_delivered(&s, "p#held"),
             "an unexpired pending request is reopened, not read as settled"
@@ -1633,9 +1741,9 @@ mod tests {
             REQUEST_RETENTION,
         );
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.record(&s, Some(e), Some("edit2"), true, &keys("p#expired"));
+        let _ = l.record(&s, Some(e), Some("edit2"), true, &keys("p#expired"));
         age_request(&l, &s, "edit2", Duration::from_millis(5));
-        l.record(&s, Some(e), Some("next2"), false, &keys("y#c"));
+        let _ = l.record(&s, Some(e), Some("next2"), false, &keys("y#c"));
         assert!(
             !l.is_delivered(&s, "p#expired"),
             "an expired pending request is dropped and its key sent again"
@@ -1649,9 +1757,9 @@ mod tests {
             Duration::from_millis(1),
         );
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.record(&s, Some(e), Some("done"), false, &keys("d#done"));
+        let _ = l.record(&s, Some(e), Some("done"), false, &keys("d#done"));
         age_request(&l, &s, "done", Duration::from_millis(5));
-        l.record(&s, Some(e), Some("next3"), false, &keys("z#d"));
+        let _ = l.record(&s, Some(e), Some("next3"), false, &keys("z#d"));
         assert!(
             l.is_delivered(&s, "d#done"),
             "a dropped settled request keeps its key"
@@ -1673,17 +1781,17 @@ mod tests {
         let e = l.begin_epoch(&s, EpochStart::Startup);
 
         // A settled named request plus a None record.
-        l.record(&s, Some(e), Some("settled"), false, &keys("k#none"));
+        let _ = l.record(&s, Some(e), Some("settled"), false, &keys("k#none"));
         l.mark_delivered(&s, &keys("k#none"));
         // A pending named request plus a None record.
-        l.record(&s, Some(e), Some("pending"), true, &keys("p#none"));
+        let _ = l.record(&s, Some(e), Some("pending"), true, &keys("p#none"));
         l.mark_delivered(&s, &keys("p#none"));
         // A pending request alone.
-        l.record(&s, Some(e), Some("only"), true, &keys("q#only"));
+        let _ = l.record(&s, Some(e), Some("only"), true, &keys("q#only"));
         for request in ["settled", "pending", "only"] {
             age_request(&l, &s, request, Duration::from_millis(5));
         }
-        l.record(&s, Some(e), Some("next"), false, &keys("z#d"));
+        let _ = l.record(&s, Some(e), Some("next"), false, &keys("z#d"));
 
         assert!(l.is_delivered(&s, "k#none"), "the None holder keeps it");
         assert!(l.is_delivered(&s, "p#none"), "the None holder keeps it");
@@ -1698,7 +1806,7 @@ mod tests {
         let s = scope("s1", None);
         l.begin_session_epoch(&s, EpochStart::Resume);
         let e = l.epoch(&s);
-        l.record(&s, Some(e), Some("r1"), true, &keys("m1#a"));
+        let _ = l.record(&s, Some(e), Some("r1"), true, &keys("m1#a"));
         assert!(!l.is_delivered(&s, "m1#a"));
         let lease = l
             .open_reply(&serde_json::json!({"session_id":"s1","settled":"r1"}), "ns")
@@ -1724,8 +1832,9 @@ mod tests {
             content: "a".into(),
         }];
         let key = delivery_key("r", "a");
-        l.record(&s, Some(e), Some("edit"), true, std::slice::from_ref(&key));
-        std::thread::sleep(window + Duration::from_millis(20));
+        let _ = l.record(&s, Some(e), Some("edit"), true, std::slice::from_ref(&key));
+        // F0478: deterministic settle-window expiry (no sleep slack).
+        age_request(&l, &s, "edit", window + Duration::from_millis(20));
         l.begin_epoch(&s, EpochStart::Resume);
         let plan = plan_once(&l, Some(&s), &items, 10);
         assert_eq!(plan.show.len(), 1, "the unsettled key is resent");
@@ -1746,7 +1855,7 @@ mod tests {
         drop(ledger);
         let new = l.begin_epoch(&s, EpochStart::Clear);
         assert_ne!(old, new);
-        l.record(&s, Some(old), Some("stale"), false, &keys("r#a"));
+        let _ = l.record(&s, Some(old), Some("stale"), false, &keys("r#a"));
         assert!(!l.is_delivered(&s, "r#a"));
     }
 
@@ -1774,9 +1883,9 @@ mod tests {
     fn a_read_counts_at_once_and_a_pending_edit_once_settled() {
         let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.record(&s, Some(e), Some("read"), false, &keys("r#a"));
+        let _ = l.record(&s, Some(e), Some("read"), false, &keys("r#a"));
         assert!(l.is_delivered(&s, "r#a"));
-        l.record(&s, Some(e), Some("edit"), true, &keys("r#b"));
+        let _ = l.record(&s, Some(e), Some("edit"), true, &keys("r#b"));
         assert!(!l.is_delivered(&s, "r#b"));
         l.settle(&s, "edit");
         assert!(l.is_delivered(&s, "r#b"));
@@ -1929,7 +2038,7 @@ mod tests {
         let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
         let e = l.begin_epoch(&s, EpochStart::Startup);
 
-        l.record(&s, Some(e), Some("settled"), false, &keys("k#1"));
+        let _ = l.record(&s, Some(e), Some("settled"), false, &keys("k#1"));
         l.mark_delivered(&s, &keys("k#1"));
         l.forget_request(&s, "settled");
         assert!(
@@ -1937,7 +2046,7 @@ mod tests {
             "the None holder keeps it delivered"
         );
 
-        l.record(&s, Some(e), Some("pending"), true, &keys("p#1"));
+        let _ = l.record(&s, Some(e), Some("pending"), true, &keys("p#1"));
         l.mark_delivered(&s, &keys("p#1"));
         l.inner
             .lock()
@@ -1951,7 +2060,7 @@ mod tests {
             "a dropped pending request does not take back a key a None holder keeps"
         );
 
-        l.record(&s, Some(e), Some("alone"), true, &keys("q#1"));
+        let _ = l.record(&s, Some(e), Some("alone"), true, &keys("q#1"));
         l.inner
             .lock()
             .unwrap()
@@ -1962,6 +2071,54 @@ mod tests {
         assert!(
             !l.is_delivered(&s, "q#1"),
             "a key held only by a dropped pending request is released"
+        );
+    }
+
+    /// `forget_all` (the plugin's wildcard recovery give-back) clears the
+    /// delivered set and request bookkeeping but keeps the epoch.
+    #[test]
+    fn forget_all_clears_delivered_and_requests_but_keeps_epoch() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        let _ = l.record(&s, Some(e), Some("r1"), false, &keys("m#a"));
+        let _ = l.record(&s, Some(e), Some("p1"), true, &keys("p#b"));
+        assert!(l.suppresses_delivery(&s, "m#a"));
+        l.forget_all(&s);
+        assert_eq!(l.epoch(&s), e);
+        assert!(!l.suppresses_delivery(&s, "m#a"));
+        l.settle(&s, "p1");
+        assert!(
+            !l.is_delivered(&s, "p#b"),
+            "a forgotten pending request records nothing when settled"
+        );
+    }
+
+    /// A wildcard recovery that lands while a request is still being planned
+    /// invalidates that request: its late `record` must not re-add keys the
+    /// recovery just released.
+    #[test]
+    fn forget_all_invalidates_a_request_that_began_before_it() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        let before = l.forget_generation(&s);
+        l.forget_all(&s);
+        assert_eq!(
+            l.record_with_generation(&s, Some(e), Some(before), Some("r1"), false, &keys("m#a")),
+            RecordOutcome::StaleGeneration
+        );
+        assert!(
+            !l.is_delivered(&s, "m#a"),
+            "a late record after wildcard recovery records nothing"
+        );
+        let after = l.forget_generation(&s);
+        assert_ne!(before, after, "the wildcard bumped the generation");
+        assert_eq!(
+            l.record_with_generation(&s, Some(e), Some(after), Some("r2"), false, &keys("m#b")),
+            RecordOutcome::Recorded
+        );
+        assert!(
+            l.suppresses_delivery(&s, "m#b"),
+            "a request begun after the wildcard records normally"
         );
     }
 }

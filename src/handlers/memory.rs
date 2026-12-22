@@ -35,9 +35,18 @@ pub async fn handle_get_memory(arguments: Value, store: Arc<dyn VectorStore>) ->
         return e.to_string();
     }
     let namespace = namespace.as_str();
+    let principal = crate::server::resolve_request_principal(
+        arguments.get("principal").and_then(|v| v.as_str()),
+    );
 
     match crate::server::lookup_effective_row(store.as_ref(), namespace, id).await {
-        Ok(Some((effective_id, _, payload))) => {
+        Ok(Some((effective_id, _, payload)))
+            if crate::rebac::can_read_memory(
+                &principal,
+                &payload.user_id,
+                &payload.metadata,
+            ) =>
+        {
             let store_clone = store.clone();
             let ns_clone = namespace.to_string();
             let id_clone = effective_id.clone();
@@ -58,7 +67,7 @@ pub async fn handle_get_memory(arguments: Value, store: Arc<dyn VectorStore>) ->
             }
             format_memory(&effective_id, &payload)
         }
-        Ok(None) => format!(
+        Ok(Some(_)) | Ok(None) => format!(
             "No memory with id '{}' in namespace '{}'. Ids come from neurostrata_search_memory; check the namespace with neurostrata_list_namespaces.",
             id, namespace
         ),

@@ -98,22 +98,6 @@ pub async fn tee_taxonomy_pulse_to_project_outbox(
     let _ = sub.handle(pulse, &RecursionToken::root(), &ctx).await;
 }
 
-/// Dispatch a `neurostrata_taxonomy` request with the runtime-authenticated principal.
-pub async fn handle_taxonomy(
-    arguments: &Value,
-    emb: Arc<dyn Embedder>,
-    store: Arc<dyn VectorStore>,
-) -> String {
-    handle_taxonomy_with_auth_and_bus(
-        arguments,
-        &crate::server::current_authenticated_principal(),
-        emb,
-        store,
-        None,
-    )
-    .await
-}
-
 /// Dispatch a `neurostrata_taxonomy` request with the runtime-authenticated principal and optional `ThalamicBus`.
 pub async fn handle_taxonomy_with_bus(
     arguments: &Value,

@@ -1,0 +1,350 @@
+{
+  "version": 1,
+  "description": "Canonical OWL 2 RL / RDFS derivation rule table. Generated outputs: src/rdf/owl2rl_rules_generated.rs, src/owl2rl_kernel_rules_generated.rs, proofs/NeuroStrata/DerivationCertificate.lean. Regenerate with: node scripts/gen-owl2rl-rules.mjs",
+  "rules": [
+    {
+      "tag": 0,
+      "variant": "PrpDom",
+      "name": "prp-dom",
+      "minPremises": 2,
+      "doc": ["prp-dom: (?p rdfs:domain ?c) ^ (?x ?p ?y) => (?x rdf:type ?c)"]
+    },
+    {
+      "tag": 1,
+      "variant": "PrpRng",
+      "name": "prp-rng",
+      "minPremises": 2,
+      "doc": ["prp-rng: (?p rdfs:range ?c) ^ (?x ?p ?y) => (?y rdf:type ?c)"]
+    },
+    {
+      "tag": 2,
+      "variant": "PrpTrp",
+      "name": "prp-trp",
+      "minPremises": 3,
+      "doc": [
+        "prp-trp: (?p rdf:type owl:TransitiveProperty) ^ (?x ?p ?y) ^ (?y ?p ?z) => (?x ?p ?z)"
+      ]
+    },
+    {
+      "tag": 3,
+      "variant": "PrpSymp",
+      "name": "prp-symp",
+      "minPremises": 2,
+      "doc": [
+        "prp-symp: (?p rdf:type owl:SymmetricProperty) ^ (?x ?p ?y) => (?y ?p ?x)"
+      ]
+    },
+    {
+      "tag": 4,
+      "variant": "PrpInv",
+      "name": "prp-inv",
+      "minPremises": 2,
+      "doc": ["prp-inv: (?p1 owl:inverseOf ?p2) ^ (?x ?p1 ?y) => (?y ?p2 ?x)"]
+    },
+    {
+      "tag": 5,
+      "variant": "PrpSpo1",
+      "name": "prp-spo1",
+      "minPremises": 2,
+      "doc": [
+        "prp-spo1: (?p1 rdfs:subPropertyOf ?p2) ^ (?x ?p1 ?y) => (?x ?p2 ?y)"
+      ]
+    },
+    {
+      "tag": 6,
+      "variant": "PrpSpo2",
+      "name": "prp-spo2",
+      "minPremises": 3,
+      "doc": [
+        "prp-spo2: (?p owl:propertyChainAxiom ?chain) ^ chain => (?x ?p ?z)"
+      ]
+    },
+    {
+      "tag": 7,
+      "variant": "PrpEqp",
+      "name": "prp-eqp",
+      "minPremises": 2,
+      "doc": [
+        "prp-eqp: (?p1 owl:equivalentProperty ?p2) ^ (?x ?p1 ?y) => (?x ?p2 ?y)"
+      ]
+    },
+    {
+      "tag": 8,
+      "variant": "CaxSco",
+      "name": "cax-sco",
+      "minPremises": 2,
+      "doc": [
+        "cax-sco: (?c1 rdfs:subClassOf ?c2) ^ (?x rdf:type ?c1) => (?x rdf:type ?c2)"
+      ]
+    },
+    {
+      "tag": 9,
+      "variant": "CaxEqc",
+      "name": "cax-eqc",
+      "minPremises": 2,
+      "doc": [
+        "cax-eqc: (?c1 owl:equivalentClass ?c2) ^ (?x rdf:type ?c1) => (?x rdf:type ?c2)"
+      ]
+    },
+    {
+      "tag": 10,
+      "variant": "ClsHv",
+      "name": "cls-hv",
+      "minPremises": 3,
+      "doc": ["cls-hv: owl:hasValue/owl:onProperty restriction inference"]
+    },
+    {
+      "tag": 11,
+      "variant": "ClsSvf",
+      "name": "cls-svf",
+      "minPremises": 3,
+      "doc": [
+        "cls-svf: owl:someValuesFrom/owl:onProperty restriction inference"
+      ]
+    },
+    {
+      "tag": 12,
+      "variant": "ClsAvf",
+      "name": "cls-avf",
+      "minPremises": 4,
+      "doc": ["cls-avf: owl:allValuesFrom/owl:onProperty restriction inference"]
+    },
+    {
+      "tag": 13,
+      "variant": "CaxDwViolation",
+      "name": "cax-dw",
+      "minPremises": 3,
+      "doc": [
+        "cax-dw: (?c1 owl:disjointWith ?c2) ^ membership in both => inconsistency"
+      ]
+    },
+    {
+      "tag": 14,
+      "variant": "OwlUniverse",
+      "name": "owl-universe",
+      "minPremises": 0,
+      "doc": [
+        "owl-universe: adapter extension for the zero-premise OWL 2 universe axioms",
+        "the engine injects (T(owl:Thing rdf:type owl:Thing), T(owl:Thing rdf:type",
+        "owl:Class), T(owl:Nothing rdf:type owl:Thing), T(owl:Nothing rdf:type",
+        "owl:Class)) and the universal T(?x rdf:type owl:Thing) for every node that",
+        "appears as the subject of some triple. Spec \u00a72.4 item 5 requires every",
+        "returned triple to be certified; these carry deterministic zero-premise",
+        "proofs rather than failing the whole call closed."
+      ]
+    },
+    {
+      "tag": 15,
+      "variant": "ScmEqc",
+      "name": "scm-eqc",
+      "minPremises": 1,
+      "doc": [
+        "scm-eqc: adapter extension; reasonable derives T(?c1 rdfs:subClassOf ?c2)",
+        "and the reverse from owl:equivalentClass. One premise."
+      ]
+    },
+    {
+      "tag": 16,
+      "variant": "RdfsScoTrans",
+      "name": "rdfs11-subClassOf",
+      "minPremises": 2,
+      "doc": [
+        "rdfs11-subClassOf: adapter extension (RDFS closure); transitive",
+        "subClassOf chains. Two premises; ?c1 == ?c3 allowed (SCO cycles)."
+      ]
+    },
+    {
+      "tag": 17,
+      "variant": "EqSym",
+      "name": "eq-sym",
+      "minPremises": 1,
+      "doc": [
+        "eq-sym: adapter extension; owl:sameAs is symmetric. One premise."
+      ]
+    },
+    {
+      "tag": 18,
+      "variant": "EqTrans",
+      "name": "eq-trans",
+      "minPremises": 2,
+      "doc": [
+        "eq-trans: adapter extension; owl:sameAs is transitive. Two premises."
+      ]
+    },
+    {
+      "tag": 19,
+      "variant": "EqRepS",
+      "name": "eq-rep-s",
+      "minPremises": 2,
+      "doc": [
+        "eq-rep-s: adapter extension; replace triple subjects via owl:sameAs."
+      ]
+    },
+    {
+      "tag": 20,
+      "variant": "EqRepP",
+      "name": "eq-rep-p",
+      "minPremises": 2,
+      "doc": [
+        "eq-rep-p: adapter extension; replace triple predicates via owl:sameAs."
+      ]
+    },
+    {
+      "tag": 21,
+      "variant": "EqRepO",
+      "name": "eq-rep-o",
+      "minPremises": 2,
+      "doc": [
+        "eq-rep-o: adapter extension; replace triple objects via owl:sameAs."
+      ]
+    },
+    {
+      "tag": 22,
+      "variant": "ClsInt1",
+      "name": "cls-int1",
+      "minPremises": 4,
+      "doc": [
+        "cls-int1: adapter extension; instance of every intersectionOf part",
+        "is an instance of the intersection class. List-walk premises."
+      ]
+    },
+    {
+      "tag": 23,
+      "variant": "ClsInt2",
+      "name": "cls-int2",
+      "minPremises": 4,
+      "doc": [
+        "cls-int2: adapter extension; instance of an intersectionOf class is an",
+        "instance of every listed part. List-walk premises."
+      ]
+    },
+    {
+      "tag": 24,
+      "variant": "ClsUni",
+      "name": "cls-uni",
+      "minPremises": 4,
+      "doc": [
+        "cls-uni: adapter extension; instance of a unionOf part is an instance",
+        "of the union class. List-walk premises."
+      ]
+    },
+    {
+      "tag": 25,
+      "variant": "RdfsContainer",
+      "name": "rdfs-container-membership",
+      "minPremises": 1,
+      "doc": [
+        "rdfs-container-membership: reasonable injects the axiomatic consequences",
+        "of using an `rdf:_n` predicate (rdf:Property / ContainerMembershipProperty",
+        "typing plus subPropertyOf rdfs:member). One premise: the usage triple."
+      ]
+    },
+    {
+      "tag": 26,
+      "variant": "ScmSpo",
+      "name": "scm-spo",
+      "minPremises": 2,
+      "doc": [
+        "scm-spo: transitive rdfs:subPropertyOf closure.",
+        "(?p1 rdfs:subPropertyOf ?p2) ^ (?p2 rdfs:subPropertyOf ?p3)",
+        "=> (?p1 rdfs:subPropertyOf ?p3)"
+      ]
+    },
+    {
+      "tag": 27,
+      "variant": "ScmEqp1",
+      "name": "scm-eqp1",
+      "minPremises": 1,
+      "doc": [
+        "scm-eqp1: equivalentProperty implies mutual subPropertyOf links.",
+        "(?p1 owl:equivalentProperty ?p2)",
+        "=> (?p1 rdfs:subPropertyOf ?p2), (?p2 rdfs:subPropertyOf ?p1)"
+      ]
+    },
+    {
+      "tag": 28,
+      "variant": "ScmEqp2",
+      "name": "scm-eqp2",
+      "minPremises": 1,
+      "doc": [
+        "scm-eqp2: reverse equivalentProperty link implies subPropertyOf.",
+        "(?p2 owl:equivalentProperty ?p1) => (?p1 rdfs:subPropertyOf ?p2)"
+      ]
+    },
+    {
+      "tag": 29,
+      "variant": "ClsOo",
+      "name": "cls-oo",
+      "minPremises": 3,
+      "doc": [
+        "cls-oo: oneOf enumeration member is an instance of the enumeration class.",
+        "(?c owl:oneOf ?list) ^ LIST[?list, ..., ?y, ...] => (?y rdf:type ?c)"
+      ]
+    },
+    {
+      "tag": 30,
+      "variant": "PrpFp",
+      "name": "prp-fp",
+      "minPremises": 3,
+      "doc": [
+        "prp-fp: functional property entailment.",
+        "(?p rdf:type owl:FunctionalProperty) ^ (?x ?p ?y1) ^ (?x ?p ?y2),",
+        "y1 != y2 => (?y1 owl:sameAs ?y2)"
+      ]
+    },
+    {
+      "tag": 31,
+      "variant": "PrpIfp",
+      "name": "prp-ifp",
+      "minPremises": 3,
+      "doc": [
+        "prp-ifp: inverse-functional property entailment.",
+        "(?p rdf:type owl:InverseFunctionalProperty) ^ (?x1 ?p ?y) ^ (?x2 ?p ?y),",
+        "x1 != x2 => (?x1 owl:sameAs ?x2)"
+      ]
+    },
+    {
+      "tag": 32,
+      "variant": "PrpIrp",
+      "name": "prp-irp",
+      "minPremises": 2,
+      "doc": [
+        "prp-irp: irreflexive property inconsistency.",
+        "(?p rdf:type owl:IrreflexiveProperty) ^ (?x ?p ?x) => inconsistency"
+      ]
+    },
+    {
+      "tag": 33,
+      "variant": "PrpAsyp",
+      "name": "prp-asyp",
+      "minPremises": 3,
+      "doc": [
+        "prp-asyp: asymmetric property inconsistency.",
+        "(?p rdf:type owl:AsymmetricProperty) ^ (?x ?p ?y) ^ (?y ?p ?x)",
+        "=> inconsistency"
+      ]
+    },
+    {
+      "tag": 34,
+      "variant": "PrpPdw",
+      "name": "prp-pdw",
+      "minPremises": 3,
+      "doc": [
+        "prp-pdw: disjoint properties inconsistency.",
+        "(?p1 owl:propertyDisjointWith ?p2) ^ (?x ?p1 ?y) ^ (?x ?p2 ?y)",
+        "=> inconsistency"
+      ]
+    },
+    {
+      "tag": 35,
+      "variant": "ClsCom",
+      "name": "cls-com",
+      "minPremises": 3,
+      "doc": [
+        "cls-com: complementary classes inconsistency.",
+        "(?c1 owl:complementOf ?c2) ^ (?x rdf:type ?c1) ^ (?x rdf:type ?c2)",
+        "=> inconsistency"
+      ]
+    }
+  ]
+}

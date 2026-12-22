@@ -499,7 +499,9 @@ fn pending_candidate_cmp(
 /// scoping vacuous (NF2).
 ///
 /// The choice is deterministic (NF1): see [`pending_candidate_cmp`]. HashMap
-/// iteration order never decides.
+/// iteration order never decides. When several candidates remain at the same
+/// most-specific depth, the rename is ambiguous and is left unpaired so the
+/// destination falls back to existing upsert/remove behavior.
 fn most_specific_overlapping_pending<'a, I>(
     candidates: I,
     cookie: usize,
@@ -509,7 +511,7 @@ fn most_specific_overlapping_pending<'a, I>(
 where
     I: IntoIterator<Item = (&'a PendingRenameKey, &'a PendingRename)>,
 {
-    candidates
+    let eligible: Vec<_> = candidates
         .into_iter()
         .filter(|(key, _)| {
             key.cookie == cookie
@@ -518,8 +520,20 @@ where
                 })
                 && registered.contains(&key.root)
         })
-        .max_by(|a, b| pending_candidate_cmp(*a, *b))
-        .map(|(key, _)| key.clone())
+        .collect();
+    let best = eligible
+        .iter()
+        .copied()
+        .max_by(|a, b| pending_candidate_cmp(*a, *b))?;
+    let best_depth = best.0.root.components().count();
+    let best_count = eligible
+        .iter()
+        .filter(|(k, _)| k.root.components().count() == best_depth)
+        .count();
+    if best_count > 1 {
+        return None;
+    }
+    Some(best.0.clone())
 }
 
 /// Translate one native notification into the normalized core event. Returns
@@ -543,7 +557,7 @@ fn translate_native_event(
     let (kind, new_path) = match &event.kind {
         EventKind::Access(_) => return None,
         EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::AccessTime)) => {
-            return None
+            return None;
         }
         EventKind::Create(_) => (WatchEventKind::Create, None),
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
@@ -1089,7 +1103,7 @@ impl WatchEventSource for NotifyEventSource {
                             notify::ErrorKind::PathNotFound | notify::ErrorKind::WatchNotFound
                         ) => {}
                     Err(err) => {
-                        return Err(format!("could not unwatch {}: {err}", target.display()))
+                        return Err(format!("could not unwatch {}: {err}", target.display()));
                     }
                 }
             }
@@ -1226,7 +1240,7 @@ impl JsonFileRegistrationStore {
                         "Could not inspect registry permissions at {}",
                         self.path.display()
                     )
-                })
+                });
             }
         };
         let result = (|| -> Result<()> {
@@ -1677,8 +1691,12 @@ impl IngestWatchService {
             let active = match self.activate(&path) {
                 Ok(()) => true,
                 Err(err) => {
+                    // The re-arm refusal is handled: the descendant stays registered
+                    // but is marked inactive so ensure_runtime retries it on the next
+                    // registration or ingest success. Keep at warn because no retry
+                    // is queued until then, and say the retry state plainly.
                     tracing::warn!(
-                        "could not re-arm nested watch {} after unwatching {}: {err}",
+                        "nested watch {} could not be re-armed after unwatching {} (marked inactive for retry): {err}",
                         path.display(),
                         ancestor.display()
                     );
@@ -3560,6 +3578,47 @@ mod tests {
         );
     }
 
+    /// Ambiguous cross-root fallback: two same-depth child roots both match the
+    /// parent destination. Keep exact matches only; leave the destination
+    /// unpaired (Create) instead of guessing a source. Each From was already
+    /// emitted as a removal.
+    #[test]
+    fn translated_cross_root_rename_ambiguous_same_depth_falls_back_to_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dunce::canonicalize(dir.path()).unwrap();
+        let a = repo.join("a");
+        let b = repo.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let roots = Mutex::new(HashSet::from([repo.clone(), a.clone(), b.clone()]));
+            let pending = Mutex::new(HashMap::new());
+            let from_first = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                .add_path(first.join("old.rs"))
+                .set_tracker(11);
+            let from_second = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                .add_path(second.join("old.rs"))
+                .set_tracker(11);
+            let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(repo.join("new.rs"))
+                .set_tracker(11);
+
+            let first_ev = translate_native_event(&from_first, &pending, &roots).unwrap();
+            let second_ev = translate_native_event(&from_second, &pending, &roots).unwrap();
+            assert_eq!(first_ev.kind, WatchEventKind::Remove);
+            assert_eq!(second_ev.kind, WatchEventKind::Remove);
+
+            let translated = translate_native_event(&to, &pending, &roots).unwrap();
+            assert_eq!(
+                translated.kind,
+                WatchEventKind::Create,
+                "ambiguous fallback must not pair for order {first:?} then {second:?}"
+            );
+            assert!(translated.new_path.is_none());
+        }
+    }
+
     /// The root an event is attributed to is the longest watched root that
     /// contains it; the "/" fallback is only for no match, and a poisoned
     /// lock still yields the real roots (C-N2).
@@ -4371,6 +4430,20 @@ mod tests {
             let ev = recv_for(&source, &[WatchEventKind::Remove], &old).await;
             assert_eq!(ev.path, old);
             let ev = recv_for(&source, &[WatchEventKind::Create], &new).await;
+            assert_eq!(ev.path, new);
+        } else if cfg!(target_os = "macos") {
+            // FSEvents reports both sides of a rename as unlabelled
+            // `Name(Any)`: the gone old path translates to Remove and the
+            // existing new path translates to Modify (Create if the backend
+            // labels it as a creation).
+            let ev = recv_for(&source, &[WatchEventKind::Remove], &old).await;
+            assert_eq!(ev.path, old);
+            let ev = recv_for(
+                &source,
+                &[WatchEventKind::Create, WatchEventKind::Modify],
+                &new,
+            )
+            .await;
             assert_eq!(ev.path, new);
         } else {
             let ev = recv_for(&source, &[WatchEventKind::Rename], &old).await;

@@ -2874,6 +2874,22 @@ fn root_show_bindings_from(
         .map_err(|e| format!("{}: {e:#}", path.display()))
 }
 
+/// The Laya trust anchor for the `laya` CLI. A missing config file falls back
+/// to the shipped anchor so the fetch works before any config exists, while a
+/// file that exists but cannot be read or parsed still fails closed.
+fn laya_trust_anchor_from(
+    path: &std::path::Path,
+) -> anyhow::Result<crate::judgment::laya_onnx::LayaTrustAnchor> {
+    let deduplication = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::config::DeduplicationConfig::default()
+        }
+        Err(e) => return Err(anyhow::anyhow!("{}: {e}", path.display())),
+        Ok(_) => Config::load_from(path)?.deduplication,
+    };
+    crate::judgment::laya_onnx::LayaTrustAnchor::from_config(&deduplication)
+}
+
 /// Where `root show` and `root audit` read the store: a daemon that answers
 /// (after the same identity check the gate makes), else the store opened here
 /// while this process holds the store lock (kept in `Direct` until the read
@@ -3919,6 +3935,121 @@ fn pinned_generations_from_daemon_list(
 }
 
 #[cfg(test)]
+mod runtime_tests {
+    use lbug::{Connection, Database, PreparedStatement, SystemConfig};
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Barrier};
+
+    const THREADS: usize = 4;
+
+    thread_local! {
+        // One connection per thread and database, with each query prepared
+        // once. Reusing the same prepared statement keeps the engine's
+        // per-thread result-set allocation (keyed by statement descriptor)
+        // stable instead of swapping in a fresh one for every query.
+        static PER_THREAD: RefCell<HashMap<usize, ThreadDb>> = RefCell::new(HashMap::new());
+    }
+
+    struct ThreadDb {
+        // Drop the prepared statements before the connection that owns them.
+        statements: HashMap<String, PreparedStatement>,
+        conn: Connection<'static>,
+    }
+
+    fn run(db: &Database, query: &str) -> Vec<Vec<lbug::Value>> {
+        let conn = Connection::new(db).unwrap();
+        let rows = conn.query(query).unwrap();
+        rows.map(|row| row.unwrap()).collect()
+    }
+
+    fn run_prepared(db: &Arc<Database>, query: &str) -> Vec<Vec<lbug::Value>> {
+        let key = Arc::as_ptr(db) as usize;
+        PER_THREAD.with(|cell| {
+            let mut dbs = cell.borrow_mut();
+            let entry = dbs.entry(key).or_insert_with(|| {
+                // The test database outlives every thread that reads it, so a
+                // leaked strong reference gives its connection a 'static
+                // lifetime for the thread-local.
+                let leaked: &'static Arc<Database> = Box::leak(Box::new(Arc::clone(db)));
+                let leaked: &'static Database = leaked;
+                ThreadDb {
+                    statements: HashMap::new(),
+                    conn: Connection::new(leaked).unwrap(),
+                }
+            });
+            if !entry.statements.contains_key(query) {
+                let statement = entry.conn.prepare(query).unwrap();
+                entry.statements.insert(query.to_string(), statement);
+            }
+            let statement = entry.statements.get_mut(query).unwrap();
+            let rows = entry.conn.execute(statement, vec![]).unwrap();
+            rows.map(|row| row.unwrap()).collect()
+        })
+    }
+
+    fn pool_bytes(db: &Arc<Database>) -> u64 {
+        let rows = run_prepared(db, "CALL bm_info() RETURN mem_usage");
+        rows[0][0].to_string().parse().unwrap()
+    }
+
+    /// Reads every row, sorted, on `THREADS` blocking threads at once. The
+    /// barrier keeps one thread from serving two of the reads.
+    async fn read_on_all_threads(db: &Arc<Database>) -> HashSet<std::thread::ThreadId> {
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut reads = tokio::task::JoinSet::new();
+        for _ in 0..THREADS {
+            let (db, barrier) = (db.clone(), barrier.clone());
+            reads.spawn_blocking(move || {
+                barrier.wait();
+                let rows = run_prepared(&db, "MATCH (n:N) RETURN n.id, n.text ORDER BY n.id");
+                assert_eq!(rows.len(), 1000);
+                std::thread::current().id()
+            });
+        }
+        reads.join_all().await.into_iter().collect()
+    }
+
+    /// The engine never drops the memory of a thread that has ended, so the
+    /// runtime must reuse its blocking threads. The wait is longer than
+    /// Tokio's default of ten seconds, after which it would start new ones.
+    #[test]
+    fn reads_after_an_idle_pause_reuse_threads_and_their_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SystemConfig::default()
+            .buffer_pool_size(64 * 1024 * 1024)
+            .max_db_size(512 * 1024 * 1024);
+        let db = Arc::new(Database::new(dir.path().join("db"), config).unwrap());
+        run(
+            &db,
+            "CREATE NODE TABLE N(id INT64 PRIMARY KEY, text STRING)",
+        );
+        run(
+            &db,
+            "UNWIND range(1, 1000) AS i CREATE (:N {id: i, text: repeat('x', 1000)})",
+        );
+        run(&db, "CHECKPOINT");
+
+        let runtime = super::runtime().unwrap();
+        runtime.block_on(async {
+            let threads = read_on_all_threads(&db).await;
+            assert_eq!(threads.len(), THREADS);
+            // Each thread reuses its prepared statement and result set, so a
+            // live thread adds no pool memory across the pause; an expired
+            // thread would allocate fresh result sets after the pause.
+            let before = pool_bytes(&db);
+            tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+            assert_eq!(read_on_all_threads(&db).await, threads);
+            let after = pool_bytes(&db);
+            assert!(
+                after < before + 1024 * 1024,
+                "the pool grew from {before} to {after} bytes"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
 mod daemon_list_generation_tests {
     use super::pinned_generations_from_daemon_list;
 
@@ -4170,7 +4301,7 @@ async fn run_migrate_taxonomy_ids(
             if dry_run { " (dry-run)" } else { "" }
         );
         for detail in &report.details {
-            println!("  - {detail}");
+            println!("  - {}", flatten_detail_for_display(detail));
         }
         summary.namespaces.push(report);
     }
@@ -4178,10 +4309,46 @@ async fn run_migrate_taxonomy_ids(
         "TOTAL scanned={} migrated={} skipped={} conflicts={} failed={}",
         summary.scanned, summary.migrated, summary.skipped, summary.conflicts, summary.failed
     );
-    if summary.conflicts > 0 || summary.failed > 0 {
-        anyhow::bail!("taxonomy id migration completed with conflicts/failures");
+    // F0456: pure read/census conflicts are reported but do not make a
+    // read-only/partial run exit non-zero; only hard write/runtime failures do.
+    match migrate_taxonomy_outcome(&summary) {
+        Err(msg) => anyhow::bail!("{msg}"),
+        Ok(Some(msg)) => eprintln!("{msg}"),
+        Ok(None) => {}
     }
     Ok(())
+}
+
+/// F0451: report details may contain raw ids/errors. Flatten every character
+/// that could break a single-line terminal/log record -- control characters
+/// plus the Unicode line and paragraph separators -- before printing.
+fn flatten_detail_for_display(detail: &str) -> String {
+    detail
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// F0456: exit policy for `migrate-taxonomy-ids`. Pure conflicts are reported
+/// on stderr and exit zero; any hard failure exits nonzero.
+fn migrate_taxonomy_outcome(
+    summary: &crate::rdf::taxonomy::LegacyTaxonomyMigrationSummary,
+) -> Result<Option<&'static str>, &'static str> {
+    if summary.failed > 0 {
+        Err("taxonomy id migration completed with failures")
+    } else if summary.conflicts > 0 {
+        Ok(Some(
+            "taxonomy id migration completed with conflicts (review details above); no hard failures",
+        ))
+    } else {
+        Ok(None)
+    }
 }
 
 /// The doctor's pinned-list gate: `None` means the namespace is skipped and
@@ -4488,6 +4655,76 @@ mod tests {
         // A command that writes must still be allowed to open (and create)
         // the store; only read/report arms take the #390 guard.
         assert!(!fallback_read_only_command(&Commands::Status));
+    }
+
+    /// F0451: a report detail is flattened to one display line: control
+    /// characters and U+2028/U+2029 line/paragraph separators become spaces.
+    #[test]
+    fn migrate_taxonomy_detail_display_flattens_line_separators() {
+        assert_eq!(
+            flatten_detail_for_display("a\u{2028}b\u{2029}c\nd\re\tf"),
+            "a b c d e f"
+        );
+        assert_eq!(flatten_detail_for_display("plain detail"), "plain detail");
+    }
+
+    /// F0456: a pure conflict is reported, not a nonzero exit; any hard
+    /// failure dominates and exits nonzero.
+    #[test]
+    fn migrate_taxonomy_outcome_reports_conflicts_without_failing() {
+        use crate::rdf::taxonomy::LegacyTaxonomyMigrationSummary;
+        let summary = |conflicts, failed| LegacyTaxonomyMigrationSummary {
+            conflicts,
+            failed,
+            ..Default::default()
+        };
+        assert_eq!(migrate_taxonomy_outcome(&summary(0, 0)), Ok(None));
+        assert_eq!(
+            migrate_taxonomy_outcome(&summary(2, 0)),
+            Ok(Some(
+                "taxonomy id migration completed with conflicts (review details above); no hard failures"
+            ))
+        );
+        assert_eq!(
+            migrate_taxonomy_outcome(&summary(0, 1)),
+            Err("taxonomy id migration completed with failures")
+        );
+        assert_eq!(
+            migrate_taxonomy_outcome(&summary(2, 1)),
+            Err("taxonomy id migration completed with failures")
+        );
+    }
+
+    /// F0456: a real read-only conflict run (duplicate legacy rows competing
+    /// for one canonical id) returns Ok from the CLI entry point instead of
+    /// bailing, leaving both rows untouched for review.
+    #[tokio::test]
+    async fn run_migrate_taxonomy_ids_succeeds_on_a_pure_conflict() {
+        use crate::traits::VectorStore as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4)
+            .expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+        for id in ["thesis-team~2eproj--v1", "thesis-v1"] {
+            let metadata = serde_json::json!({"thesis_version": 1, "valid_from": 0});
+            let query = format!(
+                "CREATE (:Memory {{id: '{}', namespace: '{}', content: 'seeded thesis', user_id: 'alice', memory_type: 'thesis', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+                crate::store::ladybug::escape_ladybug_string(id),
+                crate::store::ladybug::escape_ladybug_string(ns),
+                crate::store::ladybug::escape_ladybug_string(&metadata.to_string()),
+            );
+            store
+                .with_conn(move |conn| {
+                    conn.query(&query)?;
+                    Ok(())
+                })
+                .await
+                .expect("seed the legacy thesis row");
+        }
+        run_migrate_taxonomy_ids(Arc::new(store), Some(ns), false)
+            .await
+            .expect("pure conflicts are reported, not fatal");
     }
 
     /// The dry-run arm must refuse a reserved destination before it reads any
@@ -7728,6 +7965,29 @@ mod tests {
     }
 
     #[test]
+    fn laya_anchor_missing_config_uses_shipped_default_and_invalid_config_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.json");
+        assert_eq!(
+            laya_trust_anchor_from(&path).unwrap(),
+            crate::judgment::laya_onnx::LayaTrustAnchor::default()
+        );
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(
+            laya_trust_anchor_from(&path).is_err(),
+            "a present but malformed config fails closed"
+        );
+        // A present config that pins an unusable anchor still fails closed.
+        std::fs::write(
+            &path,
+            r#"{"db_path":"test.db","deduplication":{"laya_model_sha256":"not-a-sha"}}"#,
+        )
+        .unwrap();
+        let err = laya_trust_anchor_from(&path).unwrap_err().to_string();
+        assert!(err.contains("model_sha256"), "{err}");
+    }
+
+    #[test]
     fn root_audit_command_parses() {
         let cli = Cli::try_parse_from(["neurostrata-mcp", "root", "audit"]).expect("parses bare");
         match cli.command {
@@ -7853,6 +8113,56 @@ mod tests {
         assert!(
             Cli::try_parse_from(["neurostrata-mcp", "archive", "MyProj"]).is_err(),
             "an archive with no id names nothing to archive"
+        );
+    }
+
+    /// The CLI archive path has no request scope, so it must run as the
+    /// trusted local principal the config names -- otherwise a visible_to row
+    /// its principal may write is refused as `anonymous`. Strict ReBAC still
+    /// wins: it forces `anonymous`, and the same row is then refused.
+    #[tokio::test]
+    async fn cli_archive_runs_as_the_configured_principal_and_strict_rebac_still_denies() {
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        for id in ["row-1", "row-2"] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1, 0.2, 0.3, 0.4],
+                    crate::traits::MemoryPayload {
+                        content: format!("restricted row {id}"),
+                        user_id: "owner-user".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({
+                            "visible_to": [{ "principal": "alice", "role": "editor" }]
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let outcome = archive_from_cli("probe", "row-1", store.clone()).await;
+        assert!(
+            outcome.is_archived(),
+            "the configured principal may archive its own visible_to row: {outcome:?}"
+        );
+
+        let _strict_mode = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+        let outcome = archive_from_cli("probe", "row-2", store.clone()).await;
+        assert_eq!(
+            outcome.to_string(),
+            "No memory with id row-2 in namespace probe.",
+            "strict REBAC forces anonymous, which may not write the row"
         );
     }
 
@@ -10546,9 +10856,16 @@ async fn run_bus_metrics(
 /// handler's backtrace capture, which would then fault inside the handler
 /// and lose the breadcrumb. `on_thread_start` is the only hook tokio offers
 /// for a per-thread setup, and it covers the worker threads.
+///
+/// Blocking threads never expire. The engine keeps one result buffer per
+/// thread that has run a query and drops it only when the database closes, so
+/// a thread that ends leaves its buffer in the pool for good. Tokio's default
+/// ends a blocking thread after ten idle seconds, which fills the pool over
+/// hours of ordinary use.
 fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_keep_alive(std::time::Duration::MAX)
         .on_thread_start(|| {
             if let Err(e) = crash::install_alt_stack() {
                 tracing::warn!("install_alt_stack failed: {e}");
@@ -12788,6 +13105,28 @@ where
     serve().await
 }
 
+/// Archives through the same handler the tool surface calls, as the trusted
+/// local principal: the CLI has no request scope of its own, and an unscoped
+/// handler would resolve `anonymous` and refuse rows the configured principal
+/// may write. Strict ReBAC still wins -- `current_authenticated_principal`
+/// answers `anonymous` there, so the handler keeps failing closed.
+async fn archive_from_cli(
+    namespace: &str,
+    id: &str,
+    vector_store: Arc<dyn VectorStore>,
+) -> crate::handlers::archive_memory::ArchiveOutcome {
+    // A CLI archive only runs with no daemon (a running one holds the
+    // database), so this bus has no subscribers and the pulse is counted by
+    // nobody. The write is what was asked for.
+    let bus = Arc::new(crate::events::ThalamicBus::new(daemon::BUS_CAPACITY));
+    let arguments = serde_json::json!({ "namespace": namespace, "id": id });
+    crate::server::with_authenticated_principal(
+        &crate::rebac::current_authenticated_principal(),
+        crate::handlers::archive_memory::archive_memory(arguments, vector_store, bus),
+    )
+    .await
+}
+
 async fn run() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cli = Cli::parse();
@@ -13144,8 +13483,13 @@ async fn run() -> anyhow::Result<()> {
             Commands::Laya { model, out_dir } => {
                 let model_id = model.unwrap_or_else(|| "v1.11.1".to_string());
                 let target_dir = out_dir.unwrap_or_else(|| "artifacts/laya-bundle".to_string());
-                crate::judgment::laya_onnx::LayaOnnxProvider::fetch_model(&model_id, &target_dir)
-                    .await?;
+                let anchor = laya_trust_anchor_from(&Config::default_path()?)?;
+                crate::judgment::laya_onnx::LayaOnnxProvider::fetch_model_with_anchor(
+                    &model_id,
+                    &target_dir,
+                    &anchor,
+                )
+                .await?;
                 println!(
                     "Laya model '{}' fetched and verified to '{}'",
                     model_id, target_dir
@@ -15004,7 +15348,7 @@ async fn run() -> anyhow::Result<()> {
                                 "question": question,
                                 "top_k": top_k,
                             });
-                            let out = crate::server::handle_chat_ask(
+                            let out = crate::server::handle_chat_ask_cli(
                                 &args,
                                 embedder.clone(),
                                 vector_store.clone(),
@@ -15045,15 +15389,21 @@ async fn run() -> anyhow::Result<()> {
                             "namespace": namespace,
                         });
                         let out =
-                            crate::server::handle_graphql_query(&args, vector_store.clone()).await;
+                            crate::server::handle_graphql_query_with_auth(
+                                &args,
+                                &crate::rebac::current_authenticated_principal(),
+                                vector_store.clone(),
+                            )
+                            .await;
                         println!("{}", out);
                     }
                     Commands::Action { action } => {
                         let embedder = build_embedder()?;
                         bind_fallback_serving_descriptor(&vector_store, &embedder);
                         let args = action_command_to_json(&action)?;
-                        let out = crate::server::handle_action(
+                        let out = crate::server::handle_action_with_auth(
                             &args,
+                            &crate::rebac::current_authenticated_principal(),
                             embedder.clone(),
                             vector_store.clone(),
                         )
@@ -15069,8 +15419,9 @@ async fn run() -> anyhow::Result<()> {
                         let embedder = build_embedder()?;
                         bind_fallback_serving_descriptor(&vector_store, &embedder);
                         let args = scenario_command_to_json(&scenario)?;
-                        let out = crate::server::handle_scenario(
+                        let out = crate::server::handle_scenario_with_auth(
                             &args,
+                            &crate::rebac::current_authenticated_principal(),
                             embedder.clone(),
                             vector_store.clone(),
                         )
@@ -15104,8 +15455,12 @@ async fn run() -> anyhow::Result<()> {
                         if let Some(p) = principal {
                             args["principal"] = serde_json::json!(p);
                         }
-                        let out =
-                            crate::server::handle_object_view(&args, vector_store.clone()).await;
+                        let out = crate::server::handle_object_view_with_auth(
+                            &args,
+                            &crate::rebac::current_authenticated_principal(),
+                            vector_store.clone(),
+                        )
+                        .await;
                         println!("{}", out);
                         let parsed: serde_json::Value =
                             serde_json::from_str(&out).unwrap_or_default();
@@ -15142,7 +15497,7 @@ async fn run() -> anyhow::Result<()> {
                         let embedder = build_embedder().ok();
                         let out = crate::server::handle_locate_with_auth(
                             &args,
-                            Some("admin"),
+                            Some(&crate::rebac::current_authenticated_principal()),
                             embedder.as_ref(),
                             vector_store.clone(),
                         )
@@ -15189,8 +15544,12 @@ async fn run() -> anyhow::Result<()> {
                         if let Some(p) = principal {
                             args["principal"] = serde_json::json!(p);
                         }
-                        let out =
-                            crate::server::handle_diff_tour(&args, vector_store.clone()).await;
+                        let out = crate::server::handle_diff_tour_with_auth(
+                            &args,
+                            Some(&crate::rebac::current_authenticated_principal()),
+                            vector_store.clone(),
+                        )
+                        .await;
                         println!("{}", out);
                         let parsed: serde_json::Value =
                             serde_json::from_str(&out).unwrap_or_default();
@@ -15242,8 +15601,12 @@ async fn run() -> anyhow::Result<()> {
                         if let Some(v) = principal {
                             args["principal"] = serde_json::json!(v);
                         }
-                        let out =
-                            crate::server::handle_insights(&args, vector_store.clone()).await;
+                        let out = crate::server::handle_insights_with_auth(
+                            &args,
+                            Some(&crate::rebac::current_authenticated_principal()),
+                            vector_store.clone(),
+                        )
+                        .await;
                         println!("{}", out);
                         let parsed: serde_json::Value =
                             serde_json::from_str(&out).unwrap_or_default();
@@ -15255,7 +15618,7 @@ async fn run() -> anyhow::Result<()> {
                         let embedder = build_embedder()?;
                         bind_fallback_serving_descriptor(&vector_store, &embedder);
                         let args = taxonomy_command_to_json(&taxonomy)?;
-                        let out = crate::server::handle_taxonomy(
+                        let out = crate::server::handle_taxonomy_cli(
                             &args,
                             embedder.clone(),
                             vector_store.clone(),
@@ -15560,19 +15923,11 @@ async fn run() -> anyhow::Result<()> {
                             .await?;
                         // The same handler `neurostrata_archive_memory` calls,
                         // so the CLI and the tool cannot disagree about what
-                        // "archived" means. It needs a bus to announce the
-                        // tombstone on, and a CLI archive only runs with no
-                        // daemon (a running one holds the database, above) --
-                        // so this bus has no subscribers and the pulse is
-                        // counted by nobody. The write is what was asked for.
-                        let bus = Arc::new(crate::events::ThalamicBus::new(daemon::BUS_CAPACITY));
-                        let arguments = serde_json::json!({ "namespace": namespace, "id": id });
-                        let outcome = crate::handlers::archive_memory::archive_memory(
-                            arguments,
-                            vector_store.clone(),
-                            bus,
-                        )
-                        .await;
+                        // "archived" means -- and as the trusted local
+                        // principal, so the handler's access-list gate sees
+                        // the configured identity rather than `anonymous`.
+                        let outcome =
+                            archive_from_cli(&namespace, &id, vector_store.clone()).await;
                         // The exit code comes from the variant, not from
                         // reading the handler's sentence for a prefix: a
                         // refusal printed on stderr must not report success to

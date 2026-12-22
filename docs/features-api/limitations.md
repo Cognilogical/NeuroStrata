@@ -83,3 +83,48 @@ The remediation train requires 5/5 checks, a same-head review, zero unresolved
 threads, and a `gate-receipt` before merge. Those gates are enforced by the
 scripts and by the people merging; `main` protection itself lives in the
 repository settings, and the code cannot assert it.
+
+## Generation scoping differs between relink and classification (F0160)
+
+Owner decision: relink stays source-scoped while classification stays
+namespace-wide pinned. Generation numbers are per source (`ns::gen::path`), so
+applying one source's active generation set namespace-wide would bind a
+declaration to another source's row. `relink_edges` therefore constructs
+`KnownIds::active` over the requested source's rows (`GenerationScope::SourceActive`),
+while `diagnostic::classify` constructs `KnownIds::pinned_settled` over the
+namespace's active generations (`GenerationScope::NamespacePinned`). Both share
+the `KnownIds::for_scope` construction point, which keeps the policy split
+explicit. The cross-source disagreement test
+`relink_source_scope_and_classification_namespace_pin_disagree_across_sources`
+pins the chosen policy: namespace-wide pinned resolution and classification
+report the other source's active row as materialized, while src-a's real
+`relink_edges` creates no `GOVERNS` edge into src-b's row.
+
+## Write queue wait is global and fail-fast (F0568)
+
+Owner decision: the short queue-wait bound applies to every admitted write
+(ordinary, recovery, and migration), not only migrations.
+`write_with_deadline_admitted` waits at most `write_queue_wait_budget()` for
+the writer turn and returns `StoreBusy` promptly instead of consuming the
+caller's execution budget while queued. The execution deadline starts fresh
+after turn acquisition (`queued_write_execution_budget_starts_after_turn_acquired`).
+The default is 250 ms; `NEUROSTRATA_WRITE_QUEUE_WAIT_MS` overrides it
+(malformed, zero or negative values fall back to the default, and values are
+capped at 60 s). Tests:
+`long_budget_admitted_write_queue_wait_uses_the_global_bound`,
+`migration_write_queue_wait_times_out_promptly_while_turn_held`, and
+`write_queue_wait_parses_every_shape`.
+
+## One-turn legacy migration lengthens the longest writer-turn hold (F0583)
+
+Owner decision: keep the one-turn migration as an accepted trade.
+`load_legacy_aliases` runs `migrate_null_namespaces` and
+`migrate_legacy_id_aliases` inside one `write_with_deadline_migration` writer
+turn so a concurrent upsert cannot observe recovered namespaces with a stale
+alias ledger. Splitting the legs would need ledger invalidation to preserve
+that no-stale-observation guarantee. The cost is that the longest continuous
+writer-turn hold covers both legs when both are heavy; the held-turn watcher
+logs long turns after 2 s. The measurement test
+`one_turn_migration_holds_writer_turn_for_both_heavy_legs` seeds 250 legacy
+rows, asserts one migration turn and both legs' effects, and records the
+measured writer-turn hold.

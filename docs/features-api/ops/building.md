@@ -31,13 +31,15 @@ is unavailable.
 
 On Unix, `.cargo/config.toml` sets `build.jobs = 2` and points
 `build.rustc-wrapper` at `scripts/rustc-memory-guard.sh`. The wrapper serializes
-rustc invocations behind a `flock` semaphore under
+rustc invocations behind a file-lock semaphore under
 `/var/tmp/neurostrata-rustc-$UID`; `NEUROSTRATA_RUSTC_LOCK_DIR` overrides that
 lock directory. The default is 2 slots, which is the measured OOM-safety bound.
 Concurrent `cargo build` and `cargo test` runs across worktrees therefore never
-exceed the configured number of rustc processes at once. The bound is the Linux
-semaphore: it requires `flock`, and an environment without `flock` fails closed
-rather than running an unbounded compiler.
+exceed the configured number of rustc processes at once. The wrapper locks with
+the `flock` command. On a host without `flock`, such as macOS, the wrapper takes the
+same lock through `python3` instead. A host with neither fails closed rather than
+running an unbounded compiler. The cap covers one host; do not rely on a shared
+lock directory to extend it to a VM or another machine.
 
 `NEUROSTRATA_RUSTC_SLOTS` overrides the slot count (default `2`, accepted integer
 `1..=16`). The value is validated fail-closed before invoking the compiler and
@@ -54,11 +56,11 @@ and OOM risk. Example for a larger host:
 NEUROSTRATA_RUSTC_SLOTS=4 CARGO_BUILD_JOBS=8 cargo build --release --locked
 ```
 
-The wrapper creates a missing lock directory. It fails closed when `flock` is
-unavailable, when an existing path is not a directory, or when the slot files
-cannot be opened and written, so an unusable lock location stops the build
-rather than spawning unbounded compilers. Slot files persist so lock state is
-not a build artifact.
+The wrapper creates a missing lock directory. It fails closed when both `flock`
+and `python3` are unavailable, when an existing path is not a directory, or when
+the slot files cannot be opened and locked, so an unusable lock location stops
+the build rather than spawning unbounded compilers. Slot files persist so lock
+state is not a build artifact.
 
 Adding the wrapper changes Cargo's artifact fingerprints, so the first build
 after rollout may recompile dependencies; normal incremental behavior resumes
@@ -70,26 +72,25 @@ wrapper or the job bound. The wrapper only gates compiler execution; where
 cargo places build outputs is still decided by cargo's normal target-dir
 resolution.
 
-On Windows and macOS, the Bash wrapper cannot execute the repo script (Windows
-cannot run Bash; macOS CI runner images ship no `flock`). The CI jobs clear
-`RUSTC_WRAPPER` to an empty value, which overrides the config wrapper and
-disables it; `jobs = 2` still applies. `scripts/build.ps1` passes
+On macOS, a direct `cargo build` or `cargo test` uses the wrapper like Linux does;
+nothing needs to be set. If an earlier version of this guide had you export an
+empty `RUSTC_WRAPPER`, unset it, because the empty value disables the wrapper and
+drops the cap. `scripts/build.sh` still clears the wrapper on macOS, so builds
+through that script are bounded only by `jobs = 2`.
+
+Windows cannot run the Bash wrapper. The CI jobs clear `RUSTC_WRAPPER` to an empty
+value on both Windows and macOS, which overrides the config wrapper and disables
+it; `jobs = 2` still applies. `scripts/build.ps1` passes
 `--config "build.rustc-wrapper=''"` to Cargo instead, because assigning `''` to
 `$env:RUSTC_WRAPPER` deletes the variable in Windows PowerShell 5.1 and Cargo
-then runs the config wrapper. Direct Cargo users on Windows or macOS must
-disable the wrapper too. In PowerShell, remove any inherited `RUSTC_WRAPPER` and
+then runs the config wrapper. Direct Cargo users on Windows must disable the
+wrapper too. In PowerShell, remove any inherited `RUSTC_WRAPPER` and
 `CARGO_BUILD_RUSTC_WRAPPER` (they outrank `--config`) and pass the override on
 each call:
 
 ```powershell
 Remove-Item Env:RUSTC_WRAPPER, Env:CARGO_BUILD_RUSTC_WRAPPER -ErrorAction SilentlyContinue
 cargo --config "build.rustc-wrapper=''" build --release
-```
-
-In a macOS shell:
-
-```bash
-export RUSTC_WRAPPER=''
 ```
 
 ## Staged-quality cache
@@ -206,7 +207,47 @@ of memory; the file's header covers that and the named-volume setup.
 | `release.yml` | `v*` tags      | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64)                                                                                                                                                  |
 
 Both publishing workflows attach `SHA256SUMS`, and they target separate tags;
-the nightly archives also carry `nightly` in their filenames.
+the nightly archives also carry `nightly` in their filenames. Each archive and
+`SHA256SUMS` also carries a GitHub build-provenance attestation (ns-750).
+
+Verify a downloaded release archive (and the checksum file) against the workflow
+identity that built it (ns-750):
+
+```sh
+# Verify release archive provenance
+gh attestation verify neurostrata-mcp-linux-amd64.tar.gz \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/release.yml
+
+# Verify SHA256SUMS provenance
+gh attestation verify SHA256SUMS \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/release.yml
+
+# Verify archive checksums (Linux)
+sha256sum -c SHA256SUMS
+# Verify archive checksums (macOS; stock macOS ships shasum, not sha256sum)
+shasum -a 256 -c SHA256SUMS
+```
+
+For nightly assets, use the nightly signer workflow for both the archive and
+`SHA256SUMS` (ns-750):
+
+```sh
+gh attestation verify neurostrata-mcp-nightly-linux-amd64.tar.gz \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/nightly.yml
+
+gh attestation verify SHA256SUMS \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/nightly.yml
+```
+
+Expected signing identity: GitHub Actions build provenance for
+`Cognilogical/NeuroStrata`, signed by
+`Cognilogical/NeuroStrata/.github/workflows/release.yml` (versioned `v*` releases) or
+`Cognilogical/NeuroStrata/.github/workflows/nightly.yml` (the rolling `nightly` prerelease) (ns-750).
+A release whose attestation step fails does not publish (ns-750).
 
 Cross-compilation is impractical for releases — vendored OpenSSL, `cxx-build`,
 and ONNX via `fastembed` — so each target builds on its own native runner.

@@ -345,6 +345,10 @@ const SUBAGENT_GRAPH_FIRST_RULE_SNIPPET: &str = "\n- **NEUROSTRATA GRAPH-FIRST &
 const CLAUDE_PRE_TOOL_USE_MATCHER: &str = "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Task";
 /// The matcher older installers wrote, before NotebookEdit was guarded.
 const LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER: &str = "Read|Write|Edit|MultiEdit|Bash|Task";
+/// Claude Code's default hook timeout is ~1.5s, which can kill a SessionEnd
+/// report mid-request. 10s covers Node startup plus the local daemon's own
+/// 1500ms session-event timeout with room for slow CI (neurostrata-a6q2 / #767).
+const CLAUDE_SESSION_END_TIMEOUT_SECS: u64 = 10;
 
 const KNOWN_HARNESSES: &[&str] = &[
     "opencode",
@@ -727,6 +731,12 @@ fn widen_legacy_session_scope(
 /// `event` hooks unless an entry whose matcher passes `matcher_counts`
 /// already runs the installer's runner. A user's own entries stay; an event
 /// value that is not a list is left alone.
+///
+/// When `timeout_secs` is given, the installer's own hook command object
+/// carries `"timeout"` (seconds) so Claude Code does not kill a slow
+/// SessionEnd report before the daemon answers (neurostrata-a6q2 / #767).
+/// On refresh, a missing timeout is added to our own hook only; an existing
+/// timeout (including a user-set value) is left untouched.
 fn ensure_claude_hook(
     hooks: &mut serde_json::Map<String, Value>,
     event: &str,
@@ -734,6 +744,7 @@ fn ensure_claude_hook(
     matcher_counts: impl Fn(Option<&str>) -> bool,
     cmd: &str,
     runs: &impl Fn(&str) -> bool,
+    timeout_secs: Option<u64>,
 ) {
     let Some(entries) = hooks
         .entry(event)
@@ -753,9 +764,32 @@ fn ensure_claude_hook(
                 .any(runs)
     });
     if present {
+        if let Some(timeout) = timeout_secs {
+            for entry in entries.iter_mut() {
+                if !matcher_counts(entry.get("matcher").and_then(Value::as_str)) {
+                    continue;
+                }
+                let Some(list) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                for hook in list.iter_mut() {
+                    let owned = hook
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(runs);
+                    if owned && hook.get("timeout").is_none() {
+                        hook["timeout"] = json!(timeout);
+                    }
+                }
+            }
+        }
         return;
     }
-    let mut entry = json!({ "hooks": [{ "type": "command", "command": cmd }] });
+    let mut hook = json!({ "type": "command", "command": cmd });
+    if let Some(timeout) = timeout_secs {
+        hook["timeout"] = json!(timeout);
+    }
+    let mut entry = json!({ "hooks": [hook] });
     if let Some(m) = matcher {
         entry["matcher"] = Value::String(m.to_string());
     }
@@ -3212,6 +3246,7 @@ fn wire_harness_config(
                                     |m| m != Some(SESSION_SCOPE_MATCHER),
                                     &cmd,
                                     &runs,
+                                    None,
                                 );
                                 // task_claim and get_snapshot get the session's
                                 // folder as `worktree` (claim scope from a linked
@@ -3223,6 +3258,7 @@ fn wire_harness_config(
                                     |m| m == Some(SESSION_SCOPE_MATCHER),
                                     &cmd,
                                     &runs,
+                                    None,
                                 );
                                 // SessionStart lets the runner record the session's
                                 // folder when Claude Code gives no CLAUDE_PROJECT_DIR.
@@ -3233,6 +3269,7 @@ fn wire_harness_config(
                                     |_| true,
                                     &cmd,
                                     &runs,
+                                    None,
                                 );
                                 ensure_claude_hook(
                                     h_obj,
@@ -3241,14 +3278,40 @@ fn wire_harness_config(
                                     |_| true,
                                     &cmd,
                                     &runs,
+                                    None,
                                 );
-                                ensure_claude_hook(h_obj, "Stop", None, |_| true, &cmd, &runs);
+                                ensure_claude_hook(
+                                    h_obj,
+                                    "Stop",
+                                    None,
+                                    |_| true,
+                                    &cmd,
+                                    &runs,
+                                    None,
+                                );
                                 // SessionEnd and PreCompact let the runner write the
                                 // handoff note before the session ends or its
-                                // context is compacted.
-                                for event in ["SessionEnd", "PreCompact"] {
-                                    ensure_claude_hook(h_obj, event, None, |_| true, &cmd, &runs);
-                                }
+                                // context is compacted. SessionEnd gets an explicit
+                                // timeout (seconds) so Claude Code's ~1.5s default does
+                                // not kill the hook mid-request (neurostrata-a6q2 / #767).
+                                ensure_claude_hook(
+                                    h_obj,
+                                    "SessionEnd",
+                                    None,
+                                    |_| true,
+                                    &cmd,
+                                    &runs,
+                                    Some(CLAUDE_SESSION_END_TIMEOUT_SECS),
+                                );
+                                ensure_claude_hook(
+                                    h_obj,
+                                    "PreCompact",
+                                    None,
+                                    |_| true,
+                                    &cmd,
+                                    &runs,
+                                    None,
+                                );
                             }
                             // An older installer wrote a matcher without
                             // NotebookEdit, so notebook edits skipped the
@@ -5264,6 +5327,30 @@ mod tests {
                 "{event}"
             );
         }
+        // SessionEnd gets an explicit timeout so Claude Code's ~1.5s default does
+        // not kill the end report mid-request (neurostrata-a6q2 / #767). Other
+        // events and user hooks are left without a forced timeout.
+        let end = &entries("SessionEnd")[0]["hooks"][0];
+        assert_eq!(end["timeout"], json!(CLAUDE_SESSION_END_TIMEOUT_SECS));
+        assert!(
+            entries("PreCompact")[0]["hooks"][0]
+                .get("timeout")
+                .is_none(),
+            "PreCompact timeout should not be forced: {:?}",
+            entries("PreCompact")[0]
+        );
+        assert!(
+            entries("SessionStart")[1]["hooks"][0]
+                .get("timeout")
+                .is_none(),
+            "SessionStart timeout should not be forced"
+        );
+        assert!(
+            entries("SessionStart")[0]["hooks"][0]
+                .get("timeout")
+                .is_none(),
+            "user hook timeout should not be forced"
+        );
         // A second install adds nothing.
         let before = std::fs::read_to_string(&cfg).unwrap();
         auto_install_detected_plugins(
@@ -5272,6 +5359,83 @@ mod tests {
             Some("claude"),
         );
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+    }
+
+    /// neurostrata-a6q2 / #767: an older install wrote our SessionEnd hook
+    /// without a timeout, so Claude Code's ~1.5s default could kill it
+    /// mid-request. A refresh adds the timeout without changing anything else.
+    #[test]
+    fn claude_refresh_adds_session_end_timeout_to_existing_owned_hook() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let cfg = root.join(".claude/settings.local.json");
+        auto_install_detected_plugins(
+            root,
+            ConfigNamespace::Set("example-project"),
+            Some("claude"),
+        );
+        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        // Simulate an older install: our SessionEnd hook has no timeout.
+        let end_hook = &mut doc["hooks"]["SessionEnd"][0]["hooks"][0];
+        assert!(
+            end_hook.get("timeout").is_some(),
+            "fresh install sets timeout"
+        );
+        end_hook.as_object_mut().unwrap().remove("timeout");
+        std::fs::write(&cfg, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        auto_install_detected_plugins(
+            root,
+            ConfigNamespace::Set("example-project"),
+            Some("claude"),
+        );
+        let refreshed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(
+            refreshed["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"],
+            json!(CLAUDE_SESSION_END_TIMEOUT_SECS),
+            "refresh adds the missing timeout: {refreshed}"
+        );
+        // Idempotent: no further change.
+        let before = std::fs::read_to_string(&cfg).unwrap();
+        auto_install_detected_plugins(
+            root,
+            ConfigNamespace::Set("example-project"),
+            Some("claude"),
+        );
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+    }
+
+    /// neurostrata-a6q2 / #767: a user-set timeout is intentional and must not
+    /// be overwritten by refresh.
+    #[test]
+    fn claude_refresh_preserves_user_set_session_end_timeout() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let cfg = root.join(".claude/settings.local.json");
+        auto_install_detected_plugins(
+            root,
+            ConfigNamespace::Set("example-project"),
+            Some("claude"),
+        );
+        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        doc["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"] = json!(60);
+        std::fs::write(&cfg, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        auto_install_detected_plugins(
+            root,
+            ConfigNamespace::Set("example-project"),
+            Some("claude"),
+        );
+        let refreshed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(
+            refreshed["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"],
+            json!(60),
+            "user-set timeout preserved: {refreshed}"
+        );
     }
 
     #[test]
@@ -5783,6 +5947,62 @@ mod tests {
         assert!(CLI_HOOK_RUNNER_MJS.contains("function codexProcessId()"));
         assert!(CLI_HOOK_RUNNER_MJS.contains("NEUROSTRATA_HARNESS_PID: codexProcessId()"));
         assert!(CLI_HOOK_RUNNER_MJS.contains("HARNESS === \"codex\""));
+    }
+
+    /// F0416: execute the embedded runner against a fixture; fails if routing breaks.
+    #[test]
+    fn embedded_runner_executes_session_lifecycle_routing() {
+        let node = std::process::Command::new("node").arg("--version").output();
+        if node.is_err() || !node.as_ref().unwrap().status.success() {
+            eprintln!("skipped: node not available");
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("runner");
+        let dist = root.join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(
+            dist.join("index.js"),
+            r#"
+export default {};
+export const WORKING_SET_FRAME_OPEN = "x";
+export function isSubagentEvent() { return false; }
+export function readHarnessConfig() { return null; }
+export function resolveHookProjectDir() { return process.cwd(); }
+export function usableNamespace() { return "ns"; }
+export async function lifecycleHookStep(name, event) {
+  const fs = await import('node:fs');
+  fs.writeFileSync(process.env.MARKER, JSON.stringify({name, session_id: event?.session_id || null}));
+  return "handoff";
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("cli-hook.mjs"), CLI_HOOK_RUNNER_MJS).unwrap();
+        let marker = tmp.path().join("marker.json");
+        let input = br#"{"hook_event_name":"SessionStart","session_id":"s1"}"#;
+        let mut child = std::process::Command::new("node")
+            .arg(root.join("cli-hook.mjs"))
+            .current_dir(tmp.path())
+            .env("NEUROSTRATA_HOOK_EVENT", "SessionStart")
+            .env("MARKER", &marker)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("node");
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "runner failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&marker).expect("marker")).unwrap();
+        assert_eq!(rec["name"], "SessionStart");
+        assert_eq!(rec["session_id"], "s1");
     }
 
     /// F0420: the Codex ancestor-walk budget lives twice, in the embedded

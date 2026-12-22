@@ -694,6 +694,26 @@ pub trait VectorStore: Send + Sync + AsAny {
         Ok(Vec::new())
     }
 
+    /// Reconcile `CONTAINS` edges into one child row so only the declared
+    /// parent set remains, with both endpoints scoped to `namespace`.
+    ///
+    /// A task move rewrites the child's `contained_by`; any existing
+    /// `extractor = 'upsert'` `CONTAINS` edge from a parent not in `keep` is
+    /// deleted, and the child's stale `edge_sources` citations for those
+    /// removed parents (`CONTAINS`, `upsert`, `target_to_self`) are retired.
+    /// Scoping both endpoints keeps each parent's other edges -- including
+    /// ones declared by rows in another namespace -- untouched, and never
+    /// touches cross-namespace edges. Returns the number of edges deleted;
+    /// stores without a graph projection keep the no-op default.
+    async fn reconcile_contains_parents(
+        &self,
+        _namespace: &str,
+        _child: &str,
+        _keep: &[String],
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Reconcile the edges materialised from a previous declaration of
     /// `rel_type` against the caller's current declared target set.
     ///
@@ -878,6 +898,7 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// rebound onto a newer row of another source. Stores without staged
     /// ingestion answer empty and write no generation-scoped ids, so there is
     /// nothing to pin.
+    #[allow(dead_code)] // called from target-classification tests only
     async fn active_generations(&self, _namespace: &str) -> Result<std::collections::HashSet<u64>> {
         Ok(std::collections::HashSet::new())
     }
@@ -996,6 +1017,26 @@ pub trait VectorStore: Send + Sync + AsAny {
     ) -> Result<Vec<SearchResult>> {
         Err(anyhow::anyhow!(
             "list_marked_registry_rows is not supported by this store"
+        ))
+    }
+
+    /// Bounded task-row candidates for `related_rulings` (F0342): at most
+    /// `limit` task rows of `namespace` besides `keep_id`, plus `keep_id`
+    /// itself when it exists (returned first), so the caller can still tell a
+    /// missing task from an empty ruling set.
+    ///
+    /// Production stores MUST override with a scoped bounded query; default
+    /// errors (no silent full-namespace fallback). The rows are candidates
+    /// only: the caller still applies retirement, archive and relevance
+    /// filters, and never sees more than `limit + 1` rows.
+    async fn list_task_row_candidates(
+        &self,
+        _namespace: &str,
+        _keep_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        Err(anyhow::anyhow!(
+            "list_task_row_candidates is not supported by this store"
         ))
     }
 

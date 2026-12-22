@@ -185,29 +185,96 @@ function stopReply(reply) {
   return out
 }
 
-function normalizedPreToolUse(event) {
+// A host may send tool arguments as a JSON string (Copilot's `toolArgs`).
+// Core reads `tool_input` with firstRecord, which discards a string, so parse
+// it here before the event is normalized. Text that is not a JSON object stays
+// as sent: a raw patch body is forwarded to the guard as text (#333/B2).
+function normalizedToolInput(event) {
+  const raw =
+    event.toolArgs ??
+    event.tool_args ??
+    event.tool_input ??
+    event.input ??
+    event.args ??
+    {}
+  if (typeof raw !== 'string') return raw
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed !== null &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed)
+      ? parsed
+      : raw
+  } catch {
+    return raw
+  }
+}
+
+function normalizedPreToolUse(event, { recallDropped = true } = {}) {
   return {
     ...event,
     hook_event_name: 'PreToolUse',
     session_id: event.sessionId ?? event.session_id,
     tool_name: event.toolName ?? event.tool_name,
-    tool_input: event.toolArgs ?? event.tool_args ?? event.tool_input ?? {},
-    // mapPreToolUseReply keeps no recall text, so none is looked up.
-    recall_dropped: true
+    tool_input: normalizedToolInput(event),
+    ...(recallDropped
+      ? // mapPreToolUseReply keeps no recall text, so none is looked up.
+        { recall_dropped: true }
+      : {})
   }
 }
 
-function mapPreToolUseReply(reply) {
+// The host input as serialized before the handler runs. A raw string input has
+// no object form to compare against, so it is never replaced.
+function inputSnapshot(input) {
+  return input !== null && typeof input === 'object'
+    ? JSON.stringify(input)
+    : undefined
+}
+
+// `modifiedArgs` replaces the host's arguments, so it goes out only when core
+// actually changed them: `inputBefore` is the serialized input taken before
+// the handler ran (the handler mutates that object in place to stamp the
+// session id or a worktree). An unchanged call keeps the host's own input.
+function mapPreToolUseReply(reply, inputBefore) {
   const hook = reply?.hookSpecificOutput ?? {}
+  const updated = hook.updatedInput
+  const changed =
+    updated !== undefined &&
+    inputBefore !== undefined &&
+    JSON.stringify(updated) !== inputBefore
   return {
     permissionDecision: hook.permissionDecision,
     ...(hook.permissionDecisionReason
       ? { permissionDecisionReason: hook.permissionDecisionReason }
       : {}),
-    ...(hook.updatedInput !== undefined
-      ? { modifiedArgs: hook.updatedInput }
-      : {})
+    ...(changed ? { modifiedArgs: updated } : {})
   }
+}
+
+// The capital PreToolUse host reads a Claude-shaped reply (`updatedInput`
+// inside hookSpecificOutput). Keep that shape but drop an updatedInput that
+// changes nothing, so the host's own arguments stay in place.
+function nativePreToolUseReply(reply, inputBefore) {
+  const hook = reply?.hookSpecificOutput
+  if (!hook || hook.updatedInput === undefined) return reply
+  const changed =
+    inputBefore !== undefined &&
+    JSON.stringify(hook.updatedInput) !== inputBefore
+  if (changed) return reply
+  const { updatedInput, ...rest } = hook
+  return { ...reply, hookSpecificOutput: rest }
+}
+
+async function preToolUseReply(handler, event, nativeShape) {
+  const normalized = normalizedPreToolUse(event, {
+    recallDropped: !nativeShape
+  })
+  const inputBefore = inputSnapshot(normalized.tool_input)
+  const reply = await handler(normalized)
+  return nativeShape
+    ? nativePreToolUseReply(reply, inputBefore)
+    : mapPreToolUseReply(reply, inputBefore)
 }
 
 async function sessionStartReply(projectDir, event) {
@@ -241,7 +308,7 @@ async function postToolUseReply(projectDir, event) {
     turnId: asString(event.turnId ?? event.turn_id),
     eventId: resultEventId(event),
     toolName: asString(event.toolName ?? event.tool_name) ?? '',
-    toolInput: event.toolArgs ?? event.tool_args ?? event.tool_input ?? {},
+    toolInput: normalizedToolInput(event),
     rawText: rawText ?? null,
     outputIsText: rawText !== undefined,
     isError: !successful,
@@ -325,10 +392,8 @@ async function main() {
     typeof mod.lifecycleHookStep === 'function'
       ? await mod.lifecycleHookStep(name, event, process.env).catch(() => '')
       : ''
-  if (name === 'preToolUse') {
-    out = mapPreToolUseReply(await handler(normalizedPreToolUse(event)))
-  } else if (name === 'PreToolUse') {
-    out = await handler(event)
+  if (name === 'preToolUse' || name === 'PreToolUse') {
+    out = await preToolUseReply(handler, event, name === 'PreToolUse')
   } else if (name === 'sessionStart') {
     out = await sessionStartReply(projectDir, event)
   } else if (name === 'postToolUse') {

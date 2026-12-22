@@ -141,18 +141,22 @@ pub fn accepts_named(
 /// Whether a call by `caller` should renew its claim on `row`: the claim is
 /// its session's, and either `seen_at` is due ([`claim::SEEN_AT_REFRESH_SECS`])
 /// or the session's own end closed it recently enough to revive
-/// ([`claim::revive_due`]). `allow_revive` is false on read paths (#672
-/// PR #631 P2-6): a read must not resurrect a claim a successor start may be
-/// about to take over. Lets a decider skip the locked write on almost every
-/// call.
-pub fn renewal_due(row: &SearchResult, caller: &Caller<'_>, now: i64, allow_revive: bool) -> bool {
+/// ([`claim::revive_due`]). Reads never revive (F0407/F0413): a read must not
+/// resurrect a claim a successor start may be about to take over. Lets a
+/// decider skip the locked write on almost every call.
+pub fn renewal_due(
+    row: &SearchResult,
+    caller: &Caller<'_>,
+    now: i64,
+    call: claim::ReviveCall,
+) -> bool {
     let Some(c) = claim_of(row).filter(|c| !c.legacy && c.holder.session_id == caller.session_id)
     else {
         return false;
     };
     match &c.ended {
         None => claim::seen_at_due(&c, now),
-        Some(_) => allow_revive && claim::revive_due(&c, now),
+        Some(_) => claim::may_revive(&c, now, call),
     }
 }
 
@@ -166,10 +170,9 @@ pub fn renewal_due(row: &SearchResult, caller: &Caller<'_>, now: i64, allow_revi
 /// P2-9): naming another session's id from a different folder must not pin
 /// or revive its claim there; `scope_of`'s worktree is the claim's folder,
 /// and a claim with none recorded (or a call with no folder) is unbound.
-/// `allow_revive` is false on read paths (P2-6): reviving is a working
-/// call's act, and a read must not resurrect a claim a successor start may
-/// be about to take over. Revival is also time-bounded
-/// ([`claim::revive_due`], P3-1).
+/// Reads never revive (F0407/F0413): reviving is a working call's act, and a
+/// read must not resurrect a claim a successor start may be about to take
+/// over. Revival is also time-bounded ([`claim::revive_due`], P3-1).
 pub(crate) async fn renew_seen_at(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -177,7 +180,7 @@ pub(crate) async fn renew_seen_at(
     caller_session: &str,
     now: i64,
     folder: Option<&str>,
-    allow_revive: bool,
+    call: claim::ReviveCall,
 ) -> bool {
     if !claim::is_session(Some(caller_session)) {
         return false;
@@ -215,7 +218,7 @@ pub(crate) async fn renew_seen_at(
         .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(super::machine::timestamp);
     match claim::state(&c, claim::updated_at_of(Some(&value), now), now) {
-        KernelClaimState::EndedByHolderSession if allow_revive && claim::revive_due(&c, now) => {
+        KernelClaimState::EndedByHolderSession if claim::may_revive(&c, now, call) => {
             claim::revive(&mut c, &at)
         }
         KernelClaimState::Live | KernelClaimState::Stale
@@ -448,8 +451,12 @@ mod tests {
             worktree: Some(FOLDER.into()),
             branch: None,
             claimed_at: Some(claimed_at.into()),
+            last_claimed_at: None,
+            earlier_claims: vec![],
             seen_at: Some(claimed_at.into()),
             ended: None,
+            revived_at: None,
+            end_event_ids: vec![],
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
@@ -565,15 +572,46 @@ mod tests {
     async fn seen_at_renews_at_most_every_five_minutes() {
         let now = 1_800_000_000;
         let (store, ns) = renew_store(&iso(now - 100), false).await;
-        assert!(!renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await);
+        assert!(
+            !renew_seen_at(
+                &store,
+                ns,
+                "task-r",
+                "ses-a",
+                now,
+                None,
+                crate::task::claim::ReviveCall::Write
+            )
+            .await
+        );
         assert_eq!(stored_claim(&store, ns).await.seen_at, Some(iso(now - 100)));
 
         let (store, ns) = renew_store(&iso(now - claim::SEEN_AT_REFRESH_SECS), false).await;
         assert!(
-            !renew_seen_at(&store, ns, "task-r", "ses-b", now, None, true).await,
+            !renew_seen_at(
+                &store,
+                ns,
+                "task-r",
+                "ses-b",
+                now,
+                None,
+                crate::task::claim::ReviveCall::Write
+            )
+            .await,
             "another session"
         );
-        assert!(renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await);
+        assert!(
+            renew_seen_at(
+                &store,
+                ns,
+                "task-r",
+                "ses-a",
+                now,
+                None,
+                crate::task::claim::ReviveCall::Write
+            )
+            .await
+        );
         assert_eq!(stored_claim(&store, ns).await.seen_at, Some(iso(now)));
     }
 
@@ -588,7 +626,16 @@ mod tests {
         let now = 1_800_000_000;
         let (store, ns) = renew_store(&iso(now + 7200), false).await;
         assert!(
-            renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await,
+            renew_seen_at(
+                &store,
+                ns,
+                "task-r",
+                "ses-a",
+                now,
+                None,
+                crate::task::claim::ReviveCall::Write
+            )
+            .await,
             "the holder's call repairs the future stamp"
         );
         let repaired = stored_claim(&store, ns).await;
@@ -609,7 +656,16 @@ mod tests {
 
         let (store, ns) = renew_store(&iso(now + 7200), true).await;
         assert!(
-            !renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await,
+            !renew_seen_at(
+                &store,
+                ns,
+                "task-r",
+                "ses-a",
+                now,
+                None,
+                crate::task::claim::ReviveCall::Write
+            )
+            .await,
             "a future-dated end is not revived by a renewal call"
         );
         assert!(
@@ -622,9 +678,31 @@ mod tests {
     async fn a_call_from_the_holder_revives_its_ended_claim() {
         let now = 1_800_000_000;
         let (store, ns) = renew_store(&iso(now - 30), true).await;
-        assert!(!renew_seen_at(&store, ns, "task-r", "ses-b", now, None, true).await);
+        assert!(
+            !renew_seen_at(
+                &store,
+                ns,
+                "task-r",
+                "ses-b",
+                now,
+                None,
+                crate::task::claim::ReviveCall::Write
+            )
+            .await
+        );
         assert!(stored_claim(&store, ns).await.ended.is_some());
-        assert!(renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await);
+        assert!(
+            renew_seen_at(
+                &store,
+                ns,
+                "task-r",
+                "ses-a",
+                now,
+                None,
+                crate::task::claim::ReviveCall::Write
+            )
+            .await
+        );
         let c = stored_claim(&store, ns).await;
         assert!(c.ended.is_none(), "revived");
         assert_eq!(c.seen_at, Some(iso(now)));
@@ -634,11 +712,20 @@ mod tests {
     /// P3-1 + P2-6: revival is bounded in time and refused on read paths,
     /// even from the holder's own session id.
     #[tokio::test]
-    async fn revival_is_bounded_and_refused_without_allow_revive() {
+    async fn revival_is_bounded_and_refused_for_read_calls() {
         let now = 1_800_000_000;
         let (store, ns) = renew_store(&iso(now - 30), true).await;
         assert!(
-            !renew_seen_at(&store, ns, "task-r", "ses-a", now, None, false).await,
+            !renew_seen_at(
+                &store,
+                ns,
+                "task-r",
+                "ses-a",
+                now,
+                None,
+                crate::task::claim::ReviveCall::Read
+            )
+            .await,
             "a read path must not revive"
         );
         assert!(stored_claim(&store, ns).await.ended.is_some());
@@ -646,7 +733,16 @@ mod tests {
         let old_end = iso(now - claim::REVIVE_MAX_AGE_SECS - 1);
         let (store, ns) = renew_store(&old_end, true).await;
         assert!(
-            !renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await,
+            !renew_seen_at(
+                &store,
+                ns,
+                "task-r",
+                "ses-a",
+                now,
+                None,
+                crate::task::claim::ReviveCall::Write
+            )
+            .await,
             "an end older than the bound does not revive"
         );
         assert!(stored_claim(&store, ns).await.ended.is_some());
@@ -660,18 +756,45 @@ mod tests {
         let seen = iso(now - claim::SEEN_AT_REFRESH_SECS);
         let (store, ns) = renew_store(&seen, false).await;
         assert!(
-            !renew_seen_at(&store, ns, "task-r", "ses-a", now, Some("/repo/two"), true).await,
+            !renew_seen_at(
+                &store,
+                ns,
+                "task-r",
+                "ses-a",
+                now,
+                Some("/repo/two"),
+                crate::task::claim::ReviveCall::Write
+            )
+            .await,
             "a foreign folder does not renew"
         );
         assert_eq!(stored_claim(&store, ns).await.seen_at, Some(seen.clone()));
         assert!(
-            renew_seen_at(&store, ns, "task-r", "ses-a", now, Some(FOLDER), true).await,
+            renew_seen_at(
+                &store,
+                ns,
+                "task-r",
+                "ses-a",
+                now,
+                Some(FOLDER),
+                crate::task::claim::ReviveCall::Write
+            )
+            .await,
             "the claim's own folder renews"
         );
 
         let (store, ns) = renew_store(&iso(now - 30), true).await;
         assert!(
-            !renew_seen_at(&store, ns, "task-r", "ses-a", now, Some("/repo/two"), true).await,
+            !renew_seen_at(
+                &store,
+                ns,
+                "task-r",
+                "ses-a",
+                now,
+                Some("/repo/two"),
+                crate::task::claim::ReviveCall::Write
+            )
+            .await,
             "a foreign folder does not revive"
         );
         assert!(stored_claim(&store, ns).await.ended.is_some());
