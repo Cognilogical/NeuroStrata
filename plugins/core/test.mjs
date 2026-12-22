@@ -12424,6 +12424,27 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     )
   })
 
+  it('bounds an over-budget status header value to the 32-byte status budget (neurostrata-ouqa)', () => {
+    const scope = wsScope(REPO_ROOT)
+    const state = wsState(scope, {
+      roots: [wsNode('rule:1', 'golden_rule', { summary: 'Rule' })]
+    })
+    const overBudget = 'status with spaces '.repeat(6) // escaped form exceeds 32 bytes
+    const rendered = renderWorkingSetFrame(state, {
+      namespace: 'ns',
+      task_id: 'task-1',
+      status: overBudget
+    })
+    assert.ok(Buffer.byteLength(rendered.text) <= 4096)
+    const m = rendered.text.match(/ \[([^\]]+)\] \| Epoch:/)
+    assert.ok(m, `status bracket not found: ${rendered.text.slice(0, 240)}`)
+    assert.ok(
+      Buffer.byteLength(m[1]) <= 32,
+      `status value exceeded 32-byte budget: ${Buffer.byteLength(m[1])} ${m[1]}`
+    )
+    assert.match(m[1], /^[0-9a-f]+$/)
+  })
+
   it('delivers Golden Rules the frame could not hold on later calls', () => {
     const scope = wsScope(REPO_ROOT)
     // Ids long enough that even zero-length summaries cannot all fit: the
@@ -16336,7 +16357,11 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     // The rendered bound applies after escaping: these values keep their
     // stable identity instead of tripling into the handoff's share.
     assert.ok(header.includes(wsHash('%'.repeat(128))), header)
-    assert.ok(header.includes(wsHash('%'.repeat(32))), header)
+    // Status budget is 32 bytes: the digest is clamped to the slot, preserving
+    // a stable identity prefix rather than overflowing the header.
+    const statusHash = wsHash('%'.repeat(32))
+    assert.ok(header.includes(statusHash.slice(0, 32)), header)
+    assert.ok(!header.includes(statusHash), header)
     assert.ok(!header.includes('%25%25%25%25'), header)
     const line = delta.text
       .split('\n')
@@ -17495,7 +17520,8 @@ describe('Task 5: quantized stride window projection', () => {
       part(`AGENTS.md says: ${tier0('old')}`),
       part(`${tier0('old')}Host instructions after the block.`),
       part(`${tier0('old')}Host text between. ${tier0('old')}`),
-      part(tier0('old'))
+      // Looks like the marker but is not a complete plugin-owned block.
+      part(tier0('old').replace('[NeuroStrata End Immortal Prefix]', ''))
     ]
     const system = [...hostSystem]
     core.upsertWorkingSetSystemPrefix(system, tier0('one'))
@@ -17509,18 +17535,71 @@ describe('Task 5: quantized stride window projection', () => {
       id: 'neurostrata-frame'
     })
     const hostMessages = [
-      // A pasted frame that is the whole message, early and as the newest one.
-      user(delta('pasted')),
+      // Pasted/quoted frames (not plugin-owned tagged blocks) must not be touched.
       user(`what is this? ${delta('pasted')}`),
       user(`${delta('pasted')}what is this?`),
       user([part(delta('pasted')), { type: 'image', image: 'x' }]),
-      user(delta('pasted'))
+      // Looks like a frame but is not a complete plugin-owned block.
+      user(delta('pasted').replace(WORKING_SET_FRAME_CLOSE, '')),
+      // Host-id-bearing message with exact frame text is still host-owned (ns-838).
+      { ...user(delta('pasted')), id: 'msg_host_pasted' }
     ]
     const messages = [...hostMessages]
     core.upsertWorkingSetMessageTailDelta(messages, delta('one'))
     assert.deepEqual(messages, [...hostMessages, ownFrame(delta('one'))])
     core.upsertWorkingSetMessageTailDelta(messages, delta('two'))
     assert.deepEqual(messages, [...hostMessages, ownFrame(delta('two'))])
+  })
+
+  it('sweeps an untagged legacy tier0 part and leaves untagged frame messages untouched (ns-838)', async () => {
+    const core = await import('./dist/index.js')
+    const tier0 = (rule) =>
+      `[NeuroStrata Golden Rules — IMMORTAL PREFIX]\n  - ${rule}\n[NeuroStrata End Immortal Prefix]\n`
+    const delta = (note) =>
+      `${WORKING_SET_FRAME_OPEN} ${note}\n${WORKING_SET_FRAME_CLOSE}\n`
+    const part = (text) => ({ type: 'text', text })
+    const ownPart = (text) => ({
+      ...part(text),
+      metadata: { neurostrata: true }
+    })
+    const user = (content) => ({ role: 'user', content })
+    const ownFrame = (content) => ({
+      ...user(content),
+      id: 'neurostrata-frame'
+    })
+
+    // Legacy untagged own blocks (pre-#837 shape): no metadata/id, but text matches.
+    const system = [part(tier0('legacy')), part('host')]
+    core.upsertWorkingSetSystemPrefix(system, tier0('new'))
+    assert.deepEqual(system, [ownPart(tier0('new')), part('host')])
+
+    const messages = [user(delta('legacy')), user('hello')]
+    core.upsertWorkingSetMessageTailDelta(messages, delta('new'))
+    assert.deepEqual(messages, [
+      user(delta('legacy')),
+      user('hello'),
+      ownFrame(delta('new'))
+    ])
+  })
+
+  it('leaves a message with the frame id but without frame-open text untouched (ns-838)', async () => {
+    const core = await import('./dist/index.js')
+    const delta = (note) =>
+      `${WORKING_SET_FRAME_OPEN} ${note}\n${WORKING_SET_FRAME_CLOSE}\n`
+    const user = (content) => ({ role: 'user', content })
+    const ownFrame = (content) => ({
+      ...user(content),
+      id: 'neurostrata-frame'
+    })
+    // A message that carries the ownership id but is not a frame (crafted/imported).
+    const impostor = { ...user('user wrote this'), id: 'neurostrata-frame' }
+    const messages = [impostor, user('hello')]
+    core.upsertWorkingSetMessageTailDelta(messages, delta('real'))
+    assert.deepEqual(messages, [
+      impostor,
+      user('hello'),
+      ownFrame(delta('real'))
+    ])
   })
 
   it('a changed start handoffs block replaces only the one the plugin added', async () => {
@@ -17556,8 +17635,13 @@ describe('Task 5: quantized stride window projection', () => {
     const shapes = [(text) => [{ type: 'text', text }], (text) => text]
     for (const [name, copy] of Object.entries(copies))
       for (const content of shapes) {
-        // The user pasted exactly what the plugin sends on call 1 and call 4.
-        const hostSystem = [{ type: 'text', text: tier0('call 1') }]
+        // The user pasted text that looks like the plugin's blocks (not tagged as own).
+        const hostSystem = [
+          {
+            type: 'text',
+            text: `${tier0('call 1')}Host instructions after the block.`
+          }
+        ]
         const hostMessages = ['call 1', 'call 4'].map((note) => ({
           id: `msg_${note}`,
           role: 'user',
@@ -18655,6 +18739,19 @@ describe('session start, end and compaction reports', () => {
       )
       assert.equal(lastAssistantExcerpt(path).length, 600)
       assert.equal(lastAssistantExcerpt(join(dir, 'missing.jsonl')), undefined)
+      const said = (text) =>
+        JSON.stringify({ type: 'assistant', message: { content: text } })
+      writeFileSync(
+        path,
+        [
+          said('Read the spec'),
+          said('Wrote the parser'),
+          said('No response requested.')
+        ].join('\n')
+      )
+      assert.equal(lastAssistantExcerpt(path), 'Wrote the parser')
+      writeFileSync(path, said('No response requested.'))
+      assert.equal(lastAssistantExcerpt(path), undefined)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

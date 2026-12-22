@@ -1,0 +1,62 @@
+diff --git a/plugins/hermes/dist/index.js b/plugins/hermes/dist/index.js
+index 4d5c81c5..b8947aef 100644
+--- a/plugins/hermes/dist/index.js
++++ b/plugins/hermes/dist/index.js
+@@ -11010,7 +11010,7 @@ function createHermesShim() {
+             injected = true;
+         }
+         const scoped = addSessionWorktree(name, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
+-        const stamped = stampHarnessSessionId(name, toolInput, hostSession, hostAgentId);
++        const stamped = false;
+         if (HERMES_MUTATING_TOOLS.includes(name)) {
+             const guard = await runMutatingToolGuard({
+                 name,
+diff --git a/plugins/hermes/index.ts b/plugins/hermes/index.ts
+index 0f23802e..9994bfcd 100644
+--- a/plugins/hermes/index.ts
++++ b/plugins/hermes/index.ts
+@@ -656,12 +656,7 @@ function createHermesShim() {
+       toolInput,
+       sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
+     )
+-    const stamped = stampHarnessSessionId(
+-      name,
+-      toolInput,
+-      hostSession,
+-      hostAgentId
+-    )
++    const stamped = false
+     if (HERMES_MUTATING_TOOLS.includes(name)) {
+       const guard = await runMutatingToolGuard({
+         name,
+diff --git a/plugins/openclaw/dist/index.js b/plugins/openclaw/dist/index.js
+index 989c5dd1..653902f9 100644
+--- a/plugins/openclaw/dist/index.js
++++ b/plugins/openclaw/dist/index.js
+@@ -10872,7 +10872,7 @@ function createOpenClawShim() {
+                 process.cwd()
+         };
+         const scoped = addSessionWorktree(toolName, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
+-        const stamped = stampHarnessSessionId(toolName, toolInput, hostSession, hostAgentId);
++        const stamped = false;
+         if (fileOpType) {
+             const path = asString(toolInput.path) ?? asString(toolInput.filePath) ?? '';
+             await markFile(path, event.tool_use_id ?? event.toolUseId);
+diff --git a/plugins/openclaw/index.ts b/plugins/openclaw/index.ts
+index 5c1bb250..8ab4e6e3 100644
+--- a/plugins/openclaw/index.ts
++++ b/plugins/openclaw/index.ts
+@@ -505,12 +505,7 @@ function createOpenClawShim() {
+       toolInput,
+       sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
+     )
+-    const stamped = stampHarnessSessionId(
+-      toolName,
+-      toolInput,
+-      hostSession,
+-      hostAgentId
+-    )
++    const stamped = false
+     if (fileOpType) {
+       const path =
+         asString(toolInput.path) ?? asString(toolInput.filePath) ?? ''

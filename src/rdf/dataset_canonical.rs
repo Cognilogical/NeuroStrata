@@ -21,6 +21,17 @@ fn escape_graph_token(value: &str) -> String {
     }
     out
 }
+
+/// Canonical named-graph IRI for a mesh record's namespace.
+///
+/// Uses the injective escaped graph token so builders and validators derive
+/// the same IRI (issue #781 / K7).
+fn mesh_graph_iri(namespace: &str) -> String {
+    format!(
+        "urn:neurostrata:graph:{}:domain:gen:0",
+        escape_graph_token(namespace)
+    )
+}
 /// Ordering metadata grouped to prevent positional `Option<u64>` transposition
 /// (bus_generation vs bus_seq) at call sites (F0142/K13).
 #[derive(Clone, Copy)]
@@ -53,7 +64,11 @@ pub struct MeshOrderingMeta<'a> {
 /// Graph-token cutover (K7): namespace graph tokens are percent-escaped, and
 /// `%` itself is escaped to `%25`, so the mapping is injective. Before that, a
 /// namespace containing a literal `%3E` collided with an escaped `>` from a
-/// different namespace.
+/// different namespace. The current namespace alphabet admits no escape-set
+/// character, so no live namespace token changes today; if an escape-bearing
+/// namespace were ever admitted, pre-change RDF-only signatures would fail the
+/// exact-set compare and be refused as `SignatureDisposition::Invalid`, with no
+/// migration path.
 pub fn mesh_ordering_quad_lines(
     id: &str,
     namespace: &str,
@@ -64,10 +79,7 @@ pub fn mesh_ordering_quad_lines(
         bus_seq,
         applied_origins,
     } = ordering;
-    let graph = format!(
-        "urn:neurostrata:graph:{}:domain:gen:0",
-        escape_graph_token(namespace)
-    );
+    let graph = mesh_graph_iri(namespace);
     let str_dt = "http://www.w3.org/2001/XMLSchema#string";
     let int_dt = "http://www.w3.org/2001/XMLSchema#integer";
     let mut lines = Vec::new();
@@ -233,10 +245,7 @@ pub fn build_mesh_canonical_nquads(
         bus_seq,
         applied_origins,
     } = ordering;
-    let graph = format!(
-        "urn:neurostrata:graph:{}:domain:gen:0",
-        escape_graph_token(namespace)
-    );
+    let graph = mesh_graph_iri(namespace);
     let str_dt = "http://www.w3.org/2001/XMLSchema#string";
     let dt_dt = "http://www.w3.org/2001/XMLSchema#dateTime";
     let int_dt = "http://www.w3.org/2001/XMLSchema#integer";
@@ -696,7 +705,7 @@ pub fn validate_canonical_rdf(
         ));
     }
     // Validate named graph IRI (spec §5.2e)
-    let expected_graph = format!("<urn:neurostrata:graph:{}:domain:gen:0>", record.namespace);
+    let expected_graph = format!("<{}>", mesh_graph_iri(&record.namespace));
     // Parse each line
     for (i, line) in rdf.quads.lines().enumerate() {
         let line = line.trim();
@@ -730,9 +739,7 @@ pub fn validate_canonical_rdf(
             ));
         }
         // Validate named graph
-        let expected_graph_bracketed =
-            format!("<urn:neurostrata:graph:{}:domain:gen:0>", record.namespace);
-        if *graph != expected_graph_bracketed {
+        if *graph != expected_graph.as_str() {
             violations.push(format!(
                 "line {}: graph {} does not match expected {}",
                 i + 1,
@@ -1132,12 +1139,65 @@ mod tests {
     fn escape_graph_token_is_injective_across_percent_sequences() {
         // K7: escaping must be injective. A literal `%3E` in one namespace
         // must not produce the same token as an escaped `>` from another.
+        // Table-driven over the full escape set, plus lowercase and
+        // double-escaped percent-sequence forms.
+        let escape_chars: &[char] = &[
+            '%', '>', '<', '"', '{', '}', '|', '^', '\\', '`', ' ', '\n', '\r', '\t',
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for &ch in escape_chars {
+            let escaped = escape_graph_token(&format!("a{ch}b"));
+            let literal = format!("a%{:02X}b", ch as u32);
+            let literal_input = escape_graph_token(&literal);
+
+            // The direct escape must encode the char.
+            assert!(
+                escaped.contains(&format!("%{:02X}", ch as u32))
+                    || (ch == '%' && escaped.contains("%25")),
+                "char U+{:04X} must be percent-encoded: {escaped}",
+                ch as u32
+            );
+            // A literal percent-sequence input must not collide with the
+            // escaped-char input (injectivity across % sequences).
+            assert_ne!(
+                escaped, literal_input,
+                "escaped char U+{:04X} collided with literal percent-sequence input",
+                ch as u32
+            );
+            // Distinct escape chars must not produce identical tokens.
+            assert!(
+                seen.insert(escaped.clone()),
+                "duplicate escaped token for U+{:04X}: {escaped}",
+                ch as u32
+            );
+        }
+
+        // Lowercase percent-sequence input must not collide with the
+        // uppercase escaped form or with a literal lowercase interpretation.
         assert_eq!(escape_graph_token("a>b"), "a%3Eb");
         assert_eq!(escape_graph_token("a%3Eb"), "a%253Eb");
         assert_ne!(
+            escape_graph_token("a%3eb"),
             escape_graph_token("a>b"),
+            "lowercase %3e literal must not collide with escaped '>'"
+        );
+        assert_ne!(
+            escape_graph_token("a%3eb"),
             escape_graph_token("a%3Eb"),
-            "literal percent sequence must not collide with an escaped delimiter"
+            "lowercase %3e literal must not collide with uppercase %3E literal"
+        );
+
+        // Double-escaped forms must remain distinct.
+        assert_eq!(escape_graph_token("a%253Eb"), "a%25253Eb");
+        assert_ne!(
+            escape_graph_token("a%253Eb"),
+            escape_graph_token("a%3Eb"),
+            "double-escaped %253E must not collide with single-escaped %3E"
+        );
+        assert_ne!(
+            escape_graph_token("a%253e"),
+            escape_graph_token("a%253E"),
+            "lowercase double-escaped %253e must not collide with uppercase %253E"
         );
     }
 
@@ -1147,21 +1207,77 @@ mod tests {
         record.bus_generation = None;
         record.bus_seq = None;
         record.applied_origins.clear();
+        let graph = mesh_graph_iri(&record.namespace);
+        let int_dt = "http://www.w3.org/2001/XMLSchema#integer";
+        let str_dt = "http://www.w3.org/2001/XMLSchema#string";
+
         // Nothing to authenticate: an empty payload is consistent.
         assert!(
             rdf_authenticates_ordering(&record, ""),
             "record with no ordering metadata authenticates an empty set"
         );
-        // But a payload that carries ordering quads for a record that has
-        // none must be rejected, not waved through by an empty-set shortcut.
-        let stray = format!(
-            "<urn:neurostrata:memory:{}> <urn:neurostrata:ns#busGeneration> \"9\"^^<http://www.w3.org/2001/XMLSchema#integer> <urn:neurostrata:graph:test.ns:domain:gen:0> .",
-            record.id
+
+        // No-ordering record accepts a payload of only non-ordering quads.
+        let non_ordering_only = format!(
+            "<urn:neurostrata:memory:{}> <urn:neurostrata:ns#content> \"hello\"^^<{}> <{}> .",
+            record.id, str_dt, graph
         );
         assert!(
-            !rdf_authenticates_ordering(&record, &stray),
-            "stray ordering quad must not authenticate when the record carries none"
+            rdf_authenticates_ordering(&record, &non_ordering_only),
+            "non-ordering quads must not be treated as ordering metadata"
         );
+
+        // Stray ordering quads must be rejected when the record carries none.
+        let stray_bus_generation = format!(
+            "<urn:neurostrata:memory:{}> <urn:neurostrata:ns#busGeneration> \"9\"^^<{}> <{}> .",
+            record.id, int_dt, graph
+        );
+        let stray_bus_seq = format!(
+            "<urn:neurostrata:memory:{}> <urn:neurostrata:ns#busSeq> \"9\"^^<{}> <{}> .",
+            record.id, int_dt, graph
+        );
+        let stray_applied_origin = format!(
+            "<urn:neurostrata:memory:{}> <urn:neurostrata:ns#appliedOrigin> \"2:5:1700000000\"^^<{}> <{}> .",
+            record.id, str_dt, graph
+        );
+        for (name, stray) in [
+            ("busGeneration", stray_bus_generation.clone()),
+            ("busSeq", stray_bus_seq.clone()),
+            ("appliedOrigin", stray_applied_origin.clone()),
+        ] {
+            assert!(
+                !rdf_authenticates_ordering(&record, &stray),
+                "stray {name} quad must not authenticate when the record carries none"
+            );
+        }
+
+        // Mixed case: record carries some ordering metadata, payload carries
+        // an extra ordering quad beyond the expected set.
+        let mut mixed_record = ordering_test_record();
+        mixed_record.bus_seq = None;
+        mixed_record.applied_origins.clear();
+        // mixed_record keeps bus_generation = Some(2) only.
+        let expected = mesh_ordering_quad_lines(
+            &mixed_record.id.to_string(),
+            &mixed_record.namespace,
+            MeshOrderingMeta {
+                bus_generation: mixed_record.bus_generation,
+                bus_seq: mixed_record.bus_seq,
+                applied_origins: &mixed_record.applied_origins,
+            },
+        )
+        .join("\n");
+        for (name, extra) in [
+            ("busSeq", stray_bus_seq),
+            ("appliedOrigin", stray_applied_origin),
+            ("busGeneration-duplicate", stray_bus_generation),
+        ] {
+            let mixed_payload = format!("{expected}\n{extra}");
+            assert!(
+                !rdf_authenticates_ordering(&mixed_record, &mixed_payload),
+                "extra {name} quad must fail exact-set authentication"
+            );
+        }
     }
 
     #[test]

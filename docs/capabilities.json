@@ -137,6 +137,96 @@
         "docs/features-api/subsystems/kinetic-actions.md",
         "docs/features-api/mcp-and-http-api.md"
       ]
+    },
+    {
+      "id": "harness-plugin-session-stamp",
+      "claim": "Hermes and OpenClaw plugin hooks stamp the harness's own session id and agent id on NeuroStrata tool calls, overriding caller-supplied values, and return updatedInput when only the session id changed.",
+      "entrypoints": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/hermes/index.ts",
+          "symbol": "handleHookEvent"
+        },
+        {
+          "kind": "ts_fn",
+          "file": "plugins/openclaw/index.ts",
+          "symbol": "handleHookEvent"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/hermes/index.ts",
+          "symbol": "handleHookEvent"
+        },
+        {
+          "kind": "ts_fn",
+          "file": "plugins/openclaw/index.ts",
+          "symbol": "handleHookEvent"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/core/index.ts",
+          "symbol": "stampHarnessSessionId"
+        }
+      ],
+      "witness": {
+        "runner": "node-test",
+        "target": "plugins/hermes",
+        "test": "790: PreToolUse stamps the host session id and keeps the worktree"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/harness-plugin-session-stamp.patch",
+        "expected_failure": "HARNESS_SESSION_STAMP_WITNESS"
+      },
+      "docs": ["docs/extend/harness-plugins.md"]
+    },
+    {
+      "id": "single-active-handoff",
+      "claim": "A session end or compaction writes the handoff note only on the one task the session last claimed or noted, leaving its other tasks untouched, and an end still ends every live claim the session holds.",
+      "entrypoints": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/session_events.rs",
+          "symbol": "note_session_tasks"
+        },
+        {
+          "kind": "http_route",
+          "file": "src/daemon.rs",
+          "symbol": "/session/event"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/session_events.rs",
+          "symbol": "note_session_tasks"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "rust_fn",
+          "file": "src/task/session_events.rs",
+          "symbol": "worked_on"
+        }
+      ],
+      "witness": {
+        "runner": "rust-bin",
+        "target": "neurostrata-mcp",
+        "test": "task::session_events::tests::only_the_task_worked_on_gets_the_handoff"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/single-active-handoff.patch",
+        "expected_failure": "SINGLE_ACTIVE_HANDOFF_WITNESS"
+      },
+      "docs": [
+        "docs/features-api/mcp-and-http-api.md",
+        "docs/extend/harness-plugins.md"
+      ]
     }
   ]
 }

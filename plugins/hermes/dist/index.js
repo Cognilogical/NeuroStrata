@@ -4968,9 +4968,14 @@ function wsHeaderValue(value, maxBytes) {
     const escaped = wsEscapeFrameToken(clean || '-');
     // maxBytes bounds the rendered value. Escaping expands a token up to 3x, so
     // a value that fits raw can still overflow once escaped and eat the handoff
-    // reserve. Such a value keeps its stable SHA-256 identity instead.
-    if (Buffer.byteLength(escaped) > maxBytes)
-        return wsSha(clean);
+    // reserve. Such a value keeps a stable SHA-256 identity instead, clamped to
+    // the caller's byte budget so a status slot never exceeds its documented cap.
+    if (Buffer.byteLength(escaped) > maxBytes) {
+        const hash = wsSha(clean);
+        return Buffer.byteLength(hash) <= maxBytes
+            ? hash
+            : wsTruncateUtf8(hash, maxBytes);
+    }
     return escaped;
 }
 function wsRenderNodeLine(node, collection, summary = node.summary) {
@@ -5539,40 +5544,75 @@ function wsIsOwnPart(value) {
     return wsRecord(wsRecord(value)?.metadata)?.[WS_OWN_PART_KEY] === true;
 }
 function wsIsOwnMessage(value) {
-    return wsRecord(value)?.id === WS_OWN_MESSAGE_ID;
+    return (wsRecord(value)?.id === WS_OWN_MESSAGE_ID &&
+        wsMessageText(value).startsWith(WORKING_SET_FRAME_OPEN));
 }
 /** Append the immutable-prefix system part, or replace the one added before. */
 export function upsertWorkingSetSystemPrefix(system, tier0Text, marker = WORKING_SET_TIER0_OPEN) {
     if (!Array.isArray(system))
         return false;
-    const index = system.findIndex((value) => wsIsOwnPart(value) && wsPartText(value).startsWith(marker));
-    if (index !== -1 && wsPartText(system[index]) === tier0Text)
+    const isOwnTagged = (value) => wsIsOwnPart(value) && wsPartText(value).startsWith(marker);
+    const isLegacyOwn = (value) => {
+        if (wsIsOwnPart(value))
+            return false;
+        const t = wsPartText(value);
+        if (!t.startsWith(marker))
+            return false;
+        // Sweep only exact legacy plugin-owned tier0 blocks (open+close, no host tail).
+        if (marker === WORKING_SET_TIER0_OPEN) {
+            const trimmed = t.trimEnd();
+            return (trimmed.endsWith(WORKING_SET_TIER0_CLOSE) &&
+                t.indexOf(WORKING_SET_TIER0_CLOSE) ===
+                    t.lastIndexOf(WORKING_SET_TIER0_CLOSE));
+        }
+        return false;
+    };
+    const taggedIndex = system.findIndex(isOwnTagged);
+    const legacyIndexes = [];
+    for (let i = 0; i < system.length; i++) {
+        if (i !== taggedIndex && isLegacyOwn(system[i]))
+            legacyIndexes.push(i);
+    }
+    if (taggedIndex !== -1 &&
+        wsPartText(system[taggedIndex]) === tier0Text &&
+        legacyIndexes.length === 0)
         return false;
     const part = {
         type: 'text',
         text: tier0Text,
         metadata: { [WS_OWN_PART_KEY]: true }
     };
-    if (index !== -1)
-        system[index] = part;
-    else
+    if (taggedIndex !== -1) {
+        system[taggedIndex] = part;
+    }
+    else if (legacyIndexes.length > 0) {
+        const firstLegacy = legacyIndexes.shift();
+        system[firstLegacy] = part;
+    }
+    else {
         system.push(part);
+        return true;
+    }
+    for (let j = legacyIndexes.length - 1; j >= 0; j--) {
+        system.splice(legacyIndexes[j], 1);
+    }
     return true;
 }
 /** Put the one volatile delta last, without touching the host's messages. */
 export function upsertWorkingSetMessageTailDelta(messages, deltaText) {
     if (!Array.isArray(messages))
         return false;
-    const index = messages.findIndex(wsIsOwnMessage);
-    if (index !== -1 &&
-        index === messages.length - 1 &&
-        wsMessageText(messages[index]) === deltaText)
+    const taggedIndex = messages.findIndex(wsIsOwnMessage);
+    if (taggedIndex !== -1 &&
+        taggedIndex === messages.length - 1 &&
+        wsMessageText(messages[taggedIndex]) === deltaText)
         return false;
     const message = Object.assign(wsUserMessage(messages, deltaText), {
         id: WS_OWN_MESSAGE_ID
     });
-    if (index !== -1)
-        messages.splice(index, 1);
+    // Replace only the tagged own frame; untagged frame-shaped text could be user input.
+    if (taggedIndex !== -1)
+        messages.splice(taggedIndex, 1);
     messages.push(message);
     return true;
 }
@@ -10144,7 +10184,7 @@ export function lastAssistantExcerpt(transcriptPath, max = HANDOFF_EXCERPT_MAX) 
         if (!assistant)
             continue;
         const said = messageText(message.content).replace(/\s+/g, ' ').trim();
-        if (said)
+        if (said && !/^no response requested\.?$/i.test(said))
             return said.slice(0, max);
     }
     return undefined;
@@ -10812,11 +10852,24 @@ function createHermesShim() {
     async function beforeTool(input) {
         const name = toolName(input);
         const args = firstRecord(input?.input, input?.args);
+        if (input &&
+            typeof input === 'object' &&
+            args !== input.input &&
+            args !== input.args) {
+            if ('input' in input || !('args' in input))
+                input.input = args;
+            if ('args' in input)
+                input.args = args;
+        }
         addSessionWorktree(name, args, sessionProjectDir);
         // Only a host-provided event id names this session: a tool's
         // caller-supplied session_id argument must never repoint the
         // working-set scope (#517).
-        const hostSession = asString(input?.session_id) ?? asString(input?.sessionID);
+        const hostSession = asString(input?.session_id) ??
+            asString(input?.sessionId) ??
+            asString(input?.sessionID);
+        const hostAgentId = asString(input?.agent_id) ?? asString(input?.agentId);
+        stampHarnessSessionId(name, args, hostSession, hostAgentId);
         await markTool(input);
         const injection = await injectSubagent(input);
         if (!injection.ok) {
@@ -10921,6 +10974,10 @@ function createHermesShim() {
             'PreToolUse';
         const name = asString(event.tool_name) ?? asString(event.toolName) ?? '';
         const toolInput = firstRecord(event.tool_input ?? event.input ?? event.args ?? {});
+        const hostSession = asString(event.session_id) ??
+            asString(event.sessionID) ??
+            asString(event.sessionId);
+        const hostAgentId = asString(event.agent_id) ?? asString(event.agentId);
         if (hookEventName !== 'PreToolUse') {
             if (hookEventName === 'Stop' && typeof event.transcript === 'string') {
                 try {
@@ -10935,9 +10992,10 @@ function createHermesShim() {
         await markTool({
             tool: name,
             input: toolInput,
-            session_id: event.session_id,
+            session_id: hostSession,
             tool_use_id: event.tool_use_id
         });
+        let injected = false;
         if (isSubagentTool(name)) {
             const injection = await injectSubagent({ tool: name, input: toolInput });
             if (!injection.ok) {
@@ -10949,12 +11007,15 @@ function createHermesShim() {
                     }
                 };
             }
+            injected = true;
         }
+        const scoped = addSessionWorktree(name, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
+        const stamped = stampHarnessSessionId(name, toolInput, hostSession, hostAgentId);
         if (HERMES_MUTATING_TOOLS.includes(name)) {
             const guard = await runMutatingToolGuard({
                 name,
                 args: toolInput,
-                session_id: asString(event.session_id) ?? activeSessionId ?? undefined
+                session_id: hostSession ?? activeSessionId ?? undefined
             });
             if (guard.verdict === 'reject') {
                 return {
@@ -10975,12 +11036,11 @@ function createHermesShim() {
                 };
             }
         }
-        const scoped = addSessionWorktree(name, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
         return {
             hookSpecificOutput: {
                 hookEventName: 'PreToolUse',
                 permissionDecision: 'allow',
-                ...(scoped ? { updatedInput: toolInput } : {})
+                ...(scoped || stamped || injected ? { updatedInput: toolInput } : {})
             }
         };
     }

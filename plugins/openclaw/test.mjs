@@ -733,6 +733,143 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join as gcJoin } from 'node:path'
 import { writeMarker as writeGcMarker } from '../../tests/fixtures/root-marker-layout.mjs'
 
+// ── #790: the harness session id replaces a caller-supplied one ─────────
+test('790: PreToolUse stamps the host session id and keeps the worktree', async () => {
+  const mod = await import('./dist/index.js')
+  mod.resetState()
+  const out = await mod.default.handleHookEvent({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'neurostrata_task_claim',
+    session_id: 'ses-host',
+    tool_input: { id: 'task-790', session_id: 'ses-other' }
+  })
+  assert.equal(out.hookSpecificOutput.updatedInput.session_id, 'ses-host')
+  assert.equal(typeof out.hookSpecificOutput.updatedInput.worktree, 'string')
+})
+
+test('790: PreToolUse fills the host session id when the call names none', async () => {
+  const mod = await import('./dist/index.js')
+  mod.resetState()
+  const out = await mod.default.handleHookEvent({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'neurostrata_get_snapshot',
+    session_id: 'ses-host',
+    tool_input: {}
+  })
+  assert.equal(out.hookSpecificOutput.updatedInput.session_id, 'ses-host')
+  assert.equal(typeof out.hookSpecificOutput.updatedInput.worktree, 'string')
+})
+
+test('790: no host session id leaves the PreToolUse call unchanged', async () => {
+  const mod = await import('./dist/index.js')
+  mod.resetState()
+  const toolInput = { id: 'task-790', project_root: '/own' }
+  const out = await mod.default.handleHookEvent({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'neurostrata_task_claim',
+    tool_input: toolInput
+  })
+  assert.equal(out.hookSpecificOutput.updatedInput, undefined)
+  assert.equal('session_id' in toolInput, false)
+})
+
+test('790: a changed session id alone still returns updatedInput', async () => {
+  const mod = await import('./dist/index.js')
+  mod.resetState()
+  const out = await mod.default.handleHookEvent({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'neurostrata_task_claim',
+    session_id: 'ses-host',
+    tool_input: { id: 'task-790', project_root: '/own' }
+  })
+  assert.equal(out.hookSpecificOutput.updatedInput.session_id, 'ses-host')
+  assert.equal(out.hookSpecificOutput.updatedInput.project_root, '/own')
+  assert.equal(out.hookSpecificOutput.updatedInput.worktree, undefined)
+})
+
+test('790: PreToolUse accepts sessionID and passes the host agent id', async () => {
+  const mod = await import('./dist/index.js')
+  mod.resetState()
+  const out = await mod.default.handleHookEvent({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'neurostrata_task_claim',
+    sessionID: 'ses-host',
+    agent_id: 'agent-7',
+    tool_input: {
+      id: 'task-790',
+      session_id: 'ses-other',
+      agent_id: 'agent-wrong'
+    }
+  })
+  assert.equal(out.hookSpecificOutput.updatedInput.session_id, 'ses-host')
+  assert.equal(out.hookSpecificOutput.updatedInput.agent_id, 'agent-7')
+})
+
+test('790: OpenClaw file guards use the host session id over a caller-supplied one', async () => {
+  const mod = await import('./dist/index.js')
+  mod.resetState()
+  const seen = []
+  const server = http.createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const call = JSON.parse(body)
+    const name = call?.params?.name ?? ''
+    if (name === 'neurostrata_guard_validate') seen.push(call.params.arguments)
+    res.end(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: call?.id ?? 1,
+        result: {
+          tools: [{ name: 'neurostrata_guard_validate' }],
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                verdict: {
+                  bucket: 'DeterministicAccept',
+                  reasons: [],
+                  constraints: []
+                }
+              })
+            }
+          ]
+        }
+      })
+    )
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  try {
+    await mod.default.setup({
+      config: {
+        namespace: 'oc-guard-session',
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        bearerToken: 'tok',
+        strictMode: true,
+        requestTimeoutMs: 2000
+      },
+      hooks: { beforeFileOp: () => {}, onTurnEnd: () => {} },
+      conversation: { injectSystemMessage: () => {} },
+      logger: { info() {}, warn() {}, error() {} }
+    })
+    const out = await mod.default.handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'write',
+      session_id: 'ses-host',
+      tool_input: {
+        path: '/tmp/oc-790.rs',
+        content: 'x',
+        session_id: 'ses-other'
+      }
+    })
+    assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+    assert.ok(seen.length > 0, 'guard_validate was called')
+    assert.equal(seen[0].session_id, 'ses-host')
+  } finally {
+    server.close()
+    mod.resetState()
+  }
+})
+
 function writeOpenClawWorkingSetParent(root) {
   writeGcMarker(root, 'gc-openclaw')
   writeFileSync(

@@ -103,10 +103,15 @@ Rules:
 5. `keys` holds `delivery_key` for each shown row, in `show` order.
 6. `scope: None` is stateless: `show` is the first `limit` unique ids, `omitted`
    and `keys` are empty. The ledger is never read or written.
-7. The helper does not write to the ledger. The caller marks the shown keys
-   only after it has built the reply, using `ledger.mark_delivered(scope,
-&plan.keys)`. This keeps planning testable and prevents a later reply
-   construction failure from consuming a delivery.
+7. The helper does not write to the ledger. The caller records the shown keys
+   only after it has built the reply, using
+   `ledger.record_with_generation(scope, epoch, generation, request, pending, &plan.keys)`.
+   It returns `RecordOutcome::StaleEpoch` when the epoch changed,
+   `RecordOutcome::StaleGeneration` when a wildcard recovery landed after
+   planning began, and `RecordOutcome::GivenUp` when the request was already
+   given up; on any non-`Recorded` refusal the caller restores the left-out
+   keys so the next reply can resend them. This keeps planning testable and
+   prevents a later reply-construction failure from consuming a delivery.
 
 ### 3.2 Snapshot wiring (`src/server.rs`)
 
@@ -153,7 +158,12 @@ byte-identical, because delivered ids are excluded from it (§3.2 step 3). Then:
    `plan.show` is empty and `plan.omitted` is not, the body says every active
    memory is already delivered instead of `No active memories found`.
 6. After the reply string is complete (including migration notice and root
-   hint), call `ledger.mark_delivered(scope, &plan.keys)` for scoped calls.
+   hint), call
+   `ledger.record_with_generation(scope, epoch, generation, request, pending, &plan.keys)`
+   for scoped calls; if it returns `RecordOutcome::StaleEpoch`,
+   `RecordOutcome::StaleGeneration`, or `RecordOutcome::GivenUp`
+   (non-`Recorded`), restore the left-out keys so the next reply can resend
+   them.
 
 Golden Rules are collected at `:7515` from the pre-truncation list and rendered
 from `golden_rules`, not from `all_memories`, so they remain visible even when

@@ -23,26 +23,9 @@ cd "$ROOT"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLIPPY_FILTER="$SCRIPT_DIR/clippy-staged-diagnostics.mjs"
 
-classify_shebang() {
-    local line="${1%$'\r'}"
-    if [[ "$line" =~ ^#!/(bin|usr/bin)/bash([[:space:]]|$) ]]; then
-        printf 'bash'
-        return 0
-    fi
-    if [[ "$line" =~ ^#!/usr/bin/env[[:space:]]+(-S[[:space:]]+)?bash([[:space:]]|$) ]]; then
-        printf 'bash'
-        return 0
-    fi
-    if [[ "$line" =~ ^#!/(bin|usr/bin)/sh([[:space:]]|$) ]]; then
-        printf 'sh'
-        return 0
-    fi
-    if [[ "$line" =~ ^#!/usr/bin/env[[:space:]]+(-S[[:space:]]+)?sh([[:space:]]|$) ]]; then
-        printf 'sh'
-        return 0
-    fi
-    printf ''
-}
+# S5 (ns-822): shared classification helper (parity with fixer).
+# shellcheck source=scripts/staged-quality-common.sh
+. "$SCRIPT_DIR/staged-quality-common.sh"
 
 warn_staged_quality() {
     echo "warning: $*" >&2
@@ -60,6 +43,64 @@ staged_tmp_base() {
     fi
 }
 
+_mktemp_staged() {
+    local template="$1" mode="${2:-file}"
+    local out
+    local -a flag=()
+    if [ "$mode" = "dir" ]; then
+        flag=(-d)
+    fi
+    if out=$(mktemp ${flag[@]+"${flag[@]}"} "$STAGED_TMP_BASE/$template" 2>/dev/null); then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    if [ "$STAGED_TMP_BASE" != "/tmp" ] && [ -d /tmp ] && [ -w /tmp ]; then
+        if out=$(mktemp ${flag[@]+"${flag[@]}"} "/tmp/$template" 2>/dev/null); then
+            warn_staged_quality "mktemp failed under '$STAGED_TMP_BASE'; fell back to /tmp"
+            printf '%s\n' "$out"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+cleanup_stale_staged_workspaces() {
+    local base now dir pid mtime age
+    now=$(date +%s 2>/dev/null || echo 0)
+    [ "$now" -gt 0 ] 2>/dev/null || return 0
+    for base in "$@"; do
+        [ -d "$base" ] || continue
+        for dir in "$base"/staged-quality.*; do
+            [ -e "$dir" ] || continue
+            [ -d "$dir" ] || continue
+            # ownership guard: only remove workspaces this script created (ns-842)
+            if [ ! -f "$dir/owner" ] || [ "$(cat "$dir/owner" 2>/dev/null || echo '')" != "neurostrata-staged-quality" ]; then
+                continue
+            fi
+            # liveness guard: skip if owner pid is alive (ns-842 P3-5)
+            if [ -f "$dir/pid" ]; then
+                pid=$(cat "$dir/pid" 2>/dev/null || echo '')
+                case "$pid" in
+                    ''|*[!0-9]*) pid='' ;;
+                esac
+                if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                    continue
+                fi
+            fi
+            # age guard: only remove old workspaces
+            mtime=$(stat -c %Y "$dir" 2>/dev/null || stat -f %m "$dir" 2>/dev/null || echo 0)
+            case "$mtime" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            age=$(( now - mtime ))
+            if [ "$age" -lt 3600 ]; then
+                continue
+            fi
+            rm -rf "$dir" 2>/dev/null || true
+        done
+    done
+}
+
 sha256_hex() {
     local input="$1"
     if command -v sha256sum >/dev/null 2>&1; then
@@ -67,7 +108,7 @@ sha256_hex() {
     elif command -v shasum >/dev/null 2>&1; then
         printf '%s' "$input" | shasum -a 256 | awk '{print $1}'
     else
-        printf '%s' "$input" | cksum | awk '{print $1}'
+        return 1
     fi
 }
 
@@ -80,9 +121,10 @@ normalize_path_lexical() {
 
     local remainder="${path#/}"
     local -a out=()
+    local -a parts=()
     local part
-    local IFS='/'
-    for part in $remainder; do
+    IFS='/' read -r -a parts <<< "$remainder"
+    for part in "${parts[@]+"${parts[@]}"}"; do
         case "$part" in
             ''|.) ;;
             ..)
@@ -145,6 +187,33 @@ canonicalize_path_lexical() {
     return 1
 }
 
+# Physically resolve a path by iterating canonicalize_path_lexical until
+# stable. This exposes symlinks that appear after lexical '..' collapse in a
+# nonexistent suffix (e.g. /outside/x/../link where x is absent and link is a
+# symlink) so containment checks see the real destination.
+physicalize_path() {
+    local path="$1"
+    local cur="$path"
+    local i=0
+    while [ "$i" -lt 20 ]; do
+        i=$((i + 1))
+        local phys
+        if ! phys=$(canonicalize_path_lexical "$cur"); then
+            return 1
+        fi
+        if [ -d "$phys" ]; then
+            (cd "$phys" && pwd -P)
+            return 0
+        fi
+        if [ "$phys" = "$cur" ]; then
+            printf '%s\n' "$phys"
+            return 0
+        fi
+        cur="$phys"
+    done
+    printf '%s\n' "$cur"
+}
+
 resolve_staged_quality_cache() {
     STAGED_CACHE_MODE="ephemeral"
     STAGED_CACHE_DIR=""
@@ -166,7 +235,7 @@ resolve_staged_quality_cache() {
 
     local repo_real cache_real
     repo_real=$(cd "$ROOT" && pwd -P)
-    if ! cache_real=$(canonicalize_path_lexical "$raw"); then
+    if ! cache_real=$(physicalize_path "$raw"); then
         warn_staged_quality "cannot resolve staged-quality cache root '$raw'; falling back to ephemeral staged-quality workspace"
         return 0
     fi
@@ -180,6 +249,24 @@ resolve_staged_quality_cache() {
     local mkdir_err
     if ! mkdir_err=$(mkdir -p "$cache_real" 2>&1); then
         warn_staged_quality "cannot create staged-quality cache root '$cache_real': ${mkdir_err:-unknown error}; falling back to ephemeral staged-quality workspace"
+        return 0
+    fi
+    # Post-mkdir symlink-swap revalidation (P3-8 / V1): re-resolve and ensure
+    # the created directory is the same path we checked and still outside repo.
+    local cache_real_after
+    if ! cache_real_after=$(cd "$cache_real" && pwd -P); then
+        warn_staged_quality "cannot re-resolve staged-quality cache root '$cache_real' after mkdir; falling back to ephemeral staged-quality workspace"
+        return 0
+    fi
+    case "$cache_real_after" in
+        "$repo_real"|"$repo_real"/*)
+            warn_staged_quality "staged-quality cache root '$cache_real' resolved inside repository after mkdir ('$cache_real_after'); falling back to ephemeral staged-quality workspace"
+            return 0
+            ;;
+    esac
+    if [ "$cache_real_after" != "$cache_real" ]; then
+        # The path we created is not the lexical path we vetted (symlink swap).
+        warn_staged_quality "staged-quality cache root '$cache_real' changed after mkdir (now '$cache_real_after'); falling back to ephemeral staged-quality workspace"
         return 0
     fi
     if [ ! -w "$cache_real" ]; then
@@ -209,14 +296,24 @@ resolve_staged_quality_cache() {
         fi
     fi
 
+    local cache_key
+    if ! cache_key=$(sha256_hex "$git_dir"); then
+        warn_staged_quality "no SHA-256 tool available (need sha256sum or shasum); falling back to ephemeral staged-quality workspace"
+        return 0
+    fi
+
     STAGED_CACHE_MODE="cached"
     STAGED_CACHE_DIR="$cache_real"
-    STAGED_CACHE_KEY=$(sha256_hex "$git_dir")
+    STAGED_CACHE_KEY="$cache_key"
 }
 
 # ── Staged paths (NUL-delimited; exclude .NeuroStrata/, deleted, unstaged-only) ─
 STAGED_TMP_BASE="$(staged_tmp_base)"
-STAGED_LIST="$(mktemp "$STAGED_TMP_BASE/staged-quality-list.XXXXXX")"
+cleanup_stale_staged_workspaces "$STAGED_TMP_BASE" /tmp /var/tmp
+if ! STAGED_LIST="$(_mktemp_staged staged-quality-list.XXXXXX file)"; then
+    echo "error: could not create staged-quality temp file" >&2
+    exit 1
+fi
 # shellcheck disable=SC2154  # rc is assigned by the trap trigger ($?)
 trap 'rc=$?; rm -f "$STAGED_LIST" "$STAGED_LIST.err"; exit "$rc"' EXIT
 if ! git diff --cached --name-only --diff-filter=ACMRT -z >"$STAGED_LIST" 2>"$STAGED_LIST.err"; then
@@ -242,7 +339,12 @@ STAGED_CACHE_KEY=""
 STAGED_CACHE_LOCK_FD=""
 CLIPPY_TARGET_DIR=""
 if [ ${#StagedFiles[@]} -gt 0 ]; then
-    STAGED_TMPDIR=$(mktemp -d "$STAGED_TMP_BASE/staged-quality.XXXXXX")
+    if ! STAGED_TMPDIR="$(_mktemp_staged staged-quality.XXXXXX dir)"; then
+        echo "error: could not create staged-quality workspace" >&2
+        exit 1
+    fi
+    printf '%s\n' "$$" > "$STAGED_TMPDIR/pid" 2>/dev/null || true
+    printf '%s\n' "neurostrata-staged-quality" > "$STAGED_TMPDIR/owner" 2>/dev/null || true
     # shellcheck disable=SC2154  # rc is assigned inside the trap itself
     trap 'rc=$?; trap - EXIT; rm -f "$STAGED_LIST" "$STAGED_LIST.err"; rm -rf "$STAGED_TMPDIR"; exit "$rc"' EXIT
 
@@ -253,19 +355,18 @@ if [ ${#StagedFiles[@]} -gt 0 ]; then
             warn_staged_quality "cannot create staged-quality cache dir '$STAGED_CACHE_WORKDIR'; falling back to ephemeral staged-quality workspace"
             STAGED_CACHE_MODE="ephemeral"
         else
-            if exec {STAGED_CACHE_LOCK_FD}>"$STAGED_CACHE_WORKDIR/lock"; then
-                if ! flock -x "$STAGED_CACHE_LOCK_FD"; then
+            if exec 9>"$STAGED_CACHE_WORKDIR/lock"; then
+                if ! flock -x 9; then
                     warn_staged_quality "cannot lock staged-quality cache '$STAGED_CACHE_WORKDIR/lock'; falling back to ephemeral staged-quality workspace"
-                    exec {STAGED_CACHE_LOCK_FD}>&- 2>/dev/null || true
+                    exec 9>&- 2>/dev/null || true
                     STAGED_CACHE_LOCK_FD=""
                     STAGED_CACHE_MODE="ephemeral"
+                else
+                    STAGED_CACHE_LOCK_FD="9"
                 fi
             else
                 warn_staged_quality "cannot open staged-quality cache lock '$STAGED_CACHE_WORKDIR/lock'; falling back to ephemeral staged-quality workspace"
-                if [ -n "${STAGED_CACHE_LOCK_FD:-}" ]; then
-                    exec {STAGED_CACHE_LOCK_FD}>&- 2>/dev/null || true
-                    STAGED_CACHE_LOCK_FD=""
-                fi
+                STAGED_CACHE_LOCK_FD=""
                 STAGED_CACHE_MODE="ephemeral"
             fi
         fi
@@ -278,7 +379,7 @@ if [ ${#StagedFiles[@]} -gt 0 ]; then
         if ! mkdir -p "$CHECK_ROOT" "$CLIPPY_TARGET_DIR"; then
             warn_staged_quality "cannot prepare staged-quality cache workspace '$STAGED_CACHE_WORKDIR'; falling back to ephemeral staged-quality workspace"
             if [ -n "${STAGED_CACHE_LOCK_FD:-}" ]; then
-                exec {STAGED_CACHE_LOCK_FD}>&- 2>/dev/null || true
+                exec 9>&- 2>/dev/null || true
                 STAGED_CACHE_LOCK_FD=""
             fi
             CHECK_ROOT="$STAGED_TMPDIR/tree"
@@ -316,13 +417,15 @@ for file in ${StagedFiles[@]+"${StagedFiles[@]}"}; do
         # Data/artifact formats with no dedicated linter here: never probe a
         # (possibly multi-megabyte, single-line) file for a shebang. This arm
         # sits below every explicit linter extension so their routing is intact.
-        *.map|*.lock|*.toml|*.png|*.jpg|*.jpeg|*.gif|*.webp|*.ico|*.woff|*.woff2|*.ttf|*.wasm|*.rlib|*.rmeta|*.d|dist/*|*/dist/*) ;;
         *)
-            if [ -f "$CHECK_ROOT/$file" ] && [ ! -L "$CHECK_ROOT/$file" ]; then
+            if sq_is_data_artifact_path "$file"; then
+                :
+            elif [ -f "$CHECK_ROOT/$file" ] && [ ! -L "$CHECK_ROOT/$file" ]; then
                 # Bound the header read: the shebang lives in the first line,
                 # and unbounded reads of huge single-line files are slow.
+                # 1024 bytes covers long shebangs (P3-3/ns-842) while remaining bounded.
                 first_line=""
-                IFS= read -r -n 128 first_line < "$CHECK_ROOT/$file" || true
+                IFS= read -r -n 1024 first_line < "$CHECK_ROOT/$file" || true
                 first_line="${first_line%%$'\n'*}"
                 shebang_kind="$(classify_shebang "$first_line")"
                 case "$shebang_kind" in
@@ -430,26 +533,40 @@ if [ "$PRODUCTION_ONLY" -eq 1 ]; then
     exit 0
 fi
 
-# ── Check 1: Rust formatting ────────────────────────────────────────────────
-# Read the crate edition from the staged snapshot (CHECK_ROOT), not the working
-# tree, so rustfmt matches the staged content it actually checks.
-EDITION=""
-if [ -f "$CHECK_ROOT/Cargo.toml" ]; then
-    EDITION="$(sed -n 's/^edition[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' "$CHECK_ROOT/Cargo.toml" 2>/dev/null | head -n 1 || true)"
-fi
-if [ -z "$EDITION" ]; then
-    EDITION="2021"
-fi
+# ── Check 1: Rust formatting (edition per crate, S5/S6 ns-822) ───────────────
+edition_for_rust_file() {
+    local file="$1" dir toml ed
+    dir="$(dirname "$CHECK_ROOT/$file")"
+    while [ "$dir" != "$CHECK_ROOT" ] && [ "$dir" != "/" ] && [ "$dir" != "." ]; do
+        toml="$dir/Cargo.toml"
+        if [ -f "$toml" ]; then
+            ed="$(sed -n 's/^edition[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' "$toml" 2>/dev/null | head -n 1 || true)"
+            if [ -n "$ed" ]; then printf '%s' "$ed"; return 0; fi
+        fi
+        dir="$(dirname "$dir")"
+    done
+    toml="$CHECK_ROOT/Cargo.toml"
+    if [ -f "$toml" ]; then
+        ed="$(sed -n 's/^edition[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' "$toml" 2>/dev/null | head -n 1 || true)"
+        if [ -n "$ed" ]; then printf '%s' "$ed"; return 0; fi
+    fi
+    printf '2021'
+}
 
 if [ ${#RustFiles[@]} -gt 0 ]; then
     RUSTFMT=$(resolve_tool rustfmt node_modules/.bin/rustfmt || true)
     if [ -z "$RUSTFMT" ]; then
         missing_tool rustfmt "rustup component add rustfmt"
     fi
-    (cd "$CHECK_ROOT" && "$RUSTFMT" --edition "$EDITION" --config skip_children=true --check "${RustFiles[@]}") || {
-        echo "error: rustfmt check failed" >&2
-        exit 1
-    }
+    for rust_file in "${RustFiles[@]}"; do
+        rust_edition="$(edition_for_rust_file "$rust_file")"
+        # S6 (ns-822): protect leading-dash filenames.
+        safe_rust_file="./$rust_file"
+        (cd "$CHECK_ROOT" && "$RUSTFMT" --edition "$rust_edition" --config skip_children=true --check "$safe_rust_file") || {
+            echo "error: rustfmt check failed: $rust_file" >&2
+            exit 1
+        }
+    done
 fi
 
 # ── Check 2: Rust/Cargo Clippy ──────────────────────────────────────────────
@@ -475,7 +592,10 @@ if [ ${#PRETTIER_FILES[@]} -gt 0 ]; then
     if [ ! -x "$ROOT/node_modules/.bin/prettier" ]; then
         missing_tool prettier "npm ci"
     fi
-    (cd "$CHECK_ROOT" && "$ROOT/node_modules/.bin/prettier" --check "${PRETTIER_FILES[@]}") || {
+    # S6 (ns-822): protect leading-dash filenames.
+    SAFE_PRETTIER_FILES=()
+    for pf in "${PRETTIER_FILES[@]}"; do SAFE_PRETTIER_FILES+=("./$pf"); done
+    (cd "$CHECK_ROOT" && "$ROOT/node_modules/.bin/prettier" --check -- "${SAFE_PRETTIER_FILES[@]}") || {
         echo "error: prettier check failed" >&2
         exit 1
     }
@@ -493,7 +613,9 @@ if [ ${#ShellFiles[@]} -gt 0 ]; then
     if [ -z "$SHELLCHECK" ]; then
         missing_tool shellcheck "shellcheck --help for installation instructions"
     fi
-    (cd "$CHECK_ROOT" && "$SHELLCHECK" "${ShellFiles[@]}") || {
+    SAFE_SHELL_FILES=()
+    for sf in "${ShellFiles[@]}"; do SAFE_SHELL_FILES+=("./${sf#./}"); done
+    (cd "$CHECK_ROOT" && "$SHELLCHECK" -- "${SAFE_SHELL_FILES[@]}") || {
         echo "error: shellcheck failed" >&2
         exit 1
     }

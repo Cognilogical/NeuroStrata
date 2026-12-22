@@ -206,7 +206,47 @@ of memory; the file's header covers that and the named-volume setup.
 | `release.yml` | `v*` tags      | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64)                                                                                                                                                  |
 
 Both publishing workflows attach `SHA256SUMS`, and they target separate tags;
-the nightly archives also carry `nightly` in their filenames.
+the nightly archives also carry `nightly` in their filenames. Each archive and
+`SHA256SUMS` also carries a GitHub build-provenance attestation (ns-750).
+
+Verify a downloaded release archive (and the checksum file) against the workflow
+identity that built it (ns-750):
+
+```sh
+# Verify release archive provenance
+gh attestation verify neurostrata-mcp-linux-amd64.tar.gz \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/release.yml
+
+# Verify SHA256SUMS provenance
+gh attestation verify SHA256SUMS \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/release.yml
+
+# Verify archive checksums (Linux)
+sha256sum -c SHA256SUMS
+# Verify archive checksums (macOS; stock macOS ships shasum, not sha256sum)
+shasum -a 256 -c SHA256SUMS
+```
+
+For nightly assets, use the nightly signer workflow for both the archive and
+`SHA256SUMS` (ns-750):
+
+```sh
+gh attestation verify neurostrata-mcp-nightly-linux-amd64.tar.gz \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/nightly.yml
+
+gh attestation verify SHA256SUMS \
+  --repo Cognilogical/NeuroStrata \
+  --signer-workflow Cognilogical/NeuroStrata/.github/workflows/nightly.yml
+```
+
+Expected signing identity: GitHub Actions build provenance for
+`Cognilogical/NeuroStrata`, signed by
+`Cognilogical/NeuroStrata/.github/workflows/release.yml` (versioned `v*` releases) or
+`Cognilogical/NeuroStrata/.github/workflows/nightly.yml` (the rolling `nightly` prerelease) (ns-750).
+A release whose attestation step fails does not publish (ns-750).
 
 Cross-compilation is impractical for releases — vendored OpenSSL, `cxx-build`,
 and ONNX via `fastembed` — so each target builds on its own native runner.

@@ -27,7 +27,7 @@ use crate::traits::{
 /// shapes through this trait lets every row-consumption site compile
 /// unchanged against either version; an already-materialized row (from a
 /// collected `Vec`) passes through untouched.
-trait RowResult {
+pub(crate) trait RowResult {
     fn row_result(self) -> Result<Vec<lbug::Value>>;
 }
 
@@ -673,7 +673,7 @@ async fn search_inner_with_prefilter(
             // Active generations for this namespace, resolved per source so a
             // row is validated against the source that owns it (not just any
             // active generation in the namespace). Read once per search.
-            let active = ActiveGenerations::read(conn, &namespace);
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
 
             // Types the caller did not ask for are excluded in the queries, so
             // they are never read and never consume the candidate budget.
@@ -725,6 +725,13 @@ async fn search_inner_with_prefilter(
                                 let id: String = format!("{}", row[0]);
                                 let payload = payload_of_row(&row);
                                 if row_filter.excludes(&payload, now) { continue; }
+                                // ns-748: exact pre-pass must honor active generation /
+                                // scoped-row filtering like the vector scan, so
+                                // superseded or staged/unpublished rows cannot become
+                                // exact results or graph-expansion seeds.
+                                if !active.reaches(&id, &namespace, &payload.memory_type, &payload.metadata) {
+                                    continue;
+                                }
                                 let metadata_val = &payload.metadata;
                                 if !domain_keys.is_empty() && !crate::domain::domain_keys(metadata_val).iter().any(|k| domain_keys.contains(k)) { continue; }
                                 let symbol = metadata_val.get("symbol").and_then(|v| v.as_str()).map(|s| s.to_lowercase());
@@ -1191,7 +1198,7 @@ async fn search_inner_with_prefilter(
             // Read again: a row retired while this turn was awaited carries a
             // later stamp than the first turn's clock.
             let now = chrono::Utc::now().timestamp();
-            let active = ActiveGenerations::read(conn, &namespace);
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
             let rejections = |row: &SearchResult, when_picked: bool| {
                 let (active, at) = if when_picked {
                     (&picked_active, picked_at)
@@ -2433,10 +2440,10 @@ pub(crate) struct StoreCaller {
 impl StoreCaller {
     /// The full tag, for the daemon log only.
     pub(crate) fn full(&self) -> String {
-        one_line(match &self.namespace {
-            Some(ns) => format!("{} ns={ns}", self.label),
-            None => self.label.clone(),
-        })
+        match &self.namespace {
+            None => one_line(self.label.clone()),
+            Some(ns) => one_line_compose(&self.label, " ns=", ns),
+        }
     }
 
     /// The tag as told to `viewer`, the caller that is waiting. A busy error
@@ -2444,15 +2451,15 @@ impl StoreCaller {
     /// it names someone else's project, not anything the waiter asked about.
     fn as_seen_by(&self, viewer: Option<&StoreCaller>) -> String {
         let viewer_ns = viewer.and_then(|v| v.namespace.as_deref());
-        one_line(match &self.namespace {
-            None => self.label.clone(),
+        match &self.namespace {
+            None => one_line(self.label.clone()),
             Some(ns)
                 if viewer_ns.is_some_and(|v| crate::context::source::same_namespace(v, ns)) =>
             {
-                format!("{} ns={ns}", self.label)
+                one_line_compose(&self.label, " ns=", ns)
             }
-            Some(_) => format!("{}, another namespace", self.label),
-        })
+            Some(_) => one_line_compose(&self.label, ", another namespace", ""),
+        }
     }
 }
 
@@ -2460,11 +2467,20 @@ impl StoreCaller {
 const MAX_TAG_CHARS: usize = 200;
 
 /// Escapes control characters, Unicode line separators, direction/format marks,
-/// invisible zero-width characters, non-ASCII whitespace, and the backslash
-/// that marks an escape, and cuts an overlong tag. The namespace is the
-/// request's raw argument, tagged before any handler validates it, so a crafted
-/// value could otherwise forge a log line or spoof field structure.
+/// invisible zero-width characters, non-ASCII whitespace, the backslash that
+/// marks an escape, and field-structure characters (ASCII space, `(`, `)`, `=`),
+/// and cuts an overlong tag. The namespace is the request's raw argument,
+/// tagged before any handler validates it, so a crafted value could otherwise
+/// forge a log line or spoof field structure. Structural characters render as
+/// `\u{..}` so the output stays unambiguous and printable ASCII is never left
+/// to look like field punctuation.
 fn one_line(tag: String) -> String {
+    one_line_compose(&tag, "", "")
+}
+
+/// Escapes user-controlled components (`left`, `right`) while keeping `frame`
+/// literal, cutting the whole composed tag at `MAX_TAG_CHARS` input chars.
+fn one_line_compose(left: &str, frame: &str, right: &str) -> String {
     let escaped = |c: char| {
         c.is_control()
             || matches!(c, '\\')
@@ -2495,19 +2511,53 @@ fn one_line(tag: String) -> String {
                     | '\u{e0000}'..='\u{e0fff}'
             )
     };
-    if !tag.contains(escaped) && tag.chars().nth(MAX_TAG_CHARS).is_none() {
-        return tag;
+    let structural = |c: char| matches!(c, ' ' | '(' | ')' | '=');
+    let needs_escape = |c: char| escaped(c) || structural(c);
+    let total = left.chars().count() + frame.chars().count() + right.chars().count();
+    let has_any = left.chars().any(needs_escape) || right.chars().any(needs_escape);
+    if !has_any && total <= MAX_TAG_CHARS {
+        let mut s = String::with_capacity(left.len() + frame.len() + right.len());
+        s.push_str(left);
+        s.push_str(frame);
+        s.push_str(right);
+        return s;
     }
-    let mut line = String::with_capacity(tag.len());
-    for (i, c) in tag.chars().enumerate() {
-        if i == MAX_TAG_CHARS {
+    let mut line = String::new();
+    let mut i = 0usize;
+    let push = |c: char, line: &mut String, i: &mut usize, esc: bool| -> bool {
+        if *i == MAX_TAG_CHARS {
             line.push_str("...");
-            break;
+            return true;
         }
-        if escaped(c) {
+        if esc && escaped(c) {
             line.extend(c.escape_default());
+        } else if esc && structural(c) {
+            match c {
+                ' ' => line.push_str("\\u{20}"),
+                '(' => line.push_str("\\u{28}"),
+                ')' => line.push_str("\\u{29}"),
+                '=' => line.push_str("\\u{3d}"),
+                _ => line.push(c),
+            }
         } else {
             line.push(c);
+        }
+        *i += 1;
+        false
+    };
+    for c in left.chars() {
+        if push(c, &mut line, &mut i, true) {
+            return line;
+        }
+    }
+    for c in frame.chars() {
+        if push(c, &mut line, &mut i, false) {
+            return line;
+        }
+    }
+    for c in right.chars() {
+        if push(c, &mut line, &mut i, true) {
+            return line;
         }
     }
     line
@@ -10812,8 +10862,9 @@ fn clear_abandoned_staging(conn: &Connection, namespace: &str, now: i64) -> Resu
 /// just any active generation in the namespace.
 ///
 /// A failed read warns and counts as no pointers: a partial set would let
-/// generation filters hide current rows or expose superseded ones. A caller
-/// that keeps the answer uses [`checked_generations_by_source_of`].
+/// generation filters hide current rows or expose superseded ones. Production
+/// readers use [`checked_generations_by_source_of`] instead.
+#[cfg(test)]
 pub(crate) fn active_generations_by_source_of(
     conn: &Connection,
     namespace: &str,
@@ -10831,7 +10882,7 @@ type GenerationsBySource = (
 );
 
 /// [`active_generations_by_source_of`], with a failed read reported as such.
-fn checked_generations_by_source_of(
+pub(crate) fn checked_generations_by_source_of(
     conn: &Connection,
     namespace: &str,
 ) -> Result<GenerationsBySource> {
@@ -10952,6 +11003,7 @@ pub(crate) struct ActiveGenerations {
 }
 
 impl ActiveGenerations {
+    #[cfg(test)]
     pub(crate) fn read(conn: &Connection, namespace: &str) -> Self {
         Self::of(active_generations_by_source_of(conn, namespace))
     }
@@ -12352,6 +12404,115 @@ fn reconcile_declared_edges_on(
     Ok(stale.len())
 }
 
+/// Removes one parent -> child `CONTAINS` edge, with both endpoints scoped to
+/// `namespace`, and retires the child's `edge_sources` citation for it.
+///
+/// A task move rewrites the child's `contained_by`, and `upsert` only replaces
+/// `edge_sources` for a nonempty declaration -- so clearing a parent would
+/// leave both the edge and its provenance behind. The delete names the old
+/// parent and the child together, so the parent's other edges (and another
+/// namespace's rows) are never touched.
+fn reconcile_contains_parents_on(
+    conn: &Connection,
+    namespace: &str,
+    child: &str,
+    keep: &[String],
+) -> Result<usize> {
+    let safe_ns = escape_ladybug_string(namespace);
+    let safe_child = escape_ladybug_string(child);
+    // Find upsert-owned CONTAINS edges into this child within the same
+    // namespace; parents not in `keep` are stale after a parent move/retry.
+    let mut stale_query = format!(
+        "MATCH (a:Memory {{namespace: '{safe_ns}'}})-[r:CONTAINS]->(b:Memory {{id: '{safe_child}', namespace: '{safe_ns}'}}) \
+         WHERE r.extractor = 'upsert'"
+    );
+    if !keep.is_empty() {
+        let keep_list = keep
+            .iter()
+            .map(|t| format!("'{}'", escape_ladybug_string(t)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        stale_query.push_str(&format!(" AND NOT a.id IN [{keep_list}]"));
+    }
+    stale_query.push_str(" RETURN a.id");
+    let mut stale = Vec::new();
+    for row in conn.query(&stale_query)? {
+        let row = row.row_result()?;
+        stale.push(format!("{}", row[0]).trim_matches('"').to_string());
+    }
+    if stale.is_empty() {
+        return Ok(0);
+    }
+
+    let stale_list = stale
+        .iter()
+        .map(|t| format!("'{}'", escape_ladybug_string(t)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let endpoints = format!(
+        "(a:Memory {{namespace: '{safe_ns}'}})-[r:CONTAINS]->(b:Memory {{id: '{safe_child}', namespace: '{safe_ns}'}})"
+    );
+    let mut rows = conn.query(&format!(
+        "MATCH {endpoints} WHERE r.extractor = 'upsert' AND a.id IN [{stale_list}] RETURN count(r)"
+    ))?;
+    let removed = rows
+        .next()
+        .map(|row| row.row_result())
+        .transpose()?
+        .map(|row| format!("{}", row[0]).parse::<usize>().unwrap_or(0))
+        .unwrap_or(0);
+    if removed > 0 {
+        conn.query(&format!(
+            "MATCH {endpoints} WHERE r.extractor = 'upsert' AND a.id IN [{stale_list}] DELETE r"
+        ))?;
+    }
+
+    // The entry `upsert` writes for a `contained_by` declaration lives on the
+    // declaring (child) row: CONTAINS, upsert, target_to_self, resolved to the
+    // parent. Retire entries whose resolved target is no longer kept.
+    let meta_query = format!(
+        "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_child}' RETURN m.metadata"
+    );
+    let mut rows = conn.query(&meta_query)?;
+    if let Some(row) = rows.next().map(|r| r.row_result()).transpose()? {
+        if let lbug::Value::String(meta_str) = &row[0] {
+            if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str) {
+                let mut changed = false;
+                if let Some(sources) = meta.get_mut("edge_sources").and_then(|v| v.as_array_mut()) {
+                    let before = sources.len();
+                    let keep_set: std::collections::HashSet<&str> =
+                        keep.iter().map(String::as_str).collect();
+                    sources.retain(|source| {
+                        let owns_edge = source.get("rel_type").and_then(Value::as_str)
+                            == Some("CONTAINS")
+                            && source.get("extractor").and_then(Value::as_str) == Some("upsert")
+                            && source.get("orientation").and_then(Value::as_str)
+                                == Some("target_to_self");
+                        if !owns_edge {
+                            return true;
+                        }
+                        match source.get("resolved_target").and_then(Value::as_str) {
+                            Some(target) => keep_set.contains(target),
+                            None => true,
+                        }
+                    });
+                    changed = sources.len() != before;
+                }
+                if changed {
+                    if let Ok(new_meta) = serde_json::to_string(&meta) {
+                        let update_query = format!(
+                            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_child}' SET m.metadata = '{}'",
+                            escape_ladybug_string(&new_meta)
+                        );
+                        conn.query(&update_query)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
 impl LadybugStore {
     /// Public wrapper for internal list — used by SPARQL projection.
     pub async fn list_memories(
@@ -12443,6 +12604,48 @@ impl LadybugStore {
                 .map(|row| format!("{}", row[0]).len() as u64)
                 .unwrap_or(0))
         })
+        .await
+    }
+
+    /// Preflight stale upsert-owned CONTAINS parent ids for a child so
+    /// reconciliation can size WAL admission conservatively before the write.
+    /// Read errors propagate rather than shrinking the estimate.
+    async fn stale_contains_parent_ids_for_estimate(
+        &self,
+        namespace: &str,
+        child: &str,
+        keep: &[String],
+    ) -> Result<Vec<String>> {
+        let namespace = namespace.to_string();
+        let child = child.to_string();
+        let keep = keep.to_vec();
+        self.read_with_turn_within(
+            "estimating stale containment edges",
+            READ_TURN_BUDGET,
+            move |conn| {
+                let safe_ns = escape_ladybug_string(&namespace);
+                let safe_child = escape_ladybug_string(&child);
+                let mut q = format!(
+                    "MATCH (a:Memory {{namespace: '{safe_ns}'}})-[r:CONTAINS]->(b:Memory {{id: '{safe_child}', namespace: '{safe_ns}'}}) \
+                     WHERE r.extractor = 'upsert'"
+                );
+                if !keep.is_empty() {
+                    let keep_list = keep
+                        .iter()
+                        .map(|t| format!("'{}'", escape_ladybug_string(t)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    q.push_str(&format!(" AND NOT a.id IN [{keep_list}]"));
+                }
+                q.push_str(" RETURN a.id");
+                let mut out = Vec::new();
+                for row in conn.query(&q)? {
+                    let row = row.row_result()?;
+                    out.push(format!("{}", row[0]).trim_matches('"').to_string());
+                }
+                Ok(out)
+            },
+        )
         .await
     }
 
@@ -12999,7 +13202,7 @@ impl LadybugStore {
             // row is validated against the source that owns it (not just any
             // active generation in the namespace). Read once per search.
             let (by_source, active_set, max_code_gen) =
-                active_generations_by_source_of(conn, &namespace);
+                checked_generations_by_source_of(conn, &namespace)?;
 
             let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
 
@@ -13904,9 +14107,12 @@ impl LadybugStore {
                         location_lines,
                         metadata,
                     };
-                    let active = snapshots
-                        .entry(ns.clone())
-                        .or_insert_with(|| ActiveGenerations::read(conn, &ns));
+                    let active = match snapshots.entry(ns.clone()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(ActiveGenerations::read_checked(conn, &ns)?)
+                        }
+                    };
                     let source = row_source_key(&payload.metadata);
                     if !active.reaches_source(&id, &ns, &payload.memory_type, source) {
                         continue;
@@ -14162,12 +14368,18 @@ impl LadybugStore {
         // snapshot for the query clause (no stale row consumes a slot) and
         // for hydration (per-source re-check).
         let ns_owned = namespace.to_string();
+        // ns-748: fail closed on read errors. A swallowed read error used to
+        // look like "no pointers" and skipped generation filtering, admitting
+        // staged/superseded docs.
         let active = self
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &ns_owned)))
+            .with_conn(move |conn| ActiveGenerations::read_checked(conn, &ns_owned))
             .await?;
-        // With no pointer rows, the predicate keeps every scoped row, so the
-        // query filter must be skipped too: passing an empty set would admit
-        // only generation 0 and make those rows unsearchable.
+        // ns-748: match shared reachability. With no pointer rows at all
+        // (`is_empty`), nothing is superseded and `reaches` keeps scoped rows,
+        // so pass None to keep them searchable. Once pointer rows exist, apply
+        // the generation clause so staged/superseded scoped docs are excluded
+        // before TopDocs even when the active set is empty (scoped gen>0 rows
+        // drop, unscoped gen0 rows stay).
         let active_set = if active.is_empty() {
             None
         } else {
@@ -14287,7 +14499,7 @@ impl LadybugStore {
         // ACL revoke cannot survive into the response.
         let recheck_ns = namespace.to_string();
         let current = self
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
             .await?;
         let before_revalidation = results.len();
         let results = revalidate_lexical_results(
@@ -19952,7 +20164,7 @@ pub(crate) async fn revalidate_lexical_snapshot_page(
 ) -> Result<Vec<crate::traits::SearchResult>> {
     let recheck_ns = namespace.to_string();
     let active = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+        .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
         .await?;
     let expanded = expanded_lexical_domains(store, namespace, domains).await;
     revalidate_lexical_results(
@@ -20092,7 +20304,7 @@ pub(crate) async fn search_lexical_paged(
     let cap_restricted = requested_limit > limit;
     let ns_owned = namespace.to_string();
     let mut active = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &ns_owned)))
+        .with_conn(move |conn| ActiveGenerations::read_checked(conn, &ns_owned))
         .await?;
     let expanded = expanded_lexical_domains(store, namespace, domains).await;
     let now = chrono::Utc::now().timestamp();
@@ -20167,7 +20379,7 @@ pub(crate) async fn search_lexical_paged(
         // flipped an active generation in the meantime.
         let recheck_ns = namespace.to_string();
         let current = store
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
             .await?;
         let removed = retain_reachable_lexical_results(&mut results, &current, namespace);
         active = current;
@@ -20234,7 +20446,7 @@ pub(crate) async fn search_lexical_paged(
         examined = offset.saturating_add(fallback_examined);
         let recheck_ns = namespace.to_string();
         let current = store
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
             .await?;
         retain_reachable_lexical_results(&mut fallback_results, &current, namespace);
         results = fallback_results;
@@ -20247,7 +20459,7 @@ pub(crate) async fn search_lexical_paged(
 
     let recheck_ns = namespace.to_string();
     let current = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+        .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
         .await?;
     let before_revalidation = results.len();
     let results = revalidate_lexical_results(
@@ -22870,6 +23082,10 @@ impl VectorStore for LadybugStore {
             let safe_ns = escape_ladybug_string(&namespace);
             let vec_str = cypher_float_array(&vector);
             let now = chrono::Utc::now().timestamp();
+            // ns-748: dedup candidates must honor active-generation/scoped-row
+            // filtering so superseded or staged/unpublished rows cannot block
+            // writes or be linked as existing memories.
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
 
             const FETCH_MULTIPLIER: usize = 10;
             let fetch_limit = limit.max(1) * FETCH_MULTIPLIER;
@@ -22945,6 +23161,10 @@ impl VectorStore for LadybugStore {
                 if memory_type != "procedure" && user_id == "auto-ingestor" {
                     continue;
                 }
+                // ns-748: exclude superseded/staged-unpublished scoped rows.
+                if !active.reaches(&id, &namespace, &memory_type, &metadata_val) {
+                    continue;
+                }
 
                 // Procedure scope: trigger match, not lapsed, not spent.
                 if is_procedure_scope {
@@ -23018,6 +23238,10 @@ impl VectorStore for LadybugStore {
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_content = escape_ladybug_string(&exact_content);
             let now = chrono::Utc::now().timestamp();
+            // ns-748: dedup candidates must honor active-generation/scoped-row
+            // filtering so superseded or staged/unpublished rows cannot block
+            // writes or be linked as existing memories.
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
 
             let type_filter = if is_procedure_scope {
                 "AND m.memory_type = 'procedure'".to_string()
@@ -23066,6 +23290,10 @@ impl VectorStore for LadybugStore {
                     continue;
                 }
                 if memory_type != "procedure" && user_id == "auto-ingestor" {
+                    continue;
+                }
+                // ns-748: exclude superseded/staged-unpublished scoped rows.
+                if !active.reaches(&id, &namespace, &memory_type, &metadata_val) {
                     continue;
                 }
 
@@ -23676,6 +23904,37 @@ impl VectorStore for LadybugStore {
 
     async fn list_edges(&self, namespace: &str) -> Result<Vec<ProvenancedEdge>> {
         LadybugStore::list_edges(self, namespace).await
+    }
+
+    async fn reconcile_contains_parents(
+        &self,
+        namespace: &str,
+        child: &str,
+        keep: &[String],
+    ) -> Result<usize> {
+        reject_quarantine_namespace(namespace, "containment edge reconciliation")?;
+        reject_embedded_namespace(namespace, "containment edge reconciliation")?;
+        let namespace = namespace.to_string();
+        let child = child.to_string();
+        let keep = keep.to_vec();
+        // Preflight stale edges and metadata size so WAL admission is
+        // conservative for unbounded stale deletions + metadata rewrite.
+        // Read errors propagate rather than shrinking the estimate.
+        let stale_parents = self
+            .stale_contains_parent_ids_for_estimate(&namespace, &child, &keep)
+            .await?;
+        let metadata_len = self.metadata_len_for_estimate(&namespace, &child).await?;
+        let mut sized: Vec<&str> = vec![&namespace, &child];
+        sized.extend(keep.iter().map(String::as_str));
+        sized.extend(stale_parents.iter().map(String::as_str));
+        let incoming = estimate_maintenance_wal_bytes(&sized, stale_parents.len().max(1) as usize)
+            .saturating_add(metadata_len);
+        self.write_with_deadline_within_cap(
+            "reconciling containment edges",
+            Some(incoming),
+            move |conn| reconcile_contains_parents_on(conn, &namespace, &child, &keep),
+        )
+        .await
     }
 
     async fn reconcile_declared_edges(
@@ -25188,7 +25447,7 @@ impl VectorStore for LadybugStore {
         }
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
-            let active = ActiveGenerations::read(conn, &namespace);
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
             let prefix = crate::parser::ingest::generation_scoped_id(&namespace, generation, "");
             let query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id STARTS WITH '{}' RETURN m.id, m.memory_type, m.location, m.metadata",
@@ -26009,7 +26268,7 @@ fn edge_hits_from_rows(
             },
             conn,
             now,
-        ) {
+        )? {
             census.note(&id, key, fan_type == "directory");
         }
         // The join read this hit's fan-out in full, whether or not the hit
@@ -26548,7 +26807,7 @@ fn census_target_key(
     census_target: CensusTarget<'_>,
     conn: &Connection,
     now: i64,
-) -> Option<(String, String, String)> {
+) -> Result<Option<(String, String, String)>> {
     let CensusTarget {
         target,
         target_ns,
@@ -26562,7 +26821,7 @@ fn census_target_key(
         || is_mesh_conflicting(metadata)
         || is_registry_row(metadata)
     {
-        return None;
+        return Ok(None);
     }
     let owner_ns = split_scoped_id(target)
         .map(|(ns, _, _)| ns)
@@ -26572,11 +26831,14 @@ fn census_target_key(
                 .map(|(ns, _)| ns.to_string())
         })
         .unwrap_or_else(|| target_ns.to_string());
-    let active = active_by_ns
-        .entry(owner_ns.clone())
-        .or_insert_with(|| ActiveGenerations::read(conn, &owner_ns));
+    let active = match active_by_ns.entry(owner_ns.clone()) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(ActiveGenerations::read_checked(conn, &owner_ns)?)
+        }
+    };
     if !active.reaches(target, &owner_ns, target_type, metadata) {
-        return None;
+        return Ok(None);
     }
     let source_key = row_source_key(metadata).unwrap_or("").to_string();
     let raw_path = if location.is_empty() {
@@ -26589,7 +26851,7 @@ fn census_target_key(
         .map(|(f, _)| f)
         .unwrap_or(raw_path)
         .to_string();
-    Some((owner_ns, source_key, file_path))
+    Ok(Some((owner_ns, source_key, file_path)))
 }
 
 /// The distinct-file census of a hit set.
@@ -26681,7 +26943,8 @@ fn read_fan_out(
                 },
                 conn,
                 now,
-            ) else {
+            )?
+            else {
                 continue;
             };
             census.note(&id, key, target_type == "directory");
@@ -26788,7 +27051,8 @@ fn read_fallback_fan_out(
             },
             conn,
             now,
-        ) else {
+        )?
+        else {
             continue;
         };
         census.note(&id, key, target_type == "directory");
@@ -27787,6 +28051,34 @@ impl LadybugStore {
 /// the in-memory traversal applies the tighter `MAX_NODES`/`MAX_EDGES` budget).
 const RELATED_FETCH_LIMIT: usize = 500;
 
+fn related_links_query(
+    link: &str,
+    start: &str,
+    ns_filter: &str,
+    row_columns: &str,
+    limit: usize,
+) -> String {
+    format!(
+        "MATCH (a:Memory){link}(b:Memory) WHERE {start}{ns_filter} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, e.valid_from, e.valid_to{row_columns} LIMIT {limit}"
+    )
+}
+
+/// The links of one row without the text of its neighbors. One start row is an
+/// index lookup; an `IN` list scans the table. `None` when there are more links
+/// than the limit: then the list decides which are kept, as it does for several
+/// start rows, because another plan would keep other links.
+fn links_by_key<'a>(
+    conn: &'a Connection,
+    link: &str,
+    start: &str,
+    ns_filter: &str,
+) -> Result<Option<lbug::QueryResult<'a>>> {
+    let start = format!("a.id = '{}'", escape_ladybug_string(start));
+    let limit = RELATED_FETCH_LIMIT + 1;
+    let found = conn.query(&related_links_query(link, &start, ns_filter, "", limit))?;
+    Ok((found.get_num_tuples() as usize <= RELATED_FETCH_LIMIT).then_some(found))
+}
+
 /// Fetch the bounded subgraph within `max_hops` of `seed`: the seed node plus
 /// its neighbours out to the hop limit, each row-class-filtered (retired /
 /// archived / mesh-conflicting / registry / superseded generation). Returns the
@@ -27979,32 +28271,31 @@ fn fetch_related_subgraph(
             format!(" AND b.namespace = '{}'", safe_ns)
         };
 
-        let out_q = format!(
-            "MATCH (a:Memory)-[e]->(b:Memory) WHERE a.id IN [{}]{} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, b.content, b.metadata, e.valid_from, e.valid_to LIMIT {}",
-            id_list, ns_filter, RELATED_FETCH_LIMIT
-        );
-        {
-            let rows = conn.query(&out_q)?;
-            for row in rows {
+        for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
+            let keyed = match frontier.as_slice() {
+                [only] => links_by_key(conn, link, only, &ns_filter)?,
+                _ => None,
+            };
+            let light = keyed.is_some();
+            let found = match keyed {
+                Some(found) => found,
+                None => conn.query(&related_links_query(
+                    link,
+                    &format!("a.id IN [{id_list}]"),
+                    &ns_filter,
+                    ", b.content, b.metadata",
+                    RELATED_FETCH_LIMIT,
+                ))?,
+            };
+            let mut unread: Vec<String> = Vec::new();
+            for row in found {
                 let row = row.row_result()?;
                 let frontier_id = format!("{}", row[0]);
                 let relation = format!("{}", row[1]);
                 let neighbor_id = format!("{}", row[2]);
                 let neighbor_ns = format!("{}", row[3]);
-                let neighbor_type = format!("{}", row[4]);
-                let neighbor_content = format!("{}", row[5]);
-                let neighbor_meta_str = format!("{}", row[6]);
-                let neighbor_meta: Value = match serde_json::from_str(&neighbor_meta_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !neighbor_meta_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
-                let valid_from = format!("{}", row[7]).parse::<i64>().unwrap_or(0);
-                let valid_to = format!("{}", row[8]).parse::<i64>().unwrap_or(0);
+                let valid_from = format!("{}", row[5]).parse::<i64>().unwrap_or(0);
+                let valid_to = format!("{}", row[6]).parse::<i64>().unwrap_or(0);
                 if !allowed.contains(relation.as_str()) {
                     continue;
                 }
@@ -28021,95 +28312,43 @@ fn fetch_related_subgraph(
                 if !cross_namespace.is_allowed(namespace, target_ns) {
                     continue;
                 }
+                let (source, target) = if outgoing {
+                    (frontier_id, neighbor_id.clone())
+                } else {
+                    (neighbor_id.clone(), frontier_id)
+                };
                 edges.push(EdgeSpec {
-                    source: frontier_id.clone(),
-                    relation: relation.clone(),
-                    target: neighbor_id.clone(),
+                    source,
+                    relation,
+                    target,
                     valid_from,
                     valid_to,
                 });
                 if !nodes.contains_key(&neighbor_id) {
-                    nodes.insert(
-                        neighbor_id.clone(),
-                        to_node_spec(
+                    if light {
+                        unread.push(neighbor_id.clone());
+                    } else {
+                        let metadata = parse_metadata_or_warn(&format!("{}", row[8]), "metadata");
+                        nodes.insert(
                             neighbor_id.clone(),
-                            neighbor_type,
-                            neighbor_content,
-                            &neighbor_meta,
-                        ),
-                    );
+                            to_node_spec(
+                                neighbor_id.clone(),
+                                format!("{}", row[4]),
+                                format!("{}", row[7]),
+                                &metadata,
+                            ),
+                        );
+                    }
                 }
-                if !seen.contains(&neighbor_id) {
-                    seen.insert(neighbor_id.clone());
+                if seen.insert(neighbor_id.clone()) {
                     next_frontier.push(neighbor_id);
                 }
             }
-        }
-
-        let in_q = format!(
-            "MATCH (a:Memory)<-[e]-(b:Memory) WHERE a.id IN [{}]{} RETURN a.id, label(e), b.id, b.namespace, b.memory_type, b.content, b.metadata, e.valid_from, e.valid_to LIMIT {}",
-            id_list, ns_filter, RELATED_FETCH_LIMIT
-        );
-        {
-            let rows = conn.query(&in_q)?;
-            for row in rows {
-                let row = row.row_result()?;
-                let frontier_id = format!("{}", row[0]);
-                let relation = format!("{}", row[1]);
-                let neighbor_id = format!("{}", row[2]);
-                let neighbor_ns = format!("{}", row[3]);
-                let neighbor_type = format!("{}", row[4]);
-                let neighbor_content = format!("{}", row[5]);
-                let neighbor_meta_str = format!("{}", row[6]);
-                let neighbor_meta: Value = match serde_json::from_str(&neighbor_meta_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !neighbor_meta_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
-                let valid_from = format!("{}", row[7]).parse::<i64>().unwrap_or(0);
-                let valid_to = format!("{}", row[8]).parse::<i64>().unwrap_or(0);
-                if !allowed.contains(relation.as_str()) {
-                    continue;
-                }
-                // `#8`: skip a quarantined neighbour BEFORE reading its
-                // namespace prefix. A quarantined row keeps its id, which may
-                // still begin with `"alpha::"`, so `extract_namespace_prefix`
-                // would read it as a tenant and let `is_allowed` admit it.
-                if neighbor_ns == QUARANTINE_NAMESPACE {
-                    continue;
-                }
-                let target_ns =
-                    crate::graph_read::traversal::extract_namespace_prefix(&neighbor_id)
-                        .unwrap_or(neighbor_ns.as_str());
-                if !cross_namespace.is_allowed(namespace, target_ns) {
-                    continue;
-                }
-                edges.push(EdgeSpec {
-                    source: neighbor_id.clone(),
-                    relation: relation.clone(),
-                    target: frontier_id.clone(),
-                    valid_from,
-                    valid_to,
-                });
-                if !nodes.contains_key(&neighbor_id) {
-                    nodes.insert(
-                        neighbor_id.clone(),
-                        to_node_spec(
-                            neighbor_id.clone(),
-                            neighbor_type,
-                            neighbor_content,
-                            &neighbor_meta,
-                        ),
-                    );
-                }
-                if !seen.contains(&neighbor_id) {
-                    seen.insert(neighbor_id.clone());
-                    next_frontier.push(neighbor_id);
-                }
+            for (id, row) in rows_by_id(conn, None, unread.iter().map(String::as_str))? {
+                nodes.insert(
+                    id.clone(),
+                    to_node_spec(id, row.memory_type, row.content, &row.metadata),
+                );
             }
         }
 
@@ -32183,6 +32422,316 @@ eurostrata\src\daemon.rs",
         );
         assert_eq!(bridges(&cached), bridges(&reference));
     }
+
+    /// Source, relation, target and validity of each link. Sorted by the first
+    /// three; links that share them keep the order they were read in, because
+    /// the first one gives `related` its evidence.
+    type HopLinks = Vec<(String, String, String, i64, i64)>;
+    /// Id, then type and content of each neighbor.
+    type HopRows = std::collections::BTreeMap<String, (String, String)>;
+
+    fn sort_links(links: &mut HopLinks) {
+        links.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+    }
+
+    fn hop_links<'a>(
+        edges: impl Iterator<Item = &'a crate::graph_read::related::EdgeSpec>,
+    ) -> HopLinks {
+        let mut links = edges
+            .map(|e| {
+                let (source, target) = (e.source.clone(), e.target.clone());
+                (source, e.relation.clone(), target, e.valid_from, e.valid_to)
+            })
+            .collect::<HopLinks>();
+        sort_links(&mut links);
+        links
+    }
+
+    /// One hop from `starts` read the old way, kept as the oracle for
+    /// `fetch_related_subgraph`: an `IN` list with every row column, in the
+    /// order it had. Returns the links and the neighbor rows.
+    fn one_hop_by_list_scan(conn: &Connection, starts: &[&str]) -> Result<(HopLinks, HopRows)> {
+        let mut links = HopLinks::new();
+        let mut rows = std::collections::BTreeMap::new();
+        let list = starts
+            .iter()
+            .map(|id| format!("'{}'", escape_ladybug_string(id)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (link, outgoing) in [("-[e]->", true), ("<-[e]-", false)] {
+            for row in conn.query(&format!(
+                "MATCH (a:Memory){link}(b:Memory) WHERE a.id IN [{list}] AND b.namespace = 'probe' RETURN a.id, label(e), b.id, b.namespace, b.memory_type, b.content, b.metadata, e.valid_from, e.valid_to LIMIT {RELATED_FETCH_LIMIT}"
+            ))? {
+                let row = row.row_result()?;
+                let text = |i: usize| format!("{}", row[i]);
+                if !crate::graph_read::related::is_allowed_relation(&text(1))
+                    || text(2).starts_with("other::")
+                {
+                    continue;
+                }
+                let (from, to) = if outgoing { (0, 2) } else { (2, 0) };
+                let stamp = |i: usize| text(i).parse::<i64>().unwrap_or(0);
+                links.push((text(from), text(1), text(to), stamp(7), stamp(8)));
+                rows.insert(text(2), (text(4), text(5)));
+            }
+        }
+        sort_links(&mut links);
+        Ok((links, rows))
+    }
+
+    /// The first hop looks its start node up by key and reads the neighbor
+    /// rows afterwards. It must find the links and rows the list scan found,
+    /// and `related` must still cut, order and hide them the same way.
+    #[tokio::test]
+    async fn related_reads_the_same_links_and_rows_as_a_list_scan() {
+        let store = retired_test_store().await;
+        let past = chrono::Utc::now().timestamp() - 60;
+        store
+            .with_conn(move |conn| {
+                let row = |id: &str, kind: &str, meta: Value| {
+                    create_form_scan_row(conn, id, kind, "", meta)
+                };
+                for id in ["few", "many", "o'hub", "alone"] {
+                    row(id, "fact", json!({}))?;
+                }
+                row("gone", "fact", json!({"valid_to": past}))?;
+                for (id, meta) in [
+                    ("n-archived", json!({"archived": true})),
+                    ("n-conflict", json!({"mesh": {"conflict": true}})),
+                    ("n-plain", json!({"domain": "ui"})),
+                    ("n-registry", json!({"domain_registry": {"domains": []}})),
+                    ("n-retired", json!({"valid_to": past})),
+                    ("other::n-foreign", json!({})),
+                    ("probe::9::src/old.rs", json!({})),
+                    ("z-in", json!({})),
+                ] {
+                    row(id, "rule", meta)?;
+                }
+                for i in 0..45 {
+                    // Every third row is retired, so the cut falls after it.
+                    let meta = if i % 3 == 0 {
+                        json!({"valid_to": past})
+                    } else {
+                        json!({})
+                    };
+                    row(
+                        &format!("m-{i:02}"),
+                        if i % 2 == 0 { "rule" } else { "context" },
+                        meta,
+                    )?;
+                }
+                for id in [
+                    "n-archived",
+                    "n-conflict",
+                    "n-plain",
+                    "n-registry",
+                    "n-retired",
+                    "other::n-foreign",
+                    "probe::9::src/old.rs",
+                ] {
+                    create_form_scan_edge(conn, "few", id, "RELATES_TO")?;
+                }
+                // Both directions, and two relations to one node.
+                create_form_scan_edge(conn, "z-in", "few", "GOVERNS")?;
+                create_form_scan_edge(conn, "few", "z-in", "DEPENDS_ON")?;
+                create_form_scan_edge(conn, "few", "gone", "RELATES_TO")?;
+                create_form_scan_edge(conn, "o'hub", "n-plain", "CONTAINS")?;
+                conn.query("MATCH (:Memory {id: 'few'})-[e]->(b:Memory) SET e.valid_from = 10 + size(b.id), e.valid_to = 9000000000 + size(b.id)")?;
+                for from in [7, 3, 5] {
+                    conn.query(&format!("MATCH (a:Memory {{id: 'few'}}), (b:Memory {{id: 'n-plain'}}) CREATE (a)-[:RELATES_TO {{valid_from: {from}, valid_to: 9000000000}}]->(b)"))?;
+                }
+                for i in 0..45 {
+                    let id = format!("m-{i:02}");
+                    if i % 2 == 0 {
+                        create_form_scan_edge(conn, "many", &id, "CONTAINS")?;
+                    } else {
+                        create_form_scan_edge(conn, &id, "many", "EXTRACTED_FROM")?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let policy = crate::graph_read::traversal::CrossNamespacePolicy::default();
+        for (seed, count) in [
+            ("few", 3),
+            ("many", crate::graph_read::related::MAX_NODES),
+            ("o'hub", 2),
+            ("alone", 1),
+            ("gone", 0),
+        ] {
+            let p = policy.clone();
+            store
+                .with_conn(move |conn| {
+                    let (nodes, edges, _, _) = fetch_related_subgraph(
+                        conn,
+                        "probe",
+                        seed,
+                        &[],
+                        1,
+                        &p,
+                        &Default::default(),
+                    )?;
+                    let links = hop_links(edges.iter());
+                    let rows = nodes
+                        .into_iter()
+                        .filter(|n| n.id != seed)
+                        .map(|n| (n.id, (n.memory_type, n.content)))
+                        .collect::<HopRows>();
+                    assert_eq!(
+                        (links, rows),
+                        one_hop_by_list_scan(conn, &[seed])?,
+                        "{seed}"
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let shown: Vec<String> = store
+                .related(crate::traits::RelatedRequest {
+                    namespace: "probe",
+                    seed,
+                    relations: &[],
+                    direction: crate::graph_read::related::Direction::Both,
+                    max_hops: 1,
+                    memory_types: &[],
+                    limit: 50,
+                    cursor: None,
+                    cross_namespace: &policy,
+                })
+                .await
+                .unwrap()
+                .nodes
+                .into_iter()
+                .map(|n| n.id)
+                .collect();
+            assert_eq!(shown.len(), count, "shown from {seed}: {shown:?}");
+            for hidden in ["n-archived", "n-conflict", "n-registry", "n-retired"] {
+                assert!(
+                    !shown.iter().any(|id| id == hidden),
+                    "{seed} shows {hidden}"
+                );
+            }
+            assert!(
+                shown.iter().skip(1).is_sorted(),
+                "neighbors come in id order: {shown:?}"
+            );
+        }
+    }
+
+    /// Above the fetch limit the old query decides which links are kept: for a
+    /// start row, for one neighbor on the way, and for several.
+    #[tokio::test]
+    async fn related_cuts_a_hub_where_the_list_scan_cut_it() {
+        let store = retired_test_store().await;
+        store
+            .with_conn(|conn| {
+                for id in ["full", "over", "under", "near-full", "near-over", "near-all"] {
+                    create_form_scan_row(conn, id, "fact", "", json!({}))?;
+                }
+                conn.query(&format!("UNWIND range(1, {}) AS n CREATE (:Memory {{id: 'h-' + string(n), namespace: 'probe', content: 'row ' + string(n), user_id: 'agent', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{{}}', embedding: [1.0, 0.0, 0.0, 0.0]}})", RELATED_FETCH_LIMIT + 60))?;
+                for (rest, meta) in [
+                    (0, json!({"domain": "ui"})),
+                    (1, json!({"archived": true})),
+                    (2, json!({"valid_to": 1})),
+                ] {
+                    conn.query(&format!("UNWIND range(1, {}) AS n WITH n WHERE n % 3 = {rest} MATCH (b:Memory) WHERE b.id = 'h-' + string(n) SET b.metadata = '{meta}'", RELATED_FETCH_LIMIT + 60))?;
+                }
+                for (hub, links) in [
+                    ("over", RELATED_FETCH_LIMIT + 60),
+                    ("full", RELATED_FETCH_LIMIT),
+                ] {
+                    conn.query(&format!("UNWIND range(1, {links}) AS n MATCH (a:Memory {{id: '{hub}'}}), (b:Memory) WHERE b.id = 'h-' + string(n) CREATE (a)-[:CONTAINS]->(b)"))?;
+                }
+                conn.query("MATCH (a:Memory), (b:Memory {id: 'under'}) WHERE a.id STARTS WITH 'h-' CREATE (a)-[:RELATES_TO]->(b)")?;
+                for (near, hub) in [
+                    ("near-full", "full"),
+                    ("near-over", "over"),
+                    ("near-all", "full"),
+                    ("near-all", "over"),
+                ] {
+                    create_form_scan_edge(conn, near, hub, "DEPENDS_ON")?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store
+            .with_conn(|conn| {
+                for (link, start, by_key) in [
+                    ("-[e]->", "full", true),
+                    ("-[e]->", "over", false),
+                    ("<-[e]-", "under", false),
+                ] {
+                    let found = links_by_key(conn, link, start, "")?;
+                    assert_eq!(found.is_some(), by_key, "{start}");
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for (seed, hops, starts) in [
+            ("full", 1, vec!["full"]),
+            ("over", 1, vec!["over"]),
+            ("under", 1, vec!["under"]),
+            ("near-full", 2, vec!["full"]),
+            ("near-over", 2, vec!["over"]),
+            ("near-all", 2, vec!["full", "over"]),
+        ] {
+            store
+                .with_conn(move |conn| {
+                    let policy = crate::graph_read::traversal::CrossNamespacePolicy::default();
+                    let (nodes, edges, _, _) = fetch_related_subgraph(
+                        conn,
+                        "probe",
+                        seed,
+                        &[],
+                        hops,
+                        &policy,
+                        &Default::default(),
+                    )?;
+                    let to_rows = |e: &&crate::graph_read::related::EdgeSpec| {
+                        e.source.starts_with("h-") || e.target.starts_with("h-")
+                    };
+                    let links = hop_links(edges.iter().filter(to_rows));
+                    assert_eq!(links.len(), RELATED_FETCH_LIMIT, "{seed}");
+                    let (mut expected, expected_rows) = one_hop_by_list_scan(conn, &starts)?;
+                    expected.retain(|l| l.0.starts_with("h-") || l.2.starts_with("h-"));
+                    assert_eq!(links, expected, "{seed}");
+                    // Two of three rows are archived or retired, which only their
+                    // metadata says.
+                    for node in nodes.iter().filter(|n| n.id.starts_with("h-")) {
+                        let n: usize = node.id["h-".len()..].parse()?;
+                        let expected = if n.is_multiple_of(3) {
+                            (true, Some("ui"))
+                        } else {
+                            (false, None)
+                        };
+                        assert_eq!(
+                            (node.visible, node.domain.as_deref()),
+                            expected,
+                            "{seed}: {}",
+                            node.id
+                        );
+                    }
+                    let hub_rows = |rows: HopRows| -> HopRows {
+                        rows.into_iter()
+                            .filter(|(id, _)| id.starts_with("h-"))
+                            .collect()
+                    };
+                    let rows = nodes
+                        .into_iter()
+                        .map(|n| (n.id, (n.memory_type, n.content)))
+                        .collect::<HopRows>();
+                    assert_eq!(hub_rows(rows), hub_rows(expected_rows), "{seed}");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    }
+
     /// Composite Recommendation #11: the first embedding descriptor recorded
     /// per namespace is authoritative; an incompatible descriptor (different
     /// dimensions or model) follows with an Err, a compatible one with Ok.
@@ -34019,8 +34568,8 @@ eurostrata\src\daemon.rs",
             ),
             ("empty", json!({"visible_to": []}), &["*"]),
             ("absent", json!({}), &["*"]),
-            ("legacy-null", json!({"visible_to": null}), &["*"]),
-            ("legacy-nonarray", json!({"visible_to": 42}), &["*"]),
+            ("legacy-null", json!({"visible_to": null}), &[]),
+            ("legacy-nonarray", json!({"visible_to": 42}), &[]),
         ];
         for (id, metadata, _) in &cases {
             let mut payload = retired_test_payload("rule", "owner", metadata.clone());
@@ -38009,6 +38558,113 @@ eurostrata\src\daemon.rs",
             .unwrap();
         store.ensure_lexical_loaded("probe").await.unwrap_err();
         assert!(!store.lexical_loaded.read().unwrap().contains("probe"));
+    }
+
+    /// A lexical search must fail closed when the active-generation pointers
+    /// cannot be read: an empty snapshot would otherwise skip generation
+    /// filtering and admit superseded or staged rows.
+    #[tokio::test]
+    async fn lexical_search_fails_closed_when_generations_cannot_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(root.path().join("no-gen.lbug"), 4)
+            .expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        // Warm the loaded partition first, so the read under test is the
+        // search path's own generation snapshot rather than the index load.
+        let initial = store
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "anything",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
+            .await
+            .expect("initial search loads the partition");
+        assert!(initial.results.is_empty());
+        store
+            .write_with_deadline("dropping the pointers", |conn| {
+                conn.query("DROP TABLE IngestGeneration")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let result = store
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "anything",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "lexical search must not skip generation filtering on read error"
+        );
+    }
+
+    /// List, generation summary, and the linked-files census must all report
+    /// a generation-pointer read error instead of filtering with an empty
+    /// snapshot that admits superseded or staged rows.
+    #[tokio::test]
+    async fn generation_readers_fail_closed_when_pointers_cannot_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(root.path().join("no-gen.lbug"), 4)
+            .expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        store
+            .write_with_deadline("dropping the pointers", |conn| {
+                conn.query("DROP TABLE IngestGeneration")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            store.list("probe", None, None).await.is_err(),
+            "list must not skip generation filtering on read error"
+        );
+        assert!(
+            store.generation_summary("probe", 1).await.is_err(),
+            "generation summary must report a read error"
+        );
+        let census_err = store
+            .with_conn(|conn| {
+                let metadata = serde_json::json!({});
+                let mut active_by_ns = std::collections::HashMap::new();
+                census_target_key(
+                    CensusTarget {
+                        target: "probe:1:foo",
+                        target_ns: "probe",
+                        location: "foo.rs",
+                        target_type: "file",
+                        metadata: &metadata,
+                        active_by_ns: &mut active_by_ns,
+                    },
+                    conn,
+                    0,
+                )
+                .map(|_| ())
+            })
+            .await;
+        assert!(
+            census_err.is_err(),
+            "linked-files census must not skip generation filtering on read error"
+        );
+        let sparql_err = crate::rdf::sparql::project_sparql_dataset_with_meta_async(
+            "probe", false, false, &store,
+        )
+        .await;
+        assert!(
+            sparql_err.is_err(),
+            "SPARQL projection must not skip generation filtering on read error"
+        );
     }
 
     /// Superseded-generation targets left behind after re-ingestion do not
@@ -57940,11 +58596,12 @@ mod turn_holder_tests {
         assert_eq!(logged.lines().count(), 1, "{logged}");
         let told = store_busy_message(&err).expect("still a busy error");
         for text in [&logged, &told] {
-            assert!(text.contains(r"ns=a\nWARN forged\r)"), "{text}");
+            // The fixed frame stays literal; only user-controlled components are escaped.
+            assert!(text.contains(r"ns=a\nWARN\u{20}forged\r)"), "{text}");
         }
         // Ordinary names, accented ones included, print unchanged.
         let plain = caller("mcp:x", Some("caf\u{e9} \"p\"")).expect("a caller");
-        assert_eq!(plain.full(), "mcp:x ns=caf\u{e9} \"p\"");
+        assert_eq!(plain.full(), "mcp:x ns=caf\u{e9}\\u{20}\"p\"");
         // So do other line breaks, direction marks and a literal backslash.
         let odd = caller("mcp:x", Some("a\u{2028}b\u{202e}c\\n")).expect("a caller");
         assert_eq!(odd.full(), r"mcp:x ns=a\u{2028}b\u{202e}c\\n");
@@ -57966,8 +58623,18 @@ mod turn_holder_tests {
             invis_ranges.full(),
             r"mcp:x ns=a\u{180b}b\u{fe0f}c\u{fff0}d\u{1bca0}e\u{1d173}f\u{e0001}g\u{e0100}h\u{e0fff}"
         );
+        // Field-structure chars (parens, equals) in the namespace value must
+        // not survive raw, or a crafted namespace can spoof the frame.
+        let field = caller("mcp:x", Some("a (b)=c")).expect("a caller");
+        assert_eq!(field.full(), r"mcp:x ns=a\u{20}\u{28}b\u{29}\u{3d}c");
+        // Raw label is user-controlled too.
+        let crafted_label = caller("mcp:x y", Some("ns")).expect("a caller");
+        assert_eq!(crafted_label.full(), "mcp:x\\u{20}y ns=ns");
         let long = caller("mcp:x", Some(&"n".repeat(5_000))).expect("a caller");
-        assert_eq!(long.full().chars().count(), MAX_TAG_CHARS + 3);
+        let long_full = long.full();
+        assert!(long_full.ends_with("..."), "{long_full}");
+        // 200 input chars are kept; frame stays literal.
+        assert_eq!(long_full.chars().count(), MAX_TAG_CHARS + 3);
     }
 
     /// The error names the turn the caller waited on from the start, and a
