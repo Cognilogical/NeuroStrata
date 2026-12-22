@@ -1563,6 +1563,106 @@ fn cfg_test_statement_start_binary_op(tokens: &[Tok], j: usize, op_len: usize) -
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CfgDelimKind {
+    Other,
+    StructBody,
+    EnumBody,
+    FnParams,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CfgPendingDecl {
+    None,
+    StructOrUnion,
+    Enum,
+    FnParams,
+}
+
+#[derive(Clone, Copy)]
+struct CfgDelimFrame {
+    kind: CfgDelimKind,
+    pending_decl: CfgPendingDecl,
+    in_where: bool,
+    header_angle_depth: usize,
+    enum_expect_variant_brace: bool,
+    enum_in_discriminant: bool,
+}
+
+impl CfgDelimFrame {
+    fn new(kind: CfgDelimKind) -> Self {
+        Self {
+            kind,
+            pending_decl: CfgPendingDecl::None,
+            in_where: false,
+            header_angle_depth: 0,
+            enum_expect_variant_brace: false,
+            enum_in_discriminant: false,
+        }
+    }
+}
+
+fn is_union_item_header(tokens: &[Tok], union_index: usize) -> bool {
+    matches!(tokens.get(union_index + 1), Some(tok) if tok.kind == TokKind::Ident)
+        && (tokens_is(tokens, union_index + 2, "{")
+            || tokens_is(tokens, union_index + 2, "<")
+            || tokens_ident_is(tokens, union_index + 2, "where"))
+}
+
+fn next_depth0_is_fat_arrow(
+    tokens: &[Tok],
+    start: usize,
+    end: usize,
+    statement_start: usize,
+) -> Result<bool, String> {
+    let unclosed =
+        || format!("unclosed attributed #[cfg(test)] expression at token {statement_start}");
+    let mut j = start;
+    while j < end {
+        if tokens[j].kind == TokKind::Literal {
+            j += 1;
+            continue;
+        }
+        if tokens_is(tokens, j, "(") {
+            let close = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
+            if close > end {
+                return Err(unclosed());
+            }
+            j = close;
+            continue;
+        }
+        if tokens_is(tokens, j, "[") {
+            let close = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
+            if close > end {
+                return Err(unclosed());
+            }
+            j = close;
+            continue;
+        }
+        if tokens_is(tokens, j, "{") {
+            let close = matching_delim_end(tokens, j, "{", "}").ok_or_else(unclosed)?;
+            if close > end {
+                return Err(unclosed());
+            }
+            j = close;
+            continue;
+        }
+        if tokens_is(tokens, j, "=") && tokens_is(tokens, j + 1, ">") {
+            return Ok(true);
+        }
+        if tokens_is(tokens, j, ";")
+            || tokens_is(tokens, j, ",")
+            || tokens_is(tokens, j, "}")
+            || tokens_is(tokens, j, ")")
+            || tokens_is(tokens, j, "]")
+        {
+            return Ok(false);
+        }
+        j += 1;
+    }
+    Ok(false)
+}
+
 fn consume_cfg_test_block_tail(
     tokens: &[Tok],
     start_after_block: usize,
@@ -1644,6 +1744,16 @@ fn consume_cfg_test_block_tail(
     }
     if j < end && (tokens_is(tokens, j, ";") || tokens_is(tokens, j, ",")) {
         return Ok(j + 1);
+    }
+    let may_continue_match_arm = j < end
+        && ((tokens_is(tokens, j, "=") && tokens_is(tokens, j + 1, ">"))
+            || tokens_is(tokens, j, "|")
+            || (tokens_is(tokens, j, ".") && tokens_is(tokens, j + 1, "."))
+            || tokens_ident_is(tokens, j, "if"));
+    if may_continue_match_arm && next_depth0_is_fat_arrow(tokens, j, end, statement_start)? {
+        return Err(format!(
+            "unsupported attributed #[cfg(test)] match arm at token {j}"
+        ));
     }
     Ok(j)
 }
@@ -1868,6 +1978,7 @@ fn find_cfg_test_statement_end(
     tokens: &[Tok],
     start: usize,
     end: usize,
+    in_type_decl: bool,
 ) -> Result<Option<usize>, String> {
     if !cfg_test_statement_start(tokens, start) {
         return Ok(None);
@@ -1911,9 +2022,10 @@ fn find_cfg_test_statement_end(
         }
         return consume_cfg_test_block_tail(tokens, j, end, start, false).map(Some);
     }
-    let is_declaration = matches!(tokens.get(start), Some(tok) if tok.kind == TokKind::Ident)
+    let is_colon_prefixed = matches!(tokens.get(start), Some(tok) if tok.kind == TokKind::Ident)
         && tokens_is(tokens, start + 1, ":")
         && !tokens_is(tokens, start + 2, ":");
+    let is_type_decl = is_colon_prefixed && in_type_decl;
     let block_led = tokens_is(tokens, start, "{");
     let is_assignment = matches!(tokens.get(start), Some(tok) if tok.kind == TokKind::Ident)
         && tokens_is(tokens, start + 1, "=")
@@ -1922,39 +2034,120 @@ fn find_cfg_test_statement_end(
     let allow_comma =
         !is_assignment && !matches!(first, "let" | "return" | "break" | "continue" | "move");
     let mut angle_depth = 0usize;
+    let mut can_end_expr = false;
+    let mut saw_ambiguous_comma_expr = false;
     let mut j = start;
     while j < end {
-        let text = tokens[j].text.as_str();
+        let tok = &tokens[j];
+        if tok.kind == TokKind::Literal {
+            if angle_depth == 0 {
+                can_end_expr = true;
+            }
+            j += 1;
+            continue;
+        }
+        if tok.kind == TokKind::Ident {
+            let ident = tok.text.as_str();
+            let is_raw = ident.starts_with("r#");
+            if !is_raw && ident == "as" {
+                return Err(format!(
+                    "unsupported attributed #[cfg(test)] cast expression at token {j}"
+                ));
+            }
+            if angle_depth == 0 {
+                can_end_expr = is_raw
+                    || !matches!(
+                        ident,
+                        "return"
+                            | "break"
+                            | "continue"
+                            | "move"
+                            | "let"
+                            | "if"
+                            | "else"
+                            | "match"
+                            | "for"
+                            | "while"
+                            | "loop"
+                            | "in"
+                            | "ref"
+                            | "mut"
+                            | "dyn"
+                            | "const"
+                            | "unsafe"
+                            | "async"
+                            | "try"
+                            | "gen"
+                            | "yield"
+                            | "box"
+                            | "become"
+                            | "do"
+                            | "crate"
+                            | "super"
+                    );
+            }
+            j += 1;
+            continue;
+        }
+        let text = tok.text.as_str();
         if text == "(" {
             j = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
+            if angle_depth == 0 {
+                can_end_expr = true;
+            }
             continue;
         }
         if text == "[" {
             j = matching_delim_end(tokens, j, "[", "]").ok_or_else(unclosed)?;
+            if angle_depth == 0 {
+                can_end_expr = true;
+            }
             continue;
         }
-        if tokens_ident_is(tokens, j, "as") {
+        if text == "=" && tokens_is(tokens, j + 1, ">") {
             return Err(format!(
-                "unsupported attributed #[cfg(test)] cast expression at token {j}"
+                "unsupported attributed #[cfg(test)] match arm at token {j}"
             ));
+        }
+        if angle_depth == 0 && !is_type_decl && text == "-" && tokens_is(tokens, j + 1, ">") {
+            saw_ambiguous_comma_expr = true;
+            can_end_expr = false;
+            j += 2;
+            continue;
+        }
+        if angle_depth == 0 && !is_type_decl && text == "|" {
+            if !can_end_expr {
+                saw_ambiguous_comma_expr = true;
+            }
+            can_end_expr = false;
+            j += 1;
+            continue;
         }
         if text == "<" {
             let turbofish =
                 j >= 2 && tokens_is(tokens, j - 1, ":") && tokens_is(tokens, j - 2, ":");
-            if is_declaration || angle_depth > 0 || turbofish {
+            if is_type_decl || angle_depth > 0 || turbofish {
                 angle_depth += 1;
+            } else if !can_end_expr {
+                saw_ambiguous_comma_expr = true;
+            }
+            if angle_depth == 0 {
+                can_end_expr = false;
             }
             j += 1;
             continue;
         }
         if text == ">" {
-            if angle_depth > 0 {
-                let prev_arrow_or_fat = j > 0
-                    && tokens[j - 1].kind == TokKind::Punct
-                    && (tokens[j - 1].text == "-" || tokens[j - 1].text == "=");
-                if !prev_arrow_or_fat {
-                    angle_depth -= 1;
+            let prev_arrow_or_fat = j > 0
+                && tokens[j - 1].kind == TokKind::Punct
+                && (tokens[j - 1].text == "-" || tokens[j - 1].text == "=");
+            if angle_depth > 0 && !prev_arrow_or_fat {
+                angle_depth -= 1;
+                if angle_depth == 0 {
+                    can_end_expr = true;
                 }
+            } else if angle_depth == 0 {
+                can_end_expr = false;
             }
             j += 1;
             continue;
@@ -1964,6 +2157,16 @@ fn find_cfg_test_statement_end(
             if block_led && angle_depth == 0 {
                 return consume_cfg_test_block_tail(tokens, j, end, start, false).map(Some);
             }
+            if angle_depth == 0 {
+                can_end_expr = true;
+            }
+            continue;
+        }
+        if text == "?" {
+            if angle_depth == 0 {
+                can_end_expr = true;
+            }
+            j += 1;
             continue;
         }
         if text == "}" || text == ")" || text == "]" {
@@ -1982,12 +2185,20 @@ fn find_cfg_test_statement_end(
             return Ok(Some(j + 1));
         }
         if allow_comma && angle_depth == 0 && text == "," {
-            if is_declaration || cfg_test_simple_comma_terminated(tokens, start, j) {
+            if saw_ambiguous_comma_expr {
+                return Err(format!(
+                    "unsupported attributed #[cfg(test)] comma-terminated expression at token {j}"
+                ));
+            }
+            if is_colon_prefixed || cfg_test_simple_comma_terminated(tokens, start, j) {
                 return Ok(Some(j + 1));
             }
             return Err(format!(
                 "unsupported attributed #[cfg(test)] comma-terminated expression at token {j}"
             ));
+        }
+        if angle_depth == 0 {
+            can_end_expr = false;
         }
         j += 1;
     }
@@ -1997,6 +2208,7 @@ fn find_cfg_test_statement_end(
 fn parse_cfg_test_item(
     tokens: &[Tok],
     attr_end: usize,
+    in_type_decl: bool,
 ) -> Result<Option<(usize, Vec<String>)>, String> {
     let mut j = attr_end;
     loop {
@@ -2076,8 +2288,8 @@ fn parse_cfg_test_item(
         Some(tok) if tok.kind == TokKind::Ident => tok.text.as_str(),
         _ => {
             if cfg_test_statement_start(tokens, j) {
-                let end =
-                    find_cfg_test_statement_end(tokens, j, tokens.len())?.ok_or_else(|| {
+                let end = find_cfg_test_statement_end(tokens, j, tokens.len(), in_type_decl)?
+                    .ok_or_else(|| {
                         format!("malformed attributed #[cfg(test)] statement at token {j}")
                     })?;
                 return Ok(Some((end, Vec::new())));
@@ -2102,7 +2314,7 @@ fn parse_cfg_test_item(
             | "true"
             | "false"
     ) {
-        let end = find_cfg_test_statement_end(tokens, j, tokens.len())?
+        let end = find_cfg_test_statement_end(tokens, j, tokens.len(), in_type_decl)?
             .ok_or_else(|| format!("malformed #[cfg(test)] attributed statement at token {j}"))?;
         return Ok(Some((end, Vec::new())));
     }
@@ -2155,7 +2367,7 @@ fn parse_cfg_test_item(
         return Ok(Some((end, Vec::new())));
     }
     if cfg_test_statement_start(tokens, j) {
-        let end = find_cfg_test_statement_end(tokens, j, tokens.len())?
+        let end = find_cfg_test_statement_end(tokens, j, tokens.len(), in_type_decl)?
             .ok_or_else(|| format!("malformed attributed #[cfg(test)] statement at token {j}"))?;
         return Ok(Some((end, Vec::new())));
     }
@@ -2356,6 +2568,7 @@ fn strip_cfg_test_range(
     external: &mut Vec<String>,
     strip_opaque_macros: bool,
 ) -> Result<(), String> {
+    let mut delim_stack = vec![CfgDelimFrame::new(CfgDelimKind::Other)];
     let mut i = start;
     while i < end {
         let attr_start = tokens_is(tokens, i, "#")
@@ -2403,11 +2616,15 @@ fn strip_cfg_test_range(
                     for (a_start, a_end) in executable_before_cfg_test {
                         out.extend_from_slice(&tokens[a_start..a_end]);
                     }
-                    let (item_end, external_modules) = parse_cfg_test_item(tokens, cursor)?
-                        .ok_or_else(|| {
+                    let in_type_decl = matches!(
+                        delim_stack.last().map(|frame| frame.kind),
+                        Some(CfgDelimKind::StructBody | CfgDelimKind::FnParams)
+                    );
+                    let (item_end, external_modules) =
+                        parse_cfg_test_item(tokens, cursor, in_type_decl)?.ok_or_else(|| {
                             format!(
-                                "malformed #[cfg(test)] item after attributes at token {chain_start}"
-                            )
+                            "malformed #[cfg(test)] item after attributes at token {chain_start}"
+                        )
                         })?;
                     if item_end > end {
                         return Err(format!(
@@ -2471,6 +2688,158 @@ fn strip_cfg_test_range(
                 }
                 i = macro_end;
                 continue;
+            }
+        }
+        let tok = &tokens[i];
+        if tok.kind == TokKind::Ident {
+            let text = tok.text.as_str();
+            let is_raw = text.starts_with("r#");
+            let is_union = !is_raw && text == "union" && is_union_item_header(tokens, i);
+            let top = delim_stack.last_mut().expect("root frame");
+            if !is_raw {
+                match text {
+                    "struct" => {
+                        if top.header_angle_depth == 0 && !top.in_where {
+                            top.pending_decl = CfgPendingDecl::StructOrUnion;
+                            top.in_where = false;
+                        }
+                    }
+                    "enum" => {
+                        if top.header_angle_depth == 0 && !top.in_where {
+                            top.pending_decl = CfgPendingDecl::Enum;
+                            top.in_where = false;
+                        }
+                    }
+                    "union" if is_union => {
+                        if top.header_angle_depth == 0 && !top.in_where {
+                            top.pending_decl = CfgPendingDecl::StructOrUnion;
+                            top.in_where = false;
+                        }
+                    }
+                    "fn" => {
+                        if top.header_angle_depth == 0 && !top.in_where {
+                            top.pending_decl = CfgPendingDecl::FnParams;
+                            top.in_where = false;
+                        }
+                    }
+                    "where" => {
+                        if top.header_angle_depth == 0 && top.pending_decl != CfgPendingDecl::None {
+                            top.in_where = true;
+                        }
+                    }
+                    _ => {
+                        if top.kind == CfgDelimKind::EnumBody && !top.enum_in_discriminant {
+                            top.enum_expect_variant_brace = true;
+                        }
+                    }
+                }
+            } else if top.kind == CfgDelimKind::EnumBody && !top.enum_in_discriminant {
+                top.enum_expect_variant_brace = true;
+            }
+        } else if tok.kind == TokKind::Punct {
+            match tok.text.as_str() {
+                "<" => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.pending_decl != CfgPendingDecl::None {
+                        top.header_angle_depth += 1;
+                    }
+                }
+                ">" => {
+                    let prev_arrow_or_fat = i > 0
+                        && tokens[i - 1].kind == TokKind::Punct
+                        && (tokens[i - 1].text == "-" || tokens[i - 1].text == "=");
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.pending_decl != CfgPendingDecl::None
+                        && top.header_angle_depth > 0
+                        && !prev_arrow_or_fat
+                    {
+                        top.header_angle_depth -= 1;
+                    }
+                }
+                ";" => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    top.pending_decl = CfgPendingDecl::None;
+                    top.in_where = false;
+                    top.header_angle_depth = 0;
+                }
+                "," => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.kind == CfgDelimKind::EnumBody {
+                        top.enum_expect_variant_brace = false;
+                        top.enum_in_discriminant = false;
+                    }
+                }
+                "=" => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.kind == CfgDelimKind::EnumBody {
+                        top.enum_expect_variant_brace = false;
+                        top.enum_in_discriminant = true;
+                    }
+                }
+                "(" => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    let child_kind = if top.header_angle_depth == 0
+                        && top.pending_decl == CfgPendingDecl::FnParams
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        top.in_where = false;
+                        CfgDelimKind::FnParams
+                    } else if top.header_angle_depth == 0
+                        && top.pending_decl == CfgPendingDecl::StructOrUnion
+                        && !top.in_where
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        CfgDelimKind::Other
+                    } else {
+                        CfgDelimKind::Other
+                    };
+                    if top.kind == CfgDelimKind::EnumBody {
+                        top.enum_expect_variant_brace = false;
+                    }
+                    delim_stack.push(CfgDelimFrame::new(child_kind));
+                }
+                "[" => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.kind == CfgDelimKind::EnumBody {
+                        top.enum_expect_variant_brace = false;
+                    }
+                    delim_stack.push(CfgDelimFrame::new(CfgDelimKind::Other));
+                }
+                "{" => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    let child_kind = if top.header_angle_depth == 0
+                        && top.pending_decl == CfgPendingDecl::StructOrUnion
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        top.in_where = false;
+                        CfgDelimKind::StructBody
+                    } else if top.header_angle_depth == 0
+                        && top.pending_decl == CfgPendingDecl::Enum
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        top.in_where = false;
+                        CfgDelimKind::EnumBody
+                    } else if top.kind == CfgDelimKind::EnumBody
+                        && top.enum_expect_variant_brace
+                        && !top.enum_in_discriminant
+                    {
+                        top.enum_expect_variant_brace = false;
+                        CfgDelimKind::StructBody
+                    } else {
+                        if top.header_angle_depth == 0 {
+                            top.pending_decl = CfgPendingDecl::None;
+                            top.in_where = false;
+                        }
+                        CfgDelimKind::Other
+                    };
+                    delim_stack.push(CfgDelimFrame::new(child_kind));
+                }
+                ")" | "]" | "}" => {
+                    if delim_stack.len() > 1 {
+                        delim_stack.pop();
+                    }
+                }
+                _ => {}
             }
         }
         out.push(tokens[i].clone());
@@ -6112,5 +6481,267 @@ fn cfg_test_control_flow_condition_blocks_fail_closed_in_recall_guard() {
             valid_traits_source(),
         )
         .unwrap_or_else(|error| panic!("{label}: must pass recall contract: {error}"));
+    }
+}
+
+#[test]
+fn cfg_test_match_arm_boundaries_fail_closed_in_recall_guard() {
+    for (label, snippet) in [
+        (
+            "exact block-bodied match arm repro",
+            "match value { #[cfg(test)] None => {} _ => { let _ = \"AND m.content LIKE '{}'\"; } }",
+        ),
+        (
+            "guarded match arm",
+            "match value { #[cfg(test)] Some(x) if x > 0 => {} _ => { let _ = \"AND m.content LIKE '{}'\"; } }",
+        ),
+        (
+            "leading or-pattern match arm",
+            "match value { #[cfg(test)] | None | Some(_) => {} _ => { let _ = \"AND m.content LIKE '{}'\"; } }",
+        ),
+        (
+            "inline const block pattern arm",
+            "match value { #[cfg(test)] const { 1 } => {} _ => { let _ = \"AND m.content LIKE '{}'\"; } }",
+        ),
+        (
+            "inline const block or-pattern arm",
+            "match value { #[cfg(test)] const { 1 } | const { 2 } => {} _ => { let _ = \"AND m.content LIKE '{}'\"; } }",
+        ),
+        (
+            "inline const block guarded arm",
+            "match value { #[cfg(test)] const { 1 } if flag => {} _ => { let _ = \"AND m.content LIKE '{}'\"; } }",
+        ),
+        (
+            "inline const block range arm",
+            "match value { #[cfg(test)] const { 1 }..=const { 2 } => {} _ => { let _ = \"AND m.content LIKE '{}'\"; } }",
+        ),
+        (
+            "brace macro pattern arm",
+            "match value { #[cfg(test)] pat_mac! {} => {} _ => { let _ = \"AND m.content LIKE '{}'\"; } }",
+        ),
+        (
+            "comma-terminated match arm",
+            "match value { #[cfg(test)] None => 1, _ => { let _ = \"AND m.content LIKE '{}'\"; } }",
+        ),
+    ] {
+        let source = format!("{}\nfn f() {{\n    {snippet}\n}}\n", valid_lane_source());
+        let tokens = lex_rust(&source).expect("fixture lexes");
+        for strip_opaque_macros in [true, false] {
+            let projection = if strip_opaque_macros {
+                "positive"
+            } else {
+                "negative"
+            };
+            let Err(error) = strip_cfg_test_modules_with_macro_mode(&tokens, strip_opaque_macros)
+            else {
+                panic!("{label} ({projection}): match arm must fail closed");
+            };
+            assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label} ({projection}): error must name cfg(test): {error}"
+            );
+        }
+        let Err(error) = check_raw_distance_semantic_contract(
+            &[("ladybug.rs", source.as_str())],
+            valid_traits_source(),
+        ) else {
+            panic!("{label}: recall contract must fail closed");
+        };
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "{label}: recall error must name cfg(test): {error}"
+        );
+    }
+
+    for (label, snippet) in [
+        (
+            "non-test match arm control",
+            "fn f() { match value { #[cfg(not(test))] None => {} _ => { let _ = \"AND m.content LIKE '{}'\"; } } }",
+        ),
+        (
+            "direct control",
+            "fn f() { match value { None => {} _ => { let _ = \"AND m.content LIKE '{}'\"; } } }",
+        ),
+        (
+            "nested block control",
+            "fn f() { match value { None => { #[cfg(test)] if true {} let _ = \"AND m.content LIKE '{}'\"; } _ => {} } }",
+        ),
+    ] {
+        let source = format!("{}\n{snippet}\n", valid_lane_source());
+        let Err(error) = check_raw_distance_semantic_contract(
+            &[("ladybug.rs", source.as_str())],
+            valid_traits_source(),
+        ) else {
+            panic!("{label}: recall contract must reject extra LIKE");
+        };
+        assert!(
+            error.contains("LIKE"),
+            "{label}: error must name LIKE regression: {error}"
+        );
+    }
+}
+
+#[test]
+fn cfg_test_struct_field_comparisons_preserve_following_fields_in_recall_guard() {
+    for (label, snippet) in [
+        (
+            "exact struct-field comparison repro",
+            "fn f() { let _ = State { #[cfg(test)] test: 1 < 2, db: \"AND m.content LIKE '{}'\", active: 2 > 1 }; }",
+        ),
+        (
+            "identifier struct-field comparison",
+            "fn f() { let _ = State { #[cfg(test)] test: a < b, db: \"AND m.content LIKE '{}'\", active: c > d }; }",
+        ),
+        (
+            "true literal control",
+            "fn f() { let _ = State { #[cfg(test)] test: true, db: \"AND m.content LIKE '{}'\", active: 2 > 1 }; }",
+        ),
+        (
+            "turbofish inside struct literal",
+            "fn f() { let _ = State { #[cfg(test)] test: foo::<HashMap<u8, u16>>(), db: \"AND m.content LIKE '{}'\" }; }",
+        ),
+        (
+            "contextual union expression guard",
+            "fn f() { if union { let _ = State { #[cfg(test)] test: 1 < 2, db: \"AND m.content LIKE '{}'\", active: 2 > 1 }; } }",
+        ),
+        (
+            "nested struct const array literal",
+            "struct Outer { arr: [u8; { let _ = State { #[cfg(test)] test: 1 < 2, db: \"AND m.content LIKE '{}'\", active: 2 > 1 }; 1 }], }",
+        ),
+        (
+            "enum discriminant struct literal",
+            "enum Outer { Disc = { let _ = State { #[cfg(test)] test: 1 < 2, db: \"AND m.content LIKE '{}'\", active: 2 > 1 }; 1 } }",
+        ),
+    ] {
+        let source = format!("{}\n{snippet}\n", valid_lane_source());
+        let tokens = lex_rust(&source).expect("fixture lexes");
+        for strip_opaque_macros in [true, false] {
+            let projection = if strip_opaque_macros {
+                "positive"
+            } else {
+                "negative"
+            };
+            let (code, _) = strip_cfg_test_modules_with_macro_mode(&tokens, strip_opaque_macros)
+                .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+            let rendered = code
+                .iter()
+                .map(|tok| tok.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                rendered.contains("db")
+                    && rendered.contains("LIKE")
+                    && !rendered.contains("1 < 2")
+                    && !rendered.contains("a < b")
+                    && !rendered.contains("HashMap"),
+                "{label} ({projection}): expected test field stripped and db preserved, got: {rendered}"
+            );
+        }
+        let Err(error) = check_raw_distance_semantic_contract(
+            &[("ladybug.rs", source.as_str())],
+            valid_traits_source(),
+        ) else {
+            panic!("{label}: recall contract must reject LIKE in preserved db field");
+        };
+        assert!(
+            error.contains("LIKE"),
+            "{label}: error must name LIKE regression: {error}"
+        );
+    }
+
+    for (label, snippet) in [
+        (
+            "qualified path in struct field",
+            "fn f() { let _ = State { #[cfg(test)] test: <HashMap<u8, u16> as Trait>::VALUE, db: \"AND m.content LIKE '{}'\" }; }",
+        ),
+        (
+            "multi-arg closure in struct field",
+            "fn f() { let _ = State { #[cfg(test)] test: |x, y| x + y, db: \"AND m.content LIKE '{}'\" }; }",
+        ),
+        (
+            "closure return type in struct field",
+            "fn f() { let _ = State { #[cfg(test)] test: |x| -> HashMap<u8, u16> { x }, db: \"AND m.content LIKE '{}'\" }; }",
+        ),
+        (
+            "bit-shift in struct field",
+            "fn f() { let _ = State { #[cfg(test)] test: a << 1, db: \"AND m.content LIKE '{}'\", active: b >> 1 }; }",
+        ),
+    ] {
+        let source = format!("{}\n{snippet}\n", valid_lane_source());
+        let tokens = lex_rust(&source).expect("fixture lexes");
+        for strip_opaque_macros in [true, false] {
+            let projection = if strip_opaque_macros {
+                "positive"
+            } else {
+                "negative"
+            };
+            let Err(error) = strip_cfg_test_modules_with_macro_mode(&tokens, strip_opaque_macros)
+            else {
+                panic!("{label} ({projection}): ambiguous struct field must fail closed");
+            };
+            assert!(
+                error.to_ascii_lowercase().contains("cfg(test)"),
+                "{label} ({projection}): error must name cfg(test): {error}"
+            );
+        }
+        let Err(error) = check_raw_distance_semantic_contract(
+            &[("ladybug.rs", source.as_str())],
+            valid_traits_source(),
+        ) else {
+            panic!("{label}: recall contract must fail closed");
+        };
+        assert!(
+            error.to_ascii_lowercase().contains("cfg(test)"),
+            "{label}: recall error must name cfg(test): {error}"
+        );
+    }
+
+    for (label, snippet, forbidden) in [
+        (
+            "generic struct with where clause",
+            "struct Holder<F> where F: Fn(u8) -> u8 { #[cfg(test)] field: HashMap<String, usize>, production: HashMap<u8, u16>, }",
+            &["String", "usize"][..],
+        ),
+        (
+            "struct-like enum variant",
+            "enum Holder { Variant { #[cfg(test)] field: HashMap<String, usize>, production: u8 } }",
+            &["HashMap", "String", "usize"][..],
+        ),
+        (
+            "union declaration",
+            "union Holder { #[cfg(test)] field: std::mem::ManuallyDrop<HashMap<String, usize>>, production: u8 }",
+            &["ManuallyDrop", "HashMap", "String", "usize"][..],
+        ),
+        (
+            "fn parameter list",
+            "fn helper(#[cfg(test)] field: HashMap<String, usize>, production: u8) {}",
+            &["HashMap", "String", "usize"][..],
+        ),
+    ] {
+        let tokens = lex_rust(snippet).expect("type-decl control lexes");
+        for strip_opaque_macros in [true, false] {
+            let projection = if strip_opaque_macros {
+                "positive"
+            } else {
+                "negative"
+            };
+            let (code, _) = strip_cfg_test_modules_with_macro_mode(&tokens, strip_opaque_macros)
+                .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+            let rendered = code
+                .iter()
+                .map(|tok| tok.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                rendered.contains("production"),
+                "{label} ({projection}): expected production field preserved, got: {rendered}"
+            );
+            for needle in forbidden {
+                assert!(
+                    !rendered.contains(needle),
+                    "{label} ({projection}): leaked test token {needle:?}: {rendered}"
+                );
+            }
+        }
     }
 }

@@ -42955,6 +42955,106 @@ eurostrata\src\daemon.rs",
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CfgDelimKind {
+        Other,
+        StructBody,
+        EnumBody,
+        FnParams,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CfgPendingDecl {
+        None,
+        StructOrUnion,
+        Enum,
+        FnParams,
+    }
+
+    #[derive(Clone, Copy)]
+    struct CfgDelimFrame {
+        kind: CfgDelimKind,
+        pending_decl: CfgPendingDecl,
+        in_where: bool,
+        header_angle_depth: usize,
+        enum_expect_variant_brace: bool,
+        enum_in_discriminant: bool,
+    }
+
+    impl CfgDelimFrame {
+        fn new(kind: CfgDelimKind) -> Self {
+            Self {
+                kind,
+                pending_decl: CfgPendingDecl::None,
+                in_where: false,
+                header_angle_depth: 0,
+                enum_expect_variant_brace: false,
+                enum_in_discriminant: false,
+            }
+        }
+    }
+
+    fn is_union_item_header(bytes: &[u8], ident_end: usize) -> Result<bool, String> {
+        let name_start = skip_rust_trivia(bytes, ident_end)?;
+        let Some(name_end) = rust_ident_end(bytes, name_start) else {
+            return Ok(false);
+        };
+        let after_name = skip_rust_trivia(bytes, name_end)?;
+        Ok(matches!(bytes.get(after_name), Some(b'{' | b'<'))
+            || bare_keyword_at(bytes, after_name, b"where"))
+    }
+
+    fn next_depth0_is_fat_arrow(
+        bytes: &[u8],
+        start: usize,
+        end: usize,
+        statement_start: usize,
+    ) -> Result<bool, String> {
+        let unclosed =
+            || format!("unclosed attributed #[cfg(test)] expression at byte {statement_start}");
+        let mut j = start;
+        while j < end {
+            j = skip_rust_trivia(bytes, j)?;
+            if j >= end {
+                break;
+            }
+            if let Some(lit_end) = rust_literal_end(bytes, j)? {
+                j = lit_end.min(end);
+                continue;
+            }
+            match bytes[j] {
+                b'(' => {
+                    let close = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
+                    if close > end {
+                        return Err(unclosed());
+                    }
+                    j = close;
+                    continue;
+                }
+                b'[' => {
+                    let close = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
+                    if close > end {
+                        return Err(unclosed());
+                    }
+                    j = close;
+                    continue;
+                }
+                b'{' => {
+                    let close = matching_delim_end(bytes, j, b'{', b'}')?.ok_or_else(unclosed)?;
+                    if close > end {
+                        return Err(unclosed());
+                    }
+                    j = close;
+                    continue;
+                }
+                b'=' if bytes.get(j + 1) == Some(&b'>') => return Ok(true),
+                b';' | b',' | b'}' | b')' | b']' => return Ok(false),
+                _ => j += 1,
+            }
+        }
+        Ok(false)
+    }
+
     fn consume_cfg_test_block_tail(
         bytes: &[u8],
         start_after_block: usize,
@@ -43048,6 +43148,16 @@ eurostrata\src\daemon.rs",
         }
         if k < end && (bytes[k] == b';' || bytes[k] == b',') {
             return Ok(Some(k + 1));
+        }
+        let may_continue_match_arm = k < end
+            && ((bytes[k] == b'=' && bytes.get(k + 1) == Some(&b'>'))
+                || bytes[k] == b'|'
+                || (bytes[k] == b'.' && bytes.get(skip_rust_ws(bytes, k + 1)) == Some(&b'.'))
+                || bare_keyword_at(bytes, k, b"if"));
+        if may_continue_match_arm && next_depth0_is_fat_arrow(bytes, k, end, statement_start)? {
+            return Err(format!(
+                "unsupported attributed #[cfg(test)] match arm at byte {k}"
+            ));
         }
         Ok(Some(k))
     }
@@ -43344,6 +43454,7 @@ eurostrata\src\daemon.rs",
         bytes: &[u8],
         start: usize,
         end: usize,
+        in_type_decl: bool,
     ) -> Result<Option<usize>, String> {
         if !cfg_test_statement_start(bytes, start)? {
             return Ok(None);
@@ -43405,12 +43516,13 @@ eurostrata\src\daemon.rs",
             }
             return consume_cfg_test_block_tail(bytes, j, end, start, false);
         }
-        let is_declaration = matches!(bytes.get(start), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
+        let is_colon_prefixed = matches!(bytes.get(start), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
             && first_end.is_some_and(|ident_end| {
                 let colon = skip_rust_ws(bytes, ident_end);
                 bytes.get(colon) == Some(&b':')
                     && bytes.get(skip_rust_ws(bytes, colon + 1)) != Some(&b':')
             });
+        let is_type_decl = is_colon_prefixed && in_type_decl;
         let block_led = bytes.get(start) == Some(&b'{');
         let is_assignment = matches!(bytes.get(start), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
             && first_end.is_some_and(|ident_end| {
@@ -43428,20 +43540,102 @@ eurostrata\src\daemon.rs",
                 || first == b"continue"
                 || first == b"move");
         let mut angle_depth = 0usize;
+        let mut can_end_expr = false;
+        let mut saw_ambiguous_comma_expr = false;
         let mut j = start;
         while j < end {
+            j = skip_rust_trivia(bytes, j)?;
+            if j >= end {
+                break;
+            }
             if let Some(lit_end) = rust_literal_end(bytes, j)? {
                 j = lit_end.min(end);
+                if angle_depth == 0 {
+                    can_end_expr = true;
+                }
                 continue;
             }
-            if keyword_at(bytes, j, b"as")
-                && (j == start || !(bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_'))
-            {
-                return Err(format!(
-                    "unsupported attributed #[cfg(test)] cast expression at byte {j}"
-                ));
+            if bytes[j].is_ascii_digit() {
+                j += 1;
+                while j < end
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || bytes[j] == b'_'
+                        || (bytes[j] == b'.'
+                            && bytes.get(j + 1).is_some_and(|b| b.is_ascii_digit())))
+                {
+                    j += 1;
+                }
+                if angle_depth == 0 {
+                    can_end_expr = true;
+                }
+                continue;
+            }
+            if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+                let Some(ident_end) = rust_ident_end(bytes, j) else {
+                    return Err(malformed());
+                };
+                let ident = &bytes[j..ident_end];
+                let is_raw = ident.starts_with(b"r#");
+                if !is_raw && ident == b"as" {
+                    return Err(format!(
+                        "unsupported attributed #[cfg(test)] cast expression at byte {j}"
+                    ));
+                }
+                if angle_depth == 0 {
+                    can_end_expr = is_raw
+                        || !matches!(
+                            ident,
+                            b"return"
+                                | b"break"
+                                | b"continue"
+                                | b"move"
+                                | b"let"
+                                | b"if"
+                                | b"else"
+                                | b"match"
+                                | b"for"
+                                | b"while"
+                                | b"loop"
+                                | b"in"
+                                | b"ref"
+                                | b"mut"
+                                | b"dyn"
+                                | b"const"
+                                | b"unsafe"
+                                | b"async"
+                                | b"try"
+                                | b"gen"
+                                | b"yield"
+                                | b"box"
+                                | b"become"
+                                | b"do"
+                                | b"crate"
+                                | b"super"
+                        );
+                }
+                j = ident_end;
+                continue;
             }
             match bytes[j] {
+                b'=' if bytes.get(j + 1) == Some(&b'>') => {
+                    return Err(format!(
+                        "unsupported attributed #[cfg(test)] match arm at byte {j}"
+                    ));
+                }
+                b'-' if angle_depth == 0 && !is_type_decl && bytes.get(j + 1) == Some(&b'>') => {
+                    saw_ambiguous_comma_expr = true;
+                    can_end_expr = false;
+                    j += 2;
+                    continue;
+                }
+                b'|' if angle_depth == 0 && !is_type_decl => {
+                    if !can_end_expr {
+                        saw_ambiguous_comma_expr = true;
+                    }
+                    can_end_expr = false;
+                    j += 1;
+                    continue;
+                }
                 b'<' => {
                     let turbofish = match previous_non_ws_byte(bytes, j) {
                         Some((colon, b':')) => {
@@ -43449,30 +43643,45 @@ eurostrata\src\daemon.rs",
                         }
                         _ => false,
                     };
-                    if is_declaration || angle_depth > 0 || turbofish {
+                    if is_type_decl || angle_depth > 0 || turbofish {
                         angle_depth += 1;
+                    } else if !can_end_expr {
+                        saw_ambiguous_comma_expr = true;
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = false;
                     }
                     j += 1;
                     continue;
                 }
                 b'>' => {
-                    if angle_depth > 0
-                        && !matches!(
-                            previous_non_ws_byte(bytes, j),
-                            Some((_, b'-')) | Some((_, b'='))
-                        )
-                    {
+                    let prev_arrow_or_fat = matches!(
+                        previous_non_ws_byte(bytes, j),
+                        Some((_, b'-')) | Some((_, b'='))
+                    );
+                    if angle_depth > 0 && !prev_arrow_or_fat {
                         angle_depth -= 1;
+                        if angle_depth == 0 {
+                            can_end_expr = true;
+                        }
+                    } else if angle_depth == 0 {
+                        can_end_expr = false;
                     }
                     j += 1;
                     continue;
                 }
                 b'(' => {
                     j = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
                     continue;
                 }
                 b'[' => {
                     j = matching_delim_end(bytes, j, b'[', b']')?.ok_or_else(unclosed)?;
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
                     continue;
                 }
                 b'{' => {
@@ -43480,6 +43689,16 @@ eurostrata\src\daemon.rs",
                     if block_led && angle_depth == 0 {
                         return consume_cfg_test_block_tail(bytes, j, end, start, false);
                     }
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
+                    continue;
+                }
+                b'?' => {
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
+                    j += 1;
                     continue;
                 }
                 b'}' | b')' | b']' => {
@@ -43498,14 +43717,23 @@ eurostrata\src\daemon.rs",
                     return Ok(Some(j + 1));
                 }
                 b',' if allow_comma && angle_depth == 0 => {
-                    if is_declaration || cfg_test_simple_comma_terminated(bytes, start, j)? {
+                    if saw_ambiguous_comma_expr {
+                        return Err(format!(
+                            "unsupported attributed #[cfg(test)] comma-terminated expression at byte {j}"
+                        ));
+                    }
+                    if is_colon_prefixed || cfg_test_simple_comma_terminated(bytes, start, j)? {
                         return Ok(Some(j + 1));
                     }
                     return Err(format!(
                         "unsupported attributed #[cfg(test)] comma-terminated expression at byte {j}"
                     ));
                 }
-                _ => {}
+                _ => {
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                }
             }
             j += 1;
         }
@@ -43515,6 +43743,7 @@ eurostrata\src\daemon.rs",
     fn parse_cfg_test_item(
         bytes: &[u8],
         attr_end: usize,
+        in_type_decl: bool,
     ) -> Result<Option<(usize, Vec<String>)>, String> {
         let mut j = skip_rust_ws(bytes, attr_end);
         loop {
@@ -43621,9 +43850,10 @@ eurostrata\src\daemon.rs",
             b"false",
         ] {
             if keyword_at(bytes, j, keyword) {
-                let end = find_cfg_test_statement_end(bytes, j, bytes.len())?.ok_or_else(|| {
-                    format!("malformed attributed #[cfg(test)] statement at byte {j}")
-                })?;
+                let end = find_cfg_test_statement_end(bytes, j, bytes.len(), in_type_decl)?
+                    .ok_or_else(|| {
+                        format!("malformed attributed #[cfg(test)] statement at byte {j}")
+                    })?;
                 return Ok(Some((end, Vec::new())));
             }
         }
@@ -43707,9 +43937,10 @@ eurostrata\src\daemon.rs",
             return Ok(Some((end, Vec::new())));
         }
         if cfg_test_statement_start(bytes, j)? {
-            let end = find_cfg_test_statement_end(bytes, j, bytes.len())?.ok_or_else(|| {
-                format!("malformed attributed #[cfg(test)] statement at byte {j}")
-            })?;
+            let end = find_cfg_test_statement_end(bytes, j, bytes.len(), in_type_decl)?
+                .ok_or_else(|| {
+                    format!("malformed attributed #[cfg(test)] statement at byte {j}")
+                })?;
             return Ok(Some((end, Vec::new())));
         }
         Err(format!("unsupported #[cfg(test)] item at byte {j}"))
@@ -43969,6 +44200,7 @@ eurostrata\src\daemon.rs",
         external: &mut Vec<String>,
         strip_opaque_macros: bool,
     ) -> Result<(), String> {
+        let mut delim_stack = vec![CfgDelimFrame::new(CfgDelimKind::Other)];
         let mut i = start;
         while i < end {
             if let Some(lit_end) = rust_literal_end(bytes, i)? {
@@ -44021,8 +44253,12 @@ eurostrata\src\daemon.rs",
                             out.extend_from_slice(&bytes[a_start..a_end]);
                             out.push(b'\n');
                         }
-                        let (item_end, external_modules) = parse_cfg_test_item(bytes, cursor)?
-                            .ok_or_else(|| {
+                        let in_type_decl = matches!(
+                            delim_stack.last().map(|frame| frame.kind),
+                            Some(CfgDelimKind::StructBody | CfgDelimKind::FnParams)
+                        );
+                        let (item_end, external_modules) =
+                            parse_cfg_test_item(bytes, cursor, in_type_decl)?.ok_or_else(|| {
                                 format!(
                                     "malformed #[cfg(test)] item after attributes at byte {chain_start}"
                                 )
@@ -44093,7 +44329,167 @@ eurostrata\src\daemon.rs",
                     continue;
                 }
             }
-            out.push(bytes[i]);
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                if let Some(ident_end) = rust_ident_end(bytes, i) {
+                    let raw_ident = &bytes[i..ident_end];
+                    let is_raw = raw_ident.starts_with(b"r#");
+                    let is_union =
+                        !is_raw && raw_ident == b"union" && is_union_item_header(bytes, ident_end)?;
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if !is_raw {
+                        match raw_ident {
+                            b"struct" => {
+                                if top.header_angle_depth == 0 && !top.in_where {
+                                    top.pending_decl = CfgPendingDecl::StructOrUnion;
+                                    top.in_where = false;
+                                }
+                            }
+                            b"enum" => {
+                                if top.header_angle_depth == 0 && !top.in_where {
+                                    top.pending_decl = CfgPendingDecl::Enum;
+                                    top.in_where = false;
+                                }
+                            }
+                            b"union" if is_union => {
+                                if top.header_angle_depth == 0 && !top.in_where {
+                                    top.pending_decl = CfgPendingDecl::StructOrUnion;
+                                    top.in_where = false;
+                                }
+                            }
+                            b"fn" => {
+                                if top.header_angle_depth == 0 && !top.in_where {
+                                    top.pending_decl = CfgPendingDecl::FnParams;
+                                    top.in_where = false;
+                                }
+                            }
+                            b"where" => {
+                                if top.header_angle_depth == 0
+                                    && top.pending_decl != CfgPendingDecl::None
+                                {
+                                    top.in_where = true;
+                                }
+                            }
+                            _ => {
+                                if top.kind == CfgDelimKind::EnumBody && !top.enum_in_discriminant {
+                                    top.enum_expect_variant_brace = true;
+                                }
+                            }
+                        }
+                    } else if top.kind == CfgDelimKind::EnumBody && !top.enum_in_discriminant {
+                        top.enum_expect_variant_brace = true;
+                    }
+                    out.extend_from_slice(raw_ident);
+                    i = ident_end;
+                    continue;
+                }
+            }
+            let byte = bytes[i];
+            out.push(byte);
+            match byte {
+                b'<' => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.pending_decl != CfgPendingDecl::None {
+                        top.header_angle_depth += 1;
+                    }
+                }
+                b'>' => {
+                    let prev_arrow_or_fat = matches!(
+                        previous_non_ws_byte(bytes, i),
+                        Some((_, b'-')) | Some((_, b'='))
+                    );
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.pending_decl != CfgPendingDecl::None
+                        && top.header_angle_depth > 0
+                        && !prev_arrow_or_fat
+                    {
+                        top.header_angle_depth -= 1;
+                    }
+                }
+                b';' => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    top.pending_decl = CfgPendingDecl::None;
+                    top.in_where = false;
+                    top.header_angle_depth = 0;
+                }
+                b',' => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.kind == CfgDelimKind::EnumBody {
+                        top.enum_expect_variant_brace = false;
+                        top.enum_in_discriminant = false;
+                    }
+                }
+                b'=' => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.kind == CfgDelimKind::EnumBody {
+                        top.enum_expect_variant_brace = false;
+                        top.enum_in_discriminant = true;
+                    }
+                }
+                b'(' => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    let child_kind = if top.header_angle_depth == 0
+                        && top.pending_decl == CfgPendingDecl::FnParams
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        top.in_where = false;
+                        CfgDelimKind::FnParams
+                    } else if top.header_angle_depth == 0
+                        && top.pending_decl == CfgPendingDecl::StructOrUnion
+                        && !top.in_where
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        CfgDelimKind::Other
+                    } else {
+                        CfgDelimKind::Other
+                    };
+                    if top.kind == CfgDelimKind::EnumBody {
+                        top.enum_expect_variant_brace = false;
+                    }
+                    delim_stack.push(CfgDelimFrame::new(child_kind));
+                }
+                b'[' => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    if top.kind == CfgDelimKind::EnumBody {
+                        top.enum_expect_variant_brace = false;
+                    }
+                    delim_stack.push(CfgDelimFrame::new(CfgDelimKind::Other));
+                }
+                b'{' => {
+                    let top = delim_stack.last_mut().expect("root frame");
+                    let child_kind = if top.header_angle_depth == 0
+                        && top.pending_decl == CfgPendingDecl::StructOrUnion
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        top.in_where = false;
+                        CfgDelimKind::StructBody
+                    } else if top.header_angle_depth == 0
+                        && top.pending_decl == CfgPendingDecl::Enum
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        top.in_where = false;
+                        CfgDelimKind::EnumBody
+                    } else if top.kind == CfgDelimKind::EnumBody
+                        && top.enum_expect_variant_brace
+                        && !top.enum_in_discriminant
+                    {
+                        top.enum_expect_variant_brace = false;
+                        CfgDelimKind::StructBody
+                    } else {
+                        if top.header_angle_depth == 0 {
+                            top.pending_decl = CfgPendingDecl::None;
+                            top.in_where = false;
+                        }
+                        CfgDelimKind::Other
+                    };
+                    delim_stack.push(CfgDelimFrame::new(child_kind));
+                }
+                b')' | b']' | b'}' => {
+                    if delim_stack.len() > 1 {
+                        delim_stack.pop();
+                    }
+                }
+                _ => {}
+            }
             i += 1;
         }
         Ok(())
@@ -66142,6 +66538,259 @@ eurostrata\src\daemon.rs",
                     "{label} ({projection}): expected keep preserved, got: {}",
                     scanned[0].1
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn cfg_test_match_arm_boundaries_fail_closed() {
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, snippet) in [
+            (
+                "exact block-bodied match arm repro",
+                "match value { #[cfg(test)] None => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "guarded match arm",
+                "match value { #[cfg(test)] Some(x) if x > 0 => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "leading or-pattern match arm",
+                "match value { #[cfg(test)] | None | Some(_) => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "inline const block pattern arm",
+                "match value { #[cfg(test)] const { 1 } => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "inline const block or-pattern arm",
+                "match value { #[cfg(test)] const { 1 } | const { 2 } => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "inline const block guarded arm",
+                "match value { #[cfg(test)] const { 1 } if flag => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "inline const block range arm",
+                "match value { #[cfg(test)] const { 1 }..=const { 2 } => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "brace macro pattern arm",
+                "match value { #[cfg(test)] pat_mac! {} => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "comma-terminated match arm",
+                "match value { #[cfg(test)] None => 1, _ => { Database::new(path, cfg); } }",
+            ),
+        ] {
+            let source = format!("{valid_wal}\nfn production_extra() {{\n    {snippet}\n}}\n");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let Err(error) = scanned else {
+                    panic!("{label} ({projection}): match arm must fail closed");
+                };
+                assert!(
+                    error.to_ascii_lowercase().contains("cfg(test)"),
+                    "{label} ({projection}): error must name cfg(test): {error}"
+                );
+            }
+        }
+
+        for (label, snippet) in [
+            (
+                "non-test match arm control",
+                "match value { #[cfg(not(test))] None => {} _ => { Database::new(path, cfg); } }",
+            ),
+            (
+                "direct open control",
+                "match value { None => {} _ => { Database::new(path, cfg); } }",
+            ),
+        ] {
+            let source = format!("{valid_wal}\nfn production_extra() {{\n    {snippet}\n}}\n");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            let Err(error) = check_wal_recovery_modules_contract(&modules) else {
+                panic!("{label}: WAL census must reject extra production open");
+            };
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name single-opener invariant: {error}"
+            );
+        }
+
+        let nested_control = format!(
+            "{valid_wal}\nfn production_extra() {{\n    match value {{ None => {{ #[cfg(test)] if true {{}} Database::new(path, cfg); }} _ => {{}} }}\n}}\n"
+        );
+        let nested_modules = vec![("ladybug.rs".to_string(), nested_control)];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let scanned = if negative {
+                production_ladybug_negative_sources(&nested_modules)
+            } else {
+                production_ladybug_sources(&nested_modules)
+            }
+            .unwrap_or_else(|error| panic!("nested block control ({projection}): {error}"));
+            assert_eq!(
+                scanned[0].1.matches("Database::new(").count(),
+                2,
+                "nested block control ({projection}) must preserve production open: {}",
+                scanned[0].1
+            );
+        }
+        let Err(error) = check_wal_recovery_modules_contract(&nested_modules) else {
+            panic!("nested block control must reject extra production open");
+        };
+        assert!(
+            error.contains("every production open"),
+            "nested block control error must name single-opener invariant: {error}"
+        );
+    }
+
+    #[test]
+    fn cfg_test_struct_field_comparisons_preserve_following_fields() {
+        let valid_wal = wal_recovery_source_fixture();
+        for (label, snippet) in [
+            (
+                "exact struct-field comparison repro",
+                "fn production_extra() {\n    let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 };\n}\n",
+            ),
+            (
+                "identifier struct-field comparison",
+                "fn production_extra() {\n    let _ = State { #[cfg(test)] test: a < b, db: Database::new(path, cfg), active: c > d };\n}\n",
+            ),
+            (
+                "true literal control",
+                "fn production_extra() {\n    let _ = State { #[cfg(test)] test: true, db: Database::new(path, cfg), active: 2 > 1 };\n}\n",
+            ),
+            (
+                "turbofish inside struct literal",
+                "fn production_extra() {\n    let _ = State { #[cfg(test)] test: foo::<HashMap<u8, u16>>(), db: Database::new(path, cfg) };\n}\n",
+            ),
+            (
+                "contextual union expression guard",
+                "fn production_extra() {\n    if union { let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }; }\n}\n",
+            ),
+            (
+                "nested struct const array literal",
+                "struct Outer {\n    arr: [u8; { let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }; 1 }],\n}\n",
+            ),
+            (
+                "enum discriminant struct literal",
+                "enum Outer {\n    Disc = { let _ = State { #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }; 1 }\n}\n",
+            ),
+        ] {
+            let source = format!("{valid_wal}\n{snippet}");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                }
+                .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+                let text = &scanned[0].1;
+                assert!(
+                    text.contains("db: Database::new(")
+                        && !text.contains("1 < 2")
+                        && !text.contains("a < b")
+                        && !text.contains("HashMap"),
+                    "{label} ({projection}): expected test field stripped and db preserved, got: {text}"
+                );
+            }
+            let Err(error) = check_wal_recovery_modules_contract(&modules) else {
+                panic!("{label}: WAL census must reject extra production open in db field");
+            };
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name single-opener invariant: {error}"
+            );
+        }
+
+        for (label, snippet) in [
+            (
+                "qualified path in struct field",
+                "fn extra() { let _ = State { #[cfg(test)] test: <HashMap<u8, u16> as Trait>::VALUE, db: Database::new(path, cfg) }; }",
+            ),
+            (
+                "multi-arg closure in struct field",
+                "fn extra() { let _ = State { #[cfg(test)] test: |x, y| x + y, db: Database::new(path, cfg) }; }",
+            ),
+            (
+                "closure return type in struct field",
+                "fn extra() { let _ = State { #[cfg(test)] test: |x| -> HashMap<u8, u16> { x }, db: Database::new(path, cfg) }; }",
+            ),
+            (
+                "bit-shift in struct field",
+                "fn extra() { let _ = State { #[cfg(test)] test: a << 1, db: Database::new(path, cfg), active: b >> 1 }; }",
+            ),
+        ] {
+            let source = format!("{valid_wal}\n{snippet}\n");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let Err(error) = scanned else {
+                    panic!("{label} ({projection}): ambiguous struct field must fail closed");
+                };
+                assert!(
+                    error.to_ascii_lowercase().contains("cfg(test)"),
+                    "{label} ({projection}): error must name cfg(test): {error}"
+                );
+            }
+        }
+
+        for (label, snippet, forbidden) in [
+            (
+                "generic struct with where clause",
+                "struct Holder<F> where F: Fn(u8) -> u8 { #[cfg(test)] field: HashMap<String, usize>, production: HashMap<u8, u16>, }",
+                &["String", "usize"][..],
+            ),
+            (
+                "struct-like enum variant",
+                "enum Holder { Variant { #[cfg(test)] field: HashMap<String, usize>, production: u8 } }",
+                &["HashMap", "String", "usize"][..],
+            ),
+            (
+                "union declaration",
+                "union Holder { #[cfg(test)] field: std::mem::ManuallyDrop<HashMap<String, usize>>, production: u8 }",
+                &["ManuallyDrop", "HashMap", "String", "usize"][..],
+            ),
+            (
+                "fn parameter list",
+                "fn helper(#[cfg(test)] field: HashMap<String, usize>, production: u8) {}",
+                &["HashMap", "String", "usize"][..],
+            ),
+        ] {
+            let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                }
+                .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+                let text = &scanned[0].1;
+                assert!(
+                    text.contains("production"),
+                    "{label} ({projection}): expected production field preserved, got: {text}"
+                );
+                for needle in forbidden {
+                    assert!(
+                        !text.contains(needle),
+                        "{label} ({projection}): leaked test token {needle:?}: {text}"
+                    );
+                }
             }
         }
     }
