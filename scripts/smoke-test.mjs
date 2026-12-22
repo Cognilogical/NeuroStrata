@@ -1240,6 +1240,8 @@ const opencode = {
         log: 'opencode.log'
       }
     )
+    let exited = false
+    c.done.then(() => (exited = true))
     try {
       const found = await poll(() => {
         const url = /listening on (http:\/\/\S+)/.exec(c.tail)?.[1]
@@ -1283,6 +1285,7 @@ const opencode = {
         session.endedHere = true
         await poll(session.sawEnd, 30_000)
       }
+      need(!exited, `its server exited on its own: ${lastLines(c.tail)}`)
     } finally {
       killGroup(c, 'SIGTERM')
       await within(c.done, 10_000, '').catch(() => killGroup(c, 'SIGKILL'))
@@ -1561,7 +1564,7 @@ const firstChecks = {
       s,
       s.model.addedTogether(
         s.at.afterCompact,
-        noteHead(s.compacted.handoffs.at(-1)),
+        s.compacted.handoffs.at(-1).text.trim(),
         p.first
       ),
       'the handoff note did not reach the first request after the compaction'
@@ -1645,7 +1648,7 @@ const nextChecks = {
     judge(s, s.model.work.length > 0, 'the model was never asked')
     judge(
       s,
-      s.model.addedTogether(0, noteHead(latest), p.second),
+      s.model.addedTogether(0, latest.text.trim(), p.second),
       firstAt(s, noteHead(latest)) < 0
         ? late(s, noteHead(latest), 'the latest handoff note')
         : 'the handoff note reached the first request cut short, without its paths'
@@ -1877,11 +1880,35 @@ const newVersion = await versionOf(NEW)
 const oldVersion = await versionOf(OLD)
 // `upgrade` reads what the older release wrote: a newer --old-binary would
 // test a downgrade. Equal versions (a nightly and its release) are allowed.
-const semver = (v) => /(\d+)\.(\d+)\.(\d+)/.exec(v.text)?.slice(1).map(Number)
+const semver = (v) => {
+  const m = /(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(v.text)
+  return m && { core: m.slice(1, 4).map(Number), pre: m[4] }
+}
+/** Below 0 when a is older than b, by SemVer precedence. */
+const compareVersions = (a, b) => {
+  const d = a.core.map((x, i) => x - b.core[i]).find((x) => x !== 0)
+  if (d) return d
+  if (!a.pre || !b.pre) return (a.pre ? -1 : 0) - (b.pre ? -1 : 0)
+  const [x, y] = [a.pre.split('.'), b.pre.split('.')]
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    if (x[i] === undefined) return -1
+    if (y[i] === undefined) return 1
+    const [nx, ny] = [/^\d+$/.test(x[i]), /^\d+$/.test(y[i])]
+    if (nx && ny && +x[i] !== +y[i]) return +x[i] - +y[i]
+    if (nx !== ny) return nx ? -1 : 1
+    if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1
+  }
+  return 0
+}
 const [nv, ov] = [semver(newVersion), semver(oldVersion)]
-if (nv && ov && !options.skip.has('upgrade')) {
-  const diff = ov.map((x, i) => x - nv[i]).find((d) => d !== 0) ?? 0
-  if (diff > 0) {
+if (
+  newVersion.ok &&
+  oldVersion.ok &&
+  nv &&
+  ov &&
+  !options.skip.has('upgrade')
+) {
+  if (compareVersions(ov, nv) > 0) {
     fs.rmSync(root, { recursive: true, force: true })
     refuse(
       `--old-binary (${oldVersion.text}) is newer than --binary (${newVersion.text})`

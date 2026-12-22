@@ -13,27 +13,28 @@ checks only that part.
 
 ## What it checks
 
-| Check                    | What has to happen                                                                                                                  |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `start`                  | The first MCP program finds no daemon, starts one, and answers a tool call, without saying the daemon is not running.               |
-| `<agent> rules`          | A pinned rule is in the session's first request to the model.                                                                       |
-| `<agent> file-memory`    | A fact tied to a file reaches the model when the agent touches that file, and only once.                                            |
-| `<agent> claim`          | A task claimed through the agent is held by the agent's real session, and another session cannot take it.                           |
-| `<agent> compact`        | Compacting the running session writes a handoff note on the task, with the right reason, and the claim stays live.                  |
-| `<agent> after-compact`  | The first request after the compaction carries the handoff note back to the agent.                                                  |
-| `<agent> end`            | Ending the session writes a new latest note, after or in place of the compaction note, and ends the claim.                          |
-| `<agent> session`        | The agent program ran its whole first session and ended without an error.                                                           |
-| `restart`                | `neurostrata-mcp shutdown` stops the daemon, and the next MCP program starts a new one.                                             |
-| `kept`                   | Rules, facts and tasks read back the same after the restart.                                                                        |
-| `<agent> next`           | The agent's next session in the same folder gets the last handoff note, whole, in its first request, and the task has one end note. |
-| `<agent> corrected-rule` | After a pinned rule is corrected, the next session's first request has the new text, and no request has the old one.                |
-| `<agent> next-session`   | The agent program ran its next session and ended without an error.                                                                  |
-| `upgrade`                | The program reads back the rule, fact and task that the older release wrote, unchanged.                                             |
+| Check                    | What has to happen                                                                                                                                    |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `start`                  | The first MCP program finds no daemon, starts one, and answers a tool call, without saying the daemon is not running.                                 |
+| `<agent> rules`          | A pinned rule is in the session's first request that offers the model tools.                                                                          |
+| `<agent> file-memory`    | A fact tied to a file reaches the model when the agent touches that file, and only once.                                                              |
+| `<agent> claim`          | A task claimed through the agent is held by the agent's real session, and another session cannot take it.                                             |
+| `<agent> compact`        | Compacting the running session writes a handoff note on the task, with the right reason, and the claim stays live.                                    |
+| `<agent> after-compact`  | The first request after the compaction carries the handoff note back to the agent.                                                                    |
+| `<agent> end`            | Ending the session writes a new latest note, after or in place of the compaction note, and ends the claim.                                            |
+| `<agent> session`        | The agent program ran its whole first session and ended without an error.                                                                             |
+| `restart`                | `neurostrata-mcp shutdown` stops the daemon, and the next MCP program starts a new one.                                                               |
+| `kept`                   | Rules, facts and tasks read back the same after the restart.                                                                                          |
+| `<agent> next`           | The agent's next session in the same folder gets the last handoff note, whole, in its first request that offers tools, and the task has one end note. |
+| `<agent> corrected-rule` | After a pinned rule is corrected, the next session's first request that offers tools has the new text, and no request has the old one.                |
+| `<agent> next-session`   | The agent program ran its next session and ended without an error.                                                                                    |
+| `upgrade`                | The program reads back the rule, fact and task that the older release wrote, unchanged.                                                               |
 
 `<agent>` is `claude`, `codex` or `opencode`. Every check looks for random
-words the script made up, or for the exact header of a note the script read
-from the store, never for NeuroStrata's wording. The one exception is `start`,
-which fails on a message saying the daemon is not running. A check that needs
+words the script made up, or for the whole text of a note the script read
+from the store, never for NeuroStrata's wording. Two exceptions: `start`
+fails on a message saying the daemon is not running, and `claim` reads the
+refusal's code, or its wording in programs older than the codes. A check that needs
 another one which failed prints `FAIL ... not run`, so it never counts as
 passed.
 
@@ -98,7 +99,7 @@ run that covers a slow first start.
 | Flag                 | Meaning                                                                                                                                                                                                                                                                                         |
 | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--binary PATH`      | The program to test. Required.                                                                                                                                                                                                                                                                  |
-| `--old-binary PATH`  | An older release, which writes the store for `upgrade`. Required, and must not be the same file.                                                                                                                                                                                                |
+| `--old-binary PATH`  | An older release, which writes the store for `upgrade`. Required, must not be the same file, and must not report a higher version than `--binary` unless `upgrade` is skipped.                                                                                                                  |
 | `--model-cache DIR`  | A folder only this test uses, for the search model. Without it, the model is downloaded each run.                                                                                                                                                                                               |
 | `--skip NAME[,NAME]` | Leaves out `claude`, `codex`, `opencode`, `handoff` (claims, compaction, notes, `next`, and Codex's file memory, which needs a claim; the first session then only reads, plus touches the file in Claude Code and OpenCode, and the next session still runs for `corrected-rule`) or `upgrade`. |
 | `--keep`             | Keeps the whole temporary folder, after a pass too.                                                                                                                                                                                                                                             |
