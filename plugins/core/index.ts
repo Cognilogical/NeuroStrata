@@ -6896,7 +6896,10 @@ function wsIsOwnPart(value: unknown): boolean {
   return wsRecord(wsRecord(value)?.metadata)?.[WS_OWN_PART_KEY] === true
 }
 function wsIsOwnMessage(value: unknown): boolean {
-  return wsRecord(value)?.id === WS_OWN_MESSAGE_ID
+  return (
+    wsRecord(value)?.id === WS_OWN_MESSAGE_ID &&
+    wsMessageText(value).startsWith(WORKING_SET_FRAME_OPEN)
+  )
 }
 
 /** Append the immutable-prefix system part, or replace the one added before. */
@@ -6906,17 +6909,51 @@ export function upsertWorkingSetSystemPrefix(
   marker: string = WORKING_SET_TIER0_OPEN
 ): boolean {
   if (!Array.isArray(system)) return false
-  const index = system.findIndex(
-    (value) => wsIsOwnPart(value) && wsPartText(value).startsWith(marker)
+  const isOwnTagged = (value: unknown) =>
+    wsIsOwnPart(value) && wsPartText(value).startsWith(marker)
+  const isLegacyOwn = (value: unknown) => {
+    if (wsIsOwnPart(value)) return false
+    const t = wsPartText(value)
+    if (!t.startsWith(marker)) return false
+    // Sweep only exact legacy plugin-owned tier0 blocks (open+close, no host tail).
+    if (marker === WORKING_SET_TIER0_OPEN) {
+      const trimmed = t.trimEnd()
+      return (
+        trimmed.endsWith(WORKING_SET_TIER0_CLOSE) &&
+        t.indexOf(WORKING_SET_TIER0_CLOSE) ===
+          t.lastIndexOf(WORKING_SET_TIER0_CLOSE)
+      )
+    }
+    return false
+  }
+  const taggedIndex = system.findIndex(isOwnTagged)
+  const legacyIndexes: number[] = []
+  for (let i = 0; i < system.length; i++) {
+    if (i !== taggedIndex && isLegacyOwn(system[i])) legacyIndexes.push(i)
+  }
+  if (
+    taggedIndex !== -1 &&
+    wsPartText(system[taggedIndex]) === tier0Text &&
+    legacyIndexes.length === 0
   )
-  if (index !== -1 && wsPartText(system[index]) === tier0Text) return false
+    return false
   const part = {
     type: 'text',
     text: tier0Text,
     metadata: { [WS_OWN_PART_KEY]: true }
   }
-  if (index !== -1) system[index] = part
-  else system.push(part)
+  if (taggedIndex !== -1) {
+    system[taggedIndex] = part
+  } else if (legacyIndexes.length > 0) {
+    const firstLegacy = legacyIndexes.shift() as number
+    system[firstLegacy] = part
+  } else {
+    system.push(part)
+    return true
+  }
+  for (let j = legacyIndexes.length - 1; j >= 0; j--) {
+    system.splice(legacyIndexes[j] as number, 1)
+  }
   return true
 }
 
@@ -6926,17 +6963,18 @@ export function upsertWorkingSetMessageTailDelta(
   deltaText: string
 ): boolean {
   if (!Array.isArray(messages)) return false
-  const index = messages.findIndex(wsIsOwnMessage)
+  const taggedIndex = messages.findIndex(wsIsOwnMessage)
   if (
-    index !== -1 &&
-    index === messages.length - 1 &&
-    wsMessageText(messages[index]) === deltaText
+    taggedIndex !== -1 &&
+    taggedIndex === messages.length - 1 &&
+    wsMessageText(messages[taggedIndex]) === deltaText
   )
     return false
   const message = Object.assign(wsUserMessage(messages, deltaText), {
     id: WS_OWN_MESSAGE_ID
   })
-  if (index !== -1) messages.splice(index, 1)
+  // Replace only the tagged own frame; untagged frame-shaped text could be user input.
+  if (taggedIndex !== -1) messages.splice(taggedIndex, 1)
   messages.push(message)
   return true
 }
