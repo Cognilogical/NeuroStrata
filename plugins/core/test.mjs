@@ -19542,10 +19542,11 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         token: null,
         timeoutMs: 5000
       })
-      // The daemon takes the first, then fails.
-      const original = client.postSessionEvent.bind(client)
+      // The daemon takes the first, then fails. The flush sends queued
+      // reports through the raw postSessionReport.
+      const original = client.postSessionReport.bind(client)
       let calls = 0
-      client.postSessionEvent = async (b) =>
+      client.postSessionReport = async (b) =>
         ++calls === 1 ? original(b) : { ok: false, status: 503 }
       assert.equal(await client.flushSessionEvents(root), false)
       assert.deepEqual(
