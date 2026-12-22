@@ -267,6 +267,44 @@ def git_show_bytes(commit: str, path: str) -> bytes:
     return result.stdout
 
 
+def git_is_shallow_repository() -> bool:
+    result = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "--is-shallow-repository"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            "git rev-parse --is-shallow-repository failed: "
+            f"{result.stderr.strip()}"
+        )
+    return result.stdout.strip() == "true"
+
+
+def git_has_commit(commit: str) -> bool:
+    result = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "cat-file", "-e", f"{commit}^{{commit}}"],
+        capture_output=True,
+        timeout=20,
+    )
+    return result.returncode == 0
+
+
+def skip_if_shallow_clone_missing_commit(
+    test: unittest.TestCase, commit: str, purpose: str
+) -> None:
+    if (
+        re.fullmatch(r"[0-9a-f]{40}", commit)
+        and git_is_shallow_repository()
+        and not git_has_commit(commit)
+    ):
+        test.skipTest(
+            f"shallow clone lacks commit {commit} needed to {purpose}; "
+            "run 'git fetch --unshallow' and re-run this suite"
+        )
+
+
 def simple_attribute_lines(tokens, expected: tuple[str, ...]) -> list[int]:
     width = len(expected)
     return [
@@ -6002,6 +6040,11 @@ pub(crate) type Alias<T> = Vec<T>;
         self.assertIn("error:", result.stderr)
 
     def test_verify_clean_base_with_m0_guard_delta_passes_at_current_tree(self) -> None:
+        skip_if_shallow_clone_missing_commit(
+            self,
+            BASELINE_COMMIT,
+            "compare the current tree against the clean M0 baseline",
+        )
         delta_path = M0_GUARD_DELTA_ARTIFACT
         self.assertTrue(delta_path.is_file(), f"missing M0 guard delta: {delta_path}")
         delta = load_strict_json(delta_path)
@@ -6529,6 +6572,9 @@ pub(crate) type Alias<T> = Vec<T>;
         delta = load_strict_json(M0_GUARD_DELTA_ARTIFACT)
         pin = delta["upstream"]["commit"]
         self.assertNotEqual(pin, "0" * 40)
+        skip_if_shallow_clone_missing_commit(
+            self, pin, "verify the approved-delta upstream commit pin"
+        )
         result = subprocess.run(
             ["git", "cat-file", "-t", pin],
             cwd=REPO_ROOT,
@@ -7264,6 +7310,11 @@ class LayoutGuardTests(unittest.TestCase):
     def test_layout_defaults_report_only_and_clean_baseline_tree_metrics(
         self,
     ) -> None:
+        skip_if_shallow_clone_missing_commit(
+            self,
+            BASELINE_COMMIT,
+            "measure the clean baseline tree",
+        )
         baseline_root = self.root / "clean-base"
         baseline_source = baseline_root / "src/store/ladybug.rs"
         baseline_source.parent.mkdir(parents=True, exist_ok=True)
@@ -7890,6 +7941,11 @@ class EvalContractArtifactTests(unittest.TestCase):
             "provenance",
             contract["baseline_policy"]["first_production_slice"].lower(),
         )
+        skip_if_shallow_clone_missing_commit(
+            self,
+            contract["baseline_commit"],
+            "compare the eval contract against baseline registry metadata",
+        )
 
         eval_registry = json.loads(
             git_show_bytes(contract["baseline_commit"], "eval/registry.json")
@@ -7984,6 +8040,11 @@ class BaselineArtifactTests(unittest.TestCase):
             baseline["authoritative_test_manifests"],
             EXPECTED_AUTHORITATIVE_TEST_MANIFEST,
         )
+        skip_if_shallow_clone_missing_commit(
+            self,
+            baseline["commit"],
+            "validate the baseline artifact against the clean tree",
+        )
 
         source_bytes = git_show_bytes(baseline["commit"], baseline["source_file"])
         source_text = source_bytes.decode("utf-8")
@@ -8057,28 +8118,36 @@ class BaselineArtifactTests(unittest.TestCase):
         self.assertEqual(baseline["commit_history"], expected_commit_history)
         self.assertEqual(baseline["commit"], expected_commit_history["commit"])
         self.assertEqual(baseline["source_file"], expected_commit_history["path"])
-        commits_result = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(REPO_ROOT),
-                "rev-list",
-                "--count",
-                f"--since={expected_commit_history['since']}",
-                f"--until={expected_commit_history['until']}",
-                expected_commit_history["commit"],
-                "--",
-                expected_commit_history["path"],
-            ],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        self.assertEqual(commits_result.returncode, 0, commits_result.stderr)
-        self.assertEqual(
-            int(commits_result.stdout.strip()),
-            expected_commit_history["count"],
-        )
+        if git_is_shallow_repository():
+            with self.subTest("commit_history_count_in_shallow_clone"):
+                self.skipTest(
+                    "repository is a shallow clone, so the pinned "
+                    f"commit-history count ({expected_commit_history['count']}) "
+                    "cannot be recomputed; run 'git fetch --unshallow' to check it"
+                )
+        else:
+            commits_result = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(REPO_ROOT),
+                    "rev-list",
+                    "--count",
+                    f"--since={expected_commit_history['since']}",
+                    f"--until={expected_commit_history['until']}",
+                    expected_commit_history["commit"],
+                    "--",
+                    expected_commit_history["path"],
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(commits_result.returncode, 0, commits_result.stderr)
+            self.assertEqual(
+                int(commits_result.stdout.strip()),
+                expected_commit_history["count"],
+            )
 
         eval_registry_raw = git_show_bytes(
             baseline["commit"], "eval/registry.json"
@@ -8369,6 +8438,20 @@ class BaselineArtifactTests(unittest.TestCase):
         for command in expected_commands:
             self.assertNotIn(str(REPO_ROOT), command)
             self.assertFalse(command.startswith("/"))
+
+    def test_ci_workflow_runs_store_split_verifier_and_m0_gate(self) -> None:
+        workflow = (
+            REPO_ROOT / ".github/workflows/ci.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("bash scripts/test-verify-store-split.sh", workflow)
+        self.assertIn("python3 scripts/verify-store-split.py inventory", workflow)
+        self.assertIn("python3 scripts/verify-store-split.py verify", workflow)
+        self.assertIn(
+            "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json",
+            workflow,
+        )
+        self.assertIn(BASELINE_COMMIT, workflow)
+        self.assertIn("fetch-depth: 0", workflow)
 
     def test_source_guard_validation_rejects_comment_only_reference(self) -> None:
         comment_only = (
