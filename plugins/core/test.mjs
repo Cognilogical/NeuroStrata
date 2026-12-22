@@ -2557,9 +2557,10 @@ describe('file touch through context_plan', () => {
         0,
         'the daemon suppresses what it already sent'
       )
-      // A clear from another process: this process never saw it.
+      // A clear from another process, which then got the memory again in
+      // the new epoch: this process never saw either. The delivered set
+      // still holds the key, so only the epoch mismatch can resend it.
       ledger.get('s1').epoch = 2
-      ledger.get('s1').delivered.clear()
       const stale = await touch()
       assert.equal(
         first.counters.contextPlanArgs[2].known_epoch,
