@@ -1,11 +1,15 @@
-diff --git a/src/task/session_events.rs b/src/task/session_events.rs
 --- a/src/task/session_events.rs
 +++ b/src/task/session_events.rs
-@@ -1255,7 +1255,7 @@
-         Err(e) => return w.did.failed.push(e),
+@@ -1384,12 +1384,7 @@
      };
      let at = utc(w.now);
--    let target = worked_on(&rows, session, &at);
+     let root_str = w.root.to_string_lossy();
+-    let target = if end {
+-        recovered_target(&rows, session, handoff, &root_str, &at)
+-            .or_else(|| worked_on(&rows, session, &at))
+-    } else {
+-        worked_on(&rows, session, &at)
+-    };
 +    let target: Option<String> = None; // mutation: drop active-task selection
      let saw_event = handoff
          .event_id

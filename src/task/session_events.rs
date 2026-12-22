@@ -980,6 +980,47 @@ fn replaces_handoff(task: &Value, now: i64) -> bool {
     !newer
 }
 
+/// The latest claim or non-automatic note `session` made on `task` at or
+/// before `event_at`.
+fn last_activity(
+    task: &Value,
+    c: &claim::Claim,
+    session: &str,
+    event_at: Option<i64>,
+) -> Option<i64> {
+    let is_later = |t: i64| event_at.is_some_and(|event| t > event);
+    let noted = task
+        .get("history")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|h| {
+            h.get("session").and_then(Value::as_str) == Some(session)
+                && h.get("note")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| !super::is_automatic_note(h, n))
+        })
+        .filter_map(|h| h.get("at").and_then(Value::as_str).and_then(stamp_epoch))
+        .filter(|noted_at| !is_later(*noted_at))
+        .max();
+    let claimed = [&c.claimed_at, &c.last_claimed_at]
+        .into_iter()
+        .flatten()
+        .chain(&c.earlier_claims)
+        .filter_map(|t| stamp_epoch(t))
+        .filter(|claimed_at| !is_later(*claimed_at))
+        .max();
+    let fallback = if claimed.is_none() && c.legacy {
+        ["updated_at", "created_at"]
+            .iter()
+            .find_map(|k| task.get(*k).and_then(Value::as_str).and_then(stamp_epoch))
+            .filter(|t| !is_later(*t))
+    } else {
+        None
+    };
+    noted.max(claimed).or(fallback)
+}
+
 /// The task `session` was working on at its event stamped `at`: the one it
 /// last claimed or wrote a non-automatic note on. Its own claims come before
 /// its subagents', whose work its last message is not about. A report can
@@ -987,38 +1028,6 @@ fn replaces_handoff(task: &Value, now: i64) -> bool {
 fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
     let event_at = stamp_epoch(at);
     let is_later = |t: i64| event_at.is_some_and(|event| t > event);
-    let last_act = |task: &Value, c: &claim::Claim| {
-        let noted = task
-            .get("history")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|h| {
-                h.get("session").and_then(Value::as_str) == Some(session)
-                    && h.get("note")
-                        .and_then(Value::as_str)
-                        .is_some_and(|n| !super::is_automatic_note(h, n))
-            })
-            .filter_map(|h| h.get("at").and_then(Value::as_str).and_then(stamp_epoch))
-            .filter(|noted_at| !is_later(*noted_at))
-            .max();
-        let claimed = [&c.claimed_at, &c.last_claimed_at]
-            .into_iter()
-            .flatten()
-            .chain(&c.earlier_claims)
-            .filter_map(|t| stamp_epoch(t))
-            .filter(|claimed_at| !is_later(*claimed_at))
-            .max();
-        let fallback = if claimed.is_none() && c.legacy {
-            ["updated_at", "created_at"]
-                .iter()
-                .find_map(|k| task.get(*k).and_then(Value::as_str).and_then(stamp_epoch))
-                .filter(|t| !is_later(*t))
-        } else {
-            None
-        };
-        noted.max(claimed).or(fallback)
-    };
     let mut best: Option<(bool, i64, &str)> = None;
     for row in rows {
         let Some(task) = row.payload.metadata.get("task") else {
@@ -1035,7 +1044,7 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
         }) else {
             continue;
         };
-        let act = last_act(task, &c).unwrap_or(i64::MIN);
+        let act = last_activity(task, &c, session, event_at).unwrap_or(i64::MIN);
         let candidate = (c.holder.agent_id.is_none(), act, row.id.as_str());
         let better = match best {
             None => true,
@@ -1049,6 +1058,124 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
         }
     }
     best.map(|(_, _, id)| id.to_string())
+}
+
+/// The handoff note a report writes on `task`: the reporting folder's paths
+/// only belong on claims recorded here (or with no folder recorded).
+fn target_handoff_note(
+    task: &Task,
+    handoff: &Handoff<'_>,
+    root_str: &str,
+    at: &str,
+) -> (String, Vec<&'static str>) {
+    let value = task_value(task);
+    let (_, recorded) = claim::scope_of(Some(&value));
+    let foreign = recorded
+        .filter(|folder| !folder.is_empty())
+        .is_some_and(|folder| !crate::paths::same_location(&folder, root_str));
+    let note_handoff = Handoff {
+        reason: handoff.reason,
+        excerpt: handoff.excerpt,
+        paths: if foreign { &[] } else { handoff.paths },
+        event_id: handoff.event_id,
+    };
+    let kept_message = if handoff.excerpt.is_none() {
+        last_message(&value)
+    } else {
+        None
+    };
+    let kept_ref = kept_message
+        .as_ref()
+        .map(|(at, text)| (at.as_str(), text.as_str()));
+    let mut redactions = Vec::new();
+    let note = redact_into(
+        &note_handoff.note(task.status().as_str(), at, kept_ref),
+        &mut redactions,
+    );
+    (note, redactions)
+}
+
+/// The task an interrupted end report already wrote its handoff on: the
+/// session's claim there was ended by its session end at or after the
+/// latest activity on its remaining live claims, and its history carries
+/// this report's note (timed report, or the untimed note text). Without
+/// recovering it, a retry after a partial write picks another live claim
+/// and writes the same handoff there.
+fn recovered_target(
+    rows: &[SearchResult],
+    session: &str,
+    handoff: &Handoff<'_>,
+    root_str: &str,
+    at: &str,
+) -> Option<String> {
+    let event_at = stamp_epoch(at);
+    let mut live_max: Option<i64> = None;
+    for row in rows {
+        let Some(task) = row.payload.metadata.get("task") else {
+            continue;
+        };
+        let Some(c) =
+            claim::read_claim(task).filter(|c| c.holder.session_id == session && c.ended.is_none())
+        else {
+            continue;
+        };
+        let act = last_activity(task, &c, session, event_at).unwrap_or(i64::MIN);
+        live_max = Some(live_max.map_or(act, |max| max.max(act)));
+    }
+    let live_max = live_max?;
+    let mut best: Option<(i64, &str)> = None;
+    for row in rows {
+        let Some(task) = row.payload.metadata.get("task") else {
+            continue;
+        };
+        let Some(c) = claim::read_claim(task).filter(|c| c.holder.session_id == session) else {
+            continue;
+        };
+        let Some(ended) = c
+            .ended
+            .as_ref()
+            .filter(|e| e.reason == EndReason::SessionEnded)
+        else {
+            continue;
+        };
+        let Some(ended_at) = stamp_epoch(&ended.at) else {
+            continue;
+        };
+        if ended_at < live_max {
+            continue;
+        }
+        let (expected, _) = target_handoff_note(&row_task(row), handoff, root_str, at);
+        let Some(expected_parts) = untimed_handoff(&expected) else {
+            continue;
+        };
+        let matches = task
+            .get("history")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|entry| {
+                entry.get("session").and_then(Value::as_str) == Some(session)
+                    && entry
+                        .get("note")
+                        .and_then(Value::as_str)
+                        .and_then(untimed_handoff)
+                        == Some(expected_parts)
+            });
+        if !matches {
+            continue;
+        }
+        let candidate = (ended_at, row.id.as_str());
+        let better = match best {
+            None => true,
+            Some((best_at, best_id)) => {
+                ended_at > best_at || (ended_at == best_at && row.id.as_str() < best_id)
+            }
+        };
+        if better {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, id)| id.to_string())
 }
 
 /// Replaces the task's latest automatic handoff entry in its history in place
@@ -1256,11 +1383,16 @@ async fn note_session_tasks(
         Err(e) => return w.did.failed.push(e),
     };
     let at = utc(w.now);
-    let target = worked_on(&rows, session, &at);
+    let root_str = w.root.to_string_lossy();
+    let target = if end {
+        recovered_target(&rows, session, handoff, &root_str, &at)
+            .or_else(|| worked_on(&rows, session, &at))
+    } else {
+        worked_on(&rows, session, &at)
+    };
     let saw_event = handoff
         .event_id
         .is_some_and(|event_id| session_saw_event(&rows, session, event_id));
-    let root_str = w.root.to_string_lossy();
     let mut rows = rows;
     // The handoff target first: a harness that exits can drop the request
     // after the first write, and a replay lands the remaining ends.
@@ -1298,31 +1430,12 @@ async fn note_session_tasks(
         let mut repeat = false;
         if is_target {
             // The reporting folder's paths only belong on claims recorded here
-            // (or with no folder recorded); see the fn doc (P3-3/P3-11).
-            let (_, recorded) = claim::scope_of(Some(&value));
-            let foreign = recorded
-                .filter(|folder| !folder.is_empty())
-                .is_some_and(|folder| !crate::paths::same_location(&folder, &root_str));
-            let note_handoff = Handoff {
-                reason: handoff.reason,
-                excerpt: handoff.excerpt,
-                paths: if foreign { &[] } else { handoff.paths },
-                event_id: handoff.event_id,
-            };
-            // A report without a message keeps the last one known, with its
+            // (or with no folder recorded); see the fn doc (P3-3/P3-11). A
+            // report without a message keeps the last one known, with its
             // own date, instead of dropping it.
-            let kept_message = if handoff.excerpt.is_none() {
-                last_message(&value)
-            } else {
-                None
-            };
-            let kept_ref = kept_message
-                .as_ref()
-                .map(|(at, text)| (at.as_str(), text.as_str()));
-            note = redact_into(
-                &note_handoff.note(task.status().as_str(), &at, kept_ref),
-                &mut redactions,
-            );
+            let (target_note, mut found) = target_handoff_note(&task, handoff, &root_str, &at);
+            note = target_note;
+            redactions.append(&mut found);
             // A report sent again finds its own note anywhere in the history:
             // it adds nothing (P3-2). A timed report at another event time is
             // a new report with the same text, not a replay.
@@ -5235,6 +5348,71 @@ mod tests {
             handoff_count(&task_of(&f.store, "t-1").await),
             1,
             "the landed task is not noted again"
+        );
+    }
+
+    /// P2 review: a partial end retry keeps the handoff on the original
+    /// target instead of writing it on another live claim.
+    #[tokio::test]
+    async fn a_partial_end_retry_keeps_the_handoff_on_the_original_target() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+        });
+        let store: Arc<dyn VectorStore> = flaky.clone();
+        let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
+        let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
+        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert_eq!(
+            handoff_count(&task_of(&f.store, "t-1").await),
+            1,
+            "the target landed"
+        );
+
+        *flaky.fail_write_id.lock().unwrap() = None;
+        let reply = handle_session_event_at(end, store, "admin", NOW + 6).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert!(
+            claim_of(&f.store, "t-2").await.ended.is_some(),
+            "the retry ends the remaining claim"
+        );
+        assert_eq!(
+            handoff_count(&task_of(&f.store, "t-1").await),
+            1,
+            "the original target keeps the one handoff"
+        );
+        assert_eq!(
+            handoff_count(&task_of(&f.store, "t-2").await),
+            0,
+            "the retry does not write the handoff on another claim"
+        );
+    }
+
+    /// P2 review: an older ended task's handoff note does not capture the
+    /// target of a later report when the session has a live claim.
+    #[tokio::test]
+    async fn an_older_ended_task_does_not_capture_a_new_end_target() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let first = send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+        assert_eq!(first["ok"], json!(true), "{first}");
+        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW + 10).await;
+        let second = send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 11).await;
+        assert_eq!(second["ok"], json!(true), "{second}");
+        assert_eq!(
+            handoff_count(&task_of(&f.store, "t-2").await),
+            1,
+            "the live claim gets the new handoff"
+        );
+        assert_eq!(
+            handoff_count(&task_of(&f.store, "t-1").await),
+            1,
+            "the older ended task keeps only its own handoff"
         );
     }
 
