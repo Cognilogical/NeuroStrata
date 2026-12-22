@@ -621,6 +621,10 @@ def _is_semantic_inner_attr(inner_tokens: list[Token]) -> bool:
     return _normalized_ident_text(tok.text) not in _NON_SEMANTIC_INNER_ATTRS
 
 
+# Only stable Scope::BuiltinAttrs non-macro attributes (where rustc enforces
+# AmbiguityKind::BuiltinAttr against shadowing) are allowlisted here. Prelude
+# macros, tool-prelude attributes, removed/unstable attributes, and raw-ident
+# attributes fail closed as macro_boundary = True.
 _BUILTIN_NON_MACRO_ATTRS = frozenset(
     {
         "allow",
@@ -653,22 +657,12 @@ _BUILTIN_NON_MACRO_ATTRS = frozenset(
         "windows_subsystem",
         "no_std",
         "no_main",
-        "feature",
         "crate_name",
         "crate_type",
         "panic_handler",
-        "lang",
-        "fundamental",
-        "may_dangle",
-        "marker",
         "collapse_debuginfo",
-        "coverage",
-        "optimize",
-        "sanitize",
-        "no_builtins",
         "instruction_set",
         "naked",
-        "unwind",
         "debugger_visualizer",
     }
 )

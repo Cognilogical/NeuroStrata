@@ -4806,6 +4806,9 @@ fn b() {}
             ("raw-unsafe-no-mangle", "#[r#unsafe(no_mangle)]\nfn first() {}", "#[r#unsafe(no_mangle)]\nfn second() {}", "fn:store::ladybug::first"),
             ("allow-bang", "#[allow(emit!())]\nfn first() {}", "#[allow(emit!())]\nfn second() {}", "fn:store::ladybug::first"),
             ("doc-bang", "#[doc = emit!()]\nfn first() {}", "#[doc = emit!()]\nfn second() {}", "fn:store::ladybug::first"),
+            ("removed-unwind-bare", "#[unwind]\nfn first() {}", "#[unwind]\nfn second() {}", "fn:store::ladybug::first"),
+            ("removed-unwind-arg", "#[unwind(allowed)]\nfn first() {}", "#[unwind(allowed)]\nfn second() {}", "fn:store::ladybug::first"),
+            ("unstable-sanitize", "#[sanitize(address)]\nfn first() {}", "#[sanitize(address)]\nfn second() {}", "fn:store::ladybug::first"),
         ]
         for label, first_decl, second_decl, first_key in cases:
             with self.subTest(case=label):
@@ -4834,6 +4837,38 @@ fn b() {}
                     result.stdout + result.stderr,
                     label,
                 )
+
+        # Imported proc-macro attribute named unwind (removed from rustc in 1.56).
+        unwind_root = self.root / "mb-use-emit-unwind"
+        write(
+            unwind_root,
+            "src/store/ladybug.rs",
+            "use emit::unwind;\n"
+            "#[unwind]\n"
+            "fn first() {}\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "#[unwind]\n"
+            "fn second() {}\n",
+        )
+        unwind_base = self.root / "mb-use-emit-unwind.json"
+        self.assertEqual(inventory(unwind_root, unwind_base).returncode, 0)
+        unwind_doc = json.loads(unwind_base.read_text(encoding="utf-8"))
+        unwind_by_key = {item["key"]: item for item in unwind_doc["items"]}
+        self.assertTrue(unwind_by_key["fn:store::ladybug::first"]["macro_boundary"])
+        self.assertTrue(unwind_by_key["fn:store::ladybug::second"]["macro_boundary"])
+        write(
+            unwind_root,
+            "src/store/ladybug.rs",
+            "use emit::unwind;\n"
+            "#[unwind]\n"
+            "fn second() {}\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "#[unwind]\n"
+            "fn first() {}\n",
+        )
+        result = verify(unwind_base, unwind_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
 
         # #[macro_use] mod swapped across answer() fails macro-sensitive order;
         # #[macro_use] extern crate fails closed at inventory.
