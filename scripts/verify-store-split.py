@@ -2382,8 +2382,23 @@ def _is_same_or_descendant_module(candidate: str, ancestor: str) -> bool:
     return candidate == ancestor or candidate.startswith(ancestor + "::")
 
 
+_RUST_2021_STRICT_KEYWORDS = frozenset(
+    {
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn",
+        "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in",
+        "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+        "Self", "self", "static", "struct", "super", "trait", "true", "type",
+        "unsafe", "use", "where", "while",
+    }
+)
+_RUST_2021_RESERVED_KEYWORDS = frozenset(
+    {
+        "abstract", "become", "box", "do", "final", "macro", "override",
+        "priv", "try", "typeof", "unsized", "virtual", "yield",
+    }
+)
+_RUST_2021_KEYWORDS = _RUST_2021_STRICT_KEYWORDS | _RUST_2021_RESERVED_KEYWORDS
 _INVALID_RAW_IDENTS = frozenset({"r#_", "r#crate", "r#self", "r#super", "r#Self"})
-_INVALID_USE_ALIASES = frozenset({"crate", "self", "super", "Self"})
 
 
 def _validate_use_segment(
@@ -2394,15 +2409,23 @@ def _validate_use_segment(
     if seg == "crate":
         return not leading and not prior_segs
     if seg == "super":
-        return not leading and all(s == "super" for s in prior_segs)
+        if leading:
+            return False
+        if not prior_segs or all(s == "super" for s in prior_segs):
+            return True
+        return prior_segs[0] == "self" and all(s == "super" for s in prior_segs[1:])
     if seg == "self":
         if not prior_segs:
             return not leading
         return not is_followed_by_colons
+    if seg in _RUST_2021_KEYWORDS:
+        return False
     return True
 
 
-def _parse_vis_path(vis_path: list[Token]) -> tuple[bool, bool] | None:
+def _parse_vis_path(
+    vis_path: list[Token],
+) -> tuple[bool, bool, tuple[str, tuple[str, ...]] | None] | None:
     if not vis_path:
         return None
     k = 0
@@ -2418,8 +2441,6 @@ def _parse_vis_path(vis_path: list[Token]) -> tuple[bool, bool] | None:
         if tok.kind != "ident":
             return None
         seg = tok.text
-        if seg == "Self":
-            return None
         followed = k + 1 < len(vis_path)
         if followed and vis_path[k + 1].text != "::":
             return None
@@ -2436,11 +2457,47 @@ def _parse_vis_path(vis_path: list[Token]) -> tuple[bool, bool] | None:
         k += 1
         if k >= len(vis_path):
             return None
-    if leading or segs[0] == "crate":
-        return False, False
+    if leading:
+        return False, False, ("leading", tuple(segs))
+    if segs == ["crate"]:
+        return False, False, None
+    if segs[0] == "crate":
+        return False, False, ("crate", tuple(segs[1:]))
     if segs[0] == "super":
-        return True, False
-    return False, True
+        return True, False, ("super", tuple(segs))
+    if segs[0] == "self" and len(segs) >= 2 and segs[1] == "super":
+        return True, False, ("super", tuple(segs[1:]))
+    return False, True, ("self", tuple(segs))
+
+
+def _resolve_vis_target(
+    vis_path: tuple[str, tuple[str, ...]] | None, module: str
+) -> str | None:
+    if vis_path is None:
+        return ""
+    kind, segs = vis_path
+    if kind in ("invalid", "leading", "self"):
+        return None
+    if kind == "crate":
+        target = "::".join(_normalized_ident_text(s) for s in segs)
+        if not target or not _is_same_or_descendant_module(module, target):
+            return None
+        return target
+    if kind == "super":
+        up = 0
+        while up < len(segs) and segs[up] == "super":
+            up += 1
+        cur = module
+        for _ in range(up):
+            cur = _parent_module(cur)
+            if not cur:
+                return None
+        tail = [_normalized_ident_text(s) for s in segs[up:]]
+        target = f"{cur}::{'::'.join(tail)}" if tail else cur
+        if not _is_same_or_descendant_module(module, target):
+            return None
+        return target
+    return None
 
 
 def _fail_closed_use_metadata(is_pub: bool = False) -> dict:
@@ -2449,6 +2506,7 @@ def _fail_closed_use_metadata(is_pub: bool = False) -> dict:
         "is_pub": is_pub,
         "vis_uses_super": True,
         "vis_uses_self": True,
+        "vis_path": ("invalid", ()),
         "is_glob": True,
         "has_underscore_alias": True,
         "uses_super": True,
@@ -2482,6 +2540,7 @@ def _parse_use_item_metadata(item_tokens: list[Token]) -> dict:
     is_pub = False
     vis_uses_super = False
     vis_uses_self = False
+    vis_path: tuple[str, tuple[str, ...]] | None = None
     if i < n and item_tokens[i].kind == "ident" and item_tokens[i].text == "pub":
         is_pub = True
         i += 1
@@ -2501,8 +2560,10 @@ def _parse_use_item_metadata(item_tokens: list[Token]) -> dict:
                     pass
                 elif scope_kw == "super":
                     vis_uses_super = True
+                    vis_path = ("super", ("super",))
                 elif scope_kw == "self":
                     vis_uses_self = True
+                    vis_path = ("self", ("self",))
                 else:
                     return _fail_closed_use_metadata(is_pub=True)
             elif (
@@ -2513,7 +2574,7 @@ def _parse_use_item_metadata(item_tokens: list[Token]) -> dict:
                 parsed_vis = _parse_vis_path(vis_inner[1:])
                 if parsed_vis is None:
                     return _fail_closed_use_metadata(is_pub=True)
-                vis_uses_super, vis_uses_self = parsed_vis
+                vis_uses_super, vis_uses_self, vis_path = parsed_vis
             else:
                 return _fail_closed_use_metadata(is_pub=True)
             i = close
@@ -2532,6 +2593,7 @@ def _parse_use_item_metadata(item_tokens: list[Token]) -> dict:
         "is_pub": is_pub,
         "vis_uses_super": vis_uses_super,
         "vis_uses_self": vis_uses_self,
+        "vis_path": vis_path,
         "is_glob": False,
         "has_underscore_alias": False,
         "uses_super": False,
@@ -2544,38 +2606,30 @@ def _parse_use_item_metadata(item_tokens: list[Token]) -> dict:
     def record_leaf(leading: bool, segs: list[str], alias: str | None) -> bool:
         if not segs:
             return False
-        if segs == ["self"]:
-            return False
-        if segs[-1] in ("crate", "super"):
-            return False
         if alias is not None and (
-            alias in _INVALID_RAW_IDENTS or alias in _INVALID_USE_ALIASES
+            alias in _INVALID_RAW_IDENTS
+            or (alias != "_" and alias in _RUST_2021_KEYWORDS)
         ):
             return False
-        if not leading and segs:
-            first = _normalized_ident_text(segs[0])
-            if first == "super":
+        effective = segs[:-1] if (len(segs) >= 2 and segs[-1] == "self") else segs
+        if effective[-1] in ("crate", "super", "self") and alias is None:
+            return False
+        if not leading:
+            if "super" in segs:
                 meta["uses_super"] = True
-            elif first == "self":
+            if segs[0] == "self":
                 meta["uses_self"] = True
-            elif first != "crate":
-                meta["root_segments"].add(first)
-            if len(segs) == 1:
-                meta["has_single_segment"] = True
+            elif segs[0] not in ("crate", "super"):
+                meta["root_segments"].add(_normalized_ident_text(segs[0]))
+                if len(effective) == 1:
+                    meta["has_single_segment"] = True
         if alias is not None:
             if alias == "_":
                 meta["has_underscore_alias"] = True
             else:
                 meta["bound_names"].add(_normalized_ident_text(alias))
-            return True
-        last = _normalized_ident_text(segs[-1])
-        if last == "self":
-            if len(segs) >= 2:
-                meta["bound_names"].add(_normalized_ident_text(segs[-2]))
-            else:
-                return False
         else:
-            meta["bound_names"].add(last)
+            meta["bound_names"].add(_normalized_ident_text(effective[-1]))
         return True
 
     def parse_tree(
@@ -2594,14 +2648,15 @@ def _parse_use_item_metadata(item_tokens: list[Token]) -> dict:
         if toks[k].text == "*":
             if not segs:
                 return False
+            if not leading and segs == ["self"]:
+                return False
             if not leading:
-                first = _normalized_ident_text(segs[0])
-                if first == "super":
+                if "super" in segs:
                     meta["uses_super"] = True
-                elif first == "self":
+                if segs[0] == "self":
                     meta["uses_self"] = True
-                elif first != "crate":
-                    meta["root_segments"].add(first)
+                elif segs[0] not in ("crate", "super"):
+                    meta["root_segments"].add(_normalized_ident_text(segs[0]))
             meta["is_glob"] = True
             return k + 1 == len(toks)
         if toks[k].text == "{":
@@ -2634,14 +2689,15 @@ def _parse_use_item_metadata(item_tokens: list[Token]) -> dict:
             if toks[k].text == "*":
                 if not segs:
                     return False
+                if not leading and segs == ["self"]:
+                    return False
                 if not leading:
-                    first = _normalized_ident_text(segs[0])
-                    if first == "super":
+                    if "super" in segs:
                         meta["uses_super"] = True
-                    elif first == "self":
+                    if segs[0] == "self":
                         meta["uses_self"] = True
-                    elif first != "crate":
-                        meta["root_segments"].add(first)
+                    elif segs[0] not in ("crate", "super"):
+                        meta["root_segments"].add(_normalized_ident_text(segs[0]))
                 meta["is_glob"] = True
                 return k + 1 == len(toks)
             if toks[k].text == "{":
@@ -2717,6 +2773,7 @@ def _verify_inherited_macro_scope(
     base_bearing = _macro_bearing_modules(base_items, legacy_base_macro_keys)
     current_bearing = _macro_bearing_modules(current_items)
     base_to_current_key = {b["key"]: c["key"] for b, c in matched_pairs}
+    current_to_base: dict[str, dict] = {c["key"]: b for b, c in matched_pairs}
     for base_item, current_item in matched_pairs:
         base_scope = _inherited_macro_scope(
             base_item, base_by_module, base_bearing, legacy_base_macro_keys
@@ -2834,6 +2891,16 @@ def _verify_inherited_macro_scope(
                     ):
                         left_behind_supports = True
                         break
+                vis_path = use_meta["vis_path"]
+                vis_target_changed = False
+                if vis_path is not None:
+                    base_vis_target = _resolve_vis_target(vis_path, base_module)
+                    cur_vis_target = _resolve_vis_target(vis_path, current_module)
+                    vis_target_changed = (
+                        base_vis_target is None
+                        or cur_vis_target is None
+                        or base_vis_target != cur_vis_target
+                    )
                 if not use_meta["valid"]:
                     failures.append(
                         f"changed: inherited macro scope for {base_item['key']} "
@@ -2845,15 +2912,28 @@ def _verify_inherited_macro_scope(
                         f"(moved to {current_item['key']}; module use visibility "
                         f"depends on enclosing module)"
                     )
+                elif vis_target_changed and not use_meta["vis_uses_super"]:
+                    failures.append(
+                        f"changed: inherited macro scope for {base_item['key']} "
+                        f"(moved to {current_item['key']}; module use visibility "
+                        f"restricted ancestor changed: base={base_module}, "
+                        f"current={current_module})"
+                    )
                 elif any(k not in base_other_set for k in current_other_uses):
                     failures.append(
                         f"changed: inherited macro scope for {base_item['key']} "
                         f"(moved to {current_item['key']}; module use bindings differ: "
                         f"base={base_other_uses_norm}, current={current_other_uses})"
                     )
-                elif (use_meta["uses_super"] or use_meta["vis_uses_super"]) and (
-                    _parent_module(base_module) != _parent_module(current_module)
-                    or base_anc_uses != current_anc_uses
+                elif (
+                    use_meta["uses_super"]
+                    and (
+                        _parent_module(base_module) != _parent_module(current_module)
+                        or base_anc_uses != current_anc_uses
+                    )
+                ) or (
+                    use_meta["vis_uses_super"]
+                    and (vis_target_changed or base_anc_uses != current_anc_uses)
                 ):
                     failures.append(
                         f"changed: inherited macro scope for {base_item['key']} "
@@ -2914,16 +2994,16 @@ def _verify_inherited_macro_scope(
                 for rem in origin_remaining_by_key.values():
                     rem_mod = _item_enclosing_module(rem)
                     rem_tokens = tokens_by_key.get(rem["key"], [])
-                    rem_is_super_glob = False
+                    rem_is_glob = False
                     if rem["kind"] == "use":
                         rem_use_meta = _parse_use_item_metadata(rem_tokens)
-                        rem_is_super_glob = not rem_use_meta["valid"] or (
-                            rem_use_meta["uses_super"] and rem_use_meta["is_glob"]
+                        rem_is_glob = (
+                            not rem_use_meta["valid"] or rem_use_meta["is_glob"]
                         )
                     if (
                         use_meta["is_glob"]
                         or use_meta["has_underscore_alias"]
-                        or rem_is_super_glob
+                        or rem_is_glob
                         or (_item_ident_names(rem_tokens) & use_meta["bound_names"])
                     ):
                         failures.append(
@@ -2931,34 +3011,38 @@ def _verify_inherited_macro_scope(
                             f"(relocated import {base_item['key']} removed binding "
                             f"referenced in {rem_mod})"
                         )
-                for b_dest, c_dest in matched_pairs:
+                for c_dest in current_items:
                     if c_dest["key"] == current_item["key"]:
                         continue
-                    b_dest_mod = _item_enclosing_module(b_dest)
                     c_dest_mod = _item_enclosing_module(c_dest)
-                    if not (
-                        _is_same_or_descendant_module(b_dest_mod, current_module)
-                        and _is_same_or_descendant_module(c_dest_mod, current_module)
+                    if not _is_same_or_descendant_module(c_dest_mod, current_module):
+                        continue
+                    b_dest = current_to_base.get(c_dest["key"])
+                    if b_dest is not None and _is_same_or_descendant_module(
+                        _item_enclosing_module(b_dest), base_module
                     ):
                         continue
                     c_dest_tokens = tokens_by_key.get(c_dest["key"], [])
-                    c_dest_is_super_glob = False
+                    c_dest_is_glob = False
                     if c_dest["kind"] == "use":
                         dest_use_meta = _parse_use_item_metadata(c_dest_tokens)
-                        c_dest_is_super_glob = not dest_use_meta["valid"] or (
-                            dest_use_meta["uses_super"] and dest_use_meta["is_glob"]
+                        c_dest_is_glob = (
+                            not dest_use_meta["valid"] or dest_use_meta["is_glob"]
                         )
                     if (
                         use_meta["is_glob"]
                         or use_meta["has_underscore_alias"]
-                        or c_dest_is_super_glob
+                        or c_dest_is_glob
                         or (
                             _item_ident_names(c_dest_tokens)
                             & use_meta["bound_names"]
                         )
                     ):
+                        report_key = (
+                            b_dest["key"] if b_dest is not None else c_dest["key"]
+                        )
                         failures.append(
-                            f"changed: inherited macro scope for {b_dest['key']} "
+                            f"changed: inherited macro scope for {report_key} "
                             f"(relocated import {base_item['key']} introduced binding "
                             f"referenced in {c_dest_mod})"
                         )
