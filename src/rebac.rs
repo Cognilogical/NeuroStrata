@@ -96,8 +96,9 @@ pub fn current_authenticated_principal() -> String {
 }
 
 fn read_default_principal_from_config_json() -> Option<String> {
-    // The same home folder `Config::default_path` loads this file from.
-    let home = crate::util::home_dir()?;
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)?;
     let path = home.join(".config").join("neurostrata").join("config.json");
     let raw = std::fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
