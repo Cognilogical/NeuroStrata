@@ -59038,28 +59038,71 @@ eurostrata\src\daemon.rs",
         let mut paren = 0usize;
         let mut bracket = 0usize;
         let mut angle = 0usize;
+        let mut prev_was_macro_ident = false;
+        let mut prev_was_macro_bang = false;
         let mut j = start;
         while j < bytes.len() {
+            if bytes[j].is_ascii_whitespace() {
+                j += 1;
+                continue;
+            }
             if let Some(lit_end) = rust_literal_end(bytes, j)? {
+                prev_was_macro_ident = false;
+                prev_was_macro_bang = false;
                 j = lit_end;
                 continue;
             }
+            if paren == 0 && bracket == 0 && angle == 0 {
+                if bytes[j] == b'\'' {
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                    if let Some(lt_end) = rust_ident_end(bytes, j + 1) {
+                        j = lt_end;
+                    } else {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if let Some(ident_end) = rust_ident_end(bytes, j) {
+                    let raw = String::from_utf8_lossy(&bytes[j..ident_end]);
+                    prev_was_macro_ident = is_valid_macro_path_segment(&raw, true);
+                    prev_was_macro_bang = false;
+                    j = ident_end;
+                    continue;
+                }
+            }
             match bytes[j] {
-                b'(' => paren += 1,
+                b'(' => {
+                    paren += 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
                 b')' => {
                     if paren == 0 {
                         return Ok(None);
                     }
                     paren -= 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
                 }
-                b'[' => bracket += 1,
+                b'[' => {
+                    bracket += 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
                 b']' => {
                     if bracket == 0 {
                         return Ok(None);
                     }
                     bracket -= 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
                 }
-                b'<' if paren == 0 && bracket == 0 => angle += 1,
+                b'<' if paren == 0 && bracket == 0 => {
+                    angle += 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
                 b'>' if paren == 0 && bracket == 0 => {
                     if j == 0 || bytes[j - 1] != b'-' {
                         if angle == 0 {
@@ -59067,19 +59110,31 @@ eurostrata\src\daemon.rs",
                         }
                         angle -= 1;
                     }
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
+                b'!' if paren == 0 && bracket == 0 && angle == 0 => {
+                    prev_was_macro_bang = prev_was_macro_ident;
+                    prev_was_macro_ident = false;
                 }
                 b';' if paren == 0 && bracket == 0 && angle == 0 => return Ok(Some(j + 1)),
                 b'{' => {
                     let Some(close) = matching_delim_end(bytes, j, b'{', b'}')? else {
                         return Ok(None);
                     };
-                    if paren == 0 && bracket == 0 && angle == 0 {
+                    if paren == 0 && bracket == 0 && angle == 0 && !prev_was_macro_bang {
                         return Ok(Some(close));
                     }
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
                     j = close;
                     continue;
                 }
                 b'}' if paren == 0 && bracket == 0 => return Ok(None),
+                _ if paren == 0 && bracket == 0 && angle == 0 => {
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
                 _ => {}
             }
             j += 1;
@@ -67275,6 +67330,157 @@ eurostrata\src\daemon.rs",
         ];
         check_wal_recovery_modules_contract(&fn_spoof)
             .expect("function-body mod must not retain #[cfg(test)] mod shared");
+    }
+
+    #[test]
+    fn cfg_test_type_position_macro_braces_are_stripped_with_item_body() {
+        let default_for_testing = "pub fn for_testing(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> { Self::with_system_config(local_path, SystemConfig::default(), dimensions) }";
+        let spoof_body = "{ let max_db_size = 4; let buffer_pool_size = 4; let cfg = SystemConfig::default().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); let _ = cfg; }";
+
+        // Codex Review 14.2 exact repro: return-type macro brace must be skipped.
+        let repro_src = format!(
+            "#[cfg(test)] fn helper() -> output_type!{{}} {spoof_body}\n{default_for_testing}\n"
+        );
+        let repro_tree = write_temp_ladybug_tree("type-pos-macro", &[("ladybug.rs", &repro_src)]);
+        let tree_prod = production_ladybug_source_from_tree(&repro_tree.join("ladybug.rs"))
+            .expect("tree scan succeeds");
+        let _ = std::fs::remove_dir_all(&repro_tree);
+        assert!(
+            !tree_prod.contains("buffer_pool_size"),
+            "tree production projection leaked test body: {tree_prod}"
+        );
+        assert!(
+            check_for_testing_uses_small_max_db_size(&tree_prod).is_err(),
+            "check_for_testing_uses_small_max_db_size must reject default for_testing"
+        );
+
+        let positive_cases = [
+            (
+                "exact-repro",
+                format!("#[cfg(test)] fn helper() -> output_type!{{}} {spoof_body}\n"),
+            ),
+            (
+                "qualified-spaced",
+                format!("#[cfg(test)] fn helper() -> ::foo::bar!  {{ usize }} {spoof_body}\n"),
+            ),
+            (
+                "raw-ident-nested",
+                format!("#[cfg(test)] fn helper() -> r#type! {{ nested {{}} }} {spoof_body}\n"),
+            ),
+            (
+                "where-clause-fn",
+                format!("#[cfg(test)] fn helper<T>() where T: bound_macro!{{}} {spoof_body}\n"),
+            ),
+            (
+                "struct-where-macro",
+                "#[cfg(test)] struct S where T: bound!{} { max_db_size: i32, buffer_pool_size: i32 }\n".to_string(),
+            ),
+            (
+                "impl-trait-and-target-macro",
+                format!("#[cfg(test)] impl trait_macro!{{}} for target_macro!{{}} {spoof_body}\n"),
+            ),
+            (
+                "bodyless-semi",
+                "#[cfg(test)] fn helper() -> output_type!{};\n".to_string(),
+            ),
+        ];
+        for (label, gated_item) in positive_cases {
+            let src = format!("{gated_item}{default_for_testing}\npub fn prod_marker() {{}}\n");
+            let mods = [("ladybug.rs".to_string(), src)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let retained = if negative {
+                    production_ladybug_negative_sources(&mods)
+                } else {
+                    production_ladybug_sources(&mods)
+                }
+                .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+                let text = &retained[0].1;
+                assert!(
+                    text.contains("prod_marker"),
+                    "{label} ({projection}): production marker must survive: {text}"
+                );
+                assert!(
+                    !text.contains("buffer_pool_size") && !text.contains("max_db_size"),
+                    "{label} ({projection}): leaked test-only body: {text}"
+                );
+                if !negative && label != "bodyless-semi" {
+                    assert!(
+                        check_for_testing_uses_small_max_db_size(text).is_err(),
+                        "{label} ({projection}): spoofed guard must fail"
+                    );
+                }
+            }
+        }
+
+        // Never-type, lifetime, paren/bracket macros, and macro_rules! must stop at real item body.
+        let control_cases = [
+            ("never-fn", "#[cfg(test)] fn diverger() -> ! { let leaked_tok = 1; panic!() }\n"),
+            (
+                "ref-never-fn",
+                "#[cfg(test)] fn ref_diverger<'a>() -> &'a ! { let leaked_tok = 1; panic!() }\n",
+            ),
+            (
+                "static-ref-never-fn",
+                "#[cfg(test)] fn static_ref_diverger() -> &'static ! { let leaked_tok = 1; panic!() }\n",
+            ),
+            (
+                "impl-trait-for-never",
+                "#[cfg(test)] impl Trait for ! { fn f() { let leaked_tok = 1; } }\n",
+            ),
+            (
+                "impl-never",
+                "#[cfg(test)] impl ! { fn f() { let leaked_tok = 1; } }\n",
+            ),
+            (
+                "paren-macro-ret",
+                "#[cfg(test)] fn paren_macro() -> output_type!() { let leaked_tok = 1; }\n",
+            ),
+            (
+                "bracket-macro-ret",
+                "#[cfg(test)] fn bracket_macro() -> output_type![] { let leaked_tok = 1; }\n",
+            ),
+            (
+                "macro-rules",
+                "#[cfg(test)] macro_rules! m { () => { let leaked_tok = 1; } }\n",
+            ),
+        ];
+        for (label, gated_item) in control_cases {
+            let src = format!("{gated_item}pub fn prod_marker() {{}}\n");
+            let mods = [("ladybug.rs".to_string(), src)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let retained = if negative {
+                    production_ladybug_negative_sources(&mods)
+                } else {
+                    production_ladybug_sources(&mods)
+                }
+                .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+                let text = &retained[0].1;
+                assert!(
+                    text.contains("prod_marker"),
+                    "{label} ({projection}): following prod_marker was swallowed: {text}"
+                );
+                assert!(
+                    !text.contains("leaked_tok"),
+                    "{label} ({projection}): leaked test body token: {text}"
+                );
+            }
+        }
+
+        // Bodyless gated fn with type-position macro brace at EOF must fail closed.
+        let truncated = [(
+            "ladybug.rs".to_string(),
+            "#[cfg(test)] fn helper() -> output_type!{}".to_string(),
+        )];
+        assert!(
+            production_ladybug_sources(&truncated).is_err(),
+            "positive: bodyless macro-return fn at EOF must fail closed"
+        );
+        assert!(
+            production_ladybug_negative_sources(&truncated).is_err(),
+            "negative: bodyless macro-return fn at EOF must fail closed"
+        );
     }
 }
 

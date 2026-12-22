@@ -2329,6 +2329,12 @@ def _inherited_macro_scope(
     return scope
 
 
+def _parent_module(module: str) -> str:
+    if "::" not in module:
+        return ""
+    return module.rsplit("::", 1)[0]
+
+
 def _verify_inherited_macro_scope(
     base_items: list[dict],
     current_items: list[dict],
@@ -2360,9 +2366,78 @@ def _verify_inherited_macro_scope(
         current_scope = _inherited_macro_scope(
             current_item, current_by_module, current_bearing
         )
-        same_module = _item_enclosing_module(base_item) == _item_enclosing_module(
-            current_item
-        )
+        base_module = _item_enclosing_module(base_item)
+        current_module = _item_enclosing_module(current_item)
+        same_module = base_module == current_module
+        if not same_module:
+            base_uses = [
+                e for e in base_by_module.get(base_module, []) if e["kind"] == "use"
+            ]
+            current_uses = [
+                e
+                for e in current_by_module.get(current_module, [])
+                if e["kind"] == "use"
+            ]
+            if base_item["kind"] != "use":
+                base_use_norm = sorted(
+                    base_to_current_key.get(u["key"], u["key"]) for u in base_uses
+                )
+                current_use_keys = sorted(u["key"] for u in current_uses)
+                if base_use_norm != current_use_keys:
+                    failures.append(
+                        f"changed: inherited macro scope for {base_item['key']} "
+                        f"(moved to {current_item['key']}; module use bindings differ: "
+                        f"base={base_use_norm}, current={current_use_keys})"
+                    )
+                elif base_use_norm:
+                    if _parent_module(base_module) != _parent_module(current_module):
+                        failures.append(
+                            f"changed: inherited macro scope for {base_item['key']} "
+                            f"(moved to {current_item['key']}; module use bindings changed "
+                            f"parent module: base={base_module}, current={current_module})"
+                        )
+                    else:
+                        base_child_mods = sorted(
+                            base_to_current_key.get(m["key"], m["key"])
+                            for m in base_by_module.get(base_module, [])
+                            if m["kind"] == "mod"
+                        )
+                        current_child_mods = sorted(
+                            m["key"]
+                            for m in current_by_module.get(current_module, [])
+                            if m["kind"] == "mod"
+                        )
+                        if base_child_mods != current_child_mods:
+                            failures.append(
+                                f"changed: inherited macro scope for {base_item['key']} "
+                                f"(moved to {current_item['key']}; module use binding module "
+                                f"context changed: base_mods={base_child_mods}, "
+                                f"current_mods={current_child_mods})"
+                            )
+            else:
+                base_other_uses_norm = sorted(
+                    base_to_current_key.get(u["key"], u["key"])
+                    for u in base_uses
+                    if u["key"] != base_item["key"]
+                )
+                current_other_uses = sorted(
+                    u["key"] for u in current_uses if u["key"] != current_item["key"]
+                )
+                base_other_set = set(base_other_uses_norm)
+                has_macro_scope = bool(base_scope or current_scope)
+                if (
+                    any(k not in base_other_set for k in current_other_uses)
+                    or (has_macro_scope and base_other_uses_norm != current_other_uses)
+                    or (
+                        current_other_uses
+                        and _parent_module(base_module) != _parent_module(current_module)
+                    )
+                ):
+                    failures.append(
+                        f"changed: inherited macro scope for {base_item['key']} "
+                        f"(moved to {current_item['key']}; module use bindings differ: "
+                        f"base={base_other_uses_norm}, current={current_other_uses})"
+                    )
         if base_scope is None or current_scope is None:
             if (base_bearing or current_bearing) and (
                 not same_module or (base_scope is None) != (current_scope is None)

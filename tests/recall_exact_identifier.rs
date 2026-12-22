@@ -1014,25 +1014,62 @@ fn find_item_block_or_semi_end(tokens: &[Tok], start: usize) -> Option<usize> {
     let mut paren = 0usize;
     let mut bracket = 0usize;
     let mut angle = 0usize;
+    let mut prev_was_macro_ident = false;
+    let mut prev_was_macro_bang = false;
     let mut j = start;
     while j < tokens.len() {
+        if paren == 0 && bracket == 0 && angle == 0 {
+            if tokens[j].kind == TokKind::Punct
+                && tokens[j].text == "'"
+                && tokens
+                    .get(j + 1)
+                    .is_some_and(|tok| tok.kind == TokKind::Ident)
+            {
+                prev_was_macro_ident = false;
+                prev_was_macro_bang = false;
+                j += 2;
+                continue;
+            }
+            if tokens[j].kind == TokKind::Ident {
+                prev_was_macro_ident = is_valid_macro_path_segment(&tokens[j].text, true);
+                prev_was_macro_bang = false;
+                j += 1;
+                continue;
+            }
+        }
         if tokens[j].kind == TokKind::Punct {
             match tokens[j].text.as_str() {
-                "(" => paren += 1,
+                "(" => {
+                    paren += 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
                 ")" => {
                     if paren == 0 {
                         return None;
                     }
                     paren -= 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
                 }
-                "[" => bracket += 1,
+                "[" => {
+                    bracket += 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
                 "]" => {
                     if bracket == 0 {
                         return None;
                     }
                     bracket -= 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
                 }
-                "<" if paren == 0 && bracket == 0 => angle += 1,
+                "<" if paren == 0 && bracket == 0 => {
+                    angle += 1;
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
                 ">" if paren == 0 && bracket == 0 => {
                     let is_arrow =
                         j > 0 && tokens[j - 1].kind == TokKind::Punct && tokens[j - 1].text == "-";
@@ -1042,19 +1079,34 @@ fn find_item_block_or_semi_end(tokens: &[Tok], start: usize) -> Option<usize> {
                         }
                         angle -= 1;
                     }
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
+                "!" if paren == 0 && bracket == 0 && angle == 0 => {
+                    prev_was_macro_bang = prev_was_macro_ident;
+                    prev_was_macro_ident = false;
                 }
                 ";" if paren == 0 && bracket == 0 && angle == 0 => return Some(j + 1),
                 "{" => {
                     let close = matching_delim_end(tokens, j, "{", "}")?;
-                    if paren == 0 && bracket == 0 && angle == 0 {
+                    if paren == 0 && bracket == 0 && angle == 0 && !prev_was_macro_bang {
                         return Some(close);
                     }
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
                     j = close;
                     continue;
                 }
                 "}" if paren == 0 && bracket == 0 => return None,
+                _ if paren == 0 && bracket == 0 && angle == 0 => {
+                    prev_was_macro_ident = false;
+                    prev_was_macro_bang = false;
+                }
                 _ => {}
             }
+        } else if paren == 0 && bracket == 0 && angle == 0 {
+            prev_was_macro_ident = false;
+            prev_was_macro_bang = false;
         }
         j += 1;
     }
@@ -7228,6 +7280,152 @@ fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() 
         assert!(
             retained.iter().all(|(rel, _)| rel != "ladybug/shared.rs"),
             "fn-spoof ({projection}): function-body mod must not retain #[cfg(test)] mod shared"
+        );
+    }
+}
+
+#[test]
+fn cfg_test_type_position_macro_braces_are_stripped_with_item_body() {
+    let bad_body = "{ let _ = \"AND m.content LIKE '{}'\"; }";
+    let positive_cases = [
+        (
+            "exact-repro",
+            format!("#[cfg(test)] fn helper() -> output_type!{{}} {bad_body}\n"),
+        ),
+        (
+            "qualified-spaced",
+            format!("#[cfg(test)] fn helper() -> ::foo::bar!  {{ usize }} {bad_body}\n"),
+        ),
+        (
+            "raw-ident-nested",
+            format!("#[cfg(test)] fn helper() -> r#type! {{ nested {{}} }} {bad_body}\n"),
+        ),
+        (
+            "where-clause-fn",
+            format!("#[cfg(test)] fn helper<T>() where T: bound_macro!{{}} {bad_body}\n"),
+        ),
+        (
+            "struct-where-macro",
+            "#[cfg(test)] struct S where T: bound!{} { leaked_tok: i32 }\n".to_string(),
+        ),
+        (
+            "impl-trait-and-target-macro",
+            format!("#[cfg(test)] impl trait_macro!{{}} for target_macro!{{}} {bad_body}\n"),
+        ),
+        (
+            "bodyless-semi",
+            "#[cfg(test)] fn helper() -> output_type!{};\n".to_string(),
+        ),
+    ];
+    for (label, gated_item) in positive_cases {
+        let src = format!(
+            "{}\n{gated_item}pub fn prod_marker() {{}}\n",
+            valid_lane_source()
+        );
+        let sources = [("ladybug.rs", src.as_str())];
+        for strip_opaque_macros in [true, false] {
+            let projection = if strip_opaque_macros {
+                "positive"
+            } else {
+                "negative"
+            };
+            let retained =
+                production_tokens_from_modules_with_macro_mode(&sources, strip_opaque_macros)
+                    .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+            let rendered = retained[0]
+                .1
+                .iter()
+                .map(|tok| tok.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                rendered.contains("prod_marker"),
+                "{label} ({projection}): prod_marker must survive: {rendered}"
+            );
+            assert!(
+                !rendered.contains("LIKE") && !rendered.contains("leaked_tok"),
+                "{label} ({projection}): leaked test body token: {rendered}"
+            );
+        }
+        check_raw_distance_semantic_contract(&sources, valid_traits_source()).unwrap_or_else(
+            |error| panic!("{label}: stripped #[cfg(test)] body must not trip contract: {error}"),
+        );
+    }
+
+    let control_cases = [
+        (
+            "never-fn",
+            "#[cfg(test)] fn diverger() -> ! { let leaked_tok = 1; panic!() }\n",
+        ),
+        (
+            "ref-never-fn",
+            "#[cfg(test)] fn ref_diverger<'a>() -> &'a ! { let leaked_tok = 1; panic!() }\n",
+        ),
+        (
+            "static-ref-never-fn",
+            "#[cfg(test)] fn static_ref_diverger() -> &'static ! { let leaked_tok = 1; panic!() }\n",
+        ),
+        (
+            "impl-trait-for-never",
+            "#[cfg(test)] impl Trait for ! { fn f() { let leaked_tok = 1; } }\n",
+        ),
+        (
+            "impl-never",
+            "#[cfg(test)] impl ! { fn f() { let leaked_tok = 1; } }\n",
+        ),
+        (
+            "paren-macro-ret",
+            "#[cfg(test)] fn paren_macro() -> output_type!() { let leaked_tok = 1; }\n",
+        ),
+        (
+            "bracket-macro-ret",
+            "#[cfg(test)] fn bracket_macro() -> output_type![] { let leaked_tok = 1; }\n",
+        ),
+        (
+            "macro-rules",
+            "#[cfg(test)] macro_rules! m { () => { let leaked_tok = 1; } }\n",
+        ),
+    ];
+    for (label, gated_item) in control_cases {
+        let src = format!("{gated_item}pub fn prod_marker() {{}}\n");
+        let sources = [("ladybug.rs", src.as_str())];
+        for strip_opaque_macros in [true, false] {
+            let projection = if strip_opaque_macros {
+                "positive"
+            } else {
+                "negative"
+            };
+            let retained =
+                production_tokens_from_modules_with_macro_mode(&sources, strip_opaque_macros)
+                    .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
+            let rendered = retained[0]
+                .1
+                .iter()
+                .map(|tok| tok.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                rendered.contains("prod_marker"),
+                "{label} ({projection}): following prod_marker was swallowed: {rendered}"
+            );
+            assert!(
+                !rendered.contains("leaked_tok"),
+                "{label} ({projection}): leaked test body token: {rendered}"
+            );
+        }
+    }
+
+    let truncated = [("ladybug.rs", "#[cfg(test)] fn helper() -> output_type!{}")];
+    for strip_opaque_macros in [true, false] {
+        let projection = if strip_opaque_macros {
+            "positive"
+        } else {
+            "negative"
+        };
+        assert!(
+            production_tokens_from_modules_with_macro_mode(&truncated, strip_opaque_macros)
+                .is_err(),
+            "{projection}: bodyless macro-return fn at EOF must fail closed"
         );
     }
 }

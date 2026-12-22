@@ -146,6 +146,10 @@
       "hash": "92ae36fd9be2df80d2b7f25a8269b9abf595482e7af6efcb6fe7643f128429b9"
     },
     {
+      "key": "fn:store::ladybug::tests::cfg_test_type_position_macro_braces_are_stripped_with_item_body",
+      "hash": "c0f0fb14fa7d3abcdfe8fe22dbf14128b4c1786046c390abf0e53e80a5a76f98"
+    },
+    {
       "key": "fn:store::ladybug::tests::char_literal_end",
       "hash": "ac75cdf80ca225304a538727750fffc576748614691c1b95522dd5b389fd368f"
     },
@@ -215,7 +219,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::find_item_block_or_semi_end",
-      "hash": "b052cf504ac9afc97837a4eac6b3c1aa790ea42d67e19b5bf2de1c60bd2afa80"
+      "hash": "980337280848f24e034c5f8a35c46ba8a2e70045f9b39e3b4c4d9e6dd7bd2e2c"
     },
     {
       "key": "fn:store::ladybug::tests::find_item_semi_end",
