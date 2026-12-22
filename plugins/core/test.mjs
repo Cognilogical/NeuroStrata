@@ -19022,6 +19022,60 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  it('a drop after a non-retriable answer does not prune foreign-bound reports (neurostrata-a6q2)', async () => {
+    const d = await daemon(404)
+    const root = folder()
+    try {
+      const now = Date.now()
+      const names = []
+      for (let i = 0; i < 10; i++) {
+        names.push(`a-${i}`)
+        queuePendingSessionEvent(
+          root,
+          report('end', `a-${i}`),
+          now - 2000 + i,
+          undefined,
+          sessionEventAuthBinding(d.endpoint, 'token-a')
+        )
+      }
+      for (let i = 0; i < 3; i++) {
+        const token = `token-${'bcd'[i]}`
+        const id = `${token}-report`
+        names.push(id)
+        queuePendingSessionEvent(
+          root,
+          report('end', id),
+          now - 1000 + i,
+          undefined,
+          sessionEventAuthBinding(d.endpoint, token)
+        )
+      }
+      assert.equal(pendingOf(root).length, 13)
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-e',
+        timeoutMs: 5000
+      })
+      const result = await client.sendSessionEvent(
+        report('end', 'ses-new'),
+        root
+      )
+      assert.deepEqual(result, { ok: false, status: 404 })
+      assert.deepEqual(
+        d.reports.map((r) => r.session_id),
+        ['ses-new']
+      )
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.session_id),
+        names,
+        'a drop never prunes reports bound to another token'
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('a report is persisted before posting even when the queue is full of foreign-bound entries (neurostrata-a6q2)', async () => {
     const d = await daemon('hang')
     const root = folder()

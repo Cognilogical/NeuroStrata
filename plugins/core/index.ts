@@ -2974,11 +2974,14 @@ function readPendingSessionEvents(
   return pending
 }
 
-/** Removes the report the daemon took (or will never take) from the file. */
+/** Removes the report the daemon took (or will never take) from the file.
+ *  Only reports the caller owns may be pruned over the cap: a drop never
+ *  evicts a report bound to another endpoint or token. */
 function dropPendingSessionEvent(
   projectRoot: string,
   id: string,
-  now: number
+  now: number,
+  owned: (e: PendingSessionEvent) => boolean
 ): void {
   mutateSessionFileLocked(
     projectRoot,
@@ -2989,7 +2992,8 @@ function dropPendingSessionEvent(
         current.pending_events,
         now,
         SESSION_EVENT_PENDING_MAX + 1,
-        id
+        id,
+        owned
       )
       if (rest.length > 0) return { ...current, pending_events: rest }
       const { pending_events: _done, ...state } = current
@@ -3248,7 +3252,12 @@ export class NeuroStrataMCPClient {
     const result = await this.postSessionEvent(body)
     if (entry) {
       if (result.ok || !sessionEventRetriable(result.status)) {
-        dropPendingSessionEvent(projectRoot, entry.id, Date.now())
+        dropPendingSessionEvent(
+          projectRoot,
+          entry.id,
+          Date.now(),
+          (e) => e.auth === auth || (!this.token && !e.auth)
+        )
       } else {
         this.pendingRoot = projectRoot
       }
@@ -3286,11 +3295,13 @@ export class NeuroStrataMCPClient {
   ): Promise<boolean> {
     const now = Date.now()
     const binding = sessionEventAuthBinding(this.endpoint, this.token)
+    const owned = (e: PendingSessionEvent): boolean =>
+      e.auth === binding || (!this.token && !e.auth)
     const pending = readPendingSessionEvents(
       projectRoot,
       now,
       SESSION_EVENT_PENDING_MAX + 1,
-      (e) => e.auth === binding || (!this.token && !e.auth)
+      owned
     )
     this.pendingRoot = null
     // Only reports queued under this client's authority go out with its
@@ -3306,7 +3317,7 @@ export class NeuroStrataMCPClient {
         this.pendingRoot = projectRoot
         return false
       }
-      dropPendingSessionEvent(projectRoot, e.id, now)
+      dropPendingSessionEvent(projectRoot, e.id, now, owned)
       rememberStartHandoffs(e.body, result)
     }
     return true
