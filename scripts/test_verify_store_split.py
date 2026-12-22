@@ -2767,6 +2767,556 @@ pub(crate) type Alias<T> = Vec<T>;
             "missing enclosing module declaration", result.stdout + result.stderr
         )
 
+    def test_use_macro_reexport_order_and_inherited_macro_scope(self) -> None:
+        a_src = "macro_rules! selected { () => { 1 }; }\n"
+        b_src = "macro_rules! selected { () => { 2 }; }\n"
+
+        # 1. Exact Codex Review 11 repro: moving use reexport across second #[macro_use] mod.
+        repro_root = self.root / "use-reexport-repro"
+        write(repro_root, "src/store/ladybug/a.rs", a_src)
+        write(repro_root, "src/store/ladybug/b.rs", b_src)
+        write(
+            repro_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "pub(crate) use selected as chosen;\n"
+            "#[macro_use] mod b;\n"
+            "fn answer() -> i32 { chosen!() }\n",
+        )
+        repro_base = self.root / "use-reexport-repro.json"
+        self.assertEqual(inventory(repro_root, repro_base).returncode, 0)
+        result = verify(repro_base, repro_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            repro_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            "pub(crate) use selected as chosen;\n"
+            "fn answer() -> i32 { chosen!() }\n",
+        )
+        result = verify(repro_base, repro_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("use:store::ladybug::import#1", combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+        self.assertIn("inherited macro scope", combined)
+
+        # Same-line variant.
+        same_line_root = self.root / "use-reexport-same-line"
+        write(same_line_root, "src/store/ladybug/a.rs", a_src)
+        write(same_line_root, "src/store/ladybug/b.rs", b_src)
+        write(
+            same_line_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a; pub(crate) use selected as chosen; #[macro_use] mod b;\n",
+        )
+        same_line_base = self.root / "use-reexport-same-line.json"
+        self.assertEqual(inventory(same_line_root, same_line_base).returncode, 0)
+        write(
+            same_line_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a; #[macro_use] mod b; pub(crate) use selected as chosen;\n",
+        )
+        result = verify(same_line_base, same_line_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+
+        # Inline-to-external extraction preserving order passes; moving use past b fails.
+        extract_root = self.root / "use-reexport-extract"
+        write(
+            extract_root,
+            "src/store/ladybug.rs",
+            "#[macro_use]\n"
+            "mod a {\n"
+            f"    {a_src}"
+            "}\n"
+            "pub(crate) use selected as chosen;\n"
+            "#[macro_use]\n"
+            "mod b {\n"
+            f"    {b_src}"
+            "}\n",
+        )
+        extract_base = self.root / "use-reexport-extract.json"
+        self.assertEqual(inventory(extract_root, extract_base).returncode, 0)
+        write(extract_root, "src/store/ladybug/a.rs", a_src)
+        write(extract_root, "src/store/ladybug/b.rs", b_src)
+        write(
+            extract_root,
+            "src/store/ladybug.rs",
+            "#[macro_use]\n"
+            "mod a;\n"
+            "pub(crate) use selected as chosen;\n"
+            "#[macro_use]\n"
+            "mod b;\n",
+        )
+        result = verify(extract_base, extract_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            extract_root,
+            "src/store/ladybug.rs",
+            "#[macro_use]\n"
+            "mod a;\n"
+            "#[macro_use]\n"
+            "mod b;\n"
+            "pub(crate) use selected as chosen;\n",
+        )
+        result = verify(extract_base, extract_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+
+        # 2. Same-module move across macro_rules! and across macro_call.
+        mr_root = self.root / "use-reexport-macro-rules"
+        write(
+            mr_root,
+            "src/store/ladybug.rs",
+            "pub(crate) use selected as chosen;\n"
+            "macro_rules! selected { () => { 2 }; }\n",
+        )
+        mr_base = self.root / "use-reexport-macro-rules.json"
+        self.assertEqual(inventory(mr_root, mr_base).returncode, 0)
+        write(
+            mr_root,
+            "src/store/ladybug.rs",
+            "macro_rules! selected { () => { 2 }; }\n"
+            "pub(crate) use selected as chosen;\n",
+        )
+        result = verify(mr_base, mr_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("use:store::ladybug::import#1", combined)
+        self.assertIn("macro_rules:store::ladybug::selected", combined)
+
+        mc_root = self.root / "use-reexport-macro-call"
+        write(
+            mc_root,
+            "src/store/ladybug.rs",
+            "pub(crate) use selected as chosen;\n"
+            "items! { macro_rules! selected { () => { 2 }; } }\n",
+        )
+        mc_base = self.root / "use-reexport-macro-call.json"
+        self.assertEqual(inventory(mc_root, mc_base).returncode, 0)
+        write(
+            mc_root,
+            "src/store/ladybug.rs",
+            "items! { macro_rules! selected { () => { 2 }; } }\n"
+            "pub(crate) use selected as chosen;\n",
+        )
+        result = verify(mc_base, mc_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("use:store::ladybug::import#1", combined)
+
+        # 3a. Outgoing --move-map removing earlier use and renumbering import#2 -> import#1.
+        renum_root = self.root / "use-reexport-renumber"
+        write(renum_root, "src/store/ladybug/a.rs", a_src)
+        write(renum_root, "src/store/ladybug/b.rs", b_src)
+        write(renum_root, "src/store/ladybug/other.rs", "fn keep() {}\n")
+        renum_base_src = (
+            "mod other;\n"
+            "use std::fmt;\n"
+            "#[macro_use] mod a;\n"
+            "pub(crate) use selected as chosen;\n"
+            "#[macro_use] mod b;\n"
+        )
+        write(renum_root, "src/store/ladybug.rs", renum_base_src)
+        renum_base = self.root / "use-reexport-renumber.json"
+        self.assertEqual(inventory(renum_root, renum_base).returncode, 0)
+        renum_map = self.root / "use-reexport-renumber-map.json"
+        renum_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "use:store::ladybug::import#1": (
+                            "use:store::ladybug::other::import#1"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        write(renum_root, "src/store/ladybug/other.rs", "fn keep() {}\nuse std::fmt;\n")
+        write(
+            renum_root,
+            "src/store/ladybug.rs",
+            "mod other;\n"
+            "#[macro_use] mod a;\n"
+            "pub(crate) use selected as chosen;\n"
+            "#[macro_use] mod b;\n",
+        )
+        result = verify(renum_base, renum_root, "--move-map", str(renum_map))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            renum_root,
+            "src/store/ladybug.rs",
+            "mod other;\n"
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            "pub(crate) use selected as chosen;\n",
+        )
+        result = verify(renum_base, renum_root, "--move-map", str(renum_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("use:store::ladybug::import#2", combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+
+        # 3b. --approved-delta adding new use (import#2) without allowing import#1 reorder.
+        add_root = self.root / "use-reexport-delta-add"
+        write(add_root, "src/store/ladybug/a.rs", a_src)
+        write(add_root, "src/store/ladybug/b.rs", b_src)
+        add_base_src = (
+            "#[macro_use] mod a;\n"
+            "pub(crate) use selected as chosen;\n"
+            "#[macro_use] mod b;\n"
+        )
+        write(add_root, "src/store/ladybug.rs", add_base_src)
+        add_base = self.root / "use-reexport-delta-add-base.json"
+        self.assertEqual(inventory(add_root, add_base).returncode, 0)
+        write(
+            add_root,
+            "src/store/ladybug.rs",
+            add_base_src + "use std::fmt;\n",
+        )
+        add_cur = self.root / "use-reexport-delta-add-cur.json"
+        self.assertEqual(inventory(add_root, add_cur).returncode, 0)
+        add_delta = self.root / "use-reexport-delta-add.json"
+        write_delta(
+            add_delta,
+            {
+                "schema_version": 1,
+                "additions": [
+                    {
+                        "key": "use:store::ladybug::import#2",
+                        "hash": item_hashes(add_cur)["use:store::ladybug::import#2"],
+                    }
+                ],
+                "changes": [],
+            },
+        )
+        result = verify(add_base, add_root, "--approved-delta", str(add_delta))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            add_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            "pub(crate) use selected as chosen;\n"
+            "use std::fmt;\n",
+        )
+        result = verify(add_base, add_root, "--approved-delta", str(add_delta))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("use:store::ladybug::import#1", combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+
+        # 3c. --approved-delta changing use reexport.
+        chg_root = self.root / "use-reexport-delta-chg"
+        write(chg_root, "src/store/ladybug/a.rs", a_src)
+        write(chg_root, "src/store/ladybug/b.rs", b_src)
+        write(
+            chg_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "pub(crate) use selected as chosen;\n"
+            "#[macro_use] mod b;\n",
+        )
+        chg_base = self.root / "use-reexport-delta-chg-base.json"
+        self.assertEqual(inventory(chg_root, chg_base).returncode, 0)
+        write(
+            chg_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "pub(crate) use selected as renamed;\n"
+            "#[macro_use] mod b;\n",
+        )
+        chg_cur = self.root / "use-reexport-delta-chg-cur.json"
+        self.assertEqual(inventory(chg_root, chg_cur).returncode, 0)
+        chg_delta = self.root / "use-reexport-delta-chg.json"
+        write_delta(
+            chg_delta,
+            {
+                "schema_version": 1,
+                "additions": [],
+                "changes": [
+                    {
+                        "key": "use:store::ladybug::import#1",
+                        "base_hash": item_hashes(chg_base)["use:store::ladybug::import#1"],
+                        "head_hash": item_hashes(chg_cur)["use:store::ladybug::import#1"],
+                    }
+                ],
+            },
+        )
+        result = verify(chg_base, chg_root, "--approved-delta", str(chg_delta))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            chg_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            "pub(crate) use selected as renamed;\n",
+        )
+        result = verify(chg_base, chg_root, "--approved-delta", str(chg_delta))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("use:store::ladybug::import#1", combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+
+        # 3d. Incoming cross-module rename of identical use must not hide root reorder.
+        inc_root = self.root / "use-reexport-incoming-rename"
+        write(inc_root, "src/store/ladybug/a.rs", a_src)
+        write(inc_root, "src/store/ladybug/b.rs", b_src)
+        write(
+            inc_root,
+            "src/store/ladybug/child.rs",
+            "pub(crate) use selected as chosen;\n",
+        )
+        write(
+            inc_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "pub(crate) use selected as chosen;\n"
+            "mod child;\n"
+            "#[macro_use] mod b;\n",
+        )
+        inc_base = self.root / "use-reexport-incoming-rename.json"
+        self.assertEqual(inventory(inc_root, inc_base).returncode, 0)
+        write(inc_root, "src/store/ladybug/child.rs", "")
+        write(
+            inc_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "pub(crate) use selected as chosen;\n"
+            "mod child;\n"
+            "#[macro_use] mod b;\n"
+            "pub(crate) use selected as chosen;\n",
+        )
+        inc_map = self.root / "use-reexport-incoming-map.json"
+        inc_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "use:store::ladybug::child::import#1": (
+                            "use:store::ladybug::import#1"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(inc_base, inc_root, "--move-map", str(inc_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("use:store::ladybug::import#1", combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+
+        # 4. Cross-module --move-map inherited macro scope for use reexports.
+        xmod_root = self.root / "use-reexport-xmod"
+        write(xmod_root, "src/store/ladybug/a.rs", a_src)
+        write(xmod_root, "src/store/ladybug/b.rs", b_src)
+        write(xmod_root, "src/store/ladybug/child.rs", "")
+        write(
+            xmod_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "mod child;\n"
+            "#[macro_use] mod b;\n"
+            "pub(crate) use selected as chosen;\n",
+        )
+        xmod_base = self.root / "use-reexport-xmod.json"
+        self.assertEqual(inventory(xmod_root, xmod_base).returncode, 0)
+        write(
+            xmod_root,
+            "src/store/ladybug/child.rs",
+            "pub(crate) use selected as chosen;\n",
+        )
+        write(
+            xmod_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\nmod child;\n#[macro_use] mod b;\n",
+        )
+        xmod_map = self.root / "use-reexport-xmod-map.json"
+        xmod_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "use:store::ladybug::import#1": (
+                            "use:store::ladybug::child::import#1"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(xmod_base, xmod_root, "--move-map", str(xmod_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("inherited macro scope", combined)
+        self.assertIn("use:store::ladybug::import#1", combined)
+        self.assertIn("mod:store::ladybug::b", combined)
+
+        # Valid control: child declared after both a and b.
+        xmod_ok_root = self.root / "use-reexport-xmod-ok"
+        write(xmod_ok_root, "src/store/ladybug/a.rs", a_src)
+        write(xmod_ok_root, "src/store/ladybug/b.rs", b_src)
+        write(xmod_ok_root, "src/store/ladybug/child.rs", "")
+        write(
+            xmod_ok_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            "mod child;\n"
+            "pub(crate) use selected as chosen;\n",
+        )
+        xmod_ok_base = self.root / "use-reexport-xmod-ok.json"
+        self.assertEqual(inventory(xmod_ok_root, xmod_ok_base).returncode, 0)
+        write(
+            xmod_ok_root,
+            "src/store/ladybug/child.rs",
+            "pub(crate) use selected as chosen;\n",
+        )
+        write(
+            xmod_ok_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n#[macro_use] mod b;\nmod child;\n",
+        )
+        result = verify(xmod_ok_base, xmod_ok_root, "--move-map", str(xmod_map))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # Child-local macro shadowing before moved use must fail.
+        shadow_root = self.root / "use-reexport-xmod-shadow"
+        write(shadow_root, "src/store/ladybug/a.rs", a_src)
+        write(shadow_root, "src/store/ladybug/b.rs", b_src)
+        write(
+            shadow_root,
+            "src/store/ladybug/child.rs",
+            "macro_rules! selected { () => { 3 }; }\n",
+        )
+        write(
+            shadow_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            "mod child;\n"
+            "pub(crate) use selected as chosen;\n",
+        )
+        shadow_base = self.root / "use-reexport-xmod-shadow.json"
+        self.assertEqual(inventory(shadow_root, shadow_base).returncode, 0)
+        write(
+            shadow_root,
+            "src/store/ladybug/child.rs",
+            "macro_rules! selected { () => { 3 }; }\n"
+            "pub(crate) use selected as chosen;\n",
+        )
+        write(
+            shadow_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n#[macro_use] mod b;\nmod child;\n",
+        )
+        result = verify(shadow_base, shadow_root, "--move-map", str(xmod_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        # Undeclared orphan file in macro-bearing tree must fail closed.
+        orphan_root = self.root / "use-reexport-orphan"
+        write(orphan_root, "src/store/ladybug/a.rs", a_src)
+        write(
+            orphan_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\npub(crate) use selected as chosen;\n",
+        )
+        orphan_base = self.root / "use-reexport-orphan.json"
+        self.assertEqual(inventory(orphan_root, orphan_base).returncode, 0)
+        write(
+            orphan_root,
+            "src/store/ladybug/orphan.rs",
+            "pub(crate) use selected as chosen;\n",
+        )
+        write(orphan_root, "src/store/ladybug.rs", "#[macro_use] mod a;\n")
+        orphan_map = self.root / "use-reexport-orphan-map.json"
+        orphan_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "use:store::ladybug::import#1": (
+                            "use:store::ladybug::orphan::import#1"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(orphan_base, orphan_root, "--move-map", str(orphan_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "missing enclosing module declaration", result.stdout + result.stderr
+        )
+
+        # 5. Duplicate identical use items + reversed base manifest + non-macro control.
+        dup_root = self.root / "use-reexport-dup"
+        write(dup_root, "src/store/ladybug/a.rs", a_src)
+        write(dup_root, "src/store/ladybug/b.rs", b_src)
+        write(
+            dup_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "pub(crate) use selected as chosen;\n"
+            "#[macro_use] mod b;\n"
+            "pub(crate) use selected as chosen;\n",
+        )
+        dup_base = self.root / "use-reexport-dup.json"
+        self.assertEqual(inventory(dup_root, dup_base).returncode, 0)
+        dup_doc = json.loads(dup_base.read_text(encoding="utf-8"))
+        dup_doc["items"] = list(reversed(dup_doc["items"]))
+        dup_rev_base = self.root / "use-reexport-dup-rev.json"
+        dup_rev_base.write_text(json.dumps(dup_doc), encoding="utf-8")
+        result = verify(dup_rev_base, dup_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            dup_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            "pub(crate) use selected as chosen;\n"
+            "pub(crate) use selected as chosen;\n",
+        )
+        result = verify(dup_rev_base, dup_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+
+        plain_root = self.root / "use-reexport-plain-fn"
+        write(
+            plain_root,
+            "src/store/ladybug.rs",
+            "use std::fmt;\nfn helper() {}\n",
+        )
+        plain_base = self.root / "use-reexport-plain-fn.json"
+        self.assertEqual(inventory(plain_root, plain_base).returncode, 0)
+        write(
+            plain_root,
+            "src/store/ladybug.rs",
+            "fn helper() {}\nuse std::fmt;\n",
+        )
+        result = verify(plain_base, plain_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_enclosing_module_order_controls_pass(self) -> None:
         a_source = "macro_rules! pick { () => { 1 }; }\n"
         b_source = "macro_rules! pick { () => { 2 }; }\n"

@@ -1490,6 +1490,12 @@ def _ordered_tokens(items: list[dict]) -> list[dict]:
     return [item for item in items if item["kind"] in ("use", "extern")]
 
 
+def _ordered_key_ordinal(item: dict) -> int:
+    leaf = _leaf_name(item["key"])
+    _, sep, tail = leaf.rpartition("#")
+    return int(tail) if sep and tail.isdigit() else 0
+
+
 def _verify_ordered_items(
     base_items: list[dict],
     current_items: list[dict],
@@ -1520,41 +1526,78 @@ def _verify_ordered_items(
         else:
             effective_current.append(item)
 
+    ordered_sort_key = lambda entry: (
+        entry["file"],
+        entry["line"],
+        _ordered_key_ordinal(entry),
+        entry["key"],
+    )
+    effective_base.sort(key=ordered_sort_key)
+    effective_current.sort(key=ordered_sort_key)
+
     current_left = list(effective_current)
     base_module_hashes = Counter(
         (_item_enclosing_module(item), item["hash"]) for item in effective_base
     )
     unmatched_base: list[dict] = []
+    # Pass 1: declared move-map renames.
     for base_item in effective_base:
         base_key = base_item["key"]
-        if base_key in renames:
-            used_renames.add(base_key)
-            target = renames[base_key]
-            target_idx = next(
-                (
-                    idx
-                    for idx, current_item in enumerate(current_left)
-                    if current_item["key"] == target
-                ),
-                None,
+        if base_key not in renames:
+            continue
+        used_renames.add(base_key)
+        target = renames[base_key]
+        target_idx = next(
+            (
+                idx
+                for idx, current_item in enumerate(current_left)
+                if current_item["key"] == target
+            ),
+            None,
+        )
+        if target_idx is None:
+            failures.append(
+                f"missing: {base_key} (move-map target {target} not found)"
             )
-            if target_idx is None:
-                failures.append(
-                    f"missing: {base_key} (move-map target {target} not found)"
-                )
-                continue
-            current_item = current_left.pop(target_idx)
-            if current_item["hash"] != base_item["hash"]:
-                failures.append(f"changed: {base_key} (moved to {target})")
-            elif matched_pairs is not None and base_item["kind"] != "use":
+            continue
+        current_item = current_left.pop(target_idx)
+        if current_item["hash"] != base_item["hash"]:
+            failures.append(f"changed: {base_key} (moved to {target})")
+        elif matched_pairs is not None:
+            matched_pairs.append((base_item, current_item))
+
+    # Pass 2: approved-delta hash changes match by key before hash fallback.
+    for base_item in effective_base:
+        base_key = base_item["key"]
+        if base_key in renames or base_key not in valid_changes:
+            continue
+        match_idx = next(
+            (
+                idx
+                for idx, current_item in enumerate(current_left)
+                if current_item["key"] == base_key
+            ),
+            None,
+        )
+        if match_idx is None:
+            unmatched_base.append(base_item)
+        else:
+            current_item = current_left.pop(match_idx)
+            if matched_pairs is not None:
                 matched_pairs.append((base_item, current_item))
+
+    # Pass 3: remaining items match by kind, hash, and enclosing module.
+    for base_item in effective_base:
+        base_key = base_item["key"]
+        if base_key in renames or base_key in valid_changes:
             continue
         module = _item_enclosing_module(base_item)
         match_idx = next(
             (
                 idx
                 for idx, current_item in enumerate(current_left)
-                if current_item["hash"] == base_item["hash"]
+                if current_item["kind"] == base_item["kind"]
+                and current_item["hash"] == base_item["hash"]
                 and _item_enclosing_module(current_item) == module
             ),
             None,
@@ -1563,7 +1606,7 @@ def _verify_ordered_items(
             unmatched_base.append(base_item)
         else:
             current_item = current_left.pop(match_idx)
-            if matched_pairs is not None and base_item["kind"] != "use":
+            if matched_pairs is not None:
                 matched_pairs.append((base_item, current_item))
 
     for base_item in unmatched_base:
@@ -1602,9 +1645,7 @@ def _verify_ordered_items(
 
     def groups(items: list[dict]) -> dict[tuple[str, str], list[str]]:
         grouped: dict[tuple[str, str], list[dict]] = {}
-        for item in sorted(
-            items, key=lambda entry: (entry["file"], entry["line"], entry["key"])
-        ):
+        for item in sorted(items, key=ordered_sort_key):
             grouped.setdefault((item["kind"], _item_enclosing_module(item)), []).append(
                 item
             )
@@ -1647,13 +1688,9 @@ def _verify_macro_sensitive_order(
     macro_sensitive_kinds = {"mod", "macro_rules", "macro_call"}
     base_by_module: dict[str, list[dict]] = {}
     for item in base_items:
-        if item["kind"] == "use":
-            continue
         base_by_module.setdefault(_item_enclosing_module(item), []).append(item)
     current_by_module: dict[str, list[dict]] = {}
     for item in current_items:
-        if item["kind"] == "use":
-            continue
         current_by_module.setdefault(_item_enclosing_module(item), []).append(item)
     for module in sorted(set(base_by_module) & set(current_by_module)):
         base_group = sorted(
@@ -1663,38 +1700,55 @@ def _verify_macro_sensitive_order(
             current_by_module[module], key=lambda item: (item["file"], item["line"])
         )
         current_pos = {item["key"]: idx for idx, item in enumerate(current_group)}
-        claimed_extern_idxs = {
-            idx
-            for idx, item in enumerate(current_group)
-            if item["kind"] == "extern" and item["key"] in valid_additions
+        base_keys = {item["key"] for item in base_group}
+        incoming_rename_targets = {
+            target for src, target in renames.items() if src not in base_keys
         }
-        extern_targets: dict[int, int] = {}
-        for idx, item in enumerate(base_group):
-            if item["kind"] != "extern":
-                continue
-            key = item["key"]
-            if key in renames:
-                target_idx = current_pos.get(renames[key])
-                if (
-                    target_idx is not None
-                    and current_group[target_idx]["kind"] == "extern"
-                    and target_idx not in claimed_extern_idxs
-                ):
-                    extern_targets[idx] = target_idx
-                    claimed_extern_idxs.add(target_idx)
-            elif key in valid_changes:
-                target_idx = current_pos.get(key)
-                if (
-                    target_idx is not None
-                    and current_group[target_idx]["kind"] == "extern"
-                    and target_idx not in claimed_extern_idxs
-                ):
-                    extern_targets[idx] = target_idx
-                    claimed_extern_idxs.add(target_idx)
+        ordered_claimed: dict[str, set[int]] = {}
+        ordered_targets: dict[str, dict[int, int]] = {}
+        for ordered_kind in ("use", "extern"):
+            claimed_idxs = {
+                idx
+                for idx, item in enumerate(current_group)
+                if item["kind"] == ordered_kind
+                and (
+                    item["key"] in valid_additions
+                    or item["key"] in incoming_rename_targets
+                )
+            }
+            targets: dict[int, int] = {}
+            for idx, item in enumerate(base_group):
+                if item["kind"] != ordered_kind:
+                    continue
+                key = item["key"]
+                if key in renames:
+                    target_idx = current_pos.get(renames[key])
+                    if (
+                        target_idx is not None
+                        and current_group[target_idx]["kind"] == ordered_kind
+                        and target_idx not in claimed_idxs
+                    ):
+                        targets[idx] = target_idx
+                        claimed_idxs.add(target_idx)
+                elif key in valid_changes:
+                    target_idx = current_pos.get(key)
+                    if (
+                        target_idx is not None
+                        and current_group[target_idx]["kind"] == ordered_kind
+                        and target_idx not in claimed_idxs
+                    ):
+                        targets[idx] = target_idx
+                        claimed_idxs.add(target_idx)
+            ordered_claimed[ordered_kind] = claimed_idxs
+            ordered_targets[ordered_kind] = targets
         claimed_macro_call_idxs = {
             idx
             for idx, item in enumerate(current_group)
-            if item["kind"] == "macro_call" and item["key"] in valid_additions
+            if item["kind"] == "macro_call"
+            and (
+                item["key"] in valid_additions
+                or item["key"] in incoming_rename_targets
+            )
         }
         macro_call_targets: dict[int, int] = {}
         for idx, item in enumerate(base_group):
@@ -1721,22 +1775,25 @@ def _verify_macro_sensitive_order(
         common_base: list[tuple[int, dict, int]] = []
         for idx, item in enumerate(base_group):
             key = item["key"]
-            if item["kind"] == "extern":
-                if idx in extern_targets:
-                    common_base.append((idx, item, extern_targets[idx]))
-                elif key not in renames:
+            if item["kind"] in ("use", "extern"):
+                kind = item["kind"]
+                targets = ordered_targets[kind]
+                claimed_idxs = ordered_claimed[kind]
+                if idx in targets:
+                    common_base.append((idx, item, targets[idx]))
+                elif key not in renames and key not in valid_changes:
                     match_idx = next(
                         (
                             c_idx
                             for c_idx, c_item in enumerate(current_group)
-                            if c_item["kind"] == "extern"
-                            and c_idx not in claimed_extern_idxs
+                            if c_item["kind"] == kind
+                            and c_idx not in claimed_idxs
                             and c_item["hash"] == item["hash"]
                         ),
                         None,
                     )
                     if match_idx is not None:
-                        claimed_extern_idxs.add(match_idx)
+                        claimed_idxs.add(match_idx)
                         common_base.append((idx, item, match_idx))
                 continue
             if item["kind"] == "macro_call":
@@ -1874,15 +1931,11 @@ def _verify_inherited_macro_scope(
 ) -> None:
     base_by_module: dict[str, list[dict]] = {}
     for item in base_items:
-        if item["kind"] == "use":
-            continue
         base_by_module.setdefault(_item_enclosing_module(item), []).append(item)
     for entries in base_by_module.values():
         entries.sort(key=lambda entry: (entry["file"], entry["line"]))
     current_by_module: dict[str, list[dict]] = {}
     for item in current_items:
-        if item["kind"] == "use":
-            continue
         current_by_module.setdefault(_item_enclosing_module(item), []).append(item)
     for entries in current_by_module.values():
         entries.sort(key=lambda entry: (entry["file"], entry["line"]))
@@ -1890,8 +1943,6 @@ def _verify_inherited_macro_scope(
     current_bearing = _macro_bearing_modules(current_items)
     base_to_current_key = {b["key"]: c["key"] for b, c in matched_pairs}
     for base_item, current_item in matched_pairs:
-        if base_item["kind"] == "use":
-            continue
         base_scope = _inherited_macro_scope(base_item, base_by_module, base_bearing)
         current_scope = _inherited_macro_scope(
             current_item, current_by_module, current_bearing
