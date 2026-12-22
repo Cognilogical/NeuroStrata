@@ -33,7 +33,7 @@ You are an autonomous task-completion subagent governed by the **NeuroStrata 3-T
   - `neurostrata_related` (`namespace`, `id`, `max_hops`)
   - `neurostrata_search_memory` (`mode`: `"hybrid"` (default) | `"vector"` | `"lexical"` | `"lexical-inhouse"`, optional `include_references: true`)
   - `neurostrata_sparql_query`
-- Every lookup increments `task.graph_queries_count` and records into `.NeuroStrata/session_queries.json`.
+- A file lookup (`neurostrata_memories_for_file`, or each file of a `neurostrata_context_plan` file touch) records its path in `.NeuroStrata/session_queries.json` and does not change the task. Other graph tools record the same way and also add one to `graph_queries_count` on the namespace's lowest-id in-progress task.
 - **Verifiable Graph-First predicate:** Before editing any file, check whether its path and governing memory IDs (`mem-...`) are already listed under `### NeuroStrata Task & Graph Context` in your prompt. For any file you touch that is NOT listed in that block, call `neurostrata_memories_for_file` first.
 - When touching external crates/libraries/SDKs, query `tools.context7["resolve-library-id"]` and `tools.context7["query-docs"]` via `execute` so implementations use idiomatic APIs.
 
