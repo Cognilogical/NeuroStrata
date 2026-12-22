@@ -321,12 +321,22 @@ export interface SessionEventBody {
     occurred_at?: string;
     /** Only the daemon's recall epoch starts over; nothing else is applied. */
     recall_only?: boolean;
+    /** The report's identity, the same on every send of it: once its
+     *  occurred_at is too old for the daemon to trust, an end resent after a
+     *  revival is still known as the end already applied, not a new one. */
+    event_id?: string;
 }
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export declare const SESSION_EVENT_TIMEOUT_MS = 1500;
 /** Reports kept for a retry, oldest dropped first. */
 export declare const SESSION_EVENT_PENDING_MAX = 10;
-/** A report older than this no longer describes the session; it is dropped. */
+/** A report older than this is dropped, and claims go stale as usual. The
+ *  daemon trusts an end's occurred_at only up to 300 s old
+ *  (OCCURRED_AT_SKEW_SECS in src/task/session_events.rs); a report sent
+ *  later is stamped with receipt time, which can fall after the start that
+ *  replaced the session and cost the /clear handover. The 10 s margin
+ *  covers the daemon's whole-second check. A Rust test keeps this below the
+ *  daemon's value. */
 export declare const SESSION_EVENT_PENDING_TTL_MS: number;
 /** How far a queued report's stamp may lie ahead of the reader's clock and
  *  still be live (#672 PR #631 P3-18): two runners re-queueing out of

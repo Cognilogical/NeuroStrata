@@ -1112,7 +1112,10 @@ pub fn saw_end_event(claim: &Claim, event_id: &str) -> bool {
 /// Whether a timed session-end report repeats an end from before the claim
 /// was last taken or revived: `event_at` is when the session ended on the
 /// client, and an end from before the claim cycle belongs to a previous one.
-pub fn is_replayed_end(claim: &Claim, event_at: Option<i64>) -> bool {
+/// Stamps are whole seconds, so an end in the revival's own second is a
+/// replay unless `new_event` says its event id is one this claim has not
+/// seen: a new end in that second ends the claim.
+pub fn is_replayed_end(claim: &Claim, event_at: Option<i64>, new_event: bool) -> bool {
     let Some(t) = event_at else {
         return false;
     };
@@ -1121,7 +1124,7 @@ pub fn is_replayed_end(claim: &Claim, event_at: Option<i64>) -> bool {
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(at.trim()).ok())
             .map(|at| at.timestamp())
     };
-    epoch(&claim.revived_at).is_some_and(|revived| t <= revived)
+    epoch(&claim.revived_at).is_some_and(|revived| t < revived || (t == revived && !new_event))
         || epoch(&claim.claimed_at).is_some_and(|claimed| t < claimed)
 }
 
@@ -1699,10 +1702,21 @@ mod tests {
         let mut c = claim(100);
         let _ = end_claim(&mut c, EndReason::SessionEnded, &ts(90), None, None);
         revive(&mut c, &ts(50));
-        assert!(is_replayed_end(&c, Some(NOW - 90)), "the old end");
-        assert!(is_replayed_end(&c, Some(NOW - 50)), "at the revival");
-        assert!(!is_replayed_end(&c, Some(NOW - 40)), "a later end");
-        assert!(!is_replayed_end(&c, None), "untimed is not judged here");
+        assert!(is_replayed_end(&c, Some(NOW - 90), false), "the old end");
+        assert!(
+            is_replayed_end(&c, Some(NOW - 90), true),
+            "a new id, still old"
+        );
+        assert!(is_replayed_end(&c, Some(NOW - 50), false), "at the revival");
+        assert!(
+            !is_replayed_end(&c, Some(NOW - 50), true),
+            "a new end in that second"
+        );
+        assert!(!is_replayed_end(&c, Some(NOW - 40), false), "a later end");
+        assert!(
+            !is_replayed_end(&c, None, false),
+            "untimed is not judged here"
+        );
     }
 
     #[test]

@@ -2624,14 +2624,24 @@ export interface SessionEventBody {
   occurred_at?: string
   /** Only the daemon's recall epoch starts over; nothing else is applied. */
   recall_only?: boolean
+  /** The report's identity, the same on every send of it: once its
+   *  occurred_at is too old for the daemon to trust, an end resent after a
+   *  revival is still known as the end already applied, not a new one. */
+  event_id?: string
 }
 
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export const SESSION_EVENT_TIMEOUT_MS = 1500
 /** Reports kept for a retry, oldest dropped first. */
 export const SESSION_EVENT_PENDING_MAX = 10
-/** A report older than this no longer describes the session; it is dropped. */
-export const SESSION_EVENT_PENDING_TTL_MS = 10 * 60 * 1000
+/** A report older than this is dropped, and claims go stale as usual. The
+ *  daemon trusts an end's occurred_at only up to 300 s old
+ *  (OCCURRED_AT_SKEW_SECS in src/task/session_events.rs); a report sent
+ *  later is stamped with receipt time, which can fall after the start that
+ *  replaced the session and cost the /clear handover. The 10 s margin
+ *  covers the daemon's whole-second check. A Rust test keeps this below the
+ *  daemon's value. */
+export const SESSION_EVENT_PENDING_TTL_MS = 290 * 1000
 /** How far a queued report's stamp may lie ahead of the reader's clock and
  *  still be live (#672 PR #631 P3-18): two runners re-queueing out of
  *  order, or a small clock step, must not drop a live report — but a
@@ -2906,7 +2916,14 @@ function enqueuePendingSessionEvent(
   // later still carries when it happened, so the daemon's handover grace
   // survives the delay. (Direct sends stamp it in sendSessionEvent.)
   if (!stored.occurred_at) stored.occurred_at = new Date(now).toISOString()
-  const entry: PendingSessionEvent = { id: randomUUID(), at: now, body: stored }
+  // The report keeps one identity across sends: a direct send's event_id
+  // becomes the queued entry's id, and every flush sends it again.
+  if (!stored.event_id) stored.event_id = randomUUID()
+  const entry: PendingSessionEvent = {
+    id: stored.event_id,
+    at: now,
+    body: stored
+  }
   if (transcriptPath) entry.transcript_path = transcriptPath
   if (auth) entry.auth = auth
   const saved = mutateSessionFileLocked(
@@ -3016,13 +3033,15 @@ function dropPendingSessionEvent(
 }
 
 /** The report as it is sent: its excerpt read again from the transcript,
- *  and (for entries queued before the stamp existed) its event time from
- *  when it was queued. */
+ *  and (for entries queued before the stamp or the identity existed) its
+ *  event time from when it was queued and the entry's id as its event_id. */
 function pendingBody(e: PendingSessionEvent): SessionEventBody {
   const excerpt = lastAssistantExcerpt(e.transcript_path)
-  const body = e.body.occurred_at
-    ? e.body
-    : { ...e.body, occurred_at: new Date(e.at).toISOString() }
+  const body = {
+    ...e.body,
+    occurred_at: e.body.occurred_at || new Date(e.at).toISOString(),
+    event_id: e.body.event_id || e.id
+  }
   return excerpt ? { ...body, excerpt } : body
 }
 
@@ -3209,12 +3228,16 @@ export class NeuroStrataMCPClient {
     projectRoot: string,
     transcriptPath?: string
   ): Promise<SessionEventResult> {
-    // Every report carries its event time, direct or queued: the daemon
-    // tells a replay (stamped when the event happened) from a later real
-    // end (stamped after a revival) by it, and the grace runs from it.
-    const body = rawBody.occurred_at
-      ? rawBody
-      : { ...rawBody, occurred_at: new Date().toISOString() }
+    // Every report carries its event time and identity, direct or queued:
+    // the daemon tells a replay (stamped when the event happened, with the
+    // id it already applied) from a later real end (stamped after a
+    // revival, with a new id) by them, and the grace runs from the time.
+    // The queued entry takes the same id, so every flush resends it.
+    const body = {
+      ...rawBody,
+      occurred_at: rawBody.occurred_at || new Date().toISOString(),
+      event_id: rawBody.event_id || randomUUID()
+    }
     const now = Date.now()
     const auth = sessionEventAuthBinding(this.endpoint, this.token)
     // At the cap, deliver the older queued reports before persisting this

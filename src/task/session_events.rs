@@ -1465,8 +1465,11 @@ async fn note_session_tasks(
         let saw_claim_event = safe_end_event
             .as_deref()
             .is_some_and(|event_id| claim::saw_end_event(&held, event_id));
+        // An end with an event id this claim has not applied is a new end,
+        // even in the revival's own second (stamps are whole seconds).
+        let new_end_event = safe_end_event.is_some() && !saw_claim_event && !saw_event;
         let replayed_end = end
-            && (claim::is_replayed_end(&held, event_at)
+            && (claim::is_replayed_end(&held, event_at, new_end_event)
                 || (event_at.is_none()
                     && held.revived_at.is_some()
                     && safe_end_event.is_some()
@@ -4952,6 +4955,121 @@ mod tests {
         let c = claim_of(&f.store, "t-1").await;
         assert!(c.ended.is_none(), "still live after the replayed end");
         assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 1);
+    }
+
+    /// The plugin keeps an unsent report only while the daemon still trusts
+    /// its occurred_at: past OCCURRED_AT_SKEW_SECS an end is stamped at
+    /// receipt, after the start that replaced its session, and the /clear
+    /// handover is lost. The two values live in two languages, so this
+    /// reads the plugin's constant and keeps it below the daemon's.
+    #[test]
+    fn the_plugin_keeps_a_report_only_while_the_daemon_trusts_its_time() {
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/core/index.ts");
+        let src = std::fs::read_to_string(&core).expect("plugins/core/index.ts");
+        let decl = "export const SESSION_EVENT_PENDING_TTL_MS = ";
+        let at = src
+            .find(decl)
+            .expect("SESSION_EVENT_PENDING_TTL_MS in plugins/core/index.ts");
+        let rest = &src[at + decl.len()..];
+        let expr = rest.lines().next().expect("the constant's value");
+        let ttl_ms: i64 = expr
+            .split('*')
+            .map(|n| n.trim().replace('_', "").parse::<i64>().expect(expr))
+            .product();
+        assert!(
+            ttl_ms < OCCURRED_AT_SKEW_SECS * 1000,
+            "plugin TTL {ttl_ms} ms must stay below the daemon's {OCCURRED_AT_SKEW_SECS} s"
+        );
+    }
+
+    /// An end and the start that replaces it, both flushed 4 minutes late
+    /// (the plugin's queue keeps them just under 5), still hand over: both
+    /// keep their event times.
+    #[tokio::test]
+    async fn an_end_and_start_flushed_four_minutes_late_still_hand_over() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 200).await;
+        let mut end = event("end", "ses-a", &f.root());
+        end["occurred_at"] = json!(utc(NOW));
+        send(&f, "admin", end, NOW + 240).await;
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        start["occurred_at"] = json!(utc(NOW + 5));
+        let reply = send(&f, "admin", start, NOW + 240).await;
+        let c = claim_of(&f.store, "t-1").await;
+        assert_eq!(c.holder.session_id, "ses-c", "{reply}");
+    }
+
+    /// An end resent with its event_id after the claim revived is the end
+    /// already applied: within the window (timed) and past it (untimed, as
+    /// an older plugin's queue could send it), it leaves the claim live.
+    #[tokio::test]
+    async fn an_end_resent_with_its_event_id_spares_a_revived_claim() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let mut first = event("end", "ses-a", &f.root());
+        first["occurred_at"] = json!(utc(NOW + 5));
+        first["event_id"] = json!("evt-1");
+        send(&f, "admin", first.clone(), NOW + 5).await;
+        assert!(claim_of(&f.store, "t-1").await.ended.is_some());
+        let root = f.root();
+        assert!(
+            crate::task::resolve::renew_seen_at(
+                &f.store,
+                NS,
+                "t-1",
+                "ses-a",
+                NOW + 30,
+                Some(root.as_str()),
+                crate::task::claim::ReviveCall::Write,
+            )
+            .await,
+            "the holder's call revives"
+        );
+        for received in [NOW + 290, NOW + 400] {
+            let again = send(&f, "admin", first.clone(), received).await;
+            let c = claim_of(&f.store, "t-1").await;
+            assert!(
+                c.ended.is_none(),
+                "received at +{}: {again}",
+                received - NOW
+            );
+        }
+    }
+
+    /// Stamps are whole seconds: an end in the same second as the revival
+    /// is told apart by its event_id. A new id ends the claim; the id of the
+    /// end already applied does not.
+    #[tokio::test]
+    async fn an_end_in_the_revival_second_is_judged_by_its_event_id() {
+        for (id, ends) in [("evt-2", true), ("evt-1", false)] {
+            let f = fixture().await;
+            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+            let mut first = event("end", "ses-a", &f.root());
+            first["occurred_at"] = json!(utc(NOW + 5));
+            first["event_id"] = json!("evt-1");
+            send(&f, "admin", first, NOW + 5).await;
+            let root = f.root();
+            assert!(
+                crate::task::resolve::renew_seen_at(
+                    &f.store,
+                    NS,
+                    "t-1",
+                    "ses-a",
+                    NOW + 30,
+                    Some(root.as_str()),
+                    crate::task::claim::ReviveCall::Write,
+                )
+                .await,
+                "the holder's call revives"
+            );
+            let mut second = event("end", "ses-a", &root);
+            second["occurred_at"] = json!(utc(NOW + 30));
+            second["event_id"] = json!(id);
+            let reply = send(&f, "admin", second, NOW + 30).await;
+            let c = claim_of(&f.store, "t-1").await;
+            assert_eq!(c.ended.is_some(), ends, "{id}: {reply}");
+        }
     }
 
     /// A revived claim that got no handoff is still spared a repeated timed

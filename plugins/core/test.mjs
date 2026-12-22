@@ -18587,7 +18587,11 @@ describe('session start, end and compaction reports', () => {
         {}
       )
       assert.equal(d.reports.length, 1)
-      const { occurred_at: occurredAt, ...report } = d.reports[0]
+      const {
+        occurred_at: occurredAt,
+        event_id: eventId,
+        ...report
+      } = d.reports[0]
       assert.deepEqual(report, {
         namespace: 'LifecycleNs',
         session_id: 'ses-a',
@@ -18596,6 +18600,7 @@ describe('session start, end and compaction reports', () => {
         reason: 'manual',
         excerpt: 'Wrote the parser.'
       })
+      assert.equal(typeof eventId, 'string', 'direct sends carry an event_id')
       assert.equal(typeof occurredAt, 'string', 'direct sends stamp event time')
       assert.ok(!Number.isNaN(Date.parse(occurredAt)))
     } finally {
@@ -18764,7 +18769,8 @@ describe('session start, end and compaction reports', () => {
 
 import {
   queuePendingSessionEvent,
-  sessionEventAuthBinding
+  sessionEventAuthBinding,
+  SESSION_EVENT_PENDING_TTL_MS
 } from './dist/index.js'
 
 describe('pending lifecycle reports stay until the daemon takes them', () => {
@@ -19532,6 +19538,75 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         pendingOf(root).map((e) => [e.id, e.body.kind]),
         [[second, 'start']]
       )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // The daemon trusts an end's occurred_at only up to 300 s old; a report
+  // sent later is stamped at receipt and can land after the start that
+  // replaced its session, costing the /clear handover.
+  it("a report is kept just under the daemon's 5 minutes, then dropped", async () => {
+    assert.ok(SESSION_EVENT_PENDING_TTL_MS < 300 * 1000)
+    assert.ok(SESSION_EVENT_PENDING_TTL_MS >= 280 * 1000)
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const now = Date.now()
+      queuePendingSessionEvent(
+        root,
+        report('end', 'ses-old'),
+        now - SESSION_EVENT_PENDING_TTL_MS - 1000
+      )
+      queuePendingSessionEvent(
+        root,
+        report('end', 'ses-live'),
+        now - SESSION_EVENT_PENDING_TTL_MS + 5000
+      )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports.map((r) => r.session_id),
+        ['ses-live']
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a report keeps one event_id across its direct send and every flush', async () => {
+    const d = await daemon(503)
+    const root = folder()
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const sent = await client.sendSessionEvent(report('end', 'ses-a'), root)
+      assert.equal(sent.ok, false)
+      const [kept] = pendingOf(root)
+      assert.equal(typeof kept.body.event_id, 'string')
+      assert.equal(kept.id, kept.body.event_id)
+      assert.equal(await client.flushSessionEvents(root), false)
+      d.state.status = 200
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.equal(d.reports.length, 3)
+      assert.deepEqual(
+        d.reports.map((r) => r.event_id),
+        [kept.id, kept.id, kept.id]
+      )
+      // A second report is a new event.
+      await client.sendSessionEvent(report('end', 'ses-a'), root)
+      assert.equal(d.reports.length, 4)
+      assert.notEqual(d.reports[3].event_id, kept.id)
     } finally {
       d.close()
       rmSync(root, { recursive: true, force: true })
