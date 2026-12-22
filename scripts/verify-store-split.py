@@ -3480,8 +3480,17 @@ def verify_tree(
         failures,
         matched_pairs,
     )
+    declared_renames = dict(renames)
+    declared_renames.update(
+        {source: entry[0] for source, entry in valid_upstream_renames.items()}
+    )
     _verify_macro_sensitive_order(
-        base_items, current_items, renames, valid_additions, valid_changes, failures
+        base_items,
+        current_items,
+        declared_renames,
+        valid_additions,
+        valid_changes,
+        failures,
     )
     remaining = {
         key: item

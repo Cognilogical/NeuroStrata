@@ -6391,6 +6391,49 @@ pub(crate) type Alias<T> = Vec<T>;
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("lowercase 40-hex sha", result.stderr)
 
+        # 6. Approved renames may not swap two macro producers past each other.
+        swap_root = self.root / "r6-swap"
+        write(
+            swap_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n#[macro_use] mod b;\nfn tail() -> i32 { 0 }\n",
+        )
+        write(swap_root, "src/store/ladybug/a.rs", macro_a)
+        write(swap_root, "src/store/ladybug/b.rs", "macro_rules! pick2 { () => { 2 }; }\n")
+        swap_base = self.root / "r6-swap-base.json"
+        self.assertEqual(inventory(swap_root, swap_base).returncode, 0)
+        write(
+            swap_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod c;\n#[macro_use] mod d;\nfn tail() -> i32 { 0 }\n",
+        )
+        (swap_root / "src/store/ladybug/a.rs").rename(swap_root / "src/store/ladybug/d.rs")
+        (swap_root / "src/store/ladybug/b.rs").rename(swap_root / "src/store/ladybug/c.rs")
+        swap_cur = self.root / "r6-swap-cur.json"
+        self.assertEqual(inventory(swap_root, swap_cur).returncode, 0)
+        swap_base_items = items(swap_base)
+        swap_cur_items = items(swap_cur)
+        swap_delta = delta(
+            "r6-swap",
+            renames=[
+                {
+                    "from": "mod:store::ladybug::a",
+                    "to": "mod:store::ladybug::d",
+                    "from_hash": swap_base_items["mod:store::ladybug::a"]["hash"],
+                    "to_hash": swap_cur_items["mod:store::ladybug::d"]["hash"],
+                },
+                {
+                    "from": "mod:store::ladybug::b",
+                    "to": "mod:store::ladybug::c",
+                    "from_hash": swap_base_items["mod:store::ladybug::b"]["hash"],
+                    "to_hash": swap_cur_items["mod:store::ladybug::c"]["hash"],
+                },
+            ],
+        )
+        result = verify(swap_base, swap_root, "--approved-delta", str(swap_delta))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("declaration order", result.stdout + result.stderr)
+
     def test_upstream_delta_pin_resolves_in_git(self) -> None:
         delta = load_strict_json(M0_GUARD_DELTA_ARTIFACT)
         pin = delta["upstream"]["commit"]
