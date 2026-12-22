@@ -62,6 +62,23 @@ for file in "${files[@]}"; do
         mv "$file.fake.tmp" "$file"
     fi
 done
+# Simulate an external mutation of a staged worktree path mid-run (S2).
+if [ -n "${FAKE_MUTATE_WORKTREE_FILE:-}" ] && [ -n "${FAKE_MUTATE_WORKTREE_CONTENT:-}" ]; then
+    printf '%s\n' "$FAKE_MUTATE_WORKTREE_CONTENT" > "$FAKE_MUTATE_WORKTREE_FILE"
+fi
+# Simulate a vanished temp-checkout source (S4).
+if [ -n "${FAKE_DELETE_CHECKOUT_BASENAME:-}" ]; then
+    for file in "${files[@]}"; do
+        case "$file" in
+            *"$FAKE_DELETE_CHECKOUT_BASENAME") rm -f "$file" ;;
+        esac
+    done
+fi
+# Simulate a real copy-back failure by making a destination dir non-writable
+# after the fixer tools have run (S7 real failing copy).
+if [ -n "${FAKE_CHMOD_DIR_AFTER_FIX:-}" ]; then
+    chmod 0555 "$FAKE_CHMOD_DIR_AFTER_FIX" || exit 1
+fi
 exit 0
 RUSTFMT_EOF
     chmod +x "$bindir/rustfmt"
@@ -118,6 +135,7 @@ SH_EOF
     # Copy wrapper for the rollback fixture. It delegates to the real cp but
     # fails on the copy-back of a chosen staged file (source under the index
     # snapshot's .../tree/), leaving backup and rollback copies untouched.
+    # It can also fail restores from backup (S3 residual coverage).
     cat > "$bindir/cp" <<'CP_EOF'
 #!/usr/bin/env bash
 echo "cp $*" >> "$FAKE_TOOL_LOG"
@@ -133,6 +151,17 @@ if [ -n "${FAKE_CP_FAIL_BASENAME:-}" ]; then
         esac
     done
 fi
+# Restore failures: trigger when copying FROM a backup source matching the
+# basename (not when backing up TO the backup dir).
+if [ -n "${FAKE_CP_FAIL_RESTORE_BASENAME:-}" ]; then
+    src_arg=""
+    for arg in "$@"; do
+        case "$arg" in -*) ;; *) if [ -z "$src_arg" ]; then src_arg="$arg"; fi ;; esac
+    done
+    case "$src_arg" in
+        *backup/*"$FAKE_CP_FAIL_RESTORE_BASENAME"*) fail=1 ;;
+    esac
+fi
 if [ "$fail" -eq 1 ]; then
     echo "fake cp failure: $*" >&2
     exit 1
@@ -140,6 +169,25 @@ fi
 exec /bin/cp "$@"
 CP_EOF
     chmod +x "$bindir/cp"
+
+    local real_git
+    real_git=$(command -v git)
+    cat > "$bindir/git" <<GIT_EOF
+#!/usr/bin/env bash
+# Do not log to FAKE_TOOL_LOG by default; existing fixtures assert that log is
+# empty when no formatter/linter ran. Log only intercepted failures.
+if [ "\${FAKE_GIT_ADD_FAIL:-}" = "1" ]; then
+    for arg in "\$@"; do
+        if [ "\$arg" = "add" ]; then
+            echo "git \$*" >> "\$FAKE_TOOL_LOG"
+            echo "fake git add failure" >&2
+            exit 1
+        fi
+    done
+fi
+exec "$real_git" "\$@"
+GIT_EOF
+    chmod +x "$bindir/git"
 
     cat > "$repo/node_modules/.bin/prettier" <<'PRETTIER_EOF'
 #!/usr/bin/env bash
@@ -643,7 +691,7 @@ test_copy_failure_rolls_back() {
     new_repo
     mkdir -p "$T_REPO/src"
     printf 'fn one() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/one.rs"
-    printf 'fn two() {}\n' > "$T_REPO/src/two.rs"
+    printf 'fn two() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/two.rs"
     git add -- src/one.rs src/two.rs
 
     local before after
@@ -670,6 +718,497 @@ test_copy_failure_rolls_back() {
     cleanup_repo
 }
 
+# S2 (ns-822): stale-check TOCTOU - revalidate before copy-back.
+test_midrun_worktree_mutation_aborts_without_overwrite() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn main() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/main.rs"
+    git add -- src/main.rs
+    local before_idx
+    before_idx=$(git diff --cached --binary | sha256sum | cut -d' ' -f1)
+
+    export FAKE_MUTATE_WORKTREE_FILE="$T_REPO/src/main.rs"
+    export FAKE_MUTATE_WORKTREE_CONTENT='fn main() { /* MIDRUN_USER_EDIT */ }'
+    run_fixer
+    unset FAKE_MUTATE_WORKTREE_FILE FAKE_MUTATE_WORKTREE_CONTENT
+
+    [ "$FIXER_EXIT" -ne 0 ] || {
+        echo "Mid-run worktree mutation was not detected" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    grep -Eqi 'drift|changed|stale|unstaged|partial|refus' "$T_TMPDIR/out.log" || {
+        echo "Missing drift diagnostic" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    [ "$(git diff --cached --binary | sha256sum | cut -d' ' -f1)" = "$before_idx" ] || {
+        echo "Index changed after mid-run mutation" >&2
+        cleanup_repo; return 1
+    }
+    grep -q 'MIDRUN_USER_EDIT' "$T_REPO/src/main.rs" || {
+        echo "Fixer overwrote the mid-run worktree mutation" >&2
+        cleanup_repo; return 1
+    }
+    if grep -q 'FIXED_RUSTFMT' "$T_REPO/src/main.rs"; then
+        echo "Fixer copy-back ran despite drift" >&2
+        cleanup_repo; return 1
+    fi
+    cleanup_repo
+}
+
+# S3 (ns-822): git add failure must trigger rollback, not leave mutated tree.
+test_git_add_failure_rolls_back_worktree() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn one() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/one.rs"
+    printf 'fn two() {}\n' > "$T_REPO/src/two.rs"
+    git add -- src/one.rs src/two.rs
+    local before
+    before=$(snapshot_hashes)
+
+    export FAKE_GIT_ADD_FAIL=1
+    run_fixer
+    unset FAKE_GIT_ADD_FAIL
+
+    [ "$FIXER_EXIT" -ne 0 ] || {
+        echo "git add failure was swallowed" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    if grep -q 'FIXED_RUSTFMT' "$T_REPO/src/one.rs"; then
+        echo "Worktree was not rolled back after git add failure" >&2
+        cleanup_repo; return 1
+    fi
+    [ "$(snapshot_hashes)" = "$before" ] || {
+        echo "Index/worktree changed after git add failure" >&2
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S3 (ns-822): restore failure must be reported, not claimed unchanged.
+test_restore_failure_is_reported() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn one() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/one.rs"
+    printf 'fn two() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/two.rs"
+    git add -- src/one.rs src/two.rs
+
+    export FAKE_CP_FAIL_BASENAME="two.rs"
+    # Restore failure when rolling back backup/0 (one.rs). Source arg is backup/0.
+    export FAKE_CP_FAIL_RESTORE_BASENAME="0"
+    run_fixer
+    unset FAKE_CP_FAIL_BASENAME FAKE_CP_FAIL_RESTORE_BASENAME
+
+    [ "$FIXER_EXIT" -ne 0 ] || {
+        echo "Restore failure was swallowed" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    if grep -q 'Rolled back copied paths; index and worktree are unchanged.' "$T_TMPDIR/out.log"; then
+        echo "Script claimed unchanged despite restore failure" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    fi
+    grep -Eqi 'rollback|restore|failed|manual' "$T_TMPDIR/out.log" || {
+        echo "Missing restore-failure diagnostic" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S4 (ns-822): missing temp-checkout source must fail and not restage.
+test_missing_temp_checkout_source_fails_without_restage() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn main() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/main.rs"
+    git add -- src/main.rs
+    local before
+    before=$(snapshot_hashes)
+
+    export FAKE_DELETE_CHECKOUT_BASENAME="main.rs"
+    run_fixer
+    unset FAKE_DELETE_CHECKOUT_BASENAME
+
+    [ "$FIXER_EXIT" -ne 0 ] || {
+        echo "Missing temp source was swallowed" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    grep -Eqi 'missing|source|checkout' "$T_TMPDIR/out.log" || {
+        echo "Missing missing-source diagnostic" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    [ "$(snapshot_hashes)" = "$before" ] || {
+        echo "Index/worktree changed after missing source" >&2
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S6 (ns-822): leading-dash filename fixed correctly.
+test_leading_dash_filename_fixed() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn dash() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/-bad.rs"
+    git add -- "$T_REPO/src/-bad.rs"
+    local before
+    before=$(git show -- :src/-bad.rs | sha256sum | cut -d' ' -f1)
+
+    run_fixer
+    [ "$FIXER_EXIT" -eq 0 ] || {
+        echo "Fixer failed on leading-dash filename" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    [ "$(git show :src/-bad.rs | sha256sum | cut -d' ' -f1)" != "$before" ] || {
+        echo "Leading-dash staged file was not fixed" >&2
+        cleanup_repo; return 1
+    }
+    grep -q 'FIXED_RUSTFMT' "$T_REPO/src/-bad.rs" || {
+        echo "Leading-dash fix not copied back" >&2
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S6 (ns-822): unchanged clean files keep inode/mtime.
+test_clean_files_not_rewritten() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn clean() {}\n' > "$T_REPO/src/clean.rs"
+    git add -- src/clean.rs
+    local inode_before mtime_before
+    inode_before=$(stat -c '%i' "$T_REPO/src/clean.rs" 2>/dev/null || stat -f '%i' "$T_REPO/src/clean.rs")
+    mtime_before=$(stat -c '%y' "$T_REPO/src/clean.rs" 2>/dev/null || stat -f '%m' "$T_REPO/src/clean.rs")
+
+    run_fixer
+    [ "$FIXER_EXIT" -eq 0 ] || {
+        echo "Fixer failed on clean file" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    local inode_after mtime_after
+    inode_after=$(stat -c '%i' "$T_REPO/src/clean.rs" 2>/dev/null || stat -f '%i' "$T_REPO/src/clean.rs")
+    mtime_after=$(stat -c '%y' "$T_REPO/src/clean.rs" 2>/dev/null || stat -f '%m' "$T_REPO/src/clean.rs")
+    [ "$inode_before" = "$inode_after" ] || {
+        echo "Clean file inode changed (rewritten unnecessarily)" >&2
+        cleanup_repo; return 1
+    }
+    [ "$mtime_before" = "$mtime_after" ] || {
+        echo "Clean file mtime changed (rewritten unnecessarily)" >&2
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S8 (ns-822): unmerged entries refused.
+test_unmerged_entries_refused() {
+    new_repo
+    printf 'base\n' > "$T_REPO/f.txt"
+    git add -- f.txt
+    git commit -qm base
+    git checkout -qb b1
+    printf 'b1\n' > "$T_REPO/f.txt"
+    git commit -qam b1
+    git checkout -qb b2 master
+    printf 'b2\n' > "$T_REPO/f.txt"
+    git commit -qam b2
+    git merge b1 >/dev/null 2>&1 || true
+    # leave unmerged
+
+    local before
+    before=$(git ls-files -u | sha256sum | cut -d' ' -f1)
+    run_fixer
+    [ "$FIXER_EXIT" -ne 0 ] || {
+        echo "Unmerged entries were accepted" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    grep -Eqi 'unmerged|conflict' "$T_TMPDIR/out.log" || {
+        echo "Missing unmerged-entry diagnostic" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    [ "$(git ls-files -u | sha256sum | cut -d' ' -f1)" = "$before" ] || {
+        echo "Unmerged state changed" >&2
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S8 (ns-822): intent-to-add entries refused.
+test_intent_to_add_refused() {
+    new_repo
+    printf 'fn main() {}\n' > "$T_REPO/src.rs"
+    git add -N -- src.rs
+    local before
+    before=$(snapshot_hashes)
+    run_fixer
+    [ "$FIXER_EXIT" -ne 0 ] || {
+        echo "Intent-to-add entry was accepted" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    grep -Eqi 'intent.to.add|unmerged|refused' "$T_TMPDIR/out.log" || {
+        echo "Missing intent-to-add diagnostic" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    [ "$(snapshot_hashes)" = "$before" ] || {
+        echo "Index/worktree changed on intent-to-add refusal" >&2
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S10 (ns-822): symlinked parent directory must not be written through.
+test_symlinked_parent_dir_not_followed() {
+    new_repo
+    mkdir -p "$T_REPO/src" "$T_TMPDIR/outside"
+    printf 'fn main() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/main.rs"
+    git add -- src/main.rs
+    # Replace src with a symlink to outside dir containing a same-named file.
+    rm -rf "$T_REPO/src"
+    ln -s "$T_TMPDIR/outside" "$T_REPO/src"
+    printf 'fn main() { /* FIXME_RUSTFMT */ }\n' > "$T_TMPDIR/outside/main.rs"
+
+    local outside_before
+    outside_before=$(sha256sum < "$T_TMPDIR/outside/main.rs" | cut -d' ' -f1)
+    run_fixer
+    local outside_after
+    outside_after=$(sha256sum < "$T_TMPDIR/outside/main.rs" | cut -d' ' -f1)
+
+    [ "$FIXER_EXIT" -ne 0 ] || {
+        echo "Symlinked parent dir was accepted" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    [ "$outside_before" = "$outside_after" ] || {
+        echo "Copy-back wrote through symlinked parent dir to outside target" >&2
+        cleanup_repo; return 1
+    }
+    grep -Eqi 'symlink|parent|refus|drift' "$T_TMPDIR/out.log" || {
+        echo "Missing symlinked-parent diagnostic" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S10 (ns-822): non-staged symlink in full index materialized tree is refused.
+test_non_staged_symlink_in_index_refused() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'target\n' > "$T_REPO/real.txt"
+    ln -s real.txt "$T_REPO/link.txt"
+    printf 'fn main() {}\n' > "$T_REPO/src/main.rs"
+    git add -- real.txt link.txt src/main.rs
+    git commit -qm base
+    # stage only main.rs change; link.txt remains in index as symlink but not staged
+    printf 'fn main() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/main.rs"
+    git add -- src/main.rs
+
+    local before
+    before=$(snapshot_hashes)
+    run_fixer
+    [ "$FIXER_EXIT" -ne 0 ] || {
+        echo "Non-staged symlink in materialized tree was accepted" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    grep -Eqi 'symlink' "$T_TMPDIR/out.log" || {
+        echo "Missing symlink diagnostic" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    [ "$(snapshot_hashes)" = "$before" ] || {
+        echo "Index/worktree changed despite symlink refusal" >&2
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S7 (ns-822): outside-repo hardlink sibling preserved on copy-back.
+test_copy_back_preserves_outside_repo_hardlink() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn one() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/one.rs"
+    git add -- src/one.rs
+    ln "$T_REPO/src/one.rs" "$T_TMPDIR/outside-hardlink.rs"
+
+    run_fixer
+    [ "$FIXER_EXIT" -eq 0 ] || {
+        echo "Fixer failed with outside hardlink sibling" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    grep -q 'FIXED_RUSTFMT' "$T_REPO/src/one.rs" || {
+        echo "Staged file was not fixed" >&2; cleanup_repo; return 1
+    }
+    grep -q 'FIXME_RUSTFMT' "$T_TMPDIR/outside-hardlink.rs" || {
+        echo "Outside-repo hardlink sibling was mutated" >&2
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S7 (ns-822): staged whitespace filename is handled.
+test_whitespace_filename_fixed() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn ws() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/a b.rs"
+    git add -- "$T_REPO/src/a b.rs"
+    run_fixer
+    [ "$FIXER_EXIT" -eq 0 ] || {
+        echo "Fixer failed on whitespace filename" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    grep -q 'FIXED_RUSTFMT' "$T_REPO/src/a b.rs" || {
+        echo "Whitespace filename not fixed" >&2
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S7 (ns-822): Cargo.toml-only staged change is handled.
+test_cargo_toml_only_staged() {
+    new_repo
+    cat > "$T_REPO/Cargo.toml" <<'TOML'
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+TOML
+    mkdir -p "$T_REPO/src"
+    printf 'fn main() {}\n' > "$T_REPO/src/main.rs"
+    git add -- Cargo.toml src/main.rs
+    git commit -qm base
+    printf '\n# comment\n' >> "$T_REPO/Cargo.toml"
+    git add -- Cargo.toml
+    run_fixer
+    [ "$FIXER_EXIT" -eq 0 ] || {
+        echo "Fixer failed on Cargo.toml-only stage" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+
+# S7 (ns-822): hardlink sibling preserved through forced rollback.
+test_hardlink_forced_rollback_preserves_sibling() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn one() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/one.rs"
+    git add -- src/one.rs
+    ln "$T_REPO/src/one.rs" "$T_REPO/src/unstaged.rs"
+    local sib_inode before
+    sib_inode=$(stat -c '%i' "$T_REPO/src/unstaged.rs" 2>/dev/null || stat -f '%i' "$T_REPO/src/unstaged.rs")
+    before=$(snapshot_hashes)
+
+    export FAKE_GIT_ADD_FAIL=1
+    run_fixer
+    unset FAKE_GIT_ADD_FAIL
+
+    [ "$FIXER_EXIT" -ne 0 ] || {
+        echo "git add failure was swallowed with hardlink sibling" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    grep -q 'FIXME_RUSTFMT' "$T_REPO/src/one.rs" || {
+        echo "Staged hardlink destination was not rolled back" >&2
+        cleanup_repo; return 1
+    }
+    grep -q 'FIXME_RUSTFMT' "$T_REPO/src/unstaged.rs" || {
+        echo "Hardlink sibling was mutated during forced rollback" >&2
+        cleanup_repo; return 1
+    }
+    local sib_inode_after
+    sib_inode_after=$(stat -c '%i' "$T_REPO/src/unstaged.rs" 2>/dev/null || stat -f '%i' "$T_REPO/src/unstaged.rs")
+    [ "$sib_inode" = "$sib_inode_after" ] || {
+        echo "Hardlink sibling inode changed during rollback" >&2
+        cleanup_repo; return 1
+    }
+    [ "$(snapshot_hashes)" = "$before" ] || {
+        echo "Index/worktree changed after hardlink rollback" >&2
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S7 (ns-822): newline in staged filename is handled. Use a Prettier-routed
+# file because rustc's dep-info format cannot represent newline paths.
+test_newline_filename_fixed() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    local f=$'src/line\nbreak.json'
+    printf '{"note": "FIXME_PRETTIER"}\n' > "$T_REPO/$f"
+    git add -- "$f"
+    run_fixer
+    [ "$FIXER_EXIT" -eq 0 ] || {
+        echo "Fixer failed on newline filename" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    grep -q 'FIXED_PRETTIER' "$T_REPO/$f" || {
+        echo "Newline filename not fixed in worktree" >&2
+        cleanup_repo; return 1
+    }
+    git show ":$f" | grep -q 'FIXED_PRETTIER' || {
+        echo "Newline filename not restaged" >&2
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S7 (ns-822): staged rename is handled.
+test_rename_staged_file_fixed() {
+    new_repo
+    mkdir -p "$T_REPO/src"
+    printf 'fn renamed() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/old.rs"
+    git add -- src/old.rs
+    git mv src/old.rs src/new.rs
+    run_fixer
+    [ "$FIXER_EXIT" -eq 0 ] || {
+        echo "Fixer failed on staged rename" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    [ ! -e "$T_REPO/src/old.rs" ] || {
+        echo "Old path reappeared after rename fix" >&2
+        cleanup_repo; return 1
+    }
+    grep -q 'FIXED_RUSTFMT' "$T_REPO/src/new.rs" || {
+        echo "Renamed path not fixed in worktree" >&2
+        cleanup_repo; return 1
+    }
+    git show :src/new.rs | grep -q 'FIXED_RUSTFMT' || {
+        echo "Renamed path not restaged" >&2
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+# S7 (ns-822): real failing copy (non-writable destination dir) rolls back.
+test_real_copy_failure_rolls_back() {
+    new_repo
+    mkdir -p "$T_REPO/src" "$T_REPO/zlocked"
+    printf 'fn one() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/src/one.rs"
+    printf 'fn two() { /* FIXME_RUSTFMT */ }\n' > "$T_REPO/zlocked/two.rs"
+    git add -- src/one.rs zlocked/two.rs
+    local before
+    before=$(snapshot_hashes)
+
+    export FAKE_CHMOD_DIR_AFTER_FIX="$T_REPO/zlocked"
+    run_fixer
+    unset FAKE_CHMOD_DIR_AFTER_FIX
+    chmod 0755 "$T_REPO/zlocked" 2>/dev/null || true
+
+    [ "$FIXER_EXIT" -ne 0 ] || {
+        echo "Real copy-back failure was swallowed" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    grep -Eqi 'copy-back failed|copy.*failed' "$T_TMPDIR/out.log" || {
+        echo "Missing real copy-back failure diagnostic" >&2
+        cat "$T_TMPDIR/out.log" >&2; cleanup_repo; return 1
+    }
+    if grep -q 'FIXED_RUSTFMT' "$T_REPO/src/one.rs"; then
+        echo "Earlier staged file was not rolled back after real copy failure" >&2
+        cleanup_repo; return 1
+    fi
+    grep -q 'FIXME_RUSTFMT' "$T_REPO/zlocked/two.rs" || {
+        echo "Uncopyable staged file changed on real failure" >&2
+        cleanup_repo; return 1
+    }
+    [ "$(snapshot_hashes)" = "$before" ] || {
+        echo "Index/worktree changed after real copy failure" >&2
+        cleanup_repo; return 1
+    }
+    cleanup_repo
+}
+
+
 run_test "Fixer script present" test_fixer_present
 run_test "Fix modes run and final gate reruns" test_fix_modes_and_final_gate
 run_test "Clippy copy-back is staged-path only" test_clippy_copies_only_staged_paths
@@ -681,6 +1220,23 @@ run_test "Final gate failure keeps applied fixes staged" test_final_gate_failure
 run_test "Staged symlink refused before mutation" test_staged_symlink_refused
 run_test "Copy-back preserves unstaged hard links" test_copy_back_preserves_unstaged_hardlinks
 run_test "Copy-back failure rolls back worktree" test_copy_failure_rolls_back
+run_test "Mid-run worktree mutation aborts without overwrite (S2 ns-822)" test_midrun_worktree_mutation_aborts_without_overwrite
+run_test "Git add failure rolls back worktree (S3 ns-822)" test_git_add_failure_rolls_back_worktree
+run_test "Restore failure is reported (S3 ns-822)" test_restore_failure_is_reported
+run_test "Missing temp-checkout source fails without restage (S4 ns-822)" test_missing_temp_checkout_source_fails_without_restage
+run_test "Leading-dash filename fixed correctly (S6 ns-822)" test_leading_dash_filename_fixed
+run_test "Clean files are not rewritten (S6 ns-822)" test_clean_files_not_rewritten
+run_test "Unmerged entries refused (S8 ns-822)" test_unmerged_entries_refused
+run_test "Intent-to-add entries refused (S8 ns-822)" test_intent_to_add_refused
+run_test "Symlinked parent dir not followed (S10 ns-822)" test_symlinked_parent_dir_not_followed
+run_test "Non-staged symlink in materialized tree refused (S10 ns-822)" test_non_staged_symlink_in_index_refused
+run_test "Outside-repo hardlink sibling preserved (S7 ns-822)" test_copy_back_preserves_outside_repo_hardlink
+run_test "Whitespace filename fixed (S7 ns-822)" test_whitespace_filename_fixed
+run_test "Cargo.toml-only staged change handled (S7 ns-822)" test_cargo_toml_only_staged
+run_test "Hardlink forced rollback preserves sibling (S7 ns-822)" test_hardlink_forced_rollback_preserves_sibling
+run_test "Newline filename fixed (S7 ns-822)" test_newline_filename_fixed
+run_test "Staged rename fixed (S7 ns-822)" test_rename_staged_file_fixed
+run_test "Real failing copy rolls back (S7 ns-822)" test_real_copy_failure_rolls_back
 
 echo ""
 echo "=== Summary ==="
