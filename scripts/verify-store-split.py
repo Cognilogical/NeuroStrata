@@ -2020,23 +2020,18 @@ def _item_enclosing_module(item: dict) -> str:
 _MACRO_BEARING_KINDS_BASE = frozenset({"macro_call", "macro_rules", "mod"})
 
 
-def _is_macro_use_mod(tokens: list[Token]) -> bool:
-    """True when a `mod` item carries a `#[macro_use]` attribute."""
-    for tok in tokens:
-        if tok.kind == "ident" and tok.text == "mod":
-            return False
-        if tok.text == "macro_use":
-            return True
-    return False
+def _scope_ignorable_current(item: dict) -> bool:
+    """True when an approved item cannot change textual macro scope.
 
-
-def _scope_ignorable_current(item: dict, tokens: list[Token]) -> bool:
-    """True when an approved item cannot change textual macro scope."""
+    Modules are judged by the scanner's own macro_boundary flag, which covers
+    `#[macro_use]`, its raw-identifier spelling and any other attribute macro
+    while staying false for plain and `#[cfg(...)]` modules.
+    """
     kind = item["kind"]
     if kind in ("macro_call", "macro_rules"):
         return False
     if kind == "mod":
-        return not _is_macro_use_mod(tokens)
+        return not item.get("macro_boundary", False)
     return True
 
 
@@ -3611,16 +3606,14 @@ def verify_tree(
             item = current_by_key.get(key)
             if item is None:
                 continue
-            if _scope_ignorable_current(item, current_tokens_by_key.get(key, [])):
+            if _scope_ignorable_current(item):
                 ignored_current_scope.add(key)
         for rename in upstream_raw["renames"].values():
             target = rename[0]
             item = current_by_key.get(target)
             if item is None:
                 continue
-            if _scope_ignorable_current(
-                item, current_tokens_by_key.get(target, [])
-            ):
+            if _scope_ignorable_current(item):
                 ignored_current_scope.add(target)
 
     _verify_inherited_macro_scope(

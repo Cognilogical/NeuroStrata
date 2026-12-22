@@ -29,7 +29,7 @@ BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
 EXPECTED_M0_GUARD_DELTA_ADDITIONS = 144
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "8e6eb86df46e8292efae9abd69e33d71d616db3f4cf9563f8a6dd0a8f9026c7b"
+    "576c16349d34de0f252cbe03364b2e6b9759e3395d7957eb0506df04034c55e0"
 )
 EXPECTED_M0_UPSTREAM_ADDITIONS = 37
 EXPECTED_M0_UPSTREAM_CHANGES = 34
@@ -6434,16 +6434,69 @@ pub(crate) type Alias<T> = Vec<T>;
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("declaration order", result.stdout + result.stderr)
 
-    def test_upstream_delta_pin_resolves_in_git(self) -> None:
+        # 7. Module attributes decide ignorability via the scanner's
+        #    macro_boundary flag, not a literal `macro_use` token search.
+        for slug, attr, expect_open in [
+            ("plain-mod", "mod b;", True),
+            ("cfg-macro-use", "#[cfg(macro_use)] mod b;", True),
+            ("cfg-test", "#[cfg(test)] mod b;", True),
+            ("raw-macro-use", "#[r#macro_use] mod b;", False),
+            ("custom-attr", "#[unknown_attribute_macro] mod b;", False),
+        ]:
+            with self.subTest(mod_attr=slug):
+                mod_root = self.root / f"r7-mod-{slug}"
+                write(
+                    mod_root,
+                    "src/store/ladybug.rs",
+                    "#[macro_use] mod a;\nfn selected() -> i32 { pick!() }\n",
+                )
+                write(mod_root, "src/store/ladybug/a.rs", macro_a)
+                mod_base = self.root / f"r7-mod-{slug}-base.json"
+                self.assertEqual(inventory(mod_root, mod_base).returncode, 0)
+                write(
+                    mod_root,
+                    "src/store/ladybug.rs",
+                    f"#[macro_use] mod a;\n{attr}\nfn selected() -> i32 {{ pick!() }}\n",
+                )
+                write(mod_root, "src/store/ladybug/b.rs", "pub fn helper() -> i32 { 7 }\n")
+                mod_cur = self.root / f"r7-mod-{slug}-cur.json"
+                self.assertEqual(inventory(mod_root, mod_cur).returncode, 0)
+                mod_items = items(mod_cur)
+                mod_adds = [
+                    {"key": key, "hash": mod_items[key]["hash"]}
+                    for key in sorted(mod_items)
+                    if key.startswith(
+                        ("mod:store::ladybug::b", "fn:store::ladybug::b")
+                    )
+                ]
+                mod_delta = delta("r7-mod-" + slug, additions=mod_adds)
+                result = verify(mod_base, mod_root, "--approved-delta", str(mod_delta))
+                if expect_open:
+                    self.assertEqual(
+                        result.returncode, 0, f"{slug}: {result.stdout}{result.stderr}"
+                    )
+                else:
+                    self.assertNotEqual(result.returncode, 0, slug)
+                    self.assertIn(
+                        "inherited macro scope", result.stdout + result.stderr, slug
+                    )
+
+    def test_upstream_delta_pin_resolves_to_a_commit(self) -> None:
         delta = load_strict_json(M0_GUARD_DELTA_ARTIFACT)
         pin = delta["upstream"]["commit"]
+        self.assertNotEqual(pin, "0" * 40)
         result = subprocess.run(
-            ["git", "cat-file", "-e", pin],
+            ["git", "cat-file", "-t", pin],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
         )
         self.assertEqual(result.returncode, 0, f"upstream pin {pin} does not resolve")
+        self.assertEqual(
+            result.stdout.strip(),
+            "commit",
+            f"upstream pin {pin} is a {result.stdout.strip()}, not a commit",
+        )
 
     def test_move_map_allows_declared_impl_method_rename(self) -> None:
         write(

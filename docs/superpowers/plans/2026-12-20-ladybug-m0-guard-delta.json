@@ -3,7 +3,7 @@
   "issue": 858,
   "milestone": "M0: approved exact-hash guard-item delta from clean base",
   "base_commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
-  "description": "Exact-hash approved additions and changes for M0 guard/test helper items added after the clean-base baseline; drops are not authorized. The first production slice captures a fresh manifest from the merged M0 head; the clean-base baseline remains provenance; the optional upstream section records the exact-hash drift that upstream main introduced into this file after the clean base, so upstream merges stay authorized without treating them as M0 drops.",
+  "description": "Exact-hash approved additions and changes for M0 guard/test helper items added after the clean-base baseline; drops are not authorized. The first production slice captures a fresh manifest from the merged M0 head; the clean-base baseline remains provenance; the optional upstream section records the exact-hash drift that upstream main introduced into this file after the clean base, so upstream merges stay authorized without treating them as M0 drops. The upstream commit is provenance rather than a gate input: the verifier is git-free and resolves no objects, so the pin is enforced by the test suite, which requires it to resolve to a commit object.",
   "additions": [
     {
       "key": "const:store::ladybug::tests::WAL_RECOVERY_NEEDLES",
