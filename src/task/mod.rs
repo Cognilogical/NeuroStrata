@@ -6652,6 +6652,10 @@ async fn build_task_graph_context_with_rules(
             break;
         }
     }
+    // The full retrieved set, in rank order, before the dedupe below empties
+    // `items` of every categorized row: graph expansion (edges, seeds,
+    // routing, bridges) must still see the normative and structural rows.
+    let retrieved_hits = hits_json.clone();
     // Partition the retrieved items into reserved normative memories and structural anchors.
     let normative_memories: Vec<Value> = hits_json
         .iter()
@@ -6699,7 +6703,7 @@ async fn build_task_graph_context_with_rules(
         }
     }
     let conceptual_bridges =
-        synthesize_conceptual_bridges(store, namespace, &hits_json, &excluded_ids).await;
+        synthesize_conceptual_bridges(store, namespace, &retrieved_hits, &excluded_ids).await;
 
     // Context-budgeted (<= 1200 chars) unrestricted Project Thesis & matched SKOS concepts (`neurostrata-f0bn`).
     let (project_thesis, domain_concepts, mut taxonomy_prompt) =
@@ -6716,7 +6720,7 @@ async fn build_task_graph_context_with_rules(
     let mut expansion_error: Option<String> = None;
 
     // Metadata-declared edges (GOVERNS / DEPENDS_ON / calls / imports).
-    for h in &hits_json {
+    for h in &retrieved_hits {
         let sid = h.get("id").and_then(|v| v.as_str()).unwrap_or("");
         if sid.is_empty() {
             continue;
@@ -6751,7 +6755,7 @@ async fn build_task_graph_context_with_rules(
     let metadata_edge_count = related_edges.len();
 
     // 1-hop graph edges via LadybugStore::related (bounded).
-    let seeds: Vec<String> = hits_json
+    let seeds: Vec<String> = retrieved_hits
         .iter()
         .filter_map(|h| h.get("id").and_then(|v| v.as_str()).map(String::from))
         .take(MAX_RELATED_SEEDS)
@@ -6814,7 +6818,7 @@ async fn build_task_graph_context_with_rules(
     // caller. Default task metadata fires nothing, so existing context tests
     // are unchanged; the overall cap stays at three actions (§5).
     let task_triggers = task_routing_triggers(namespace, &payload.metadata);
-    let lookup_ids: Vec<String> = hits_json
+    let lookup_ids: Vec<String> = retrieved_hits
         .iter()
         .filter_map(|h| h.get("id").and_then(Value::as_str).map(String::from))
         .collect();
@@ -18649,18 +18653,27 @@ exit 0
         );
         assert!(ctx.get("compact").is_none());
         assert!(full["auto_retrieved_context"].get("note").is_none());
-        let items = ctx["items"].as_array().unwrap();
-        assert!(!items.is_empty(), "the fixture memories are retrieved");
-        for row in items {
+        // Rows are split across the memory lists (#743 dedupe), so read them
+        // all: every delivered row is trimmed, and the full form keeps each
+        // memory's metadata.
+        let delivered_rows = |ctx: &Value| -> Vec<Value> {
+            CONTEXT_MEMORY_LISTS
+                .iter()
+                .flat_map(|list| ctx[*list].as_array().cloned().unwrap_or_default())
+                .collect()
+        };
+        let rows = delivered_rows(ctx);
+        assert!(!rows.is_empty(), "the fixture memories are retrieved");
+        for row in &rows {
             assert!(
                 row.get("metadata").is_none() && row.get("calls").is_none(),
                 "{row}"
             );
         }
         assert!(
-            full["auto_retrieved_context"]["items"][0]
-                .get("metadata")
-                .is_some(),
+            delivered_rows(&full["auto_retrieved_context"])
+                .iter()
+                .any(|row| row.get("metadata").is_some()),
             "include_metadata: true keeps each memory's metadata"
         );
         let keys = |v: &Value| -> Vec<String> {
@@ -43328,6 +43341,50 @@ exit 0
             .await
             .expect("seed M1 rule");
 
+        // M2: a normative rule no context list carries, so it stays eligible
+        // as a bridge target. Its orthogonal vector keeps it out of the top-5
+        // retrieved rows the zero query vector returns.
+        let m2_id = "mem-rule-m2".to_string();
+        store
+            .upsert(
+                "probe",
+                &m2_id,
+                vec![1.0f32, 0.0, 0.0, 0.0],
+                MemoryPayload {
+                    content: "quarterly metric rollup is archived".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: "src/data.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain": "data", "source": "owner 2026-11-07"}),
+                },
+            )
+            .await
+            .expect("seed M2 rule");
+        // Filler rows at distance 0 fill the top-5, so M2 (distance 1) is not
+        // retrieved and cannot appear in any context list.
+        for i in 1..=2 {
+            let id = format!("zz-filler-{i}");
+            store
+                .upsert(
+                    "probe",
+                    &id,
+                    vec![0.0f32; 4],
+                    MemoryPayload {
+                        content: format!("filler row {i}"),
+                        user_id: "owner".to_string(),
+                        memory_type: "code_ast".to_string(),
+                        agent_name: None,
+                        location: format!("src/filler_{i}.rs"),
+                        location_lines: String::new(),
+                        metadata: json!({}),
+                    },
+                )
+                .await
+                .expect("seed filler");
+        }
+
         // File B: plugins/core/index.ts (frontend domain), structural anchor.
         let file_b_id = "mem-file-b".to_string();
         store
@@ -43380,6 +43437,8 @@ exit 0
         for (rel, a, b) in [
             ("DEPENDS_ON", "mem-file-b", "mem-via"),
             ("RELATES_TO", "mem-via", "mem-rule-m1"),
+            // 2-hop path to a target no context list carries.
+            ("RELATES_TO", "mem-via", "mem-rule-m2"),
         ] {
             ladybug
                 .with_conn(move |conn| {
@@ -43462,8 +43521,13 @@ exit 0
         let bridge = cb.first().expect("at least one bridge");
         assert_eq!(
             bridge.get("id").and_then(|v| v.as_str()),
-            Some("mem-rule-m1"),
-            "bridge target must be M1: {bridge:?}"
+            Some("mem-rule-m2"),
+            "bridge target must be the rule no list carries: {bridge:?}"
+        );
+        assert!(
+            cb.iter()
+                .all(|b| b.get("id").and_then(|v| v.as_str()) != Some("mem-rule-m1")),
+            "an id already emitted in a context list is never a bridge target: {cb:?}"
         );
         assert!(
             bridge
@@ -43480,6 +43544,10 @@ exit 0
         assert!(
             prompt.contains("mem-rule-m1"),
             "prompt references M1: {prompt}"
+        );
+        assert!(
+            prompt.contains("mem-rule-m2"),
+            "prompt references the bridge target M2: {prompt}"
         );
 
         // Over the size target the code rows go, then the bridges, then the
@@ -45772,8 +45840,15 @@ exit 0
                 "golden rule {id} was cut or dropped"
             );
         }
-        let items = ctx["items"].as_array().unwrap();
-        assert!(items.iter().any(|row| row["id"] == "other-1"), "{ctx}");
+        let rows: Vec<&Value> = CONTEXT_MEMORY_LISTS
+            .iter()
+            .filter_map(|list| ctx[*list].as_array())
+            .flatten()
+            .collect();
+        assert!(
+            rows.iter().any(|row| row["id"] == "other-1"),
+            "the fact row is kept: {ctx}"
+        );
         assert!(prompt.contains("a fact that stays"), "{prompt}");
     }
 
@@ -45843,13 +45918,25 @@ exit 0
                 seed_once(&store, "golden", "rule", &"g".repeat(len), pinned).await;
                 let (ctx, prompt) =
                     build_task_graph_context(&store, "OnceNs", "task-1", &[0.5f32; 4], &task).await;
-                let items = ctx["items"].as_array().unwrap();
-                assert_eq!(items.len(), 4, "{ctx}");
-                let ranked: Vec<String> = items
+                // A row lands in exactly one of the memory lists (#743 dedupe):
+                // gather them all before judging presence or rank.
+                let rows: Vec<Value> = CONTEXT_MEMORY_LISTS
+                    .iter()
+                    .flat_map(|list| ctx[*list].as_array().cloned().unwrap_or_default())
+                    .collect();
+                for id in ["row-1", "row-2", "row-3", "row-4"] {
+                    assert_eq!(
+                        rows.iter().filter(|row| row["id"] == id).count(),
+                        1,
+                        "{id} appears exactly once across the context lists: {ctx}"
+                    );
+                }
+                let ranked: Vec<String> = rows
                     .iter()
                     .filter(|row| row["memory_type"] != "fact" && row["memory_type"] != "rule")
                     .map(|row| row["id"].as_str().unwrap().to_string())
                     .collect();
+                assert_eq!(ranked.len(), 2, "code and doc rows: {ctx}");
                 assert!(prompt.contains(&"g".repeat(len)), "{prompt}");
                 for id in ["row-2", "row-4"] {
                     assert!(prompt.contains(&format!("text of {id}")), "{prompt}");

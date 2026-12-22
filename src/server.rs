@@ -38207,7 +38207,9 @@ mod context_plan_tests {
         );
     }
 
-    fn assert_no_dupe_context_ids(ctx: &Value) {
+    /// Asserts no memory id appears in two of the four context lists (#743),
+    /// and returns how many rows the lists hold.
+    fn assert_no_dupe_context_ids(ctx: &Value) -> usize {
         let mut seen = std::collections::HashSet::new();
         for list in [
             "golden_rules",
@@ -38226,58 +38228,70 @@ mod context_plan_tests {
                 }
             }
         }
+        seen.len()
     }
 
     /// No memory id appears in two of the four context lists (#743).
     #[tokio::test]
     async fn task_create_and_claim_context_lists_have_no_duplicate_memory_ids() {
-        let (_tmp, store, ledger) = touch_fixture().await;
-        let norm = MemoryPayload {
-            content: "RULE: norm".to_string(),
-            user_id: "u".to_string(),
-            memory_type: "rule".to_string(),
-            agent_name: None,
-            location: "src/one.rs".to_string(),
-            location_lines: "1-1".to_string(),
-            metadata: json!({"pinned": true}),
-        };
-        store
-            .upsert("ns", "rule:norm", vec![0.1f32; 4], norm)
-            .await
-            .unwrap();
-        let ast = MemoryPayload {
-            content: "fn f() {}".to_string(),
-            user_id: "u".to_string(),
-            memory_type: "code_ast".to_string(),
-            agent_name: None,
-            location: "src/one.rs".to_string(),
-            location_lines: "1-2".to_string(),
-            metadata: json!({"symbol":"f"}),
-        };
-        store
-            .upsert("ns", "ast:1", vec![0.1f32; 4], ast)
-            .await
-            .unwrap();
+        // Scoped to a principal: unscoped calls may see no rows at all, and a
+        // dedupe check over empty lists proves nothing.
+        with_authenticated_principal_for_test("admin", async {
+            let (_tmp, store, ledger) = touch_fixture().await;
+            let norm = MemoryPayload {
+                content: "RULE: norm".to_string(),
+                user_id: "u".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: "src/one.rs".to_string(),
+                location_lines: "1-1".to_string(),
+                metadata: json!({"pinned": true}),
+            };
+            store
+                .upsert("ns", "rule:norm", vec![0.1f32; 4], norm)
+                .await
+                .unwrap();
+            let ast = MemoryPayload {
+                content: "fn f() {}".to_string(),
+                user_id: "u".to_string(),
+                memory_type: "code_ast".to_string(),
+                agent_name: None,
+                location: "src/one.rs".to_string(),
+                location_lines: "1-2".to_string(),
+                metadata: json!({"symbol":"f"}),
+            };
+            store
+                .upsert("ns", "ast:1", vec![0.1f32; 4], ast)
+                .await
+                .unwrap();
 
-        let created = crate::task::task_create_with_delivery(
-            json!({"namespace":"ns","title":"dedupe check"}),
-            Arc::new(LocalStubEmbedder),
-            store.clone(),
-            &ledger,
-        )
-        .await;
-        let created: Value = serde_json::from_str(&created).unwrap();
-        assert_no_dupe_context_ids(&created["auto_retrieved_context"]);
+            let created = crate::task::task_create_with_delivery(
+                json!({"namespace":"ns","title":"dedupe check"}),
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                &ledger,
+            )
+            .await;
+            let created: Value = serde_json::from_str(&created).unwrap();
+            assert!(
+                assert_no_dupe_context_ids(&created["auto_retrieved_context"]) > 0,
+                "the context exercises the lists: {created}"
+            );
 
-        let id = created["id"].as_str().unwrap();
-        let claimed = crate::task::task_claim_with_delivery(
-            json!({"namespace":"ns","id":id,"assignee":"a","session_id":"s1"}),
-            store.clone(),
-            &ledger,
-        )
+            let id = created["id"].as_str().unwrap();
+            let claimed = crate::task::task_claim_with_delivery(
+                json!({"namespace":"ns","id":id,"assignee":"a","session_id":"s1"}),
+                store.clone(),
+                &ledger,
+            )
+            .await;
+            let claimed: Value = serde_json::from_str(&claimed).unwrap();
+            assert!(
+                assert_no_dupe_context_ids(&claimed["auto_retrieved_context"]) > 0,
+                "the claim context exercises the lists: {claimed}"
+            );
+        })
         .await;
-        let claimed: Value = serde_json::from_str(&claimed).unwrap();
-        assert_no_dupe_context_ids(&claimed["auto_retrieved_context"]);
     }
 
     /// task_create can omit auto-retrieved context when filing for later (#743).
