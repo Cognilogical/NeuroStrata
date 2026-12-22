@@ -692,6 +692,54 @@ test_build_guide_keeps_wrapper_on_macos() {
     return 0
 }
 
+# Runs four overlapping compilers through the fallback with two slots and prints
+# "<started> <most running at once>". $1 is a run_fallback patch.
+fallback_peak() {
+    local patch="$1" tmpdir line pids="" pid i current=0 peak=0 started=0
+    tmpdir=$(mktemp -d -p /var/tmp)
+    cat > "$tmpdir/fake-rustc" <<EOF
+#!/bin/sh
+echo START >> "$tmpdir/active.log"
+/bin/sleep 1
+echo END >> "$tmpdir/active.log"
+EOF
+    chmod +x "$tmpdir/fake-rustc"
+    : > "$tmpdir/active.log"
+    for i in 1 2 3 4; do
+        # One work directory each, but one lock directory for all of them.
+        mkdir -p "$tmpdir/$i" "$tmpdir/locks"
+        ln -s "$tmpdir/locks" "$tmpdir/$i/locks"
+        FALLBACK_SLOTS=2 run_fallback "$tmpdir/$i" "$patch" "$tmpdir/fake-rustc" >&2 &
+        pids="$pids $!"
+    done
+    for pid in $pids; do wait "$pid" || true; done
+    while IFS= read -r line; do
+        if [ "$line" = START ]; then
+            started=$((started + 1)); current=$((current + 1))
+            [ "$current" -le "$peak" ] || peak=$current
+        else
+            current=$((current - 1))
+        fi
+    done < "$tmpdir/active.log"
+    rm -rf "$tmpdir"
+    echo "$started $peak"
+}
+
+# Test 19: the fallback holds the cap under concurrency. On Linux the ordinary
+# concurrency tests take the flock path, so only this one covers it there. The
+# second run stubs the lock out and must break the cap; otherwise the compilers
+# never overlapped and the first run proved nothing.
+test_fallback_enforces_cap() {
+    local started peak
+    command -v python3 >/dev/null 2>&1 || { echo "SKIP: python3 unavailable on this host"; return 0; }
+    read -r started peak <<< "$(fallback_peak "")"
+    [ "$started" -eq 4 ] || { echo "Expected 4 compilers to run, got $started"; return 1; }
+    [ "$peak" -le 2 ] || { echo "Expected at most 2 compilers at once, got $peak"; return 1; }
+    read -r started peak <<< "$(fallback_peak "fcntl.flock = lambda _fd, _op: None")"
+    [ "$peak" -gt 2 ] || { echo "A helper that never locks passed the cap check (peak $peak)"; return 1; }
+    return 0
+}
+
 run_test "No flock and no python3 fails closed" test_missing_flock_and_python_fails_closed
 run_test "No flock uses the python3 fallback" test_missing_flock_uses_python_fallback
 run_test "Fallback lock error fails closed" test_fallback_lock_error_fails_closed
@@ -699,6 +747,7 @@ run_test "Fallback cancellation during startup" test_fallback_cancellation_durin
 run_test "Fallback compiler signal dispositions" test_fallback_compiler_signal_dispositions
 run_test "Fallback empty lock dir uses the default" test_fallback_empty_lock_dir_uses_default
 run_test "Fallback exec failure diagnostic" test_fallback_exec_failure_diagnostic
+run_test "Fallback enforces the cap" test_fallback_enforces_cap
 run_test "Unusable lock dir fails closed" test_unusable_lock_dir_fails_closed
 run_test "Cargo config sets two jobs and semaphore wrapper" test_cargo_config_sets_two_jobs_and_wrapper
 run_test "Build guide keeps the wrapper on macOS" test_build_guide_keeps_wrapper_on_macos
