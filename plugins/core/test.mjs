@@ -18983,6 +18983,45 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  it('a full queue of reports bound to another token is not evicted by a new report (neurostrata-a6q2)', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const binding = sessionEventAuthBinding(d.endpoint, 'token-a')
+      const now = Date.now()
+      for (let i = 0; i < 10; i++)
+        queuePendingSessionEvent(
+          root,
+          report('end', `ses-${i}`),
+          now - 1000 + i,
+          undefined,
+          binding
+        )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-b',
+        timeoutMs: 5000
+      })
+      const result = await client.sendSessionEvent(
+        report('end', 'ses-new'),
+        root
+      )
+      assert.deepEqual(result, { ok: true, status: 200 })
+      assert.deepEqual(
+        d.reports.map((r) => r.session_id),
+        ['ses-new']
+      )
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.session_id),
+        Array.from({ length: 10 }, (_, i) => `ses-${i}`),
+        'reports the active token cannot flush stay queued'
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('reports go out oldest first and each leaves the file once taken', async () => {
     const d = await daemon(200)
     const root = folder()
