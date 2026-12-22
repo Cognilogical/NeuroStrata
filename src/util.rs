@@ -146,7 +146,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
 mod tests {
     use super::*;
 
-    /// Both outboxes undo a failed append this way. The file stays append-only:
+    /// The mesh outbox undoes a failed append this way. The file stays append-only:
     /// the next write lands at the new end.
     #[test]
     fn an_append_only_file_can_be_cut_and_then_appended_to() {
