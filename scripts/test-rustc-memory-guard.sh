@@ -491,8 +491,63 @@ EOF
     return 0
 }
 
+# Runs the wrapper the way macOS does, with python3 but no flock on PATH, using a
+# single slot. The Python in $2 runs inside the helper at startup, so a test can
+# force one syscall failure or land a signal in one exact window; the prelude
+# undoes ignored signals inherited from however this suite was started.
+# Callers check python3 exists first.
+run_fallback() {
+    local work="$1" patch="$2" tool timeout_bin
+    shift 2
+    timeout_bin="$(command -v timeout)"
+    mkdir -p "$work/bin" "$work/inject" "$work/locks"
+    for tool in bash env python3 sed; do
+        ln -sf "$(command -v "$tool")" "$work/bin/$tool"
+    done
+    {
+        echo 'import errno, fcntl, os, signal, time'
+        echo 'signal.signal(signal.SIGINT, signal.default_int_handler)'
+        echo 'signal.signal(signal.SIGTERM, signal.SIG_DFL)'
+        echo 'signal.signal(signal.SIGHUP, signal.SIG_DFL)'
+        printf '%s\n' "$patch"
+    } > "$work/inject/sitecustomize.py"
+    PATH="$work/bin" PYTHONPATH="$work/inject" PYTHONDONTWRITEBYTECODE=1 \
+        NEUROSTRATA_RUSTC_SLOTS="${FALLBACK_SLOTS:-1}" NEUROSTRATA_RUSTC_LOCK_DIR="$work/locks" \
+        "$timeout_bin" 20 /bin/bash "$WRAPPER_PATH" "$@"
+}
+
+# Test 13: an operational lock error fails closed. Retrying it like contention
+# hangs Cargo with no diagnostic; EACCES is not a contention code for flock(2).
+test_fallback_lock_error_fails_closed() {
+    local tmpdir out rc code
+    command -v python3 >/dev/null 2>&1 || { echo "SKIP: python3 unavailable on this host"; return 0; }
+    tmpdir=$(mktemp -d -p /var/tmp)
+    printf '#!/bin/sh\necho compiler-ran\n' > "$tmpdir/fake-rustc"
+    chmod +x "$tmpdir/fake-rustc"
+    for code in ENOLCK EOPNOTSUPP EACCES; do
+        rc=0
+        out=$(run_fallback "$tmpdir" "
+polls = []
+def sleep(_seconds):
+    polls.append(1)
+    if len(polls) == 3:
+        os.write(2, b'retried like contention\\n')
+        os._exit(99)
+time.sleep = sleep
+def flock(_fd, _op):
+    raise OSError(errno.$code, os.strerror(errno.$code))
+fcntl.flock = flock" "$tmpdir/fake-rustc" 2>&1) || rc=$?
+        [ "$rc" -eq 1 ] || { echo "$code: expected exit 1, got $rc: $out"; rm -rf "$tmpdir"; return 1; }
+        [[ "$out" == *"ERROR: "*"$tmpdir/locks/slot-1"*"failing closed"* ]] || { echo "$code: diagnostic does not name the slot: $out"; rm -rf "$tmpdir"; return 1; }
+        [[ "$out" != *"compiler-ran"* ]] || { echo "$code: compiler ran without a slot"; rm -rf "$tmpdir"; return 1; }
+    done
+    rm -rf "$tmpdir"
+    return 0
+}
+
 run_test "No flock and no python3 fails closed" test_missing_flock_and_python_fails_closed
 run_test "No flock uses the python3 fallback" test_missing_flock_uses_python_fallback
+run_test "Fallback lock error fails closed" test_fallback_lock_error_fails_closed
 run_test "Unusable lock dir fails closed" test_unusable_lock_dir_fails_closed
 run_test "Cargo config sets two jobs and semaphore wrapper" test_cargo_config_sets_two_jobs_and_wrapper
 run_test "Windows override in workflows and build.ps1" test_windows_override_in_workflows_and_buildps1

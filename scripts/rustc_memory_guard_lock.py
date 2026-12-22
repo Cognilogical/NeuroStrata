@@ -8,10 +8,12 @@ both had to blank ``RUSTC_WRAPPER`` to compile anything).
 
 This helper takes the *same* slot files with the *same* BSD lock through
 ``fcntl.flock`` -- the syscall the ``flock`` command is a thin wrapper around --
-so a macOS wrapper and a Linux wrapper sharing a lock directory stay mutually
-exclusive. The shell script validates the slot count, creates the directory and
-touches the slot files before handing off, and this helper repeats the count
-validation so that invoking it directly cannot bypass the cap.
+so both share one cap on a host. The cap does not reach further: a VM sharing the
+directory over virtiofs was seen to keep its own locks.
+
+The shell script only validates the slot count before handing off. This helper
+repeats that check, so invoking it directly cannot bypass the cap, and prepares
+the lock directory and slot files itself.
 
 The compiler is forked into its own process group so that a terminated build
 takes its descendants (linkers, helpers) with it, which is the property the
@@ -55,9 +57,13 @@ def acquire(slots: int, directory: str) -> int:
                 die("cannot open slot file %s: %s; failing closed" % (path, exc))
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
+            except BlockingIOError:
                 os.close(fd)
                 continue
+            except OSError as exc:
+                # Not contention (unsupported filesystem, no locks left), so
+                # waiting would hang the build without a reason.
+                die("flock failed on %s: %s; failing closed" % (path, exc))
             # Inherited on purpose: the slot stays held for the compiler's whole
             # lifetime, and a SIGKILLed wrapper releases it only when the
             # compiler itself exits.

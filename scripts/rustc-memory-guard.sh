@@ -66,9 +66,9 @@ trap cleanup INT TERM HUP
 # still has to work: without it, a local macOS build and both macOS CI legs had
 # to blank RUSTC_WRAPPER to compile anything, which silently dropped the cap.
 # The helper below takes the same slot files with the same BSD lock through
-# Python's fcntl, so the cap is identical and a macOS wrapper stays mutually
-# exclusive with a Linux one sharing the lock directory. With neither flock nor
-# python3 there is no way to hold the cap, so keep failing closed.
+# Python's fcntl, so the cap on this host is identical. It is not a cap across
+# hosts: a VM sharing the directory can keep its own locks. With neither flock
+# nor python3 there is no way to hold the cap, so keep failing closed.
 if ! command -v flock >/dev/null 2>&1; then
     command -v python3 >/dev/null 2>&1 || die "flock is unavailable and python3 is missing; cannot cap compiler concurrency; failing closed" 1
     exec python3 "${BASH_SOURCE[0]%/*}/rustc_memory_guard_lock.py" "$@"
