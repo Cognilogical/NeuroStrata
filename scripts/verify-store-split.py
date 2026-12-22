@@ -2458,7 +2458,7 @@ def _parse_vis_path(
         if k >= len(vis_path):
             return None
     if leading:
-        return False, False, ("leading", tuple(segs))
+        return None
     if segs == ["crate"]:
         return False, False, None
     if segs[0] == "crate":
@@ -2476,7 +2476,7 @@ def _resolve_vis_target(
     if vis_path is None:
         return ""
     kind, segs = vis_path
-    if kind in ("invalid", "leading", "self"):
+    if kind in ("invalid", "self"):
         return None
     if kind == "crate":
         target = "::".join(_normalized_ident_text(s) for s in segs)

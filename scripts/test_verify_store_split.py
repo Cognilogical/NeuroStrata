@@ -3569,15 +3569,6 @@ pub(crate) type Alias<T> = Vec<T>;
                 "use:store::ladybug::bar::import#1",
                 "changed parent module",
             ),
-            (
-                "leading-colons",
-                "mod origin;\nmod dest;\n",
-                {"src/store/ladybug/origin.rs": "pub(in ::foo) use crate::one::Selected;\n", "src/store/ladybug/dest.rs": ""},
-                {"src/store/ladybug/origin.rs": "", "src/store/ladybug/dest.rs": "pub(in ::foo) use crate::one::Selected;\n"},
-                "use:store::ladybug::origin::import#1",
-                "use:store::ladybug::dest::import#1",
-                "visibility restricted ancestor changed",
-            ),
         ]
         for (
             label,
@@ -3615,6 +3606,21 @@ pub(crate) type Alias<T> = Vec<T>;
                         f"{label}: {result.stdout}{result.stderr}",
                     )
                     self.assertIn(expected_msg, result.stdout + result.stderr, label)
+
+        # 19b. A leading `::` in a visibility path is not legal Rust 2021, so the
+        #      tree fails closed at inventory rather than passing as metadata.
+        lc_root = self.root / "use-scope-vis-anc-leading-colons"
+        write(lc_root, "src/store/ladybug.rs", "mod origin;\nmod dest;\n")
+        write(
+            lc_root,
+            "src/store/ladybug/origin.rs",
+            "pub(in ::foo) use crate::one::Selected;\n",
+        )
+        write(lc_root, "src/store/ladybug/dest.rs", "")
+        lc_base = self.root / "use-scope-vis-anc-leading-colons.json"
+        result = inventory(lc_root, lc_base)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("malformed use declaration", result.stdout + result.stderr)
 
         # 20. Approved additions in dest or dest descendants are checked for
         #     introduced binding references (Mistral R3 P2 #2).
@@ -4180,18 +4186,18 @@ pub(crate) type Alias<T> = Vec<T>;
             (
                 "pub(in ::foo) use crate::one::Selected;",
                 {
-                    "valid": True,
+                    "valid": False,
                     "is_pub": True,
-                    "vis_uses_super": False,
-                    "vis_uses_self": False,
-                    "vis_path": ("leading", ("foo",)),
-                    "is_glob": False,
-                    "has_underscore_alias": False,
-                    "uses_super": False,
-                    "uses_self": False,
-                    "has_single_segment": False,
+                    "vis_uses_super": True,
+                    "vis_uses_self": True,
+                    "vis_path": ("invalid", ()),
+                    "is_glob": True,
+                    "has_underscore_alias": True,
+                    "uses_super": True,
+                    "uses_self": True,
+                    "has_single_segment": True,
                     "root_segments": set(),
-                    "bound_names": {"Selected"},
+                    "bound_names": set(),
                 },
             ),
         ]
