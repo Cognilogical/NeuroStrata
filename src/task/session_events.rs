@@ -1339,13 +1339,23 @@ async fn note_session_tasks(
         // is ignored: it must not re-end a claim that is active again. An
         // untimed report without event identity cannot be told apart from a
         // replay (F0414), so a second untimed end is allowed through; with an
-        // event_id a true replay is a repeat and stays a no-op.
+        // event_id a true replay is a repeat and stays a no-op. The claim keeps
+        // its own applied end event ids, so a later handoff replacing the
+        // note in place cannot erase the evidence of a replay.
+        let safe_end_event = handoff
+            .event_id
+            .filter(|s| !s.is_empty())
+            .map(safe_event_id)
+            .filter(|s| !s.is_empty());
+        let saw_claim_event = safe_end_event
+            .as_deref()
+            .is_some_and(|event_id| claim::saw_end_event(&held, event_id));
         let replayed_end = end
             && (claim::is_replayed_end(&held, event_at)
                 || (event_at.is_none()
                     && held.revived_at.is_some()
-                    && handoff.event_id.is_some()
-                    && (repeat || saw_event)));
+                    && safe_end_event.is_some()
+                    && (saw_claim_event || repeat || saw_event)));
         let ending = end && live && !replayed_end;
         if !is_target && !ending {
             continue;
@@ -1364,6 +1374,9 @@ async fn note_session_tasks(
             task.clone()
         };
         if ending {
+            if let Some(event_id) = safe_end_event.as_deref() {
+                claim::note_end_event(&mut held, event_id);
+            }
             // A claim read from the old fields becomes a claim object here,
             // so its end is recorded where the next session reads it.
             held.legacy = false;
@@ -1683,9 +1696,8 @@ pub(crate) fn latest_handoff(row: &SearchResult) -> Option<Value> {
                 .is_some_and(|n| n.starts_with("handoff ("))
         })?;
     let note = entry.get("note").and_then(Value::as_str)?;
-    let reason = note
-        .strip_prefix("handoff (")
-        .and_then(|rest| rest.split(", ").next())
+    let reason = handoff_parts(note)
+        .map(|(reason, _, _)| reason)
         .unwrap_or("");
     Some(json!({
         "task_id": row.id,
@@ -1936,6 +1948,7 @@ mod tests {
             seen_at: Some(at),
             ended: None,
             revived_at: None,
+            end_event_ids: vec![],
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
@@ -2696,6 +2709,7 @@ mod tests {
             seen_at: Some(at),
             ended: None,
             revived_at: None,
+            end_event_ids: vec![],
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
@@ -4979,6 +4993,53 @@ mod tests {
         assert_eq!(c.claimed_at, before.claimed_at);
     }
 
+    /// An untimed replay still spares a revived claim after a later handoff
+    /// replaces the first note (and its event id marker) in place.
+    #[tokio::test]
+    async fn an_untimed_replay_spares_a_revived_claim_after_a_replacement_handoff() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let root = f.root();
+        let mut first = event("end", "ses-a", &root);
+        first["event_id"] = json!("evt-1");
+        first["excerpt"] = json!("Done");
+        let sent = send(&f, "admin", first.clone(), NOW + 5).await;
+        assert_eq!(sent["did"].as_array().unwrap().len(), 1, "{sent}");
+        assert!(claim_of(&f.store, "t-1").await.ended.is_some());
+        assert!(
+            crate::task::resolve::renew_seen_at(
+                &f.store,
+                NS,
+                "t-1",
+                "ses-a",
+                NOW + 30,
+                Some(root.as_str()),
+                crate::task::claim::ReviveCall::Write,
+            )
+            .await,
+            "the holder's call revives"
+        );
+        let mut compact = event("compact", "ses-a", &root);
+        compact["event_id"] = json!("evt-c");
+        compact["excerpt"] = json!("Compacting");
+        let replaced = send(&f, "admin", compact, NOW + 35).await;
+        assert_eq!(replaced["did"].as_array().unwrap().len(), 1, "{replaced}");
+        assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 1);
+        let stored = task_of(&f.store, "t-1").await;
+        let note = stored["history"][0]["note"].as_str().unwrap_or("");
+        assert!(
+            !note.contains("[event_id:evt-1]"),
+            "the fixture replaced the first marker: {note}"
+        );
+
+        let replay = send(&f, "admin", first, NOW + 40).await;
+        assert_eq!(replay["did"], json!([]), "{replay}");
+        assert!(
+            claim_of(&f.store, "t-1").await.ended.is_none(),
+            "the replayed untimed end must not end the revived claim"
+        );
+    }
+
     /// F0414: an untimed second end after revival ends the claim again
     /// (sequence/event identity distinguishes replay from second end).
     #[tokio::test]
@@ -5065,6 +5126,36 @@ mod tests {
             1,
             "the repeated end writes no second note"
         );
+    }
+
+    /// The session-start handoff reason keeps a comma-space inside the
+    /// client reason instead of cutting at the first one.
+    #[test]
+    fn latest_handoff_keeps_a_comma_in_the_reason() {
+        let note = format!(
+            "handoff (end, reason with, commas, {}): status in_progress.",
+            utc(NOW)
+        );
+        let row = SearchResult {
+            id: "t-1".into(),
+            score: 0.0,
+            payload: MemoryPayload {
+                content: "title".into(),
+                user_id: "tester".into(),
+                memory_type: "task".into(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({
+                    "task": {
+                        "history": [{ "at": utc(NOW), "note": note }]
+                    }
+                }),
+            },
+            evidence: None,
+        };
+        let handoff = latest_handoff(&row).expect("a handoff");
+        assert_eq!(handoff["reason"], json!("end, reason with, commas"));
     }
 
     /// F0415: stamp parse/format spellings round-trip through one helper.
@@ -5448,6 +5539,7 @@ mod tests {
             seen_at: Some(utc(now - 10)),
             ended: None,
             revived_at: None,
+            end_event_ids: vec![],
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,

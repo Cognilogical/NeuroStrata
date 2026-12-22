@@ -75,6 +75,9 @@ pub struct PastClaim {
 /// How many repeat claims before the last one a claim keeps.
 const EARLIER_CLAIMS_MAX: usize = 16;
 
+/// How many end-report event ids a claim keeps for untimed replay checks.
+const END_EVENT_IDS_MAX: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claim {
     pub holder: Holder,
@@ -101,6 +104,11 @@ pub struct Claim {
     /// ended: an end from before that must not end the claim again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revived_at: Option<String>,
+    /// The bounded, control-stripped event ids of end reports applied to
+    /// this claim, oldest first, at most [`END_EVENT_IDS_MAX`]: an untimed
+    /// replay of one after a revival must not end the claim again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub end_event_ids: Vec<String>,
     #[serde(default)]
     pub history: Vec<PastClaim>,
     /// Read from the old fields; never serialized.
@@ -242,6 +250,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
         seen_at: None,
         ended: None,
         revived_at: None,
+        end_event_ids: vec![],
         history,
         legacy: true,
         corrupt_downgraded,
@@ -1055,6 +1064,7 @@ fn install(claim: &mut Claim, holder: Holder, at: &str) {
     claim.seen_at = Some(at.into());
     claim.ended = None;
     claim.revived_at = None;
+    claim.end_event_ids.clear();
 }
 
 /// Clears `ended` and renews `seen_at`, keeping `claimed_at`. Also renews a
@@ -1078,6 +1088,25 @@ pub fn claim_again(claim: &mut Claim, at: &str) {
         .len()
         .saturating_sub(EARLIER_CLAIMS_MAX);
     claim.earlier_claims.drain(..extra);
+}
+
+/// Records that an end report carrying `event_id` was applied to this
+/// claim; returns whether the claim changed. The caller passes an id already
+/// bounded and control-stripped like the handoff marker.
+pub fn note_end_event(claim: &mut Claim, event_id: &str) -> bool {
+    if event_id.is_empty() || claim.end_event_ids.iter().any(|e| e == event_id) {
+        return false;
+    }
+    claim.end_event_ids.push(event_id.to_string());
+    let extra = claim.end_event_ids.len().saturating_sub(END_EVENT_IDS_MAX);
+    claim.end_event_ids.drain(..extra);
+    true
+}
+
+/// Whether an end report carrying `event_id` was already applied to this
+/// claim: an untimed replay after a revival must not end it again.
+pub fn saw_end_event(claim: &Claim, event_id: &str) -> bool {
+    claim.end_event_ids.iter().any(|e| e == event_id)
 }
 
 /// Whether a timed session-end report repeats an end from before the claim
@@ -1264,6 +1293,7 @@ mod tests {
             seen_at: Some(ts(seen_ago)),
             ended: None,
             revived_at: None,
+            end_event_ids: vec![],
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,

@@ -456,6 +456,7 @@ mod tests {
             seen_at: Some(claimed_at.into()),
             ended: None,
             revived_at: None,
+            end_event_ids: vec![],
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,

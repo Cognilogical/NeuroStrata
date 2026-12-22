@@ -6476,6 +6476,7 @@ mod tests {
             seen_at: Some(at.clone()),
             ended: None,
             revived_at: None,
+            end_event_ids: vec![],
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,

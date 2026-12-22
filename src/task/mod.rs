@@ -9245,6 +9245,7 @@ pub(crate) async fn claim_into(
             seen_at: Some(at),
             ended: None,
             revived_at: None,
+            end_event_ids: vec![],
             history: prior_history,
             legacy: false,
             corrupt_downgraded: false,
