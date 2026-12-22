@@ -67,7 +67,8 @@ function portOpen(port) {
     // share the port with anything.
     s.setTimeout(5000, () => (s.destroy(), done(true)))
     s.once('connect', () => (s.destroy(), done(true)))
-    s.once('error', () => done(false))
+    // Only a refused connection means free; any other error is not proof.
+    s.once('error', (e) => done(e.code !== 'ECONNREFUSED'))
   })
 }
 
@@ -643,8 +644,7 @@ async function records(home, p) {
       type: task_type ?? null,
       priority,
       labels,
-      holder: claim?.holder ?? null,
-      ended: claim?.ended ?? null,
+      claim: claim ?? null,
       history
     }
   }
@@ -1933,7 +1933,7 @@ const oldVersion = await versionOf(OLD)
 const semver = (v) => {
   // Only the program's own line, "neurostrata-mcp x.y.z[-pre]".
   const m =
-    /^neurostrata-mcp (\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\s*$/m.exec(
+    /^neurostrata-mcp (0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\s*$/m.exec(
       v.text
     )
   return m && { core: m.slice(1, 4).map(BigInt), pre: m[4] }
