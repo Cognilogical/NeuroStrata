@@ -313,7 +313,10 @@ fn is_loopback_host(value: &str) -> bool {
     } else {
         value.split(':').next().unwrap_or(value)
     };
-    matches!(host, "127.0.0.1" | "::1") || host.eq_ignore_ascii_case("localhost")
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Whether an `Origin` header value names this machine. Only a loopback
@@ -637,11 +640,16 @@ pub async fn start_daemon(
             let _ = crate::task::harness_plugins::boot_install_project_context(dir);
         }
     }
-    // The port the MCP proxy and CLI hardcode; changing it changes the wire
-    // contract, so production never does. Tests pass an ephemeral address to
-    // `start_daemon_on` directly.
+    // Resolved once from flag, environment, config, or the built-in default;
+    // no component keeps a private copy of the address. Tests pass an
+    // ephemeral address to `start_daemon_on` directly.
+    let addr = crate::daemon_addr::current_result()?;
+    eprintln!(
+        "NeuroStrata daemon address resolved: {}",
+        addr.status_description()
+    );
     start_daemon_on(
-        "127.0.0.1:34343".to_string(),
+        addr.addr().to_string(),
         embedder,
         vector_store,
         deduplication_config,
@@ -1450,6 +1458,7 @@ pub(crate) async fn start_daemon_on(
     vector_store: Arc<dyn VectorStore>,
     deduplication_config: Option<DeduplicationConfig>,
 ) -> anyhow::Result<()> {
+    crate::daemon_addr::validate_loopback_addr(&bind_addr, "daemon bind address")?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     // Program Task 3 (c): classify procedure rows written before trust
@@ -4594,6 +4603,25 @@ mod tests {
     /// startup served before finishing the bus, this is the request that
     /// would catch it, at the same endpoint Step 7 curls against the live
     /// daemon.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_daemon_on_refuses_a_non_loopback_bind_before_binding() {
+        let err = start_daemon_on(
+            "0.0.0.0:34343".to_string(),
+            Arc::new(StubEmbedder { dimensions: 8 }),
+            Arc::new(RecordingStore::default()),
+            None,
+        )
+        .await
+        .expect_err("non-loopback bind must be refused");
+        let said = err.to_string();
+        assert!(
+            said.contains("loopback-only")
+                && said.contains("non-loopback")
+                && said.contains("daemon bind address"),
+            "the refusal must name the restriction and the origin: {said}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_bus_is_live_before_the_first_request() {
         // This test spawns outside the spawn_test_daemon funnel, so it
