@@ -1517,12 +1517,17 @@ const firstChecks = {
     )
     // Equal counts can hide a copy that was dropped and sent again: no copy
     // may stand at or after the second touch's answer.
-    const fresh = s.model.after(touch2 + 1, touch2, p.fact)
-    judge(
-      s,
-      fresh.length === 0,
-      `the fact was sent again with the second touch (message ${fresh[0]})`
-    )
+    // Nor in any later request before the compaction: a copy held back
+    // until a later reply is still a second delivery.
+    const until = s.at.afterCompact ?? s.model.work.length
+    for (let r = touch2 + 1; r < until; r++) {
+      const fresh = s.model.after(r, touch2, p.fact)
+      judge(
+        s,
+        fresh.length === 0,
+        `the fact was sent again after the second touch (request ${r}, message ${fresh[0]})`
+      )
+    }
     if (a.edits)
       judge(
         s,
@@ -1665,7 +1670,7 @@ const nextChecks = {
     judge(
       s,
       s.model.addedTogether(0, latest.text.trim(), p.second),
-      firstAt(s, noteHead(latest)) < 0
+      firstAt(s, noteHead(latest)) !== 0
         ? late(s, noteHead(latest), 'the latest handoff note')
         : 'the handoff note reached the first request, but not whole'
     )
@@ -1898,12 +1903,12 @@ const oldVersion = await versionOf(OLD)
 // test a downgrade. Equal versions (a nightly and its release) are allowed.
 const semver = (v) => {
   const m = /(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(v.text)
-  return m && { core: m.slice(1, 4).map(Number), pre: m[4] }
+  return m && { core: m.slice(1, 4).map(BigInt), pre: m[4] }
 }
 /** Below 0 when a is older than b, by SemVer precedence. */
 const compareVersions = (a, b) => {
-  const d = a.core.map((x, i) => x - b.core[i]).find((x) => x !== 0)
-  if (d) return d
+  for (let i = 0; i < 3; i++)
+    if (a.core[i] !== b.core[i]) return a.core[i] < b.core[i] ? -1 : 1
   if (!a.pre || !b.pre) return (a.pre ? -1 : 0) - (b.pre ? -1 : 0)
   const [x, y] = [a.pre.split('.'), b.pre.split('.')]
   for (let i = 0; i < Math.max(x.length, y.length); i++) {

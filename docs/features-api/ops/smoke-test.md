@@ -34,7 +34,8 @@ checks only that part.
 words the script made up, or for the whole text of a note the script read
 from the store, never for NeuroStrata's wording. Three exceptions: `start`
 fails on a message saying the daemon is not running, `claim` reads the
-refusal's code, or its wording in programs older than the codes; and
+refusal's error flag or leading `ERROR`, and its code, or its wording in
+programs older than the codes; and
 `compact`, `after-compact`, `end` and `next` find handoff notes in the store by
 their `handoff (<reason>, <time>): ` header, the same way NeuroStrata reads
 them back. A check that needs
