@@ -835,6 +835,20 @@ class Model {
   /** How often `word` stands in work request `index`, outside the model's own
    *  calls and the replies of the NeuroStrata tools it called: that leaves
    *  what a hook or plugin added. */
+  /** Counts of `word` (see `added`) in every request of any kind that came
+   *  after work request `from` and before work request `to`, such as the
+   *  compaction request. */
+  addedBetween(from, to, word) {
+    const at = (i) => this.requests.indexOf(this.work[i])
+    const end = to < this.work.length ? at(to) : this.requests.length
+    return this.requests
+      .slice(at(from) + 1, end)
+      .map(
+        (r) =>
+          this.countIn(r.body.messages ?? r.body.input, word) +
+          this.countIn(r.body.system ?? r.body.instructions, word)
+      )
+  }
   added(index, word) {
     const body = this.work[index]?.body
     return body
@@ -1520,6 +1534,15 @@ const firstChecks = {
     // Nor in any later request before the compaction: a copy held back
     // until a later reply is still a second delivery.
     const until = s.at.afterCompact ?? s.model.work.length
+    // Any request up to the compaction, the compaction request and the
+    // system prompt included, may hold no more copies than the second
+    // touch's answer did.
+    const most = Math.max(...s.model.addedBetween(touch2 + 1, until, p.fact), 0)
+    judge(
+      s,
+      most <= seen(touch2 + 1),
+      `a later request held the fact ${most} times`
+    )
     for (let r = touch2 + 1; r < until; r++) {
       const fresh = s.model.after(r, touch2, p.fact)
       judge(
@@ -1923,6 +1946,17 @@ const compareVersions = (a, b) => {
   return 0
 }
 const [nv, ov] = [semver(newVersion), semver(oldVersion)]
+if (
+  newVersion.ok &&
+  oldVersion.ok &&
+  (!nv || !ov) &&
+  !options.skip.has('upgrade')
+) {
+  fs.rmSync(root, { recursive: true, force: true })
+  refuse(
+    `cannot tell which release is older: "${newVersion.text}", "${oldVersion.text}"`
+  )
+}
 if (
   newVersion.ok &&
   oldVersion.ok &&
