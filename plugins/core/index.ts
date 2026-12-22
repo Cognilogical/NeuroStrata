@@ -2848,15 +2848,16 @@ function sessionStatePath(projectRoot: string): string {
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out.
+ * it again when the report goes out. Returns the queued entry, or null
+ * when it could not be saved.
  */
-export function queuePendingSessionEvent(
+function enqueuePendingSessionEvent(
   projectRoot: string,
   body: SessionEventBody,
   now: number = Date.now(),
   transcriptPath?: string,
   auth?: string
-): boolean {
+): PendingSessionEvent | null {
   const { excerpt: _notKept, ...stored } = body
   // The event time is stamped at queueing (P2-5): a report flushed much
   // later still carries when it happened, so the daemon's handover grace
@@ -2865,7 +2866,7 @@ export function queuePendingSessionEvent(
   const entry: PendingSessionEvent = { id: randomUUID(), at: now, body: stored }
   if (transcriptPath) entry.transcript_path = transcriptPath
   if (auth) entry.auth = auth
-  return mutateSessionFileLocked(
+  const saved = mutateSessionFileLocked(
     projectRoot,
     sessionStatePath(projectRoot),
     (current) => {
@@ -2883,6 +2884,25 @@ export function queuePendingSessionEvent(
         )
       }
     }
+  )
+  return saved ? entry : null
+}
+
+/**
+ * Keeps a report for a retry in `active_session.json` (#467's lock). Its
+ * excerpt is not written: `transcriptPath` is, and the excerpt is read from
+ * it again when the report goes out.
+ */
+export function queuePendingSessionEvent(
+  projectRoot: string,
+  body: SessionEventBody,
+  now: number = Date.now(),
+  transcriptPath?: string,
+  auth?: string
+): boolean {
+  return (
+    enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth) !==
+    null
   )
 }
 
@@ -3102,10 +3122,15 @@ export class NeuroStrataMCPClient {
 
   /**
    * Sends a lifecycle report after any earlier ones still pending for
-   * `projectRoot`, keeping order. A report the daemon did not answer is
-   * kept for a retry before this session's next NeuroStrata call. When an
-   * earlier report finds the daemon still away, this one is queued without
-   * a second request, so a hook waits for one timeout at most.
+   * `projectRoot`, keeping order. The report is persisted before it is
+   * posted so a hook killed mid-request leaves it in `pending_events` for
+   * the next start to flush. Once the daemon answers, the exact queued
+   * entry is removed (including a non-retriable answer such as 404 from an
+   * older daemon); only a retriable failure keeps it queued. When the
+   * queue is at its cap, earlier reports go out first so persisting this
+   * one cannot evict a report the daemon can take now. When an earlier
+   * report finds the daemon still away, this one stays queued without a
+   * second request, so a hook waits for one timeout at most.
    */
   async sendSessionEvent(
     rawBody: SessionEventBody,
@@ -3118,24 +3143,59 @@ export class NeuroStrataMCPClient {
     const body = rawBody.occurred_at
       ? rawBody
       : { ...rawBody, occurred_at: new Date().toISOString() }
-    const keep = () => {
+    const now = Date.now()
+    const auth = sessionEventAuthBinding(this.endpoint, this.token)
+    // At the cap, deliver the older queued reports before persisting this
+    // one: enqueueing first would evict a report the daemon can now take.
+    if (
+      readPendingSessionEvents(projectRoot, now).length >=
+      SESSION_EVENT_PENDING_MAX
+    ) {
+      if (!(await this.flushSessionEvents(projectRoot))) {
+        const queued = enqueuePendingSessionEvent(
+          projectRoot,
+          body,
+          now,
+          transcriptPath,
+          auth
+        )
+        if (queued) this.pendingRoot = projectRoot
+        return { ok: false, status: 0 }
+      }
+    }
+    // Persist before posting: a runner killed mid-request must not lose the
+    // report (issue #767 / neurostrata-a6q2).
+    const entry = enqueuePendingSessionEvent(
+      projectRoot,
+      body,
+      now,
+      transcriptPath,
+      auth
+    )
+    if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
+      if (entry) this.pendingRoot = projectRoot
+      return { ok: false, status: 0 }
+    }
+    const result = await this.postSessionEvent(body)
+    if (entry) {
+      if (result.ok || !sessionEventRetriable(result.status)) {
+        dropPendingSessionEvent(projectRoot, entry.id, Date.now())
+      } else {
+        this.pendingRoot = projectRoot
+      }
+    } else if (!result.ok && sessionEventRetriable(result.status)) {
+      // Best effort: persist failed before the post, so try once more.
       if (
         queuePendingSessionEvent(
           projectRoot,
           body,
           Date.now(),
           transcriptPath,
-          sessionEventAuthBinding(this.endpoint, this.token)
+          auth
         )
       )
         this.pendingRoot = projectRoot
     }
-    if (!(await this.flushSessionEvents(projectRoot))) {
-      keep()
-      return { ok: false, status: 0 }
-    }
-    const result = await this.postSessionEvent(body)
-    if (!result.ok && sessionEventRetriable(result.status)) keep()
     return result
   }
 
@@ -3145,8 +3205,15 @@ export class NeuroStrataMCPClient {
    * is away; that report and the later ones stay. Two runners may send the
    * same report: the daemon applies a replay as a no-op (an end finds the
    * claim already ended, a start finds it already moved).
+   *
+   * `excludeId` skips one entry that the caller is already sending, so the
+   * same report is not posted twice in one call while still letting earlier
+   * pending reports go first.
    */
-  async flushSessionEvents(projectRoot: string): Promise<boolean> {
+  async flushSessionEvents(
+    projectRoot: string,
+    excludeId?: string
+  ): Promise<boolean> {
     const now = Date.now()
     const pending = readPendingSessionEvents(projectRoot, now)
     this.pendingRoot = null
@@ -3156,6 +3223,7 @@ export class NeuroStrataMCPClient {
     // clients (cannot bypass a real token binding).
     const binding = sessionEventAuthBinding(this.endpoint, this.token)
     for (const e of pending) {
+      if (excludeId && e.id === excludeId) continue
       const legacyNoToken = !this.token && !e.auth
       if (!legacyNoToken && e.auth !== binding) continue
       const result = await this.postSessionEvent(pendingBody(e))
