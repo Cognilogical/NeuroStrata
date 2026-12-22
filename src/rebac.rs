@@ -1018,6 +1018,10 @@ pub(crate) mod tests {
             );
         }
         assert!(!is_public_rule(&restricted));
+        // A list of the wrong type is not public and opens to no stranger.
+        let wrong_type = serde_json::json!({"visible_to": "bob"});
+        assert!(!is_public_rule(&wrong_type));
+        assert!(!may_read_rule("mallory", "alice", &wrong_type));
         for public in [
             serde_json::json!({}),
             Value::Null,
