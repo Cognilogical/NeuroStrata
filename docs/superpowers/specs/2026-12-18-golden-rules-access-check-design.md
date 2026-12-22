@@ -91,10 +91,11 @@ such a row are listed under Not covered.
   pinned, but it can still come back as an ordinary search hit or in a
   project snapshot's memory list, as on main. The store's project reads do
   not report such rows.
-- A rule restricted while a claim, a rename or a snapshot runs: it can be
-  saved to the session file once, and the next snapshot removes it. A claim or
-  a rename also saves it in the task's `subagent_prompt_injection`, which keeps
-  it until the block is rebuilt.
+- A rule restricted while a task write or a snapshot runs: access is checked
+  when the rules are read, not again at the save. A create, claim or rename
+  can save it in the task's `subagent_prompt_injection`, which keeps it until
+  the block is rebuilt. A write that refreshes the session file can save it
+  there, and the next snapshot removes it.
 - The doctor's enrichment status and the readiness check's project folder can
   still come from a registry or directory row the caller may not read. These
   are left to a follow-up issue (neurostrata-3k42).
