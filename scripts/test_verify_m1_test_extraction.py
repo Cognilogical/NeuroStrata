@@ -61,6 +61,23 @@ class TestListTests(FixtureTestCase):
         base, head = self._lists(S1_BASE, S1_BASE)
         self.assertEqual(m1.check_s1(base, head), [])
 
+    def test_approved_new_test_passes_only_when_really_new(self) -> None:
+        base, head = self._lists(S1_BASE, S1_BASE + "alpha::three: test\n")
+        self.assertEqual(m1.check_s1(base, head, ("alpha::three",)), [])
+        self.assertTrue(m1.check_s1(base, head), "unapproved addition must fail")
+
+    def test_approved_new_test_cannot_hide_a_rename_or_a_drop(self) -> None:
+        base, head = self._lists(S1_BASE, S1_BASE.replace("alpha::one", "alpha::uno"))
+        failures = m1.check_s1(base, head, ("alpha::uno",))
+        self.assertTrue(any("dropped" in line and "alpha::one" in line for line in failures))
+
+    def test_approved_new_test_that_exists_or_is_missing_fails(self) -> None:
+        base, head = self._lists(S1_BASE, S1_BASE)
+        failures = m1.check_s1(base, head, ("alpha::one",))
+        self.assertTrue(any("already exists at base" in line for line in failures))
+        failures = m1.check_s1(base, head, ("alpha::ghost",))
+        self.assertTrue(any("missing at head" in line for line in failures))
+
     def test_dropped_test_fails(self) -> None:
         base, head = self._lists(S1_BASE, S1_BASE.replace("alpha::two: test\n", ""))
         failures = m1.check_s1(base, head)

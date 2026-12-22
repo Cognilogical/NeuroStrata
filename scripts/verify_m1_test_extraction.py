@@ -320,7 +320,11 @@ def _preview(names: list[str], limit: int = 5) -> str:
     return shown + (f" (+{len(names) - limit} more)" if len(names) > limit else "")
 
 
-def check_s1(base_test_list: Path | None, head_test_list: Path | None) -> list[str]:
+def check_s1(
+    base_test_list: Path | None,
+    head_test_list: Path | None,
+    approved_new_tests: tuple[str, ...] = (),
+) -> list[str]:
     failures: list[str] = []
     if base_test_list is None:
         failures.append("S1: missing --base-test-list")
@@ -335,6 +339,14 @@ def check_s1(base_test_list: Path | None, head_test_list: Path | None) -> list[s
         return [f"S1: {exc}"]
     dropped = sorted(set(base) - set(head))
     added = sorted(set(head) - set(base))
+    # An approved new test must really be new: naming one that already exists
+    # or is missing would let the allowance hide a drop or a rename.
+    for name in approved_new_tests:
+        if name in base:
+            failures.append(f"S1: approved new test already exists at base: {name}")
+        elif name not in head:
+            failures.append(f"S1: approved new test is missing at head: {name}")
+    added = [name for name in added if name not in approved_new_tests]
     state_changed = sorted(name for name in set(base) & set(head) if base[name] != head[name])
     if dropped:
         failures.append(f"S1: {len(dropped)} test(s) dropped: {_preview(dropped)}")
@@ -750,6 +762,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--base-test-list", default=None, help="cargo test --list at base")
     parser.add_argument("--head-test-list", default=None, help="cargo test --list at head")
+    parser.add_argument(
+        "--approved-new-test",
+        action="append",
+        default=[],
+        help="a test name that M1 is allowed to add (repeatable); must be new",
+    )
     parser.add_argument("--base-manifest", default=None, help="base inventory manifest")
     parser.add_argument("--approved-delta", default=None, help="approved delta JSON")
     parser.add_argument("--base-root-lines", type=int, default=None, help="root lines at base")
@@ -799,6 +817,7 @@ def main(argv: list[str] | None = None) -> int:
                 check_s1(
                     _path_or_none(args.base_test_list),
                     _path_or_none(args.head_test_list),
+                    tuple(args.approved_new_test),
                 ),
             )
         )

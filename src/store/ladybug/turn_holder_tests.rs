@@ -1022,6 +1022,47 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
         ),
     ];
 
+/// Child modules a file declares as `#[cfg(test)] mod name;`. Their files are
+/// test code as a whole, so the spawn scan must not read them as production
+/// (it only knows how to skip test modules that are written inline).
+fn cfg_test_child_modules(text: &str) -> std::collections::BTreeSet<String> {
+    let mut modules = std::collections::BTreeSet::new();
+    let mut cfg_test = false;
+    for line in mask_source(text) {
+        let code = line.trim();
+        if code == "#[cfg(test)]" {
+            cfg_test = true;
+        } else if cfg_test {
+            if let Some(name) = code
+                .strip_prefix("pub(crate) mod ")
+                .or_else(|| code.strip_prefix("mod "))
+                .and_then(|rest| rest.strip_suffix(';'))
+            {
+                modules.insert(name.to_string());
+                cfg_test = false;
+            } else if !code.is_empty() && !code.starts_with("#[") {
+                cfg_test = false;
+            }
+        }
+    }
+    modules
+}
+
+#[test]
+fn cfg_test_child_modules_are_found_and_production_ones_are_not() {
+    let text = "/// docs\n#[cfg(test)]\n#[allow(dead_code)]\npub(crate) mod probe;\n\
+                #[cfg(test)]\nmod tests;\nmod production;\n#[cfg(not(test))]\nmod gated;\n\
+                // #[cfg(test)]\n// mod commented;\n\
+                const S: &str = \"#[cfg(test)]\\nmod stringy;\";\n";
+    let found = cfg_test_child_modules(text);
+    let expected: std::collections::BTreeSet<String> = ["probe", "tests"]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    assert_eq!(found, expected);
+    assert!(cfg_test_child_modules("mod tests {\n}\n").is_empty());
+}
+
 /// Every spawn in production code names its store caller, or is listed
 /// above. A new one that does neither would hold the store `untagged`.
 #[test]
@@ -1039,8 +1080,19 @@ fn every_spawned_task_names_its_store_caller() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
+    let ladybug_root =
+        std::fs::read_to_string(root.join("src/store/ladybug.rs")).expect("read the store root");
+    let test_children = cfg_test_child_modules(&ladybug_root);
     let mut found = std::collections::BTreeMap::<String, Vec<(usize, String)>>::new();
     for file in files {
+        let child_stem = file
+            .strip_prefix(root.join("src/store/ladybug"))
+            .ok()
+            .and_then(|rest| rest.to_str())
+            .and_then(|rest| rest.strip_suffix(".rs"));
+        if child_stem.is_some_and(|stem| test_children.contains(stem)) {
+            continue;
+        }
         let text = std::fs::read_to_string(&file).expect("read a source file");
         let masked = mask_source(&text);
         for (line_no, code) in spawn_sites(&text) {

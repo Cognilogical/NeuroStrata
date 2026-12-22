@@ -3,8 +3,17 @@
   "issue": 876,
   "milestone": "M1",
   "base_commit": "5922473425f300f459eb86adda3898b9f5a525c9",
-  "description": "M1 exact-hash approved changes: items whose token hash changed only because rustfmt reflowed them (trailing commas, redundant closure braces) after the move to a child file removed one indent level. No item is added or dropped; the base is the merged M0 head.",
-  "additions": [],
+  "description": "M1 exact-hash approved changes: items whose token hash changed only because rustfmt reflowed them (trailing commas, redundant closure braces) after the move to a child file removed one indent level. One change is deliberate, not a reflow: turn_holder_tests::every_spawned_task_names_its_store_caller now skips files declared `#[cfg(test)] mod name;`, because those files are test code as a whole. The only additions are that guard's helper and its test. Nothing is dropped; the base is the merged M0 head.",
+  "additions": [
+    {
+      "key": "fn:store::ladybug::turn_holder_tests::cfg_test_child_modules",
+      "hash": "b87155aea9a984d0620074e6a7013feb60c36913a82541d7ceed71080eb3dd41"
+    },
+    {
+      "key": "fn:store::ladybug::turn_holder_tests::cfg_test_child_modules_are_found_and_production_ones_are_not",
+      "hash": "f3daa313ac441dbdd7d0db6402ebd84cf91313646465b774f888f332a3d78c3b"
+    }
+  ],
   "changes": [
     {
       "key": "fn:store::ladybug::checkpoint_latch_tests::a_clean_close_after_the_re_enable_leaves_no_write_ahead_log",
@@ -12,9 +21,39 @@
       "head_hash": "d59ca92546e72bee6f9bca52ad6d7b1fa4046c349d914dc5ad6f96322200191f"
     },
     {
+      "key": "fn:store::ladybug::ontology_projection_tx_tests::drop_projection",
+      "base_hash": "30f39fb410ec0795b27222177fd20f7b5c77b54899c8329b8dd84719748dea2f",
+      "head_hash": "04e992273594d227383b421603f7330f3a765411fd9159cda1f54acf12f43714"
+    },
+    {
+      "key": "fn:store::ladybug::ontology_projection_tx_tests::projected_ids",
+      "base_hash": "8093b2e5d4fcb2f658ff239d6973aec5ea1ce6081250249f49b2a624939de445",
+      "head_hash": "20ad2de0e1d0690694596ed15c7cc820f2cfb601a3345c13c67dddf9241dd443"
+    },
+    {
+      "key": "fn:store::ladybug::store_migration::a_modern_publication_records_no_alias_of_its_own",
+      "base_hash": "bd71221b0f96517dfb808f38c9d88e2349d6ec61a7c06f58e11ac86c80a75886",
+      "head_hash": "a514a104a70d27c6ec6578c24ba20f55a58a145c9047409d6416cd301517a907"
+    },
+    {
+      "key": "fn:store::ladybug::store_migration::quarantined_rows_never_leak_through_read_export_or_lexical_paths",
+      "base_hash": "6730ac3418fa6586874e595de2344312a8aa27b0378f02d0db8a42c22a868421",
+      "head_hash": "370e6cee7e0a1f4432fa6fcf64ce43571af73105beba0a8edef2ee15e761b1a2"
+    },
+    {
+      "key": "fn:store::ladybug::store_migration::rel_endpoints",
+      "base_hash": "f1435b3f863aae8dc3997a7a204b769186f65bd92215b34eb7940a775a84c426",
+      "head_hash": "338ac939c345da24c3ff90da130a972c67251c3ca6ebf3db4e6e3a7bad85ba0d"
+    },
+    {
       "key": "fn:store::ladybug::turn_holder_tests::a_reader_behind_a_held_turn_hears_who_holds_it",
       "base_hash": "3a599fd12ddfc4e11ea9ff31091255c1c25e7e8ed11a346082772ea30b1b041b",
       "head_hash": "613ba6edf0c1771ad094c99b4d6b8eaabaf2b97642e77d347a2ea8599e2459a9"
+    },
+    {
+      "key": "fn:store::ladybug::turn_holder_tests::every_spawned_task_names_its_store_caller",
+      "base_hash": "e260b0d2c326e65a4e6a8aca21b925095ff63b66f931952555a54143f9d004d4",
+      "head_hash": "47d03b3abb436f72d1d56bb5c0b17eb8968de12843797f47f9f2239c192d8430"
     },
     {
       "key": "fn:store::ladybug::turn_holder_tests::the_mark_outlives_a_caller_that_stops_waiting",

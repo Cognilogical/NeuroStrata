@@ -24,12 +24,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head-manifest", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--base-commit", required=True)
+    parser.add_argument(
+        "--approve-addition",
+        action="append",
+        default=[],
+        help="an item key M1 is allowed to add (repeatable); each must be new",
+    )
     args = parser.parse_args(argv)
     base, head = hashes(args.base_manifest), hashes(args.head_manifest)
     if set(base) - set(head):
         sys.exit(f"STOP: dropped items: {sorted(set(base) - set(head))[:5]}")
-    if set(head) - set(base):
-        sys.exit(f"STOP: added items: {sorted(set(head) - set(base))[:5]}")
+    approved = sorted(set(args.approve_addition))
+    stale = [key for key in approved if key in base or key not in head]
+    if stale:
+        sys.exit(f"STOP: approved additions that are not new items: {stale}")
+    unexpected = sorted(set(head) - set(base) - set(approved))
+    if unexpected:
+        sys.exit(f"STOP: added items: {unexpected[:5]}")
+    additions = [{"key": key, "hash": head[key]} for key in approved]
     changes = [
         {"key": k, "base_hash": base[k], "head_hash": head[k]}
         for k in sorted(base)
@@ -44,15 +56,19 @@ def main(argv: list[str] | None = None) -> int:
             "M1 exact-hash approved changes: items whose token hash changed only "
             "because rustfmt reflowed them (trailing commas, redundant closure "
             "braces) after the move to a child file removed one indent level. "
-            "No item is added or dropped; the base is the merged M0 head."
+            "One change is deliberate, not a reflow: "
+            "turn_holder_tests::every_spawned_task_names_its_store_caller now "
+            "skips files declared `#[cfg(test)] mod name;`, because those files "
+            "are test code as a whole. The only additions are that guard's "
+            "helper and its test. Nothing is dropped; the base is the merged M0 head."
         ),
-        "additions": [],
+        "additions": additions,
         "changes": changes,
     }
     with open(args.out, "w", encoding="utf-8") as handle:
         json.dump(doc, handle, indent=2)
         handle.write("\n")
-    print(f"{len(changes)} reflow change(s) written to {args.out}")
+    print(f"{len(changes)} change(s), {len(additions)} addition(s) written to {args.out}")
     return 0
 
 
