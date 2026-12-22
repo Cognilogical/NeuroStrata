@@ -158,19 +158,16 @@ impl SessionEvent {
                 .unwrap_or(false),
             excerpt: text("excerpt"),
             occurred_at: epoch_of(v.get("occurred_at")),
-            // The id is the replay key and is compared whole, exactly as sent
-            // (never trimmed: ids that differ only in whitespace are distinct).
-            // One longer than a handoff note keeps, with control characters,
-            // or blank, would be cut, changed or empty there, so it reads as
-            // absent and the report is judged like an older plugin's.
+            // The id is the replay key, compared whole and kept in handoff
+            // notes as ` [event_id:<id>]`. Only ASCII letters, digits and
+            // `.`, `_`, `:` and `-` are accepted (a UUID fits), at most 128:
+            // whitespace, brackets or control characters could make one id's
+            // marker end like another's, so such an id reads as absent and
+            // the report is judged like an older plugin's.
             event_id: v
                 .get("event_id")
                 .and_then(Value::as_str)
-                .filter(|id| {
-                    !id.trim().is_empty()
-                        && id.chars().count() <= EVENT_ID_MAX_CHARS
-                        && !id.chars().any(char::is_control)
-                })
+                .filter(|id| valid_event_id(id))
                 .map(str::to_string),
         }
     }
@@ -772,6 +769,16 @@ fn quoted_excerpt(excerpt: &str) -> String {
 
 /// The longest event id the daemon accepts; a longer one reads as absent.
 const EVENT_ID_MAX_CHARS: usize = 128;
+
+/// Whether `id` is an event id the daemon accepts: 1 to 128 ASCII letters,
+/// digits, `.`, `_`, `:` or `-`.
+fn valid_event_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= EVENT_ID_MAX_CHARS
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
 
 /// The event identity written into a handoff note and kept on the claim.
 /// `SessionEvent::from_json` already refused an over-long id or one with
@@ -5348,11 +5355,11 @@ mod tests {
         }
     }
 
-    /// The event id is read exactly as sent: control characters anywhere
-    /// and over-length ids (whitespace counted) read as absent, a blank id
-    /// is absent, and ids that differ only in whitespace stay distinct.
+    /// The event id is read exactly as sent and must be plain: whitespace,
+    /// brackets, control characters, non-ASCII or over 128 characters read
+    /// as absent, so no id's note marker can end like another's.
     #[tokio::test]
-    async fn an_event_id_is_validated_as_sent_and_never_trimmed() {
+    async fn an_event_id_is_validated_as_sent_and_must_be_plain() {
         let read = |id: &str| SessionEvent::from_json(&json!({ "event_id": id })).event_id;
         assert_eq!(read("\u{1}evt"), None, "leading control");
         assert_eq!(read("evt\u{1}"), None, "trailing control");
@@ -5363,34 +5370,49 @@ mod tests {
             None,
             "over-length with a space"
         );
-        assert_eq!(read(" evt").as_deref(), Some(" evt"));
-        assert_eq!(read("evt ").as_deref(), Some("evt "));
+        assert_eq!(read(" evt"), None, "leading space");
+        assert_eq!(read("evt "), None, "trailing space");
+        assert_eq!(
+            read("a] [event_id:b"),
+            None,
+            "brackets could alias a marker"
+        );
+        assert_eq!(read("évt"), None, "non-ASCII");
+        assert_eq!(
+            read(&"e".repeat(128)).as_deref(),
+            Some("e".repeat(128).as_str())
+        );
+        assert_eq!(
+            read("6f1c2b9e-3d4a-4b5c-8d7e-0123456789ab").as_deref(),
+            Some("6f1c2b9e-3d4a-4b5c-8d7e-0123456789ab")
+        );
         assert_eq!(read("evt").as_deref(), Some("evt"));
+    }
 
+    /// An id with brackets reads as absent, so it cannot alias another id's
+    /// note marker and swallow a later report.
+    #[tokio::test]
+    async fn an_event_id_with_brackets_cannot_alias_another() {
+        // An id with brackets would have written a marker ending in
+        // ` [event_id:b]`, and a later report with id `b` would have been
+        // taken for it. It reads as absent, so the later report is written.
         let f = fixture().await;
         seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        let mut first = event("end", "ses-a", &f.root());
-        first["event_id"] = json!("evt");
+        let mut first = event("compact", "ses-a", &f.root());
+        first["event_id"] = json!("a] [event_id:b");
+        first["occurred_at"] = json!(utc(NOW + 5));
+        first["excerpt"] = json!("First message.");
         send(&f, "admin", first, NOW + 5).await;
-        let root = f.root();
+        let mut second = event("compact", "ses-a", &f.root());
+        second["event_id"] = json!("b");
+        second["occurred_at"] = json!(utc(NOW + 20));
+        second["excerpt"] = json!("Second message.");
+        let reply = send(&f, "admin", second, NOW + 20).await;
+        let task = task_of(&f.store, "t-1").await;
         assert!(
-            crate::task::resolve::renew_seen_at(
-                &f.store,
-                NS,
-                "t-1",
-                "ses-a",
-                NOW + 30,
-                Some(root.as_str()),
-                crate::task::claim::ReviveCall::Write,
-            )
-            .await
-        );
-        let mut second = event("end", "ses-a", &root);
-        second["event_id"] = json!("evt ");
-        let reply = send(&f, "admin", second, NOW + 40).await;
-        assert!(
-            claim_of(&f.store, "t-1").await.ended.is_some(),
-            "a whitespace-distinct id is a new end: {reply}"
+            notes(&task).iter().any(|n| n.contains("Second message.")),
+            "the report with id b is written: {reply} {:?}",
+            notes(&task)
         );
     }
 
