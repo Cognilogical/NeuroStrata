@@ -92,8 +92,10 @@ such a row are listed under Not covered.
   project snapshot's memory list, as on main. The store's project reads do
   not report such rows.
 - A rule restricted while a claim or a snapshot runs: it can be saved to the
-  session file once, and the next snapshot removes it.
+  session file once, and the next snapshot removes it. A claim also saves it
+  in the task's `subagent_prompt_injection`, which keeps it until the block is
+  rebuilt.
 - The doctor's enrichment status and the readiness check's project folder can
-  still come from a registry row the caller may not read. These three are
-  left to a follow-up issue (neurostrata-3k42).
+  still come from a registry or directory row the caller may not read. These
+  are left to a follow-up issue (neurostrata-3k42).
 - Claim emptying a file's rules when the rule read fails.
