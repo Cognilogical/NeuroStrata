@@ -18739,6 +18739,19 @@ describe('session start, end and compaction reports', () => {
       )
       assert.equal(lastAssistantExcerpt(path).length, 600)
       assert.equal(lastAssistantExcerpt(join(dir, 'missing.jsonl')), undefined)
+      const said = (text) =>
+        JSON.stringify({ type: 'assistant', message: { content: text } })
+      writeFileSync(
+        path,
+        [
+          said('Read the spec'),
+          said('Wrote the parser'),
+          said('No response requested.')
+        ].join('\n')
+      )
+      assert.equal(lastAssistantExcerpt(path), 'Wrote the parser')
+      writeFileSync(path, said('No response requested.'))
+      assert.equal(lastAssistantExcerpt(path), undefined)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
