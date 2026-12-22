@@ -501,7 +501,7 @@ run_fallback() {
     shift 2
     timeout_bin="$(command -v timeout)"
     mkdir -p "$work/bin" "$work/inject" "$work/locks"
-    for tool in bash env python3 sed; do
+    for tool in bash env python3 readlink sed; do
         ln -sf "$(command -v "$tool")" "$work/bin/$tool"
     done
     {
@@ -740,6 +740,32 @@ test_fallback_enforces_cap() {
     return 0
 }
 
+# Test 20: the wrapper finds the helper beside its real file when it is started by
+# bare name from its own directory, or through a symlink elsewhere.
+test_fallback_locates_helper() {
+    local tmpdir dir name out rc
+    command -v python3 >/dev/null 2>&1 || { echo "SKIP: python3 unavailable on this host"; return 0; }
+    tmpdir=$(mktemp -d -p /var/tmp)
+    printf '#!/bin/sh\necho compiler-ran\n' > "$tmpdir/fake-rustc"
+    chmod +x "$tmpdir/fake-rustc"
+    mkdir -p "$tmpdir/links/deep"
+    ln -s "$WRAPPER_PATH" "$tmpdir/links/absolute"
+    # Two hops, both relative to the directory of the link, not the caller's.
+    ln -s ../absolute "$tmpdir/links/deep/relative"
+    while read -r dir name; do
+        rc=0
+        out=$(cd "$dir" && WRAPPER_PATH="$name" run_fallback "$tmpdir" "" "$tmpdir/fake-rustc" 2>&1) || rc=$?
+        [[ "$rc" -eq 0 && "$out" == "compiler-ran" ]] || { echo "bash $name in $dir: exit $rc: $out"; rm -rf "$tmpdir"; return 1; }
+    done <<EOF
+$REPO_ROOT/scripts rustc-memory-guard.sh
+/ $tmpdir/links/absolute
+$tmpdir/links/deep relative
+/ $tmpdir/links/deep/relative
+EOF
+    rm -rf "$tmpdir"
+    return 0
+}
+
 run_test "No flock and no python3 fails closed" test_missing_flock_and_python_fails_closed
 run_test "No flock uses the python3 fallback" test_missing_flock_uses_python_fallback
 run_test "Fallback lock error fails closed" test_fallback_lock_error_fails_closed
@@ -748,6 +774,7 @@ run_test "Fallback compiler signal dispositions" test_fallback_compiler_signal_d
 run_test "Fallback empty lock dir uses the default" test_fallback_empty_lock_dir_uses_default
 run_test "Fallback exec failure diagnostic" test_fallback_exec_failure_diagnostic
 run_test "Fallback enforces the cap" test_fallback_enforces_cap
+run_test "Fallback locates its helper" test_fallback_locates_helper
 run_test "Unusable lock dir fails closed" test_unusable_lock_dir_fails_closed
 run_test "Cargo config sets two jobs and semaphore wrapper" test_cargo_config_sets_two_jobs_and_wrapper
 run_test "Build guide keeps the wrapper on macOS" test_build_guide_keeps_wrapper_on_macos

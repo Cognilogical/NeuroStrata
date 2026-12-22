@@ -71,7 +71,21 @@ trap cleanup INT TERM HUP
 # nor python3 there is no way to hold the cap, so keep failing closed.
 if ! command -v flock >/dev/null 2>&1; then
     command -v python3 >/dev/null 2>&1 || die "flock is unavailable and python3 is missing; cannot cap compiler concurrency; failing closed" 1
-    exec python3 "${BASH_SOURCE[0]%/*}/rustc_memory_guard_lock.py" "$@"
+    # The helper sits beside this file, which may have been started by bare name
+    # or through a symlink. Older macOS readlink lacks -f, so follow links by hand.
+    self="${BASH_SOURCE[0]}"
+    hops=0
+    while [ -L "$self" ]; do
+        [ "$hops" -lt 40 ] || die "too many symlinks resolving ${BASH_SOURCE[0]}; failing closed" 1
+        hops=$((hops + 1))
+        target=$(readlink "$self") || die "cannot resolve symlink $self; failing closed" 1
+        case "$target" in
+            /*) self="$target" ;;
+            *) case "$self" in */*) self="${self%/*}/$target" ;; *) self="$target" ;; esac ;;
+        esac
+    done
+    case "$self" in */*) self_dir="${self%/*}" ;; *) self_dir="." ;; esac
+    exec python3 "$self_dir/rustc_memory_guard_lock.py" "$@"
 fi
 
 if [ -e "$NEUROSTRATA_RUSTC_LOCK_DIR" ] && [ ! -d "$NEUROSTRATA_RUSTC_LOCK_DIR" ]; then
