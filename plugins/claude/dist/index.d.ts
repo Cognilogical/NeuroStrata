@@ -422,7 +422,7 @@ export declare class NeuroStrataMCPClient {
      * queue is at its cap, earlier reports go out first so persisting this
      * one cannot evict a report the daemon can take now. A queue still full
      * of reports bound to another endpoint or token lets this one sit over
-     * the cap (MAX + 1) rather than evicting them. When an earlier report
+     * the cap rather than evicting them. When an earlier report
      * finds the daemon still away, this one stays queued without a second
      * request, so a hook waits for one timeout at most.
      */

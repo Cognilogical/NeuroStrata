@@ -2762,6 +2762,18 @@ export function sessionEventAuthBinding(
     .digest('hex')
 }
 
+/** Whether a queued report belongs to this client: one bound to its own
+ *  endpoint/token, or a legacy unbound report when the client has no token.
+ *  A caller with no binding owns only unbound reports. */
+function sessionEventOwned(
+  e: PendingSessionEvent,
+  binding: string | undefined,
+  tokenless: boolean
+): boolean {
+  if (binding === undefined) return !e.auth
+  return e.auth === binding || (tokenless && !e.auth)
+}
+
 /** Whether `a` and `b` are the two halves of one handover: an end of the
  *  session a queued start replaces (#672 PR #631 P3-20). */
 function pendingPairPartner(
@@ -2833,8 +2845,8 @@ function livePendingEvents(
     // entry is protected by identity as well, so a future-dated entry that
     // sorts after it cannot make it the eviction victim. Reports the active
     // client cannot flush (bound to another endpoint or token) are never
-    // evicted by it either: when they fill the cap, the new report stays as
-    // a transient MAX + 1 entry.
+    // evicted by it either: when they fill the cap, the new report stays
+    // queued over the cap.
     const protectedAt = (e: PendingSessionEvent, k: number): boolean =>
       k === live.length - 1 || e.id === protectedId
     const i = live.findIndex(
@@ -2887,7 +2899,7 @@ function enqueuePendingSessionEvent(
   tokenless: boolean = false
 ): PendingSessionEvent | null {
   const owned = (e: PendingSessionEvent): boolean =>
-    auth === undefined ? !e.auth : e.auth === auth || (tokenless && !e.auth)
+    sessionEventOwned(e, auth, tokenless)
   const { excerpt: _notKept, ...stored } = body
   // The event time is stamped at queueing (P2-5): a report flushed much
   // later still carries when it happened, so the daemon's handover grace
@@ -3187,7 +3199,7 @@ export class NeuroStrataMCPClient {
    * queue is at its cap, earlier reports go out first so persisting this
    * one cannot evict a report the daemon can take now. A queue still full
    * of reports bound to another endpoint or token lets this one sit over
-   * the cap (MAX + 1) rather than evicting them. When an earlier report
+   * the cap rather than evicting them. When an earlier report
    * finds the daemon still away, this one stays queued without a second
    * request, so a hook waits for one timeout at most.
    */
@@ -3208,9 +3220,9 @@ export class NeuroStrataMCPClient {
     // one: enqueueing first would evict a report the daemon can now take.
     // Reports bound to another endpoint or token are skipped by the flush
     // and still fill the queue; when the cap is still full after the flush,
-    // this one report is persisted over the cap (MAX + 1) instead of
-    // evicting a live report the active token cannot send. It is still
-    // saved before posting, so a killed runner loses nothing.
+    // this one report is persisted over the cap instead of evicting a
+    // live report the active token cannot send. It is still saved before
+    // posting, so a killed runner loses nothing.
     let entry: PendingSessionEvent | null = null
     const pendingAtCap =
       readPendingSessionEvents(projectRoot, now).length >=
@@ -3252,11 +3264,8 @@ export class NeuroStrataMCPClient {
     const result = await this.postSessionEvent(body)
     if (entry) {
       if (result.ok || !sessionEventRetriable(result.status)) {
-        dropPendingSessionEvent(
-          projectRoot,
-          entry.id,
-          Date.now(),
-          (e) => e.auth === auth || (!this.token && !e.auth)
+        dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) =>
+          sessionEventOwned(e, auth, !this.token)
         )
       } else {
         this.pendingRoot = projectRoot
@@ -3296,7 +3305,7 @@ export class NeuroStrataMCPClient {
     const now = Date.now()
     const binding = sessionEventAuthBinding(this.endpoint, this.token)
     const owned = (e: PendingSessionEvent): boolean =>
-      e.auth === binding || (!this.token && !e.auth)
+      sessionEventOwned(e, binding, !this.token)
     const pending = readPendingSessionEvents(
       projectRoot,
       now,
@@ -3310,8 +3319,7 @@ export class NeuroStrataMCPClient {
     // clients (cannot bypass a real token binding).
     for (const e of pending) {
       if (excludeId && e.id === excludeId) continue
-      const legacyNoToken = !this.token && !e.auth
-      if (!legacyNoToken && e.auth !== binding) continue
+      if (!sessionEventOwned(e, binding, !this.token)) continue
       const result = await this.postSessionEvent(pendingBody(e))
       if (!result.ok && sessionEventRetriable(result.status)) {
         this.pendingRoot = projectRoot
