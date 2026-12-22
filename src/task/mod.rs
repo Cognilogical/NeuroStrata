@@ -253,11 +253,42 @@ struct RulingRelated {
     content: String,
 }
 
+#[cfg(test)]
 fn capped_note(note: &str) -> &str {
     match note.char_indices().nth(RULING_NOTE_MAX_CHARS) {
         Some((idx, _)) => &note[..idx],
         None => note,
     }
+}
+
+/// Bounded note for ruling search/embed: keeps the 2000-char cap but ensures a
+/// detected ruling clause is present even when it appears late in the note.
+fn capped_ruling_note(note: &str) -> String {
+    let total = note.chars().count();
+    if total <= RULING_NOTE_MAX_CHARS {
+        return note.to_string();
+    }
+    if let Some(sig) = crate::task::intent::detect_ruling_signals(note).first() {
+        let starts: Vec<usize> = note.char_indices().map(|(b, _)| b).collect();
+        let start_ci = starts.binary_search(&sig.start).unwrap_or_else(|i| i);
+        let end_ci = starts
+            .binary_search(&sig.end)
+            .unwrap_or_else(|i| i)
+            .min(total);
+        if start_ci < RULING_NOTE_MAX_CHARS && end_ci <= RULING_NOTE_MAX_CHARS {
+            return note.chars().take(RULING_NOTE_MAX_CHARS).collect();
+        }
+        let window_end = end_ci.min(total);
+        let window_start = window_end.saturating_sub(RULING_NOTE_MAX_CHARS);
+        let start_b = starts[window_start];
+        let end_b = if window_end == total {
+            note.len()
+        } else {
+            starts[window_end]
+        };
+        return note[start_b..end_b].to_string();
+    }
+    note.chars().take(RULING_NOTE_MAX_CHARS).collect()
 }
 
 /// Whether the ruling nudge may name this row: a live rule or fact, not the
@@ -353,9 +384,9 @@ async fn rules_a_ruling_may_change(
     note: &str,
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<Vec<RulingRelated>> {
-    let note = capped_note(note);
+    let note = capped_ruling_note(note);
     let emb2 = Arc::clone(emb);
-    let note_owned = note.to_string();
+    let note_owned = note.clone();
     let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });
     let vector = match tokio::time::timeout_at(deadline, &mut embed_handle).await {
         Ok(Ok(Ok(v))) => v,
@@ -2668,6 +2699,42 @@ fn truncate_on_grapheme_boundary(text: &str, max: usize) -> (&str, bool) {
     (&text[..end], true)
 }
 
+/// Bounded preview for a ruling note: keeps the 2048-byte cap but ensures the
+/// matched ruling clause is present when it appears late in the note.
+fn truncate_ruling_preview(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    if let Some(sig) = crate::task::intent::detect_ruling_signals(text).first() {
+        let mut end = sig.end.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end <= max_bytes {
+            let (prefix, cut) = truncate_on_grapheme_boundary(text, max_bytes);
+            return (prefix.to_string(), cut);
+        }
+        let mut start = end.saturating_sub(max_bytes);
+        while start < end && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        while text[start..end].len() > max_bytes {
+            let Some((_, ch)) = text[start..end].char_indices().next() else {
+                break;
+            };
+            start += ch.len_utf8();
+            while start < end && !text.is_char_boundary(start) {
+                start += 1;
+            }
+        }
+        if start < end {
+            return (text[start..end].to_string(), true);
+        }
+    }
+    let (prefix, cut) = truncate_on_grapheme_boundary(text, max_bytes);
+    (prefix.to_string(), cut)
+}
+
 /// One related ruling before its reply fields are built: the stamp the reader
 /// sees (second precision; sort and display must agree), the owning task id,
 /// the whole note (the sort key and dedupe input, never the truncated display
@@ -2832,7 +2899,7 @@ fn assemble_related_rulings(
             })
             .clone();
         let (note_text, note_truncated) =
-            truncate_on_grapheme_boundary(&candidate.note, RELATED_RULINGS_TEXT_MAX_BYTES);
+            truncate_ruling_preview(&candidate.note, RELATED_RULINGS_TEXT_MAX_BYTES);
         let at_rfc3339 = candidate
             .at
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -21379,9 +21446,29 @@ exit 0
         assert_eq!(capped_note("short note"), "short note");
     }
 
-    /// Records the char count of every text handed to the embedder.
+    #[test]
+    fn ruling_excerpt_windows_map_spans_across_curly_apostrophes() {
+        let prefix = "I haven\u{2019}t decided yet. ".repeat(200);
+        let note = format!("{prefix}Owner ruled: keep the late clause.");
+        let capped = capped_ruling_note(&note);
+        assert!(
+            capped.contains("Owner ruled: keep the late clause."),
+            "bounded note must keep the late ruling clause: {capped:?}"
+        );
+        assert!(capped.chars().count() <= RULING_NOTE_MAX_CHARS);
+
+        let (preview, cut) = truncate_ruling_preview(&note, RELATED_RULINGS_TEXT_MAX_BYTES);
+        assert!(cut, "long note must be flagged as truncated");
+        assert!(
+            preview.contains("Owner ruled: keep the late clause."),
+            "bounded preview must keep the late ruling clause: {preview:?}"
+        );
+        assert!(preview.len() <= RELATED_RULINGS_TEXT_MAX_BYTES);
+    }
+
+    /// Records every text handed to the embedder.
     struct RecordingEmbedder {
-        seen: Arc<std::sync::Mutex<Vec<usize>>>,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     #[async_trait::async_trait]
@@ -21390,7 +21477,7 @@ exit 0
             self.seen
                 .lock()
                 .expect("recording lock")
-                .push(text.chars().count());
+                .push(text.to_string());
             StubEmbedder.embed(text).await
         }
         fn dimensions(&self) -> usize {
@@ -21409,7 +21496,34 @@ exit 0
         let _rows = ruling_candidates(&recorder, &store, "MyProj", Some(&note), ruling_deadline())
             .await
             .expect("a ruling note");
-        assert_eq!(*seen.lock().expect("recording lock"), vec![2000]);
+        let texts = seen.lock().expect("recording lock").clone();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].chars().count(), RULING_NOTE_MAX_CHARS);
+        assert!(
+            texts[0].contains("Owner: no need to wait"),
+            "embed input must keep the ruling clause: {:?}",
+            texts[0]
+        );
+
+        // A multibyte prefix can push the decision past the cap; the bounded
+        // search input must still include the matched ruling clause.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder: Arc<dyn Embedder> = Arc::new(RecordingEmbedder {
+            seen: Arc::clone(&seen),
+        });
+        let prefix = "é".repeat(RULING_NOTE_MAX_CHARS + 160);
+        let note = format!("{prefix} Decided to retain the index.");
+        let _rows = ruling_candidates(&recorder, &store, "MyProj", Some(&note), ruling_deadline())
+            .await
+            .expect("a ruling note");
+        let texts = seen.lock().expect("recording lock").clone();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].chars().count(), RULING_NOTE_MAX_CHARS);
+        assert!(
+            texts[0].contains("Decided to retain the index."),
+            "embed input must include the late ruling clause: {:?}",
+            texts[0]
+        );
     }
 
     /// The re-read's floor is reserved inside the total budget, not added past
@@ -26673,6 +26787,42 @@ exit 0
             entry.get("title_truncated").is_none(),
             "short title must not be flagged: {entry}"
         );
+    }
+
+    /// A late ruling in a long note must survive the 2048-byte preview cap:
+    /// the detector scans the whole note, so the excerpt keeps the matched
+    /// clause instead of only the prefix.
+    #[tokio::test]
+    async fn related_rulings_keeps_late_ruling_clause_in_bounded_note_preview() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let source = create_related_task(&store, "source", json!({ "labels": ["y"] })).await;
+        let prefix = "é".repeat(2100);
+        let note = format!("{prefix} Decided to retain the index.");
+        add_dated_note(&store, &source, &note, 1).await;
+
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let entry = read["related_rulings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["task_id"] == json!(source))
+            .cloned()
+            .unwrap_or_else(|| panic!("no ruling for {source}: {read}"));
+        let note_text = entry["note"].as_str().unwrap();
+        assert!(
+            note_text.contains("Decided to retain the index."),
+            "bounded preview must keep the late ruling clause: {entry}"
+        );
+        assert!(note_text.len() <= RELATED_RULINGS_TEXT_MAX_BYTES, "{entry}");
+        assert_eq!(entry["note_truncated"], true, "{entry}");
     }
 
     /// The published contract must keep naming the bound and both flags, and

@@ -499,7 +499,9 @@ fn pending_candidate_cmp(
 /// scoping vacuous (NF2).
 ///
 /// The choice is deterministic (NF1): see [`pending_candidate_cmp`]. HashMap
-/// iteration order never decides.
+/// iteration order never decides. When several candidates remain at the same
+/// most-specific depth, the rename is ambiguous and is left unpaired so the
+/// destination falls back to existing upsert/remove behavior.
 fn most_specific_overlapping_pending<'a, I>(
     candidates: I,
     cookie: usize,
@@ -509,7 +511,7 @@ fn most_specific_overlapping_pending<'a, I>(
 where
     I: IntoIterator<Item = (&'a PendingRenameKey, &'a PendingRename)>,
 {
-    candidates
+    let eligible: Vec<_> = candidates
         .into_iter()
         .filter(|(key, _)| {
             key.cookie == cookie
@@ -518,8 +520,20 @@ where
                 })
                 && registered.contains(&key.root)
         })
-        .max_by(|a, b| pending_candidate_cmp(*a, *b))
-        .map(|(key, _)| key.clone())
+        .collect();
+    let best = eligible
+        .iter()
+        .copied()
+        .max_by(|a, b| pending_candidate_cmp(*a, *b))?;
+    let best_depth = best.0.root.components().count();
+    let best_count = eligible
+        .iter()
+        .filter(|(k, _)| k.root.components().count() == best_depth)
+        .count();
+    if best_count > 1 {
+        return None;
+    }
+    Some(best.0.clone())
 }
 
 /// Translate one native notification into the normalized core event. Returns
@@ -3562,6 +3576,47 @@ mod tests {
             armed.contains(&inner),
             "source root must be armed: {armed:?}"
         );
+    }
+
+    /// Ambiguous cross-root fallback: two same-depth child roots both match the
+    /// parent destination. Keep exact matches only; leave the destination
+    /// unpaired (Create) instead of guessing a source. Each From was already
+    /// emitted as a removal.
+    #[test]
+    fn translated_cross_root_rename_ambiguous_same_depth_falls_back_to_create() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dunce::canonicalize(dir.path()).unwrap();
+        let a = repo.join("a");
+        let b = repo.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let roots = Mutex::new(HashSet::from([repo.clone(), a.clone(), b.clone()]));
+            let pending = Mutex::new(HashMap::new());
+            let from_first = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                .add_path(first.join("old.rs"))
+                .set_tracker(11);
+            let from_second = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                .add_path(second.join("old.rs"))
+                .set_tracker(11);
+            let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(repo.join("new.rs"))
+                .set_tracker(11);
+
+            let first_ev = translate_native_event(&from_first, &pending, &roots).unwrap();
+            let second_ev = translate_native_event(&from_second, &pending, &roots).unwrap();
+            assert_eq!(first_ev.kind, WatchEventKind::Remove);
+            assert_eq!(second_ev.kind, WatchEventKind::Remove);
+
+            let translated = translate_native_event(&to, &pending, &roots).unwrap();
+            assert_eq!(
+                translated.kind,
+                WatchEventKind::Create,
+                "ambiguous fallback must not pair for order {first:?} then {second:?}"
+            );
+            assert!(translated.new_path.is_none());
+        }
     }
 
     /// The root an event is attributed to is the longest watched root that
