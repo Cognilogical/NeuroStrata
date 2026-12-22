@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "issue": 876,
+  "milestone": "M1",
+  "base_commit": "5922473425f300f459eb86adda3898b9f5a525c9",
+  "description": "M1 exact-hash approved changes: items whose token hash changed only because rustfmt reflowed them (trailing commas, redundant closure braces) after the move to a child file removed one indent level. No item is added or dropped; the base is the merged M0 head.",
+  "additions": [],
+  "changes": [
+    {
+      "key": "fn:store::ladybug::checkpoint_latch_tests::a_clean_close_after_the_re_enable_leaves_no_write_ahead_log",
+      "base_hash": "e39e80ece701cb9e36043436161760345350b98c20f1793fa90640ebedff76d1",
+      "head_hash": "d59ca92546e72bee6f9bca52ad6d7b1fa4046c349d914dc5ad6f96322200191f"
+    },
+    {
+      "key": "fn:store::ladybug::turn_holder_tests::a_reader_behind_a_held_turn_hears_who_holds_it",
+      "base_hash": "3a599fd12ddfc4e11ea9ff31091255c1c25e7e8ed11a346082772ea30b1b041b",
+      "head_hash": "613ba6edf0c1771ad094c99b4d6b8eaabaf2b97642e77d347a2ea8599e2459a9"
+    },
+    {
+      "key": "fn:store::ladybug::turn_holder_tests::the_mark_outlives_a_caller_that_stops_waiting",
+      "base_hash": "ecc06200579715ac69810f806c405fa4cfbd32ab3dcbb4dce2b7aebcf16d0963",
+      "head_hash": "e749f43924e4bea38af4ba84bb603e2d038e4360dc7f5f94b465db9e26464b33"
+    },
+    {
+      "key": "fn:store::ladybug::turn_holder_tests::unlisted_spawns",
+      "base_hash": "39cf3bfae4d514f89847b427338be98b783c022fafc50059307c30cd94965a21",
+      "head_hash": "92316cc1b03346ca60a5b384f4f6f476d2ab383c8d4520941ab2f0298ac6a5ac"
+    }
+  ]
+}
