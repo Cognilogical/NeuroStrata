@@ -903,6 +903,7 @@ def _parse_items(
     seen: dict[str, tuple[str, int]],
     context: tuple[Token, ...],
     declared_contexts: dict[tuple[str, ...], tuple[Token, ...]] | None = None,
+    item_tokens_by_id: dict[int, list[Token]] | None = None,
 ) -> None:
     module_prefix = "::".join(module)
     module_context = context
@@ -939,6 +940,8 @@ def _parse_items(
                 "_disc": _macro_call_discriminator(item_tokens),
             }
             items.append(entry)
+            if item_tokens_by_id is not None:
+                item_tokens_by_id[id(entry)] = list(item_tokens)
             return
         if key in seen:
             prev_file, prev_line = seen[key]
@@ -957,6 +960,8 @@ def _parse_items(
             "macro_boundary": is_boundary,
         }
         items.append(entry)
+        if item_tokens_by_id is not None:
+            item_tokens_by_id[id(entry)] = list(item_tokens)
 
     def record_inner(kind: str, inner_tokens: list[Token]) -> None:
         own = hash_tokens(inner_tokens)
@@ -1307,6 +1312,7 @@ def _parse_items(
                     seen,
                     child_context,
                     declared_contexts,
+                    item_tokens_by_id,
                 )
                 i = close
                 continue
@@ -1507,7 +1513,9 @@ def _collect_child_rs_files(root: Path, child_dir: Path) -> list[Path]:
     return found
 
 
-def scan_root(root_arg: str) -> list[dict]:
+def _scan_root_with_tokens(
+    root_arg: str,
+) -> tuple[list[dict], dict[str, list[Token]]]:
     root = Path(root_arg)
     if not root.exists():
         raise VerifierError(f"missing root directory: {root}")
@@ -1528,6 +1536,7 @@ def scan_root(root_arg: str) -> list[dict]:
         files.extend(_collect_child_rs_files(root, child_dir))
     files = sorted(set(files))
     items: list[dict] = []
+    tokens_by_id: dict[int, list[Token]] = {}
     seen: dict[str, tuple[str, int]] = {}
     declared_contexts: dict[tuple[str, ...], tuple[Token, ...]] = {}
     file_entries: list[tuple[int, str, list[Token], list[str]]] = []
@@ -1560,11 +1569,18 @@ def scan_root(root_arg: str) -> list[dict]:
             seen,
             context,
             declared_contexts,
+            tokens_by_id,
         )
     _finalize_macro_calls(items, seen)
     if not items:
         raise VerifierError(f"empty inventory: no items found in {main_file}")
     items.sort(key=lambda item: (item["file"], item["line"]))
+    tokens_by_key = {item["key"]: tokens_by_id.get(id(item), []) for item in items}
+    return items, tokens_by_key
+
+
+def scan_root(root_arg: str) -> list[dict]:
+    items, _ = _scan_root_with_tokens(root_arg)
     return items
 
 
@@ -2335,12 +2351,222 @@ def _parent_module(module: str) -> str:
     return module.rsplit("::", 1)[0]
 
 
+def _module_ancestors(module: str) -> list[str]:
+    if not module:
+        return [""]
+    stop = "store::ladybug" if (module == "store::ladybug" or module.startswith("store::ladybug::")) else ""
+    ancestors: list[str] = []
+    cur = module
+    while True:
+        ancestors.append(cur)
+        if cur == stop or not cur:
+            break
+        cur = _parent_module(cur)
+    return ancestors
+
+
+def _fail_closed_use_metadata(is_pub: bool = False) -> dict:
+    return {
+        "is_pub": is_pub,
+        "is_glob": True,
+        "has_underscore_alias": True,
+        "uses_super": True,
+        "uses_self": True,
+        "has_single_segment": True,
+        "root_segments": set(),
+        "bound_names": set(),
+    }
+
+
+def _parse_use_item_metadata(item_tokens: list[Token]) -> dict:
+    if not item_tokens:
+        return _fail_closed_use_metadata()
+    i = 0
+    n = len(item_tokens)
+    while i < n:
+        if item_tokens[i].kind == "doc":
+            i += 1
+            continue
+        if (
+            item_tokens[i].text == "#"
+            and i + 1 < n
+            and item_tokens[i + 1].text == "["
+        ):
+            try:
+                i = match_delim(item_tokens, i + 1)
+            except VerifierError:
+                return _fail_closed_use_metadata()
+            continue
+        break
+    is_pub = False
+    if i < n and item_tokens[i].kind == "ident" and item_tokens[i].text == "pub":
+        is_pub = True
+        i += 1
+        if i < n and item_tokens[i].text == "(":
+            try:
+                i = match_delim(item_tokens, i)
+            except VerifierError:
+                return _fail_closed_use_metadata(is_pub=True)
+    if i >= n or item_tokens[i].kind != "ident" or item_tokens[i].text != "use":
+        return _fail_closed_use_metadata(is_pub=is_pub)
+    i += 1
+    end = n
+    if end <= i or item_tokens[end - 1].text != ";":
+        return _fail_closed_use_metadata(is_pub=is_pub)
+    body = item_tokens[i : end - 1]
+    if not body:
+        return _fail_closed_use_metadata(is_pub=is_pub)
+
+    meta = {
+        "is_pub": is_pub,
+        "is_glob": False,
+        "has_underscore_alias": False,
+        "uses_super": False,
+        "uses_self": False,
+        "has_single_segment": False,
+        "root_segments": set(),
+        "bound_names": set(),
+    }
+
+    def record_leaf(leading: bool, segs: list[str], alias: str | None) -> bool:
+        if not segs and alias is None:
+            return False
+        if not leading and segs:
+            first = _normalized_ident_text(segs[0])
+            if first == "super":
+                meta["uses_super"] = True
+            elif first == "self":
+                meta["uses_self"] = True
+            elif first != "crate":
+                meta["root_segments"].add(first)
+            if len(segs) == 1:
+                meta["has_single_segment"] = True
+        if alias is not None:
+            if alias == "_":
+                meta["has_underscore_alias"] = True
+            else:
+                meta["bound_names"].add(_normalized_ident_text(alias))
+            return True
+        if segs:
+            last = _normalized_ident_text(segs[-1])
+            if last == "self":
+                if len(segs) >= 2:
+                    meta["bound_names"].add(_normalized_ident_text(segs[-2]))
+                else:
+                    return False
+            else:
+                meta["bound_names"].add(last)
+        return True
+
+    def parse_tree(
+        toks: list[Token], prefix_leading: bool, prefix_segs: list[str]
+    ) -> bool:
+        if not toks:
+            return False
+        k = 0
+        leading = prefix_leading
+        segs = list(prefix_segs)
+        if not segs and not leading and toks[k].text == "::":
+            leading = True
+            k += 1
+        if k >= len(toks):
+            return False
+        if toks[k].text == "*":
+            if not leading and segs:
+                first = _normalized_ident_text(segs[0])
+                if first == "super":
+                    meta["uses_super"] = True
+                elif first == "self":
+                    meta["uses_self"] = True
+                elif first != "crate":
+                    meta["root_segments"].add(first)
+            meta["is_glob"] = True
+            return k + 1 == len(toks)
+        if toks[k].text == "{":
+            try:
+                close = match_delim(toks, k)
+            except VerifierError:
+                return False
+            if close != len(toks):
+                return False
+            inner = toks[k + 1 : close - 1]
+            if not inner:
+                return True
+            split = _split_meta_commas(inner)
+            if split is None:
+                return False
+            parts, _ = split
+            return all(parse_tree(part, leading, segs) for part in parts)
+        if toks[k].kind != "ident":
+            return False
+        segs.append(toks[k].text)
+        k += 1
+        while k < len(toks) and toks[k].text == "::":
+            k += 1
+            if k >= len(toks):
+                return False
+            if toks[k].text == "*":
+                if not leading and segs:
+                    first = _normalized_ident_text(segs[0])
+                    if first == "super":
+                        meta["uses_super"] = True
+                    elif first == "self":
+                        meta["uses_self"] = True
+                    elif first != "crate":
+                        meta["root_segments"].add(first)
+                meta["is_glob"] = True
+                return k + 1 == len(toks)
+            if toks[k].text == "{":
+                try:
+                    close = match_delim(toks, k)
+                except VerifierError:
+                    return False
+                if close != len(toks):
+                    return False
+                inner = toks[k + 1 : close - 1]
+                if not inner:
+                    return True
+                split = _split_meta_commas(inner)
+                if split is None:
+                    return False
+                parts, _ = split
+                return all(parse_tree(part, leading, segs) for part in parts)
+            if toks[k].kind != "ident":
+                return False
+            segs.append(toks[k].text)
+            k += 1
+        if k == len(toks):
+            return record_leaf(leading, segs, None)
+        if (
+            k + 2 == len(toks)
+            and toks[k].kind == "ident"
+            and toks[k].text == "as"
+            and toks[k + 1].kind == "ident"
+        ):
+            return record_leaf(leading, segs, toks[k + 1].text)
+        return False
+
+    if not parse_tree(body, False, []):
+        return _fail_closed_use_metadata(is_pub=is_pub)
+    return meta
+
+
+def _item_ident_names(item_tokens: list[Token]) -> set[str]:
+    return {
+        _normalized_ident_text(tok.text)
+        for tok in item_tokens
+        if tok.kind == "ident"
+    }
+
+
 def _verify_inherited_macro_scope(
     base_items: list[dict],
     current_items: list[dict],
     matched_pairs: list[tuple[dict, dict]],
     failures: list[str],
+    current_tokens_by_key: dict[str, list[Token]] | None = None,
 ) -> None:
+    tokens_by_key = current_tokens_by_key or {}
     base_by_module: dict[str, list[dict]] = {}
     for item in base_items:
         base_by_module.setdefault(_item_enclosing_module(item), []).append(item)
@@ -2378,43 +2604,63 @@ def _verify_inherited_macro_scope(
                 for e in current_by_module.get(current_module, [])
                 if e["kind"] == "use"
             ]
-            if base_item["kind"] != "use":
-                base_use_norm = sorted(
-                    base_to_current_key.get(u["key"], u["key"]) for u in base_uses
+            base_child_mods = sorted(
+                base_to_current_key.get(m["key"], m["key"])
+                for m in base_by_module.get(base_module, [])
+                if m["kind"] == "mod"
+            )
+            current_child_mods = sorted(
+                m["key"]
+                for m in current_by_module.get(current_module, [])
+                if m["kind"] == "mod"
+            )
+            base_uses_by_depth = {
+                depth: sorted(
+                    base_to_current_key.get(u["key"], u["key"]) for u in mod_uses
                 )
-                current_use_keys = sorted(u["key"] for u in current_uses)
-                if base_use_norm != current_use_keys:
+                for depth, anc in enumerate(_module_ancestors(base_module))
+                if (
+                    mod_uses := [
+                        e for e in base_by_module.get(anc, []) if e["kind"] == "use"
+                    ]
+                )
+            }
+            current_uses_by_depth = {
+                depth: sorted(u["key"] for u in mod_uses)
+                for depth, anc in enumerate(_module_ancestors(current_module))
+                if (
+                    mod_uses := [
+                        e
+                        for e in current_by_module.get(anc, [])
+                        if e["kind"] == "use"
+                    ]
+                )
+            }
+            if base_item["kind"] != "use":
+                if base_uses_by_depth != current_uses_by_depth:
                     failures.append(
                         f"changed: inherited macro scope for {base_item['key']} "
                         f"(moved to {current_item['key']}; module use bindings differ: "
-                        f"base={base_use_norm}, current={current_use_keys})"
+                        f"base={base_uses_by_depth}, current={current_uses_by_depth})"
                     )
-                elif base_use_norm:
+                elif base_uses_by_depth:
                     if _parent_module(base_module) != _parent_module(current_module):
                         failures.append(
                             f"changed: inherited macro scope for {base_item['key']} "
                             f"(moved to {current_item['key']}; module use bindings changed "
                             f"parent module: base={base_module}, current={current_module})"
                         )
-                    else:
-                        base_child_mods = sorted(
-                            base_to_current_key.get(m["key"], m["key"])
-                            for m in base_by_module.get(base_module, [])
-                            if m["kind"] == "mod"
+                    elif 0 in base_uses_by_depth and base_child_mods != current_child_mods:
+                        failures.append(
+                            f"changed: inherited macro scope for {base_item['key']} "
+                            f"(moved to {current_item['key']}; module use binding module "
+                            f"context changed: base_mods={base_child_mods}, "
+                            f"current_mods={current_child_mods})"
                         )
-                        current_child_mods = sorted(
-                            m["key"]
-                            for m in current_by_module.get(current_module, [])
-                            if m["kind"] == "mod"
-                        )
-                        if base_child_mods != current_child_mods:
-                            failures.append(
-                                f"changed: inherited macro scope for {base_item['key']} "
-                                f"(moved to {current_item['key']}; module use binding module "
-                                f"context changed: base_mods={base_child_mods}, "
-                                f"current_mods={current_child_mods})"
-                            )
             else:
+                use_meta = _parse_use_item_metadata(
+                    tokens_by_key.get(current_item["key"], [])
+                )
                 base_other_uses_norm = sorted(
                     base_to_current_key.get(u["key"], u["key"])
                     for u in base_uses
@@ -2425,19 +2671,105 @@ def _verify_inherited_macro_scope(
                 )
                 base_other_set = set(base_other_uses_norm)
                 has_macro_scope = bool(base_scope or current_scope)
-                if (
-                    any(k not in base_other_set for k in current_other_uses)
-                    or (has_macro_scope and base_other_uses_norm != current_other_uses)
-                    or (
-                        current_other_uses
-                        and _parent_module(base_module) != _parent_module(current_module)
+                base_anc_uses = {
+                    d: v for d, v in base_uses_by_depth.items() if d >= 1
+                }
+                current_anc_uses = {
+                    d: v for d, v in current_uses_by_depth.items() if d >= 1
+                }
+                left_behind_uses = [
+                    e
+                    for e in current_by_module.get(base_module, [])
+                    if e["kind"] == "use" and e["key"] != current_item["key"]
+                ]
+                left_behind_supports = False
+                for lb in left_behind_uses:
+                    lb_meta = _parse_use_item_metadata(tokens_by_key.get(lb["key"], []))
+                    if lb_meta["is_glob"] or (
+                        lb_meta["bound_names"] & use_meta["root_segments"]
+                    ):
+                        left_behind_supports = True
+                        break
+                if any(k not in base_other_set for k in current_other_uses):
+                    failures.append(
+                        f"changed: inherited macro scope for {base_item['key']} "
+                        f"(moved to {current_item['key']}; module use bindings differ: "
+                        f"base={base_other_uses_norm}, current={current_other_uses})"
                     )
+                elif use_meta["uses_super"] and (
+                    _parent_module(base_module) != _parent_module(current_module)
+                    or base_anc_uses != current_anc_uses
+                ):
+                    failures.append(
+                        f"changed: inherited macro scope for {base_item['key']} "
+                        f"(moved to {current_item['key']}; module use bindings changed "
+                        f"parent module: base={base_module}, current={current_module})"
+                    )
+                elif use_meta["uses_self"] and (
+                    _parent_module(base_module) != _parent_module(current_module)
+                    or base_child_mods != current_child_mods
+                ):
+                    failures.append(
+                        f"changed: inherited macro scope for {base_item['key']} "
+                        f"(moved to {current_item['key']}; module use binding module "
+                        f"context changed: base_mods={base_child_mods}, "
+                        f"current_mods={current_child_mods})"
+                    )
+                elif current_other_uses and (
+                    _parent_module(base_module) != _parent_module(current_module)
+                ):
+                    failures.append(
+                        f"changed: inherited macro scope for {base_item['key']} "
+                        f"(moved to {current_item['key']}; module use bindings changed "
+                        f"parent module: base={base_module}, current={current_module})"
+                    )
+                elif base_other_uses_norm != current_other_uses and (
+                    has_macro_scope
+                    or use_meta["is_pub"]
+                    or use_meta["has_single_segment"]
+                    or left_behind_supports
                 ):
                     failures.append(
                         f"changed: inherited macro scope for {base_item['key']} "
                         f"(moved to {current_item['key']}; module use bindings differ: "
                         f"base={base_other_uses_norm}, current={current_other_uses})"
                     )
+                for rem in current_by_module.get(base_module, []):
+                    if rem["key"] == current_item["key"]:
+                        continue
+                    if (
+                        use_meta["is_glob"]
+                        or use_meta["has_underscore_alias"]
+                        or (
+                            _item_ident_names(tokens_by_key.get(rem["key"], []))
+                            & use_meta["bound_names"]
+                        )
+                    ):
+                        failures.append(
+                            f"changed: inherited macro scope for {rem['key']} "
+                            f"(relocated import {base_item['key']} removed binding "
+                            f"referenced in {base_module})"
+                        )
+                for b_dest, c_dest in matched_pairs:
+                    if (
+                        c_dest["key"] == current_item["key"]
+                        or _item_enclosing_module(b_dest) != current_module
+                        or _item_enclosing_module(c_dest) != current_module
+                    ):
+                        continue
+                    if (
+                        use_meta["is_glob"]
+                        or use_meta["has_underscore_alias"]
+                        or (
+                            _item_ident_names(tokens_by_key.get(c_dest["key"], []))
+                            & use_meta["bound_names"]
+                        )
+                    ):
+                        failures.append(
+                            f"changed: inherited macro scope for {b_dest['key']} "
+                            f"(relocated import {base_item['key']} introduced binding "
+                            f"referenced in {current_module})"
+                        )
         if base_scope is None or current_scope is None:
             if (base_bearing or current_bearing) and (
                 not same_module or (base_scope is None) != (current_scope is None)
@@ -2467,7 +2799,7 @@ def verify_tree(
     renames: dict[str, str],
     approved_delta: dict | None = None,
 ) -> list[str]:
-    current_items = scan_root(root_arg)
+    current_items, current_tokens_by_key = _scan_root_with_tokens(root_arg)
     current_by_key = {item["key"]: item for item in current_items}
     base_by_key = {item["key"]: item for item in base_items}
     failures: list[str] = []
@@ -2631,7 +2963,9 @@ def verify_tree(
                 f"missing: {base_key} ({base_item['file']}:{base_item['line']})"
             )
 
-    _verify_inherited_macro_scope(base_items, current_items, matched_pairs, failures)
+    _verify_inherited_macro_scope(
+        base_items, current_items, matched_pairs, failures, current_tokens_by_key
+    )
 
     for old in sorted(renames):
         if old not in base_by_key:

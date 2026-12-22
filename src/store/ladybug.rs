@@ -59854,7 +59854,6 @@ eurostrata\src\daemon.rs",
                                 | b"unsafe"
                                 | b"async"
                                 | b"try"
-                                | b"gen"
                                 | b"yield"
                                 | b"box"
                                 | b"become"
@@ -60298,7 +60297,6 @@ eurostrata\src\daemon.rs",
                             | b"const"
                             | b"move"
                             | b"try"
-                            | b"gen"
                             | b"return"
                             | b"break"
                             | b"continue"
@@ -60505,7 +60503,6 @@ eurostrata\src\daemon.rs",
                                 | b"unsafe"
                                 | b"async"
                                 | b"try"
-                                | b"gen"
                                 | b"yield"
                                 | b"box"
                                 | b"become"
@@ -60915,7 +60912,6 @@ eurostrata\src\daemon.rs",
                 | "unsized"
                 | "virtual"
                 | "yield"
-                | "gen"
         )
     }
 
@@ -67383,6 +67379,10 @@ eurostrata\src\daemon.rs",
                 "bodyless-semi",
                 "#[cfg(test)] fn helper() -> output_type!{};\n".to_string(),
             ),
+            (
+                "rust2021-gen-macro",
+                format!("#[cfg(test)] fn helper() -> gen!{{}} {spoof_body}\n"),
+            ),
         ];
         for (label, gated_item) in positive_cases {
             let src = format!("{gated_item}{default_for_testing}\npub fn prod_marker() {{}}\n");
@@ -67471,15 +67471,21 @@ eurostrata\src\daemon.rs",
         // Bodyless gated fn with type-position macro brace at EOF must fail closed.
         let truncated = [(
             "ladybug.rs".to_string(),
-            "#[cfg(test)] fn helper() -> output_type!{}".to_string(),
+            "pub fn keep() {}\n#[cfg(test)] fn helper() -> output_type!{}".to_string(),
         )];
+        let Err(pos_err) = production_ladybug_sources(&truncated) else {
+            panic!("positive: bodyless macro-return fn at EOF must fail closed");
+        };
         assert!(
-            production_ladybug_sources(&truncated).is_err(),
-            "positive: bodyless macro-return fn at EOF must fail closed"
+            pos_err.contains("malformed"),
+            "positive: expected malformed error, got: {pos_err}"
         );
+        let Err(neg_err) = production_ladybug_negative_sources(&truncated) else {
+            panic!("negative: bodyless macro-return fn at EOF must fail closed");
+        };
         assert!(
-            production_ladybug_negative_sources(&truncated).is_err(),
-            "negative: bodyless macro-return fn at EOF must fail closed"
+            neg_err.contains("malformed"),
+            "negative: expected malformed error, got: {neg_err}"
         );
     }
 }

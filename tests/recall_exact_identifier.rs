@@ -1715,7 +1715,6 @@ fn next_depth0_is_fat_arrow(
                             | "unsafe"
                             | "async"
                             | "try"
-                            | "gen"
                             | "yield"
                             | "box"
                             | "become"
@@ -1976,7 +1975,6 @@ fn find_cfg_test_control_body_start(
                     | "const"
                     | "move"
                     | "try"
-                    | "gen"
                     | "return"
                     | "break"
                     | "continue"
@@ -2232,7 +2230,6 @@ fn find_cfg_test_statement_end(
                             | "unsafe"
                             | "async"
                             | "try"
-                            | "gen"
                             | "yield"
                             | "box"
                             | "become"
@@ -2600,7 +2597,6 @@ fn is_rust_non_path_keyword(ident: &str) -> bool {
             | "unsized"
             | "virtual"
             | "yield"
-            | "gen"
     )
 }
 
@@ -7316,6 +7312,10 @@ fn cfg_test_type_position_macro_braces_are_stripped_with_item_body() {
             "bodyless-semi",
             "#[cfg(test)] fn helper() -> output_type!{};\n".to_string(),
         ),
+        (
+            "rust2021-gen-macro",
+            format!("#[cfg(test)] fn helper() -> gen!{{}} {bad_body}\n"),
+        ),
     ];
     for (label, gated_item) in positive_cases {
         let src = format!(
@@ -7415,17 +7415,24 @@ fn cfg_test_type_position_macro_braces_are_stripped_with_item_body() {
         }
     }
 
-    let truncated = [("ladybug.rs", "#[cfg(test)] fn helper() -> output_type!{}")];
+    let truncated = [(
+        "ladybug.rs",
+        "pub fn keep() {}\n#[cfg(test)] fn helper() -> output_type!{}",
+    )];
     for strip_opaque_macros in [true, false] {
         let projection = if strip_opaque_macros {
             "positive"
         } else {
             "negative"
         };
-        assert!(
+        let Err(error) =
             production_tokens_from_modules_with_macro_mode(&truncated, strip_opaque_macros)
-                .is_err(),
-            "{projection}: bodyless macro-return fn at EOF must fail closed"
+        else {
+            panic!("{projection}: bodyless macro-return fn at EOF must fail closed");
+        };
+        assert!(
+            error.contains("malformed"),
+            "{projection}: expected malformed error, got: {error}"
         );
     }
 }

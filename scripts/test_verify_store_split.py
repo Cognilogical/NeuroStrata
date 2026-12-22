@@ -29,7 +29,7 @@ BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
 EXPECTED_M0_GUARD_DELTA_ADDITIONS = 144
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "f8cf500a86aff9a360e28ae5bc5625ee9bc45fda2518abe9f05d06ddbe5e0176"
+    "619be7229893704c3b7e7bc7dc3ea824c7ce3e1a82573269ce3db7bf0c86cfff"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -3105,6 +3105,198 @@ pub(crate) type Alias<T> = Vec<T>;
         result = verify(reexp_macro_base, reexp_macro_root, "--move-map", str(reexp_macro_map))
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("module use bindings differ", result.stdout + result.stderr)
+
+        # 11. Ancestor-module use bindings differ when moving fn with zero local uses (Mistral P1 #1).
+        anc_root = self.root / "use-scope-ancestor-fn"
+        write(
+            anc_root,
+            "src/store/ladybug.rs",
+            "mod sub_a;\nmod sub_b;\nmod one;\nmod two;\n",
+        )
+        write(anc_root, "src/store/ladybug/one.rs", "pub macro_rules! selected { () => { 1 }; }\n")
+        write(anc_root, "src/store/ladybug/two.rs", "pub macro_rules! selected { () => { 2 }; }\n")
+        write(
+            anc_root,
+            "src/store/ladybug/sub_a.rs",
+            "pub(crate) use super::one::selected;\nmod inner;\n",
+        )
+        write(
+            anc_root,
+            "src/store/ladybug/sub_b.rs",
+            "pub(crate) use super::two::selected;\nmod inner;\n",
+        )
+        write(
+            anc_root,
+            "src/store/ladybug/sub_a/inner.rs",
+            "pub(crate) fn answer() -> i32 { super::selected!() }\n",
+        )
+        write(anc_root, "src/store/ladybug/sub_b/inner.rs", "")
+        anc_base = self.root / "use-scope-ancestor-fn.json"
+        self.assertEqual(inventory(anc_root, anc_base).returncode, 0)
+        write(anc_root, "src/store/ladybug/sub_a/inner.rs", "")
+        write(
+            anc_root,
+            "src/store/ladybug/sub_b/inner.rs",
+            "pub(crate) fn answer() -> i32 { super::selected!() }\n",
+        )
+        result = verify(anc_base, anc_root, "--move-map", str(fn_only_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("module use bindings differ", result.stdout + result.stderr)
+
+        # 12. Moving a use reexport out of origin leaves its supporting import behind
+        #     even when has_macro_scope is False (Mistral P1 #2).
+        for label, reexp_stmt, support_stmt in [
+            ("pub-reexport", "pub(crate) use selected as chosen;\n", "use super::one::selected;\n"),
+            ("private-single-seg", "use selected as chosen;\n", "use super::one::selected;\n"),
+            ("root-supported", "use one::selected;\n", "use super::one;\n"),
+        ]:
+            with self.subTest(supporting_import=label):
+                sup_root = self.root / f"use-scope-sup-{label}"
+                write(
+                    sup_root,
+                    "src/store/ladybug.rs",
+                    "mod origin;\nmod dest;\nmod one;\n",
+                )
+                write(sup_root, "src/store/ladybug/one.rs", "pub macro_rules! selected { () => { 1 }; }\n")
+                write(
+                    sup_root,
+                    "src/store/ladybug/origin.rs",
+                    support_stmt + reexp_stmt,
+                )
+                write(sup_root, "src/store/ladybug/dest.rs", "")
+                sup_base = self.root / f"use-scope-sup-{label}.json"
+                self.assertEqual(inventory(sup_root, sup_base).returncode, 0, label)
+                write(sup_root, "src/store/ladybug/origin.rs", support_stmt)
+                write(sup_root, "src/store/ladybug/dest.rs", reexp_stmt)
+                sup_map = self.root / f"use-scope-sup-{label}-map.json"
+                sup_map.write_text(
+                    json.dumps(
+                        {
+                            "renames": {
+                                "use:store::ladybug::origin::import#2": (
+                                    "use:store::ladybug::dest::import#1"
+                                )
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                result = verify(sup_base, sup_root, "--move-map", str(sup_map))
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn(
+                    "module use bindings differ",
+                    result.stdout + result.stderr,
+                    label,
+                )
+
+        # 13. Moving a sole `use super::selected;` across parents fails whether
+        #     sub_a::inner is left empty or holds a dependent fn (Mistral P1 #3, SubQ P3-2).
+        for label, origin_extra in [
+            ("empty-origin", ""),
+            ("dependent-fn", "pub(crate) fn answer() -> i32 { selected!() }\n"),
+        ]:
+            with self.subTest(sole_super_use=label):
+                sole_root = self.root / f"use-scope-sole-{label}"
+                write(
+                    sole_root,
+                    "src/store/ladybug.rs",
+                    "mod sub_a;\nmod sub_b;\nmod one;\nmod two;\n",
+                )
+                write(sole_root, "src/store/ladybug/one.rs", "pub macro_rules! selected { () => { 1 }; }\n")
+                write(sole_root, "src/store/ladybug/two.rs", "pub macro_rules! selected { () => { 2 }; }\n")
+                write(sole_root, "src/store/ladybug/sub_a.rs", "pub(crate) use super::one::selected;\nmod inner;\n")
+                write(sole_root, "src/store/ladybug/sub_b.rs", "pub(crate) use super::two::selected;\nmod inner;\n")
+                write(
+                    sole_root,
+                    "src/store/ladybug/sub_a/inner.rs",
+                    "use super::selected;\n" + origin_extra,
+                )
+                write(sole_root, "src/store/ladybug/sub_b/inner.rs", "")
+                sole_base = self.root / f"use-scope-sole-{label}.json"
+                self.assertEqual(inventory(sole_root, sole_base).returncode, 0, label)
+                write(sole_root, "src/store/ladybug/sub_a/inner.rs", origin_extra)
+                write(sole_root, "src/store/ladybug/sub_b/inner.rs", "use super::selected;\n")
+                sole_map = self.root / f"use-scope-sole-{label}-map.json"
+                sole_map.write_text(
+                    json.dumps(
+                        {
+                            "renames": {
+                                "use:store::ladybug::sub_a::inner::import#1": (
+                                    "use:store::ladybug::sub_b::inner::import#1"
+                                )
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                result = verify(sole_base, sole_root, "--move-map", str(sole_map))
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn(
+                    "inherited macro scope",
+                    result.stdout + result.stderr,
+                    label,
+                )
+
+        # 14. Moving a non-relative `use` out of origin with dependent fn, into dest with
+        #     referencing fn, or moving `as _` underscore alias fails.
+        dep_cases = [
+            (
+                "removed-ref-in-origin",
+                "use crate::one::selected;\npub(crate) fn answer() -> i32 { selected!() }\n",
+                "",
+                "pub(crate) fn answer() -> i32 { selected!() }\n",
+                "use crate::one::selected;\n",
+                "removed binding referenced",
+            ),
+            (
+                "introduced-ref-in-dest",
+                "use crate::two::selected;\n",
+                "pub(crate) fn answer() -> i32 { selected!() }\n",
+                "",
+                "use crate::two::selected;\npub(crate) fn answer() -> i32 { selected!() }\n",
+                "introduced binding referenced",
+            ),
+            (
+                "underscore-alias",
+                "use crate::one::MyTrait as _;\npub(crate) fn answer() {}\n",
+                "",
+                "pub(crate) fn answer() {}\n",
+                "use crate::one::MyTrait as _;\n",
+                "removed binding referenced",
+            ),
+        ]
+        for label, o_before, d_before, o_after, d_after, expected_msg in dep_cases:
+            with self.subTest(dep_use=label):
+                dep_root = self.root / f"use-scope-dep-{label}"
+                write(dep_root, "src/store/ladybug.rs", "mod origin;\nmod dest;\n")
+                write(dep_root, "src/store/ladybug/origin.rs", o_before)
+                write(dep_root, "src/store/ladybug/dest.rs", d_before)
+                dep_base = self.root / f"use-scope-dep-{label}.json"
+                self.assertEqual(inventory(dep_root, dep_base).returncode, 0, label)
+                write(dep_root, "src/store/ladybug/origin.rs", o_after)
+                write(dep_root, "src/store/ladybug/dest.rs", d_after)
+                dep_map = self.root / f"use-scope-dep-{label}-map.json"
+                dep_map.write_text(
+                    json.dumps(
+                        {
+                            "renames": {
+                                "use:store::ladybug::origin::import#1": (
+                                    "use:store::ladybug::dest::import#1"
+                                )
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                result = verify(dep_base, dep_root, "--move-map", str(dep_map))
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn(expected_msg, result.stdout + result.stderr, label)
 
     def test_use_macro_reexport_order_and_inherited_macro_scope(self) -> None:
         a_src = "macro_rules! selected { () => { 1 }; }\n"
