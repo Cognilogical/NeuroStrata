@@ -591,8 +591,8 @@
     },
     {
       "key": "fn:store::ladybug::tests::wal_recovery_arms_census_and_corrupted_rename",
-      "base_hash": "9184afb3cf337d0348eae2132defa37e455c11d21c75e7004694bf977dd828da",
-      "head_hash": "952494c17526e7a4253335d0a480543259517b4c03eb64cb30fdbd7da11b06cd"
+      "base_hash": "21f3295f3a18f5a6fc70337b0100587c361795b9b1753c3323b1023ad71c7efa",
+      "head_hash": "b0e68d3a2d5f5797b6a36037fcb01f3c56d49e75dd87daadfb9f4baf84c0d0b2"
     }
   ]
 }

@@ -73,7 +73,7 @@ def _is_ident_continue(ch: str) -> bool:
 
 
 def _normalize_doc(text: str) -> str:
-    return " ".join(text.split())
+    return text.replace("\r\n", "\n")
 
 
 def _match_raw_string(src: str, i: int) -> int | None:
@@ -239,6 +239,8 @@ def tokenize(src: str) -> list[Token]:
             while j < n and src[j] != "\n":
                 j += 1
             text = src[i:j]
+            if j < n and src[j] == "\n" and text.endswith("\r"):
+                text = text[:-1]
             if src.startswith("//!", i):
                 emit(_normalize_doc(text), line, "doc_inner", i, j)
             elif src.startswith("///", i) and not src.startswith("////", i):
@@ -263,7 +265,7 @@ def tokenize(src: str) -> list[Token]:
             text = src[i:j]
             if src.startswith("/*!", i):
                 emit(_normalize_doc(text), line, "doc_inner", i, j)
-            elif src.startswith("/**", i) and text != "/**/":
+            elif src.startswith("/**", i) and not src.startswith("/***", i) and text != "/**/":
                 emit(_normalize_doc(text), line, "doc", i, j)
             line += text.count("\n")
             i = j
@@ -643,14 +645,9 @@ _BUILTIN_NON_MACRO_ATTRS = frozenset(
         "link",
         "target_feature",
         "automatically_derived",
-        "test",
         "ignore",
         "should_panic",
-        "bench",
-        "macro_export",
-        "macro_use",
         "no_implicit_prelude",
-        "path",
         "recursion_limit",
         "type_length_limit",
         "windows_subsystem",
@@ -659,9 +656,7 @@ _BUILTIN_NON_MACRO_ATTRS = frozenset(
         "feature",
         "crate_name",
         "crate_type",
-        "global_allocator",
         "panic_handler",
-        "alloc_error_handler",
         "lang",
         "fundamental",
         "may_dangle",
@@ -676,39 +671,6 @@ _BUILTIN_NON_MACRO_ATTRS = frozenset(
         "unwind",
         "debugger_visualizer",
     }
-)
-_BUILTIN_TWO_SEG_ATTRS = frozenset(
-    {
-        ("diagnostic", "on_unimplemented"),
-        ("diagnostic", "do_not_recommend"),
-    }
-)
-_BUILTIN_DERIVES = frozenset(
-    {
-        "Clone",
-        "Copy",
-        "Debug",
-        "Default",
-        "Eq",
-        "Hash",
-        "Ord",
-        "PartialEq",
-        "PartialOrd",
-    }
-)
-_BUILTIN_DERIVE_STD_MODULES = {
-    "Clone": "clone",
-    "Copy": "marker",
-    "Debug": "fmt",
-    "Default": "default",
-    "Eq": "cmp",
-    "Hash": "hash",
-    "Ord": "cmp",
-    "PartialEq": "cmp",
-    "PartialOrd": "cmp",
-}
-_BUILTIN_PRELUDE_MODS = frozenset(
-    {"v1", "rust_2015", "rust_2018", "rust_2021", "rust_2024"}
 )
 
 
@@ -756,42 +718,15 @@ def _parse_attr_path(tokens: list[Token]) -> tuple[bool, list[str], int] | None:
         i = 1
     if i >= len(tokens) or tokens[i].kind != "ident":
         return None
-    segments = [_normalized_ident_text(tokens[i].text)]
+    segments = [tokens[i].text]
     i += 1
     while i < len(tokens) and tokens[i].text == "::":
         i += 1
         if i >= len(tokens) or tokens[i].kind != "ident":
             return None
-        segments.append(_normalized_ident_text(tokens[i].text))
+        segments.append(tokens[i].text)
         i += 1
     return leading_colons, segments, i
-
-
-def _is_builtin_derive_path(path_tokens: list[Token]) -> bool:
-    parsed = _parse_attr_path(path_tokens)
-    if parsed is None:
-        return False
-    leading_colons, segments, rest_idx = parsed
-    if rest_idx != len(path_tokens):
-        return False
-    if not leading_colons and len(segments) == 1 and segments[0] in _BUILTIN_DERIVES:
-        return True
-    if (
-        len(segments) == 3
-        and segments[0] in ("core", "std")
-        and segments[2] in _BUILTIN_DERIVES
-        and segments[1] == _BUILTIN_DERIVE_STD_MODULES[segments[2]]
-    ):
-        return True
-    if (
-        len(segments) == 4
-        and segments[0] in ("core", "std")
-        and segments[1] == "prelude"
-        and segments[2] in _BUILTIN_PRELUDE_MODS
-        and segments[3] in _BUILTIN_DERIVES
-    ):
-        return True
-    return False
 
 
 def _is_plain_rust_string_literal(tok: Token) -> bool:
@@ -881,34 +816,7 @@ def _meta_is_macro_boundary(meta_tokens: list[Token]) -> bool:
             if not part or _meta_is_macro_boundary(part):
                 return True
         return False
-    if (
-        (not leading_colons and segments == ["derive"])
-        or (len(segments) == 2 and segments[0] in ("core", "std") and segments[1] == "derive")
-        or (
-            len(segments) == 4
-            and segments[0] in ("core", "std")
-            and segments[1] == "prelude"
-            and segments[2] in _BUILTIN_PRELUDE_MODS
-            and segments[3] == "derive"
-        )
-        or tuple(segments) == ("core", "macros", "builtin", "derive")
-    ):
-        if len(rest) < 2 or rest[0].text != "(":
-            return True
-        try:
-            if match_delim(rest, 0) != len(rest):
-                return True
-        except VerifierError:
-            return True
-        split = _split_meta_commas(rest[1:-1])
-        if split is None:
-            return True
-        parts, _ = split
-        return any(not _is_builtin_derive_path(part) for part in parts)
-    if not leading_colons and (
-        (len(segments) == 1 and segments[0] in _BUILTIN_NON_MACRO_ATTRS)
-        or tuple(segments) in _BUILTIN_TWO_SEG_ATTRS
-    ):
+    if not leading_colons and len(segments) == 1 and segments[0] in _BUILTIN_NON_MACRO_ATTRS:
         if not rest:
             return False
         if rest[0].text == "=":
@@ -921,9 +829,11 @@ def _meta_is_macro_boundary(meta_tokens: list[Token]) -> bool:
             )
         if rest[0].text in ("(", "[", "{"):
             try:
-                return match_delim(rest, 0) != len(rest)
+                if match_delim(rest, 0) != len(rest):
+                    return True
             except VerifierError:
                 return True
+            return any(tok.kind == "punct" and tok.text == "!" for tok in rest[1:-1])
         return True
     return True
 
@@ -1629,7 +1539,7 @@ def scan_root(root_arg: str) -> list[dict]:
     file_entries: list[tuple[int, str, list[Token], list[str]]] = []
     for path in files:
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_bytes().decode("utf-8")
         except UnicodeDecodeError as exc:
             raise VerifierError(f"cannot decode {path} as UTF-8: {exc}") from exc
         except OSError as exc:

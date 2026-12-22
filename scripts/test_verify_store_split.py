@@ -29,7 +29,7 @@ BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
 EXPECTED_M0_GUARD_DELTA_ADDITIONS = 143
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "06492c36e9eca5a699e53900705e43ea095cb046407d35ce1b06c3c73ef12a67"
+    "dc66aa642e54a8817ac111ec70b0eb095075c96059fca4a67735d6baa5ae4e3b"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -3572,11 +3572,10 @@ pub(crate) type Alias<T> = Vec<T>;
             "#[inline]\nfn second() {}\n"
             '#[cfg(feature = "x")]\nfn third() {}\n'
             "#[cfg_attr(all(), allow(dead_code))]\nfn fourth() {}\n"
-            "#[derive(Debug, Clone, PartialEq, Eq)]\nstruct S;\n"
-            "#[derive(core::fmt::Debug, std::clone::Clone)]\nstruct T;\n"
             "#[unsafe(no_mangle)]\nfn fifth() {}\n"
-            '#[diagnostic::on_unimplemented(message = "x")]\ntrait Tr {}\n'
-            "#[test]\nfn t() {}\n"
+            "#[track_caller]\nfn sixth() {}\n"
+            "#[repr(C)]\nstruct S { x: i32 }\n"
+            '#[doc = "hi"]\nfn seventh() {}\n'
             "fn answer() {}\n",
         )
         builtin_base = self.root / "proc-attr-builtins.json"
@@ -3585,11 +3584,10 @@ pub(crate) type Alias<T> = Vec<T>;
             builtin_root,
             "src/store/ladybug.rs",
             "fn answer() {}\n"
-            "#[test]\nfn t() {}\n"
-            '#[diagnostic::on_unimplemented(message = "x")]\ntrait Tr {}\n'
+            '#[doc = "hi"]\nfn seventh() {}\n'
+            "#[repr(C)]\nstruct S { x: i32 }\n"
+            "#[track_caller]\nfn sixth() {}\n"
             "#[unsafe(no_mangle)]\nfn fifth() {}\n"
-            "#[derive(core::fmt::Debug, std::clone::Clone)]\nstruct T;\n"
-            "#[derive(Debug, Clone, PartialEq, Eq)]\nstruct S;\n"
             "#[cfg_attr(all(), allow(dead_code))]\nfn fourth() {}\n"
             '#[cfg(feature = "x")]\nfn third() {}\n'
             "#[inline]\nfn second() {}\n"
@@ -3822,53 +3820,45 @@ pub(crate) type Alias<T> = Vec<T>;
         result = verify(valid_cfg_base, valid_cfg_root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-        # 9. Round 2 (Mistral P2 #4): core::derive and std::derive built-in derives pass; custom fails.
-        derive_ok_root = self.root / "proc-attr-std-core-derive"
-        write(
-            derive_ok_root,
-            "src/store/ladybug.rs",
-            "#[core::derive(Debug)]\nstruct A;\n"
-            "#[::core::derive(Clone)]\nstruct B;\n"
-            "#[std::derive(Debug)]\nstruct C;\n"
-            "#[::std::derive(PartialEq)]\nstruct D;\n"
-            "#[core::prelude::rust_2021::derive(Debug)]\nstruct E;\n"
-            "fn answer() {}\n",
-        )
-        derive_ok_base = self.root / "proc-attr-std-core-derive.json"
-        self.assertEqual(inventory(derive_ok_root, derive_ok_base).returncode, 0)
-        write(
-            derive_ok_root,
-            "src/store/ladybug.rs",
-            "fn answer() {}\n"
-            "#[core::prelude::rust_2021::derive(Debug)]\nstruct E;\n"
-            "#[::std::derive(PartialEq)]\nstruct D;\n"
-            "#[std::derive(Debug)]\nstruct C;\n"
-            "#[::core::derive(Clone)]\nstruct B;\n"
-            "#[core::derive(Debug)]\nstruct A;\n",
-        )
-        result = verify(derive_ok_base, derive_ok_root)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-        derive_custom_root = self.root / "proc-attr-core-derive-custom"
-        write(
-            derive_custom_root,
-            "src/store/ladybug.rs",
-            "#[core::derive(EmitSelected)]\nstruct A;\n"
-            "fn answer() -> i32 { selected!() }\n"
-            "struct B;\n",
-        )
-        derive_custom_base = self.root / "proc-attr-core-derive-custom.json"
-        self.assertEqual(inventory(derive_custom_root, derive_custom_base).returncode, 0)
-        write(
-            derive_custom_root,
-            "src/store/ladybug.rs",
-            "struct B;\n"
-            "fn answer() -> i32 { selected!() }\n"
-            "#[core::derive(EmitSelected)]\nstruct A;\n",
-        )
-        result = verify(derive_custom_base, derive_custom_root)
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+        # 9. All derive and shadowable prelude attribute forms fail closed as macro boundaries.
+        for label, attr, decl in [
+            ("core-derive-debug", "#[core::derive(Debug)]", "struct A;"),
+            ("abs-core-derive-clone", "#[::core::derive(Clone)]", "struct A;"),
+            ("std-derive-debug", "#[std::derive(Debug)]", "struct A;"),
+            ("abs-std-derive-partialeq", "#[::std::derive(PartialEq)]", "struct A;"),
+            (
+                "core-prelude-derive-debug",
+                "#[core::prelude::rust_2021::derive(Debug)]",
+                "struct A;",
+            ),
+            ("core-derive-custom", "#[core::derive(EmitSelected)]", "struct A;"),
+        ]:
+            with self.subTest(shadowable_derive=label):
+                droot = self.root / f"proc-attr-{label}"
+                write(
+                    droot,
+                    "src/store/ladybug.rs",
+                    f"{attr}\n{decl}\nfn answer() -> i32 {{ selected!() }}\nstruct B;\n",
+                )
+                dbase = self.root / f"proc-attr-{label}.json"
+                self.assertEqual(inventory(droot, dbase).returncode, 0, label)
+                manifest = json.loads(dbase.read_text(encoding="utf-8"))
+                a_item = next(i for i in manifest["items"] if i["key"] == "struct:store::ladybug::A")
+                self.assertTrue(a_item["macro_boundary"], label)
+                write(
+                    droot,
+                    "src/store/ladybug.rs",
+                    f"struct B;\nfn answer() -> i32 {{ selected!() }}\n{attr}\n{decl}\n",
+                )
+                result = verify(dbase, droot)
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn(
+                    "macro-sensitive declaration order",
+                    result.stdout + result.stderr,
+                    label,
+                )
 
         # 10. Round 3 (Mistral R2 P1): move-map module rename + child reorder.
         ren_inline_root = self.root / "proc-attr-mod-rename-inline"
@@ -4710,7 +4700,32 @@ fn b() {}
         reindented_hash = next(
             i["hash"] for i in reindented_doc["items"] if i["key"] == "fn:store::ladybug::b"
         )
-        self.assertEqual(b_hash, reindented_hash)
+        self.assertNotEqual(b_hash, reindented_hash)
+        crlf_path = self.root / "src/store/ladybug.rs"
+        crlf_path.write_bytes(
+            source.replace("/**\n * Block doc.\n */", "/**\r\n * Block doc.\r\n */").encode(
+                "utf-8"
+            )
+        )
+        crlf_manifest = self.root / "crlf.json"
+        self.assertEqual(inventory(self.root, crlf_manifest).returncode, 0)
+        crlf_doc = json.loads(crlf_manifest.read_text(encoding="utf-8"))
+        crlf_hash = next(
+            i["hash"] for i in crlf_doc["items"] if i["key"] == "fn:store::ladybug::b"
+        )
+        self.assertEqual(b_hash, crlf_hash)
+        triple_star = "/***/\n/*** not a doc */\n" + source
+        write(self.root, "src/store/ladybug.rs", triple_star)
+        triple_manifest = self.root / "triple.json"
+        self.assertEqual(inventory(self.root, triple_manifest).returncode, 0)
+        triple_doc = json.loads(triple_manifest.read_text(encoding="utf-8"))
+        triple_match_hash = next(
+            i["hash"] for i in triple_doc["items"] if i["key"] == "fn:store::ladybug::r#match"
+        )
+        orig_match_hash = next(
+            i["hash"] for i in base_doc["items"] if i["key"] == "fn:store::ladybug::r#match"
+        )
+        self.assertEqual(orig_match_hash, triple_match_hash)
         write(
             self.root,
             "src/store/ladybug.rs",
@@ -4719,6 +4734,261 @@ fn b() {}
         result = verify(base, self.root)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("changed", (result.stdout + result.stderr).lower())
+
+    def test_shadowable_derives_and_prelude_macros_enforce_macro_boundary(self) -> None:
+        # Codex Review 13.1 exact repro: imported proc-derive named Debug.
+        repro_root = self.root / "shadow-derive-repro"
+        write(
+            repro_root,
+            "src/store/ladybug.rs",
+            "use emit::Debug;\n"
+            "#[derive(Debug)]\n"
+            "struct First;\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "#[derive(Debug)]\n"
+            "struct Second;\n",
+        )
+        repro_base = self.root / "shadow-derive-repro.json"
+        self.assertEqual(inventory(repro_root, repro_base).returncode, 0)
+        repro_doc = json.loads(repro_base.read_text(encoding="utf-8"))
+        by_key = {item["key"]: item for item in repro_doc["items"]}
+        self.assertTrue(by_key["struct:store::ladybug::First"]["macro_boundary"])
+        self.assertTrue(by_key["struct:store::ladybug::Second"]["macro_boundary"])
+
+        # Swapping First and Second around answer() fails macro-sensitive order.
+        write(
+            repro_root,
+            "src/store/ladybug.rs",
+            "use emit::Debug;\n"
+            "#[derive(Debug)]\n"
+            "struct Second;\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "#[derive(Debug)]\n"
+            "struct First;\n",
+        )
+        result = verify(repro_base, repro_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+
+        # Moving answer() past Second fails inherited macro scope.
+        write(
+            repro_root,
+            "src/store/ladybug.rs",
+            "use emit::Debug;\n"
+            "#[derive(Debug)]\n"
+            "struct First;\n"
+            "#[derive(Debug)]\n"
+            "struct Second;\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        result = verify(repro_base, repro_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        # Subtests across all shadowable derives, prelude macros, tool attrs,
+        # raw-ident attrs, macro_use, and macro-bearing built-in attr args.
+        cases = [
+            ("derive-debug", "#[derive(Debug)]\nstruct First;", "#[derive(Debug)]\nstruct Second;", "struct:store::ladybug::First"),
+            ("derive-core-fmt-debug", "#[derive(core::fmt::Debug)]\nstruct First;", "#[derive(core::fmt::Debug)]\nstruct Second;", "struct:store::ladybug::First"),
+            ("core-derive-debug", "#[core::derive(Debug)]\nstruct First;", "#[core::derive(Debug)]\nstruct Second;", "struct:store::ladybug::First"),
+            ("abs-core-derive-clone", "#[::core::derive(Clone)]\nstruct First;", "#[::core::derive(Clone)]\nstruct Second;", "struct:store::ladybug::First"),
+            ("std-derive-debug", "#[std::derive(Debug)]\nstruct First;", "#[std::derive(Debug)]\nstruct Second;", "struct:store::ladybug::First"),
+            ("abs-std-derive-partialeq", "#[::std::derive(PartialEq)]\nstruct First;", "#[::std::derive(PartialEq)]\nstruct Second;", "struct:store::ladybug::First"),
+            ("core-prelude-derive", "#[core::prelude::rust_2021::derive(Debug)]\nstruct First;", "#[core::prelude::rust_2021::derive(Debug)]\nstruct Second;", "struct:store::ladybug::First"),
+            ("cfg-attr-derive", "#[cfg_attr(all(), derive(Debug))]\nstruct First;", "#[cfg_attr(all(), derive(Debug))]\nstruct Second;", "struct:store::ladybug::First"),
+            ("attr-test", "#[test]\nfn first() {}", "#[test]\nfn second() {}", "fn:store::ladybug::first"),
+            ("attr-bench", "#[bench]\nfn first() {}", "#[bench]\nfn second() {}", "fn:store::ladybug::first"),
+            ("attr-global-allocator", "#[global_allocator]\nstatic FIRST: i32 = 1;", "#[global_allocator]\nstatic SECOND: i32 = 2;", "static:store::ladybug::FIRST"),
+            ("attr-alloc-error-handler", "#[alloc_error_handler]\nfn first() {}", "#[alloc_error_handler]\nfn second() {}", "fn:store::ladybug::first"),
+            ("tool-diagnostic", '#[diagnostic::on_unimplemented(message = "x")]\ntrait First {}', '#[diagnostic::on_unimplemented(message = "y")]\ntrait Second {}', "trait:store::ladybug::First"),
+            ("raw-allow", "#[r#allow(dead_code)]\nfn first() {}", "#[r#allow(dead_code)]\nfn second() {}", "fn:store::ladybug::first"),
+            ("raw-inline", "#[r#inline]\nfn first() {}", "#[r#inline]\nfn second() {}", "fn:store::ladybug::first"),
+            ("raw-unsafe-no-mangle", "#[r#unsafe(no_mangle)]\nfn first() {}", "#[r#unsafe(no_mangle)]\nfn second() {}", "fn:store::ladybug::first"),
+            ("allow-bang", "#[allow(emit!())]\nfn first() {}", "#[allow(emit!())]\nfn second() {}", "fn:store::ladybug::first"),
+            ("doc-bang", "#[doc = emit!()]\nfn first() {}", "#[doc = emit!()]\nfn second() {}", "fn:store::ladybug::first"),
+        ]
+        for label, first_decl, second_decl, first_key in cases:
+            with self.subTest(case=label):
+                croot = self.root / f"mb-{label}"
+                write(
+                    croot,
+                    "src/store/ladybug.rs",
+                    f"{first_decl}\nfn answer() -> i32 {{ selected!() }}\n{second_decl}\n",
+                )
+                cbase = self.root / f"mb-{label}.json"
+                self.assertEqual(inventory(croot, cbase).returncode, 0, label)
+                cdoc = json.loads(cbase.read_text(encoding="utf-8"))
+                c_first = next(i for i in cdoc["items"] if i["key"] == first_key)
+                self.assertTrue(c_first["macro_boundary"], label)
+                write(
+                    croot,
+                    "src/store/ladybug.rs",
+                    f"{second_decl}\nfn answer() -> i32 {{ selected!() }}\n{first_decl}\n",
+                )
+                result = verify(cbase, croot)
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn(
+                    "macro-sensitive declaration order",
+                    result.stdout + result.stderr,
+                    label,
+                )
+
+        # #[macro_use] mod swapped across answer() fails macro-sensitive order;
+        # #[macro_use] extern crate fails closed at inventory.
+        mu_root = self.root / "mb-macro-use-mod"
+        write(
+            mu_root,
+            "src/store/ladybug.rs",
+            "#[macro_use]\nmod a {}\nfn answer() -> i32 { selected!() }\n",
+        )
+        mu_base = self.root / "mb-macro-use-mod.json"
+        self.assertEqual(inventory(mu_root, mu_base).returncode, 0)
+        mu_doc = json.loads(mu_base.read_text(encoding="utf-8"))
+        mu_mod = next(i for i in mu_doc["items"] if i["key"] == "mod:store::ladybug::a")
+        self.assertTrue(mu_mod["macro_boundary"])
+        write(
+            mu_root,
+            "src/store/ladybug.rs",
+            "fn answer() -> i32 { selected!() }\n#[macro_use]\nmod a {}\n",
+        )
+        result = verify(mu_base, mu_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+
+        mu_ext_root = self.root / "mb-macro-use-extern"
+        write(
+            mu_ext_root,
+            "src/store/ladybug.rs",
+            "#[macro_use]\nextern crate foo;\nfn answer() -> i32 { selected!() }\n",
+        )
+        mu_ext_base = self.root / "mb-macro-use-extern.json"
+        mu_ext_res = inventory(mu_ext_root, mu_ext_base)
+        self.assertNotEqual(mu_ext_res.returncode, 0)
+        self.assertIn(
+            "unsupported top-level item", mu_ext_res.stdout + mu_ext_res.stderr
+        )
+
+    def test_doc_comment_payloads_preserve_exact_whitespace_and_lexing(self) -> None:
+        # Codex Review 13.2 exact repro.
+        repro_root = self.root / "doc-exact-repro"
+        write(
+            repro_root,
+            "src/store/ladybug.rs",
+            "/// one  two\n#[derive(FromDoc)]\nstruct Thing;\n",
+        )
+        repro_base = self.root / "doc-exact-repro.json"
+        self.assertEqual(inventory(repro_root, repro_base).returncode, 0)
+        write(
+            repro_root,
+            "src/store/ladybug.rs",
+            "/// one two\n#[derive(FromDoc)]\nstruct Thing;\n",
+        )
+        result = verify(repro_base, repro_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("changed:", result.stdout + result.stderr)
+
+        # Whitespace sensitivity across all four doc-comment forms.
+        cases = [
+            ("outer-line-double-space", "/// one  two\nstruct Thing;\n", "/// one two\nstruct Thing;\n", False),
+            ("outer-line-tab", "/// one\ttwo\nstruct Thing;\n", "/// one two\nstruct Thing;\n", False),
+            ("outer-line-trailing-space", "/// one \nstruct Thing;\n", "/// one\nstruct Thing;\n", False),
+            ("outer-line-empty-vs-space", "///\nstruct Thing;\n", "/// \nstruct Thing;\n", False),
+            ("inner-line-double-space", "//! one  two\nstruct Thing;\n", "//! one two\nstruct Thing;\n", True),
+            ("outer-block-double-space", "/** one  two */\nstruct Thing;\n", "/** one two */\nstruct Thing;\n", False),
+            ("inner-block-double-space", "/*! one  two */\nstruct Thing;\n", "/*! one two */\nstruct Thing;\n", True),
+        ]
+        for label, before, after, is_inner in cases:
+            with self.subTest(doc_case=label):
+                croot = self.root / f"doc-{label}"
+                write(croot, "src/store/ladybug.rs", before)
+                cbase = self.root / f"doc-{label}.json"
+                self.assertEqual(inventory(croot, cbase).returncode, 0, label)
+                write(croot, "src/store/ladybug.rs", after)
+                result = verify(cbase, croot)
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                combined = result.stdout + result.stderr
+                if is_inner:
+                    self.assertIn("missing:", combined, label)
+                    self.assertIn("unexpected:", combined, label)
+                else:
+                    self.assertIn("changed:", combined, label)
+
+        # CRLF vs LF produces identical hashes and passes verify for all four forms.
+        crlf_root = self.root / "doc-crlf"
+        lf_src = (
+            "//! inner line  doc\n"
+            "/*! inner block  doc */\n"
+            "/// outer line  doc\n"
+            "/** outer block  doc */\n"
+            "struct Thing;\n"
+        )
+        crlf_src = lf_src.replace("\n", "\r\n")
+        (crlf_root / "src/store").mkdir(parents=True, exist_ok=True)
+        (crlf_root / "src/store/ladybug.rs").write_bytes(lf_src.encode("utf-8"))
+        crlf_base = self.root / "doc-crlf.json"
+        self.assertEqual(inventory(crlf_root, crlf_base).returncode, 0)
+        (crlf_root / "src/store/ladybug.rs").write_bytes(crlf_src.encode("utf-8"))
+        result = verify(crlf_base, crlf_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # Bare CR at EOF in an inner line doc comment is NOT stripped (key changes).
+        bare_cr_root = self.root / "doc-bare-cr"
+        (bare_cr_root / "src/store").mkdir(parents=True, exist_ok=True)
+        (bare_cr_root / "src/store/ladybug.rs").write_bytes(b"//! trailing cr\r")
+        bare_cr_base = self.root / "doc-bare-cr.json"
+        self.assertEqual(inventory(bare_cr_root, bare_cr_base).returncode, 0)
+        (bare_cr_root / "src/store/ladybug.rs").write_bytes(b"//! trailing cr")
+        result = verify(bare_cr_base, bare_cr_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("missing:", combined)
+        self.assertIn("unexpected:", combined)
+
+        # Embedded bare CR inside an outer doc comment is preserved.
+        emb_cr_root = self.root / "doc-embedded-cr"
+        (emb_cr_root / "src/store").mkdir(parents=True, exist_ok=True)
+        (emb_cr_root / "src/store/ladybug.rs").write_bytes(b"/// one\rtwo\nstruct Thing;\n")
+        emb_cr_base = self.root / "doc-embedded-cr.json"
+        self.assertEqual(inventory(emb_cr_root, emb_cr_base).returncode, 0)
+        (emb_cr_root / "src/store/ladybug.rs").write_bytes(b"/// onetwo\nstruct Thing;\n")
+        result = verify(emb_cr_base, emb_cr_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("changed:", result.stdout + result.stderr)
+
+        # Inline-to-external extraction still ignores indentation outside ///.
+        ext_root = self.root / "doc-inline-ext"
+        write(
+            ext_root,
+            "src/store/ladybug.rs",
+            "mod m {\n    /// Item  doc.\n    fn f() {}\n}\n",
+        )
+        ext_base = self.root / "doc-inline-ext.json"
+        self.assertEqual(inventory(ext_root, ext_base).returncode, 0)
+        write(ext_root, "src/store/ladybug.rs", "mod m;\n")
+        write(ext_root, "src/store/ladybug/m.rs", "/// Item  doc.\nfn f() {}\n")
+        result = verify(ext_base, ext_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # /***/ and /*** not a doc */ are regular comments; editing them does not alter item hash.
+        reg_root = self.root / "doc-regular-stars"
+        write(
+            reg_root,
+            "src/store/ladybug.rs",
+            "/***/\n/*** not a doc */\nstruct Thing;\n",
+        )
+        reg_base = self.root / "doc-regular-stars.json"
+        self.assertEqual(inventory(reg_root, reg_base).returncode, 0)
+        write(
+            reg_root,
+            "src/store/ladybug.rs",
+            "/***/\n/*** edited regular comment */\nstruct Thing;\n",
+        )
+        result = verify(reg_base, reg_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_scanner_rejects_unclosed_lexemes_and_stray_delimiters(self) -> None:
         cases = [
