@@ -2546,7 +2546,23 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                         fields.trigger_id = followed_trigger;
                                     }
                                 }
-                                crate::task::record_tool_receipt(&store, fields, caller_root).await;
+                                // A file lookup renews in the folder it names,
+                                // else in none, as its handler once did; other
+                                // tools renew in the receipt's caller root.
+                                let renewal_folder = if name == "neurostrata_memories_for_file" {
+                                    args_ref
+                                        .and_then(|a| a.get("project_root"))
+                                        .and_then(Value::as_str)
+                                } else {
+                                    caller_root
+                                };
+                                crate::task::record_tool_receipt_renewing_in(
+                                    &store,
+                                    fields,
+                                    caller_root,
+                                    renewal_folder,
+                                )
+                                .await;
                             }
                         }
                     } else if matches!(
@@ -22349,6 +22365,96 @@ mod tests {
             assert_eq!(
                 bystander.metadata, bystander_before,
                 "{tool} {args}: another session's task is left as it was"
+            );
+        }
+    }
+
+    /// A file lookup's receipt renews in the folder the call names as
+    /// `project_root`, else in none. The stdio proxy injects its own `cwd`,
+    /// which may be another checkout than the claim's worktree; that call
+    /// still renews, while one naming another `project_root` does not.
+    #[tokio::test]
+    async fn file_lookup_receipt_renews_in_its_project_root_only() {
+        type ArgsFor = fn(&str) -> Value;
+        let cases: [(&str, ArgsFor, bool); 3] = [
+            (
+                "neurostrata_memories_for_file",
+                |other| {
+                    serde_json::json!({
+                        "namespace": "probe", "path": "src/lib.rs",
+                        "cwd": other, "session_id": "sess-caller",
+                    })
+                },
+                true,
+            ),
+            (
+                "neurostrata_context_plan",
+                |other| {
+                    serde_json::json!({
+                        "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
+                        "cwd": other, "session_id": "sess-caller",
+                    })
+                },
+                true,
+            ),
+            (
+                "neurostrata_memories_for_file",
+                |other| {
+                    serde_json::json!({
+                        "namespace": "probe", "path": "src/lib.rs",
+                        "project_root": other, "session_id": "sess-caller",
+                    })
+                },
+                false,
+            ),
+        ];
+        for (tool, arguments, renews) in cases {
+            let db = tempfile::tempdir().unwrap();
+            let store: Arc<dyn VectorStore> = Arc::new(
+                crate::store::ladybug::LadybugStore::for_testing(&db.path().join("db"), 4)
+                    .expect("open temp database"),
+            );
+            store.init("probe").await.expect("create the schema");
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+            let other = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(other.path().join(".NeuroStrata")).unwrap();
+            let aged = (chrono::Utc::now() - chrono::Duration::seconds(600))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string();
+            seed_caller_and_bystander_claims(&store, tmp.path(), &aged).await;
+
+            let args = arguments(&other.path().to_string_lossy());
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({ "name": tool, "arguments": args })),
+            };
+            let (bus, _seen) = recording_bus();
+            let reply = process_mcp_request(
+                request,
+                Arc::new(StubEmbedder),
+                store.clone(),
+                Arc::new(crate::ingest_jobs::IngestJobs::new()),
+                None,
+                bus,
+            )
+            .await;
+
+            let (_, caller) = store.get("probe", "task-b-caller").await.unwrap().unwrap();
+            let claim = crate::task::claim::read_claim(&caller.metadata["task"])
+                .expect("the caller's claim is still there");
+            let seen = claim
+                .seen_at
+                .as_deref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .unwrap_or_else(|| panic!("{tool} {args}: the claim keeps a seen_at: {reply}"));
+            let aged_at = chrono::DateTime::parse_from_rfc3339(&aged).unwrap();
+            assert_eq!(
+                seen > aged_at,
+                renews,
+                "{tool} {args}: renewed = {renews} expected; seen_at {seen} vs {aged}: {reply}"
             );
         }
     }

@@ -8013,8 +8013,22 @@ pub(crate) fn current_session_id() -> String {
 /// JSON ledger — never memory rows, so no ReBAC or mesh surface sees them.
 pub async fn record_tool_receipt(
     store: &Arc<dyn VectorStore>,
+    fields: tool_receipts::ReceiptFields,
+    caller_root: Option<&str>,
+) {
+    record_tool_receipt_renewing_in(store, fields, caller_root, caller_root).await;
+}
+
+/// `record_tool_receipt` with the claim renewal's folder given apart from the
+/// attribution and ledger root. A file lookup renews with its explicit
+/// `project_root` only, as its handler did: the stdio proxy injects its own
+/// `cwd`, which need not be the claim's worktree, and `None` skips the folder
+/// check in `resolve::renew_seen_at`.
+pub async fn record_tool_receipt_renewing_in(
+    store: &Arc<dyn VectorStore>,
     mut fields: tool_receipts::ReceiptFields,
     caller_root: Option<&str>,
+    renewal_folder: Option<&str>,
 ) {
     if check_namespace(&fields.namespace).is_err() {
         return;
@@ -8071,7 +8085,7 @@ pub async fn record_tool_receipt(
                             &row.id,
                             session_id,
                             now,
-                            worktree,
+                            renewal_folder.map(str::trim).filter(|w| !w.is_empty()),
                             claim::ReviveCall::Write,
                         )
                         .await;
