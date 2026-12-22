@@ -112,8 +112,10 @@ run that covers a slow first start.
 Exit codes: 0 when nothing failed, 1 when a check failed, 2 when the script
 refused to run. After a failure the last line names the folder with the logs,
 which `--logs /logs` keeps in `smoke/logs` after the container is gone:
-each program's output, the daemon's status, and every request the scripted
-model received.
+each program's output (up to 20 MB each), the daemon's status, and every
+request the scripted model received. The model takes at most 200 requests of
+up to 4 MB each, 200 MB in all; past that a request is refused, not logged, and
+the session's checks fail with "capture limit reached".
 
 ## What a run costs
 

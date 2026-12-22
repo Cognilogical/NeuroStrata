@@ -63,6 +63,9 @@ async function poll(probe, ms, every = 250) {
 function portOpen(port) {
   return new Promise((done) => {
     const s = net.connect(port, '127.0.0.1')
+    // A listener that never answers counts as in use: the test must not
+    // share the port with anything.
+    s.setTimeout(5000, () => (s.destroy(), done(true)))
     s.once('connect', () => (s.destroy(), done(true)))
     s.once('error', () => done(false))
   })
@@ -635,6 +638,7 @@ async function records(home, p) {
     },
     task: {
       content: task.content,
+      kind: task.memory_type,
       status,
       type: task_type ?? null,
       priority,
@@ -1929,7 +1933,7 @@ const oldVersion = await versionOf(OLD)
 const semver = (v) => {
   // Only the program's own line, "neurostrata-mcp x.y.z[-pre]".
   const m =
-    /^neurostrata-mcp (\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?\s*$/m.exec(
+    /^neurostrata-mcp (\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\s*$/m.exec(
       v.text
     )
   return m && { core: m.slice(1, 4).map(BigInt), pre: m[4] }
