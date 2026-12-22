@@ -2625,7 +2625,20 @@ export class NeuroStrataMCPClient {
      * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
      * older daemon without the route gives `{ok: false, status: 404}`.
      */
+    /** Posts one report once, without the queue. A report that has no event
+     *  time or identity yet is a new one: it is stamped with both, so the
+     *  daemon can still tell a later resend of it from a new end. A report
+     *  that already carries them is sent as it is. */
     async postSessionEvent(body) {
+        return this.postSessionReport({
+            ...body,
+            occurred_at: body.occurred_at || new Date().toISOString(),
+            event_id: body.event_id || randomUUID()
+        });
+    }
+    /** Posts a report exactly as given: the flush sends a queued report
+     *  this way, so one an older plugin queued keeps having no event_id. */
+    async postSessionReport(body) {
         // Any report counts: which ones start a new epoch is the daemon's rule.
         this.reportsInFlight++;
         try {
@@ -2815,7 +2828,7 @@ export class NeuroStrataMCPClient {
                 dropPendingSessionEvent(projectRoot, e.id, at, owned);
                 continue;
             }
-            const result = await this.postSessionEvent(body);
+            const result = await this.postSessionReport(body);
             if (!result.ok && sessionEventRetriable(result.status)) {
                 this.pendingRoot = projectRoot;
                 return false;
