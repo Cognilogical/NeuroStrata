@@ -6567,6 +6567,113 @@ fn b() {}
             {"fn:store::ladybug::keeps", "impl:store::ladybug::Foo::one"},
         )
 
+    def test_self_rooted_use_relocation_is_rejected(self) -> None:
+        for slug, statement in [
+            ("alias", "pub use self as d;\n"),
+            ("braced-alias", "pub use {self as d};\n"),
+            ("nested-alias", "pub use self::{self as d};\n"),
+            ("self-rooted", "use self::inner as d;\n"),
+        ]:
+            with self.subTest(form=slug):
+                root = self.root / f"self-relocate-{slug}"
+                write(root, "src/store/ladybug.rs", "mod origin;\nmod dest;\n")
+                write(
+                    root,
+                    "src/store/ladybug/origin.rs",
+                    statement + "fn inner() -> i32 { 1 }\n",
+                )
+                write(root, "src/store/ladybug/dest.rs", "")
+                base = self.root / f"self-relocate-{slug}.json"
+                self.assertEqual(inventory(root, base).returncode, 0)
+                write(root, "src/store/ladybug/origin.rs", "fn inner() -> i32 { 1 }\n")
+                write(root, "src/store/ladybug/dest.rs", statement)
+                move_map = self.root / f"self-relocate-{slug}-map.json"
+                move_map.write_text(
+                    json.dumps(
+                        {
+                            "renames": {
+                                "use:store::ladybug::origin::import#1": (
+                                    "use:store::ladybug::dest::import#1"
+                                )
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                result = verify(base, root, "--move-map", str(move_map))
+                self.assertNotEqual(
+                    result.returncode, 0, result.stdout + result.stderr
+                )
+                combined = result.stdout + result.stderr
+                self.assertIn("resolves self in a different module", combined)
+                self.assertIn(
+                    "base=store::ladybug::origin, current=store::ladybug::dest",
+                    combined,
+                )
+
+        # Siblings with identical child-module sets must not mask the move.
+        twin_root = self.root / "self-relocate-twin-children"
+        write(twin_root, "src/store/ladybug.rs", "mod origin;\nmod dest;\n")
+        write(twin_root, "src/store/ladybug/origin.rs", "mod kid;\n")
+        write(twin_root, "src/store/ladybug/dest.rs", "mod kid;\n")
+        write(twin_root, "src/store/ladybug/origin/kid.rs", "pub use self as d;\n")
+        write(twin_root, "src/store/ladybug/dest/kid.rs", "")
+        twin_base = self.root / "self-relocate-twin-children.json"
+        self.assertEqual(inventory(twin_root, twin_base).returncode, 0)
+        write(twin_root, "src/store/ladybug/origin/kid.rs", "")
+        write(twin_root, "src/store/ladybug/dest/kid.rs", "pub use self as d;\n")
+        twin_map = self.root / "self-relocate-twin-children-map.json"
+        twin_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "use:store::ladybug::origin::kid::import#1": (
+                            "use:store::ladybug::dest::kid::import#1"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(twin_base, twin_root, "--move-map", str(twin_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "resolves self in a different module", result.stdout + result.stderr
+        )
+
+        # Absolute-path reexports still relocate across siblings.
+        abs_root = self.root / "self-relocate-absolute"
+        write(abs_root, "src/store/ladybug.rs", "mod origin;\nmod dest;\n")
+        write(
+            abs_root,
+            "src/store/ladybug/origin.rs",
+            "pub(crate) use crate::store::thing as d;\n",
+        )
+        write(abs_root, "src/store/ladybug/dest.rs", "")
+        abs_base = self.root / "self-relocate-absolute.json"
+        self.assertEqual(inventory(abs_root, abs_base).returncode, 0)
+        write(abs_root, "src/store/ladybug/origin.rs", "")
+        write(
+            abs_root,
+            "src/store/ladybug/dest.rs",
+            "pub(crate) use crate::store::thing as d;\n",
+        )
+        abs_map = self.root / "self-relocate-absolute-map.json"
+        abs_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "use:store::ladybug::origin::import#1": (
+                            "use:store::ladybug::dest::import#1"
+                        )
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(abs_base, abs_root, "--move-map", str(abs_map))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 class LayoutGuardTests(unittest.TestCase):
     clustered_rules = (

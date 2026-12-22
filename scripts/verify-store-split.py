@@ -2940,15 +2940,12 @@ def _verify_inherited_macro_scope(
                         f"(moved to {current_item['key']}; module use bindings changed "
                         f"parent module: base={base_module}, current={current_module})"
                     )
-                elif use_meta["uses_self"] and (
-                    _parent_module(base_module) != _parent_module(current_module)
-                    or base_child_mods != current_child_mods
-                ):
+                elif use_meta["uses_self"] and base_module != current_module:
                     failures.append(
                         f"changed: inherited macro scope for {base_item['key']} "
-                        f"(moved to {current_item['key']}; module use binding module "
-                        f"context changed: base_mods={base_child_mods}, "
-                        f"current_mods={current_child_mods})"
+                        f"(moved to {current_item['key']}; module use binding resolves "
+                        f"self in a different module: base={base_module}, "
+                        f"current={current_module})"
                     )
                 elif current_other_uses and (
                     _parent_module(base_module) != _parent_module(current_module)
