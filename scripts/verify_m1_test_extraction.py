@@ -316,6 +316,33 @@ def parse_test_list(path: Path) -> dict[str, bool]:
     return entries
 
 
+def apply_ignored_list(entries: dict[str, bool], ignored_path: Path) -> dict[str, bool]:
+    """Set each test's ignored state from a ``-- --list --ignored`` listing.
+
+    libtest prints ``name: test`` for ignored tests in a plain ``--list``, so
+    the ignored state can only come from the ``--ignored`` listing. A name in
+    that listing that the plain listing lacks is a malformed input.
+    """
+    ignored = set(parse_test_list(ignored_path)) if _has_entries(ignored_path) else set()
+    unknown = sorted(ignored - set(entries))
+    if unknown:
+        raise EvalError(f"ignored list {ignored_path} names unknown test(s): {_preview(unknown)}")
+    return {name: name in ignored for name in entries}
+
+
+def _has_entries(path: Path) -> bool:
+    """True when an ignored-only listing names at least one test.
+
+    An empty ``--ignored`` listing is valid (no ignored tests); ``parse_test_list``
+    rejects it, so the check is made here first.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise EvalError(f"cannot read ignored list {path}: {exc}") from exc
+    return any(": test" in line for line in text.splitlines())
+
+
 def _preview(names: list[str], limit: int = 5) -> str:
     shown = ", ".join(names[:limit])
     return shown + (f" (+{len(names) - limit} more)" if len(names) > limit else "")
@@ -325,8 +352,12 @@ def check_s1(
     base_test_list: Path | None,
     head_test_list: Path | None,
     approved_new_tests: tuple[str, ...] = (),
+    base_ignored_list: Path | None = None,
+    head_ignored_list: Path | None = None,
 ) -> list[str]:
     failures: list[str] = []
+    if (base_ignored_list is None) != (head_ignored_list is None):
+        failures.append("S1: give both --base-ignored-list and --head-ignored-list, or neither")
     if base_test_list is None:
         failures.append("S1: missing --base-test-list")
     if head_test_list is None:
@@ -336,6 +367,9 @@ def check_s1(
     try:
         base = parse_test_list(base_test_list)
         head = parse_test_list(head_test_list)
+        if base_ignored_list is not None and head_ignored_list is not None:
+            base = apply_ignored_list(base, base_ignored_list)
+            head = apply_ignored_list(head, head_ignored_list)
     except EvalError as exc:
         return [f"S1: {exc}"]
     dropped = sorted(set(base) - set(head))
@@ -783,6 +817,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-test-list", default=None, help="cargo test --list at base")
     parser.add_argument("--head-test-list", default=None, help="cargo test --list at head")
     parser.add_argument(
+        "--base-ignored-list",
+        default=None,
+        help="cargo test -- --list --ignored at base (real ignored state; "
+        "a plain --list prints ignored tests as plain tests)",
+    )
+    parser.add_argument("--head-ignored-list", default=None, help="same, at head")
+    parser.add_argument(
         "--approved-new-test",
         action="append",
         default=[],
@@ -838,6 +879,8 @@ def main(argv: list[str] | None = None) -> int:
                     _path_or_none(args.base_test_list),
                     _path_or_none(args.head_test_list),
                     tuple(args.approved_new_test),
+                    _path_or_none(args.base_ignored_list),
+                    _path_or_none(args.head_ignored_list),
                 ),
             )
         )

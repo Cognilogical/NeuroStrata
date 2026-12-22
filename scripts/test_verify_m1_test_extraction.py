@@ -99,6 +99,35 @@ class TestListTests(FixtureTestCase):
         failures = m1.check_s1(base, head)
         self.assertTrue(any("ignored state changed for beta::ignored_one" in line for line in failures))
 
+    def test_real_libtest_listing_newly_ignored_test_fails(self) -> None:
+        plain = "alpha::one: test\nalpha::two: test\n"
+        base, head = self._lists(plain, plain)
+        empty = self.write("base-ign.txt", "\n0 tests, 0 benchmarks\n")
+        ign = self.write("head-ign.txt", "alpha::one: test\n\n1 test, 0 benchmarks\n")
+        self.assertEqual(m1.check_s1(base, head), [], "plain lists cannot see #[ignore]")
+        failures = m1.check_s1(base, head, (), empty, ign)
+        self.assertTrue(any("ignored state changed for alpha::one" in line for line in failures))
+
+    def test_real_libtest_listing_unchanged_ignored_set_passes(self) -> None:
+        plain = "alpha::one: test\nalpha::two: test\n"
+        base, head = self._lists(plain, plain)
+        ign = self.write("ign.txt", "alpha::two: test\n")
+        self.assertEqual(m1.check_s1(base, head, (), ign, ign), [])
+
+    def test_ignored_list_naming_unknown_test_fails(self) -> None:
+        plain = "alpha::one: test\n"
+        base, head = self._lists(plain, plain)
+        ign = self.write("ign.txt", "ghost: test\n")
+        failures = m1.check_s1(base, head, (), ign, ign)
+        self.assertTrue(any("unknown test" in line for line in failures))
+
+    def test_only_one_ignored_list_fails(self) -> None:
+        plain = "alpha::one: test\n"
+        base, head = self._lists(plain, plain)
+        ign = self.write("ign.txt", "\n0 tests, 0 benchmarks\n")
+        failures = m1.check_s1(base, head, (), ign, None)
+        self.assertTrue(any("both --base-ignored-list" in line for line in failures))
+
     def test_missing_input_fails_closed(self) -> None:
         base, _head = self._lists(S1_BASE, S1_BASE)
         failures = m1.check_s1(base, None)

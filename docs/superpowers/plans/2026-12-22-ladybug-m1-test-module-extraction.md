@@ -146,7 +146,7 @@ treat them as such. Fresh admission manifest: 1,920 items.
 
 5,398 tests in total (the frozen `45b91cbd` manifest had 5,174; M0 added guard
 tests). Sorted `: test` lines hash to `5f0e6127e80e8d2da9c0a2e1e21f6e2bc9256a0ebe2b4d6cebc2b59878e05d47`.
-Nine lines mention `ignored`; S1 must compare those separately.
+Nine lines mention `ignored`; S1 must compare those separately. A plain `--list` prints ignored tests as `name: test`, so S1 takes real ignored state from `-- --list --ignored` listings (`--base-ignored-list` / `--head-ignored-list`).
 
 | Module | Tests |
 |---|---|
