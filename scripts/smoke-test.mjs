@@ -326,7 +326,9 @@ async function check(name, needs, limit, fn, { ownClock = false } = {}) {
 
 // --------------------------------------------------------- NeuroStrata access
 
-const HOME = makeHome('home')
+/** The agents' home; the installed-project checks after `upgrade` swap in
+ *  that check's own home. */
+let HOME = makeHome('home')
 const WORK = dir('work')
 /** Where a failed check's `status` is read: `upgrade` has its own home. */
 let diagnose = { home: HOME, bin: NEW }
@@ -1092,12 +1094,17 @@ const claude = {
       path.join(HOME, '.claude.json'),
       JSON.stringify({
         hasCompletedOnboarding: true,
-        projects: {
-          [p.dir]: {
-            hasTrustDialogAccepted: true,
-            mcpServers: { neurostrata: server }
-          }
-        }
+        // A git worktree's settings are kept under its main checkout's
+        // folder, so both get the server.
+        projects: Object.fromEntries(
+          [p.dir, p.mainDir].filter(Boolean).map((d) => [
+            d,
+            {
+              hasTrustDialogAccepted: true,
+              mcpServers: { neurostrata: server }
+            }
+          ])
+        )
       })
     )
   },
@@ -1208,11 +1215,18 @@ const codex = {
   }),
   // spawn_agent is one of the tools Codex defers behind tool_search; a call
   // by name reaches it, as the NeuroStrata calls do.
+  // multi_agent_v2 offers spawn_agent and wait_agent in the collaboration
+  // namespace; a subagent runs beside its parent, which waits for it.
   spawn: (p) => ({
     tool: 'spawn_agent',
     server: 'collaboration',
     args: { task_name: 'look', message: `Please look at ${p.plain}.` }
   }),
+  waitChild: {
+    tool: 'wait_agent',
+    server: 'collaboration',
+    args: { timeout_ms: 60_000 }
+  },
   edit: (p, file, from, to) => ({
     tool: 'apply_patch',
     patch: `*** Begin Patch\n*** Update File: ${file}\n@@\n-${from}\n+${to}\n*** End Patch`
@@ -1234,6 +1248,8 @@ name = "smoke"
 base_url = ${s(`${url}/v1`)}
 wire_api = "responses"
 env_key = "SMOKE_KEY"
+[features]
+multi_agent_v2 = true
 [mcp_servers.neurostrata]
 command = ${s(NEW)}
 [projects.${s(p.dir)}]
@@ -1388,7 +1404,9 @@ const opencode = {
         await api('DELETE', at)
         session.endedHere = true
         await poll(session.sawEnd, 30_000)
-      }
+      } else if (!session.plan)
+        // Ended too, so a claim it made does not outlive it.
+        await api('DELETE', at)
       need(!exited, `its server exited on its own: ${lastLines(c.tail)}`)
     } finally {
       killGroup(c, 'SIGTERM')
@@ -1458,8 +1476,10 @@ async function runSession(
   label = whole ? '' : '-next',
   more = {}
 ) {
-  need(!movedOn, 'the run moved on')
+  // `late`: a session of the checks after `upgrade`, which run on purpose.
+  need(!movedOn || more.late, 'the run moved on')
   const model = await Model.start(`${a.name}${label}`, turns)
+  more.onModel?.(model)
   const session = { model, at: {}, id: undefined, ids: [], trouble: null }
   Object.assign(session, more)
   session.sawEnd = async () => (await readTask(client, HOME, p)).ended
@@ -1994,6 +2014,18 @@ const clearChecks = {
   'clear-session': clean
 }
 
+/** A project of its own for one case: a case that fails may leave its
+ *  claim live, which must not decide the next case. */
+async function caseProject(a, what) {
+  need(a.project, 'its project was not set up')
+  need(!movedOn, 'the run moved on')
+  const p = await makeProject(client, `${a.name}-${what}`, {
+    harness: (a.sameInstallAs ?? a).name
+  })
+  a.caseProjects = [...(a.caseProjects ?? []), p]
+  return p
+}
+
 const claimTurn = (a, p) => () =>
   a.memory('task_claim', {
     id: p.taskId,
@@ -2005,11 +2037,13 @@ const claimTurn = (a, p) => () =>
 /** OpenCode only: session A claims the task, a new session B runs on the
  *  same server, then A goes on. B must neither take nor see A's task. */
 async function twoSessions(a) {
-  const p = a.project
-  need(p?.taskId, 'its project was not set up')
+  const p = await caseProject(a, 'two')
   const s = { at: {} }
   const turns = [
-    claimTurn(a, p),
+    (index) => {
+      s.at.claim = index
+      return claimTurn(a, p)()
+    },
     async () => {
       s.afterA = await readTask(client, HOME, p)
       return { say: 'Claimed.' }
@@ -2050,11 +2084,13 @@ async function twoSessions(a) {
 /** OpenCode only: with a small context window, a turn that reports a full
  *  context makes OpenCode compact by itself, which must write a handoff. */
 async function autoCompactSession(a) {
-  const p = a.project
-  need(p?.taskId, 'its project was not set up')
+  const p = await caseProject(a, 'auto')
   const s = { at: {} }
   const turns = [
-    claimTurn(a, p),
+    (index) => {
+      s.at.claim = index
+      return claimTurn(a, p)()
+    },
     async () => {
       s.beforeCompact = await readTask(client, HOME, p)
       return { say: 'First part done.', reportsFull: true }
@@ -2093,8 +2129,9 @@ async function autoCompactSession(a) {
 /** Codex and OpenCode: an edit before a claim is refused, the same edit
  *  after the claim goes through. Judged by the file itself. */
 async function gateSession(a) {
-  const p = a.project
-  need(p?.taskId, 'its project was not set up')
+  // Its own project: the guard lets edits through while any task of the
+  // project is in progress, and earlier sessions left this agent's one so.
+  const p = await caseProject(a, 'gate')
   const s = { at: {}, file: 'src/gated.rs' }
   const at = path.join(p.dir, s.file)
   const [from, to] = ['fn gated() {}', `fn gated() { /* ${marker('edit')} */ }`]
@@ -2119,34 +2156,60 @@ async function gateSession(a) {
 /** The agent's own subagent: it must be told its parent's task and no
  *  other, and the parent's claim must outlive it. */
 async function subagentSession(a) {
-  const p = a.project
-  need(p?.taskId, 'its project was not set up')
+  const p = await caseProject(a, 'child')
   const s = { at: {} }
+  const asked = `Please look at ${p.plain}.`
+  // Whose request it is shows in its first user message: the parent's is
+  // the prompt, the subagent's is what the parent asked it.
+  const fromChild = (index) => {
+    const body = s.model?.work[index]?.body ?? {}
+    const first = (body.messages ?? body.input ?? []).find(
+      (m) => m.role === 'user'
+    )
+    const text = JSON.stringify(first?.content ?? '')
+    return text.includes(asked) && !text.includes('Please start.')
+  }
+  // The parent waits for its subagent in Claude Code and OpenCode, but the
+  // order is read from each request, not assumed.
+  const next = async (index) => {
+    if (fromChild(index)) {
+      s.at.child ??= index
+      return { say: 'Looked.' }
+    }
+    if (a.waitChild && !s.waited) {
+      s.waited = true
+      return a.waitChild
+    }
+    s.afterChild = await readTask(client, HOME, p)
+    s.parentWentOn = s.at.child !== undefined
+    return { say: 'Done.' }
+  }
   const turns = [
-    claimTurn(a, p),
+    (index) => {
+      s.at.claim = index
+      return claimTurn(a, p)()
+    },
     async () => {
       s.claimed = await readTask(client, HOME, p)
       return a.spawn(p)
     },
-    // The subagent's first request.
-    (index) => {
-      s.at.child = index
-      return { say: 'Looked.' }
-    },
-    async () => {
-      s.afterChild = await readTask(client, HOME, p)
-      return { say: 'Done.' }
-    }
+    next,
+    next,
+    ...(a.waitChild ? [next] : [])
   ]
-  return Object.assign(await runSession(a, p, turns, false, '-child'), s)
+  const model = { work: [] }
+  s.model = model
+  const session = await runSession(a, p, turns, false, '-child', {
+    onModel: (m) => (s.model = m)
+  })
+  return Object.assign(session, s)
 }
 
 /** Claude Code and OpenCode: the session runs in a second git worktree
  *  of the project and claims the task for the first one. Its compaction
  *  and its end must still reach the claim. */
 async function worktreeSession(a) {
-  const p = a.project
-  need(p?.taskId, 'its project was not set up')
+  const p = await caseProject(a, 'worktree')
   const git = (...args) =>
     run(
       'git',
@@ -2166,18 +2229,20 @@ async function worktreeSession(a) {
     const r = await git(...args)
     need(r.code === 0, `git ${args[0]}: ${lastLines(r.tail)}`)
   }
-  const q = { ...p, dir: second }
+  const q = { ...p, dir: second, mainDir: p.dir }
   const s = { at: {} }
   const turns = [
-    () =>
-      a.memory('task_claim', {
+    (index) => {
+      s.at.claim = index
+      return a.memory('task_claim', {
         id: p.taskId,
         namespace: p.ns,
         assignee: 'smoke',
         session_id: 'made-up-id',
         project_root: p.dir,
         worktree: p.dir
-      }),
+      })
+    },
     async () => {
       s.claimed = s.beforeCompact = await readTask(client, HOME, p)
       return { say: 'First part done.' }
@@ -2211,6 +2276,7 @@ async function worktreeSession(a) {
 
 const sharedChecks = {
   'worktree-compact'(s, a) {
+    answered(s, s.at.claim, 'the claim for the first worktree')
     judge(s, s.claimed?.live, 'the session did not hold the claim')
     judge(s, s.compacted, 'no new handoff note within 30s of the compaction')
     const note = s.compacted.handoffs.at(-1)
@@ -2233,7 +2299,10 @@ const sharedChecks = {
       s.model.added(at, p.taskId) > 0,
       "the subagent's first request does not name its parent's task"
     )
-    const others = [ownProject, ...agents.map((b) => b.project)]
+    const others = [
+      ownProject,
+      ...agents.flatMap((b) => [b.project, ...(b.caseProjects ?? [])])
+    ]
       .filter((o) => o && o !== p)
       .map((o) => o.taskId)
     judge(
@@ -2243,7 +2312,9 @@ const sharedChecks = {
     )
   },
   'parent-claim'(s) {
+    answered(s, s.at.claim, 'the claim')
     judge(s, s.claimed?.live, 'the parent did not hold the claim')
+    judge(s, s.parentWentOn, 'the parent did not go on after its subagent')
     judge(
       s,
       s.afterChild?.live && s.afterChild.holder === s.claimed.holder,
@@ -2266,6 +2337,7 @@ const sharedChecks = {
   },
   'gate-session': clean,
   beside(s, a, p) {
+    answered(s, s.at.claim, "session A's claim")
     judge(s, s.afterA?.live, 'session A did not hold the claim')
     judge(s, s.duringB, 'session B did not run')
     judge(
@@ -2289,6 +2361,7 @@ const sharedChecks = {
   },
   'two-sessions': clean,
   'auto-compact'(s) {
+    answered(s, s.at.claim, 'the claim')
     const after = s.at.afterCompact
     judge(s, after !== undefined, 'the session did not go on')
     const size = (i) => s.model.work[i].body.messages.length
@@ -2479,6 +2552,102 @@ function migratePoolSetting(home) {
   fs.writeFileSync(file, JSON.stringify(config, null, 2))
 }
 
+let upgraded
+
+/** A project's hook and plugin files, with its own folder written as
+ *  <project>, so two projects can be compared. */
+function harnessFiles(projectDir, ns) {
+  const found = {}
+  const walk = (at) => {
+    for (const e of fs.readdirSync(at, { withFileTypes: true })) {
+      const full = path.join(at, e.name)
+      if (e.isDirectory()) walk(full)
+      else
+        found[path.relative(projectDir, full)] = fs
+          .readFileSync(full, 'utf8')
+          .replaceAll(projectDir, '<project>')
+          .replaceAll(ns, '<namespace>')
+    }
+  }
+  for (const sub of ['.NeuroStrata/plugins', '.claude'])
+    if (fs.existsSync(path.join(projectDir, sub)))
+      walk(path.join(projectDir, sub))
+  return found
+}
+
+/** The first line where `a` and `b` differ, shortened. */
+function firstDifference(a, b) {
+  const [x, y] = [a.split('\n'), b.split('\n')]
+  const i = x.findIndex((line, k) => line !== y[k])
+  const at = i < 0 ? x.length : i
+  return `line ${at + 1}: ${JSON.stringify((x[at] ?? '').slice(0, 120))} vs ${JSON.stringify((y[at] ?? '').slice(0, 120))}`
+}
+
+/** After the new program first works in the project, its hook and plugin
+ *  files are the ones it installs into a new project. */
+async function upgradeHooks() {
+  need(upgraded, 'the upgrade project was not made')
+  const { home, p } = upgraded
+  const mcp = await Mcp.open(home, NEW)
+  try {
+    await mcp.call('neurostrata_get_snapshot', {
+      namespace: p.ns,
+      project_root: p.dir
+    })
+    const fresh = await makeProject(mcp, 'fresh', { harness: 'claude' })
+    const [now, want] = [
+      harnessFiles(p.dir, p.ns),
+      harnessFiles(fresh.dir, fresh.ns)
+    ]
+    need(Object.keys(want).length > 0, 'the new program installed no hooks')
+    for (const file of new Set([...Object.keys(now), ...Object.keys(want)]))
+      need(
+        now[file] === want[file],
+        `${file} ${
+          now[file] === undefined
+            ? 'is missing'
+            : want[file] === undefined
+              ? 'is left from the older release'
+              : `differs from a new install: ${firstDifference(now[file], want[file])}`
+        }`
+      )
+  } finally {
+    await mcp.close()
+  }
+}
+
+/** A real Claude Code session in the upgraded project: its claim is held by
+ *  its own session, which only working hooks can tell NeuroStrata. */
+async function upgradeSession() {
+  need(upgraded, 'the upgrade project was not made')
+  const { home, p } = upgraded
+  const s = {}
+  const mcp = await Mcp.open(home, NEW)
+  const saved = HOME
+  HOME = home
+  try {
+    const turns = [
+      claimTurn(claude, p),
+      async () => {
+        s.claimed = await readTask(mcp, home, p)
+        return { say: 'Done.' }
+      }
+    ]
+    const session = await runSession(claude, p, turns, false, '-upgraded', {
+      late: true
+    })
+    clean(session)
+    need(s.claimed?.live, 'the task was not claimed')
+    need(
+      s.claimed.holder === sessionToken(session.id),
+      "the claim is not held by the session's own id"
+    )
+  } finally {
+    HOME = saved
+    await mcp.close()
+  }
+}
+
 async function upgrade() {
   need(oldVersion.ok, `the older release's --version: ${oldVersion.text}`)
   // Without both versions the release order is not known.
@@ -2487,7 +2656,9 @@ async function upgrade() {
   let mcp = await Mcp.open(home, OLD)
   await daemon.adopt(home, OLD)
   diagnose = { home, bin: OLD }
-  const p = await makeProject(mcp, 'upgrade')
+  // The older release installs its Claude Code hooks into this project.
+  const p = await makeProject(mcp, 'upgrade', { harness: 'claude' })
+  upgraded = { home, p }
   p.note = marker('note')
   await mcp.call('neurostrata_task_update', {
     id: p.taskId,
@@ -2762,6 +2933,17 @@ movedOn = true
 // starts may reach the fixed port while `upgrade` runs.
 await stopAll()
 await check('upgrade', [], 10 * MINUTE, upgrade, { ownClock: true })
+await check('upgrade-hooks', ['upgrade'], 2 * MINUTE, upgradeHooks, {
+  ownClock: true
+})
+if (agents.includes(claude))
+  await check(
+    'claude upgraded-session',
+    ['upgrade-hooks'],
+    5 * MINUTE,
+    upgradeSession,
+    { ownClock: true }
+  )
 if (daemon.expected) await daemon.shutdown().catch(() => {})
 // Each daemon the run started must stop the way a user stops it.
 await check(
