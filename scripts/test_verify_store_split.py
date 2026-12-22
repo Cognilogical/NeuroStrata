@@ -3298,6 +3298,452 @@ pub(crate) type Alias<T> = Vec<T>;
                 )
                 self.assertIn(expected_msg, result.stdout + result.stderr, label)
 
+        # 15. Renamed origin still catches left-behind supporting imports and
+        #     dependent items remaining in the renamed origin (Mistral R2 P1 #1).
+        for label, extra_fn, expected_msg in [
+            ("support-only", "", "module use bindings differ"),
+            (
+                "support-and-dependent-fn",
+                "pub(crate) fn answer() -> i32 { Selected!() }\n",
+                "removed binding referenced in store::ladybug::origin_renamed",
+            ),
+        ]:
+            with self.subTest(renamed_origin=label):
+                ren_root = self.root / f"use-scope-ren-orig-{label}"
+                write(ren_root, "src/store/ladybug.rs", "mod one;\nmod two;\nmod origin;\nmod dest;\n")
+                write(ren_root, "src/store/ladybug/one.rs", "pub macro_rules! Selected { () => { 1 }; }\n")
+                write(ren_root, "src/store/ladybug/two.rs", "pub macro_rules! Selected { () => { 2 }; }\n")
+                write(
+                    ren_root,
+                    "src/store/ladybug/origin.rs",
+                    "use super::two as one;\nuse one::Selected;\n" + extra_fn,
+                )
+                write(ren_root, "src/store/ladybug/dest.rs", "")
+                ren_base = self.root / f"use-scope-ren-orig-{label}.json"
+                self.assertEqual(inventory(ren_root, ren_base).returncode, 0, label)
+                write(ren_root, "src/store/ladybug.rs", "mod one;\nmod two;\nmod origin_renamed;\nmod dest;\n")
+                (ren_root / "src/store/ladybug/origin.rs").unlink()
+                write(
+                    ren_root,
+                    "src/store/ladybug/origin_renamed.rs",
+                    "use super::two as one;\n" + extra_fn,
+                )
+                write(ren_root, "src/store/ladybug/dest.rs", "use one::Selected;\n")
+                ren_map_dict = {
+                    "mod:store::ladybug::origin": "mod:store::ladybug::origin_renamed",
+                    "use:store::ladybug::origin::import#1": (
+                        "use:store::ladybug::origin_renamed::import#1"
+                    ),
+                    "use:store::ladybug::origin::import#2": (
+                        "use:store::ladybug::dest::import#1"
+                    ),
+                }
+                if extra_fn:
+                    ren_map_dict["fn:store::ladybug::origin::answer"] = (
+                        "fn:store::ladybug::origin_renamed::answer"
+                    )
+                ren_map = self.root / f"use-scope-ren-orig-{label}-map.json"
+                ren_map.write_text(json.dumps({"renames": ren_map_dict}), encoding="utf-8")
+                result = verify(ren_base, ren_root, "--move-map", str(ren_map))
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn(expected_msg, result.stdout + result.stderr, label)
+
+        # 16. Relative `pub(...)` visibility rejects cross-parent moves for
+        #     `pub(super)` / `pub(in super)` and any cross-module move for
+        #     `pub(self)` / `pub(in self)` (Mistral R2 P1 #2).
+        for label, vis, expected_msg in [
+            ("pub-super", "pub(super)", "changed parent module"),
+            ("pub-in-super", "pub(in super)", "changed parent module"),
+            ("pub-self", "pub(self)", "visibility depends on enclosing module"),
+            ("pub-in-self", "pub(in self)", "visibility depends on enclosing module"),
+            ("pub-in-rel", "pub(in child)", "visibility depends on enclosing module"),
+        ]:
+            with self.subTest(relative_vis=label):
+                vis_root = self.root / f"use-scope-vis-{label}"
+                write(vis_root, "src/store/ladybug.rs", "mod sub_a;\nmod sub_b;\n")
+                write(vis_root, "src/store/ladybug/sub_a.rs", "mod inner;\n")
+                write(vis_root, "src/store/ladybug/sub_b.rs", "mod inner;\n")
+                write(
+                    vis_root,
+                    "src/store/ladybug/sub_a/inner.rs",
+                    f"{vis} use crate::one::Selected;\n",
+                )
+                write(vis_root, "src/store/ladybug/sub_b/inner.rs", "")
+                vis_base = self.root / f"use-scope-vis-{label}.json"
+                self.assertEqual(inventory(vis_root, vis_base).returncode, 0, label)
+                write(vis_root, "src/store/ladybug/sub_a/inner.rs", "")
+                write(
+                    vis_root,
+                    "src/store/ladybug/sub_b/inner.rs",
+                    f"{vis} use crate::one::Selected;\n",
+                )
+                vis_map = self.root / f"use-scope-vis-{label}-map.json"
+                vis_map.write_text(
+                    json.dumps(
+                        {
+                            "renames": {
+                                "use:store::ladybug::sub_a::inner::import#1": (
+                                    "use:store::ladybug::sub_b::inner::import#1"
+                                )
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                result = verify(vis_base, vis_root, "--move-map", str(vis_map))
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn(expected_msg, result.stdout + result.stderr, label)
+
+        # 17. Malformed and raw-invalid `use` declarations fail closed at
+        #     inventory time (Mistral R2 P2).
+        for idx, bad_use in enumerate(
+            [
+                "use one::Selected extra;\n",
+                "use one::{Selected,,Other};\n",
+                "use one::Selected as;\n",
+                "use one::Selected as r#_;\n",
+                "use r#crate::Selected;\n",
+                "use one::r#self;\n",
+                "use one::_;\n",
+                "use r#super::Selected;\n",
+            ]
+        ):
+            with self.subTest(bad_use=bad_use.strip()):
+                bad_root = self.root / f"use-malformed-{idx}"
+                write(bad_root, "src/store/ladybug.rs", bad_use)
+                bad_out = self.root / f"use-malformed-{idx}.json"
+                result = inventory(bad_root, bad_out)
+                self.assertNotEqual(
+                    result.returncode, 0, f"{bad_use}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn(
+                    "malformed use declaration", result.stdout + result.stderr, bad_use
+                )
+
+        # 18. Descendant modules referencing a moved `use` directly or via
+        #     `use super::*;` are caught in both origin and dest (SubQ R2 P2).
+        desc_cases = [
+            (
+                "origin-super-glob",
+                "use crate::one::selected;\nmod tests;\n",
+                "use super::*;\npub fn t() -> i32 { selected!() }\n",
+                "",
+                None,
+                "mod tests;\n",
+                "use crate::one::selected;\n",
+                "removed binding referenced",
+            ),
+            (
+                "origin-direct-super-ref",
+                "use crate::one::selected;\nmod tests;\n",
+                "pub fn t() -> i32 { super::selected!() }\n",
+                "",
+                None,
+                "mod tests;\n",
+                "use crate::one::selected;\n",
+                "removed binding referenced",
+            ),
+            (
+                "origin-trait-super-glob",
+                "use crate::one::MyTrait;\nmod tests;\n",
+                "use super::*;\npub fn t() -> i32 { 1 }\n",
+                "",
+                None,
+                "mod tests;\n",
+                "use crate::one::MyTrait;\n",
+                "removed binding referenced",
+            ),
+            (
+                "dest-super-glob",
+                "use crate::one::selected;\n",
+                None,
+                "mod tests;\n",
+                "use super::*;\npub fn t() -> i32 { selected!() }\n",
+                "",
+                "use crate::one::selected;\nmod tests;\n",
+                "introduced binding referenced",
+            ),
+            (
+                "dest-direct-super-ref",
+                "use crate::one::selected;\n",
+                None,
+                "mod tests;\n",
+                "pub fn t() -> i32 { super::selected!() }\n",
+                "",
+                "use crate::one::selected;\nmod tests;\n",
+                "introduced binding referenced",
+            ),
+            (
+                "dest-trait-super-glob",
+                "use crate::one::MyTrait;\n",
+                None,
+                "mod tests;\n",
+                "use super::*;\npub fn t() -> i32 { 1 }\n",
+                "",
+                "use crate::one::MyTrait;\nmod tests;\n",
+                "introduced binding referenced",
+            ),
+        ]
+        for (
+            label,
+            o_before,
+            o_tests,
+            d_before,
+            d_tests,
+            o_after,
+            d_after,
+            expected_msg,
+        ) in desc_cases:
+            with self.subTest(desc_ref=label):
+                d_root = self.root / f"use-scope-desc-{label}"
+                write(d_root, "src/store/ladybug.rs", "mod origin;\nmod dest;\n")
+                write(d_root, "src/store/ladybug/origin.rs", o_before)
+                if o_tests is not None:
+                    write(d_root, "src/store/ladybug/origin/tests.rs", o_tests)
+                write(d_root, "src/store/ladybug/dest.rs", d_before)
+                if d_tests is not None:
+                    write(d_root, "src/store/ladybug/dest/tests.rs", d_tests)
+                d_base = self.root / f"use-scope-desc-{label}.json"
+                self.assertEqual(inventory(d_root, d_base).returncode, 0, label)
+                write(d_root, "src/store/ladybug/origin.rs", o_after)
+                write(d_root, "src/store/ladybug/dest.rs", d_after)
+                d_map = self.root / f"use-scope-desc-{label}-map.json"
+                d_map.write_text(
+                    json.dumps(
+                        {
+                            "renames": {
+                                "use:store::ladybug::origin::import#1": (
+                                    "use:store::ladybug::dest::import#1"
+                                )
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                result = verify(d_base, d_root, "--move-map", str(d_map))
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn(expected_msg, result.stdout + result.stderr, label)
+
+    def test_parse_use_item_metadata_grammar_and_fail_closed(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("verify_store_split", SCRIPT)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["verify_store_split"] = mod
+        spec.loader.exec_module(mod)
+
+        valid_cases = [
+            (
+                "use crate::foo::bar;",
+                {
+                    "valid": True,
+                    "is_pub": False,
+                    "vis_uses_super": False,
+                    "vis_uses_self": False,
+                    "is_glob": False,
+                    "has_underscore_alias": False,
+                    "uses_super": False,
+                    "uses_self": False,
+                    "has_single_segment": False,
+                    "root_segments": set(),
+                    "bound_names": {"bar"},
+                },
+            ),
+            (
+                "pub(crate) use super::one::selected as chosen;",
+                {
+                    "valid": True,
+                    "is_pub": True,
+                    "vis_uses_super": False,
+                    "vis_uses_self": False,
+                    "is_glob": False,
+                    "has_underscore_alias": False,
+                    "uses_super": True,
+                    "uses_self": False,
+                    "has_single_segment": False,
+                    "root_segments": set(),
+                    "bound_names": {"chosen"},
+                },
+            ),
+            (
+                "pub(super) use crate::one::Selected;",
+                {
+                    "valid": True,
+                    "is_pub": True,
+                    "vis_uses_super": True,
+                    "vis_uses_self": False,
+                    "is_glob": False,
+                    "has_underscore_alias": False,
+                    "uses_super": False,
+                    "uses_self": False,
+                    "has_single_segment": False,
+                    "root_segments": set(),
+                    "bound_names": {"Selected"},
+                },
+            ),
+            (
+                "pub(in super::foo) use crate::one::Selected;",
+                {
+                    "valid": True,
+                    "is_pub": True,
+                    "vis_uses_super": True,
+                    "vis_uses_self": False,
+                    "is_glob": False,
+                    "has_underscore_alias": False,
+                    "uses_super": False,
+                    "uses_self": False,
+                    "has_single_segment": False,
+                    "root_segments": set(),
+                    "bound_names": {"Selected"},
+                },
+            ),
+            (
+                "pub(self) use crate::one::Selected;",
+                {
+                    "valid": True,
+                    "is_pub": True,
+                    "vis_uses_super": False,
+                    "vis_uses_self": True,
+                    "is_glob": False,
+                    "has_underscore_alias": False,
+                    "uses_super": False,
+                    "uses_self": False,
+                    "has_single_segment": False,
+                    "root_segments": set(),
+                    "bound_names": {"Selected"},
+                },
+            ),
+            (
+                "pub(in self::foo) use crate::one::Selected;",
+                {
+                    "valid": True,
+                    "is_pub": True,
+                    "vis_uses_super": False,
+                    "vis_uses_self": True,
+                    "is_glob": False,
+                    "has_underscore_alias": False,
+                    "uses_super": False,
+                    "uses_self": False,
+                    "has_single_segment": False,
+                    "root_segments": set(),
+                    "bound_names": {"Selected"},
+                },
+            ),
+            (
+                "pub(in foo::bar) use ::ext::Trait as _;",
+                {
+                    "valid": True,
+                    "is_pub": True,
+                    "vis_uses_super": False,
+                    "vis_uses_self": True,
+                    "is_glob": False,
+                    "has_underscore_alias": True,
+                    "uses_super": False,
+                    "uses_self": False,
+                    "has_single_segment": False,
+                    "root_segments": set(),
+                    "bound_names": set(),
+                },
+            ),
+            (
+                "pub(in crate::foo) use self::sub::{self, r#type as r#match,};",
+                {
+                    "valid": True,
+                    "is_pub": True,
+                    "vis_uses_super": False,
+                    "vis_uses_self": False,
+                    "is_glob": False,
+                    "has_underscore_alias": False,
+                    "uses_super": False,
+                    "uses_self": True,
+                    "has_single_segment": False,
+                    "root_segments": set(),
+                    "bound_names": {"sub", "match"},
+                },
+            ),
+            (
+                "use a::self as alias_a;",
+                {
+                    "valid": True,
+                    "is_pub": False,
+                    "vis_uses_super": False,
+                    "vis_uses_self": False,
+                    "is_glob": False,
+                    "has_underscore_alias": False,
+                    "uses_super": False,
+                    "uses_self": False,
+                    "has_single_segment": False,
+                    "root_segments": {"a"},
+                    "bound_names": {"alias_a"},
+                },
+            ),
+        ]
+        for src, expected in valid_cases:
+            with self.subTest(valid_use=src):
+                actual = mod._parse_use_item_metadata(mod.tokenize(src))
+                self.assertEqual(actual, expected)
+
+        invalid_cases = [
+            "use one::Selected extra;",
+            "use one::{Selected,,Other};",
+            "use one::Selected as;",
+            "use one::Selected as r#_;",
+            "use one::Selected as crate;",
+            "use one::Selected as self;",
+            "use one::Selected as super;",
+            "use one::Selected as Self;",
+            "use r#crate::Selected;",
+            "use r#super::Selected;",
+            "use r#self::Selected;",
+            "use one::r#self;",
+            "use one::r#_;",
+            "use one::r#Self;",
+            "use one::_;",
+            "use ::crate::a;",
+            "use ::super::a;",
+            "use ::self::a;",
+            "use a::crate::b;",
+            "use a::super::b;",
+            "use self::super::b;",
+            "use a::self::b;",
+            "use a::self::*;",
+            "use a::{self::b};",
+            "use self;",
+            "use self as d;",
+            "use crate;",
+            "use super;",
+            "use *;",
+            "use ::*;",
+            "pub() use a::b;",
+            "pub(foo) use a::b;",
+            "pub(in) use a::b;",
+            "pub(in ::) use a::b;",
+            "pub(in r#crate::a) use a::b;",
+            "pub(in a::self) use a::b;",
+            "pub(in a::super) use a::b;",
+            "pub(in self::super) use a::b;",
+            "pub(in a::*) use a::b;",
+            "pub(in a::Self) use a::b;",
+        ]
+        for src in invalid_cases:
+            with self.subTest(invalid_use=src):
+                actual = mod._parse_use_item_metadata(mod.tokenize(src))
+                self.assertFalse(actual["valid"], f"expected fail-closed for {src}")
+                self.assertTrue(actual["vis_uses_super"])
+                self.assertTrue(actual["vis_uses_self"])
+                self.assertTrue(actual["is_glob"])
+                self.assertTrue(actual["has_underscore_alias"])
+                self.assertTrue(actual["uses_super"])
+                self.assertTrue(actual["uses_self"])
+                self.assertTrue(actual["has_single_segment"])
+
     def test_use_macro_reexport_order_and_inherited_macro_scope(self) -> None:
         a_src = "macro_rules! selected { () => { 1 }; }\n"
         b_src = "macro_rules! selected { () => { 2 }; }\n"
