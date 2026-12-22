@@ -14608,13 +14608,10 @@ async fn handle_search_memory(
             &[],
         );
     }
-    // No authenticated principal context exists on this local MCP surface yet;
-    // "admin" preserves the pre-ReBAC read contract. The parameter is accepted
-    // so a daemon with auth can pass the resolved principal through unchanged.
-    let principal = arguments
-        .get("principal")
-        .and_then(|v| v.as_str())
-        .unwrap_or("admin");
+    // Resolve the effective principal from the request-scoped authenticated
+    // identity and any explicit client request. Delegation rules apply
+    // (admin may delegate; non-admin callers cannot escalate). ns-748.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
     let fuzzy_max_distance = crate::config::Config::from_default_path()
         .map(|config| config.lexical_fuzzy_max_distance.min(2))
         .unwrap_or(2);
@@ -14814,7 +14811,7 @@ async fn handle_search_memory(
                             },
                             CallerScope {
                                 domains: &slugs,
-                                principal,
+                                principal: &principal,
                             },
                             search_filters.include_code_ast,
                         )
@@ -14828,7 +14825,7 @@ async fn handle_search_memory(
                                 include_tasks,
                                 include_archived,
                                 domains: &slugs,
-                                principal,
+                                principal: &principal,
                                 fuzzy_max_distance,
                             })
                             .await
@@ -14845,7 +14842,7 @@ async fn handle_search_memory(
                         include_tasks,
                         include_archived,
                         &slugs,
-                        principal,
+                        &principal,
                         fuzzy_max_distance,
                     )
                     .await
@@ -14858,7 +14855,7 @@ async fn handle_search_memory(
                             include_tasks,
                             include_archived,
                             domains: &slugs,
-                            principal,
+                            principal: &principal,
                             fuzzy_max_distance,
                         })
                         .await
@@ -14945,7 +14942,7 @@ async fn handle_search_memory(
                     ls,
                     namespace,
                     results,
-                    principal,
+                    &principal,
                     include_tasks,
                     include_archived,
                     search_filters.include_code_ast,
@@ -14958,7 +14955,7 @@ async fn handle_search_memory(
                     store.as_ref(),
                     namespace,
                     results,
-                    principal,
+                    &principal,
                     include_tasks,
                     include_archived,
                     search_filters.include_code_ast,
@@ -15234,7 +15231,7 @@ async fn handle_search_memory(
                     include_tasks,
                     include_archived,
                     domains: &slugs,
-                    principal,
+                    principal: &principal,
                     fuzzy_max_distance,
                 })
                 .await;
@@ -20553,6 +20550,96 @@ mod tests {
             .await
             .expect("seed the database rule");
         (store, auth_id, data_id)
+    }
+
+    /// P0 (ns-748): search_memory must resolve the request principal through
+    /// request-scope + delegation rules, not a caller-supplied "admin" default.
+    /// A viewer must not read a visible_to-restricted row through the
+    /// search_memory lexical revalidation filter, and explicit principal
+    /// delegation semantics are enforced (non-admin cannot escalate; admin can
+    /// delegate down).
+    #[tokio::test]
+    async fn search_memory_enforces_request_principal_and_delegation() {
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        store.init("probe").await.expect("init");
+        let mut restricted = payload("secret auth rule");
+        restricted.user_id = "alice".to_string();
+        restricted.metadata = serde_json::json!({"user_id":"alice","visible_to":["alice"]});
+        let mut public = payload("public auth rule");
+        public.user_id = "alice".to_string();
+        public.metadata = serde_json::json!({"user_id":"alice"});
+        store
+            .upsert(
+                "probe",
+                "restricted",
+                vec![0.1, 0.2, 0.3, 0.4],
+                restricted.clone(),
+            )
+            .await
+            .expect("seed restricted");
+        store
+            .upsert("probe", "public", vec![0.1, 0.2, 0.3, 0.4], public.clone())
+            .await
+            .expect("seed public");
+
+        // The lexical continuation/revalidation path (named by ns-748) must not
+        // serve visible_to-restricted rows to a viewer principal.
+        let results = vec![
+            crate::traits::SearchResult {
+                id: "restricted".to_string(),
+                score: 0.0,
+                payload: restricted,
+                evidence: None,
+            },
+            crate::traits::SearchResult {
+                id: "public".to_string(),
+                score: 0.0,
+                payload: public,
+                evidence: None,
+            },
+        ];
+        let kept = revalidate_generic_lexical_snapshot_page(
+            store.as_ref(),
+            "probe",
+            results,
+            "viewer",
+            false,
+            false,
+            true,
+            &[],
+            false,
+        )
+        .await
+        .expect("revalidate");
+        assert!(
+            kept.iter().any(|r| r.id == "public"),
+            "viewer sees public row"
+        );
+        assert!(
+            !kept.iter().any(|r| r.id == "restricted"),
+            "viewer must not see restricted row through search_memory filter path"
+        );
+
+        // Explicit delegation semantics used by search_memory:
+        // non-admin cannot escalate by passing principal="admin".
+        let escalated = with_authenticated_principal("viewer", async {
+            resolve_request_principal(Some("admin"))
+        })
+        .await;
+        assert_eq!(
+            escalated, "viewer",
+            "viewer must not escalate via principal arg"
+        );
+
+        // Admin may delegate down to viewer.
+        let delegated_down = with_authenticated_principal("admin", async {
+            resolve_request_principal(Some("viewer"))
+        })
+        .await;
+        assert_eq!(
+            delegated_down, "viewer",
+            "admin may delegate down to viewer"
+        );
     }
 
     /// A search with no domain reads exactly as it did before the filter

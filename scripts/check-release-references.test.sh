@@ -82,7 +82,7 @@ expect_exit() {
 $out"
     return
   fi
-  if [ -n "$needle" ] && ! printf '%s\n' "$out" | grep -qF -- "$needle"; then
+  if [ -n "$needle" ] && ! grep -qF -- "$needle" <<<"$out"; then
     bad "$name" "output did not mention: $needle
 $out"
     return
@@ -243,7 +243,7 @@ else
   ok "pre-correction narrative fails"
 fi
 for ref in neurostrata_diff_review "POST /diff-review" "neurostrata-mcp diff-review" neurostrata_twin "POST /twin" "neurostrata-mcp twin" neurostrata_code_insights; do
-  if printf '%s\n' "$LEGACY_OUT" | grep -qF -- "$ref"; then
+  if grep -qF -- "$ref" <<<"$LEGACY_OUT"; then
     ok "pre-correction narrative reports $ref"
   else
     bad "pre-correction narrative reports $ref" "$LEGACY_OUT"

@@ -37,7 +37,7 @@ setup_fake_tools() {
 echo "rustfmt $*" >> "$FAKE_TOOL_LOG"
 for arg in "$@"; do
     case "$arg" in
-        --edition|2021|--config|skip_children=true|--check) ;;
+        --edition|2021|2024|2018|2015|--config|skip_children=true|--check) ;;
         *) echo "  file: $arg" >> "$FAKE_TOOL_LOG" ;;
     esac
 done
@@ -150,13 +150,13 @@ test_staged_routing() {
     PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
     local exit_code=$?
 
-    grep -q "rustfmt --edition 2021 --config skip_children=true --check src/main.rs" "$FAKE_TOOL_LOG" || {
+    grep -Eq "rustfmt --edition 2021 --config skip_children=true --check (\./)?src/main.rs" "$FAKE_TOOL_LOG" || {
         echo "rustfmt not called correctly" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1;
     }
     grep -q "cargo clippy --workspace --all-targets --locked --message-format=json" "$FAKE_TOOL_LOG" || {
         echo "cargo clippy not called correctly" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1;
     }
-    grep -q "prettier --check config.json" "$FAKE_TOOL_LOG" || {
+    grep -Eq "prettier --check( --)? (\./)?config.json" "$FAKE_TOOL_LOG" || {
         echo "prettier not called for JSON" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1;
     }
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; return 1; }
@@ -190,7 +190,7 @@ test_whitespace_safe_args() {
     local exit_code=$?
 
     local count
-    count=$(grep -c "  file: src/" "$FAKE_TOOL_LOG" 2>/dev/null || echo "0")
+    count=$(grep -c "  file: " "$FAKE_TOOL_LOG" 2>/dev/null || true); count=$(printf '%s' "$count" | tr -d '[:space:]'); [ -n "$count" ] || count=0
     [ "$count" -eq 3 ] || { echo "Expected 3 rustfmt file args, got $count" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; return 1; }
 
@@ -229,9 +229,9 @@ test_deleted_and_internal_filtering() {
     local exit_code=$?
 
     local count
-    count=$(grep -c "file: src/new.rs" "$FAKE_TOOL_LOG" 2>/dev/null || echo "0")
+    count=$(grep -c "file: .*new.rs" "$FAKE_TOOL_LOG" 2>/dev/null || true); count=$(printf '%s' "$count" | tr -d '[:space:]'); [ -n "$count" ] || count=0
     [ "$count" -eq 1 ] || { echo "Expected 1 call for new.rs, got $count" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
-    ! grep -q "file: src/lib.rs" "$FAKE_TOOL_LOG" || { echo "rustfmt called for deleted file" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
+    ! grep -q "file: .*lib.rs" "$FAKE_TOOL_LOG" || { echo "rustfmt called for deleted file" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
     ! grep -q ".NeuroStrata" "$FAKE_TOOL_LOG" || { echo "tools called for .NeuroStrata/" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; return 1; }
 
@@ -368,7 +368,7 @@ test_no_generated_bundle() {
     PATH="$bindir:$PATH" bash "$SCRIPT_PATH" > "$tmpdir/out.log" 2>&1
     local exit_code=$?
 
-    grep -q "prettier --check app.js" "$FAKE_TOOL_LOG" || { echo "prettier not called for app.js" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
+    grep -Eq "prettier --check( --)? (\./)?app.js" "$FAKE_TOOL_LOG" || { echo "prettier not called for app.js" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
     ! grep -q "dist/bundle.js" "$FAKE_TOOL_LOG" || { echo "prettier called for dist/bundle.js" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; return 1; }
 
@@ -1122,7 +1122,7 @@ test_type_change_is_checked() {
     local exit_code=$?
 
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; return 1; }
-    grep -q "file: src/link.rs" "$FAKE_TOOL_LOG" || { echo "type-changed file was not checked" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
+    grep -Eq "file: (\./)?src/link.rs" "$FAKE_TOOL_LOG" || { echo "type-changed file was not checked" >&2; cat "$FAKE_TOOL_LOG" >&2; return 1; }
 
     cd - >/dev/null
     rm -rf "$tmpdir"
@@ -1162,7 +1162,7 @@ CARGO_EOF
     local exit_code=$?
 
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
-    grep -Fq "rustfmt --edition 2021 --config skip_children=true --check src/main.rs" "$FAKE_TOOL_LOG" || {
+    grep -Eq "rustfmt --edition 2021 --config skip_children=true --check (\./)?src/main.rs" "$FAKE_TOOL_LOG" || {
         echo "rustfmt did not use the staged edition (2021)" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1;
     }
     if grep -Fq -- "--edition 2024" "$FAKE_TOOL_LOG"; then
@@ -1208,7 +1208,7 @@ CARGO_EOF
     local exit_code=$?
 
     [ $exit_code -eq 0 ] || { echo "Expected exit 0, got $exit_code" >&2; cat "$tmpdir/out.log" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1; }
-    grep -Fq "rustfmt --edition 2024 --config skip_children=true --check src/main.rs" "$FAKE_TOOL_LOG" || {
+    grep -Eq "rustfmt --edition 2024 --config skip_children=true --check (\./)?src/main.rs" "$FAKE_TOOL_LOG" || {
         echo "rustfmt did not use the staged Cargo.toml edition (2024)" >&2; cat "$FAKE_TOOL_LOG" >&2; cd - >/dev/null; rm -rf "$tmpdir"; return 1;
     }
 
@@ -1222,6 +1222,7 @@ CARGO_EOF
 test_cache_reuses_stable_paths_and_exact_staged_content() {
     local tmpdir repo bindir cache_root
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     cache_root="$tmpdir/cache"
@@ -1327,6 +1328,7 @@ RUSTFMT_EOF
 test_cache_disabled_by_env_uses_ephemeral() {
     local tmpdir repo bindir cache_root
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     cache_root="$tmpdir/cache"
@@ -1372,6 +1374,7 @@ CARGO_EOF
 test_cache_inside_repo_falls_back() {
     local tmpdir repo bindir cache_root
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     export FAKE_TOOL_LOG="$tmpdir/tool.log"
@@ -1418,6 +1421,7 @@ CARGO_EOF
 test_cache_unwritable_falls_back() {
     local tmpdir repo bindir cache_root
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     cache_root="$tmpdir/cache-file"
@@ -1466,6 +1470,7 @@ CARGO_EOF
 test_cache_concurrent_same_worktree_serializes() {
     local tmpdir repo bindir cache_root conc_log
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     cache_root="$tmpdir/cache"
@@ -1616,6 +1621,7 @@ CARGO_EOF
 test_cache_dotdot_nonexistent_inside_repo_rejected() {
     local tmpdir repo bindir
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     export FAKE_TOOL_LOG="$tmpdir/tool.log"
@@ -1747,6 +1753,10 @@ test_cache_falls_back_when_sha256_unavailable() {
     local node_bin
     node_bin=$(command -v node || true)
     [ -n "$node_bin" ] && ln -sf "$node_bin" "$rbin/node"
+    # Homebrew installs flock outside /usr/bin on macOS; the cache lock needs it.
+    local flock_bin
+    flock_bin=$(command -v flock || true)
+    [ -n "$flock_bin" ] && ln -sf "$flock_bin" "$rbin/flock"
 
     cat > "$rbin/cargo" <<'CARGO_EOF'
 #!/usr/bin/env bash
@@ -1793,6 +1803,7 @@ CARGO_EOF
 test_cache_path_glob_literal_not_expanded() {
     local tmpdir repo bindir outside
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     outside="$tmpdir/outside"
@@ -1845,6 +1856,7 @@ CARGO_EOF
 test_cache_post_mkdir_symlink_swap_rejected() {
     local tmpdir repo bindir outside
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     outside="$tmpdir/outside"
@@ -1917,6 +1929,7 @@ MK
 test_cache_dotdot_normalization_accepts_outside_repo() {
     local tmpdir repo bindir cache_root
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     cache_root="$tmpdir/cache-base"
@@ -2361,6 +2374,7 @@ test_stale_workspace_cleanup_skips_live_concurrent() {
 test_ephemeral_temp_base_prefers_disk() {
     local tmpdir repo bindir cache_file target expected_base
     tmpdir=$(mktemp -d)
+    tmpdir=$(cd "$tmpdir" && pwd -P)
     repo="$tmpdir/repo"
     bindir="$tmpdir/bin"
     export FAKE_TOOL_LOG="$tmpdir/tool.log"

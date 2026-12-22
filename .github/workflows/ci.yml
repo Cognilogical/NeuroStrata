@@ -842,6 +842,32 @@ jobs:
           git diff --cached --name-only
           bash scripts/check-staged-quality.sh
 
+  # S9 (ns-822): Bash 3.2 compatibility evidence for staged-quality scripts.
+  staged-quality-bash32:
+    name: staged-quality (macos bash 3.2)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Bash version
+        shell: bash
+        run: /bin/bash --version
+
+      - name: Install tools
+        shell: bash
+        run: |
+          brew install shellcheck jq coreutils flock
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Gate fixture tests (system bash 3.2)
+        shell: bash
+        run: /bin/bash scripts/test-staged-quality.sh
+
+      - name: Auto-fix fixture tests (system bash 3.2)
+        shell: bash
+        run: /bin/bash scripts/test-fix-staged-quality.sh
+
   # The dependency graph carries known advisories, so the audit is a gate
   # rather than a report: cargo-audit fails the job on any vulnerability that
   # is not in the dated exception list in .cargo/audit.toml. The tool version
