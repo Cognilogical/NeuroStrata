@@ -96,12 +96,12 @@ jobs:
             archive: neurostrata-mcp-nightly-windows-amd64.zip
 
     steps:
-      # Pinned to the commit the guard resolved, so the binaries and the tag
-      # cannot come from different commits if main moves mid-run.
+      # Checkout only a trusted default-branch ref in this privileged workflow
+      # to avoid executing code from tainted/dynamic SHAs.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.guard.outputs.sha }}
+          ref: ${{ github.event.repository.default_branch }}
 
       - name: Toolchain versions
         shell: bash
