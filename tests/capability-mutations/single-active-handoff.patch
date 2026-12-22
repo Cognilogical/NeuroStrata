@@ -1,6 +1,6 @@
 --- a/src/task/session_events.rs
 +++ b/src/task/session_events.rs
-@@ -1384,12 +1384,7 @@
+@@ -1386,12 +1386,7 @@
      };
      let at = utc(w.now);
      let root_str = w.root.to_string_lossy();

@@ -1119,7 +1119,9 @@ fn recovered_target(
         else {
             continue;
         };
-        let act = last_activity(task, &c, session, event_at).unwrap_or(i64::MIN);
+        let Some(act) = last_activity(task, &c, session, event_at) else {
+            continue;
+        };
         live_max = Some(live_max.map_or(act, |max| max.max(act)));
     }
     let live_max = live_max?;
@@ -5390,6 +5392,34 @@ mod tests {
             handoff_count(&task_of(&f.store, "t-2").await),
             0,
             "the retry does not write the handoff on another claim"
+        );
+    }
+
+    /// Review hardening: a live claim with no in-bounds activity must not
+    /// let an older ended task capture the end report's handoff target.
+    #[tokio::test]
+    async fn an_unclocked_live_claim_still_takes_the_end_handoff() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let first = send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 1).await;
+        assert_eq!(first["ok"], json!(true), "{first}");
+        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW + 10).await;
+        let (mut task, vector) = load_task(&f.store, NS, "t-2").await.unwrap();
+        let mut c = claim::read_claim(&task_value(&task)).unwrap();
+        c.claimed_at = Some("not-a-stamp".into());
+        c.seen_at = None;
+        claim::write_claim(task_obj_mut(&mut task.payload), &c, None);
+        f.store
+            .upsert(NS, "t-2", vector, task.payload)
+            .await
+            .unwrap();
+
+        let second = send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 11).await;
+        assert_eq!(second["ok"], json!(true), "{second}");
+        assert_eq!(
+            handoff_count(&task_of(&f.store, "t-2").await),
+            1,
+            "the live claim gets the end handoff"
         );
     }
 
