@@ -638,6 +638,7 @@ async function records(home, p) {
   need(status && Array.isArray(history), 'the task lost its status or notes')
   need(priority === 1, `the task's priority is ${priority}, not 1`)
   need(labels?.includes(p.label), 'the task lost its label')
+  need(task.metadata.archived !== true, 'the task was archived')
   if (p.note)
     need(
       history.some((h) => h.note?.includes(p.note)),
@@ -1430,15 +1431,30 @@ async function firstSession(a) {
         assignee: 'someone-else',
         session_id: 'made-up-id'
       })
-      s.afterRefusal = await readTask(client, HOME, p)
+      s.afterRefusal = s.beforeCompact = await readTask(client, HOME, p)
       return { ...lookUp(p.first), fillsContext: a.edits }
     },
-    ...(a.edits ? [] : [{ say: 'First part done.' }]),
+    // The notes as they stand just before the compaction, so the compaction
+    // note must be a new one. Codex compacts right after the lookup, with no
+    // turn between, so its notes are read just before the lookup.
+    ...(a.edits
+      ? []
+      : [
+          async () => {
+            s.beforeCompact = await readTask(client, HOME, p)
+            return { say: 'First part done.' }
+          }
+        ]),
     async (index) => {
       s.at.afterCompact = index
+      const was = s.beforeCompact.handoffs
       s.compacted = await poll(async () => {
         const t = await readTask(client, HOME, p)
-        return t.handoffs.length > 0 && t
+        const latest = t.handoffs.at(-1)
+        const isNew =
+          latest &&
+          (t.handoffs.length > was.length || latest.text !== was.at(-1)?.text)
+        return isNew && t
       }, 30_000)
       return lookUp(p.second)
     },
@@ -1573,7 +1589,7 @@ const firstChecks = {
       size(after) < size(after - 1),
       'the conversation was not compacted'
     )
-    judge(s, s.compacted, 'no handoff note within 30s of the compaction')
+    judge(s, s.compacted, 'no new handoff note within 30s of the compaction')
     const note = s.compacted.handoffs.at(-1)
     judge(
       s,
@@ -1828,8 +1844,9 @@ function changedField(was, now, at = '') {
 }
 
 /** The rule and fact still come up, by id, in NeuroStrata's own search,
- *  which leaves out retired rows, and the task is still listed: the store
- *  itself judges that they are live. */
+ *  which leaves out retired and archived rows, and the task is still listed,
+ *  which leaves out retired ones: the store itself judges that they are
+ *  live. The listing keeps archived tasks, so `records` checks that flag. */
 async function stillLive(mcp, p) {
   for (const [what, id, query] of [
     ['rule', p.ruleId, `Keep the word ${p.rule} in mind.`],
@@ -1839,12 +1856,26 @@ async function stillLive(mcp, p) {
       namespace: p.ns,
       query
     })
-    // The row itself, by id: a replacement row with the same words would
-    // hide a retired original.
-    need(text.includes(id), `the ${what} no longer comes up in search`)
+    // The row itself, by the id in its result header (src/server.rs
+    // format_memory): a replacement row with the same words, or one that
+    // names the original among its related rows, would hide a retired one.
+    need(
+      text.includes(`--- Memory ID: ${id} ---`),
+      `the ${what} no longer comes up in search`
+    )
   }
-  const tasks = await mcp.call('neurostrata_task_list', { namespace: p.ns })
-  need(tasks.includes(p.taskId), 'the task is no longer listed')
+  const text = await mcp.call('neurostrata_task_list', { namespace: p.ns })
+  let tasks
+  try {
+    ;({ tasks } = JSON.parse(text))
+  } catch {
+    throw new Error(`task_list did not return tasks: ${text.slice(0, 200)}`)
+  }
+  // A listed task by its own id, not one that names it in blocked_by.
+  need(
+    Array.isArray(tasks) && tasks.some((t) => t.id === p.taskId),
+    'the task is no longer listed'
+  )
 }
 
 async function kept() {
