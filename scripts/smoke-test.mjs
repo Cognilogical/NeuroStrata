@@ -374,7 +374,18 @@ const daemon = {
     )
   },
   /** Stops the daemon the way a user does and proves that it stopped. */
+  /** Every shutdown's outcome, for the `stop` check. */
+  stops: [],
   async shutdown() {
+    try {
+      await this.stopOnce()
+      this.stops.push(null)
+    } catch (e) {
+      this.stops.push(e.message)
+      throw e
+    }
+  },
+  async stopOnce() {
     const { home, bin, id } = this.expected
     this.expected = null
     const at = { home, cwd: WORK, log: 'shutdown.log' }
@@ -620,8 +631,7 @@ async function records(home, p) {
   need(rule.metadata.pinned === true, 'the rule is not pinned')
   need(fact.content.includes(p.fact), 'the fact lost its text')
   need(fact.location.includes(p.linked), 'the fact lost its file')
-  const { status, claim, history, priority, labels, task_type } =
-    task.metadata.task ?? {}
+  const { status, history, priority, labels } = task.metadata.task ?? {}
   need(status && Array.isArray(history), 'the task lost its status or notes')
   need(priority === 1, `the task's priority is ${priority}, not 1`)
   need(labels?.includes(p.label), 'the task lost its label')
@@ -630,25 +640,8 @@ async function records(home, p) {
       history.some((h) => h.note?.includes(p.note)),
       'the task lost its note'
     )
-  return {
-    rule: {
-      content: rule.content,
-      type: rule.memory_type,
-      metadata: rule.metadata
-    },
-    fact: {
-      content: fact.content,
-      type: fact.memory_type,
-      location: fact.location,
-      metadata: fact.metadata
-    },
-    // The whole stored task state, so no field can change unseen.
-    task: {
-      content: task.content,
-      kind: task.memory_type,
-      state: task.metadata.task
-    }
-  }
+  // Whole stored rows, so no field can change unseen.
+  return { rule, fact, task }
 }
 
 /** Mirrors opaque_session_token in src/task/claim.rs. */
@@ -1805,17 +1798,33 @@ function survived(was, now) {
   return changedField(was, now) === null
 }
 
-/** The first field of `was` that `now` lost or changed, or null. */
-function changedField(was, now) {
-  if (!was || !now || typeof was !== 'object' || Array.isArray(was))
-    return isDeepStrictEqual(was, now) ? null : '(value)'
+/** Fields whose appearance would retire a row that had none. */
+const RETIRING = [
+  'archived',
+  'retired',
+  'valid_to',
+  'superseded_by',
+  'lifecycle_state'
+]
+
+/** The path of the first value of `was` that `now` lost or changed, or of a
+ *  retiring field `now` gained; null when everything survived. Other added
+ *  fields are allowed: a newer program may add its own. */
+function changedField(was, now, at = '') {
+  const show = (v) => JSON.stringify(v)?.slice(0, 80)
+  if (!was || typeof was !== 'object' || Array.isArray(was))
+    return isDeepStrictEqual(was, now)
+      ? null
+      : `${at || '(value)'}: ${show(was)} -> ${show(now)}`
+  if (!now || typeof now !== 'object' || Array.isArray(now))
+    return `${at || '(value)'}: an object became ${show(now)}`
   for (const k of Object.keys(was)) {
-    if (k === 'metadata') {
-      for (const m of Object.keys(was.metadata ?? {}))
-        if (!isDeepStrictEqual(was.metadata[m], now.metadata?.[m]))
-          return `metadata.${m}: ${JSON.stringify(was.metadata[m])} -> ${JSON.stringify(now.metadata?.[m])}`
-    } else if (!isDeepStrictEqual(was[k], now[k])) return k
+    const c = changedField(was[k], now[k], at ? `${at}.${k}` : k)
+    if (c) return c
   }
+  for (const k of RETIRING)
+    if (!(k in was) && k in now && now[k] != null && now[k] !== false)
+      return `${at ? `${at}.` : ''}${k} appeared: ${show(now[k])}`
   return null
 }
 
@@ -2049,10 +2058,9 @@ for (const a of [claude, codex, opencode])
   )
 
 // `upgrade` stands alone: it runs whatever happened before, on its own clock.
-let stopFailure = null
 if (daemon.expected) {
   client?.process.stdin.end()
-  await daemon.shutdown().catch((e) => (stopFailure ??= e))
+  await daemon.shutdown().catch(() => {})
 }
 daemon.expected = null
 movedOn = true
@@ -2060,10 +2068,18 @@ movedOn = true
 // starts may reach the fixed port while `upgrade` runs.
 await stopAll()
 await check('upgrade', [], 10 * MINUTE, upgrade, { ownClock: true })
-if (daemon.expected) await daemon.shutdown().catch((e) => (stopFailure ??= e))
+if (daemon.expected) await daemon.shutdown().catch(() => {})
 // Each daemon the run started must stop the way a user stops it.
-await check('stop', [], MINUTE, async () =>
-  need(!stopFailure, `a daemon did not stop: ${stopFailure?.message}`)
+await check(
+  'stop',
+  [],
+  MINUTE,
+  async () => {
+    const failed = daemon.stops.filter(Boolean)
+    need(daemon.stops.length > 0, 'no daemon was ever stopped')
+    need(!failed.length, `a daemon did not stop: ${failed[0]}`)
+  },
+  { ownClock: true }
 )
 
 await Promise.race([installing, sleep(1000)])
