@@ -340,7 +340,12 @@ def _has_entries(path: Path) -> bool:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise EvalError(f"cannot read ignored list {path}: {exc}") from exc
-    return any(": test" in line for line in text.splitlines())
+    lines = text.splitlines()
+    # A real listing ends with libtest's "N test(s), M benchmark(s)" summary.
+    # Without it the capture failed or was cut short; it is not "nothing ignored".
+    if not any(re.fullmatch(r"\d+ tests?, \d+ benchmarks?", line.strip()) for line in lines):
+        raise EvalError(f"ignored list {path} has no libtest summary line (failed capture?)")
+    return any(": test" in line for line in lines)
 
 
 def _preview(names: list[str], limit: int = 5) -> str:
@@ -866,6 +871,9 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(args.root)
     batch = parse_batch(args.batch)
     selected = [part.strip() for part in args.checks.split(",") if part.strip()]
+    if not selected:
+        print("no checks selected", file=sys.stderr)
+        return 2
     unknown = [name for name in selected if name not in CHECKS]
     if unknown:
         print(f"unknown check(s): {', '.join(unknown)}", file=sys.stderr)

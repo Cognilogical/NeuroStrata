@@ -1028,22 +1028,32 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
 fn cfg_test_child_modules(text: &str) -> std::collections::BTreeSet<String> {
     let mut modules = std::collections::BTreeSet::new();
     let mut cfg_test = false;
+    // Only top-level declarations count: a `#[cfg(test)] mod x;` nested in an
+    // inline module names a different file.
+    let mut depth: i64 = 0;
     for line in mask_source(text) {
         let code = line.trim();
-        if code == "#[cfg(test)]" {
-            cfg_test = true;
-        } else if cfg_test {
-            if let Some(name) = code
-                .strip_prefix("pub(crate) mod ")
-                .or_else(|| code.strip_prefix("mod "))
-                .and_then(|rest| rest.strip_suffix(';'))
-            {
-                modules.insert(name.to_string());
-                cfg_test = false;
-            } else if !code.is_empty() && !code.starts_with("#[") {
-                cfg_test = false;
+        if depth == 0 {
+            if code == "#[cfg(test)]" {
+                cfg_test = true;
+            } else if cfg_test {
+                if let Some(name) = code
+                    .strip_prefix("pub(crate) mod ")
+                    .or_else(|| code.strip_prefix("pub mod "))
+                    .or_else(|| code.strip_prefix("mod "))
+                    .and_then(|rest| rest.strip_suffix(';'))
+                {
+                    modules.insert(name.to_string());
+                    cfg_test = false;
+                } else if code.is_empty() || (code.starts_with("#[") && code.ends_with(']')) {
+                    // A blank line or an attribute-only line keeps the flag. An
+                    // attribute followed by an item on the same line does not.
+                } else {
+                    cfg_test = false;
+                }
             }
         }
+        depth += code.matches('{').count() as i64 - code.matches('}').count() as i64;
     }
     modules
 }
@@ -1061,6 +1071,16 @@ fn cfg_test_child_modules_are_found_and_production_ones_are_not() {
         .collect();
     assert_eq!(found, expected);
     assert!(cfg_test_child_modules("mod tests {\n}\n").is_empty());
+
+    // An attribute that shares its line with an item resets the flag.
+    let reset = "#[cfg(test)]\n#[allow(x)] fn f() {}\nmod worker;\n";
+    assert!(cfg_test_child_modules(reset).is_empty());
+    // A nested declaration names a different file.
+    let nested = "mod inline {\n    #[cfg(test)]\n    mod worker;\n}\n";
+    assert!(cfg_test_child_modules(nested).is_empty());
+    // `pub mod` and a blank line between the attribute and the module count.
+    let public = "#[cfg(test)]\n\npub mod probe;\n";
+    assert!(cfg_test_child_modules(public).contains("probe"));
 }
 
 /// Every spawn in production code names its store caller, or is listed

@@ -7,11 +7,11 @@
   "additions": [
     {
       "key": "fn:store::ladybug::turn_holder_tests::cfg_test_child_modules",
-      "hash": "b87155aea9a984d0620074e6a7013feb60c36913a82541d7ceed71080eb3dd41"
+      "hash": "2ae46f5a82b56abe317645600bbdcfe51155fbbcc91c07d8e9b5bef7bc370304"
     },
     {
       "key": "fn:store::ladybug::turn_holder_tests::cfg_test_child_modules_are_found_and_production_ones_are_not",
-      "hash": "f3daa313ac441dbdd7d0db6402ebd84cf91313646465b774f888f332a3d78c3b"
+      "hash": "19d3af6733a3748d3be5f953c41962061d9e9fff38a1e72fc9eb6241b5ab5720"
     }
   ],
   "changes": [

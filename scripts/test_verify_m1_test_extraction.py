@@ -111,15 +111,25 @@ class TestListTests(FixtureTestCase):
     def test_real_libtest_listing_unchanged_ignored_set_passes(self) -> None:
         plain = "alpha::one: test\nalpha::two: test\n"
         base, head = self._lists(plain, plain)
-        ign = self.write("ign.txt", "alpha::two: test\n")
+        ign = self.write("ign.txt", "alpha::two: test\n\n1 test, 0 benchmarks\n")
         self.assertEqual(m1.check_s1(base, head, (), ign, ign), [])
 
     def test_ignored_list_naming_unknown_test_fails(self) -> None:
         plain = "alpha::one: test\n"
         base, head = self._lists(plain, plain)
-        ign = self.write("ign.txt", "ghost: test\n")
+        ign = self.write("ign.txt", "ghost: test\n\n1 test, 0 benchmarks\n")
         failures = m1.check_s1(base, head, (), ign, ign)
         self.assertTrue(any("unknown test" in line for line in failures))
+
+    def test_ignored_list_without_libtest_summary_fails_closed(self) -> None:
+        plain = "alpha::one: test\n"
+        base, head = self._lists(plain, plain)
+        empty = self.write("empty.txt", "")
+        failures = m1.check_s1(base, head, (), empty, empty)
+        self.assertTrue(any("no libtest summary" in line for line in failures))
+
+    def test_empty_check_selection_fails(self) -> None:
+        self.assertNotEqual(m1.main(["--checks", ""]), 0)
 
     def test_only_one_ignored_list_fails(self) -> None:
         plain = "alpha::one: test\n"

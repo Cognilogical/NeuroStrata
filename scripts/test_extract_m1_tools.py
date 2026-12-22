@@ -100,6 +100,14 @@ class ExtractorTests(Tree):
         self.assertEqual((self.root / "src/store/ladybug.rs").read_text(), ROOT)
         self.assertFalse((child_dir / "probe.rs").exists())
 
+    def test_a_module_named_twice_is_refused_and_nothing_is_written(self) -> None:
+        self.write_root(ROOT)
+        with self.assertRaises(SystemExit) as raised:
+            extract.main(["--root", str(self.root), "--apply", "probe", "probe"])
+        self.assertIn("more than once", str(raised.exception))
+        self.assertEqual((self.root / "src/store/ladybug.rs").read_text(), ROOT)
+        self.assertFalse((self.root / "src/store/ladybug").exists())
+
     def test_crlf_input_is_refused(self) -> None:
         self.write_root(ROOT.replace("\n", "\r\n").encode())
         with self.assertRaises(SystemExit) as raised:

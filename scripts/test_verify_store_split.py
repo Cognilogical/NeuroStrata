@@ -32,6 +32,13 @@ EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
     "3e077757955a8e00ff12f125bd3a97ca97479ffaf5be61cd114137f8e36f6a6c"
 )
+M1_GUARD_DELTA_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json"
+)
+EXPECTED_M1_GUARD_DELTA_SHA256 = (
+    "5e0d306bf444e75c0edc1b461b2e8af6cd0eded1d6747d0ffa2a0a7aa3136db2"
+)
 EXPECTED_M0_UPSTREAM_ADDITIONS = 37
 EXPECTED_M0_UPSTREAM_CHANGES = 34
 EXPECTED_M0_UPSTREAM_RENAMES = 4
@@ -6077,6 +6084,14 @@ pub(crate) type Alias<T> = Vec<T>;
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("error:", result.stderr)
+
+    def test_m1_guard_delta_is_pinned(self) -> None:
+        """A regenerated M1 delta must not approve itself: its bytes are pinned."""
+        self.assertEqual(
+            hashlib.sha256(M1_GUARD_DELTA_PATH.read_bytes()).hexdigest(),
+            EXPECTED_M1_GUARD_DELTA_SHA256,
+            "the M1 delta changed; review it, then update the pin",
+        )
 
     def test_verify_clean_base_with_m0_guard_delta_passes_at_m0_head_tree(self) -> None:
         skip_if_shallow_clone_missing_commit(

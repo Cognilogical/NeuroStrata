@@ -1,6 +1,6 @@
-# Ladybug Module Split M1 Plan (DRAFT): move the 14 test modules into direct child files
+# Ladybug Module Split M1 Plan: move the 14 test modules into direct child files
 
-Issue #876, parent #858. Draft for owner review. Nothing here is implemented.
+Issue #876, parent #858. Implemented in PR #930; see "M1 results" below.
 Spec first, evals first, then moves. Subtasks and reviews run on the free models
 (SubQ Savant, Mistral DeepSeek Flash, OpenCode free).
 
@@ -165,7 +165,7 @@ Nine lines mention `ignored`; S1 must compare those separately. A plain `--list`
 
 881 `store::ladybug` tests move in M1 (an earlier count of 889 was a miscount); S1 must show those names unchanged.
 
-Task 0 status: complete. Next is Task 1 (red evals), which needs your go-ahead to start.
+Task 0 status: complete.
 
 ## M1 results (implementation complete, head after B5)
 
@@ -180,13 +180,13 @@ All 14 modules are direct child files; the root went from 89,145 to 32,532 lines
 | S4 shrink | root shrank by exactly the extracted body and attribute lines |
 | S6 production text | production module tree hash identical before and after |
 | S7 location macros | none in the moved files |
-| Builds and tests | non-test `cargo check` clean; 879 of 882 `store::ladybug` tests pass, the same 3 macOS-local WAL/checkpoint failures as on `main`; `raw_distance_contract` 50/50, `recall_exact_identifier` 68/68, `v8_decision_test` 9/9; verifier suites 98 and 40 |
+| Builds and tests | non-test `cargo check` clean; 879 of 882 `store::ladybug` tests pass, the same 3 macOS-local WAL/checkpoint failures as on `main`; `raw_distance_contract` 50/50, `recall_exact_identifier` 68/68, `v8_decision_test` 9/9; verifier suites 99, 48 and 12 |
 
 ### Findings the plan did not predict
 
 1. **rustfmt changes token hashes.** A child file sits one indent level out, so
    rustfmt reflows some moved code (trailing commas, redundant closure braces).
-   58 functions changed hash this way. `scripts/regen-m1-delta.py` writes them to
+   57 functions changed hash this way (the 58th delta entry is the deliberate guard edit in finding 2). `scripts/regen-m1-delta.py` writes them to
    `2026-12-22-ladybug-m1-guard-delta.json` as exact-hash `changes`; it refuses any
    dropped or unapproved added item. The textual move itself is verbatim.
 2. **The spawn-scan guard needed one real change.**
@@ -209,3 +209,24 @@ All 14 modules are direct child files; the root went from 89,145 to 32,532 lines
 - The `concat!(env!(...))` over-approximation and wrapper-macro limit of the
   location-macro guard did not trigger (S7 found none).
 - M5 still has to split `tests.rs` (about 37k lines) and `store_migration.rs` (about 9.6k).
+
+### S5 and S6 evidence added after review
+
+- **S5 clippy.** `cargo clippy --locked --offline --all-targets` exits 0 with no
+  errors. Warnings exist in the binary and its test target (including dead-code and
+  too-many-arguments notes in `src/store/ladybug/tests.rs`, the same code moved
+  verbatim); no base-versus-head warning diff was run locally. CI's diff-based
+  `staged-production` and `staged-quality` gates pass at the head.
+- **S6 mutation proofs** (each applied, the guard run, then reverted):
+  - `raw_distance_contract` fails when the production `nearest_by_raw_distance` or
+    `find_active_exact_content` override is cfg'd out, and still fails when the
+    override is stubbed into the moved `tests.rs` (a `#[cfg(test)]` child cannot
+    satisfy the contract).
+  - `recall_exact_identifier` fails when production exact-match SQL becomes `LIKE`.
+  - `v8_decision_test` fails on a stale "Vocabulary v2" comment in a moved test
+    module and in the root.
+  - Not mutated directly: the WAL-recovery census and the capability ledger (the
+    ledger CI job passes at the head).
+- **Delivery.** One PR (#930) instead of one per batch (D2) and `tests.rs` as one
+  file (D3). Both are recorded here for the owner to confirm.
+- **CI coverage.** The S1-S7 evals are hand-run and not wired into CI (issue #931).

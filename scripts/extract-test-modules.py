@@ -113,10 +113,12 @@ def apply(root: Path, names: list[str]) -> list[tuple[str, int]]:
         while body and not body[-1].strip():
             body.pop()
         child_dir.mkdir(parents=True, exist_ok=True)
-        (child_dir / f"{name}.rs").write_text("\n".join(body) + "\n")
+        (child_dir / f"{name}.rs").write_text(
+            "\n".join(body) + "\n", encoding="utf-8", newline="\n"
+        )
         lines[mod_line - 1 : close_line] = [f"{vis}mod {name};"]
         out_files.append((name, len(body)))
-    (root / ROOT_REL).write_text("\n".join(lines))
+    (root / ROOT_REL).write_text("\n".join(lines), encoding="utf-8", newline="\n")
     return out_files
 
 
@@ -127,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("modules", nargs="+")
     args = parser.parse_args(argv)
     root = Path(args.root)
+    if len(set(args.modules)) != len(args.modules):
+        raise SystemExit(f"module named more than once: {args.modules}")
     if not args.apply:
         _, found = plan(root, args.modules)
         for name in args.modules:
