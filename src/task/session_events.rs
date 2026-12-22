@@ -1465,11 +1465,17 @@ async fn note_session_tasks(
         let saw_claim_event = safe_end_event
             .as_deref()
             .is_some_and(|event_id| claim::saw_end_event(&held, event_id));
-        // An end with an event id this claim has not applied is a new end,
-        // even in the revival's own second (stamps are whole seconds).
-        let new_end_event = safe_end_event.is_some() && !saw_claim_event && !saw_event;
+        // An end whose event id this claim already applied is a replay at any
+        // stamp: a client clock ahead can make a resent end look later than
+        // the revival. One with an id this claim has not applied is a new
+        // end, even in the revival's own second (stamps are whole seconds).
+        // Both are judged from this claim's own ids, not the session's
+        // notes: after a partial write the claim that missed the end must
+        // still take it on the retry.
+        let new_end_event = safe_end_event.is_some() && !saw_claim_event;
         let replayed_end = end
-            && (claim::is_replayed_end(&held, event_at, new_end_event)
+            && (saw_claim_event
+                || claim::is_replayed_end(&held, event_at, new_end_event)
                 || (event_at.is_none()
                     && held.revived_at.is_some()
                     && safe_end_event.is_some()
@@ -5078,6 +5084,94 @@ mod tests {
             let c = claim_of(&f.store, "t-1").await;
             assert_eq!(c.ended.is_some(), ends, "{id}: {reply}");
         }
+    }
+
+    /// An end whose event id the claim already applied is a replay at any
+    /// stamp. A client clock ahead: the first send's stamp was in the future,
+    /// so it applied untimed; resent once the stamp is trusted, it is later
+    /// than the revival but must not end the revived claim.
+    #[tokio::test]
+    async fn an_applied_event_id_spares_a_revived_claim_whatever_its_stamp() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let mut first = event("end", "ses-a", &f.root());
+        first["occurred_at"] = json!(utc(NOW + 100));
+        first["event_id"] = json!("evt-1");
+        send(&f, "admin", first.clone(), NOW + 5).await;
+        assert_eq!(
+            claim_of(&f.store, "t-1").await.ended.unwrap().at,
+            utc(NOW + 5),
+            "a future stamp applies at receipt"
+        );
+        let root = f.root();
+        assert!(
+            crate::task::resolve::renew_seen_at(
+                &f.store,
+                NS,
+                "t-1",
+                "ses-a",
+                NOW + 30,
+                Some(root.as_str()),
+                crate::task::claim::ReviveCall::Write,
+            )
+            .await,
+            "the holder's call revives"
+        );
+        let again = send(&f, "admin", first, NOW + 120).await;
+        assert!(claim_of(&f.store, "t-1").await.ended.is_none(), "{again}");
+    }
+
+    /// "New end" is judged per claim. After a partial write (the handoff
+    /// target saved with the event id in its note, the second claim's write
+    /// failed), the retry in the second claim's revival second still ends
+    /// it: that claim never applied the id.
+    #[tokio::test]
+    async fn a_retry_after_a_partial_write_ends_the_claim_that_missed_it() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
+        agent_note(&f, "t-1", "ses-a", NOW + 20).await;
+        {
+            let (mut task, vector) = load_task(&f.store, NS, "t-2").await.unwrap();
+            let mut c = claim::read_claim(&task_value(&task)).unwrap();
+            c.revived_at = Some(utc(NOW + 30));
+            c.seen_at = Some(utc(NOW + 30));
+            claim::write_claim(task_obj_mut(&mut task.payload), &c, None);
+            f.store
+                .upsert(NS, "t-2", vector, task.payload)
+                .await
+                .unwrap();
+        }
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+        });
+        let store: Arc<dyn VectorStore> = flaky.clone();
+        let mut body = event("end", "ses-a", &f.root());
+        body["occurred_at"] = json!(utc(NOW + 30));
+        body["event_id"] = json!("evt-1");
+        let end = SessionEvent::from_json(&body);
+        let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 30).await;
+        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(
+            claim_of(&f.store, "t-1").await.ended.is_some(),
+            "t-1 landed"
+        );
+        assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 1);
+        assert!(
+            claim_of(&f.store, "t-2").await.ended.is_none(),
+            "t-2 did not"
+        );
+
+        *flaky.fail_write_id.lock().unwrap() = None;
+        let reply = handle_session_event_at(end, store, "admin", NOW + 31).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert!(
+            claim_of(&f.store, "t-2").await.ended.is_some(),
+            "the retry ends the claim that missed the end: {reply}"
+        );
     }
 
     /// A revived claim that got no handoff is still spared a repeated timed
