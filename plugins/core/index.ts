@@ -12309,6 +12309,22 @@ export async function handleHookEvent(
   )
     await resolveSessionParent(eventSessionId, effectiveProjectRoot(config))
 
+  if (hookEventName === 'SubagentStart') {
+    const resolved = await resolveSubagentPromptInjection(
+      config.namespace,
+      activeTaskId
+    )
+    const agentContext = resolved.ok
+      ? resolved.injection
+      : `NeuroStrata: task context unavailable for subagent (${resolved.reason ?? 'unknown reason'}). Refresh task context before relying on this subagent.`
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'SubagentStart',
+        additionalContext: agentContext
+      }
+    }
+  }
+
   if (hookEventName === 'PreToolUse') {
     // The agent's own NeuroStrata call goes straight to the daemon, so a
     // pending lifecycle report (a handover first of all) is sent before it.

@@ -712,7 +712,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_create",
-                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole).",
+                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). Set include_context:false to file a task for later without auto-retrieved memory context (saves tokens); default true preserves existing behavior.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -734,6 +734,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
                                 "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
+                                "include_context": { "type": "boolean", "description": "Defaults to true. Set false to omit auto_retrieved_context and subagent_prompt_injection when filing a task for later (saves tokens). Existing callers omit this and get full context." },
                             },
                             "required": ["namespace", "title"]
                         }
@@ -8321,8 +8322,17 @@ async fn get_snapshot_reading_with_delivery(
     };
     // Computed off the pre-truncation list too: global and pinned Golden Rules
     // must surface regardless of whether they made the top-5 by access_count.
-    let golden_rules =
-        crate::task::collect_golden_rules(&store, namespace, Some(&all_memories)).await;
+    let golden_principal = arguments
+        .get("principal")
+        .and_then(|v| v.as_str())
+        .unwrap_or("admin");
+    let golden_rules = crate::task::collect_golden_rules_for_principal(
+        &store,
+        namespace,
+        Some(&all_memories),
+        golden_principal,
+    )
+    .await;
     let golden_section = crate::task::format_golden_rules_section(&golden_rules);
     // A session is shown where its own work stopped: the latest handoff of
     // the tasks it holds (one it inherited on `/clear` included) and of the
@@ -38048,6 +38058,96 @@ mod context_plan_tests {
             .as_str()
             .expect("content");
         assert!(content.starts_with("[DEPRECATED"), "{banner}");
+    }
+
+    /// A Golden Rule not visible to the caller must not be delivered (#836).
+    #[tokio::test]
+    async fn task_create_hides_golden_rule_not_visible_to_principal() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let (vector, mut row) = store.get("ns", "rule:a").await.expect("get").expect("row");
+        row.metadata["pinned"] = json!(true);
+        store
+            .upsert("ns", "rule:a", vector, row)
+            .await
+            .expect("pin visible");
+        let restricted = MemoryPayload {
+            content: "RULE: secret rule".to_string(),
+            user_id: "alice".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "src/secret.rs".to_string(),
+            location_lines: "1-1".to_string(),
+            metadata: json!({"pinned": true, "visible_to": ["alice"]}),
+        };
+        store
+            .upsert("ns", "rule:secret", vec![0.1f32; 4], restricted)
+            .await
+            .expect("pin restricted");
+
+        let created = crate::task::task_create_with_delivery(
+            json!({"namespace": "ns", "title": "check visibility", "principal": "bob"}),
+            Arc::new(LocalStubEmbedder),
+            store.clone(),
+            &ledger,
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create json");
+        let rules = created["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .expect("rules");
+        let ids: Vec<&str> = rules.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(ids.contains(&"rule:a"), "visible rule missing: {ids:?}");
+        assert!(
+            !ids.contains(&"rule:secret"),
+            "restricted rule leaked to bob: {ids:?}"
+        );
+
+        let created_admin = crate::task::task_create_with_delivery(
+            json!({"namespace": "ns", "title": "check visibility admin", "principal": "admin"}),
+            Arc::new(LocalStubEmbedder),
+            store.clone(),
+            &ledger,
+        )
+        .await;
+        let created_admin: Value = serde_json::from_str(&created_admin).expect("create json");
+        let rules_admin = created_admin["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .expect("rules");
+        let ids_admin: Vec<&str> = rules_admin
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert!(
+            ids_admin.contains(&"rule:a"),
+            "visible rule missing for admin: {ids_admin:?}"
+        );
+        assert!(
+            ids_admin.contains(&"rule:secret"),
+            "restricted rule should be visible to admin: {ids_admin:?}"
+        );
+    }
+
+    /// task_create can omit auto-retrieved context when filing for later (#743).
+    #[tokio::test]
+    async fn task_create_omits_context_when_include_context_false() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let created = crate::task::task_create_with_delivery(
+            json!({"namespace": "ns", "title": "later task", "include_context": false}),
+            Arc::new(LocalStubEmbedder),
+            store.clone(),
+            &ledger,
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create json");
+        assert!(
+            created.get("auto_retrieved_context").is_none(),
+            "context should be omitted: {created}"
+        );
+        assert!(
+            created.get("subagent_prompt_injection").is_none(),
+            "injection should be omitted: {created}"
+        );
+        assert_eq!(created["task"]["title"], "later task");
     }
 
     /// A Golden Rule a task_create sent whole is not sent again when the

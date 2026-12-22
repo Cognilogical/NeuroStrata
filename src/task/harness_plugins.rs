@@ -151,7 +151,8 @@ const NO_DECISION_EVENTS = {
   sessionstart: "SessionStart",
   sessionend: "SessionEnd",
   precompact: "PreCompact",
-  posttooluse: "PostToolUse"
+  posttooluse: "PostToolUse",
+  subagentstart: "SubagentStart"
 };
 // The working-set bundle marks itself with this constant; a stand-in bundle
 // without it keeps the #425 route through the plugin's own handlers.
@@ -251,7 +252,7 @@ async function main() {
     await writeStdout(JSON.stringify(out));
     return;
   }
-  if (["PreToolUse", "Stop", "SubagentStop"].includes(name)) {
+  if (["PreToolUse", "Stop", "SubagentStop", "SubagentStart"].includes(name)) {
     if (typeof handler === "function") {
       const reply = await handler(event);
       // SubagentStop is shaped like Stop: no wake-up context fields.
@@ -798,7 +799,13 @@ fn ensure_claude_hook(
 
 /// The order Claude hook events are read in for an older install's
 /// namespace; other events follow in the settings' order.
-const CLAUDE_HOOK_EVENT_ORDER: [&str; 4] = ["SessionStart", "PreToolUse", "PostToolUse", "Stop"];
+const CLAUDE_HOOK_EVENT_ORDER: [&str; 5] = [
+    "SessionStart",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+    "SubagentStart",
+];
 
 /// Calls `f` on every hook of `hooks` (a Claude settings `hooks` object),
 /// event by event in [`CLAUDE_HOOK_EVENT_ORDER`].
@@ -3283,6 +3290,17 @@ fn wire_harness_config(
                                 ensure_claude_hook(
                                     h_obj,
                                     "Stop",
+                                    None,
+                                    |_| true,
+                                    &cmd,
+                                    &runs,
+                                    None,
+                                );
+                                // SubagentStart injects the active task's Golden Rules
+                                // and subagent context into Claude Code subagents.
+                                ensure_claude_hook(
+                                    h_obj,
+                                    "SubagentStart",
                                     None,
                                     |_| true,
                                     &cmd,

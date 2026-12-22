@@ -2183,6 +2183,17 @@ pub async fn collect_golden_rules(
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
 ) -> Vec<SearchResult> {
+    collect_golden_rules_for_principal(store, namespace, local_memories, "admin").await
+}
+
+/// Like [`collect_golden_rules`] but filters rules by read visibility for
+/// `principal` (rebac `visible_to`). Use this for caller-facing delivery.
+pub async fn collect_golden_rules_for_principal(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+    principal: &str,
+) -> Vec<SearchResult> {
     let global_rows: Vec<SearchResult> = match local_memories {
         Some(slice) if namespace == "global" => slice.to_vec(),
         _ => store.list("global", None, None).await.unwrap_or_default(),
@@ -2193,7 +2204,7 @@ pub async fn collect_golden_rules(
         // Only pinned rows qualify here, so ask the store for those.
         None => store.list_pinned(namespace).await.unwrap_or_default(),
     };
-    golden_rules_among(global_rows, proj_rows)
+    golden_rules_among(global_rows, proj_rows, principal)
 }
 
 /// Numeric-aware id tie-break (e.g. `rule-2` < `rule-10`).
@@ -2246,11 +2257,10 @@ fn natural_cmp_id(a: &str, b: &str) -> std::cmp::Ordering {
     ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
-/// [`collect_golden_rules`] for a caller that must not take a failed read for
-/// "no rules": the first failed read's error.
-async fn try_collect_golden_rules(
+async fn try_collect_golden_rules_for_principal(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
+    principal: &str,
 ) -> anyhow::Result<Vec<SearchResult>> {
     let global_rows = store.list("global", None, None).await?;
     let proj_rows = if namespace == "global" {
@@ -2258,7 +2268,7 @@ async fn try_collect_golden_rules(
     } else {
         store.list_pinned(namespace).await?
     };
-    Ok(golden_rules_among(global_rows, proj_rows))
+    Ok(golden_rules_among(global_rows, proj_rows, principal))
 }
 
 /// The Golden Rules among the global rows and a project namespace's rows,
@@ -2266,12 +2276,16 @@ async fn try_collect_golden_rules(
 fn golden_rules_among(
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
+    principal: &str,
 ) -> Vec<SearchResult> {
     let mut out: Vec<SearchResult> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     for r in global_rows {
         if !is_active_golden_candidate(&r) {
+            continue;
+        }
+        if !crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata) {
             continue;
         }
         let qualifies = is_pinned_memory(&r.payload.metadata)
@@ -2285,6 +2299,9 @@ fn golden_rules_among(
 
     for r in proj_rows {
         if !is_active_golden_candidate(&r) {
+            continue;
+        }
+        if !crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata) {
             continue;
         }
         if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
@@ -5801,6 +5818,7 @@ async fn refresh_handoff_after_note(
     namespace: &str,
     task: &Task,
     roots: &[std::path::PathBuf],
+    principal: &str,
 ) {
     let registry_root = match registry_project_root(store, namespace).await {
         Ok(r) => r,
@@ -5831,7 +5849,7 @@ async fn refresh_handoff_after_note(
     // The file's rules are replaced with these, so a failed read must not
     // pass for an empty list. The note is saved on the task either way, and
     // the next claim or snapshot here writes it to the file.
-    let golden = match try_collect_golden_rules(store, namespace).await {
+    let golden = match try_collect_golden_rules_for_principal(store, namespace, principal).await {
         Ok(golden) => golden,
         Err(err) => {
             tracing::warn!(
@@ -6403,7 +6421,31 @@ pub async fn build_task_graph_context_with_delivery(
         &crate::context::delivered::SessionScope,
     )>,
 ) -> (Value, String) {
-    let golden_rules = collect_golden_rules(store, namespace, None).await;
+    build_task_graph_context_with_delivery_for_principal(
+        store,
+        namespace,
+        task_id,
+        vector,
+        payload,
+        delivered_scope,
+        "admin",
+    )
+    .await
+}
+
+pub async fn build_task_graph_context_with_delivery_for_principal(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    vector: &[f32],
+    payload: &MemoryPayload,
+    delivered_scope: Option<(
+        &crate::context::delivered::DeliveredLedger,
+        &crate::context::delivered::SessionScope,
+    )>,
+    principal: &str,
+) -> (Value, String) {
+    let golden_rules = collect_golden_rules_for_principal(store, namespace, None, principal).await;
     build_task_graph_context_with_rules(
         store,
         namespace,
@@ -6627,10 +6669,37 @@ async fn build_task_graph_context_with_rules(
         .take(MAX_STRUCTURAL_ANCHORS)
         .cloned()
         .collect();
+    // Deduplicate within a single reply: a memory appears once across the
+    // categorized lists and the general items list (issue #743 token burn).
+    let mut categorized_ids: HashSet<String> = HashSet::new();
+    for row in normative_memories.iter().chain(structural_anchors.iter()) {
+        if let Some(id) = row.get("id").and_then(Value::as_str) {
+            categorized_ids.insert(id.to_string());
+        }
+    }
+    hits_json.retain(|row| {
+        row.get("id")
+            .and_then(Value::as_str)
+            .map(|id| !categorized_ids.contains(id))
+            .unwrap_or(true)
+    });
 
     // Synthesise up to MAX_CONCEPTUAL_BRIDGES cross-domain 2-hop bridges from the
     // retrieved seed memories to normative targets in a disjoint domain.
-    let conceptual_bridges = synthesize_conceptual_bridges(store, namespace, &hits_json).await;
+    let mut excluded_ids: HashSet<String> = HashSet::new();
+    for row in golden_json
+        .iter()
+        .chain(held_golden_json.iter())
+        .chain(hits_json.iter())
+        .chain(normative_memories.iter())
+        .chain(structural_anchors.iter())
+    {
+        if let Some(id) = row.get("id").and_then(Value::as_str) {
+            excluded_ids.insert(id.to_string());
+        }
+    }
+    let conceptual_bridges =
+        synthesize_conceptual_bridges(store, namespace, &hits_json, &excluded_ids).await;
 
     // Context-budgeted (<= 1200 chars) unrestricted Project Thesis & matched SKOS concepts (`neurostrata-f0bn`).
     let (project_thesis, domain_concepts, mut taxonomy_prompt) =
@@ -7101,18 +7170,27 @@ fn leave_out_delivered(
 ) -> Vec<String> {
     use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
     let field = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
-    // The other two memory lists repeat rows of `items`.
+    // Plan over every memory list (golden_rules, items, normative_memories,
+    // structural_anchors). Some rows may appear in only one list after #743
+    // dedupe, so planning must not ignore categorized-only rows.
     // Hold on the mode-independent fingerprint: an unchanged row stays held
     // across a short/full switch, while a content or metadata change misses.
-    let items: Vec<DeliveryItem> = ["golden_rules", "items"]
+    let mut seen: HashSet<String> = HashSet::new();
+    let items: Vec<DeliveryItem> = CONTEXT_MEMORY_LISTS
         .iter()
         .filter_map(|list| context[*list].as_array())
         .flatten()
-        .map(|row| DeliveryItem {
-            id: field(row, "id"),
-            // Mode-independent identity: unchanged rows stay held across a
-            // short/full switch, while content or metadata changes miss.
-            content: metadata_fingerprint(row),
+        .filter_map(|row| {
+            let id = field(row, "id");
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            Some(DeliveryItem {
+                id,
+                // Mode-independent identity: unchanged rows stay held across a
+                // short/full switch, while content or metadata changes miss.
+                content: metadata_fingerprint(row),
+            })
         })
         .collect();
     let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
@@ -7249,6 +7327,7 @@ async fn synthesize_conceptual_bridges(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     items: &[Value],
+    excluded_ids: &HashSet<String>,
 ) -> Value {
     let mut bridges: Vec<Value> = Vec::new();
     let mut seen_targets: HashSet<String> = HashSet::new();
@@ -7317,7 +7396,7 @@ async fn synthesize_conceptual_bridges(
                     } else {
                         continue;
                     };
-                if seen_targets.contains(target_id) {
+                if seen_targets.contains(target_id) || excluded_ids.contains(target_id) {
                     continue;
                 }
                 let target_node = match result.nodes.iter().find(|n| n.id == target_id) {
@@ -8113,6 +8192,11 @@ pub async fn task_create_with_delivery(
     store: Arc<dyn VectorStore>,
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
+    let include_context = args
+        .get("include_context")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let principal = arg_str(&args, "principal").unwrap_or("admin");
     let namespace = match required_str(&args, "namespace") {
         Ok(n) => n,
         Err(e) => return e,
@@ -8262,16 +8346,26 @@ pub async fn task_create_with_delivery(
     .await
     {
         Ok((id, mut payload)) => {
+            if !include_context {
+                return encode_task_reply(json!({
+                    "id": id,
+                    "namespace": namespace,
+                    "task": task_summary(&id, &payload, false),
+                    "redactions": redactions_json(&redactions),
+                }));
+            }
             let vector = emb.embed(&payload.content).await.unwrap_or_default();
-            let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery(
-                &store,
-                &namespace,
-                &id,
-                &vector,
-                &payload,
-                reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
-            )
-            .await;
+            let (mut hits_json, subagent_prompt) =
+                build_task_graph_context_with_delivery_for_principal(
+                    &store,
+                    &namespace,
+                    &id,
+                    &vector,
+                    &payload,
+                    reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
+                    principal,
+                )
+                .await;
             // Re-read the freshest row under the task claim lock so a
             // concurrent create/update cannot be overwritten mid-context-build.
             let claim_mutex = claim_lock(&id);
@@ -9665,7 +9759,13 @@ pub async fn task_claim_with_delivery(
                 )
                 .is_none()
                 {
-                    let golden = collect_golden_rules(&store, &namespace, None).await;
+                    let golden = collect_golden_rules_for_principal(
+                        &store,
+                        &namespace,
+                        None,
+                        arg_str(&args, "principal").unwrap_or("admin"),
+                    )
+                    .await;
                     refresh_active_session_file(
                         &store,
                         &root,
@@ -9723,13 +9823,14 @@ pub async fn task_claim_with_delivery(
     // BEFORE the single save, while _claim_guard is still held, so a
     // concurrent claim cannot observe a row without the injection.
 
-    let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery(
+    let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery_for_principal(
         &store,
         &namespace,
         &id,
         &vector,
         &task.payload,
         reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
+        arg_str(&args, "principal").unwrap_or("admin"),
     )
     .await;
     {
@@ -9790,7 +9891,13 @@ pub async fn task_claim_with_delivery(
                 "refusing to write the session file into a root that does not belong to this namespace"
             );
         } else {
-            let golden = collect_golden_rules(&store, &namespace, None).await;
+            let golden = collect_golden_rules_for_principal(
+                &store,
+                &namespace,
+                None,
+                arg_str(&args, "principal").unwrap_or("admin"),
+            )
+            .await;
             refresh_active_session_file(
                 &store,
                 &root,
@@ -10683,7 +10790,13 @@ pub async fn handle_task_update(
                     "refusing to write the session file without positive proof that the root belongs to this namespace"
                 );
             } else {
-                let golden = collect_golden_rules(&store, &namespace, None).await;
+                let golden = collect_golden_rules_for_principal(
+                    &store,
+                    &namespace,
+                    None,
+                    arg_str(&args, "principal").unwrap_or("admin"),
+                )
+                .await;
                 refresh_active_session_file(
                     &store,
                     &root,
@@ -10696,7 +10809,14 @@ pub async fn handle_task_update(
             }
         }
     } else if note.is_some() && task.status() == Status::InProgress {
-        refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
+        refresh_handoff_after_note(
+            &store,
+            &namespace,
+            &task,
+            &session_roots,
+            arg_str(&args, "principal").unwrap_or("admin"),
+        )
+        .await;
     }
     drop(_claim_guard);
     let event_id = arg_str(&args, "event_id")
@@ -11372,7 +11492,13 @@ async fn task_list_with_warnings(
             .iter()
             .any(|m| gate::task_status(m) == Status::InProgress);
     let golden_rules = if needs_rules {
-        collect_golden_rules(&store, &namespace, None).await
+        collect_golden_rules_for_principal(
+            &store,
+            &namespace,
+            None,
+            arg_str(&args, "principal").unwrap_or("admin"),
+        )
+        .await
     } else {
         Vec::new()
     };
@@ -43488,6 +43614,7 @@ exit 0
                     evidence: None,
                 }],
                 Vec::new(),
+                "admin",
             );
             assert_eq!(
                 eligible

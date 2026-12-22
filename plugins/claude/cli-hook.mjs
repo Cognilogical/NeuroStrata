@@ -21,7 +21,8 @@ const NO_DECISION_EVENTS = {
   sessionstart: 'SessionStart',
   sessionend: 'SessionEnd',
   precompact: 'PreCompact',
-  posttooluse: 'PostToolUse'
+  posttooluse: 'PostToolUse',
+  subagentstart: 'SubagentStart'
 }
 // The working-set bundle marks itself with this constant; a stand-in bundle
 // without it still gets the #425 route through the plugin's own handlers.
@@ -387,6 +388,8 @@ async function main() {
   } else if (name === 'SubagentStop') {
     // Same reply-shape contract as Stop (F0518): never leak hook context.
     out = stopReply(await handler(event))
+  } else if (name === 'SubagentStart') {
+    out = await handler(event)
   } else {
     out = noOpReply(name)
   }
