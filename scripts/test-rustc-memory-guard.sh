@@ -545,9 +545,105 @@ fcntl.flock = flock" "$tmpdir/fake-rustc" 2>&1) || rc=$?
     return 0
 }
 
+# Succeeds when no live process, compiler or not, still holds the slot.
+slot_is_free() {
+    python3 -c 'import fcntl, sys
+try:
+    fcntl.flock(open(sys.argv[1], "a"), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(1)' "$1"
+}
+
+# Test 14: a cancellation landing during startup must stop the build and leave
+# no compiler behind on the slot. The three windows are: right after the fork,
+# before the child has its own process group, and while still waiting for a slot.
+test_fallback_cancellation_during_startup() {
+    local tmpdir out rc name signum window patch
+    command -v python3 >/dev/null 2>&1 || { echo "SKIP: python3 unavailable on this host"; return 0; }
+    tmpdir=$(mktemp -d -p /var/tmp)
+    printf '#!/bin/sh\n/bin/sleep 3\necho compiler-finished\n' > "$tmpdir/fake-rustc"
+    chmod +x "$tmpdir/fake-rustc"
+    for window in after-fork before-group waiting; do
+        case "$window" in
+            after-fork) patch='
+real_fork = os.fork
+def fork():
+    pid = real_fork()
+    if pid:
+        os.kill(os.getpid(), SIG)
+    return pid
+os.fork = fork' ;;
+            before-group) patch='
+real_setpgid, real_waitpid = os.setpgid, os.waitpid
+def setpgid(pid, group):
+    time.sleep(0.5)
+    real_setpgid(pid, group)
+def waitpid(pid, options):
+    os.kill(os.getpid(), SIG)
+    return real_waitpid(pid, options)
+os.setpgid, os.waitpid = setpgid, waitpid' ;;
+            waiting) patch='
+def flock(_fd, _op):
+    raise BlockingIOError(errno.EWOULDBLOCK, "busy")
+fcntl.flock = flock
+time.sleep = lambda _seconds: os.kill(os.getpid(), SIG)' ;;
+        esac
+        for name in TERM INT HUP; do
+            signum=$(kill -l "$name")
+            rc=0
+            # A file, not $(...): an orphan holding the pipe would block here
+            # until it exited and hide itself.
+            run_fallback "$tmpdir" "SIG = signal.SIG$name$patch" "$tmpdir/fake-rustc" >"$tmpdir/out" 2>&1 || rc=$?
+            out=$(cat "$tmpdir/out")
+            slot_is_free "$tmpdir/locks/slot-1" || { echo "$window/$name: orphaned compiler still holds the slot (exit $rc)"; rm -rf "$tmpdir"; return 1; }
+            [ "$rc" -eq $((128 + signum)) ] || { echo "$window/$name: expected exit $((128 + signum)), got $rc: $out"; rm -rf "$tmpdir"; return 1; }
+            [[ "$out" != *"compiler-finished"* ]] || { echo "$window/$name: signal was dropped and the build ran on"; rm -rf "$tmpdir"; return 1; }
+            [[ "$out" != *"Traceback"* ]] || { echo "$window/$name: traceback: $out"; rm -rf "$tmpdir"; return 1; }
+        done
+    done
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Test 15: the compiler starts with the signal dispositions it would have had
+# without the helper. CPython ignores SIGPIPE and SIGXFSZ, and an ignored signal
+# survives exec; a caller's own ignored SIGHUP (nohup) must survive too.
+test_fallback_compiler_signal_dispositions() {
+    local tmpdir out rc
+    command -v python3 >/dev/null 2>&1 || { echo "SKIP: python3 unavailable on this host"; return 0; }
+    tmpdir=$(mktemp -d -p /var/tmp)
+    cat > "$tmpdir/fake-rustc" <<'EOF'
+#!/usr/bin/env bash
+PATH=/usr/bin:/bin
+set -o pipefail
+yes 2>/dev/null | head -1 >/dev/null
+echo "pipe=$?"
+(ulimit -c 0; ulimit -f 1; exec head -c 100000 /dev/zero >"$0.big") 2>/dev/null
+echo "xfsz=$?"
+kill -HUP $$
+echo "survived-hup"
+EOF
+    chmod +x "$tmpdir/fake-rustc"
+    rc=0
+    out=$(run_fallback "$tmpdir" "
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+real_waitpid = os.waitpid
+def waitpid(pid, options):
+    os.kill(os.getpid(), signal.SIGHUP)
+    return real_waitpid(pid, options)
+os.waitpid = waitpid" "$tmpdir/fake-rustc" 2>&1) || rc=$?
+    rm -rf "$tmpdir"
+    [[ "$out" == *"pipe=141"* ]] || { echo "compiler does not get the default SIGPIPE: $out"; return 1; }
+    [[ "$out" == *"xfsz=$((128 + $(kill -l XFSZ)))"* ]] || { echo "compiler does not get the default SIGXFSZ: $out"; return 1; }
+    [[ "$rc" -eq 0 && "$out" == *"survived-hup"* ]] || { echo "an ignored SIGHUP did not stay ignored (exit $rc): $out"; return 1; }
+    return 0
+}
+
 run_test "No flock and no python3 fails closed" test_missing_flock_and_python_fails_closed
 run_test "No flock uses the python3 fallback" test_missing_flock_uses_python_fallback
 run_test "Fallback lock error fails closed" test_fallback_lock_error_fails_closed
+run_test "Fallback cancellation during startup" test_fallback_cancellation_during_startup
+run_test "Fallback compiler signal dispositions" test_fallback_compiler_signal_dispositions
 run_test "Unusable lock dir fails closed" test_unusable_lock_dir_fails_closed
 run_test "Cargo config sets two jobs and semaphore wrapper" test_cargo_config_sets_two_jobs_and_wrapper
 run_test "Windows override in workflows and build.ps1" test_windows_override_in_workflows_and_buildps1

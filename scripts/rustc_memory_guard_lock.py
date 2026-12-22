@@ -26,6 +26,7 @@ import sys
 import time
 
 POLL_SECONDS = 0.1
+CANCEL_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
 def die(message: str, code: int = 1) -> "None":
@@ -72,7 +73,46 @@ def acquire(slots: int, directory: str) -> int:
         time.sleep(POLL_SECONDS)
 
 
+def exec_compiler(argv: list, handled: list, mask: set) -> "None":
+    """Become the compiler; runs in the forked child with cancellation blocked."""
+    try:
+        os.setpgid(0, 0)
+    except OSError:
+        pass
+    # CPython ignores SIGPIPE and SIGXFSZ, and ignored signals survive exec.
+    # Dispositions go back before the mask: a signal already pending must meet
+    # the default action, not this helper's handler.
+    for sig in handled + [signal.SIGPIPE, signal.SIGXFSZ]:
+        signal.signal(sig, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    os.execvp(argv[0], argv)
+    die("cannot exec %s" % argv[0])  # only reached when exec fails
+
+
 def main(argv: list) -> int:
+    child = None
+    # A signal the caller ignores (nohup) stays ignored here and in the compiler.
+    handled = [s for s in CANCEL_SIGNALS if signal.getsignal(s) != signal.SIG_IGN]
+
+    def cancel(signum, _frame):
+        if child is None:
+            os._exit(128 + signum)
+        # Forward before restoring the defaults, or a second signal could end
+        # this process with the compiler never told.
+        try:
+            os.killpg(child, signum)
+        except OSError:
+            # The child has not made its group yet, so it has no descendants.
+            try:
+                os.kill(child, signum)
+            except OSError:
+                pass
+        for sig in handled:
+            signal.signal(sig, signal.SIG_DFL)
+
+    for sig in handled:
+        signal.signal(sig, cancel)
+
     if not argv:
         die("no compiler command provided")
     slots = slot_count()
@@ -87,27 +127,13 @@ def main(argv: list) -> int:
 
     held = acquire(slots, directory)
 
-    child = os.fork()
-    if child == 0:
-        try:
-            os.setpgid(0, 0)
-        except OSError:
-            pass
-        os.execvp(argv[0], argv)
-        die("cannot exec %s" % argv[0])  # only reached when exec fails
-
-    # Forward a terminating signal to the compiler's whole group, matching the
-    # shell wrapper, then stop forwarding so the default action applies next.
-    def forward(signum, _frame):
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, signal.SIG_DFL)
-        try:
-            os.killpg(child, signum)
-        except OSError:
-            pass
-
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, forward)
+    # Blocked across the fork so a signal is only handled once the child is known.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS)
+    pid = os.fork()
+    if pid == 0:
+        exec_compiler(argv, handled, mask)
+    child = pid
+    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
     while True:
         try:
@@ -115,6 +141,8 @@ def main(argv: list) -> int:
         except InterruptedError:
             continue
         break
+    # The pid is free for reuse from here on; never signal it again.
+    signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS)
 
     os.close(held)
     if os.WIFSIGNALED(status):
