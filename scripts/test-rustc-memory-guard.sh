@@ -654,12 +654,35 @@ test_fallback_empty_lock_dir_uses_default() {
     return 0
 }
 
+# Test 17: a compiler that cannot be started is reported with the exit code the
+# flock path returns through setsid: 127 when missing, 126 for anything else.
+test_fallback_exec_failure_diagnostic() {
+    local tmpdir out rc target expected
+    command -v python3 >/dev/null 2>&1 || { echo "SKIP: python3 unavailable on this host"; return 0; }
+    tmpdir=$(mktemp -d -p /var/tmp)
+    echo "not a program" > "$tmpdir/plain"
+    chmod 644 "$tmpdir/plain"
+    for target in "$tmpdir/missing:127" "$tmpdir/plain:126" "$tmpdir/plain/child:126"; do
+        expected="${target##*:}"
+        target="${target%:*}"
+        rc=0
+        out=$(run_fallback "$tmpdir" "" "$target" 2>&1) || rc=$?
+        [[ "$out" != *"Traceback"* ]] || { echo "$target: traceback (exit $rc): $out"; rm -rf "$tmpdir"; return 1; }
+        [[ "$out" == *"ERROR: cannot exec $target: "* ]] || { echo "$target: no diagnostic: $out"; rm -rf "$tmpdir"; return 1; }
+        [ "$rc" -eq "$expected" ] || { echo "$target: expected exit $expected, got $rc"; rm -rf "$tmpdir"; return 1; }
+        slot_is_free "$tmpdir/locks/slot-1" || { echo "$target: slot still held"; rm -rf "$tmpdir"; return 1; }
+    done
+    rm -rf "$tmpdir"
+    return 0
+}
+
 run_test "No flock and no python3 fails closed" test_missing_flock_and_python_fails_closed
 run_test "No flock uses the python3 fallback" test_missing_flock_uses_python_fallback
 run_test "Fallback lock error fails closed" test_fallback_lock_error_fails_closed
 run_test "Fallback cancellation during startup" test_fallback_cancellation_during_startup
 run_test "Fallback compiler signal dispositions" test_fallback_compiler_signal_dispositions
 run_test "Fallback empty lock dir uses the default" test_fallback_empty_lock_dir_uses_default
+run_test "Fallback exec failure diagnostic" test_fallback_exec_failure_diagnostic
 run_test "Unusable lock dir fails closed" test_unusable_lock_dir_fails_closed
 run_test "Cargo config sets two jobs and semaphore wrapper" test_cargo_config_sets_two_jobs_and_wrapper
 run_test "Windows override in workflows and build.ps1" test_windows_override_in_workflows_and_buildps1

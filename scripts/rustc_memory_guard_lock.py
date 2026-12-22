@@ -87,8 +87,12 @@ def exec_compiler(argv: list, handled: list, mask: set) -> "None":
     for sig in handled + [signal.SIGPIPE, signal.SIGXFSZ]:
         signal.signal(sig, signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-    os.execvp(argv[0], argv)
-    die("cannot exec %s" % argv[0])  # only reached when exec fails
+    try:
+        os.execvp(argv[0], argv)
+    except OSError as exc:
+        # The codes setsid gives on the flock path.
+        missing = isinstance(exc, FileNotFoundError)
+        die("cannot exec %s: %s" % (argv[0], exc.strerror), 127 if missing else 126)
 
 
 def main(argv: list) -> int:
