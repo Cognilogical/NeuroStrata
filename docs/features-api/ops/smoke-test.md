@@ -80,7 +80,7 @@ model between runs. Do not let two runs share one volume at the same time.
 
 ```sh
 mkdir -p smoke/logs
-podman run --rm --init --memory 3g --cpus 2 \
+podman run --rm --init --memory 2g --cpus 2 \
   -v "$PWD/scripts:/scripts:ro" -v "$PWD/smoke:/smoke:ro" \
   -v "$PWD/smoke/logs:/logs" \
   -v neurostrata-smoke-models:/models \
@@ -112,8 +112,8 @@ model received.
 
 With the model already in the volume, a full run took about two minutes on a
 two-core container. The first run with a new volume adds about a minute for
-the model download. The daemon peaked at about 1.1 GB, and the container
-reached a 2 GB limit with the system's file cache included, so give it 3 GB.
+the model download. The daemon peaked at about 1.1 GB. Every run so far passed in a container
+limited to 2 GB, which it reaches only with the system's file cache included.
 The three agent programs are installed from npm on each run.
 
 ## Known results
@@ -127,6 +127,9 @@ script:
 - `opencode next`: an OpenCode session does not show the last handoff note.
 - `opencode after-compact`: after OpenCode compacts, the next request does not
   carry the handoff note. Claude Code and Codex do.
+- `claude file-memory` and `codex file-memory`: the plugin sends a known epoch
+  of 0 from a process that has seen none, and Claude Code and Codex start a new
+  process for every hook, so the fact is sent again on every touch.
 
 v1.19.1 writes `storage_hygiene.buffer_pool_mb` into every new config, and
 newer programs refuse that megabyte key by design. Before `upgrade` starts the
@@ -140,6 +143,9 @@ handoff notes either, so `compact`, `after-compact`, `end` and `next` fail.
 
 ## Limits
 
+- The `claim` check reads the refusal's `[code: ...]`. Programs older than
+  those codes are judged by the refusal's wording plus an unchanged live
+  holder.
 - Codex reads files through its shell, which brings no memory tied to a file.
   The test checks an edit there instead.
 - Codex runs with `gpt-5.5`, the newest model this Codex version knows that

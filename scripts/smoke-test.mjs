@@ -124,7 +124,7 @@ function readArguments() {
     refuse(`--logs: no such folder: ${logsTo}`)
   if (logsTo)
     try {
-      fs.accessSync(logsTo, fs.constants.W_OK)
+      fs.accessSync(logsTo, fs.constants.W_OK | fs.constants.X_OK)
     } catch {
       refuse(`--logs: cannot write to ${logsTo}`)
     }
@@ -727,6 +727,24 @@ class Model {
   get work() {
     return this.requests.filter((r) => r.kind === 'work')
   }
+  /** Positions, in work request `at`, of the messages after the answer to
+   *  the call made in request `index` that carry `word` outside the model's
+   *  own calls: a fresh copy delivered with or after that answer. */
+  after(at, index, word) {
+    const id = this.callOf[index]
+    const list = this.work[at]?.body.messages ?? this.work[at]?.body.input ?? []
+    const has = (v) =>
+      v && typeof v === 'object'
+        ? (v.tool_use_id ?? v.call_id ?? v.tool_call_id) === id ||
+          Object.values(v).some(has)
+        : false
+    const from = list.findIndex(has)
+    if (from < 0) return []
+    return list
+      .map((m, i) => [i, i >= from ? this.countIn(m, word) : 0])
+      .filter(([, n]) => n > 0)
+      .map(([i]) => i)
+  }
   /** The answer to the call the model made in work request `index`, as it
    *  stands in a later request: { text, error }, or null when absent. */
   replyTo(index) {
@@ -818,22 +836,24 @@ class Model {
    *  calls and the replies of the NeuroStrata tools it called: that leaves
    *  what a hook or plugin added. */
   added(index, word) {
-    const count = (v) => {
-      if (typeof v === 'string') return v.split(word).length - 1
-      if (!v || typeof v !== 'object') return 0
-      if (/^(tool_use|function_call|custom_tool_call)$/.test(v.type)) return 0
-      const answers = v.tool_use_id ?? v.call_id ?? v.tool_call_id
-      if (this.memoryCalls.has(answers)) return 0
-      return Object.entries(v).reduce(
-        (n, [key, x]) => n + (key === 'tool_calls' ? 0 : count(x)),
-        0
-      )
-    }
     const body = this.work[index]?.body
     return body
-      ? count(body.messages ?? body.input) +
-          count(body.system ?? body.instructions)
+      ? this.countIn(body.messages ?? body.input, word) +
+          this.countIn(body.system ?? body.instructions, word)
       : 0
+  }
+  /** How often `word` stands in `v`, leaving out the model's own calls and
+   *  the replies of the NeuroStrata tools it called. */
+  countIn(v, word) {
+    if (typeof v === 'string') return v.split(word).length - 1
+    if (!v || typeof v !== 'object') return 0
+    if (/^(tool_use|function_call|custom_tool_call)$/.test(v.type)) return 0
+    const answers = v.tool_use_id ?? v.call_id ?? v.tool_call_id
+    if (this.memoryCalls.has(answers)) return 0
+    return Object.entries(v).reduce(
+      (n, [key, x]) => n + (key === 'tool_calls' ? 0 : this.countIn(x, word)),
+      0
+    )
   }
 }
 
@@ -1336,12 +1356,10 @@ async function firstSession(a) {
   // With --skip handoff, the session only reads and touches the file: no
   // claim, no compaction, no end to wait for.
   if (options.skip.has('handoff')) {
-    const turns = [
-      () => a.look(p, p.plain),
-      touch(1),
-      touch(2),
-      { say: 'Done.' }
-    ]
+    // Codex touches the file by editing, which needs a claim: read only.
+    const turns = a.edits
+      ? [() => a.look(p, p.plain), { say: 'Done.' }]
+      : [() => a.look(p, p.plain), touch(1), touch(2), { say: 'Done.' }]
     return Object.assign(await runSession(a, p, turns, false, ''), s)
   }
   const steps = a.edits
@@ -1412,14 +1430,8 @@ const refusedAsLive = (text) => {
 const firstChecks = {
   session: clean,
   rules(s, a, p) {
-    const until = s.at.claim ?? s.model.work.length - 1
-    let seen = false
-    for (let i = 0; i <= until; i++) seen ||= s.model.added(i, p.rule) > 0
-    judge(
-      s,
-      seen,
-      'the pinned rule reached no request before the first NeuroStrata call'
-    )
+    judge(s, s.model.work.length > 0, 'the model was never asked')
+    judge(s, firstAt(s, p.rule) === 0, late(s, p.rule, 'the pinned rule'))
   },
   claim(s) {
     judge(s, s.claimed, 'the task was not claimed')
@@ -1455,17 +1467,22 @@ const firstChecks = {
         )
     }
     const seen = (i) => s.model.added(i, p.fact)
-    judge(
-      s,
-      seen(touch1) === 0,
-      'the fact was there before the file was touched'
-    )
+    for (let i = 0; i <= touch1; i++)
+      judge(s, seen(i) === 0, `the fact was in request ${i}, before the touch`)
     judge(s, seen(touch1 + 1) > 0, 'touching the file did not bring its fact')
     judge(s, seen(touch1 + 1) === 1, 'the fact came twice with the first touch')
     judge(
       s,
       seen(touch2 + 1) <= seen(touch2),
       'the fact was sent a second time'
+    )
+    // Equal counts can hide a copy that was dropped and sent again: no copy
+    // may stand at or after the second touch's answer.
+    const fresh = s.model.after(touch2 + 1, touch2, p.fact)
+    judge(
+      s,
+      fresh.length === 0,
+      `the fact was sent again with the second touch (message ${fresh[0]})`
     )
     if (a.edits)
       judge(
@@ -1511,9 +1528,11 @@ const firstChecks = {
   // note, so only a hook or plugin can bring it back into the conversation.
   'after-compact'(s, a, p) {
     judge(s, s.at.afterCompact !== undefined, 'the session did not go on')
+    judge(s, s.compacted, 'no handoff note was written at the compaction')
     judge(
       s,
-      s.model.added(s.at.afterCompact, p.first) > 0,
+      s.model.added(s.at.afterCompact, noteHead(s.compacted.handoffs.at(-1))) >
+        0,
       'the handoff note did not reach the first request after the compaction'
     )
   },
@@ -1568,15 +1587,29 @@ async function nextSession(a) {
 const reached = (s, word) =>
   s.model.work.some((_, i) => s.model.added(i, word) > 0)
 
+/** The first work request that carries `word`, or -1. */
+const firstAt = (s, word) =>
+  s.model.work.findIndex((_, i) => s.model.added(i, word) > 0)
+
+/** Why `what` was not in the first request: missing, or late. */
+const late = (s, word, what) => {
+  const at = firstAt(s, word)
+  return at < 0
+    ? `${what} reached no request`
+    : `${what} came only with request ${at}, not before the first decision`
+}
+
+/** "handoff (<reason>, <time>)": only the note carries it. */
+const noteHead = (note) => note.text.slice(0, note.text.indexOf('): ') + 1)
+
 const nextChecks = {
   'next-session': clean,
   async next(s, a, p) {
-    const stored = (await readTask(client, HOME, p)).handoffs
-    need(
-      stored.some((n) => n.text.includes(p.second)),
-      'the note left the store'
-    )
-    judge(s, reached(s, p.second), 'the handoff note reached no request')
+    const latest = (await readTask(client, HOME, p)).handoffs.at(-1)
+    need(latest?.text.includes(p.second), 'the end note left the store')
+    judge(s, s.model.work.length > 0, 'the model was never asked')
+    const head = noteHead(latest)
+    judge(s, firstAt(s, head) === 0, late(s, head, 'the latest handoff note'))
   },
   'corrected-rule'(s, a, p) {
     judge(s, s.model.work.length > 0, 'the model was never asked')
@@ -1589,7 +1622,7 @@ const nextChecks = {
       !old,
       `the old rule was sent${now ? ' beside the new one' : ' and the new one was not'}`
     )
-    judge(s, now, 'the corrected rule reached no request')
+    judge(s, firstAt(s, p.rule) === 0, late(s, p.rule, 'the corrected rule'))
   }
 }
 
@@ -1633,6 +1666,16 @@ async function start() {
   try {
     client = await Mcp.open(HOME, NEW)
     await client.call('neurostrata_list_namespaces', {})
+    // The first-start bug: the MCP program said the daemon it had just
+    // started was not running, while the call worked.
+    const said = fs
+      .readFileSync(path.join(logs, 'mcp-client.log'), 'utf8')
+      .split('\n')
+      .filter((l) => !l.startsWith('{'))
+      .find((l) =>
+        /not running|is down|unreachable|could not (reach|connect)/i.test(l)
+      )
+    need(!said, `the MCP program said: ${said}`)
   } catch (e) {
     if (/its daemon exited/.test(e.message)) throw e
     const why = await whyNoStart(HOME, NEW)
@@ -1640,6 +1683,12 @@ async function start() {
   }
   await daemon.adopt(HOME, NEW)
   ownProject = await makeProject(client, 'own')
+  ownProject.note = marker('note')
+  await client.call('neurostrata_task_update', {
+    id: ownProject.taskId,
+    namespace: ownProject.ns,
+    note: `Smoke note ${ownProject.note}`
+  })
 }
 
 let before
@@ -1648,6 +1697,7 @@ async function restart() {
   before = []
   for (const p of projects)
     if (p?.taskId && p.factId) before.push([p, await records(HOME, p)])
+  await daemon.assertSame()
   await client.close()
   await daemon.shutdown()
   need(!movedOn, 'the run moved on')
@@ -1658,6 +1708,14 @@ async function restart() {
 
 async function kept() {
   need(before.length > 0, 'nothing was saved before the restart')
+  // A second end note that came after the end check would show here.
+  for (const a of agents)
+    if (a.project?.taskId && !options.skip.has('handoff')) {
+      const ends = (await readTask(client, HOME, a.project)).handoffs.filter(
+        (n) => n.reason === a.endReason
+      )
+      need(ends.length <= 1, `${a.name}: ${ends.length} end notes`)
+    }
   for (const [p, was] of before) {
     const now = await records(HOME, p)
     for (const what of Object.keys(was))
