@@ -6078,7 +6078,7 @@ pub(crate) type Alias<T> = Vec<T>;
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("error:", result.stderr)
 
-    def test_verify_clean_base_with_m0_guard_delta_passes_at_current_tree(self) -> None:
+    def test_verify_clean_base_with_m0_guard_delta_passes_at_m0_head_tree(self) -> None:
         skip_if_shallow_clone_missing_commit(
             self,
             BASELINE_COMMIT,

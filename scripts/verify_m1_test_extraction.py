@@ -28,6 +28,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+M0_HEAD_COMMIT = "5922473425f300f459eb86adda3898b9f5a525c9"
 ROOT_REL = "src/store/ladybug.rs"
 CHILD_DIR_REL = "src/store/ladybug"
 
@@ -459,6 +460,25 @@ def check_s3(root: Path, batch: list[str]) -> list[str]:
             failures.append(
                 f"S3: {name}: missing direct child file {CHILD_DIR_REL}/{name}.rs"
             )
+    # `fault_injected!` expands to `fault_injection::...` and is textually scoped,
+    # so the module declaration has to stay above the macro definition.
+    if "fault_injection" in batch and len(by_name.get("fault_injection", [])) == 1:
+        macro_line = next(
+            (
+                tok.line
+                for idx, tok in enumerate(tokens[:-2])
+                if tok.text == "macro_rules"
+                and tokens[idx + 1].text == "!"
+                and tokens[idx + 2].text == "fault_injected"
+            ),
+            None,
+        )
+        declared = by_name["fault_injection"][0]["line"]
+        if macro_line is not None and declared > macro_line:
+            failures.append(
+                f"S3: fault_injection is declared at line {declared}, after "
+                f"`macro_rules! fault_injected` at line {macro_line}"
+            )
     return failures
 
 
@@ -779,8 +799,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--base-ref",
-        default="HEAD",
-        help="git ref for the S6 base module tree (default HEAD)",
+        default=M0_HEAD_COMMIT,
+        help="git ref for the S6 base module tree (default: the merged M0 head)",
     )
     parser.add_argument("--base-root", default=None, help="S6 base tree directory (overrides ref)")
     parser.add_argument(

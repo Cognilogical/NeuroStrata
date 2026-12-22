@@ -146,6 +146,21 @@ class RootDeclarationTests(FixtureTestCase):
             (tree / "src/store/ladybug" / name).write_text("fn helper() {}\n", encoding="utf-8")
         return tree
 
+    def test_fault_injection_must_stay_above_the_fault_injected_macro(self) -> None:
+        batch = ["fault_injection"]
+        macro = "macro_rules! fault_injected {\n    () => {};\n}\n"
+        ok = "#[cfg(test)]\nmod fault_injection;\n\n" + macro
+        bad = macro + "\n#[cfg(test)]\nmod fault_injection;\n"
+        tree = self.write_tree("ok", {"src/store/ladybug.rs": ok})
+        (tree / "src/store/ladybug").mkdir(parents=True)
+        (tree / "src/store/ladybug/fault_injection.rs").write_text("fn x() {}\n", encoding="utf-8")
+        self.assertEqual(m1.check_s3(tree, batch), [])
+        tree = self.write_tree("bad", {"src/store/ladybug.rs": bad})
+        (tree / "src/store/ladybug").mkdir(parents=True)
+        (tree / "src/store/ladybug/fault_injection.rs").write_text("fn x() {}\n", encoding="utf-8")
+        failures = m1.check_s3(tree, batch)
+        self.assertTrue(any("after `macro_rules! fault_injected`" in line for line in failures))
+
     def test_clean_fixture_passes(self) -> None:
         self.assertEqual(m1.check_s3(self._fixture(), self.BATCH), [])
 
