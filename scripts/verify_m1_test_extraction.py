@@ -872,18 +872,21 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     results: list[tuple[str, list[str]]] = []
     if "S1" in selected:
-        results.append(
-            (
-                "S1",
-                check_s1(
-                    _path_or_none(args.base_test_list),
-                    _path_or_none(args.head_test_list),
-                    tuple(args.approved_new_test),
-                    _path_or_none(args.base_ignored_list),
-                    _path_or_none(args.head_ignored_list),
-                ),
-            )
+        s1_failures = check_s1(
+            _path_or_none(args.base_test_list),
+            _path_or_none(args.head_test_list),
+            tuple(args.approved_new_test),
+            _path_or_none(args.base_ignored_list),
+            _path_or_none(args.head_ignored_list),
         )
+        # A plain --list cannot see #[ignore], so the CLI never accepts S1
+        # without the real ignored listings.
+        if args.base_ignored_list is None and args.head_ignored_list is None:
+            s1_failures.append(
+                "S1: --base-ignored-list and --head-ignored-list are required "
+                "(cargo test -- --list --ignored at each revision)"
+            )
+        results.append(("S1", s1_failures))
     if "S2" in selected:
         results.append(
             (

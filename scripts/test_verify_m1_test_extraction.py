@@ -128,6 +128,14 @@ class TestListTests(FixtureTestCase):
         failures = m1.check_s1(base, head, (), ign, None)
         self.assertTrue(any("both --base-ignored-list" in line for line in failures))
 
+    def test_cli_requires_ignored_lists(self) -> None:
+        base, head = self._lists("alpha::one: test\n", "alpha::one: test\n")
+        argv = ["--checks", "S1", "--base-test-list", str(base), "--head-test-list", str(head)]
+        self.assertNotEqual(m1.main(argv), 0)
+        ign = self.write("ign.txt", "\n0 tests, 0 benchmarks\n")
+        argv += ["--base-ignored-list", str(ign), "--head-ignored-list", str(ign)]
+        self.assertEqual(m1.main(argv), 0)
+
     def test_missing_input_fails_closed(self) -> None:
         base, _head = self._lists(S1_BASE, S1_BASE)
         failures = m1.check_s1(base, None)
