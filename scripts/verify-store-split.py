@@ -1860,6 +1860,15 @@ def _parse_upstream_section(raw: object) -> dict:
         raise VerifierError(
             "malformed approved-delta: upstream requires a non-empty commit"
         )
+    if len(commit) != 40 or any(ch not in "0123456789abcdef" for ch in commit):
+        raise VerifierError(
+            "malformed approved-delta: upstream commit must be a lowercase 40-hex sha"
+        )
+    for section in ("additions", "changes", "renames", "drops"):
+        if section in raw and not isinstance(raw[section], list):
+            raise VerifierError(
+                f"malformed approved-delta: upstream {section} must be a list"
+            )
     additions: dict[str, str] = {}
     changes: dict[str, tuple[str, str]] = {}
     renames: dict[str, tuple[str, str, str]] = {}
@@ -2008,9 +2017,31 @@ def _item_enclosing_module(item: dict) -> str:
     return _item_module(item["key"])
 
 
+_MACRO_BEARING_KINDS_BASE = frozenset({"macro_call", "macro_rules", "mod"})
+
+
+def _is_macro_use_mod(tokens: list[Token]) -> bool:
+    """True when a `mod` item carries a `#[macro_use]` attribute."""
+    for tok in tokens:
+        if tok.kind == "ident" and tok.text == "mod":
+            return False
+        if tok.text == "macro_use":
+            return True
+    return False
+
+
+def _scope_ignorable_current(item: dict, tokens: list[Token]) -> bool:
+    """True when an approved item cannot change textual macro scope."""
+    kind = item["kind"]
+    if kind in ("macro_call", "macro_rules"):
+        return False
+    if kind == "mod":
+        return not _is_macro_use_mod(tokens)
+    return True
+
+
 def _ordered_tokens(items: list[dict]) -> list[dict]:
     return [item for item in items if item["kind"] in ("use", "extern")]
-
 
 def _ordered_key_ordinal(item: dict) -> int:
     leaf = _leaf_name(item["key"])
@@ -3558,7 +3589,12 @@ def verify_tree(
     ignored_current_scope: set[str] = set()
     if approved_delta is not None:
         upstream_raw = approved_delta["upstream"]
-        ignored_base_scope = set(upstream_raw["drops"]) | set(upstream_raw["renames"])
+        ignored_base_scope = {
+            key
+            for key in list(upstream_raw["drops"]) + list(upstream_raw["renames"])
+            if key in base_by_key
+            and base_by_key[key]["kind"] not in _MACRO_BEARING_KINDS_BASE
+        }
         approved_added_keys = set(approved_delta["additions"]) | set(
             upstream_raw["additions"]
         )
@@ -3566,12 +3602,17 @@ def verify_tree(
             item = current_by_key.get(key)
             if item is None:
                 continue
-            if item["kind"] in ("macro_call", "macro_rules"):
+            if _scope_ignorable_current(item, current_tokens_by_key.get(key, [])):
+                ignored_current_scope.add(key)
+        for rename in upstream_raw["renames"].values():
+            target = rename[0]
+            item = current_by_key.get(target)
+            if item is None:
                 continue
-            ignored_current_scope.add(key)
-        ignored_current_scope |= {
-            rename[0] for rename in upstream_raw["renames"].values()
-        }
+            if _scope_ignorable_current(
+                item, current_tokens_by_key.get(target, [])
+            ):
+                ignored_current_scope.add(target)
 
     _verify_inherited_macro_scope(
         base_items,

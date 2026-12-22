@@ -6261,6 +6261,147 @@ pub(crate) type Alias<T> = Vec<T>;
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("overlaps top-level additions", result.stdout + result.stderr)
 
+    def test_upstream_delta_cannot_hide_macro_scope_changes(self) -> None:
+        macro_a = "macro_rules! pick { () => { 1 }; }\n"
+        base_src = "#[macro_use] mod a;\nfn selected() -> i32 { pick!() }\n"
+        commit = "12f924937a629bee55f250d4aa48855320e6ccba"
+
+        def make(name: str, body: str) -> Path:
+            root = self.root / name
+            write(root, "src/store/ladybug.rs", base_src)
+            write(root, "src/store/ladybug/a.rs", macro_a)
+            out = self.root / f"{name}-base.json"
+            self.assertEqual(inventory(root, out).returncode, 0)
+            write(root, "src/store/ladybug.rs", body)
+            return root
+
+        def items(path: Path) -> dict:
+            return {i["key"]: i for i in load_strict_json(path)["items"]}
+
+        def delta(name: str, **upstream: object) -> Path:
+            doc = {
+                "schema_version": 1,
+                "additions": [],
+                "changes": [],
+                "upstream": {"commit": commit, **upstream},
+            }
+            path = self.root / f"{name}-delta.json"
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            return path
+
+        # 1. An approved #[macro_use] mod addition must not mask the scope change.
+        add_root = make(
+            "r6-add",
+            "#[macro_use] mod a;\n#[macro_use] mod b;\nfn selected() -> i32 { pick!() }\n",
+        )
+        write(add_root, "src/store/ladybug/b.rs", "macro_rules! pick { () => { 2 }; }\n")
+        add_base = self.root / "r6-add-base.json"
+        add_cur = self.root / "r6-add-cur.json"
+        self.assertEqual(inventory(add_root, add_cur).returncode, 0)
+        add_items = items(add_cur)
+        add_delta = delta(
+            "r6-add",
+            additions=[
+                {
+                    "key": "mod:store::ladybug::b",
+                    "hash": add_items["mod:store::ladybug::b"]["hash"],
+                }
+            ],
+        )
+        result = verify(add_base, add_root, "--approved-delta", str(add_delta))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        # 2. An approved drop of the only macro producer must still fail closed.
+        drop_root = make("r6-drop", "fn selected() -> i32 { pick!() }\n")
+        (drop_root / "src/store/ladybug/a.rs").unlink()
+        drop_base = self.root / "r6-drop-base.json"
+        drop_items = items(drop_base)
+        drop_delta = delta(
+            "r6-drop",
+            drops=[
+                {
+                    "key": "mod:store::ladybug::a",
+                    "hash": drop_items["mod:store::ladybug::a"]["hash"],
+                }
+            ],
+        )
+        result = verify(drop_base, drop_root, "--approved-delta", str(drop_delta))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        # 3. An approved rename that reorders a macro import must fail closed.
+        ren_root = make(
+            "r6-ren", "fn selected() -> i32 { pick!() }\n#[macro_use] mod b;\n"
+        )
+        (ren_root / "src/store/ladybug/a.rs").unlink()
+        write(ren_root, "src/store/ladybug/b.rs", macro_a)
+        ren_base = self.root / "r6-ren-base.json"
+        ren_cur = self.root / "r6-ren-cur.json"
+        self.assertEqual(inventory(ren_root, ren_cur).returncode, 0)
+        ren_base_items = items(ren_base)
+        ren_cur_items = items(ren_cur)
+        ren_delta = delta(
+            "r6-ren",
+            renames=[
+                {
+                    "from": "mod:store::ladybug::a",
+                    "to": "mod:store::ladybug::b",
+                    "from_hash": ren_base_items["mod:store::ladybug::a"]["hash"],
+                    "to_hash": ren_cur_items["mod:store::ladybug::b"]["hash"],
+                }
+            ],
+        )
+        result = verify(ren_base, ren_root, "--approved-delta", str(ren_delta))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        # 4. Non-list upstream collections produce a diagnostic, not a traceback.
+        null_additions = self.root / "r6-null-additions.json"
+        null_additions.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "additions": [],
+                    "changes": [],
+                    "upstream": {"commit": commit, "additions": None},
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(drop_base, self.root, "--approved-delta", str(null_additions))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("upstream additions must be a list", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+        # 5. The upstream commit must be a lowercase 40-hex sha.
+        short_commit = self.root / "r6-short-commit.json"
+        short_commit.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "additions": [],
+                    "changes": [],
+                    "upstream": {"commit": "12f92493"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(drop_base, self.root, "--approved-delta", str(short_commit))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lowercase 40-hex sha", result.stderr)
+
+    def test_upstream_delta_pin_resolves_in_git(self) -> None:
+        delta = load_strict_json(M0_GUARD_DELTA_ARTIFACT)
+        pin = delta["upstream"]["commit"]
+        result = subprocess.run(
+            ["git", "cat-file", "-e", pin],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, f"upstream pin {pin} does not resolve")
+
     def test_move_map_allows_declared_impl_method_rename(self) -> None:
         write(
             self.root,
