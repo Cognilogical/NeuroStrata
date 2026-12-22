@@ -290,6 +290,8 @@ async function check(name, needs, limit, fn, { ownClock = false } = {}) {
   const [agent, part] = name.split(' ')
   if (
     options.skip.has(agent) ||
+    // `opencode-code` runs the same program as `opencode`.
+    options.skip.has(agent.split('-')[0]) ||
     (options.skip.has('handoff') &&
       (HANDOFF_CHECKS.includes(part) || name === 'codex file-memory'))
   )
@@ -825,7 +827,8 @@ class Model {
     }
     if (turn.fillsContext) this.compacting = this.compactsItself = true
     const id = `smoke${++this.calls}`
-    if (/neurostrata_/.test(turn.tool ?? '')) this.memoryCalls.add(`call_${id}`)
+    if (turn.memoryCall || /neurostrata_/.test(turn.tool ?? ''))
+      this.memoryCalls.add(`call_${id}`)
     if (kind === 'work' && turn.tool)
       this.callOf[this.work.length - 1] = `call_${id}`
     const reply = format(id, body, turn)
@@ -902,7 +905,11 @@ class Model {
   }
 }
 
-const tokensFor = (turn) => (turn.fillsContext ? 60_000 : 100)
+/** `fillsContext` also expects the agent to compact before its next model
+ *  call; `reportsFull` only reports the size, for an agent that compacts
+ *  between prompts. */
+const tokensFor = (turn) =>
+  turn.fillsContext || turn.reportsFull ? 60_000 : 100
 
 function anthropicReply(id, body, turn) {
   const usage = { input_tokens: tokensFor(turn), output_tokens: 10 }
@@ -1014,7 +1021,12 @@ function chatReply(id, body, turn) {
     : { role: 'assistant', content: turn.say }
   const finish_reason = turn.tool ? 'tool_calls' : 'stop'
   const base = { id: `chat_${id}`, created: 1, model: body.model }
-  const usage = { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 }
+  const prompt_tokens = tokensFor(turn)
+  const usage = {
+    prompt_tokens,
+    completion_tokens: 10,
+    total_tokens: prompt_tokens + 10
+  }
   const chunk = (choice, more) => [
     '',
     {
@@ -1066,6 +1078,14 @@ const claude = {
     tool: `mcp__neurostrata__neurostrata_${tool}`,
     args
   }),
+  spawn: (p) => ({
+    tool: 'Agent',
+    args: {
+      description: 'Look',
+      prompt: `Please look at ${p.plain}.`,
+      subagent_type: 'general-purpose'
+    }
+  }),
   setup(p) {
     const server = { type: 'stdio', command: NEW, args: [] }
     fs.writeFileSync(
@@ -1088,7 +1108,7 @@ const claude = {
         '-p',
         ...['--input-format', 'stream-json', '--output-format', 'stream-json'],
         ...['--verbose', '--model', 'claude-sonnet-4-5'],
-        ...['--allowedTools', 'Read,mcp__neurostrata']
+        ...['--allowedTools', 'Read,Agent,mcp__neurostrata']
       ],
       {
         home: HOME,
@@ -1106,8 +1126,12 @@ const claude = {
     createInterface({ input: c.stdout }).on('line', (line) => {
       try {
         const e = JSON.parse(line)
-        if (e.type === 'system' && e.subtype === 'init')
+        if (e.type === 'system' && e.subtype === 'init') {
           session.id ??= e.session_id
+          // A /clear starts a new session in the same program.
+          if (session.ids.at(-1) !== e.session_id)
+            session.ids.push(e.session_id)
+        }
         if (e.type === 'result') {
           answered++
           if (e.is_error)
@@ -1127,6 +1151,18 @@ const claude = {
       need(ok && !ended, `no answer to "${content}": ${lastLines(c.tail, 1)}`)
     }
     await say('Please start.')
+    for (const said of session.then ?? []) {
+      if (said === '/clear') {
+        // A /clear asks the model nothing, and its answer is no result.
+        const message = { role: 'user', content: said }
+        c.stdin.write(JSON.stringify({ type: 'user', message }) + '\n')
+        const ids = session.ids.length
+        need(
+          await poll(() => session.ids.length > ids || ended, MINUTE),
+          `no new session after /clear: ${lastLines(c.tail, 1)}`
+        )
+      } else await say(said)
+    }
     if (whole) {
       model.compacting = true
       await say('/compact')
@@ -1169,6 +1205,17 @@ const codex = {
     tool: `neurostrata_${tool}`,
     server: 'mcp__neurostrata',
     args
+  }),
+  // spawn_agent is one of the tools Codex defers behind tool_search; a call
+  // by name reaches it, as the NeuroStrata calls do.
+  spawn: (p) => ({
+    tool: 'spawn_agent',
+    server: 'collaboration',
+    args: { task_name: 'look', message: `Please look at ${p.plain}.` }
+  }),
+  edit: (p, file, from, to) => ({
+    tool: 'apply_patch',
+    patch: `*** Begin Patch\n*** Update File: ${file}\n@@\n-${from}\n+${to}\n*** End Patch`
   }),
   setup(p, url) {
     const s = JSON.stringify // A JSON string is a valid TOML string here.
@@ -1225,6 +1272,18 @@ const opencode = {
     return this.look(p, p.linked)
   },
   memory: (tool, args) => ({ tool: `neurostrata_neurostrata_${tool}`, args }),
+  spawn: (p) => ({
+    tool: 'subagent',
+    args: {
+      agent: 'general',
+      description: 'Look',
+      prompt: `Please look at ${p.plain}.`
+    }
+  }),
+  edit: (p, file, from, to) => ({
+    tool: 'edit',
+    args: { path: path.join(p.dir, file), oldString: from, newString: to }
+  }),
   setup(p, url) {
     const folder = path.join(HOME, '.config/opencode')
     fs.mkdirSync(folder, { recursive: true })
@@ -1237,14 +1296,30 @@ const opencode = {
             name: 'Smoke',
             package: '@opencode/ai/providers/openai-compatible',
             settings: { baseURL: `${url}/v1`, apiKey: 'smoke' },
-            models: { 'smoke-model': { name: 'Smoke' } }
+            models: {
+              'smoke-model': {
+                name: 'Smoke',
+                ...(this.autoCompact && {
+                  limit: { context: 32_000, output: 4_000 }
+                })
+              }
+            }
           }
         },
         mcp: {
           servers: {
-            neurostrata: { type: 'local', command: [NEW], codemode: false }
+            neurostrata: {
+              type: 'local',
+              command: [NEW],
+              codemode: this.codemode ?? false
+            }
           }
         },
+        // A small window, so a turn that reports a full context makes
+        // OpenCode compact on its own.
+        ...(this.autoCompact && {
+          compaction: { auto: true, background: false }
+        }),
         permissions: [{ action: '*', resource: '*', effect: 'allow' }]
       })
     )
@@ -1284,16 +1359,25 @@ const opencode = {
         need(r.ok, `${method} ${route} gave ${r.status}: ${text.slice(0, 200)}`)
         return text ? JSON.parse(text) : null
       }
-      const made = await api('POST', '/session', {
-        location: { directory: p.dir }
-      })
-      session.id = made.id ?? made.data?.id
-      need(session.id, 'it gave no session id')
+      const newSession = async () => {
+        const made = await api('POST', '/session', {
+          location: { directory: p.dir }
+        })
+        const id = made.id ?? made.data?.id
+        need(id, 'it gave no session id')
+        session.ids.push(id)
+        return id
+      }
+      const prompt = async (id, text) => {
+        await api('POST', `/session/${id}/prompt`, { text })
+        await api('POST', `/experimental/session/${id}/wait`)
+      }
+      if (session.plan) await session.plan({ api, newSession, prompt })
+      else session.id = await newSession()
       const at = `/session/${session.id}`
       const wait = () => api('POST', `/experimental${at}/wait`)
-      await api('POST', `${at}/prompt`, { text: 'Please start.' })
-      await wait()
-      if (whole) {
+      if (!session.plan) await prompt(session.id, 'Please start.')
+      if (whole && !session.plan) {
         model.compacting = true
         await api('POST', `${at}/compact`, {})
         await wait()
@@ -1320,9 +1404,29 @@ const opencode = {
   }
 }
 
+/** OpenCode as users run it: Code Mode, its default, offers the model one
+ *  `execute` tool that runs a script calling the server's tools. Built-in
+ *  tools such as `read` stay direct. Same program as `opencode`. */
+const opencodeCode = {
+  ...opencode,
+  name: 'opencode-code',
+  title: 'OpenCode in Code Mode',
+  codemode: true,
+  sameInstallAs: opencode,
+  memory: (tool, args) => ({
+    tool: 'execute',
+    // Its answer is NeuroStrata's reply, not something a plugin added.
+    memoryCall: true,
+    args: {
+      code: `return await tools["neurostrata"].neurostrata_${tool}(${JSON.stringify(args)})`
+    }
+  })
+}
+
 /** Installs the programs one after another, to keep memory use low. */
 async function install(agents) {
   for (const a of agents) {
+    if (a.sameInstallAs) continue
     const prefix = dir('agents', a.name)
     const at = { home: dir('npm-home'), cwd: prefix, log: `npm-${a.name}.log` }
     const args = [
@@ -1346,10 +1450,18 @@ async function install(agents) {
 
 /** Runs a session and always returns its record: what went wrong in it is
  *  kept, so each check can still judge the part that it needs. */
-async function runSession(a, p, turns, whole, label = whole ? '' : '-next') {
+async function runSession(
+  a,
+  p,
+  turns,
+  whole,
+  label = whole ? '' : '-next',
+  more = {}
+) {
   need(!movedOn, 'the run moved on')
   const model = await Model.start(`${a.name}${label}`, turns)
-  const session = { model, at: {}, id: undefined, trouble: null }
+  const session = { model, at: {}, id: undefined, ids: [], trouble: null }
+  Object.assign(session, more)
   session.sawEnd = async () => (await readTask(client, HOME, p)).ended
   try {
     a.setup(p, model.url)
@@ -1387,7 +1499,7 @@ async function firstSession(a) {
   need(!trouble, trouble)
   need(!movedOn, 'the run moved on')
   const p = (a.project = await makeProject(client, a.name, {
-    harness: a.name,
+    harness: (a.sameInstallAs ?? a).name,
     factLater: a.edits
   }))
   p.first = marker('look')
@@ -1824,13 +1936,376 @@ const liveChecks = {
   'live-session': clean
 }
 
+/** Claude Code only: claim the task, /clear, go on. The new session takes
+ *  the claim over and is shown the task's handoff. Codex can clear only in
+ *  an interactive terminal session, which this script does not drive. */
+async function clearSession(a) {
+  const p = a.project
+  need(p?.taskId, 'its project was not set up')
+  const s = { at: {} }
+  const turns = [
+    () =>
+      a.memory('task_claim', {
+        id: p.taskId,
+        namespace: p.ns,
+        assignee: 'smoke',
+        session_id: 'made-up-id'
+      }),
+    async () => {
+      s.before = await readTask(client, HOME, p)
+      return { say: 'Claimed.' }
+    },
+    async (index) => {
+      s.at.afterClear = index
+      s.after = await readTask(client, HOME, p)
+      return { say: 'Going on.' }
+    }
+  ]
+  const more = { then: ['/clear', 'Please go on.'] }
+  return Object.assign(await runSession(a, p, turns, false, '-clear', more), s)
+}
+
+const clearChecks = {
+  clear(s) {
+    judge(s, s.before, 'the session did not claim the task')
+    judge(
+      s,
+      s.before.live && s.before.holder === sessionToken(s.ids[0]),
+      'the claim was not held by the session before /clear'
+    )
+    judge(s, s.ids.length === 2, `${s.ids.length} sessions, not 2`)
+    judge(s, s.after, 'the session did not go on after /clear')
+    judge(s, s.after.live, 'the claim is not live after /clear')
+    judge(
+      s,
+      s.after.holder === sessionToken(s.ids[1]),
+      'the new session did not take the claim over'
+    )
+  },
+  'after-clear'(s) {
+    const note = s.after?.handoffs.at(-1)
+    judge(s, note, 'the task has no handoff note')
+    judge(
+      s,
+      s.model.addedTogether(s.at.afterClear, note.text.trim()),
+      "the task's handoff note did not reach the first request after /clear"
+    )
+  },
+  'clear-session': clean
+}
+
+const claimTurn = (a, p) => () =>
+  a.memory('task_claim', {
+    id: p.taskId,
+    namespace: p.ns,
+    assignee: 'smoke',
+    session_id: 'made-up-id'
+  })
+
+/** OpenCode only: session A claims the task, a new session B runs on the
+ *  same server, then A goes on. B must neither take nor see A's task. */
+async function twoSessions(a) {
+  const p = a.project
+  need(p?.taskId, 'its project was not set up')
+  const s = { at: {} }
+  const turns = [
+    claimTurn(a, p),
+    async () => {
+      s.afterA = await readTask(client, HOME, p)
+      return { say: 'Claimed.' }
+    },
+    async (index) => {
+      s.at.b = index
+      s.duringB = await readTask(client, HOME, p)
+      return { say: 'Hello.' }
+    },
+    (index) => {
+      s.at.resumed = index
+      return a.memory('task_update', {
+        id: p.taskId,
+        namespace: p.ns,
+        note: `Smoke resumed ${marker('note')}`
+      })
+    },
+    async () => {
+      s.afterResume = await readTask(client, HOME, p)
+      return { say: 'Done.' }
+    }
+  ]
+  const plan = async ({ api, newSession, prompt }) => {
+    const first = await newSession()
+    await prompt(first, 'Please start.')
+    const second = await newSession()
+    await prompt(second, 'Hello.')
+    await prompt(first, 'Please go on.')
+    await api('DELETE', `/session/${second}`)
+    await api('DELETE', `/session/${first}`)
+  }
+  return Object.assign(
+    await runSession(a, p, turns, false, '-two', { plan }),
+    s
+  )
+}
+
+/** OpenCode only: with a small context window, a turn that reports a full
+ *  context makes OpenCode compact by itself, which must write a handoff. */
+async function autoCompactSession(a) {
+  const p = a.project
+  need(p?.taskId, 'its project was not set up')
+  const s = { at: {} }
+  const turns = [
+    claimTurn(a, p),
+    async () => {
+      s.beforeCompact = await readTask(client, HOME, p)
+      return { say: 'First part done.', reportsFull: true }
+    },
+    async (index) => {
+      s.at.afterCompact = index
+      const was = s.beforeCompact.handoffs
+      s.compacted = await poll(async () => {
+        const t = await readTask(client, HOME, p)
+        const latest = t.handoffs.at(-1)
+        const isNew =
+          latest &&
+          (t.handoffs.length > was.length || latest.text !== was.at(-1)?.text)
+        return isNew && t
+      }, 30_000)
+      return { say: 'Done.' }
+    }
+  ]
+  const plan = async ({ api, newSession, prompt }) => {
+    const id = await newSession()
+    await prompt(id, 'Please start.')
+    await prompt(id, 'Please go on.')
+    await api('DELETE', `/session/${id}`)
+  }
+  a.autoCompact = true
+  try {
+    return Object.assign(
+      await runSession(a, p, turns, false, '-auto', { plan }),
+      s
+    )
+  } finally {
+    a.autoCompact = false
+  }
+}
+
+/** Codex and OpenCode: an edit before a claim is refused, the same edit
+ *  after the claim goes through. Judged by the file itself. */
+async function gateSession(a) {
+  const p = a.project
+  need(p?.taskId, 'its project was not set up')
+  const s = { at: {}, file: 'src/gated.rs' }
+  const at = path.join(p.dir, s.file)
+  const [from, to] = ['fn gated() {}', `fn gated() { /* ${marker('edit')} */ }`]
+  fs.writeFileSync(at, `${from}\n`)
+  s.to = to
+  const turns = [
+    () => a.edit(p, s.file, from, to),
+    async (index) => {
+      s.afterRefusal = fs.readFileSync(at, 'utf8')
+      s.at.claim = index
+      return claimTurn(a, p)()
+    },
+    () => a.edit(p, s.file, from, to),
+    () => {
+      s.afterClaim = fs.readFileSync(at, 'utf8')
+      return { say: 'Done.' }
+    }
+  ]
+  return Object.assign(await runSession(a, p, turns, false, '-gate'), s)
+}
+
+/** The agent's own subagent: it must be told its parent's task and no
+ *  other, and the parent's claim must outlive it. */
+async function subagentSession(a) {
+  const p = a.project
+  need(p?.taskId, 'its project was not set up')
+  const s = { at: {} }
+  const turns = [
+    claimTurn(a, p),
+    async () => {
+      s.claimed = await readTask(client, HOME, p)
+      return a.spawn(p)
+    },
+    // The subagent's first request.
+    (index) => {
+      s.at.child = index
+      return { say: 'Looked.' }
+    },
+    async () => {
+      s.afterChild = await readTask(client, HOME, p)
+      return { say: 'Done.' }
+    }
+  ]
+  return Object.assign(await runSession(a, p, turns, false, '-child'), s)
+}
+
+/** Claude Code and OpenCode: the session runs in a second git worktree
+ *  of the project and claims the task for the first one. Its compaction
+ *  and its end must still reach the claim. */
+async function worktreeSession(a) {
+  const p = a.project
+  need(p?.taskId, 'its project was not set up')
+  const git = (...args) =>
+    run(
+      'git',
+      ['-c', 'user.name=smoke', '-c', 'user.email=smoke@invalid', ...args],
+      {
+        home: HOME,
+        cwd: p.dir,
+        log: 'git.log'
+      }
+    )
+  const second = `${p.dir}-second`
+  for (const args of [
+    ['add', '-A'],
+    ['commit', '-q', '--allow-empty', '-m', 'smoke'],
+    ['worktree', 'add', '-q', second]
+  ]) {
+    const r = await git(...args)
+    need(r.code === 0, `git ${args[0]}: ${lastLines(r.tail)}`)
+  }
+  const q = { ...p, dir: second }
+  const s = { at: {} }
+  const turns = [
+    () =>
+      a.memory('task_claim', {
+        id: p.taskId,
+        namespace: p.ns,
+        assignee: 'smoke',
+        session_id: 'made-up-id',
+        project_root: p.dir,
+        worktree: p.dir
+      }),
+    async () => {
+      s.claimed = s.beforeCompact = await readTask(client, HOME, p)
+      return { say: 'First part done.' }
+    },
+    async (index) => {
+      s.at.afterCompact = index
+      const was = s.beforeCompact.handoffs
+      s.compacted = await poll(async () => {
+        const t = await readTask(client, HOME, p)
+        const latest = t.handoffs.at(-1)
+        const isNew =
+          latest &&
+          (t.handoffs.length > was.length || latest.text !== was.at(-1)?.text)
+        return isNew && t
+      }, 30_000)
+      return { say: 'Second part done.' }
+    }
+  ]
+  const session = Object.assign(
+    await runSession(a, q, turns, true, '-worktree'),
+    s
+  )
+  const compactNote = s.compacted?.handoffs.at(-1)?.text
+  session.closed = await poll(async () => {
+    const t = await readTask(client, HOME, p)
+    const latest = t.handoffs.at(-1)
+    return t.ended && latest && latest.text !== compactNote && t
+  }, 30_000)
+  return session
+}
+
+const sharedChecks = {
+  'worktree-compact'(s, a) {
+    judge(s, s.claimed?.live, 'the session did not hold the claim')
+    judge(s, s.compacted, 'no new handoff note within 30s of the compaction')
+    const note = s.compacted.handoffs.at(-1)
+    judge(
+      s,
+      note.reason === a.compactReason,
+      `the note's reason is "${note.reason}", not "${a.compactReason}"`
+    )
+    judge(s, s.compacted.live, 'the claim is no longer live')
+  },
+  'worktree-end'(s) {
+    judge(s, s.closed, 'no end and new note within 30s of the session end')
+  },
+  'worktree-session': clean,
+  subagent(s, a, p) {
+    const at = s.at.child
+    judge(s, at !== undefined, 'no subagent asked the model')
+    judge(
+      s,
+      s.model.added(at, p.taskId) > 0,
+      "the subagent's first request does not name its parent's task"
+    )
+    const others = [ownProject, ...agents.map((b) => b.project)]
+      .filter((o) => o && o !== p)
+      .map((o) => o.taskId)
+    judge(
+      s,
+      others.every((id) => s.model.added(at, id) === 0),
+      "the subagent's first request names another task"
+    )
+  },
+  'parent-claim'(s) {
+    judge(s, s.claimed?.live, 'the parent did not hold the claim')
+    judge(
+      s,
+      s.afterChild?.live && s.afterChild.holder === s.claimed.holder,
+      'the parent lost its claim when the subagent ended'
+    )
+  },
+  'subagent-session': clean,
+  'edit-refused'(s) {
+    judge(s, s.afterRefusal !== undefined, 'the session did not go on')
+    judge(s, !s.afterRefusal.includes(s.to), 'the edit went through unclaimed')
+  },
+  'edit-allowed'(s) {
+    answered(s, s.at.claim, 'the claim')
+    judge(s, s.afterClaim !== undefined, 'the session did not go on')
+    judge(
+      s,
+      s.afterClaim.includes(s.to),
+      'the edit was refused after the claim'
+    )
+  },
+  'gate-session': clean,
+  beside(s, a, p) {
+    judge(s, s.afterA?.live, 'session A did not hold the claim')
+    judge(s, s.duringB, 'session B did not run')
+    judge(
+      s,
+      s.duringB.live && s.duringB.holder === s.afterA.holder,
+      'the claim moved or ended when session B started'
+    )
+    judge(
+      s,
+      s.model.added(s.at.b, p.taskId) === 0,
+      "session B was shown session A's task"
+    )
+  },
+  resume(s) {
+    answered(s, s.at.resumed, "session A's task update after B")
+    judge(
+      s,
+      s.afterResume?.live && s.afterResume.holder === s.afterA.holder,
+      'session A no longer held the claim when it went on'
+    )
+  },
+  'two-sessions': clean,
+  'auto-compact'(s) {
+    const after = s.at.afterCompact
+    judge(s, after !== undefined, 'the session did not go on')
+    const size = (i) => s.model.work[i].body.messages.length
+    judge(s, size(after) < size(after - 1), 'OpenCode did not compact')
+    judge(s, s.compacted, 'no new handoff note within 30s of the compaction')
+  },
+  'auto-session': clean
+}
+
 async function agentChecks(a, session, checks) {
   // The first check of an agent also waits for its install and runs its
   // session; the later ones only read what that session recorded.
   for (const [name, needs] of checks)
     await check(`${a.name} ${name}`, needs, 13 * MINUTE, async () => {
       const s = await session()
-      await (firstChecks[name] ?? nextChecks[name] ?? liveChecks[name])(
+      const checks = { ...firstChecks, ...nextChecks, ...liveChecks }
+      await (checks[name] ?? clearChecks[name] ?? sharedChecks[name])(
         s,
         a,
         a.project
@@ -2047,10 +2522,11 @@ async function upgrade() {
   await mcp.close()
 }
 
-const agents = [claude, codex, opencode].filter(
-  (a) => !options.skip.has(a.name)
+const agents = [claude, codex, opencode, opencodeCode].filter(
+  (a) => !options.skip.has(a.name) && !options.skip.has(a.sameInstallAs?.name)
 )
-for (const a of agents) a.installed = Promise.withResolvers()
+for (const a of agents)
+  a.installed = a.sameInstallAs?.installed ?? Promise.withResolvers()
 
 async function versionOf(bin) {
   const { code, tail } = await run(bin, ['--version'], {
@@ -2174,7 +2650,7 @@ if (agents.length)
 const installing = install(agents)
 
 await check('start', [], 15 * MINUTE, start)
-for (const a of [claude, codex, opencode]) {
+for (const a of [claude, codex, opencode, opencodeCode]) {
   a.first = once(() => firstSession(a))
   const id = `${a.name} claim`
   await agentChecks(a, a.first, [
@@ -2196,7 +2672,7 @@ for (const a of [claude, codex, opencode]) {
 }
 await check('restart', ['start'], 7 * MINUTE, restart)
 await check('kept', ['restart'], MINUTE, kept)
-for (const a of [claude, codex, opencode])
+for (const a of [claude, codex, opencode, opencodeCode])
   await agentChecks(
     a,
     once(() => nextSession(a)),
@@ -2206,7 +2682,7 @@ for (const a of [claude, codex, opencode])
       ['next-session', ['kept']]
     ]
   )
-for (const a of [claude, codex, opencode])
+for (const a of [claude, codex, opencode, opencodeCode])
   await agentChecks(
     a,
     once(() => liveSession(a)),
@@ -2217,6 +2693,63 @@ for (const a of [claude, codex, opencode])
       ['live-session', ['kept']]
     ]
   )
+if (agents.includes(claude))
+  await agentChecks(
+    claude,
+    once(() => clearSession(claude)),
+    [
+      ['clear', ['kept']],
+      ['after-clear', ['claude clear']],
+      ['clear-session', ['kept']]
+    ]
+  )
+for (const a of [claude, opencode])
+  await agentChecks(
+    a,
+    once(() => worktreeSession(a)),
+    [
+      ['worktree-compact', ['kept']],
+      ['worktree-end', ['kept']],
+      ['worktree-session', ['kept']]
+    ]
+  )
+for (const a of [claude, codex, opencode])
+  await agentChecks(
+    a,
+    once(() => subagentSession(a)),
+    [
+      ['subagent', ['kept']],
+      ['parent-claim', ['kept']],
+      ['subagent-session', ['kept']]
+    ]
+  )
+for (const a of [codex, opencode])
+  await agentChecks(
+    a,
+    once(() => gateSession(a)),
+    [
+      ['edit-refused', ['kept']],
+      ['edit-allowed', [`${a.name} edit-refused`]],
+      ['gate-session', ['kept']]
+    ]
+  )
+await agentChecks(
+  opencode,
+  once(() => twoSessions(opencode)),
+  [
+    ['beside', ['kept']],
+    ['resume', ['opencode beside']],
+    ['two-sessions', ['kept']]
+  ]
+)
+await agentChecks(
+  opencode,
+  once(() => autoCompactSession(opencode)),
+  [
+    ['auto-compact', ['kept']],
+    ['auto-session', ['kept']]
+  ]
+)
 
 // `upgrade` stands alone: it runs whatever happened before, on its own clock.
 if (daemon.expected) {
