@@ -6146,67 +6146,78 @@ fn cfg_test_struct_field_comparisons_preserve_following_fields() {
         );
     }
 
-    for (label, snippet, forbidden) in [
+    for (label, snippet, expected_preserved, forbidden) in [
         (
             "generic struct with where clause",
             "struct Holder<F> where F: Fn(u8) -> u8 { #[cfg(test)] field: HashMap<String, usize>, production: HashMap<u8, u16>, }",
+            "production",
             &["String", "usize"][..],
         ),
         (
             "struct-like enum variant",
             "enum Holder { Variant { #[cfg(test)] field: HashMap<String, usize>, production: u8 } }",
+            "production",
             &["HashMap", "String", "usize"][..],
         ),
         (
             "union declaration",
             "union Holder { #[cfg(test)] field: std::mem::ManuallyDrop<HashMap<String, usize>>, production: u8 }",
+            "production",
             &["ManuallyDrop", "HashMap", "String", "usize"][..],
         ),
         (
             "fn parameter list",
             "fn helper(#[cfg(test)] field: HashMap<String, usize>, production: u8) {}",
+            "production",
             &["HashMap", "String", "usize"][..],
         ),
         (
             "generic param with trait bound commas",
-            "struct Holder<#[cfg(test)] T: Trait<A, B>, U> { production: u8 }",
-            &["Trait", "A", "B"][..],
+            "struct Holder<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> { production: u8 }",
+            "production",
+            &["Trait", "AlphaArg", "BetaArg"][..],
         ),
         (
             "final generic param before closing angle",
-            "struct Holder<U, #[cfg(test)] T: Trait<A, B>> { production: u8 }",
-            &["Trait", "A", "B"][..],
+            "struct Holder<U, #[cfg(test)] T: Trait<AlphaArg, BetaArg>> { production: u8 }",
+            "production",
+            &["Trait", "AlphaArg", "BetaArg"][..],
         ),
         (
             "generic param default type",
-            "struct Holder<#[cfg(test)] T = DefaultType<A, B>, U> { production: u8 }",
-            &["DefaultType", "A", "B"][..],
+            "struct Holder<#[cfg(test)] T = DefaultType<AlphaArg, BetaArg>, U> { production: u8 }",
+            "production",
+            &["DefaultType", "AlphaArg", "BetaArg"][..],
         ),
         (
             "const generic param",
             "struct Holder<#[cfg(test)] const N: usize, U> { production: u8 }",
+            "production",
             &["const", "usize"][..],
         ),
         (
             "impl header generic param",
-            "impl<#[cfg(test)] T: Trait<A, B>, U> Holder<U> { fn production(&self) {} }",
-            &["Trait", "A", "B"][..],
+            "impl<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> Holder<U> { fn production(&self) {} }",
+            "production",
+            &["Trait", "AlphaArg", "BetaArg"][..],
         ),
         (
             "trait header generic param",
-            "trait Bound<#[cfg(test)] T: Trait<A, B>, U> { fn production(&self); }",
-            &["Trait", "A", "B"][..],
+            "trait Bound<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> { fn production(&self); }",
+            "production",
+            &["Trait", "AlphaArg", "BetaArg"][..],
         ),
         (
             "type alias generic param",
-            "type Alias<#[cfg(test)] T: Trait<A, B>, U> = Production<U>;",
-            &["Trait", "A", "B"][..],
+            "type Alias<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U> = Production<U>;",
+            "Production",
+            &["Trait", "AlphaArg", "BetaArg"][..],
         ),
     ] {
         let rendered = tokens_text(snippet);
         assert!(
-            rendered.to_ascii_lowercase().contains("production"),
-            "{label}: expected production preserved, got: {rendered}"
+            rendered.contains(expected_preserved),
+            "{label}: expected {expected_preserved:?} preserved, got: {rendered}"
         );
         for needle in forbidden {
             assert!(
@@ -6216,13 +6227,15 @@ fn cfg_test_struct_field_comparisons_preserve_following_fields() {
         }
     }
 
-    let combined = "fn helper<#[cfg(test)] T: Trait<A, B>, U>(#[cfg(test)] field: HashMap<String, usize>, production: U) { let _ = State { #[cfg(test)] test: 1 < 2, db: prod_call(), active: 2 > 1 }; }";
+    let combined = "fn helper<#[cfg(test)] T: Trait<AlphaArg, BetaArg>, U>(#[cfg(test)] field: HashMap<String, usize>, production: U) { let _ = State { #[cfg(test)] test: 1 < 2, db: prod_call(), active: 2 > 1 }; }";
     let rendered = tokens_text(combined);
     assert!(
         rendered.contains("production")
             && rendered.contains("db")
             && rendered.contains("prod_call")
             && !rendered.contains("Trait")
+            && !rendered.contains("AlphaArg")
+            && !rendered.contains("BetaArg")
             && !rendered.contains("HashMap")
             && !rendered.contains("1 < 2"),
         "combined fixture unexpected projection: {rendered}"
