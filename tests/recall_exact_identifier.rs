@@ -1572,11 +1572,19 @@ enum CfgDelimKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum CfgDeclContext {
+    Expr,
+    TypeDecl,
+    GenericParams,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CfgPendingDecl {
     None,
     StructOrUnion,
     Enum,
     FnParams,
+    GenericHeader,
 }
 
 #[derive(Clone, Copy)]
@@ -1617,9 +1625,53 @@ fn next_depth0_is_fat_arrow(
 ) -> Result<bool, String> {
     let unclosed =
         || format!("unclosed attributed #[cfg(test)] expression at token {statement_start}");
+    let mut angle_depth = 0usize;
+    let mut can_end_expr = false;
     let mut j = start;
     while j < end {
-        if tokens[j].kind == TokKind::Literal {
+        let tok = &tokens[j];
+        if tok.kind == TokKind::Literal {
+            if angle_depth == 0 {
+                can_end_expr = true;
+            }
+            j += 1;
+            continue;
+        }
+        if tok.kind == TokKind::Ident {
+            let ident = tok.text.as_str();
+            let is_raw = ident.starts_with("r#");
+            if angle_depth == 0 {
+                can_end_expr = is_raw
+                    || !matches!(
+                        ident,
+                        "return"
+                            | "break"
+                            | "continue"
+                            | "move"
+                            | "let"
+                            | "if"
+                            | "else"
+                            | "match"
+                            | "for"
+                            | "while"
+                            | "loop"
+                            | "in"
+                            | "ref"
+                            | "mut"
+                            | "dyn"
+                            | "const"
+                            | "unsafe"
+                            | "async"
+                            | "try"
+                            | "gen"
+                            | "yield"
+                            | "box"
+                            | "become"
+                            | "do"
+                            | "crate"
+                            | "super"
+                    );
+            }
             j += 1;
             continue;
         }
@@ -1627,6 +1679,9 @@ fn next_depth0_is_fat_arrow(
             let close = matching_delim_end(tokens, j, "(", ")").ok_or_else(unclosed)?;
             if close > end {
                 return Err(unclosed());
+            }
+            if angle_depth == 0 {
+                can_end_expr = true;
             }
             j = close;
             continue;
@@ -1636,6 +1691,9 @@ fn next_depth0_is_fat_arrow(
             if close > end {
                 return Err(unclosed());
             }
+            if angle_depth == 0 {
+                can_end_expr = true;
+            }
             j = close;
             continue;
         }
@@ -1644,19 +1702,61 @@ fn next_depth0_is_fat_arrow(
             if close > end {
                 return Err(unclosed());
             }
+            if angle_depth == 0 {
+                can_end_expr = true;
+            }
             j = close;
+            continue;
+        }
+        if tokens_is(tokens, j, "<") {
+            let turbofish =
+                j >= 2 && tokens_is(tokens, j - 1, ":") && tokens_is(tokens, j - 2, ":");
+            if angle_depth > 0 || turbofish || !can_end_expr {
+                angle_depth += 1;
+            }
+            if angle_depth == 0 {
+                can_end_expr = false;
+            }
+            j += 1;
+            continue;
+        }
+        if tokens_is(tokens, j, ">") {
+            let prev_arrow_or_fat = j > 0
+                && tokens[j - 1].kind == TokKind::Punct
+                && (tokens[j - 1].text == "-" || tokens[j - 1].text == "=");
+            if angle_depth > 0 && !prev_arrow_or_fat {
+                angle_depth -= 1;
+                if angle_depth == 0 {
+                    can_end_expr = true;
+                }
+            } else if angle_depth == 0 {
+                can_end_expr = false;
+            }
+            j += 1;
+            continue;
+        }
+        if tokens_is(tokens, j, "?") {
+            if angle_depth == 0 {
+                can_end_expr = true;
+            }
+            j += 1;
             continue;
         }
         if tokens_is(tokens, j, "=") && tokens_is(tokens, j + 1, ">") {
             return Ok(true);
         }
         if tokens_is(tokens, j, ";")
-            || tokens_is(tokens, j, ",")
             || tokens_is(tokens, j, "}")
             || tokens_is(tokens, j, ")")
             || tokens_is(tokens, j, "]")
         {
             return Ok(false);
+        }
+        if angle_depth == 0 && tokens_is(tokens, j, ",") {
+            return Ok(false);
+        }
+        if angle_depth == 0 {
+            can_end_expr = false;
         }
         j += 1;
     }
@@ -1978,8 +2078,10 @@ fn find_cfg_test_statement_end(
     tokens: &[Tok],
     start: usize,
     end: usize,
-    in_type_decl: bool,
+    decl_context: CfgDeclContext,
 ) -> Result<Option<usize>, String> {
+    let in_type_decl = decl_context != CfgDeclContext::Expr;
+    let in_generic_params = decl_context == CfgDeclContext::GenericParams;
     if !cfg_test_statement_start(tokens, start) {
         return Ok(None);
     }
@@ -2025,9 +2127,10 @@ fn find_cfg_test_statement_end(
     let is_colon_prefixed = matches!(tokens.get(start), Some(tok) if tok.kind == TokKind::Ident)
         && tokens_is(tokens, start + 1, ":")
         && !tokens_is(tokens, start + 2, ":");
-    let is_type_decl = is_colon_prefixed && in_type_decl;
+    let is_type_decl = in_generic_params || (is_colon_prefixed && in_type_decl);
     let block_led = tokens_is(tokens, start, "{");
-    let is_assignment = matches!(tokens.get(start), Some(tok) if tok.kind == TokKind::Ident)
+    let is_assignment = !in_generic_params
+        && matches!(tokens.get(start), Some(tok) if tok.kind == TokKind::Ident)
         && tokens_is(tokens, start + 1, "=")
         && !tokens_is(tokens, start + 2, "=")
         && !tokens_is(tokens, start + 2, ">");
@@ -2147,6 +2250,9 @@ fn find_cfg_test_statement_end(
                     can_end_expr = true;
                 }
             } else if angle_depth == 0 {
+                if !prev_arrow_or_fat && in_generic_params && allow_comma {
+                    return Ok(Some(j));
+                }
                 can_end_expr = false;
             }
             j += 1;
@@ -2190,7 +2296,10 @@ fn find_cfg_test_statement_end(
                     "unsupported attributed #[cfg(test)] comma-terminated expression at token {j}"
                 ));
             }
-            if is_colon_prefixed || cfg_test_simple_comma_terminated(tokens, start, j) {
+            if is_colon_prefixed
+                || in_generic_params
+                || cfg_test_simple_comma_terminated(tokens, start, j)
+            {
                 return Ok(Some(j + 1));
             }
             return Err(format!(
@@ -2208,7 +2317,7 @@ fn find_cfg_test_statement_end(
 fn parse_cfg_test_item(
     tokens: &[Tok],
     attr_end: usize,
-    in_type_decl: bool,
+    decl_context: CfgDeclContext,
 ) -> Result<Option<(usize, Vec<String>)>, String> {
     let mut j = attr_end;
     loop {
@@ -2277,6 +2386,15 @@ fn parse_cfg_test_item(
                 j += 1;
                 break;
             }
+            if !saw_item_qualifier && decl_context == CfgDeclContext::GenericParams {
+                let end = find_cfg_test_statement_end(tokens, j + 1, tokens.len(), decl_context)?
+                    .ok_or_else(|| {
+                    format!(
+                        "malformed attributed #[cfg(test)] const generic parameter at token {j}"
+                    )
+                })?;
+                return Ok(Some((end, Vec::new())));
+            }
             break;
         }
         break;
@@ -2288,7 +2406,7 @@ fn parse_cfg_test_item(
         Some(tok) if tok.kind == TokKind::Ident => tok.text.as_str(),
         _ => {
             if cfg_test_statement_start(tokens, j) {
-                let end = find_cfg_test_statement_end(tokens, j, tokens.len(), in_type_decl)?
+                let end = find_cfg_test_statement_end(tokens, j, tokens.len(), decl_context)?
                     .ok_or_else(|| {
                         format!("malformed attributed #[cfg(test)] statement at token {j}")
                     })?;
@@ -2314,7 +2432,7 @@ fn parse_cfg_test_item(
             | "true"
             | "false"
     ) {
-        let end = find_cfg_test_statement_end(tokens, j, tokens.len(), in_type_decl)?
+        let end = find_cfg_test_statement_end(tokens, j, tokens.len(), decl_context)?
             .ok_or_else(|| format!("malformed #[cfg(test)] attributed statement at token {j}"))?;
         return Ok(Some((end, Vec::new())));
     }
@@ -2367,7 +2485,7 @@ fn parse_cfg_test_item(
         return Ok(Some((end, Vec::new())));
     }
     if cfg_test_statement_start(tokens, j) {
-        let end = find_cfg_test_statement_end(tokens, j, tokens.len(), in_type_decl)?
+        let end = find_cfg_test_statement_end(tokens, j, tokens.len(), decl_context)?
             .ok_or_else(|| format!("malformed attributed #[cfg(test)] statement at token {j}"))?;
         return Ok(Some((end, Vec::new())));
     }
@@ -2616,12 +2734,22 @@ fn strip_cfg_test_range(
                     for (a_start, a_end) in executable_before_cfg_test {
                         out.extend_from_slice(&tokens[a_start..a_end]);
                     }
-                    let in_type_decl = matches!(
-                        delim_stack.last().map(|frame| frame.kind),
-                        Some(CfgDelimKind::StructBody | CfgDelimKind::FnParams)
-                    );
+                    let decl_context = match delim_stack.last() {
+                        Some(frame) if frame.header_angle_depth > 0 => {
+                            CfgDeclContext::GenericParams
+                        }
+                        Some(frame)
+                            if matches!(
+                                frame.kind,
+                                CfgDelimKind::StructBody | CfgDelimKind::FnParams
+                            ) =>
+                        {
+                            CfgDeclContext::TypeDecl
+                        }
+                        _ => CfgDeclContext::Expr,
+                    };
                     let (item_end, external_modules) =
-                        parse_cfg_test_item(tokens, cursor, in_type_decl)?.ok_or_else(|| {
+                        parse_cfg_test_item(tokens, cursor, decl_context)?.ok_or_else(|| {
                             format!(
                             "malformed #[cfg(test)] item after attributes at token {chain_start}"
                         )
@@ -2722,6 +2850,12 @@ fn strip_cfg_test_range(
                             top.in_where = false;
                         }
                     }
+                    "impl" | "trait" | "type" => {
+                        if top.header_angle_depth == 0 && !top.in_where {
+                            top.pending_decl = CfgPendingDecl::GenericHeader;
+                            top.in_where = false;
+                        }
+                    }
                     "where" => {
                         if top.header_angle_depth == 0 && top.pending_decl != CfgPendingDecl::None {
                             top.in_where = true;
@@ -2774,6 +2908,12 @@ fn strip_cfg_test_range(
                     if top.kind == CfgDelimKind::EnumBody {
                         top.enum_expect_variant_brace = false;
                         top.enum_in_discriminant = true;
+                    }
+                    if top.pending_decl == CfgPendingDecl::GenericHeader
+                        && top.header_angle_depth == 0
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        top.in_where = false;
                     }
                 }
                 "(" => {
@@ -6520,6 +6660,18 @@ fn cfg_test_match_arm_boundaries_fail_closed_in_recall_guard() {
             "match value { #[cfg(test)] pat_mac! {} => {} _ => { let _ = \"AND m.content LIKE '{}'\"; } }",
         ),
         (
+            "brace macro guarded turbofish arm",
+            "match value { #[cfg(test)] pat_mac! {} if foo::<u8, u16>() => { let _ = \"AND m.content LIKE '{}'\"; } _ => {} }",
+        ),
+        (
+            "inline const block guarded turbofish arm",
+            "match value { #[cfg(test)] const { 1 } if foo::<u8, u16>() => { let _ = \"AND m.content LIKE '{}'\"; } _ => {} }",
+        ),
+        (
+            "brace macro guarded qualified path arm",
+            "match value { #[cfg(test)] pat_mac! {} if <A<B, C> as Trait>::check() => { let _ = \"AND m.content LIKE '{}'\"; } _ => {} }",
+        ),
+        (
             "comma-terminated match arm",
             "match value { #[cfg(test)] None => 1, _ => { let _ = \"AND m.content LIKE '{}'\"; } }",
         ),
@@ -6565,6 +6717,14 @@ fn cfg_test_match_arm_boundaries_fail_closed_in_recall_guard() {
         (
             "nested block control",
             "fn f() { match value { None => { #[cfg(test)] if true {} let _ = \"AND m.content LIKE '{}'\"; } _ => {} } }",
+        ),
+        (
+            "sequential if turbofish control",
+            "fn f() { #[cfg(test)] if true {} if foo::<u8, u16>() { let _ = \"AND m.content LIKE '{}'\"; } }",
+        ),
+        (
+            "sequential if comparison control",
+            "fn f() { #[cfg(test)] if true {} if a < b { let _ = \"AND m.content LIKE '{}'\"; } }",
         ),
     ] {
         let source = format!("{}\n{snippet}\n", valid_lane_source());
@@ -6717,6 +6877,41 @@ fn cfg_test_struct_field_comparisons_preserve_following_fields_in_recall_guard()
             "fn helper(#[cfg(test)] field: HashMap<String, usize>, production: u8) {}",
             &["HashMap", "String", "usize"][..],
         ),
+        (
+            "generic param with trait bound commas",
+            "struct Holder<#[cfg(test)] T: Trait<A, B>, U> { production: u8 }",
+            &["Trait", "A", "B"][..],
+        ),
+        (
+            "final generic param before closing angle",
+            "struct Holder<U, #[cfg(test)] T: Trait<A, B>> { production: u8 }",
+            &["Trait", "A", "B"][..],
+        ),
+        (
+            "generic param default type",
+            "struct Holder<#[cfg(test)] T = DefaultType<A, B>, U> { production: u8 }",
+            &["DefaultType", "A", "B"][..],
+        ),
+        (
+            "const generic param",
+            "struct Holder<#[cfg(test)] const N: usize, U> { production: u8 }",
+            &["const", "usize"][..],
+        ),
+        (
+            "impl header generic param",
+            "impl<#[cfg(test)] T: Trait<A, B>, U> Holder<U> { fn production(&self) {} }",
+            &["Trait", "A", "B"][..],
+        ),
+        (
+            "trait header generic param",
+            "trait Bound<#[cfg(test)] T: Trait<A, B>, U> { fn production(&self); }",
+            &["Trait", "A", "B"][..],
+        ),
+        (
+            "type alias generic param",
+            "type Alias<#[cfg(test)] T: Trait<A, B>, U> = Production<U>;",
+            &["Trait", "A", "B"][..],
+        ),
     ] {
         let tokens = lex_rust(snippet).expect("type-decl control lexes");
         for strip_opaque_macros in [true, false] {
@@ -6733,8 +6928,8 @@ fn cfg_test_struct_field_comparisons_preserve_following_fields_in_recall_guard()
                 .collect::<Vec<_>>()
                 .join(" ");
             assert!(
-                rendered.contains("production"),
-                "{label} ({projection}): expected production field preserved, got: {rendered}"
+                rendered.to_ascii_lowercase().contains("production"),
+                "{label} ({projection}): expected production preserved, got: {rendered}"
             );
             for needle in forbidden {
                 assert!(
@@ -6744,4 +6939,44 @@ fn cfg_test_struct_field_comparisons_preserve_following_fields_in_recall_guard()
             }
         }
     }
+
+    let combined = format!(
+        "{}\nfn helper<#[cfg(test)] T: Trait<A, B>, U>(#[cfg(test)] field: HashMap<String, usize>, production: U) {{ let _ = State {{ #[cfg(test)] test: 1 < 2, db: \"AND m.content LIKE '{{}}'\", active: 2 > 1 }}; }}\n",
+        valid_lane_source()
+    );
+    let combined_tokens = lex_rust(&combined).expect("combined fixture lexes");
+    for strip_opaque_macros in [true, false] {
+        let projection = if strip_opaque_macros {
+            "positive"
+        } else {
+            "negative"
+        };
+        let (code, _) =
+            strip_cfg_test_modules_with_macro_mode(&combined_tokens, strip_opaque_macros)
+                .unwrap_or_else(|error| panic!("combined ({projection}): scan failed: {error}"));
+        let rendered = code
+            .iter()
+            .map(|tok| tok.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            rendered.contains("production")
+                && rendered.contains("db")
+                && rendered.contains("LIKE")
+                && !rendered.contains("Trait")
+                && !rendered.contains("HashMap")
+                && !rendered.contains("1 < 2"),
+            "combined ({projection}): unexpected projection: {rendered}"
+        );
+    }
+    let Err(error) = check_raw_distance_semantic_contract(
+        &[("ladybug.rs", combined.as_str())],
+        valid_traits_source(),
+    ) else {
+        panic!("combined fixture must reject LIKE in preserved db field");
+    };
+    assert!(
+        error.contains("LIKE"),
+        "combined fixture error must name LIKE regression: {error}"
+    );
 }

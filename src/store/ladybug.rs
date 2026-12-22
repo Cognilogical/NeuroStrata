@@ -42964,11 +42964,19 @@ eurostrata\src\daemon.rs",
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CfgDeclContext {
+        Expr,
+        TypeDecl,
+        GenericParams,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum CfgPendingDecl {
         None,
         StructOrUnion,
         Enum,
         FnParams,
+        GenericHeader,
     }
 
     #[derive(Clone, Copy)]
@@ -43012,6 +43020,10 @@ eurostrata\src\daemon.rs",
     ) -> Result<bool, String> {
         let unclosed =
             || format!("unclosed attributed #[cfg(test)] expression at byte {statement_start}");
+        let malformed =
+            || format!("malformed attributed #[cfg(test)] expression at byte {statement_start}");
+        let mut angle_depth = 0usize;
+        let mut can_end_expr = false;
         let mut j = start;
         while j < end {
             j = skip_rust_trivia(bytes, j)?;
@@ -43020,6 +43032,65 @@ eurostrata\src\daemon.rs",
             }
             if let Some(lit_end) = rust_literal_end(bytes, j)? {
                 j = lit_end.min(end);
+                if angle_depth == 0 {
+                    can_end_expr = true;
+                }
+                continue;
+            }
+            if bytes[j].is_ascii_digit() {
+                j += 1;
+                while j < end
+                    && (bytes[j].is_ascii_alphanumeric()
+                        || bytes[j] == b'_'
+                        || (bytes[j] == b'.'
+                            && bytes.get(j + 1).is_some_and(|b| b.is_ascii_digit())))
+                {
+                    j += 1;
+                }
+                if angle_depth == 0 {
+                    can_end_expr = true;
+                }
+                continue;
+            }
+            if bytes[j].is_ascii_alphabetic() || bytes[j] == b'_' {
+                let Some(ident_end) = rust_ident_end(bytes, j) else {
+                    return Err(malformed());
+                };
+                let ident = &bytes[j..ident_end];
+                let is_raw = ident.starts_with(b"r#");
+                if angle_depth == 0 {
+                    can_end_expr = is_raw
+                        || !matches!(
+                            ident,
+                            b"return"
+                                | b"break"
+                                | b"continue"
+                                | b"move"
+                                | b"let"
+                                | b"if"
+                                | b"else"
+                                | b"match"
+                                | b"for"
+                                | b"while"
+                                | b"loop"
+                                | b"in"
+                                | b"ref"
+                                | b"mut"
+                                | b"dyn"
+                                | b"const"
+                                | b"unsafe"
+                                | b"async"
+                                | b"try"
+                                | b"gen"
+                                | b"yield"
+                                | b"box"
+                                | b"become"
+                                | b"do"
+                                | b"crate"
+                                | b"super"
+                        );
+                }
+                j = ident_end;
                 continue;
             }
             match bytes[j] {
@@ -43027,6 +43098,9 @@ eurostrata\src\daemon.rs",
                     let close = matching_delim_end(bytes, j, b'(', b')')?.ok_or_else(unclosed)?;
                     if close > end {
                         return Err(unclosed());
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = true;
                     }
                     j = close;
                     continue;
@@ -43036,6 +43110,9 @@ eurostrata\src\daemon.rs",
                     if close > end {
                         return Err(unclosed());
                     }
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
                     j = close;
                     continue;
                 }
@@ -43044,12 +43121,60 @@ eurostrata\src\daemon.rs",
                     if close > end {
                         return Err(unclosed());
                     }
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
                     j = close;
                     continue;
                 }
+                b'<' => {
+                    let turbofish = match previous_non_ws_byte(bytes, j) {
+                        Some((colon, b':')) => {
+                            matches!(previous_non_ws_byte(bytes, colon), Some((_, b':')))
+                        }
+                        _ => false,
+                    };
+                    if angle_depth > 0 || turbofish || !can_end_expr {
+                        angle_depth += 1;
+                    }
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'>' => {
+                    let prev_arrow_or_fat = matches!(
+                        previous_non_ws_byte(bytes, j),
+                        Some((_, b'-')) | Some((_, b'='))
+                    );
+                    if angle_depth > 0 && !prev_arrow_or_fat {
+                        angle_depth -= 1;
+                        if angle_depth == 0 {
+                            can_end_expr = true;
+                        }
+                    } else if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                b'?' => {
+                    if angle_depth == 0 {
+                        can_end_expr = true;
+                    }
+                    j += 1;
+                    continue;
+                }
                 b'=' if bytes.get(j + 1) == Some(&b'>') => return Ok(true),
-                b';' | b',' | b'}' | b')' | b']' => return Ok(false),
-                _ => j += 1,
+                b';' | b'}' | b')' | b']' => return Ok(false),
+                b',' if angle_depth == 0 => return Ok(false),
+                _ => {
+                    if angle_depth == 0 {
+                        can_end_expr = false;
+                    }
+                    j += 1;
+                }
             }
         }
         Ok(false)
@@ -43454,8 +43579,10 @@ eurostrata\src\daemon.rs",
         bytes: &[u8],
         start: usize,
         end: usize,
-        in_type_decl: bool,
+        decl_context: CfgDeclContext,
     ) -> Result<Option<usize>, String> {
+        let in_type_decl = decl_context != CfgDeclContext::Expr;
+        let in_generic_params = decl_context == CfgDeclContext::GenericParams;
         if !cfg_test_statement_start(bytes, start)? {
             return Ok(None);
         }
@@ -43522,9 +43649,10 @@ eurostrata\src\daemon.rs",
                 bytes.get(colon) == Some(&b':')
                     && bytes.get(skip_rust_ws(bytes, colon + 1)) != Some(&b':')
             });
-        let is_type_decl = is_colon_prefixed && in_type_decl;
+        let is_type_decl = in_generic_params || (is_colon_prefixed && in_type_decl);
         let block_led = bytes.get(start) == Some(&b'{');
-        let is_assignment = matches!(bytes.get(start), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
+        let is_assignment = !in_generic_params
+            && matches!(bytes.get(start), Some(b) if b.is_ascii_alphabetic() || *b == b'_')
             && first_end.is_some_and(|ident_end| {
                 let eq = skip_rust_ws(bytes, ident_end);
                 if bytes.get(eq) != Some(&b'=') {
@@ -43665,6 +43793,9 @@ eurostrata\src\daemon.rs",
                             can_end_expr = true;
                         }
                     } else if angle_depth == 0 {
+                        if !prev_arrow_or_fat && in_generic_params && allow_comma {
+                            return Ok(Some(j));
+                        }
                         can_end_expr = false;
                     }
                     j += 1;
@@ -43722,7 +43853,10 @@ eurostrata\src\daemon.rs",
                             "unsupported attributed #[cfg(test)] comma-terminated expression at byte {j}"
                         ));
                     }
-                    if is_colon_prefixed || cfg_test_simple_comma_terminated(bytes, start, j)? {
+                    if is_colon_prefixed
+                        || in_generic_params
+                        || cfg_test_simple_comma_terminated(bytes, start, j)?
+                    {
                         return Ok(Some(j + 1));
                     }
                     return Err(format!(
@@ -43743,7 +43877,7 @@ eurostrata\src\daemon.rs",
     fn parse_cfg_test_item(
         bytes: &[u8],
         attr_end: usize,
-        in_type_decl: bool,
+        decl_context: CfgDeclContext,
     ) -> Result<Option<(usize, Vec<String>)>, String> {
         let mut j = skip_rust_ws(bytes, attr_end);
         loop {
@@ -43827,6 +43961,15 @@ eurostrata\src\daemon.rs",
                     j = after;
                     break;
                 }
+                if !saw_item_qualifier && decl_context == CfgDeclContext::GenericParams {
+                    let end = find_cfg_test_statement_end(bytes, after, bytes.len(), decl_context)?
+                        .ok_or_else(|| {
+                            format!(
+                                "malformed attributed #[cfg(test)] const generic parameter at byte {j}"
+                            )
+                        })?;
+                    return Ok(Some((end, Vec::new())));
+                }
                 break;
             }
             break;
@@ -43850,7 +43993,7 @@ eurostrata\src\daemon.rs",
             b"false",
         ] {
             if keyword_at(bytes, j, keyword) {
-                let end = find_cfg_test_statement_end(bytes, j, bytes.len(), in_type_decl)?
+                let end = find_cfg_test_statement_end(bytes, j, bytes.len(), decl_context)?
                     .ok_or_else(|| {
                         format!("malformed attributed #[cfg(test)] statement at byte {j}")
                     })?;
@@ -43937,7 +44080,7 @@ eurostrata\src\daemon.rs",
             return Ok(Some((end, Vec::new())));
         }
         if cfg_test_statement_start(bytes, j)? {
-            let end = find_cfg_test_statement_end(bytes, j, bytes.len(), in_type_decl)?
+            let end = find_cfg_test_statement_end(bytes, j, bytes.len(), decl_context)?
                 .ok_or_else(|| {
                     format!("malformed attributed #[cfg(test)] statement at byte {j}")
                 })?;
@@ -44253,12 +44396,22 @@ eurostrata\src\daemon.rs",
                             out.extend_from_slice(&bytes[a_start..a_end]);
                             out.push(b'\n');
                         }
-                        let in_type_decl = matches!(
-                            delim_stack.last().map(|frame| frame.kind),
-                            Some(CfgDelimKind::StructBody | CfgDelimKind::FnParams)
-                        );
+                        let decl_context = match delim_stack.last() {
+                            Some(frame) if frame.header_angle_depth > 0 => {
+                                CfgDeclContext::GenericParams
+                            }
+                            Some(frame)
+                                if matches!(
+                                    frame.kind,
+                                    CfgDelimKind::StructBody | CfgDelimKind::FnParams
+                                ) =>
+                            {
+                                CfgDeclContext::TypeDecl
+                            }
+                            _ => CfgDeclContext::Expr,
+                        };
                         let (item_end, external_modules) =
-                            parse_cfg_test_item(bytes, cursor, in_type_decl)?.ok_or_else(|| {
+                            parse_cfg_test_item(bytes, cursor, decl_context)?.ok_or_else(|| {
                                 format!(
                                     "malformed #[cfg(test)] item after attributes at byte {chain_start}"
                                 )
@@ -44362,6 +44515,12 @@ eurostrata\src\daemon.rs",
                                     top.in_where = false;
                                 }
                             }
+                            b"impl" | b"trait" | b"type" => {
+                                if top.header_angle_depth == 0 && !top.in_where {
+                                    top.pending_decl = CfgPendingDecl::GenericHeader;
+                                    top.in_where = false;
+                                }
+                            }
                             b"where" => {
                                 if top.header_angle_depth == 0
                                     && top.pending_decl != CfgPendingDecl::None
@@ -44423,6 +44582,12 @@ eurostrata\src\daemon.rs",
                     if top.kind == CfgDelimKind::EnumBody {
                         top.enum_expect_variant_brace = false;
                         top.enum_in_discriminant = true;
+                    }
+                    if top.pending_decl == CfgPendingDecl::GenericHeader
+                        && top.header_angle_depth == 0
+                    {
+                        top.pending_decl = CfgPendingDecl::None;
+                        top.in_where = false;
                     }
                 }
                 b'(' => {
@@ -66579,6 +66744,18 @@ eurostrata\src\daemon.rs",
                 "match value { #[cfg(test)] pat_mac! {} => {} _ => { Database::new(path, cfg); } }",
             ),
             (
+                "brace macro guarded turbofish arm",
+                "match value { #[cfg(test)] pat_mac! {} if foo::<u8, u16>() => { Database::new(path, cfg); } _ => {} }",
+            ),
+            (
+                "inline const block guarded turbofish arm",
+                "match value { #[cfg(test)] const { 1 } if foo::<u8, u16>() => { Database::new(path, cfg); } _ => {} }",
+            ),
+            (
+                "brace macro guarded qualified path arm",
+                "match value { #[cfg(test)] pat_mac! {} if <A<B, C> as Trait>::check() => { Database::new(path, cfg); } _ => {} }",
+            ),
+            (
                 "comma-terminated match arm",
                 "match value { #[cfg(test)] None => 1, _ => { Database::new(path, cfg); } }",
             ),
@@ -66649,6 +66826,42 @@ eurostrata\src\daemon.rs",
             error.contains("every production open"),
             "nested block control error must name single-opener invariant: {error}"
         );
+
+        for (label, snippet) in [
+            (
+                "sequential if turbofish control",
+                "fn production_extra() {\n    #[cfg(test)] if true {} if foo::<u8, u16>() { Database::new(path, cfg); }\n}\n",
+            ),
+            (
+                "sequential if comparison control",
+                "fn production_extra() {\n    #[cfg(test)] if true {} if a < b { Database::new(path, cfg); }\n}\n",
+            ),
+        ] {
+            let source = format!("{valid_wal}\n{snippet}");
+            let modules = vec![("ladybug.rs".to_string(), source)];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let scanned = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                }
+                .unwrap_or_else(|error| panic!("{label} ({projection}): {error}"));
+                assert_eq!(
+                    scanned[0].1.matches("Database::new(").count(),
+                    2,
+                    "{label} ({projection}) must preserve following if block open: {}",
+                    scanned[0].1
+                );
+            }
+            let Err(error) = check_wal_recovery_modules_contract(&modules) else {
+                panic!("{label}: WAL census must reject extra production open");
+            };
+            assert!(
+                error.contains("every production open"),
+                "{label}: error must name single-opener invariant: {error}"
+            );
+        }
     }
 
     #[test]
@@ -66770,6 +66983,41 @@ eurostrata\src\daemon.rs",
                 "fn helper(#[cfg(test)] field: HashMap<String, usize>, production: u8) {}",
                 &["HashMap", "String", "usize"][..],
             ),
+            (
+                "generic param with trait bound commas",
+                "struct Holder<#[cfg(test)] T: Trait<A, B>, U> { production: u8 }",
+                &["Trait", "A", "B"][..],
+            ),
+            (
+                "final generic param before closing angle",
+                "struct Holder<U, #[cfg(test)] T: Trait<A, B>> { production: u8 }",
+                &["Trait", "A", "B"][..],
+            ),
+            (
+                "generic param default type",
+                "struct Holder<#[cfg(test)] T = DefaultType<A, B>, U> { production: u8 }",
+                &["DefaultType", "A", "B"][..],
+            ),
+            (
+                "const generic param",
+                "struct Holder<#[cfg(test)] const N: usize, U> { production: u8 }",
+                &["const", "usize"][..],
+            ),
+            (
+                "impl header generic param",
+                "impl<#[cfg(test)] T: Trait<A, B>, U> Holder<U> { fn production(&self) {} }",
+                &["Trait", "A", "B"][..],
+            ),
+            (
+                "trait header generic param",
+                "trait Bound<#[cfg(test)] T: Trait<A, B>, U> { fn production(&self); }",
+                &["Trait", "A", "B"][..],
+            ),
+            (
+                "type alias generic param",
+                "type Alias<#[cfg(test)] T: Trait<A, B>, U> = Production<U>;",
+                &["Trait", "A", "B"][..],
+            ),
         ] {
             let modules = vec![("ladybug.rs".to_string(), snippet.to_string())];
             for negative in [false, true] {
@@ -66782,8 +67030,8 @@ eurostrata\src\daemon.rs",
                 .unwrap_or_else(|error| panic!("{label} ({projection}): scan failed: {error}"));
                 let text = &scanned[0].1;
                 assert!(
-                    text.contains("production"),
-                    "{label} ({projection}): expected production field preserved, got: {text}"
+                    text.to_ascii_lowercase().contains("production"),
+                    "{label} ({projection}): expected production preserved, got: {text}"
                 );
                 for needle in forbidden {
                     assert!(
@@ -66793,6 +67041,36 @@ eurostrata\src\daemon.rs",
                 }
             }
         }
+
+        let combined = format!(
+            "{valid_wal}\nfn helper<#[cfg(test)] T: Trait<A, B>, U>(#[cfg(test)] field: HashMap<String, usize>, production: U) {{\n    let _ = State {{ #[cfg(test)] test: 1 < 2, db: Database::new(path, cfg), active: 2 > 1 }};\n}}\n"
+        );
+        let combined_modules = vec![("ladybug.rs".to_string(), combined)];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let scanned = if negative {
+                production_ladybug_negative_sources(&combined_modules)
+            } else {
+                production_ladybug_sources(&combined_modules)
+            }
+            .unwrap_or_else(|error| panic!("combined ({projection}): scan failed: {error}"));
+            let text = &scanned[0].1;
+            assert!(
+                text.contains("production")
+                    && text.contains("db: Database::new(")
+                    && !text.contains("Trait<A, B>")
+                    && !text.contains("HashMap")
+                    && !text.contains("1 < 2"),
+                "combined ({projection}): unexpected projection: {text}"
+            );
+        }
+        let Err(error) = check_wal_recovery_modules_contract(&combined_modules) else {
+            panic!("combined fixture must reject extra production open in db field");
+        };
+        assert!(
+            error.contains("every production open"),
+            "combined fixture error must name single-opener invariant: {error}"
+        );
     }
 }
 
