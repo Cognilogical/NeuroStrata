@@ -10871,6 +10871,8 @@ function createOpenClawShim() {
                 sessionProjectDir ??
                 process.cwd()
         };
+        const scoped = addSessionWorktree(toolName, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
+        const stamped = stampHarnessSessionId(toolName, toolInput, hostSession, hostAgentId);
         if (fileOpType) {
             const path = asString(toolInput.path) ?? asString(toolInput.filePath) ?? '';
             await markFile(path, event.tool_use_id ?? event.toolUseId);
@@ -10885,8 +10887,6 @@ function createOpenClawShim() {
         if (OPENCLAW_SHELL_TOOLS.includes(toolName)) {
             return guardToHookResponse(await runActionGuard(toolName, JSON.stringify(toolInput), hookOpts));
         }
-        const scoped = addSessionWorktree(toolName, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
-        const stamped = stampHarnessSessionId(toolName, toolInput, hostSession, hostAgentId);
         if (toolName.includes('neurostrata_task_claim') ||
             toolName.includes('neurostrata_task_update') ||
             toolName.includes('neurostrata_task_complete')) {

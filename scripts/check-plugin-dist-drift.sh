@@ -57,7 +57,7 @@ case "${OS:-}:$(uname -s 2>/dev/null || echo unknown)" in
 esac
 echo "check-plugin-dist-drift: mode=${mode}"
 
-drift=$(git diff --name-only -- 'plugins/*/dist' 'plugins/*/dist/**' "${map_exclude[@]}" || true)
+drift=$(git diff --name-only -- 'plugins/*/dist' 'plugins/*/dist/**' ${map_exclude[@]+"${map_exclude[@]}"} || true)
 if [ -n "$drift" ]; then
   echo "::error::Plugin dist drift detected. Rebuild plugins and commit the updated dist/ output." >&2
   printf '%s\n' "$drift"
@@ -65,7 +65,7 @@ if [ -n "$drift" ]; then
 fi
 
 # Also catch newly generated untracked files inside tracked dist dirs.
-untracked=$(git ls-files --others --exclude-standard -- 'plugins/*/dist' 'plugins/*/dist/**' "${map_exclude[@]}" || true)
+untracked=$(git ls-files --others --exclude-standard -- 'plugins/*/dist' 'plugins/*/dist/**' ${map_exclude[@]+"${map_exclude[@]}"} || true)
 if [ -n "$untracked" ]; then
   echo "::error::Untracked plugin dist files detected:" >&2
   printf '%s\n' "$untracked"

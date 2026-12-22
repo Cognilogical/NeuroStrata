@@ -10852,6 +10852,15 @@ function createHermesShim() {
     async function beforeTool(input) {
         const name = toolName(input);
         const args = firstRecord(input?.input, input?.args);
+        if (input &&
+            typeof input === 'object' &&
+            args !== input.input &&
+            args !== input.args) {
+            if ('input' in input || !('args' in input))
+                input.input = args;
+            if ('args' in input)
+                input.args = args;
+        }
         addSessionWorktree(name, args, sessionProjectDir);
         // Only a host-provided event id names this session: a tool's
         // caller-supplied session_id argument must never repoint the
@@ -11000,6 +11009,8 @@ function createHermesShim() {
             }
             injected = true;
         }
+        const scoped = addSessionWorktree(name, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
+        const stamped = stampHarnessSessionId(name, toolInput, hostSession, hostAgentId);
         if (HERMES_MUTATING_TOOLS.includes(name)) {
             const guard = await runMutatingToolGuard({
                 name,
@@ -11025,8 +11036,6 @@ function createHermesShim() {
                 };
             }
         }
-        const scoped = addSessionWorktree(name, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
-        const stamped = stampHarnessSessionId(name, toolInput, hostSession, hostAgentId);
         return {
             hookSpecificOutput: {
                 hookEventName: 'PreToolUse',

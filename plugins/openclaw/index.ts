@@ -500,6 +500,17 @@ function createOpenClawShim() {
         sessionProjectDir ??
         process.cwd()
     }
+    const scoped = addSessionWorktree(
+      toolName,
+      toolInput,
+      sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
+    )
+    const stamped = stampHarnessSessionId(
+      toolName,
+      toolInput,
+      hostSession,
+      hostAgentId
+    )
     if (fileOpType) {
       const path =
         asString(toolInput.path) ?? asString(toolInput.filePath) ?? ''
@@ -519,17 +530,6 @@ function createOpenClawShim() {
         await runActionGuard(toolName, JSON.stringify(toolInput), hookOpts)
       )
     }
-    const scoped = addSessionWorktree(
-      toolName,
-      toolInput,
-      sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
-    )
-    const stamped = stampHarnessSessionId(
-      toolName,
-      toolInput,
-      hostSession,
-      hostAgentId
-    )
     if (
       toolName.includes('neurostrata_task_claim') ||
       toolName.includes('neurostrata_task_update') ||

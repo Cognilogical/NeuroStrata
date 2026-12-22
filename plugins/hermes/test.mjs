@@ -1094,6 +1094,32 @@ test('790: beforeTool never treats a caller-supplied id as the host id', async (
   }
 })
 
+test('790: beforeTool stamps an empty or absent args record', async () => {
+  const root = markerTempDir('ns-hermes-stamp-empty-')
+  try {
+    writeHermesWorkingSetParent(root)
+    const { mod, hooks } = await registerHermesGc(root)
+    const empty = {
+      tool: 'neurostrata_get_snapshot',
+      input: {},
+      session_id: 'ses-host'
+    }
+    await hooks.beforeToolCall(empty)
+    assert.equal(empty.input.session_id, 'ses-host')
+    assert.equal(typeof empty.input.worktree, 'string')
+    const absent = {
+      tool: 'neurostrata_get_snapshot',
+      session_id: 'ses-host'
+    }
+    await hooks.beforeToolCall(absent)
+    assert.equal(absent.input.session_id, 'ses-host')
+    assert.equal(typeof absent.input.worktree, 'string')
+    mod.resetState()
+  } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
+
 function writeHermesWorkingSetParent(root) {
   writeGcMarker(root, 'gc-hermes')
   writeFileSync(
