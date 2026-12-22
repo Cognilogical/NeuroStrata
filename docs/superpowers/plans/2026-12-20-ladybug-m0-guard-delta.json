@@ -267,7 +267,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::guard_tokens",
-      "hash": "04fb63ed02b3ccafba05d2138228d2ee0af8b4b6ab5b7092a4759a411197067d"
+      "hash": "4b21d0cf3e40c26a000eead3b0b7cf76a97d3c7a0fd99344d314ae39b260f30a"
     },
     {
       "key": "fn:store::ladybug::tests::guard_tokens_contain",
@@ -547,7 +547,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::wal_recovery_census_rejects_mutations",
-      "hash": "b6b14160719a0206ab720612476470260d6332e48aa57c20cf3ddd8194fcb965"
+      "hash": "6ec2e67f6de1298fba2a4230bd703d752a7d24f9cabb76cbda6dbe25b883d38e"
     },
     {
       "key": "fn:store::ladybug::tests::wal_recovery_census_strips_comments_before_checks",

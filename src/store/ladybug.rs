@@ -61764,7 +61764,7 @@ eurostrata\src\daemon.rs",
                 && i + 2 < bytes.len()
                 && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
             {
-                let start = i;
+                let start = i + 2;
                 i += 2;
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
@@ -65519,6 +65519,16 @@ eurostrata\src\daemon.rs",
         assert!(
             error.contains("every production open"),
             "error must name the single-opener invariant: {error}"
+        );
+
+        let raw_ident_second_open = format!(
+            "{valid}\nfn second_open() -> Result<Database> {{ r#Database::new(path, cfg) }}\n"
+        );
+        let error = check_wal_recovery_source_contract(&raw_ident_second_open)
+            .expect_err("a raw-identifier second Database::new must fail");
+        assert!(
+            error.contains("every production open"),
+            "raw-identifier open must name the single-opener invariant: {error}"
         );
 
         let moved_sole_open = format!(
