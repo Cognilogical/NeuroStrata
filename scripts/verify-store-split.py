@@ -2020,18 +2020,27 @@ def _item_enclosing_module(item: dict) -> str:
 _MACRO_BEARING_KINDS_BASE = frozenset({"macro_call", "macro_rules", "mod"})
 
 
-def _scope_ignorable_current(item: dict) -> bool:
+def _mod_module_path(item: dict) -> str:
+    leaf = _leaf_name(item["key"])
+    parent = _item_enclosing_module(item)
+    return f"{parent}::{leaf}" if parent else leaf
+
+
+def _scope_ignorable_current(item: dict, macro_bearing: set[str]) -> bool:
     """True when an approved item cannot change textual macro scope.
 
-    Modules are judged by the scanner's own macro_boundary flag, which covers
-    `#[macro_use]`, its raw-identifier spelling and any other attribute macro
-    while staying false for plain and `#[cfg(...)]` modules.
+    A module is neutral only when neither its own attributes nor its child
+    items make it a macro boundary, so `#[macro_use]`, its raw-identifier
+    spelling, any other attribute macro, and a `#![macro_use]` inner
+    attribute inside the child file all keep it out of the ignore set.
     """
     kind = item["kind"]
     if kind in ("macro_call", "macro_rules"):
         return False
     if kind == "mod":
-        return not item.get("macro_boundary", False)
+        if item.get("macro_boundary", False):
+            return False
+        return _mod_module_path(item) not in macro_bearing
     return True
 
 
@@ -3602,18 +3611,19 @@ def verify_tree(
         approved_added_keys = set(approved_delta["additions"]) | set(
             upstream_raw["additions"]
         )
+        current_bearing = _macro_bearing_modules(current_items)
         for key in sorted(approved_added_keys):
             item = current_by_key.get(key)
             if item is None:
                 continue
-            if _scope_ignorable_current(item):
+            if _scope_ignorable_current(item, current_bearing):
                 ignored_current_scope.add(key)
         for rename in upstream_raw["renames"].values():
             target = rename[0]
             item = current_by_key.get(target)
             if item is None:
                 continue
-            if _scope_ignorable_current(item):
+            if _scope_ignorable_current(item, current_bearing):
                 ignored_current_scope.add(target)
 
     _verify_inherited_macro_scope(

@@ -6481,6 +6481,50 @@ pub(crate) type Alias<T> = Vec<T>;
                         "inherited macro scope", result.stdout + result.stderr, slug
                     )
 
+        # 8. A child file's `#![macro_use]` inner attribute makes the module a
+        #    boundary even when the mod item carries no attribute itself.
+        for slug, child, expect_open in [
+            ("inner-attr", "#![macro_use]\nmacro_rules! pick2 { () => { 2 }; }\n", False),
+            ("plain-child", "pub fn helper() -> i32 { 7 }\n", True),
+        ]:
+            with self.subTest(child=slug):
+                inner_root = self.root / f"r7-child-{slug}"
+                write(
+                    inner_root,
+                    "src/store/ladybug.rs",
+                    "#[macro_use] mod a;\nfn selected() -> i32 { pick!() }\n",
+                )
+                write(inner_root, "src/store/ladybug/a.rs", macro_a)
+                inner_base = self.root / f"r7-child-{slug}-base.json"
+                self.assertEqual(inventory(inner_root, inner_base).returncode, 0)
+                write(
+                    inner_root,
+                    "src/store/ladybug.rs",
+                    "#[macro_use] mod a;\nmod b;\nfn selected() -> i32 { pick!() }\n",
+                )
+                write(inner_root, "src/store/ladybug/b.rs", child)
+                inner_cur = self.root / f"r7-child-{slug}-cur.json"
+                self.assertEqual(inventory(inner_root, inner_cur).returncode, 0)
+                inner_items = items(inner_cur)
+                inner_adds = [
+                    {"key": key, "hash": inner_items[key]["hash"]}
+                    for key in sorted(inner_items)
+                    if "::b::" in key or key == "mod:store::ladybug::b"
+                ]
+                inner_delta = delta("r7-child-" + slug, additions=inner_adds)
+                result = verify(
+                    inner_base, inner_root, "--approved-delta", str(inner_delta)
+                )
+                if expect_open:
+                    self.assertEqual(
+                        result.returncode, 0, f"{slug}: {result.stdout}{result.stderr}"
+                    )
+                else:
+                    self.assertNotEqual(result.returncode, 0, slug)
+                    self.assertIn(
+                        "inherited macro scope", result.stdout + result.stderr, slug
+                    )
+
     def test_upstream_delta_pin_resolves_to_a_commit(self) -> None:
         delta = load_strict_json(M0_GUARD_DELTA_ARTIFACT)
         pin = delta["upstream"]["commit"]
