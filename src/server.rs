@@ -22203,17 +22203,30 @@ mod tests {
         }
     }
 
-    /// Seeds two in-progress tasks claimed in `root` with a `seen_at` ten
-    /// minutes old: the caller's (`task-b-caller`, session `sess-caller`) and
-    /// a bystander session's (`task-a-bystander`, the lower id).
-    async fn seed_caller_and_bystander_claims(
+    /// The tasks `seed_lookup_claims` writes, lowest id first.
+    const LOOKUP_TASKS: [&str; 3] = ["task-0-bystander", "task-a-older", "task-b-newer"];
+
+    /// Seeds three due claims (`seen_at` ten minutes old) and returns that
+    /// stamp: `sess-caller` holds an older claim in `a` and a newer one in `b`;
+    /// `sess-bystander` holds the lowest id, in `a`. `b` is registered as the
+    /// probe namespace's project root, so a relative lookup with no
+    /// `project_root` writes its ledger row there, never to the checkout
+    /// running the tests.
+    async fn seed_lookup_claims(
         store: &Arc<dyn VectorStore>,
-        root: &std::path::Path,
-        aged: &str,
-    ) {
-        for (id, session) in [
-            ("task-a-bystander", "sess-bystander"),
-            ("task-b-caller", "sess-caller"),
+        a: &std::path::Path,
+        b: &std::path::Path,
+    ) -> String {
+        let ago = |secs: i64| {
+            (chrono::Utc::now() - chrono::Duration::seconds(secs))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
+        };
+        let aged = ago(600);
+        for (id, session, root, claimed) in [
+            ("task-0-bystander", "sess-bystander", a, ago(1200)),
+            ("task-a-older", "sess-caller", a, ago(1200)),
+            ("task-b-newer", "sess-caller", b, ago(900)),
         ] {
             let mut task = serde_json::Map::new();
             task.insert("status".into(), serde_json::json!("in_progress"));
@@ -22226,10 +22239,10 @@ mod tests {
                 },
                 worktree: Some(root.to_string_lossy().into_owned()),
                 branch: None,
-                claimed_at: Some(aged.to_string()),
+                claimed_at: Some(claimed),
                 last_claimed_at: None,
                 earlier_claims: vec![],
-                seen_at: Some(aged.to_string()),
+                seen_at: Some(aged.clone()),
                 ended: None,
                 revived_at: None,
                 end_event_ids: vec![],
@@ -22246,16 +22259,10 @@ mod tests {
                 .await
                 .expect("seed claimed task");
         }
-    }
-
-    /// Register `root` as the probe namespace's project root, so a relative
-    /// lookup with no `project_root` writes its `queries[]` row to `root`'s
-    /// ledger and never to the checkout running the tests.
-    async fn seed_probe_registry_root(store: &Arc<dyn VectorStore>, root: &std::path::Path) {
         let mut p = payload("Domain registry for probe");
         p.memory_type = "fact".to_string();
         p.metadata = crate::registry::registry_metadata(&["auth".to_string()]);
-        p.metadata["project_root"] = serde_json::json!(root.to_string_lossy());
+        p.metadata["project_root"] = serde_json::json!(b.to_string_lossy());
         store
             .upsert(
                 "probe",
@@ -22268,326 +22275,99 @@ mod tests {
             )
             .await
             .expect("seed the registry row");
+        aged
     }
 
-    /// The `queries[]` file-lookup rows in `root`'s session ledger.
-    fn lookup_rows_in(root: &std::path::Path) -> Vec<Value> {
+    /// The `queries[]` rows in `root`'s session ledger.
+    fn ledger_queries_in(root: &std::path::Path) -> Vec<Value> {
         let Ok(text) = std::fs::read_to_string(root.join(".NeuroStrata/session_queries.json"))
         else {
             return Vec::new();
         };
         let doc: Value = serde_json::from_str(&text).expect("valid ledger JSON");
-        doc["queries"]
-            .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .filter(|q| q["tool"] == "neurostrata_memories_for_file")
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        doc["queries"].as_array().cloned().unwrap_or_default()
     }
 
     /// A file lookup counts nothing on a task, so the claim heartbeat rests on
-    /// the dispatch receipt alone: a lookup that names the holder's session
-    /// renews its due `seen_at`, `stateless` or not, and leaves another
-    /// session's task row as it was.
+    /// the dispatch receipt alone. The receipt renews the named session's due
+    /// claim in the folder the call names as `project_root`, else the claim a
+    /// call naming no folder picks; the stdio proxy's `cwd` neither picks nor
+    /// renews a claim. The ledger row goes to `project_root`, else the
+    /// registered root. Every task row the receipt does not renew is left as
+    /// it was.
     #[tokio::test]
-    async fn file_lookup_dispatch_renews_only_the_callers_due_claim() {
-        type ArgsFor = fn(&str) -> Value;
-        let cases: [(&str, ArgsFor); 3] = [
-            ("neurostrata_memories_for_file", |root| {
-                serde_json::json!({
-                    "namespace": "probe", "path": "src/lib.rs",
-                    "project_root": root, "session_id": "sess-caller",
-                })
-            }),
-            ("neurostrata_context_plan", |root| {
-                serde_json::json!({
-                    "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
-                    "project_root": root, "session_id": "sess-caller",
-                })
-            }),
-            ("neurostrata_context_plan", |root| {
-                serde_json::json!({
-                    "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
-                    "project_root": root, "session_id": "sess-caller", "stateless": true,
-                })
-            }),
-        ];
-        for (tool, arguments) in cases {
-            let db = tempfile::tempdir().unwrap();
-            let store: Arc<dyn VectorStore> = Arc::new(
-                crate::store::ladybug::LadybugStore::for_testing(&db.path().join("db"), 4)
-                    .expect("open temp database"),
-            );
-            store.init("probe").await.expect("create the schema");
-            store
-                .upsert(
-                    "probe",
-                    &uuid::Uuid::new_v4().to_string(),
-                    StubEmbedder.embed("always use podman").await.unwrap(),
-                    payload("always use podman"),
-                )
-                .await
-                .expect("seed the rule");
-            let tmp = tempfile::tempdir().unwrap();
-            std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
-            let aged = (chrono::Utc::now() - chrono::Duration::seconds(600))
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string();
-            seed_caller_and_bystander_claims(&store, tmp.path(), &aged).await;
-            let bystander_before = store
-                .get("probe", "task-a-bystander")
-                .await
-                .unwrap()
-                .unwrap()
-                .1
-                .metadata;
-
-            let args = arguments(&tmp.path().to_string_lossy());
-            let request = JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(serde_json::json!(1)),
-                method: "tools/call".to_string(),
-                params: Some(serde_json::json!({ "name": tool, "arguments": args })),
-            };
-            let (bus, _seen) = recording_bus();
-            let reply = process_mcp_request(
-                request,
-                Arc::new(StubEmbedder),
-                store.clone(),
-                Arc::new(crate::ingest_jobs::IngestJobs::new()),
+    async fn file_lookup_receipt_renews_only_the_project_root_claim() {
+        const MFF: &str = "neurostrata_memories_for_file";
+        const PLAN: &str = "neurostrata_context_plan";
+        type ArgsFor = fn(&[String; 3]) -> Value;
+        // (tool, arguments over roots [a, b (registered), c], renewed task,
+        // root index holding the ledger row)
+        let cases: [(&str, ArgsFor, Option<&str>, usize); 6] = [
+            (
+                MFF,
+                |r| serde_json::json!({ "path": "src/lib.rs", "project_root": r[0] }),
+                Some("task-a-older"),
+                0,
+            ),
+            (
+                PLAN,
+                |r| serde_json::json!({ "files": ["src/lib.rs"], "project_root": r[0] }),
+                Some("task-a-older"),
+                0,
+            ),
+            (
+                PLAN,
+                |r| {
+                    serde_json::json!({
+                        "files": ["src/lib.rs"], "project_root": r[0], "stateless": true,
+                    })
+                },
+                Some("task-a-older"),
+                0,
+            ),
+            (
+                MFF,
+                |r| serde_json::json!({ "path": "src/lib.rs", "cwd": r[0] }),
+                Some("task-b-newer"),
+                1,
+            ),
+            (
+                PLAN,
+                |r| serde_json::json!({ "files": ["src/lib.rs"], "cwd": r[0] }),
+                Some("task-b-newer"),
+                1,
+            ),
+            (
+                MFF,
+                |r| serde_json::json!({ "path": "src/lib.rs", "project_root": r[2] }),
                 None,
-                bus,
-            )
-            .await;
-
-            let (_, caller) = store.get("probe", "task-b-caller").await.unwrap().unwrap();
-            let claim = crate::task::claim::read_claim(&caller.metadata["task"])
-                .expect("the caller's claim is still there");
-            let seen = claim
-                .seen_at
-                .as_deref()
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .unwrap_or_else(|| {
-                    panic!("{tool} {args}: the renewed claim keeps a seen_at: {reply}")
-                });
-            let aged_at = chrono::DateTime::parse_from_rfc3339(&aged).unwrap();
-            assert!(
-                seen > aged_at && seen.timestamp() <= chrono::Utc::now().timestamp(),
-                "{tool} {args}: the receipt moves the due seen_at forward: {seen} vs {aged}"
-            );
-            let doc: Value = serde_json::from_str(
-                &std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json"))
-                    .expect("session ledger written"),
-            )
-            .expect("valid ledger JSON");
-            let lookups: Vec<&Value> = doc["queries"]
-                .as_array()
-                .expect("queries[] exists")
-                .iter()
-                .filter(|q| q["tool"] == "neurostrata_memories_for_file")
-                .collect();
-            assert_eq!(lookups.len(), 1, "{tool} {args}: {doc}");
-            assert_eq!(
-                lookups[0]["session_id"],
-                serde_json::json!("sess-caller"),
-                "{tool} {args}: the lookup's session names its ledger row"
-            );
-            let stamps = &caller.metadata["task"];
-            for field in ["graph_queries_count", "graph_queried", "recent_queries"] {
-                assert!(stamps.get(field).is_none(), "{tool} {args}: {stamps}");
-            }
-            let (_, bystander) = store
-                .get("probe", "task-a-bystander")
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                bystander.metadata, bystander_before,
-                "{tool} {args}: another session's task is left as it was"
-            );
-        }
-    }
-
-    /// A file lookup's receipt renews in the folder the call names as
-    /// `project_root`, else in none. The stdio proxy injects its own `cwd`,
-    /// which may be another checkout than the claim's worktree; that call
-    /// still renews, while one naming another `project_root` does not.
-    #[tokio::test]
-    async fn file_lookup_receipt_renews_in_its_project_root_only() {
-        type ArgsFor = fn(&str) -> Value;
-        let cases: [(&str, ArgsFor, bool); 3] = [
-            (
-                "neurostrata_memories_for_file",
-                |other| {
-                    serde_json::json!({
-                        "namespace": "probe", "path": "src/lib.rs",
-                        "cwd": other, "session_id": "sess-caller",
-                    })
-                },
-                true,
-            ),
-            (
-                "neurostrata_context_plan",
-                |other| {
-                    serde_json::json!({
-                        "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
-                        "cwd": other, "session_id": "sess-caller",
-                    })
-                },
-                true,
-            ),
-            (
-                "neurostrata_memories_for_file",
-                |other| {
-                    serde_json::json!({
-                        "namespace": "probe", "path": "src/lib.rs",
-                        "project_root": other, "session_id": "sess-caller",
-                    })
-                },
-                false,
+                2,
             ),
         ];
-        for (tool, arguments, renews) in cases {
+        for (tool, arguments, renewed, ledger_at) in cases {
             let db = tempfile::tempdir().unwrap();
             let store: Arc<dyn VectorStore> = Arc::new(
                 crate::store::ladybug::LadybugStore::for_testing(&db.path().join("db"), 4)
                     .expect("open temp database"),
             );
             store.init("probe").await.expect("create the schema");
-            let tmp = tempfile::tempdir().unwrap();
-            std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
-            let other = tempfile::tempdir().unwrap();
-            std::fs::create_dir_all(other.path().join(".NeuroStrata")).unwrap();
-            let aged = (chrono::Utc::now() - chrono::Duration::seconds(600))
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string();
-            seed_caller_and_bystander_claims(&store, tmp.path(), &aged).await;
-            seed_probe_registry_root(&store, tmp.path()).await;
-
-            let args = arguments(&other.path().to_string_lossy());
-            let request = JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(serde_json::json!(1)),
-                method: "tools/call".to_string(),
-                params: Some(serde_json::json!({ "name": tool, "arguments": args })),
-            };
-            let (bus, _seen) = recording_bus();
-            let reply = process_mcp_request(
-                request,
-                Arc::new(StubEmbedder),
-                store.clone(),
-                Arc::new(crate::ingest_jobs::IngestJobs::new()),
-                None,
-                bus,
-            )
-            .await;
-
-            let (_, caller) = store.get("probe", "task-b-caller").await.unwrap().unwrap();
-            let claim = crate::task::claim::read_claim(&caller.metadata["task"])
-                .expect("the caller's claim is still there");
-            let seen = claim
-                .seen_at
-                .as_deref()
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .unwrap_or_else(|| panic!("{tool} {args}: the claim keeps a seen_at: {reply}"));
-            let aged_at = chrono::DateTime::parse_from_rfc3339(&aged).unwrap();
-            assert_eq!(
-                seen > aged_at,
-                renews,
-                "{tool} {args}: renewed = {renews} expected; seen_at {seen} vs {aged}: {reply}"
-            );
-            // The lookup row goes to the named project_root, else to the
-            // registered root: never to the checkout running the tests.
-            let (named, unnamed) = if args.get("project_root").is_some() {
-                (other.path(), tmp.path())
-            } else {
-                (tmp.path(), other.path())
-            };
-            assert_eq!(lookup_rows_in(named).len(), 1, "{tool} {args}: {reply}");
-            assert!(lookup_rows_in(unnamed).is_empty(), "{tool} {args}: {reply}");
-        }
-    }
-
-    /// A proxy `cwd` alone does not pick which of a session's claims a file
-    /// lookup renews. The session holds an older claim in the `cwd` folder and
-    /// a newer one elsewhere, both due: the lookup renews the newer one, as a
-    /// call with no folder does, and leaves the `cwd` folder's claim as it was.
-    #[tokio::test]
-    async fn a_proxy_cwd_neither_picks_nor_renews_a_file_lookups_claim() {
-        type ArgsFor = fn(&str) -> Value;
-        let cases: [(&str, ArgsFor); 2] = [
-            ("neurostrata_memories_for_file", |cwd| {
-                serde_json::json!({
-                    "namespace": "probe", "path": "src/lib.rs",
-                    "cwd": cwd, "session_id": "sess-caller",
-                })
-            }),
-            ("neurostrata_context_plan", |cwd| {
-                serde_json::json!({
-                    "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
-                    "cwd": cwd, "session_id": "sess-caller",
-                })
-            }),
-        ];
-        for (tool, arguments) in cases {
-            let db = tempfile::tempdir().unwrap();
-            let store: Arc<dyn VectorStore> = Arc::new(
-                crate::store::ladybug::LadybugStore::for_testing(&db.path().join("db"), 4)
-                    .expect("open temp database"),
-            );
-            store.init("probe").await.expect("create the schema");
-            let cwd_dir = tempfile::tempdir().unwrap();
-            let newer_dir = tempfile::tempdir().unwrap();
-            for d in [cwd_dir.path(), newer_dir.path()] {
-                std::fs::create_dir_all(d.join(".NeuroStrata")).unwrap();
+            let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+            for d in &dirs {
+                std::fs::create_dir_all(d.path().join(".NeuroStrata")).unwrap();
             }
-            let stamp = |secs: i64| {
-                (chrono::Utc::now() - chrono::Duration::seconds(secs))
-                    .format("%Y-%m-%dT%H:%M:%SZ")
-                    .to_string()
-            };
-            let aged = stamp(600);
-            for (id, root, claimed) in [
-                ("task-a-in-cwd", cwd_dir.path(), stamp(1200)),
-                ("task-b-newer", newer_dir.path(), stamp(900)),
-            ] {
-                let mut task = serde_json::Map::new();
-                task.insert("status".into(), serde_json::json!("in_progress"));
-                task.insert("title".into(), serde_json::json!(id));
-                task.insert("updated_at".into(), serde_json::json!(aged));
-                let c = crate::task::claim::Claim {
-                    holder: crate::task::claim::Holder {
-                        session_id: "sess-caller".to_string(),
-                        agent_id: None,
-                    },
-                    worktree: Some(root.to_string_lossy().into_owned()),
-                    branch: None,
-                    claimed_at: Some(claimed),
-                    last_claimed_at: None,
-                    earlier_claims: vec![],
-                    seen_at: Some(aged.clone()),
-                    ended: None,
-                    revived_at: None,
-                    end_event_ids: vec![],
-                    history: vec![],
-                    legacy: false,
-                    corrupt_downgraded: false,
-                };
-                crate::task::claim::write_claim(&mut task, &c, Some("agent"));
-                let mut p = payload(id);
-                p.memory_type = "task".to_string();
-                p.metadata = serde_json::json!({ "task": task });
-                store
-                    .upsert("probe", id, StubEmbedder.embed(id).await.unwrap(), p)
-                    .await
-                    .expect("seed claimed task");
+            let aged = seed_lookup_claims(&store, dirs[0].path(), dirs[1].path()).await;
+            let mut before = Vec::new();
+            for id in LOOKUP_TASKS {
+                before.push(store.get("probe", id).await.unwrap().unwrap().1.metadata);
             }
-            seed_probe_registry_root(&store, newer_dir.path()).await;
 
-            let args = arguments(&cwd_dir.path().to_string_lossy());
+            let roots = [0, 1, 2].map(|i| dirs[i].path().to_string_lossy().into_owned());
+            let mut args = arguments(&roots);
+            args["namespace"] = serde_json::json!("probe");
+            args["session_id"] = serde_json::json!("sess-caller");
+            if tool == PLAN {
+                args["trigger"] = serde_json::json!("file_touch");
+            }
             let request = JsonRpcRequest {
                 jsonrpc: "2.0".to_string(),
                 id: Some(serde_json::json!(1)),
@@ -22606,43 +22386,64 @@ mod tests {
             .await;
 
             let aged_at = chrono::DateTime::parse_from_rfc3339(&aged).unwrap();
-            for (id, renews) in [("task-a-in-cwd", false), ("task-b-newer", true)] {
-                let (_, row) = store.get("probe", id).await.unwrap().unwrap();
-                let seen = crate::task::claim::read_claim(&row.metadata["task"])
+            for (id, was) in LOOKUP_TASKS.into_iter().zip(before) {
+                let now = store.get("probe", id).await.unwrap().unwrap().1.metadata;
+                if Some(id) != renewed {
+                    assert_eq!(now, was, "{tool} {args}: {id} is left as it was: {reply}");
+                    continue;
+                }
+                let seen = crate::task::claim::read_claim(&now["task"])
                     .and_then(|c| c.seen_at)
                     .and_then(|t| chrono::DateTime::parse_from_rfc3339(&t).ok())
-                    .unwrap_or_else(|| panic!("{tool} {id}: the claim keeps a seen_at: {reply}"));
-                assert_eq!(
-                    seen > aged_at,
-                    renews,
-                    "{tool} {id}: renewed = {renews} expected; seen_at {seen}: {reply}"
+                    .unwrap_or_else(|| panic!("{tool} {args}: {id} keeps a seen_at: {reply}"));
+                assert!(
+                    seen > aged_at && seen.timestamp() <= chrono::Utc::now().timestamp(),
+                    "{tool} {args}: the receipt renews {id}: {seen} vs {aged}: {reply}"
                 );
+                for field in ["graph_queries_count", "graph_queried", "recent_queries"] {
+                    assert!(now["task"].get(field).is_none(), "{tool} {args}: {now}");
+                }
             }
-            assert_eq!(lookup_rows_in(newer_dir.path()).len(), 1, "{tool}: {reply}");
+            for (i, d) in dirs.iter().enumerate() {
+                let rows: Vec<Value> = ledger_queries_in(d.path())
+                    .into_iter()
+                    .filter(|q| q["tool"] == MFF)
+                    .collect();
+                assert_eq!(
+                    rows.len(),
+                    usize::from(i == ledger_at),
+                    "{tool} {args} root {i}"
+                );
+                for row in rows {
+                    assert_eq!(row["session_id"], "sess-caller", "{tool} {args}: {row}");
+                }
+            }
         }
     }
 
-    /// The lookup recorder itself renews no claim: called with the holder's
-    /// session while that claim is due, it leaves every task row as it was and
-    /// lists no tasks. Renewal belongs to the dispatch receipt alone, so a
-    /// handler-side renewal brought back would fail here.
+    /// The file-lookup recorder lists no tasks and writes no task row, so a
+    /// due claim is left to the dispatch receipt: a handler-side renewal or a
+    /// task listing brought back would fail here. Control: a counting lookup
+    /// lists the tasks and counts on one, and when that listing fails it still
+    /// writes its ledger row.
     #[tokio::test]
-    async fn file_lookup_recorder_leaves_a_due_claim_to_the_receipt() {
-        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+    async fn file_lookup_recorder_lists_no_tasks_and_leaves_a_due_claim_to_the_receipt() {
+        use crate::guard::testkit::{ListFailure, MockStore};
+        let mock = Arc::new(MockStore::new());
         let store: Arc<dyn VectorStore> = mock.clone();
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
-        let aged = (chrono::Utc::now() - chrono::Duration::seconds(600))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        seed_caller_and_bystander_claims(&store, tmp.path(), &aged).await;
+        let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
+        for d in &dirs {
+            std::fs::create_dir_all(d.path().join(".NeuroStrata")).unwrap();
+        }
+        let (a, b) = (dirs[0].path(), dirs[1].path());
+        seed_lookup_claims(&store, a, b).await;
         let mut before = Vec::new();
-        for id in ["task-a-bystander", "task-b-caller"] {
+        for id in LOOKUP_TASKS {
             before.push(store.get("probe", id).await.unwrap().unwrap().1.metadata);
         }
         let lists_before = mock.list_calls();
 
-        let root = tmp.path().to_string_lossy().into_owned();
+        let root = a.to_string_lossy().into_owned();
         for tool in ["neurostrata_memories_for_file", "neurostrata_context_plan"] {
             record_graph_query_for_caller_root(
                 &store,
@@ -22654,22 +22455,67 @@ mod tests {
             )
             .await;
         }
-
         assert_eq!(
             mock.list_calls(),
             lists_before,
             "the recorder lists no tasks"
         );
-        for (id, was) in ["task-a-bystander", "task-b-caller"].iter().zip(before) {
+        for (id, was) in LOOKUP_TASKS.into_iter().zip(before) {
             let now = store.get("probe", id).await.unwrap().unwrap().1.metadata;
             assert_eq!(now, was, "{id}: the recorder leaves the task row as it was");
         }
-        let doc: Value = serde_json::from_str(
-            &std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json"))
-                .expect("session ledger written"),
+        let rows = ledger_queries_in(a);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(
+            rows.iter().all(|q| q["session_id"] == "sess-caller"),
+            "{rows:?}"
+        );
+
+        let count = || {
+            mock.metadata_of("probe", "task-0-bystander").unwrap()["task"]["graph_queries_count"]
+                .clone()
+        };
+        crate::task::record_graph_query_with_root(
+            &store,
+            "probe",
+            "neurostrata_locate",
+            "q",
+            Some(&root),
         )
-        .expect("valid ledger JSON");
-        assert_eq!(doc["queries"].as_array().map(Vec::len), Some(2), "{doc}");
+        .await;
+        assert!(
+            mock.list_calls() > lists_before,
+            "a counted lookup lists the tasks"
+        );
+        assert_eq!(
+            count(),
+            serde_json::json!(1),
+            "a counted lookup counts once"
+        );
+
+        mock.fail_list("probe", "task", ListFailure::Other, 1);
+        let lists = mock.list_calls();
+        crate::task::record_graph_query_with_root(
+            &store,
+            "probe",
+            "neurostrata_locate",
+            "src/main.rs",
+            Some(&root),
+        )
+        .await;
+        assert_eq!(mock.list_calls(), lists + 1, "the task listing was tried");
+        let rows = ledger_queries_in(a);
+        assert_eq!(
+            rows.len(),
+            4,
+            "a failed listing still writes the row: {rows:?}"
+        );
+        assert_eq!(rows[3]["query"], "src/main.rs", "{rows:?}");
+        assert_eq!(
+            count(),
+            serde_json::json!(1),
+            "a failed listing counts nothing"
+        );
     }
 
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`
@@ -30183,7 +30029,7 @@ mod tests {
     /// The T_DIFF escalation trigger is fed by a caller-supplied scope count,
     /// so `staged_file_count` must be a declared (optional) schema property.
     #[tokio::test]
-    async fn memories_for_file_schema_declares_optional_staged_file_count() {
+    async fn memories_for_file_schema_declares_optional_staged_file_count_and_session_id() {
         let (store, _) = store_with_one_rule("probe").await;
         let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
         let request = JsonRpcRequest {
@@ -30211,43 +30057,12 @@ mod tests {
                 .any(|v| v.as_str() == Some("staged_file_count")),
             "staged_file_count must stay optional (absent = no diff-tour trigger)"
         );
-    }
-
-    /// The dispatch receipt renews the claim of the session a lookup names, so
-    /// a schema-driven client must be able to send `session_id`: the schema
-    /// declares it, and leaves it optional.
-    #[tokio::test]
-    async fn memories_for_file_schema_declares_optional_session_id() {
-        let (store, _) = store_with_one_rule("probe").await;
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".to_string(),
-            id: Some(serde_json::json!(1)),
-            method: "tools/list".to_string(),
-            params: Some(serde_json::json!({})),
-        };
-        let (bus, _seen) = recording_bus();
-        let response = process_mcp_request(
-            request,
-            Arc::new(StubEmbedder),
-            store,
-            Arc::new(crate::ingest_jobs::IngestJobs::new()),
-            None,
-            bus,
-        )
-        .await;
-        let tool = response["result"]["tools"]
-            .as_array()
-            .expect("tools/list returns an array")
-            .iter()
-            .find(|t| t["name"] == "neurostrata_memories_for_file")
-            .expect("memories_for_file tool must be listed")
-            .clone();
-        let schema = &tool["inputSchema"];
+        // The dispatch receipt renews the claim of the session a lookup
+        // names, so a schema-driven client must be able to send `session_id`.
         assert_eq!(
             schema["properties"]["session_id"]["type"], "string",
             "{schema}"
         );
-        let required = schema["required"].as_array().expect("required array");
         assert!(
             !required.iter().any(|v| v.as_str() == Some("session_id")),
             "session_id stays optional: {schema}"
