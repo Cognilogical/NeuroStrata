@@ -766,35 +766,6 @@ fn safe_event_id(event_id: &str) -> String {
         .collect()
 }
 
-/// Whether any task the session holds already carries a handoff note for this
-/// untimed end event: a repeated end report must spare a revived claim even
-/// when that claim got no handoff on the first report.
-fn session_saw_event(rows: &[SearchResult], session: &str, event_id: &str) -> bool {
-    let safe = safe_event_id(event_id);
-    if safe.is_empty() {
-        return false;
-    }
-    let suffix = format!(" [event_id:{safe}]");
-    rows.iter().any(|row| {
-        row.payload
-            .metadata
-            .get("task")
-            .and_then(|task| task.get("history"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|entry| {
-                entry.get("session").and_then(Value::as_str) == Some(session)
-                    && entry
-                        .get("note")
-                        .and_then(Value::as_str)
-                        .is_some_and(|note| {
-                            note.starts_with("handoff (") && note.ends_with(&suffix)
-                        })
-            })
-    })
-}
-
 impl Handoff<'_> {
     fn note(&self, status: &str, at: &str, kept_message: Option<(&str, &str)>) -> String {
         // The reason is client text rendered to the next agent (P3-8): no
@@ -1392,9 +1363,6 @@ async fn note_session_tasks(
     } else {
         worked_on(&rows, session, &at)
     };
-    let saw_event = handoff
-        .event_id
-        .is_some_and(|event_id| session_saw_event(&rows, session, event_id));
     let mut rows = rows;
     // The handoff target first: a harness that exits can drop the request
     // after the first write, and a replay lands the remaining ends.
@@ -1469,9 +1437,9 @@ async fn note_session_tasks(
         // stamp: a client clock ahead can make a resent end look later than
         // the revival. One with an id this claim has not applied is a new
         // end, even in the revival's own second (stamps are whole seconds).
-        // Both are judged from this claim's own ids, not the session's
-        // notes: after a partial write the claim that missed the end must
-        // still take it on the retry.
+        // Both are judged from this claim's own ids and notes, never the
+        // session's other tasks, timed or untimed: after a partial write the
+        // claim that missed the end must still take it on the retry.
         let new_end_event = safe_end_event.is_some() && !saw_claim_event;
         let replayed_end = end
             && (saw_claim_event
@@ -1479,7 +1447,7 @@ async fn note_session_tasks(
                 || (event_at.is_none()
                     && held.revived_at.is_some()
                     && safe_end_event.is_some()
-                    && (saw_claim_event || repeat || saw_event)));
+                    && repeat));
         let ending = end && live && !replayed_end;
         if !is_target && !ending {
             continue;
@@ -5172,6 +5140,56 @@ mod tests {
             claim_of(&f.store, "t-2").await.ended.is_some(),
             "the retry ends the claim that missed the end: {reply}"
         );
+    }
+
+    /// The untimed variant: two revived claims and an end whose stamp the
+    /// daemon does not trust. After a partial write the retry still ends the
+    /// claim that missed it, judged by that claim's own applied ids and not
+    /// by the event id in the other task's handoff note.
+    #[tokio::test]
+    async fn an_untimed_retry_after_a_partial_write_ends_the_claim_that_missed_it() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
+        agent_note(&f, "t-1", "ses-a", NOW + 20).await;
+        for id in ["t-1", "t-2"] {
+            let (mut task, vector) = load_task(&f.store, NS, id).await.unwrap();
+            let mut c = claim::read_claim(&task_value(&task)).unwrap();
+            c.revived_at = Some(utc(NOW + 30));
+            c.seen_at = Some(utc(NOW + 30));
+            claim::write_claim(task_obj_mut(&mut task.payload), &c, None);
+            f.store.upsert(NS, id, vector, task.payload).await.unwrap();
+        }
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(false),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
+        });
+        let store: Arc<dyn VectorStore> = flaky.clone();
+        let mut body = event("end", "ses-a", &f.root());
+        body["occurred_at"] = json!(utc(NOW + 3600)); // not trusted: untimed
+        body["event_id"] = json!("evt-1");
+        let end = SessionEvent::from_json(&body);
+        let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 40).await;
+        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(
+            claim_of(&f.store, "t-1").await.ended.is_some(),
+            "t-1 landed"
+        );
+        assert!(
+            claim_of(&f.store, "t-2").await.ended.is_none(),
+            "t-2 did not"
+        );
+
+        *flaky.fail_write_id.lock().unwrap() = None;
+        let reply = handle_session_event_at(end, store, "admin", NOW + 41).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert!(
+            claim_of(&f.store, "t-2").await.ended.is_some(),
+            "the retry ends the claim that missed the end: {reply}"
+        );
+        assert!(claim_of(&f.store, "t-1").await.ended.is_some());
     }
 
     /// A revived claim that got no handoff is still spared a repeated timed
