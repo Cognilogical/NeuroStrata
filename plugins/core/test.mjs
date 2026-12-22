@@ -19634,6 +19634,83 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  it('a report is checked for age right before each send, so slow answers never carry one past the window', async () => {
+    const received = []
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        received.push({ body: JSON.parse(text), at: Date.now() })
+        setTimeout(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+        }, 1000)
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    const root = folder()
+    try {
+      const now = Date.now()
+      const ttl = SESSION_EVENT_PENDING_TTL_MS
+      // Left to live: 0.5 s, 1.5 s, 1.8 s and a fresh one. Each answer
+      // takes 1 s, so the third is past the window when its turn comes.
+      queuePendingSessionEvent(root, report('end', 'ses-a'), now - ttl + 500)
+      queuePendingSessionEvent(root, report('end', 'ses-b'), now - ttl + 1500)
+      queuePendingSessionEvent(root, report('end', 'ses-c'), now - ttl + 1800)
+      queuePendingSessionEvent(root, report('end', 'ses-d'), now)
+      const client = new LifecycleClient({
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        token: null,
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(
+        received.map((r) => r.body.session_id),
+        ['ses-a', 'ses-b', 'ses-d']
+      )
+      for (const r of received)
+        assert.ok(
+          r.at - Date.parse(r.body.occurred_at) <= ttl,
+          `${r.body.session_id} sent ${r.at - Date.parse(r.body.occurred_at)} ms after it happened`
+        )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a report is as old as its event time when that is older than its queue time', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const old = new Date(
+        Date.now() - SESSION_EVENT_PENDING_TTL_MS - 20 * 1000
+      ).toISOString()
+      queuePendingSessionEvent(root, {
+        ...report('end', 'ses-a'),
+        occurred_at: old
+      })
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      const sent = await client.sendSessionEvent(
+        { ...report('end', 'ses-b'), occurred_at: old },
+        root
+      )
+      assert.equal(sent.ok, false)
+      assert.deepEqual(d.reports, [], 'neither stale report is sent')
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   // An older plugin queued reports without an event_id. An id the daemon
   // never saw would make a resent end in a revival's second look like a new
   // end, so such a report goes out without one, judged as before.

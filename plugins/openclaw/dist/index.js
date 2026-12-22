@@ -2390,6 +2390,17 @@ function expendablePendingEvent(e, list) {
  *  goes wholesale — never one half of a pair while the other stays (P2-4).
  *  `excludeId` removes one report before the cap is applied, so dropping an
  *  over-cap report cannot evict another. */
+/** Whether a report is too old to send: its age runs from the older of
+ *  when it was queued and when it happened (`occurred_at`), because the
+ *  daemon judges the event time. Checked again right before each send, so
+ *  slow answers cannot carry a report past the daemon's trust window. */
+function pendingEventExpired(e, now) {
+    const happened = typeof e.body.occurred_at === 'string'
+        ? Date.parse(e.body.occurred_at)
+        : Number.NaN;
+    const start = Number.isFinite(happened) ? Math.min(e.at, happened) : e.at;
+    return now - start > SESSION_EVENT_PENDING_TTL_MS;
+}
 function livePendingEvents(raw, now, cap = SESSION_EVENT_PENDING_MAX, excludeId, owned = () => true, protectedId) {
     if (!Array.isArray(raw))
         return [];
@@ -2402,7 +2413,7 @@ function livePendingEvents(raw, now, cap = SESSION_EVENT_PENDING_MAX, excludeId,
         .map((e, i) => typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` })
         .filter((e) => e.id !== excludeId &&
         e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
-        now - e.at <= SESSION_EVENT_PENDING_TTL_MS)
+        !pendingEventExpired(e, now))
         .sort((a, b) => a.at - b.at);
     while (live.filter(owned).length > cap) {
         // The newest entry is never the expendable one dropped here: a pair's
@@ -2727,6 +2738,13 @@ export class NeuroStrataMCPClient {
                 this.pendingRoot = projectRoot;
             return { ok: false, status: 0 };
         }
+        // The flush above may have waited on slow answers: a report past the
+        // window is dropped, not sent for the daemon to stamp at receipt.
+        if (pendingEventExpired({ at: now, body }, Date.now())) {
+            if (entry)
+                dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) => sessionEventOwned(e, auth, !this.token));
+            return { ok: false, status: 0 };
+        }
         const result = await this.postSessionEvent(body);
         if (entry) {
             if (result.ok || !sessionEventRetriable(result.status)) {
@@ -2769,6 +2787,12 @@ export class NeuroStrataMCPClient {
                 continue;
             if (!sessionEventOwned(e, binding, !this.token))
                 continue;
+            // Age is checked again before each send: earlier slow answers may
+            // have carried this report past the daemon's trust window.
+            if (pendingEventExpired(e, Date.now())) {
+                dropPendingSessionEvent(projectRoot, e.id, Date.now(), owned);
+                continue;
+            }
             const result = await this.postSessionEvent(pendingBody(e));
             if (!result.ok && sessionEventRetriable(result.status)) {
                 this.pendingRoot = projectRoot;
