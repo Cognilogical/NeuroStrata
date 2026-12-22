@@ -2500,6 +2500,21 @@ def _resolve_vis_target(
     return None
 
 
+def _resolve_self_module(module: str, tail: tuple[str, ...]) -> str | None:
+    """Resolve a `self`-rooted import path against its enclosing module."""
+    current = module
+    for seg in tail:
+        if seg == "self":
+            continue
+        if seg == "super":
+            current = _parent_module(current)
+            if not current:
+                return None
+            continue
+        current = f"{current}::{seg}" if current else seg
+    return current
+
+
 def _fail_closed_use_metadata(is_pub: bool = False) -> dict:
     return {
         "valid": False,
@@ -2619,6 +2634,7 @@ def _parse_use_item_metadata(item_tokens: list[Token]) -> dict:
                 meta["uses_super"] = True
             if segs[0] == "self":
                 meta["uses_self"] = True
+                meta.setdefault("self_tails", set()).add(tuple(effective[1:]))
             elif segs[0] not in ("crate", "super"):
                 meta["root_segments"].add(_normalized_ident_text(segs[0]))
                 if len(effective) == 1:
@@ -2655,6 +2671,7 @@ def _parse_use_item_metadata(item_tokens: list[Token]) -> dict:
                     meta["uses_super"] = True
                 if segs[0] == "self":
                     meta["uses_self"] = True
+                    meta.setdefault("self_tails", set()).add(tuple(segs[1:]))
                 elif segs[0] not in ("crate", "super"):
                     meta["root_segments"].add(_normalized_ident_text(segs[0]))
             meta["is_glob"] = True
@@ -2696,6 +2713,7 @@ def _parse_use_item_metadata(item_tokens: list[Token]) -> dict:
                         meta["uses_super"] = True
                     if segs[0] == "self":
                         meta["uses_self"] = True
+                        meta.setdefault("self_tails", set()).add(tuple(segs[1:]))
                     elif segs[0] not in ("crate", "super"):
                         meta["root_segments"].add(_normalized_ident_text(segs[0]))
                 meta["is_glob"] = True
@@ -2901,6 +2919,15 @@ def _verify_inherited_macro_scope(
                         or cur_vis_target is None
                         or base_vis_target != cur_vis_target
                     )
+                base_self_module = base_module
+                base_mod_rename = base_to_current_key.get(f"mod:{base_module}")
+                if base_mod_rename is not None and base_mod_rename.startswith("mod:"):
+                    base_self_module = base_mod_rename[len("mod:") :]
+                self_targets_differ = any(
+                    _resolve_self_module(base_self_module, tail)
+                    != _resolve_self_module(current_module, tail)
+                    for tail in use_meta.get("self_tails") or {()}
+                )
                 if not use_meta["valid"]:
                     failures.append(
                         f"changed: inherited macro scope for {base_item['key']} "
@@ -2940,7 +2967,7 @@ def _verify_inherited_macro_scope(
                         f"(moved to {current_item['key']}; module use bindings changed "
                         f"parent module: base={base_module}, current={current_module})"
                     )
-                elif use_meta["uses_self"] and base_module != current_module:
+                elif use_meta["uses_self"] and self_targets_differ:
                     failures.append(
                         f"changed: inherited macro scope for {base_item['key']} "
                         f"(moved to {current_item['key']}; module use binding resolves "

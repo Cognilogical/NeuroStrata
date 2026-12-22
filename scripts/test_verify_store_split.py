@@ -3991,6 +3991,7 @@ pub(crate) type Alias<T> = Vec<T>;
                     "has_underscore_alias": False,
                     "uses_super": False,
                     "uses_self": True,
+                    "self_tails": {("sub",), ("sub", "r#type")},
                     "has_single_segment": False,
                     "root_segments": set(),
                     "bound_names": {"sub", "match"},
@@ -4059,6 +4060,7 @@ pub(crate) type Alias<T> = Vec<T>;
                     "has_underscore_alias": False,
                     "uses_super": True,
                     "uses_self": True,
+                    "self_tails": {("super",)},
                     "has_single_segment": False,
                     "root_segments": set(),
                     "bound_names": {"parent"},
@@ -4093,6 +4095,7 @@ pub(crate) type Alias<T> = Vec<T>;
                     "has_underscore_alias": False,
                     "uses_super": False,
                     "uses_self": True,
+                    "self_tails": {()},
                     "has_single_segment": False,
                     "root_segments": set(),
                     "bound_names": {"d"},
@@ -4110,6 +4113,7 @@ pub(crate) type Alias<T> = Vec<T>;
                     "has_underscore_alias": False,
                     "uses_super": False,
                     "uses_self": True,
+                    "self_tails": {()},
                     "has_single_segment": False,
                     "root_segments": set(),
                     "bound_names": {"d"},
@@ -4144,6 +4148,7 @@ pub(crate) type Alias<T> = Vec<T>;
                     "has_underscore_alias": False,
                     "uses_super": True,
                     "uses_self": True,
+                    "self_tails": {("super",)},
                     "has_single_segment": False,
                     "root_segments": set(),
                     "bound_names": set(),
@@ -6678,6 +6683,47 @@ fn b() {}
             encoding="utf-8",
         )
         result = verify(abs_base, abs_root, "--move-map", str(abs_map))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # An approved enclosing-module rename keeps the same logical module, so an
+        # in-place `self` alias must still pass (Mistral R5 P2).
+        ren_root = self.root / "self-relocate-module-rename"
+        write(
+            ren_root,
+            "src/store/ladybug.rs",
+            "mod origin {\n"
+            "    pub use self as d;\n"
+            "    fn inner() -> i32 { 1 }\n"
+            "}\n",
+        )
+        ren_base = self.root / "self-relocate-module-rename.json"
+        self.assertEqual(inventory(ren_root, ren_base).returncode, 0)
+        write(
+            ren_root,
+            "src/store/ladybug.rs",
+            "mod renamed {\n"
+            "    pub use self as d;\n"
+            "    fn inner() -> i32 { 1 }\n"
+            "}\n",
+        )
+        ren_map = self.root / "self-relocate-module-rename-map.json"
+        ren_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "mod:store::ladybug::origin": "mod:store::ladybug::renamed",
+                        "use:store::ladybug::origin::import#1": (
+                            "use:store::ladybug::renamed::import#1"
+                        ),
+                        "fn:store::ladybug::origin::inner": (
+                            "fn:store::ladybug::renamed::inner"
+                        ),
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(ren_base, ren_root, "--move-map", str(ren_map))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
