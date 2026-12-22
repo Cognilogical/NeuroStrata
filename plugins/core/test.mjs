@@ -2752,6 +2752,10 @@ describe('file touch through context_plan', () => {
           child.stdin.end(event)
         })
         assert.ok(stdout.trim().startsWith('{'), `${harness}: a reply`)
+        assert.ok(
+          stdout.includes('Always claim a task before editing files.'),
+          `${harness}: the confirmed reply carries the memory`
+        )
         const calls = counters.contextPlanArgs.filter(
           (args) => args.session_id === session
         )
@@ -3621,6 +3625,42 @@ describe('file touch through context_plan', () => {
       resetModuleState()
     }
   })
+
+  for (const [label, queued] of [
+    ['an ordinary retry', ['old']],
+    ['a wildcard retry', ['*']]
+  ]) {
+    it(`keeps a give-back queued while ${label} is in flight`, async () => {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetEvicted()
+      const session = { session_id: `s-race-${queued[0]}` }
+      const key = __giveBackTest.giveBackKey('pref-ns', session)
+      __giveBackTest.failed().set(key, [...queued])
+      const { server, calls } = await scriptedDaemon((args) => {
+        if (args.forget_request) {
+          // Another touch's give-back fails while this retry is in flight.
+          const now = __giveBackTest.failed().get(key) ?? []
+          __giveBackTest.failed().set(key, [...now, 'late'])
+        }
+        return { files: (args.files ?? []).map((path) => ({ path })) }
+      })
+      try {
+        await prefetchMemoriesForFiles('pref-ns', ['src/race.ts'], {
+          sessionId: session.session_id
+        })
+        assert.deepEqual(calls[0].forget_request, queued)
+        assert.deepEqual(
+          __giveBackTest.failed().get(key),
+          ['late'],
+          'only what the retry sent leaves the queue'
+        )
+      } finally {
+        __giveBackTest.failed().clear()
+        server.close()
+        resetModuleState()
+      }
+    })
+  }
 
   it('sends a wildcard recovery once for a session evicted by the failed give-back key bound', async () => {
     __giveBackTest.failed().clear()

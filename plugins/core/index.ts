@@ -9514,7 +9514,10 @@ export async function prefetchMemoriesForFiles(
   }
   const requestId = randomUUID()
   const retryKey = giveBackKey(namespace, session)
-  const queuedRetry = sessionId ? (failedGiveBacks.get(retryKey) ?? []) : []
+  // A copy: another touch may add to the queue while this call is in flight.
+  const queuedRetry = sessionId
+    ? [...(failedGiveBacks.get(retryKey) ?? [])]
+    : []
   const overflowRecovery = Boolean(
     sessionId && giveBackOverflowRecovery(retryKey)
   )
@@ -9537,10 +9540,9 @@ export async function prefetchMemoriesForFiles(
       )
     )
     if (retry.length > 0) {
-      // A wildcard covers the whole queue; otherwise keep what another touch
-      // queued meanwhile.
-      if (retry.includes(FORGET_ALL_MARKER)) failedGiveBacks.delete(retryKey)
-      else dropSent(failedGiveBacks, retryKey, retry)
+      // A wildcard covers the queue as it was sent, not what another touch
+      // queued while this call was in flight.
+      dropSent(failedGiveBacks, retryKey, [...queuedRetry, ...retry])
       if (retry.includes(FORGET_ALL_MARKER)) forgetGiveBackEvicted(retryKey)
     }
     if (settled.length > 0) dropSent(settledPending, retryKey, settled)
@@ -11818,7 +11820,8 @@ const executeAfterHandler = async (
           snippets = await prefetchMemoriesForFile(config.namespace, fp, {
             recordLedgerDir: config.projectRoot,
             resolved,
-            // Confirmed right after the lookup, so a lost reply is resent.
+            // A daemon reply lost in transit is not counted. The confirm
+            // comes before event.result is written below.
             pending: true,
             sessionId: prefetchSessionId,
             ...(agentId ? { agentId } : {})
