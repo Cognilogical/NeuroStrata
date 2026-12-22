@@ -28,6 +28,10 @@ checks only that part.
 | `<agent> next`           | The agent's next session in the same folder gets the last handoff note, whole, in its first request that offers tools, and the task has one end note.                                                                                                                                                                                                    |
 | `<agent> corrected-rule` | After a pinned rule is corrected, the next session's first request that offers tools has the new text, and no request has the old one.                                                                                                                                                                                                                   |
 | `<agent> next-session`   | The agent program ran its next session and ended without an error.                                                                                                                                                                                                                                                                                       |
+| `<agent> cold-start`     | With the daemon stopped, the agent's own session starts it: its first NeuroStrata call is answered, and exactly one daemon runs.                                                                                                                                                                                                                         |
+| `<agent> mid-rule`       | When the pinned rule is corrected during a running session, a later request in that session has the new text.                                                                                                                                                                                                                                            |
+| `<agent> across-restart` | When the daemon is restarted cleanly during a running session (stopped, then a new one started), the agent's next NeuroStrata call reaches the new daemon.                                                                                                                                                                                               |
+| `<agent> live-session`   | The agent program ran this third session and ended without an error.                                                                                                                                                                                                                                                                                     |
 | `upgrade`                | The program reads back the rule, fact and task that the older release wrote, by the same rule as `kept`.                                                                                                                                                                                                                                                 |
 | `stop`                   | Every `neurostrata-mcp shutdown` in the run worked, and at least one ran.                                                                                                                                                                                                                                                                                |
 
@@ -141,6 +145,8 @@ script:
 - `claude file-memory` and `codex file-memory`: the plugin sends a known epoch
   of 0 from a process that has seen none, and Claude Code and Codex start a new
   process for every hook, so the fact is sent again on every touch.
+- `mid-rule`, in all three agents: NeuroStrata does not yet send a corrected
+  rule to sessions that are already running.
 
 v1.19.1 writes `storage_hygiene.buffer_pool_mb` into every new config, and
 newer programs refuse that megabyte key by design. Before `upgrade` starts the
@@ -165,6 +171,12 @@ handoff notes either, so `compact`, `after-compact`, `end` and `next` fail.
 - The model is scripted. Nothing here checks that a real model follows a rule,
   or how well search ranks.
 - Linux only. Windows, macOS, Copilot CLI, Hermes and OpenClaw are not covered.
+- `/clear` is tested in no agent yet. Codex can clear only in an interactive
+  terminal session, which needs a pseudo-terminal; `codex exec`, which the test
+  drives, has no `/clear`.
+- `across-restart` stops the daemon cleanly. A crash is not tested here:
+  whether written memories survive a killed daemon is a test of the store's
+  write-ahead log, not of an agent session.
 
 ## Raising the agent versions
 

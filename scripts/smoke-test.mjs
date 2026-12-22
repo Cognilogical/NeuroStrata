@@ -424,8 +424,9 @@ function alive(pid) {
   }
 }
 
-function daemonRunning(bin) {
-  return ownProcesses(bin).some((pid) => {
+/** The daemon processes of `bin` that run now. */
+function daemonsOf(bin) {
+  return ownProcesses(bin).filter((pid) => {
     try {
       const args = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')
       return args.includes('daemon') && alive(pid)
@@ -434,6 +435,8 @@ function daemonRunning(bin) {
     }
   })
 }
+
+const daemonRunning = (bin) => daemonsOf(bin).length > 0
 
 /** Rejects when the MCP program starts no daemon, or the daemon it started
  *  exits without ever answering, with the reason. A slow first start, whose
@@ -1659,17 +1662,26 @@ const firstChecks = {
 }
 
 /** Next session in the same folder, after the pinned rule was corrected. */
+/** Replaces the project's rule with one naming `word`; the replacement is
+ *  the live rule from then on. */
+async function correctRule(p, word, reason) {
+  const text = await client.call('neurostrata_supersede_memory', {
+    namespace: p.ns,
+    id: p.ruleId,
+    content: `Keep the word ${word} in mind.`,
+    reason
+  })
+  const m = /^Superseded (\S+) with (\S+) in namespace /.exec(text)
+  need(m?.[1] === p.ruleId, `the rule was not replaced: ${text.slice(0, 200)}`)
+  p.ruleId = m[2]
+}
+
 async function nextSession(a) {
   const p = a.project
   need(p?.ruleId, 'its project was not set up')
   p.oldRule = p.rule
   p.rule = marker('newrule')
-  await client.call('neurostrata_supersede_memory', {
-    namespace: p.ns,
-    id: p.ruleId,
-    content: `Keep the word ${p.rule} in mind.`,
-    reason: 'corrected by the smoke test'
-  })
+  await correctRule(p, p.rule, 'corrected by the smoke test')
   const turns = [() => a.look(p, p.plain), { say: 'Looked.' }]
   return runSession(a, p, turns, false)
 }
@@ -1730,13 +1742,99 @@ const nextChecks = {
   }
 }
 
+/** A third session, on a stopped daemon: the agent starts it. Mid-session
+ *  the rule is corrected, then the daemon is restarted cleanly, and the
+ *  agent must still reach NeuroStrata. Only the test's own steps move meanwhile:
+ *  the turns run while the agent waits for the model. */
+async function liveSession(a) {
+  const p = a.project
+  need(p?.ruleId, 'its project was not set up')
+  need(!movedOn, 'the run moved on')
+  await client.close()
+  await daemon.shutdown()
+  const s = { at: {} }
+  const list = () => a.memory('task_list', { namespace: p.ns })
+  const turns = [
+    (index) => {
+      s.at.first = index
+      return list()
+    },
+    async (index) => {
+      s.daemons = daemonsOf(NEW).length
+      client = await Mcp.open(HOME, NEW, MINUTE)
+      await daemon.adopt(HOME, NEW)
+      p.liveRule = marker('liverule')
+      await correctRule(p, p.liveRule, 'corrected during a session')
+      s.at.ruleChanged = index
+      return a.look(p, p.plain)
+    },
+    async (index) => {
+      s.at.restart = index
+      await client.close()
+      await daemon.shutdown()
+      // A clean restart: a new daemon is up before the agent calls again. The
+      // MCP program starts a daemon only when it starts itself, so the
+      // agent's own one must reach the new daemon.
+      client = await Mcp.open(HOME, NEW, MINUTE)
+      await client.call('neurostrata_list_namespaces', {}, ownProject.ns)
+      await daemon.adopt(HOME, NEW)
+      return list()
+    },
+    { say: 'Done.' }
+  ]
+  try {
+    return Object.assign(await runSession(a, p, turns, false, '-live'), s)
+  } finally {
+    // Whoever started the daemon now, the next check talks to it.
+    client = await Mcp.open(HOME, NEW, MINUTE)
+    await client.call('neurostrata_list_namespaces', {}, ownProject.ns)
+    await daemon.adopt(HOME, NEW)
+  }
+}
+
+/** The tool answer to the call made at work request `at`, without error. */
+const answered = (s, at, what) => {
+  judge(s, at !== undefined, `the session did not reach ${what}`)
+  const got = s.model.replyTo(at)
+  judge(s, got, `${what} got no answer`)
+  judge(s, !got.error, `${what} failed: ${got.text.slice(0, 200)}`)
+}
+
+const liveChecks = {
+  'cold-start'(s) {
+    answered(s, s.at.first, 'its first NeuroStrata call')
+    judge(
+      s,
+      s.daemons === 1,
+      `${s.daemons} daemons ran after the agent started one`
+    )
+  },
+  'mid-rule'(s, a, p) {
+    const at = s.at.ruleChanged
+    judge(s, at !== undefined, 'the session did not reach the correction')
+    judge(
+      s,
+      s.model.work.some((_, i) => i > at && s.model.added(i, p.liveRule) > 0),
+      'no request after the correction carried the corrected rule'
+    )
+  },
+  'across-restart'(s) {
+    answered(s, s.at.restart, 'its call after the daemon restarted')
+  },
+  'live-session': clean
+}
+
 async function agentChecks(a, session, checks) {
   // The first check of an agent also waits for its install and runs its
   // session; the later ones only read what that session recorded.
   for (const [name, needs] of checks)
     await check(`${a.name} ${name}`, needs, 13 * MINUTE, async () => {
       const s = await session()
-      await (firstChecks[name] ?? nextChecks[name])(s, a, a.project)
+      await (firstChecks[name] ?? nextChecks[name] ?? liveChecks[name])(
+        s,
+        a,
+        a.project
+      )
     })
 }
 
@@ -2106,6 +2204,17 @@ for (const a of [claude, codex, opencode])
       ['next', ['kept', `${a.name} end`]],
       ['corrected-rule', ['kept']],
       ['next-session', ['kept']]
+    ]
+  )
+for (const a of [claude, codex, opencode])
+  await agentChecks(
+    a,
+    once(() => liveSession(a)),
+    [
+      ['cold-start', ['kept']],
+      ['mid-rule', ['kept']],
+      ['across-restart', ['kept']],
+      ['live-session', ['kept']]
     ]
   )
 
