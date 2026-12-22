@@ -1094,9 +1094,10 @@ export declare function prefetchMemoriesForFile(namespace: string, filePath: str
 /** The recall block of a file touch: one section per file with snippets. */
 export declare function formatFileTouchRecallBlocks(recalls: FileRecall[]): string;
 type RecallRef = Pick<FileRecall, 'path' | 'request'>;
-/** Runs the confirmation `handleHookEvent` attached to `reply`, once. A
- *  reply with none (a denial, another event) does nothing. */
-export declare function hookReplyWritten(reply: unknown): Promise<void>;
+/** Runs the confirmations of the replies this process handed out, once.
+ *  The argument is accepted for callers that pass the reply; it is not
+ *  needed. */
+export declare function hookReplyWritten(_reply?: unknown): Promise<void>;
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not

@@ -9701,29 +9701,28 @@ function takePending(namespace: string, recalls: RecallRef[]) {
   return taken
 }
 
-/** Confirms a hook reply's file memory once the runner has written the
- *  reply: a per-hook runner (Claude Code, Codex, GitHub CLI, OpenCode CLI)
- *  calls `hookReplyWritten` after its stdout write, so a hook that dies
- *  before the agent got the reply never confirms it and the next touch sends
- *  the memory again. Keyed by the reply object; kept off the JSON. */
-const replyConfirmations = new WeakMap<object, () => Promise<void>>()
+/** File-memory confirmations a hook reply carries, run once the reply is
+ *  out: a per-hook runner (Claude Code, Codex, GitHub CLI, OpenCode CLI)
+ *  handles one event per process and calls `hookReplyWritten` after its
+ *  stdout write, so a hook that dies before the agent got the reply never
+ *  confirms it and the next touch sends the memory again. Kept per process,
+ *  not on the reply object, so a runner may reshape the reply it writes. */
+const replyConfirmations: Array<() => Promise<void>> = []
 
 function confirmAfterWrite<T extends object>(
   reply: T,
   confirm: () => Promise<void>
 ): T {
-  replyConfirmations.set(reply, confirm)
+  replyConfirmations.push(confirm)
   return reply
 }
 
-/** Runs the confirmation `handleHookEvent` attached to `reply`, once. A
- *  reply with none (a denial, another event) does nothing. */
-export async function hookReplyWritten(reply: unknown): Promise<void> {
-  if (typeof reply !== 'object' || reply === null) return
-  const confirm = replyConfirmations.get(reply)
-  if (!confirm) return
-  replyConfirmations.delete(reply)
-  await confirm()
+/** Runs the confirmations of the replies this process handed out, once.
+ *  The argument is accepted for callers that pass the reply; it is not
+ *  needed. */
+export async function hookReplyWritten(_reply?: unknown): Promise<void> {
+  const pending = replyConfirmations.splice(0)
+  for (const confirm of pending) await confirm()
 }
 
 /**
@@ -12015,7 +12014,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       // once this hook confirms the agent got them. A reply that never reached
       // the agent (a timeout, a hook killed before its reply was written) is
       // never confirmed, so the next touch sends the memories again: a
-      // duplicate, never a gap. The confirm runs in this same hook, so no state
+      // duplicate rather than a gap. The confirm runs in this same hook, so no state
       // has to outlive the hook process.
       pending: true,
       sessionId: prefetchSessionId,
@@ -12469,7 +12468,7 @@ export async function handleHookEvent(
         // once this hook confirms the agent got them. A reply that never reached
         // the agent (a timeout, a hook killed before its reply was written) is
         // never confirmed, so the next touch sends the memories again: a
-        // duplicate, never a gap. The confirm runs in this same hook, so no state
+        // duplicate rather than a gap. The confirm runs in this same hook, so no state
         // has to outlive the hook process.
         pending: true
       })

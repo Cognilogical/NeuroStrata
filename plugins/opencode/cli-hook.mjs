@@ -311,7 +311,7 @@ async function main() {
   if (!hasWorkingSet && typeof handler === 'function') {
     const out = await handler(event)
     await writeStdout(JSON.stringify(out))
-    await mod.hookReplyWritten?.(out)
+    await mod.hookReplyWritten?.()
     return
   }
   const name = eventName(event)
@@ -319,7 +319,7 @@ async function main() {
     if (typeof handler === 'function') {
       const out = await handler(event)
       await writeStdout(JSON.stringify(out))
-      await mod.hookReplyWritten?.(out)
+      await mod.hookReplyWritten?.()
       return
     }
     if (name === 'Stop' && typeof event.transcript === 'string') {
@@ -362,7 +362,7 @@ async function main() {
     out = noOpReply(name)
   }
   await writeStdout(JSON.stringify(out))
-  await mod.hookReplyWritten?.(out)
+  await mod.hookReplyWritten?.()
 }
 main().catch(async (err) => {
   const reason = String(err)

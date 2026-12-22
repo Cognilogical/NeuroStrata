@@ -2692,24 +2692,54 @@ describe('file touch through context_plan', () => {
   it('every per-hook runner confirms a handler reply after writing it', () => {
     // The confirm must follow the stdout write: a runner that skips it leaves
     // every read unconfirmed (sent again each touch), and one that confirms
-    // first can lose a reply the agent never got.
-    for (const harness of ['claude', 'codex', 'github-cli', 'opencode']) {
+    // first can lose a reply the agent never got. The daemon writes its own
+    // runner for OpenCode, so that copy is checked too. (A spawned runner
+    // cannot be pointed at a mock daemon, so the call sites are checked.)
+    const sources = [
+      ...['claude', 'codex', 'github-cli', 'opencode'].map((harness) => [
+        harness,
+        `../${harness}/cli-hook.mjs`
+      ]),
+      ['embedded runner', '../../src/task/harness_plugins.rs']
+    ]
+    for (const [name, path] of sources) {
       const source = readFileSync(
-        fileURLToPath(new URL(`../${harness}/cli-hook.mjs`, import.meta.url)),
+        fileURLToPath(new URL(path, import.meta.url)),
         'utf8'
       )
       const writes = [
         ...source.matchAll(
-          /await writeStdout\(JSON\.stringify\((out|shaped)\)\)\n\s*(.*)/g
+          /await writeStdout\(JSON\.stringify\((out|shaped)\)\);?\n(?:\s*\/\/[^\n]*\n)?\s*(.*)/g
         )
       ]
-      assert.ok(writes.length > 0, `${harness}: no handler reply write found`)
+      assert.ok(writes.length > 0, `${name}: no handler reply write found`)
       for (const [, , next] of writes)
         assert.match(
           next,
-          /^await mod\.hookReplyWritten\?\.\((out|reply)\)/,
-          `${harness}: a handler reply is written without hookReplyWritten`
+          /^await mod\.hookReplyWritten\?\.\(\);?$/,
+          `${name}: a handler reply is written without hookReplyWritten`
         )
+    }
+  })
+
+  it('a reshaped reply is still confirmed once it is written', async () => {
+    const ledger = new Map()
+    const mock = await touchDaemon({ ledger })
+    try {
+      const reply = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Read',
+        tool_input: { file_path: 'src/foo.ts' },
+        session_id: 's-shaped'
+      })
+      // A runner may write a copy (the GitHub CLI runner reshapes it).
+      const written = { ...reply, hookSpecificOutput: {} }
+      await hookReplyWritten(written)
+      const [touch, settle] = mock.counters.contextPlanArgs
+      assert.deepEqual(settle?.settled, [touch.request_id])
+    } finally {
+      mock.server.close()
+      resetModuleState()
     }
   })
 

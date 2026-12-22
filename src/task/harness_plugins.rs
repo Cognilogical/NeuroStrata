@@ -249,6 +249,8 @@ async function main() {
     const out =
       name === "Stop" || name === "SubagentStop" ? stopReply(reply) : reply;
     await writeStdout(JSON.stringify(out));
+    // The reply is out: its file memory now counts as delivered.
+    await mod.hookReplyWritten?.();
     return;
   }
   if (["PreToolUse", "Stop", "SubagentStop"].includes(name)) {
@@ -261,6 +263,7 @@ async function main() {
       const out =
         name === "Stop" || name === "SubagentStop" ? stopReply(reply) : reply;
       await writeStdout(JSON.stringify(out));
+      await mod.hookReplyWritten?.();
       return;
     }
     if (name === "Stop" && typeof event.transcript === "string") {
