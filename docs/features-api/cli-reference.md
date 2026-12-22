@@ -10,11 +10,34 @@ NeuroStrata provides a standalone compiled CLI binary (`neurostrata-mcp`) alongs
 
 ### `daemon`
 
-Starts the NeuroStrata MCP server (HTTP loopback on `127.0.0.1:34343` and/or stdio transport). Only one daemon instance may hold the store lock at a time. When a CLI command auto-starts the daemon, the detached process does not inherit the starting session's identity environment; caller session identity is supplied per request; a task held by a live session cannot be claimed again, and the OpenCode, Claude, Codex, OpenClaw and Hermes plugins stamp the caller's real id (the GitHub CLI install wires no `preToolUse`). File-governance MCP calls accept absolute paths, resolving equivalent relative and absolute spellings against the caller and registered project roots; pending file-touch recall requires `request_id` unless control-only (settled/forget only, no files). The daemon's startup completion-outbox recovery pass stays armed after a clean pass so a later emit failure is replayed without restart (ns-748). See [MCP & HTTP API](mcp-and-http-api.md).
+Starts the NeuroStrata MCP server (HTTP loopback on `127.0.0.1:34343` by default and/or stdio transport). The daemon and every first-party client (CLI commands, MCP proxy, setup health checks) resolve one bind/dial address: global `--addr <host:port>` (accepted before or after the subcommand) > `NEUROSTRATA_DAEMON_ADDR` > `NEUROSTRATA_DAEMON_PORT` (port-only override applied to the config-file host, or to the default host when no config field is set) > config `daemon_addr` > default `127.0.0.1:34343`. Only numeric loopback addresses (`127.0.0.0/8` and `::1`) are accepted; `localhost` and non-loopback values are refused with a `loopback-only` error naming the source before the daemon binds or a client dials. `status` and daemon startup report the resolved address and deciding source as `<addr> (source: <source>)`. A CLI or environment override is recorded as `--addr` in the service unit installed by `setup`, because a service does not inherit the shell environment; a config-file or default address is resolved by the daemon itself. Only one daemon instance may hold the store lock at a time. When a CLI command auto-starts the daemon, the detached process does not inherit the starting session's identity environment; caller session identity is supplied per request; a task held by a live session cannot be claimed again, and the OpenCode, Claude, Codex, OpenClaw and Hermes plugins stamp the caller's real id (the GitHub CLI install wires no `preToolUse`). File-governance MCP calls accept absolute paths, resolving equivalent relative and absolute spellings against the caller and registered project roots; pending file-touch recall requires `request_id` unless control-only (settled/forget only, no files). The daemon's startup completion-outbox recovery pass stays armed after a clean pass so a later emit failure is replayed without restart (ns-748). See [MCP & HTTP API](mcp-and-http-api.md).
 
 ```bash
 neurostrata-mcp daemon
+neurostrata-mcp daemon --addr 127.0.0.1:34344
+NEUROSTRATA_DAEMON_ADDR=127.0.0.1:34344 neurostrata-mcp daemon
 ```
+
+#### Running two instances on one host
+
+Each instance needs its own store and token/config directory (a separate `HOME` is the simplest isolation) and a distinct loopback address. A default instance and a second instance on `127.0.0.1:34344` can run at the same time; neither reads the other's store:
+
+```bash
+# Instance A: default HOME, store, token, and address 127.0.0.1:34343
+neurostrata-mcp daemon
+
+# Instance B: isolated HOME/config/store and address 127.0.0.1:34344
+mkdir -p /tmp/neurostrata-b/.config/neurostrata
+cat > /tmp/neurostrata-b/.config/neurostrata/config.json <<'JSON'
+{"db_path": "/tmp/neurostrata-b/store.db", "daemon_addr": "127.0.0.1:34344"}
+JSON
+HOME=/tmp/neurostrata-b neurostrata-mcp --addr 127.0.0.1:34344 daemon
+
+# Clients for instance B use the same HOME and address:
+HOME=/tmp/neurostrata-b neurostrata-mcp --addr 127.0.0.1:34344 status
+```
+
+`NEUROSTRATA_DAEMON_ADDR` or `NEUROSTRATA_DAEMON_PORT` can replace `--addr`/`daemon_addr` for instance B; the config field alone also works when the clients share that `HOME`. The MCP proxy (no subcommand) uses the same resolved address, so `HOME=/tmp/neurostrata-b neurostrata-mcp --addr 127.0.0.1:34344` proxies to instance B. Never point two daemons at the same store file.
 
 Startup fails before any hook, daemon, or database work when the retired `NEUROSTRATA_BUFFER_POOL_MB` variable is set or the loaded config contains `storage_hygiene.buffer_pool_mb`. The error names the exact byte replacement: `NEUROSTRATA_BUFFER_POOL_BYTES=<mb * 1048576>` or `store.buffer_pool_bytes=<mb * 1048576>`. The megabyte spellings are recognized only to produce that error, never as pool configuration; bytes-only settings govern (`neurostrata-o6d1`, `#414`). See [Building](ops/building.md).
 
@@ -22,7 +45,7 @@ The daemon keeps its idle database threads until it stops, because the engine do
 
 ### `status`
 
-Read-only preflight check reporting store health, lock holder, and whether the running daemon matches the on-disk binary build.
+Read-only preflight check reporting store health, lock holder, and whether the running daemon matches the on-disk binary build. The daemon line names the resolved address and deciding source, for example `daemon: listening on 127.0.0.1:34344 (source: --addr), answering`.
 
 ```bash
 neurostrata-mcp status
