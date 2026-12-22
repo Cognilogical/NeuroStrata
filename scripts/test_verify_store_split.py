@@ -6897,6 +6897,23 @@ fn b() {}
         result = verify(ren_base, ren_root, "--move-map", str(ren_map))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+        # An unchanged in-place self alias is not a relocation at all (SubQ R5 P3).
+        same_root = self.root / "self-relocate-in-place"
+        write(
+            same_root,
+            "src/store/ladybug.rs",
+            "mod origin {\n"
+            "    pub use self as d;\n"
+            "    pub use {self as e};\n"
+            "    pub use self::{self as f};\n"
+            "    fn inner() -> i32 { 1 }\n"
+            "}\n",
+        )
+        same_base = self.root / "self-relocate-in-place.json"
+        self.assertEqual(inventory(same_root, same_base).returncode, 0)
+        result = verify(same_base, same_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 class LayoutGuardTests(unittest.TestCase):
     clustered_rules = (
