@@ -3870,6 +3870,202 @@ pub(crate) type Alias<T> = Vec<T>;
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
 
+        # 10. Round 3 (Mistral R2 P1): move-map module rename + child reorder.
+        ren_inline_root = self.root / "proc-attr-mod-rename-inline"
+        write(
+            ren_inline_root,
+            "src/store/ladybug.rs",
+            "#[emit::selected(1)]\n"
+            "mod a {\n"
+            "    fn first() {}\n"
+            "    fn answer() -> i32 { selected!() }\n"
+            "    fn second() {}\n"
+            "}\n",
+        )
+        ren_inline_base = self.root / "proc-attr-mod-rename-inline.json"
+        self.assertEqual(inventory(ren_inline_root, ren_inline_base).returncode, 0)
+        ren_inline_map = self.root / "proc-attr-mod-rename-inline-map.json"
+        ren_inline_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "mod:store::ladybug::a": "mod:store::ladybug::b",
+                        "fn:store::ladybug::a::first": "fn:store::ladybug::b::first",
+                        "fn:store::ladybug::a::answer": "fn:store::ladybug::b::answer",
+                        "fn:store::ladybug::a::second": "fn:store::ladybug::b::second",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        write(
+            ren_inline_root,
+            "src/store/ladybug.rs",
+            "#[emit::selected(1)]\n"
+            "mod b {\n"
+            "    fn first() {}\n"
+            "    fn answer() -> i32 { selected!() }\n"
+            "    fn second() {}\n"
+            "}\n",
+        )
+        result = verify(ren_inline_base, ren_inline_root, "--move-map", str(ren_inline_map))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            ren_inline_root,
+            "src/store/ladybug.rs",
+            "#[emit::selected(1)]\n"
+            "mod b {\n"
+            "    fn second() {}\n"
+            "    fn answer() -> i32 { selected!() }\n"
+            "    fn first() {}\n"
+            "}\n",
+        )
+        result = verify(ren_inline_base, ren_inline_root, "--move-map", str(ren_inline_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+
+        ren_inline_legacy_doc = json.loads(ren_inline_base.read_text(encoding="utf-8"))
+        for entry in ren_inline_legacy_doc["items"]:
+            entry.pop("macro_boundary", None)
+        ren_inline_legacy = self.root / "proc-attr-mod-rename-inline-legacy.json"
+        ren_inline_legacy.write_text(json.dumps(ren_inline_legacy_doc), encoding="utf-8")
+        result = verify(ren_inline_legacy, ren_inline_root, "--move-map", str(ren_inline_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+
+        ren_ext_root = self.root / "proc-attr-mod-rename-ext"
+        write(ren_ext_root, "src/store/ladybug.rs", "#[emit::selected(1)] mod a;\n")
+        write(
+            ren_ext_root,
+            "src/store/ladybug/a.rs",
+            "fn first() {}\nfn answer() -> i32 { selected!() }\nfn second() {}\n",
+        )
+        ren_ext_base = self.root / "proc-attr-mod-rename-ext.json"
+        self.assertEqual(inventory(ren_ext_root, ren_ext_base).returncode, 0)
+        (ren_ext_root / "src/store/ladybug/a.rs").unlink()
+        write(ren_ext_root, "src/store/ladybug.rs", "#[emit::selected(1)] mod b;\n")
+        write(
+            ren_ext_root,
+            "src/store/ladybug/b.rs",
+            "fn first() {}\nfn answer() -> i32 { selected!() }\nfn second() {}\n",
+        )
+        result = verify(ren_ext_base, ren_ext_root, "--move-map", str(ren_inline_map))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            ren_ext_root,
+            "src/store/ladybug/b.rs",
+            "fn second() {}\nfn answer() -> i32 { selected!() }\nfn first() {}\n",
+        )
+        result = verify(ren_ext_base, ren_ext_root, "--move-map", str(ren_inline_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+
+        ren_gc_root = self.root / "proc-attr-mod-rename-gc"
+        write(
+            ren_gc_root,
+            "src/store/ladybug.rs",
+            "#[emit::selected(1)]\n"
+            "mod a {\n"
+            "    mod sub {\n"
+            "        fn first() {}\n"
+            "        fn answer() -> i32 { selected!() }\n"
+            "        fn second() {}\n"
+            "    }\n"
+            "}\n",
+        )
+        ren_gc_base = self.root / "proc-attr-mod-rename-gc.json"
+        self.assertEqual(inventory(ren_gc_root, ren_gc_base).returncode, 0)
+        ren_gc_map = self.root / "proc-attr-mod-rename-gc-map.json"
+        ren_gc_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "mod:store::ladybug::a": "mod:store::ladybug::b",
+                        "mod:store::ladybug::a::sub": "mod:store::ladybug::b::sub2",
+                        "fn:store::ladybug::a::sub::first": "fn:store::ladybug::b::sub2::first",
+                        "fn:store::ladybug::a::sub::answer": "fn:store::ladybug::b::sub2::answer",
+                        "fn:store::ladybug::a::sub::second": "fn:store::ladybug::b::sub2::second",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        write(
+            ren_gc_root,
+            "src/store/ladybug.rs",
+            "#[emit::selected(1)]\n"
+            "mod b {\n"
+            "    mod sub2 {\n"
+            "        fn second() {}\n"
+            "        fn answer() -> i32 { selected!() }\n"
+            "        fn first() {}\n"
+            "    }\n"
+            "}\n",
+        )
+        result = verify(ren_gc_base, ren_gc_root, "--move-map", str(ren_gc_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+
+        # 11. Round 3 (Mistral R2 P2): strict Rust cfg predicate grammar.
+        for label, bad_attr in [
+            ("cfg-num", "#[cfg(feature = 1)]"),
+            ("cfg-char", "#[cfg(feature = 'a')]"),
+            ("cfg-bool", "#[cfg(feature = true)]"),
+            ("cfg-bstr", '#[cfg(feature = b"x")]'),
+            ("cfg-not-trailing-comma", "#[cfg(not(a,))]"),
+            ("cfg-attr-num", "#[cfg_attr(feature = 1, allow(dead_code))]"),
+        ]:
+            with self.subTest(bad_cfg=label):
+                croot = self.root / f"proc-attr-{label}"
+                write(
+                    croot,
+                    "src/store/ladybug.rs",
+                    f"{bad_attr}\nfn first() {{}}\nfn answer() -> i32 {{ selected!() }}\nfn second() {{}}\n",
+                )
+                cbase = self.root / f"proc-attr-{label}.json"
+                self.assertEqual(inventory(croot, cbase).returncode, 0, label)
+                write(
+                    croot,
+                    "src/store/ladybug.rs",
+                    f"fn second() {{}}\nfn answer() -> i32 {{ selected!() }}\n{bad_attr}\nfn first() {{}}\n",
+                )
+                result = verify(cbase, croot)
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn(
+                    "macro-sensitive declaration order",
+                    result.stdout + result.stderr,
+                    label,
+                )
+
+        # 12. Round 3 (Mistral R2 P2/P3): raw string cfg values and raw all/any/not pass.
+        raw_cfg_root = self.root / "proc-attr-raw-cfg-ok"
+        write(
+            raw_cfg_root,
+            "src/store/ladybug.rs",
+            '#[cfg(feature = r#"x"#)]\nfn first() {}\n'
+            "#[cfg(r#all(r#test))]\nfn second() {}\n"
+            '#[cfg(r#any(r#unix, r#feature = "x"))]\nfn third() {}\n'
+            "#[cfg(r#not(r#test))]\nfn fourth() {}\n"
+            "fn answer() {}\n",
+        )
+        raw_cfg_base = self.root / "proc-attr-raw-cfg-ok.json"
+        self.assertEqual(inventory(raw_cfg_root, raw_cfg_base).returncode, 0)
+        write(
+            raw_cfg_root,
+            "src/store/ladybug.rs",
+            "fn answer() {}\n"
+            "#[cfg(r#not(r#test))]\nfn fourth() {}\n"
+            '#[cfg(r#any(r#unix, r#feature = "x"))]\nfn third() {}\n'
+            "#[cfg(r#all(r#test))]\nfn second() {}\n"
+            '#[cfg(feature = r#"x"#)]\nfn first() {}\n',
+        )
+        result = verify(raw_cfg_base, raw_cfg_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_enclosing_module_order_controls_pass(self) -> None:
         a_source = "macro_rules! pick { () => { 1 }; }\n"
         b_source = "macro_rules! pick { () => { 2 }; }\n"

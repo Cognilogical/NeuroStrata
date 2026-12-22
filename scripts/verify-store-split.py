@@ -794,21 +794,30 @@ def _is_builtin_derive_path(path_tokens: list[Token]) -> bool:
     return False
 
 
+def _is_plain_rust_string_literal(tok: Token) -> bool:
+    if tok.kind != "string" or not tok.text:
+        return False
+    if tok.text[0] == '"':
+        return tok.text.endswith('"')
+    if tok.text[0] == "r":
+        hashes = 0
+        while 1 + hashes < len(tok.text) and tok.text[1 + hashes] == "#":
+            hashes += 1
+        return tok.text.endswith('"' + "#" * hashes)
+    return False
+
+
 def _is_valid_cfg_predicate(tokens: list[Token]) -> bool:
     if not tokens:
         return False
     if len(tokens) == 1:
         return tokens[0].kind == "ident"
     if len(tokens) == 3 and tokens[0].kind == "ident" and tokens[1].text == "=":
-        return tokens[2].kind in ("string", "char", "number") or (
-            tokens[2].kind == "ident" and tokens[2].text in ("true", "false")
-        )
-    if (
-        len(tokens) >= 3
-        and tokens[0].kind == "ident"
-        and tokens[0].text in ("all", "any", "not")
-        and tokens[1].text == "("
-    ):
+        return _is_plain_rust_string_literal(tokens[2])
+    if len(tokens) >= 3 and tokens[0].kind == "ident" and tokens[1].text == "(":
+        name = _normalized_ident_text(tokens[0].text)
+        if name not in ("all", "any", "not"):
+            return False
         try:
             if match_delim(tokens, 1) != len(tokens):
                 return False
@@ -817,9 +826,13 @@ def _is_valid_cfg_predicate(tokens: list[Token]) -> bool:
         split = _split_meta_commas(tokens[2:-1])
         if split is None:
             return False
-        parts, _ = split
-        if tokens[0].text == "not":
-            return len(parts) == 1 and _is_valid_cfg_predicate(parts[0])
+        parts, saw_comma = split
+        if name == "not":
+            return (
+                len(parts) == 1
+                and not saw_comma
+                and _is_valid_cfg_predicate(parts[0])
+            )
         return all(_is_valid_cfg_predicate(part) for part in parts)
     return False
 
@@ -2117,12 +2130,27 @@ def _verify_macro_sensitive_order(
     }
     base_controlled = _macro_controlled_modules(base_items, legacy_base_macro_keys)
     current_controlled = _macro_controlled_modules(current_items)
-    for module in sorted(set(base_by_module) & set(current_by_module)):
+    module_pairs: set[tuple[str, str]] = {
+        (m, m) for m in set(base_by_module) & set(current_by_module)
+    }
+    for base_item in base_items:
+        if base_item["key"] not in renames:
+            continue
+        target_item = current_by_key.get(renames[base_item["key"]])
+        if target_item is None:
+            continue
+        bm = _item_enclosing_module(base_item)
+        cm = _item_enclosing_module(target_item)
+        if bm != cm and bm in base_by_module and cm in current_by_module:
+            module_pairs.add((bm, cm))
+    for base_module, current_module in sorted(module_pairs):
+        same_module = base_module == current_module
         base_group = sorted(
-            base_by_module[module], key=lambda item: (item["file"], item["line"])
+            base_by_module[base_module], key=lambda item: (item["file"], item["line"])
         )
         current_group = sorted(
-            current_by_module[module], key=lambda item: (item["file"], item["line"])
+            current_by_module[current_module],
+            key=lambda item: (item["file"], item["line"]),
         )
         current_pos = {item["key"]: idx for idx, item in enumerate(current_group)}
         base_keys = {item["key"] for item in base_group}
@@ -2155,7 +2183,7 @@ def _verify_macro_sensitive_order(
                     ):
                         targets[idx] = target_idx
                         claimed_idxs.add(target_idx)
-                elif key in valid_changes:
+                elif same_module and key in valid_changes:
                     target_idx = current_pos.get(key)
                     if (
                         target_idx is not None
@@ -2189,7 +2217,7 @@ def _verify_macro_sensitive_order(
                 ):
                     macro_call_targets[idx] = target_idx
                     claimed_macro_call_idxs.add(target_idx)
-            elif key in current_pos:
+            elif same_module and key in current_pos:
                 target_idx = current_pos[key]
                 if (
                     current_group[target_idx]["kind"] == "macro_call"
@@ -2206,7 +2234,7 @@ def _verify_macro_sensitive_order(
                 claimed_idxs = ordered_claimed[kind]
                 if idx in targets:
                     common_base.append((idx, item, targets[idx]))
-                elif key not in renames and key not in valid_changes:
+                elif same_module and key not in renames and key not in valid_changes:
                     match_idx = next(
                         (
                             c_idx
@@ -2224,7 +2252,7 @@ def _verify_macro_sensitive_order(
             if item["kind"] == "macro_call":
                 if idx in macro_call_targets:
                     common_base.append((idx, item, macro_call_targets[idx]))
-                elif key not in renames:
+                elif same_module and key not in renames:
                     match_idx = next(
                         (
                             c_idx
@@ -2239,12 +2267,12 @@ def _verify_macro_sensitive_order(
                         claimed_macro_call_idxs.add(match_idx)
                         common_base.append((idx, item, match_idx))
                 continue
-            target_key = renames.get(key, key)
-            if target_key in current_pos:
+            target_key = renames.get(key, key) if same_module else renames.get(key)
+            if target_key is not None and target_key in current_pos:
                 common_base.append((idx, item, current_pos[target_key]))
-        if _is_in_controlled_module(module, base_controlled) or _is_in_controlled_module(
-            module, current_controlled
-        ):
+        if _is_in_controlled_module(
+            base_module, base_controlled
+        ) or _is_in_controlled_module(current_module, current_controlled):
             sensitive = list(common_base)
         else:
             sensitive = [
@@ -2256,6 +2284,9 @@ def _verify_macro_sensitive_order(
             ]
         if not sensitive:
             continue
+        module_label = (
+            base_module if same_module else f"{base_module} -> {current_module}"
+        )
         reported: set[tuple[str, str]] = set()
         for sensitive_idx, sensitive_item, sensitive_current_idx in sensitive:
             sensitive_key = sensitive_item["key"]
@@ -2278,7 +2309,7 @@ def _verify_macro_sensitive_order(
                         continue
                     reported.add(pair)
                     failures.append(
-                        f"changed: macro-sensitive declaration order in {module} "
+                        f"changed: macro-sensitive declaration order in {module_label} "
                         f"({pair[0]} and {pair[1]} were reordered)"
                     )
 
