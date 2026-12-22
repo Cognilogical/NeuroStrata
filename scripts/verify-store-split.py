@@ -3677,6 +3677,7 @@ LAYOUT_RULES = (
     "include_macro",
     "invalid_module_dir",
     "missing_root",
+    "mod_rs",
     "orphan_file",
     "oversize_module",
     "oversize_root",
@@ -4224,6 +4225,14 @@ def scan_layout(root_arg: str, config: dict, enforce: bool) -> dict:
                 )
     for entry in files:
         rel = entry["path"]
+        if rel == f"{LAYOUT_CHILD_DIR_REL}/mod.rs":
+            violations.append(
+                _layout_violation(
+                    "mod_rs",
+                    rel,
+                    f"{rel} is forbidden; the module root is {LAYOUT_ROOT_REL}",
+                )
+            )
         for line in _find_include_macros(tokens_by_rel[rel]):
             violations.append(
                 _layout_violation(

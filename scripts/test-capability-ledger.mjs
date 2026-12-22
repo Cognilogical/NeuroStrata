@@ -358,6 +358,42 @@ test('file anchor rejects line-comment, block-comment, and string-literal-only s
   }
 })
 
+test('opaque macro inputs and macro_rules definitions do not satisfy rust_fn declarations', () => {
+  const cases = [
+    [
+      'stringify invocation',
+      'const FAKE: &str = stringify!(fn entry() -> String { write_it(); read_it() });\n'
+    ],
+    [
+      'macro_rules definition',
+      'macro_rules! fake_entry { () => { pub fn entry() -> String { write_it(); read_it() } } }\n'
+    ],
+    [
+      'item macro invocation',
+      'fake_entry! { pub fn entry() -> String { write_it(); read_it() } }\n'
+    ],
+    [
+      'attribute macro argument',
+      '#[fake_macro(fn entry() -> String { write_it(); read_it() })]\npub fn other() {}\n'
+    ]
+  ]
+  for (const [label, fakeEntry] of cases) {
+    const repo = mkrepo()
+    writeFixtureRepo(repo)
+    fs.writeFileSync(
+      path.join(repo.dir, 'src/lib.rs'),
+      `${fakeEntry}pub fn write_it() {}\npub fn read_it() -> String { "ok".into() }\n`
+    )
+    const r = run(
+      ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+      repo.dir
+    )
+    assert.notEqual(r.status, 0, label)
+    assert.match(r.stderr, /entry/, label)
+    assert.match(r.stderr, /not found/, label)
+  }
+})
+
 test('file anchor accepts real declaration qualifiers and generics', () => {
   const repo = mkrepo()
   writeFixtureRepo(repo)

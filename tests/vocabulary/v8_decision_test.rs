@@ -249,9 +249,9 @@ fn legacy_rows_readable() {
 /// single source of truth the tool summaries and the docs read, so the
 /// version must be current, every tool must carry a summary, and no stale
 /// superseded-version references ("Vocabulary v2") may survive anywhere in
-/// the shipped schema — nor in `src/store/ladybug.rs`, whose stale comments
-/// were remediated; this now checks that real shipped source, not just the
-/// schema document.
+/// the shipped schema — nor in the `src/store/ladybug` module tree, whose
+/// stale comments were remediated; this now checks that real shipped source,
+/// not just the schema document.
 #[test]
 fn vocabulary_version_and_tool_summaries_are_consistent() {
     let raw = fs::read_to_string("src/schemas/memory-vocabulary.v3.json").unwrap();

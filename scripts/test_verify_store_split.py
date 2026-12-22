@@ -26,10 +26,10 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
-EXPECTED_M0_GUARD_DELTA_ADDITIONS = 144
+EXPECTED_M0_GUARD_DELTA_ADDITIONS = 146
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "58a5cb6909b6eb1c9d2a16c4eb6cb1f127670c510ca191151f72432e3a8a46d2"
+    "e04a1d5bdb1536c4ff3d739484ebda3fd0803cc6bc2c4a96498316c39b27e49f"
 )
 EXPECTED_M0_UPSTREAM_ADDITIONS = 37
 EXPECTED_M0_UPSTREAM_CHANGES = 34
@@ -7248,6 +7248,7 @@ class LayoutGuardTests(unittest.TestCase):
         "include_macro",
         "invalid_module_dir",
         "missing_root",
+        "mod_rs",
         "orphan_file",
         "oversize_module",
         "oversize_root",
@@ -7859,6 +7860,28 @@ const r#include: usize = 1;
         self.assertIn("symlink", result.stderr.lower())
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_layout_top_level_mod_rs_is_forbidden(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "// root\n")
+        write(self.root, "src/store/ladybug/mod.rs", "// forbidden dual root\n")
+        doc = self.parse_layout(run_layout(self.root), 0)
+        mod_violations = [
+            violation
+            for violation in doc["violations"]
+            if violation["rule"] == "mod_rs"
+        ]
+        self.assertEqual(
+            mod_violations,
+            [
+                {
+                    "rule": "mod_rs",
+                    "path": "src/store/ladybug/mod.rs",
+                    "message": "src/store/ladybug/mod.rs is forbidden; the module root is src/store/ladybug.rs",
+                }
+            ],
+        )
+        self.assertEqual(doc["counts"]["by_rule"]["mod_rs"], 1)
+        self.parse_layout(run_layout(self.root, "--enforce"), 1)
+
     def test_layout_multiple_violations_are_sorted_and_counted(self) -> None:
         write(
             self.root,
@@ -8443,15 +8466,25 @@ class BaselineArtifactTests(unittest.TestCase):
         workflow = (
             REPO_ROOT / ".github/workflows/ci.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn("bash scripts/test-verify-store-split.sh", workflow)
-        self.assertIn("python3 scripts/verify-store-split.py inventory", workflow)
-        self.assertIn("python3 scripts/verify-store-split.py verify", workflow)
+        job_match = re.search(
+            r"(?ms)^  scripts:\n.*?(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow
+        )
+        self.assertIsNotNone(job_match)
+        scripts_job = job_match.group(0)
+        self.assertIn("fetch-depth: 0", scripts_job)
+        self.assertIn("bash scripts/test-verify-store-split.sh", scripts_job)
+        self.assertIn(
+            "python3 scripts/verify-store-split.py inventory", scripts_job
+        )
+        self.assertIn("python3 scripts/verify-store-split.py verify", scripts_job)
+        self.assertIn(
+            "python3 scripts/verify-store-split.py layout --root .", scripts_job
+        )
         self.assertIn(
             "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json",
-            workflow,
+            scripts_job,
         )
-        self.assertIn(BASELINE_COMMIT, workflow)
-        self.assertIn("fetch-depth: 0", workflow)
+        self.assertIn(BASELINE_COMMIT, scripts_job)
 
     def test_source_guard_validation_rejects_comment_only_reference(self) -> None:
         comment_only = (

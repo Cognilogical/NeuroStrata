@@ -3088,6 +3088,15 @@ fn strip_cfg_test_modules_with_macro_mode(
     tokens: &[Tok],
     strip_opaque_macros: bool,
 ) -> Result<(Vec<Tok>, Vec<String>), String> {
+    let (out, external, _prod_external) =
+        strip_cfg_test_modules_with_macro_mode_and_prod(tokens, strip_opaque_macros)?;
+    Ok((out, external))
+}
+
+fn strip_cfg_test_modules_with_macro_mode_and_prod(
+    tokens: &[Tok],
+    strip_opaque_macros: bool,
+) -> Result<(Vec<Tok>, Vec<String>, Vec<String>), String> {
     let mut out = Vec::new();
     let mut external = Vec::new();
     let mut prod_external = Vec::new();
@@ -3105,7 +3114,7 @@ fn strip_cfg_test_modules_with_macro_mode(
         strip_opaque_macros,
     )?;
     let external = resolve_test_only_external_modules(external, &prod_external, &prod_inline)?;
-    Ok((out, external))
+    Ok((out, external, prod_external))
 }
 
 fn module_logical_path(rel: &str) -> &str {
@@ -3159,15 +3168,35 @@ fn production_tokens_from_modules_with_macro_mode(
     });
     let mut retained: Vec<(usize, String, Vec<Tok>)> = Vec::new();
     let mut excluded: Vec<String> = Vec::new();
+    let mut allowed: Vec<String> = Vec::new();
+    if let Some(&root_idx) = order.first() {
+        allowed.push(sources[root_idx].0.to_string());
+    }
     for idx in order {
         let (rel, src) = sources[idx];
         if is_excluded_module_path(rel, &excluded) {
             continue;
         }
+        if !allowed.iter().any(|allowed_rel| allowed_rel == rel) {
+            return Err(format!(
+                "orphan module file {rel}: not declared by any reachable module"
+            ));
+        }
         let tokens = lex_rust(src).map_err(|error| format!("{rel}: {error}"))?;
-        let (code, external) = strip_cfg_test_modules_with_macro_mode(&tokens, strip_opaque_macros)
-            .map_err(|error| format!("{rel}: {error}"))?;
+        let (code, external, prod_external) =
+            strip_cfg_test_modules_with_macro_mode_and_prod(&tokens, strip_opaque_macros)
+                .map_err(|error| format!("{rel}: {error}"))?;
         let base = module_child_base(rel);
+        for external_path in &prod_external {
+            for candidate in [
+                format!("{base}{external_path}.rs"),
+                format!("{base}{external_path}/mod.rs"),
+            ] {
+                if !allowed.iter().any(|allowed_rel| allowed_rel == &candidate) {
+                    allowed.push(candidate);
+                }
+            }
+        }
         for external_path in external {
             excluded.push(format!("{base}{external_path}.rs"));
             excluded.push(format!("{base}{external_path}/"));
@@ -3389,6 +3418,27 @@ fn check_raw_distance_semantic_contract(
 /// semantic contract: exact `=` content matching (not a LIKE/prefix match),
 /// raw-distance ASC ordering with a deterministic tie-break on id, and the R16
 /// integer-array decimalization that keeps the ARRAY_DISTANCE binder valid.
+#[test]
+fn undeclared_child_module_cannot_supply_lane_contract() {
+    let tree = write_temp_tree(
+        "orphan-recall-child",
+        &[
+            ("ladybug.rs", "pub mod live;\n"),
+            ("ladybug/live.rs", "pub fn live() {}\n"),
+            ("ladybug/aaa.rs", valid_lane_source()),
+        ],
+    );
+    let modules = read_module_tree(&tree.join("ladybug.rs")).expect("fixture module tree readable");
+    let sources = as_sources(&modules);
+    let error = check_raw_distance_semantic_contract(&sources, valid_traits_source())
+        .expect_err("an undeclared orphan child module must not satisfy the lane contract");
+    let _ = std::fs::remove_dir_all(&tree);
+    assert!(
+        error.contains("orphan module file ladybug/aaa.rs"),
+        "error must name the orphan module: {error}"
+    );
+}
+
 #[test]
 fn raw_distance_lane_source_carries_the_semantic_contract() {
     let root_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store/ladybug.rs");
@@ -5394,7 +5444,7 @@ fn relocated_lane_in_child_module_satisfies_contract() {
     let tree = write_temp_tree(
         "relocated-lane",
         &[
-            ("ladybug.rs", "pub struct LadybugStore;\n"),
+            ("ladybug.rs", "pub struct LadybugStore;\npub mod vector_store;\n"),
             (
                 "ladybug/vector_store.rs",
                 "fn lane() {\n    let a = \"AND m.content = '{}'\";\n    let b = \"ORDER BY dist ASC, m.id ASC\";\n    let c = \"array_distance(m.embedding, {})\";\n    let d = \"0.0\";\n}\n",

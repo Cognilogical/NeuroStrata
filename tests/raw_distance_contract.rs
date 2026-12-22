@@ -3259,7 +3259,9 @@ fn resolve_test_only_external_modules(
     Ok(resolved)
 }
 
-fn strip_cfg_test_modules(tokens: &[Tok]) -> Result<(Vec<Tok>, Vec<String>), String> {
+fn strip_cfg_test_modules_with_prod_external(
+    tokens: &[Tok],
+) -> Result<(Vec<Tok>, Vec<String>, Vec<String>), String> {
     let mut out = Vec::new();
     let mut external = Vec::new();
     let mut prod_external = Vec::new();
@@ -3276,6 +3278,11 @@ fn strip_cfg_test_modules(tokens: &[Tok]) -> Result<(Vec<Tok>, Vec<String>), Str
         &mut prod_inline,
     )?;
     let external = resolve_test_only_external_modules(external, &prod_external, &prod_inline)?;
+    Ok((out, external, prod_external))
+}
+
+fn strip_cfg_test_modules(tokens: &[Tok]) -> Result<(Vec<Tok>, Vec<String>), String> {
+    let (out, external, _prod_external) = strip_cfg_test_modules_with_prod_external(tokens)?;
     Ok((out, external))
 }
 
@@ -3323,15 +3330,34 @@ fn production_tokens_from_modules(
     });
     let mut retained: Vec<(usize, String, Vec<Tok>)> = Vec::new();
     let mut excluded: Vec<String> = Vec::new();
+    let mut allowed: Vec<String> = Vec::new();
+    if let Some(&root_idx) = order.first() {
+        allowed.push(sources[root_idx].0.to_string());
+    }
     for idx in order {
         let (rel, src) = sources[idx];
         if is_excluded_module_path(rel, &excluded) {
             continue;
         }
+        if !allowed.iter().any(|allowed_rel| allowed_rel == rel) {
+            return Err(format!(
+                "orphan module file {rel}: not declared by any reachable module"
+            ));
+        }
         let tokens = lex_rust(src).map_err(|error| format!("{rel}: {error}"))?;
-        let (code, external) =
-            strip_cfg_test_modules(&tokens).map_err(|error| format!("{rel}: {error}"))?;
+        let (code, external, prod_external) = strip_cfg_test_modules_with_prod_external(&tokens)
+            .map_err(|error| format!("{rel}: {error}"))?;
         let base = module_child_base(rel);
+        for external_path in &prod_external {
+            for candidate in [
+                format!("{base}{external_path}.rs"),
+                format!("{base}{external_path}/mod.rs"),
+            ] {
+                if !allowed.iter().any(|allowed_rel| allowed_rel == &candidate) {
+                    allowed.push(candidate);
+                }
+            }
+        }
         for external_path in external {
             excluded.push(format!("{base}{external_path}.rs"));
             excluded.push(format!("{base}{external_path}/"));
@@ -5041,11 +5067,35 @@ fn missing_trait_impl_is_rejected() {
 }
 
 #[test]
+fn undeclared_child_module_is_rejected_as_production_evidence() {
+    let tree = write_temp_tree(
+        "orphan-raw-child",
+        &[
+            ("ladybug.rs", "pub mod live;\n"),
+            ("ladybug/live.rs", "impl VectorStore for LadybugStore {}\n"),
+            (
+                "ladybug/aaa.rs",
+                "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n",
+            ),
+        ],
+    );
+    let modules = read_module_tree(&tree.join("ladybug.rs")).expect("fixture module tree readable");
+    let sources = as_sources(&modules);
+    let error = check_contract_overrides(&sources)
+        .expect_err("an undeclared orphan child module must not satisfy the guard");
+    let _ = std::fs::remove_dir_all(&tree);
+    assert!(
+        error.contains("orphan module file ladybug/aaa.rs"),
+        "error must name the orphan module: {error}"
+    );
+}
+
+#[test]
 fn relocated_module_override_is_found() {
     let tree = write_temp_tree(
         "relocated-overrides",
         &[
-            ("ladybug.rs", "pub struct LadybugStore;\n"),
+            ("ladybug.rs", "pub struct LadybugStore;\npub mod vector_store;\n"),
             (
                 "ladybug/vector_store.rs",
                 "impl VectorStore for LadybugStore {\n    async fn nearest_by_raw_distance(&self) {}\n    async fn find_active_exact_content(&self) {}\n}\n",

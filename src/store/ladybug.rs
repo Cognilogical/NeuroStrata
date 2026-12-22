@@ -61488,6 +61488,15 @@ eurostrata\src\daemon.rs",
         code: &str,
         strip_opaque_macros: bool,
     ) -> Result<(String, Vec<String>), String> {
+        let (out, external, _prod_external) =
+            strip_cfg_test_modules_from_code_with_macro_mode_and_prod(code, strip_opaque_macros)?;
+        Ok((out, external))
+    }
+
+    fn strip_cfg_test_modules_from_code_with_macro_mode_and_prod(
+        code: &str,
+        strip_opaque_macros: bool,
+    ) -> Result<(String, Vec<String>, Vec<String>), String> {
         let bytes = code.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
         let mut external = Vec::new();
@@ -61506,7 +61515,11 @@ eurostrata\src\daemon.rs",
             strip_opaque_macros,
         )?;
         let external = resolve_test_only_external_modules(external, &prod_external, &prod_inline)?;
-        Ok((String::from_utf8_lossy(&out).into_owned(), external))
+        Ok((
+            String::from_utf8_lossy(&out).into_owned(),
+            external,
+            prod_external,
+        ))
     }
 
     fn module_logical_path(rel: &str) -> &str {
@@ -61570,16 +61583,38 @@ eurostrata\src\daemon.rs",
         });
         let mut retained: Vec<(usize, String, String)> = Vec::new();
         let mut excluded: Vec<String> = Vec::new();
+        let mut allowed: Vec<String> = Vec::new();
+        if let Some(&root_idx) = order.first() {
+            allowed.push(modules[root_idx].0.clone());
+        }
         for idx in order {
             let (rel, src) = &modules[idx];
             if is_excluded_module_path(rel, &excluded) {
                 continue;
             }
+            if !allowed.iter().any(|allowed_rel| allowed_rel == rel) {
+                return Err(format!(
+                    "orphan module file {rel}: not declared by any reachable module"
+                ));
+            }
             let commented = strip_rust_comments(src).map_err(|error| format!("{rel}: {error}"))?;
-            let (code, external) =
-                strip_cfg_test_modules_from_code_with_macro_mode(&commented, strip_opaque_macros)
-                    .map_err(|error| format!("{rel}: {error}"))?;
+            let (code, external, prod_external) =
+                strip_cfg_test_modules_from_code_with_macro_mode_and_prod(
+                    &commented,
+                    strip_opaque_macros,
+                )
+                .map_err(|error| format!("{rel}: {error}"))?;
             let base = module_child_base(rel);
+            for external_path in &prod_external {
+                for candidate in [
+                    format!("{base}{external_path}.rs"),
+                    format!("{base}{external_path}/mod.rs"),
+                ] {
+                    if !allowed.iter().any(|allowed_rel| allowed_rel == &candidate) {
+                        allowed.push(candidate);
+                    }
+                }
+            }
             for external_path in external {
                 excluded.push(format!("{base}{external_path}.rs"));
                 excluded.push(format!("{base}{external_path}/"));
@@ -65080,6 +65115,26 @@ eurostrata\src\daemon.rs",
         }
     }
 
+    #[test]
+    fn orphan_child_module_does_not_supply_inline_guard_evidence() {
+        let wal = wal_recovery_source_fixture();
+        let tree = write_temp_ladybug_tree(
+            "orphan-inline-child",
+            &[
+                ("ladybug.rs", "pub mod live;\n"),
+                ("ladybug/live.rs", "pub fn live() {}\n"),
+                ("ladybug/aaa.rs", wal.as_str()),
+            ],
+        );
+        let error = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
+            .expect_err("an undeclared orphan child module must be rejected");
+        let _ = std::fs::remove_dir_all(&tree);
+        assert!(
+            error.contains("orphan module file ladybug/aaa.rs"),
+            "error must name the orphan module: {error}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn module_tree_reader_fails_closed_on_symlinks_and_non_directory_child() {
@@ -65900,7 +65955,7 @@ eurostrata\src\daemon.rs",
         assert!(error.contains("every production open"), "{error}");
 
         let hidden_root = format!(
-            "{valid_wal}\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        mod hidden;\n    }}\n}}\n"
+            "{valid_wal}\npub mod hidden;\nfn extra() {{\n    erase_cfg! {{\n        #[cfg(test)]\n        mod hidden;\n    }}\n}}\n"
         );
         let hidden_tree = write_temp_ladybug_tree(
             "negative-opaque-macro-hidden-mod",

@@ -378,6 +378,10 @@
       "hash": "eaa937ef08bbb86a8e76ac8979e31a5e2319ebccca8cbc17e9cdf00f4221f981"
     },
     {
+      "key": "fn:store::ladybug::tests::orphan_child_module_does_not_supply_inline_guard_evidence",
+      "hash": "367f6435c4c593711d564e67e822b259917cea1a29f725b572506b5fdc54366b"
+    },
+    {
       "key": "fn:store::ladybug::tests::parse_benign_non_test_cfg_attr",
       "hash": "3e79bcdff2fd3f9781229f9e072466b4feaf0f84fb1396a272a7d837df7221b5"
     },
@@ -415,7 +419,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::production_ladybug_sources_with_macro_mode",
-      "hash": "f6622dee7308ba0ee2b44432e1fbb0e6eec7d49dff7ea1ce690bf5a9861f8619"
+      "hash": "a23ae1b1ad5ca80b329c0e934ca6e43aafe1848c70d8ef6afb4a91e1d14fd5b7"
     },
     {
       "key": "fn:store::ladybug::tests::production_macro_invocation_end",
@@ -511,7 +515,11 @@
     },
     {
       "key": "fn:store::ladybug::tests::strip_cfg_test_modules_from_code_with_macro_mode",
-      "hash": "caeef31758d67b534c3a974ab2a76a87e8bc97953a7171d34606630790cc0058"
+      "hash": "a5bd1019870f1075ae9ac618e26868221abc8cd6c491eb2366929a832000518f"
+    },
+    {
+      "key": "fn:store::ladybug::tests::strip_cfg_test_modules_from_code_with_macro_mode_and_prod",
+      "hash": "fff3979e159977eecfbcd018339f176726342247382f4156557cdf331d640462"
     },
     {
       "key": "fn:store::ladybug::tests::strip_cfg_test_range",
@@ -551,7 +559,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::wal_recovery_negative_census_preserves_opaque_macro_tokens",
-      "hash": "bb5ee3c4e8ff28ccc2905c40804b124334dd06700067290a21d4dead93670c29"
+      "hash": "31966d68b85d947a8bbe663aa8d5deb4a3155696798c20ad419a1fc5334a5611"
     },
     {
       "key": "fn:store::ladybug::tests::wal_recovery_negative_census_retains_production_macro_rules_bodies",

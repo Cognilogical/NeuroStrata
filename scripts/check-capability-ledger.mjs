@@ -441,30 +441,11 @@ function rustCharLiteralEnd(text, quote) {
   return text[quote + 1 + width] === "'" ? quote + 2 + width : -1
 }
 
-function hasRustFnDeclaration(text, symbol) {
-  let n = text.length
+function rustDeclarationTokens(text) {
+  const tokens = []
   let i = 0
-  let prev2 = null
-  let prev1 = null
-  let found = false
-  const pushToken = (kind, value) => {
-    if (
-      prev2 &&
-      prev2.kind === 'ident' &&
-      prev2.text === 'fn' &&
-      prev1 &&
-      prev1.kind === 'ident' &&
-      (prev1.text === symbol || prev1.text === `r#${symbol}`) &&
-      kind === 'punct' &&
-      (value === '(' || value === '<')
-    ) {
-      found = true
-      return
-    }
-    prev2 = prev1
-    prev1 = { kind, text: value }
-  }
-  while (i < n && !found) {
+  const n = text.length
+  while (i < n) {
     const ch = text[i]
     if (/\s/.test(ch)) {
       i += 1
@@ -516,7 +497,7 @@ function hasRustFnDeclaration(text, symbol) {
         while (isIdentContinueCode(text.charCodeAt(i))) i += 1
         continue
       }
-      pushToken('punct', "'")
+      tokens.push({ kind: 'punct', text: "'" })
       i += 1
       continue
     }
@@ -534,7 +515,7 @@ function hasRustFnDeclaration(text, symbol) {
     ) {
       let j = i + 3
       while (isIdentContinueCode(text.charCodeAt(j))) j += 1
-      pushToken('ident', text.slice(i, j))
+      tokens.push({ kind: 'ident', text: text.slice(i, j) })
       i = j
       continue
     }
@@ -542,7 +523,7 @@ function hasRustFnDeclaration(text, symbol) {
     if (isIdentStartCode(code)) {
       let j = i + 1
       while (isIdentContinueCode(text.charCodeAt(j))) j += 1
-      pushToken('ident', text.slice(i, j))
+      tokens.push({ kind: 'ident', text: text.slice(i, j) })
       i = j
       continue
     }
@@ -552,10 +533,102 @@ function hasRustFnDeclaration(text, symbol) {
       i = j
       continue
     }
-    pushToken('punct', ch)
+    tokens.push({ kind: 'punct', text: ch })
     i += 1
   }
-  return found
+  return tokens
+}
+
+function rustDelimiterMatches(tokens) {
+  const pairs = { '(': ')', '[': ']', '{': '}' }
+  const stack = []
+  const matches = new Map()
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]
+    if (tok.kind !== 'punct') continue
+    if (pairs[tok.text]) {
+      stack.push(i)
+    } else if (tok.text === ')' || tok.text === ']' || tok.text === '}') {
+      const open = stack.pop()
+      if (open !== undefined && pairs[tokens[open].text] === tok.text) {
+        matches.set(open, i)
+        matches.set(i, open)
+      }
+    }
+  }
+  return matches
+}
+
+function hasRustFnDeclaration(text, symbol) {
+  const tokens = rustDeclarationTokens(text)
+  const matches = rustDelimiterMatches(tokens)
+  const afterGroup = (openIndex) => {
+    const close = matches.get(openIndex)
+    return close === undefined ? tokens.length : close + 1
+  }
+  const isGroupOpen = (tok) =>
+    tok &&
+    tok.kind === 'punct' &&
+    (tok.text === '(' || tok.text === '[' || tok.text === '{')
+  let prev2 = null
+  let prev1 = null
+  let i = 0
+  while (i < tokens.length) {
+    const tok = tokens[i]
+    if (tok.kind === 'punct' && tok.text === '#') {
+      let j = i + 1
+      if (tokens[j] && tokens[j].kind === 'punct' && tokens[j].text === '!') {
+        j += 1
+      }
+      if (isGroupOpen(tokens[j]) && tokens[j].text === '[') {
+        i = afterGroup(j)
+        prev2 = null
+        prev1 = null
+        continue
+      }
+    }
+    if (
+      tok.kind === 'ident' &&
+      (tok.text === 'macro_rules' || tok.text === 'r#macro_rules') &&
+      tokens[i + 1] &&
+      tokens[i + 1].kind === 'punct' &&
+      tokens[i + 1].text === '!'
+    ) {
+      let j = i + 2
+      if (tokens[j] && tokens[j].kind === 'ident') j += 1
+      if (isGroupOpen(tokens[j])) i = afterGroup(j)
+      else i = j
+      prev2 = null
+      prev1 = null
+      continue
+    }
+    if (
+      tok.kind === 'punct' &&
+      tok.text === '!' &&
+      isGroupOpen(tokens[i + 1])
+    ) {
+      i = afterGroup(i + 1)
+      prev2 = null
+      prev1 = null
+      continue
+    }
+    if (
+      tok.kind === 'punct' &&
+      (tok.text === '(' || tok.text === '<') &&
+      prev2 &&
+      prev2.kind === 'ident' &&
+      prev2.text === 'fn' &&
+      prev1 &&
+      prev1.kind === 'ident' &&
+      (prev1.text === symbol || prev1.text === `r#${symbol}`)
+    ) {
+      return true
+    }
+    prev2 = prev1
+    prev1 = tok
+    i += 1
+  }
+  return false
 }
 
 function hasRustFnSymbol(candidates, symbol, ctx, errors) {
