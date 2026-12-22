@@ -3094,7 +3094,7 @@ fn configured_store_limits() -> (Option<u64>, Option<u64>) {
     match crate::config::Config::default_path() {
         Ok(path) if !path.exists() => (None, None),
         Ok(path) => {
-            let config = crate::config::Config::load().unwrap_or_else(|e| {
+            let config = crate::config::Config::load_from(&path).unwrap_or_else(|e| {
                 panic!(
                     "could not read {} for store limits, refusing to open without the configured                      cap: {e}. Fix the config, or remove it to use the built-in defaults.",
                     path.display()
@@ -59624,6 +59624,8 @@ mod wal_zero_record {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("torn-commit.lbug");
+        // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous_model = without_model_env();
         // A COMMIT frame is `u64 len | u8 type | u64 ownerLen | u64 checksum`
         // = 25 bytes; 9 bytes off the end cuts the payload, which is the shape
@@ -59666,6 +59668,8 @@ mod wal_zero_record {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("torn-checksum.lbug");
+        // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous_model = without_model_env();
         let torn = torn_only_commit_fixture(&db, &root, 2).await;
         assert_eq!(torn.tail, crate::store::wal_accounting::WalTail::TornTail);
@@ -59697,11 +59701,13 @@ mod wal_zero_record {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let db = root.join("torn-strict.lbug");
+        // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+        let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous_model = without_model_env();
         let torn = torn_only_commit_fixture(&db, &root, 2).await;
         assert_eq!(torn.tail, crate::store::wal_accounting::WalTail::TornTail);
         let wal = wal_of(&db);
-        let before = file_len(&wal);
+        let before = std::fs::read(&wal).expect("the WAL");
 
         let _wal_env_serial = WAL_ENV_LOCK.lock().await;
         let previous_wal = (
@@ -59721,10 +59727,9 @@ mod wal_zero_record {
             refusal.to_string().contains("[accounting:"),
             "the refusal is the strict WAL one: {refusal}"
         );
-        assert_eq!(
-            file_len(&wal),
-            before,
-            "the refusal leaves the WAL as it was"
+        assert!(
+            std::fs::read(&wal).expect("the WAL") == before,
+            "the refusal leaves the WAL as it was, byte for byte"
         );
 
         let _ = std::fs::remove_dir_all(&root);
