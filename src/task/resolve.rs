@@ -1,7 +1,7 @@
 //! Which in-progress task a call that names its session is working on.
 //!
 //! Every place that picks "the active task" for a call carrying a session id
-//! (snapshot, guard, lookup credit, receipts) asks [`active_task_for`], so they
+//! (snapshot, guard, receipts) asks [`active_task_for`], so they
 //! cannot disagree. A call without a session keeps each caller's own code.
 
 use crate::formal_kernel::KernelClaimState;

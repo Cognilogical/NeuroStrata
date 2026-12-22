@@ -1397,7 +1397,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "query": { "type": "string", "description": "GraphQL query document." },
                                 "variables": { "type": "object", "description": "Optional GraphQL variables object." },
                                 "principal": { "type": "string", "description": "Optional ReBAC principal (defaults to 'admin')." },
-                                "namespace": { "type": "string", "description": "The project namespace to query against." }
+                                "namespace": { "type": "string", "description": "The project namespace to query against. Only a call that names it is recorded in the session ledger and counted on a task." }
                             },
                             "required": ["query"]
                         }
@@ -1502,7 +1502,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
                                 "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
                                 "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id; inert with stateless." },
-                                "stateless": { "type": "boolean", "description": "file_touch only: nothing is left out or recorded as delivered. session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one." },
+                                "stateless": { "type": "boolean", "description": "file_touch only: nothing is left out or recorded as delivered. session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one in the call's project_root (or either names no folder) and at least one file was looked up." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments." },
                                 "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session, a recovery path when a caller lost a request_id." }
@@ -4872,7 +4872,7 @@ fn receipt_session(args: Option<&Value>) -> String {
 /// Record one file lookup in the caller's session ledger (`queries[]`, which
 /// the pre-commit check reads; #383). A file lookup writes no task row: it
 /// neither counts on a task nor renews a claim here. The dispatch receipt
-/// renews the caller's claim, as it does for every tool in `GRAPH_TOOLS`.
+/// renews the named session's claim, as for every tool in `GRAPH_TOOLS`.
 async fn record_graph_query_for_caller_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -5001,8 +5001,8 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
     };
     let original_path = path;
     // The post-dispatch receipt recorder writes `events[]` only (digests, no
-    // path string). The legacy `queries[]` row and task counter belong to this
-    // lookup, so keep the trait object before the downcast shadows `store`.
+    // path string). The `queries[]` ledger row belongs to this lookup, so
+    // keep the trait object before the downcast shadows `store`.
     let ledger_store = store.clone();
 
     // The graph-read capability is optional per backend: only LadybugStore
@@ -22082,6 +22082,7 @@ mod tests {
             "namespace": "probe",
             "path": "src/lib.rs",
             "project_root": root.to_string_lossy(),
+            "session_id": "sess-direct",
         });
         let text = handle_memories_for_file(arguments, store.clone()).await;
         let parsed: Value = serde_json::from_str(&text).expect("valid JSON");
@@ -22098,6 +22099,11 @@ mod tests {
             .unwrap_or_else(|| panic!("memories_for_file query row missing: {doc}"));
         assert_eq!(row["query"], serde_json::json!("src/lib.rs"));
         assert_eq!(row["governed_prefixes"], serde_json::json!(["src/lib.rs"]));
+        assert_eq!(
+            row["session_id"],
+            serde_json::json!("sess-direct"),
+            "the lookup's session names its ledger row: {doc}"
+        );
 
         let (_, task) = store
             .get("probe", "task-active")
@@ -22110,9 +22116,9 @@ mod tests {
         );
     }
 
-    /// A file touch records each looked-up file in the session ledger, as
-    /// memories_for_file does, and adds nothing to the task's lookup count;
-    /// a control call with no files records nothing.
+    /// A file touch records each looked-up file in the session ledger, one row
+    /// per file, as memories_for_file does, and adds nothing to the task's
+    /// lookup count; a control call with no files records nothing.
     #[tokio::test]
     async fn file_touch_records_each_file_in_the_ledger_and_counts_nothing() {
         let (store, _rule_id) = store_with_one_rule("probe").await;
@@ -22139,7 +22145,8 @@ mod tests {
                 .filter(|q| q["tool"] == "neurostrata_memories_for_file")
                 .collect::<Vec<_>>()
         };
-        for files in [vec!["src/lib.rs"], vec![]] {
+        let touched = ["src/lib.rs", "src/main.rs"];
+        for files in [touched.to_vec(), vec![]] {
             let request = JsonRpcRequest {
                 jsonrpc: "2.0".to_string(),
                 id: Some(serde_json::json!(1)),
@@ -22164,8 +22171,11 @@ mod tests {
             )
             .await;
             let rows = lookup_rows();
-            assert_eq!(rows.len(), 1, "one row per looked-up file: {reply}");
-            assert_eq!(rows[0]["query"], serde_json::json!("src/lib.rs"));
+            assert_eq!(rows.len(), touched.len(), "one row per file: {reply}");
+            for file in touched {
+                let n = rows.iter().filter(|q| q["query"] == file).count();
+                assert_eq!(n, 1, "{file} is recorded once: {rows:?}");
+            }
             let (_, task) = store.get("probe", "task-active").await.unwrap().unwrap();
             let stamps = &task.metadata["task"];
             assert!(stamps.get("graph_queries_count").is_none(), "{stamps}");
@@ -22225,7 +22235,8 @@ mod tests {
     /// session's task row as it was.
     #[tokio::test]
     async fn file_lookup_dispatch_renews_only_the_callers_due_claim() {
-        let cases: [(&str, fn(&str) -> Value); 3] = [
+        type ArgsFor = fn(&str) -> Value;
+        let cases: [(&str, ArgsFor); 3] = [
             ("neurostrata_memories_for_file", |root| {
                 serde_json::json!({
                     "namespace": "probe", "path": "src/lib.rs",
@@ -22296,10 +22307,34 @@ mod tests {
             let (_, caller) = store.get("probe", "task-b-caller").await.unwrap().unwrap();
             let claim = crate::task::claim::read_claim(&caller.metadata["task"])
                 .expect("the caller's claim is still there");
-            assert_ne!(
-                claim.seen_at.as_deref(),
-                Some(aged.as_str()),
-                "{tool} {args}: the receipt renews the caller's due claim: {reply}"
+            let seen = claim
+                .seen_at
+                .as_deref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .unwrap_or_else(|| {
+                    panic!("{tool} {args}: the renewed claim keeps a seen_at: {reply}")
+                });
+            let aged_at = chrono::DateTime::parse_from_rfc3339(&aged).unwrap();
+            assert!(
+                seen > aged_at && seen.timestamp() <= chrono::Utc::now().timestamp(),
+                "{tool} {args}: the receipt moves the due seen_at forward: {seen} vs {aged}"
+            );
+            let doc: Value = serde_json::from_str(
+                &std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json"))
+                    .expect("session ledger written"),
+            )
+            .expect("valid ledger JSON");
+            let lookups: Vec<&Value> = doc["queries"]
+                .as_array()
+                .expect("queries[] exists")
+                .iter()
+                .filter(|q| q["tool"] == "neurostrata_memories_for_file")
+                .collect();
+            assert_eq!(lookups.len(), 1, "{tool} {args}: {doc}");
+            assert_eq!(
+                lookups[0]["session_id"],
+                serde_json::json!("sess-caller"),
+                "{tool} {args}: the lookup's session names its ledger row"
             );
             let stamps = &caller.metadata["task"];
             for field in ["graph_queries_count", "graph_queried", "recent_queries"] {

@@ -18617,6 +18617,65 @@ exit 0
     /// in-progress task but must leave `graph_queries_count`, `graph_queried`,
     /// `recent_queries` and legacy `queries[]` untouched — those belong solely
     /// to the handler-internal ledger recorders.
+    /// A file lookup writes its ledger row without listing the namespace's
+    /// tasks; only a counting recorder lists them. A task listing hoisted out
+    /// of `count_task` would add one per looked-up file.
+    #[tokio::test]
+    async fn a_file_lookup_reads_no_task_list() {
+        use crate::guard::testkit::MockStore;
+
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let ns = "LookupNoList";
+        let payload = MemoryPayload {
+            content: "active task".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": { "status": "in_progress", "title": "active task", "task_type": "task" }
+            }),
+        };
+        let vector = StubEmbedder.embed("seed").await.unwrap();
+        store
+            .upsert(ns, "task-active", vector, payload)
+            .await
+            .expect("seed active task");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let root = tmp.path().to_string_lossy().into_owned();
+
+        let before = mock.list_calls();
+        record_session_query_path(
+            &store,
+            ns,
+            "neurostrata_memories_for_file",
+            "src/lib.rs",
+            Some(&root),
+            Some("sess-lookup"),
+        )
+        .await;
+        assert_eq!(mock.list_calls(), before, "a file lookup lists no rows");
+        let ledger = std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json"))
+            .expect("the lookup writes its ledger row");
+        let doc: Value = serde_json::from_str(&ledger).expect("valid ledger JSON");
+        let rows = doc["queries"].as_array().expect("queries[] exists");
+        assert_eq!(rows.len(), 1, "{doc}");
+        assert_eq!(rows[0]["session_id"], json!("sess-lookup"), "{doc}");
+
+        // Control: the counting recorder does list the tasks, so the counter
+        // above would see a hoisted listing.
+        record_graph_query_with_root(&store, ns, "neurostrata_locate", "q", Some(&root)).await;
+        assert!(
+            mock.list_calls() > before,
+            "a counted lookup lists the tasks"
+        );
+        let task = mock.metadata_of(ns, "task-active").expect("task row");
+        assert_eq!(task["task"]["graph_queries_count"], json!(1), "{task}");
+    }
+
     #[tokio::test]
     async fn tool_receipt_never_double_stamps_task_counters() {
         use crate::guard::testkit::MockStore;

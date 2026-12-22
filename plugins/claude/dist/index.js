@@ -1793,8 +1793,8 @@ const SESSION_SCOPED_TOOLS = [
  * The NeuroStrata tools that carry the harness session id: every task-scoped
  * call (actions change task status too; scenarios take it for compatibility)
  * plus the graph-first
- * lookups, whose receipt and ledger row it attributes and whose call renews
- * the caller's claim. The id is
+ * lookups, whose receipt and ledger row it attributes and whose receipt can
+ * renew the caller's claim. The id is
  * the host's own, never a caller-supplied label (#517, #433 point 2).
  */
 const SESSION_STAMPED_TOOLS = [
@@ -1863,7 +1863,7 @@ export function addSessionWorktree(toolName, args, projectDir) {
  * lookup (#433 point 2). A claim records the id, an update carries it even when
  * the agent passed none (a holderless update becomes the caller's claim), a
  * completion attributes its receipt, and a lookup attributes its receipt and
- * ledger row and renews the caller's claim.
+ * ledger row, and its receipt can renew the caller's claim.
  * A subagent's call also gets the harness's `agent_id` (the daemon's holder
  * check counts it as its session's); without one the call is the session's
  * own, so an agent_id the agent made up is dropped. An OpenCode subagent runs
@@ -7541,7 +7541,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     const projectRoot = opts?.projectRoot ?? effectiveProjectRoot(config);
     // A stateless call still names the host session on the lookup's ledger
     // row; the daemon neither reads nor records its delivered ledger.
-    const creditOnly = !sessionId && opts?.sessionId
+    const statelessSession = !sessionId && opts?.sessionId
         ? { session_id: opts.sessionId, stateless: true }
         : {};
     const call = {
@@ -7549,7 +7549,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
         trigger: 'file_touch',
         project_root: projectRoot,
         ...session,
-        ...creditOnly
+        ...statelessSession
     };
     const requestId = randomUUID();
     const retryKey = giveBackKey(namespace, session);
