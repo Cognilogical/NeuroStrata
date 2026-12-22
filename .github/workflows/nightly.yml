@@ -16,7 +16,6 @@ on:
     # 06:17 UTC. Deliberately off the hour -- scheduled workflows queue behind
     # everyone else's on-the-hour crons.
     - cron: '17 6 * * *'
-  workflow_dispatch:
 
 concurrency:
   group: nightly
