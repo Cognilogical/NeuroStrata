@@ -38,8 +38,10 @@ passed.
 ## Run it
 
 It refuses to run anywhere but Linux in a container or on a GitHub-hosted
-runner, and it refuses when port 34343 is in use, so it cannot touch your own
-store or daemon.
+runner, and it refuses when port 34343 is in use. It uses its own home folder,
+so it never touches your store. Give the container its own network, as
+`podman run` does by default: with `--network host`, a daemon the test starts
+on port 34343 is the one your own agents would reach while it runs.
 
 The published Linux builds need glibc 2.43, so use Ubuntu 26.04. Build a
 small image once. The build needs no files from the checkout, so it reads
@@ -76,8 +78,10 @@ model between runs. Do not let two runs share one volume at the same time.
 `--init` makes sure the daemons the test stops are reaped.
 
 ```sh
+mkdir -p smoke/logs
 podman run --rm --init --memory 3g --cpus 2 \
   -v "$PWD/scripts:/scripts:ro" -v "$PWD/smoke:/smoke:ro" \
+  -v "$PWD/smoke/logs:/logs" -e TMPDIR=/logs \
   -v neurostrata-smoke-models:/models \
   neurostrata-smoke node /scripts/smoke-test.mjs \
   --binary /smoke/new/dist/linux/neurostrata-mcp \
@@ -97,7 +101,8 @@ run that covers a slow first start.
 | `--keep`             | Keeps the temporary folder after a pass. After a failure it is always kept.                                                                                                                                        |
 
 Exit codes: 0 when nothing failed, 1 when a check failed, 2 when the script
-refused to run. After a failure the last line names the folder with the logs:
+refused to run. After a failure the last line names the folder with the logs,
+which `TMPDIR=/logs` keeps in `smoke/logs` after the container is gone:
 each program's output, the daemon's status, and every request the scripted
 model received.
 
@@ -115,17 +120,19 @@ These checks fail on main today because of open bugs, not because of the
 script:
 
 - `rules` and `corrected-rule`, in all three agents: session start reads the
-  pinned rules from `.NeuroStrata/active_session.json`, which only a snapshot or
-  a claim rewrites.
+  pinned rules from `.NeuroStrata/active_session.json`, which is not rewritten
+  when a rule is added or corrected.
 - `opencode next`: an OpenCode session does not show the last handoff note.
+- `opencode after-compact`: after OpenCode compacts, the next request does not
+  carry the handoff note. Claude Code and Codex do.
 
 v1.19.1 writes `storage_hygiene.buffer_pool_mb` into every new config, and
 newer programs refuse that megabyte key by design. Before `upgrade` starts the
 program under test, the script moves the value to `store.buffer_pool_bytes`,
 as a user upgrading from v1.19.1 must.
 
-v1.19.1 itself writes no handoff notes, so `claim`, `compact`, `end` and
-`next` fail when it is the program under test. `--skip handoff` leaves them
+v1.19.1 itself writes no handoff notes, so `claim`, `compact`,
+`after-compact`, `end` and `next` fail when it is the program under test. `--skip handoff` leaves them
 out.
 
 ## Limits

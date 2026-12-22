@@ -314,6 +314,8 @@ const HOME = makeHome('home')
 const WORK = dir('work')
 /** Where a failed check's `status` is read: `upgrade` has its own home. */
 let diagnose = { home: HOME, bin: NEW }
+/** Set before `upgrade`: work a timed-out check left behind starts nothing. */
+let movedOn = false
 
 /** Fetches a daemon route with the token of `home`. */
 async function daemonFetch(home, route, body) {
@@ -610,9 +612,11 @@ async function records(home, p) {
     task: {
       content: task.content,
       status,
+      priority: task.metadata.task.priority ?? null,
+      labels: task.metadata.task.labels ?? null,
       holder: claim?.holder ?? null,
       ended: claim?.ended ?? null,
-      notes: history.map((h) => h.note)
+      history
     }
   }
 }
@@ -654,8 +658,9 @@ async function readTask(mcp, home, p) {
     ended: Boolean(claim?.ended),
     knowsClaims: Boolean(claim),
     handoffs: notes.flatMap((text) => {
-      // "handoff (<reason>, <time>): <text>", as src/task/session_events.rs
-      const m = /^handoff \((.+?), \d{4}-\d\d-\d\dT[^)]*\): /.exec(text)
+      // "handoff (<reason>, <time>): <text>": src/task/session_events.rs
+      // reads its own notes back by the same prefix.
+      const m = /^handoff \(([^,)]+)[,)]/.exec(text)
       return m ? [{ reason: m[1], text }] : []
     })
   }
@@ -984,7 +989,10 @@ const claude = {
         const e = JSON.parse(line)
         if (e.type === 'system' && e.subtype === 'init')
           session.id ??= e.session_id
-        if (e.type === 'result') answered++
+        if (e.type === 'result') {
+          answered++
+          if (e.is_error) session.errorResult ??= e.result ?? e.subtype
+        }
       } catch {
         // Not an event.
       }
@@ -1006,7 +1014,16 @@ const claude = {
       await say('Please go on.')
     }
     c.stdin.end()
-    await within(c.done, 30_000, 'it did not end after its input closed')
+    const code = await within(
+      c.done,
+      30_000,
+      'it did not end after its input closed'
+    )
+    need(
+      !session.errorResult,
+      `it answered with an error: ${session.errorResult}`
+    )
+    need(code === 0, `it exited ${code}: ${lastLines(c.tail)}`)
   }
 }
 
@@ -1199,6 +1216,7 @@ async function install(agents) {
 /** Runs a session and always returns its record: what went wrong in it is
  *  kept, so each check can still judge the part that it needs. */
 async function runSession(a, p, turns, whole, label = whole ? '' : '-next') {
+  need(!movedOn, 'the run moved on')
   const model = await Model.start(`${a.name}${label}`, turns)
   const session = { model, at: {}, id: undefined, trouble: null }
   session.sawEnd = async () => (await readTask(client, HOME, p)).ended
@@ -1236,6 +1254,7 @@ function judge(session, ok, why) {
 async function firstSession(a) {
   const trouble = await a.installed.promise
   need(!trouble, trouble)
+  need(!movedOn, 'the run moved on')
   const p = (a.project = await makeProject(client, a.name, {
     harness: a.name,
     factLater: a.edits
@@ -1305,6 +1324,8 @@ async function firstSession(a) {
     const t = await readTask(client, HOME, p)
     return t.ended && t.handoffs.length > session.before && t
   }, 30_000)
+  // A second end note may land after the first one: read again a little later.
+  if (session.closed) await sleep(3000)
   session.last = await readTask(client, HOME, p)
   return session
 }
@@ -1315,6 +1336,17 @@ async function firstSession(a) {
 function clean(s) {
   need(!s.model.overLimit, 'capture limit reached')
   need(!s.trouble, s.trouble)
+  need(
+    s.model.turns.length === 0,
+    `the session ended with ${s.model.turns.length} scripted turns unused`
+  )
+}
+
+/** A refusal because the claim is live: its code where the program sends
+ *  one (src/task/claim.rs), else older programs' wording. */
+const refusedAsLive = (text) => {
+  const code = /\[code: (\w+)\]/.exec(text)?.[1]
+  return code ? code === 'holder_live' : /claim\b.*\blive\b/i.test(text)
 }
 
 const firstChecks = {
@@ -1336,7 +1368,10 @@ const firstChecks = {
     judge(s, mine(s.claimed), 'the claim is not held by the real session')
     judge(
       s,
-      s.madeUp.error && mine(s.afterRefusal) && s.afterRefusal.live,
+      s.madeUp.error &&
+        refusedAsLive(s.madeUp.text) &&
+        mine(s.afterRefusal) &&
+        s.afterRefusal.live,
       `another session could take the live claim: ${s.madeUp.text.slice(0, 200)}`
     )
   },
@@ -1391,6 +1426,11 @@ const firstChecks = {
       'the note does not name the file looked up'
     )
     judge(s, s.compacted.live, 'the claim is no longer live')
+    judge(
+      s,
+      s.compacted.holder === s.claimed.holder,
+      'the claim moved to another holder'
+    )
   },
   // The file looked up before the compaction is named only in the handoff
   // note, so only a hook or plugin can bring it back into the conversation.
@@ -1421,7 +1461,7 @@ const firstChecks = {
     )
     judge(
       s,
-      s.closed.handoffs.length === s.before + 1,
+      s.last.handoffs.length === s.before + 1,
       'more than one new handoff note'
     )
   }
@@ -1667,6 +1707,7 @@ if (daemon.expected) {
   await daemon.shutdown().catch(() => {})
 }
 daemon.expected = null
+movedOn = true
 // A check that ran out of time may have left an agent running; nothing it
 // starts may reach the fixed port while `upgrade` runs.
 await stopAll()
