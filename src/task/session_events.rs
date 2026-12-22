@@ -784,6 +784,26 @@ fn safe_event_id(event_id: &str) -> String {
         .collect()
 }
 
+/// Whether `task` already carries a handoff note by `session` marked with
+/// this event id.
+fn task_has_event_note(task: &Value, session: &str, event_id: &str) -> bool {
+    if event_id.is_empty() {
+        return false;
+    }
+    let suffix = format!(" [event_id:{event_id}]");
+    task.get("history")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|entry| {
+            entry.get("session").and_then(Value::as_str) == Some(session)
+                && entry
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .is_some_and(|note| note.starts_with("handoff (") && note.ends_with(&suffix))
+        })
+}
+
 impl Handoff<'_> {
     fn note(&self, status: &str, at: &str, kept_message: Option<(&str, &str)>) -> String {
         // The reason is client text rendered to the next agent (P3-8): no
@@ -1434,6 +1454,15 @@ async fn note_session_tasks(
                         .and_then(Value::as_str)
                         .and_then(handoff_parts)
                         .is_some_and(|(_, stamp, _)| stamp == at);
+            }
+            // A report sent again under its event id is the same report even
+            // when its text changed (a compaction's excerpt is read again
+            // from a transcript that grew): this task's own note with that
+            // id makes it a repeat, so the accepted handoff stays.
+            if !repeat {
+                if let Some(id) = handoff.event_id.filter(|s| !s.is_empty()) {
+                    repeat = task_has_event_note(&value, session, &safe_event_id(id));
+                }
             }
         }
         // A replayed end from before the claim's latest revival or claim cycle
@@ -5362,6 +5391,28 @@ mod tests {
         assert!(
             claim_of(&f.store, "t-1").await.ended.is_some(),
             "a whitespace-distinct id is a new end: {reply}"
+        );
+    }
+
+    /// A compaction resent under its event id after the transcript grew is
+    /// the same report: the accepted handoff stays, and no second is added.
+    #[tokio::test]
+    async fn a_resent_compaction_keeps_its_accepted_handoff() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let mut compact = event("compact", "ses-a", &f.root());
+        compact["event_id"] = json!("evt-c");
+        compact["occurred_at"] = json!(utc(NOW + 5));
+        compact["excerpt"] = json!("First message.");
+        send(&f, "admin", compact.clone(), NOW + 5).await;
+        compact["excerpt"] = json!("A later message the transcript gained.");
+        let again = send(&f, "admin", compact, NOW + 10).await;
+        let task = task_of(&f.store, "t-1").await;
+        assert_eq!(handoff_count(&task), 1, "{again}");
+        assert!(
+            notes(&task).iter().any(|n| n.contains("First message.")),
+            "the accepted handoff stays: {:?}",
+            notes(&task)
         );
     }
 
