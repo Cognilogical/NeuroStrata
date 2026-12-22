@@ -1502,7 +1502,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
                                 "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
                                 "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id; inert with stateless." },
-                                "stateless": { "type": "boolean", "description": "file_touch only: session_id only names the session on the lookup's session_queries.json row; nothing is left out or recorded as delivered." },
+                                "stateless": { "type": "boolean", "description": "file_touch only: nothing is left out or recorded as delivered. session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments." },
                                 "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session, a recovery path when a caller lost a request_id." }
@@ -4872,7 +4872,7 @@ fn receipt_session(args: Option<&Value>) -> String {
 /// Record one file lookup in the caller's session ledger (`queries[]`, which
 /// the pre-commit check reads; #383). A file lookup writes no task row: it
 /// neither counts on a task nor renews a claim here. The dispatch receipt
-/// renews the caller's claim, as it does for every tool.
+/// renews the caller's claim, as it does for every tool in `GRAPH_TOOLS`.
 async fn record_graph_query_for_caller_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -22171,6 +22171,149 @@ mod tests {
             assert!(stamps.get("graph_queries_count").is_none(), "{stamps}");
             assert!(stamps.get("graph_queried").is_none(), "{stamps}");
             assert!(stamps.get("recent_queries").is_none(), "{stamps}");
+        }
+    }
+
+    /// Seeds two in-progress tasks claimed in `root` with a `seen_at` ten
+    /// minutes old: the caller's (`task-b-caller`, session `sess-caller`) and
+    /// a bystander session's (`task-a-bystander`, the lower id).
+    async fn seed_caller_and_bystander_claims(
+        store: &Arc<dyn VectorStore>,
+        root: &std::path::Path,
+        aged: &str,
+    ) {
+        for (id, session) in [
+            ("task-a-bystander", "sess-bystander"),
+            ("task-b-caller", "sess-caller"),
+        ] {
+            let mut task = serde_json::Map::new();
+            task.insert("status".into(), serde_json::json!("in_progress"));
+            task.insert("title".into(), serde_json::json!(id));
+            task.insert("updated_at".into(), serde_json::json!(aged));
+            let c = crate::task::claim::Claim {
+                holder: crate::task::claim::Holder {
+                    session_id: session.to_string(),
+                    agent_id: None,
+                },
+                worktree: Some(root.to_string_lossy().into_owned()),
+                branch: None,
+                claimed_at: Some(aged.to_string()),
+                last_claimed_at: None,
+                earlier_claims: vec![],
+                seen_at: Some(aged.to_string()),
+                ended: None,
+                revived_at: None,
+                end_event_ids: vec![],
+                history: vec![],
+                legacy: false,
+                corrupt_downgraded: false,
+            };
+            crate::task::claim::write_claim(&mut task, &c, Some("agent"));
+            let mut p = payload(id);
+            p.memory_type = "task".to_string();
+            p.metadata = serde_json::json!({ "task": task });
+            store
+                .upsert("probe", id, StubEmbedder.embed(id).await.unwrap(), p)
+                .await
+                .expect("seed claimed task");
+        }
+    }
+
+    /// A file lookup counts nothing on a task, so the claim heartbeat rests on
+    /// the dispatch receipt alone: a lookup that names the holder's session
+    /// renews its due `seen_at`, `stateless` or not, and leaves another
+    /// session's task row as it was.
+    #[tokio::test]
+    async fn file_lookup_dispatch_renews_only_the_callers_due_claim() {
+        let cases: [(&str, fn(&str) -> Value); 3] = [
+            ("neurostrata_memories_for_file", |root| {
+                serde_json::json!({
+                    "namespace": "probe", "path": "src/lib.rs",
+                    "project_root": root, "session_id": "sess-caller",
+                })
+            }),
+            ("neurostrata_context_plan", |root| {
+                serde_json::json!({
+                    "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
+                    "project_root": root, "session_id": "sess-caller",
+                })
+            }),
+            ("neurostrata_context_plan", |root| {
+                serde_json::json!({
+                    "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
+                    "project_root": root, "session_id": "sess-caller", "stateless": true,
+                })
+            }),
+        ];
+        for (tool, arguments) in cases {
+            let db = tempfile::tempdir().unwrap();
+            let store: Arc<dyn VectorStore> = Arc::new(
+                crate::store::ladybug::LadybugStore::for_testing(&db.path().join("db"), 4)
+                    .expect("open temp database"),
+            );
+            store.init("probe").await.expect("create the schema");
+            store
+                .upsert(
+                    "probe",
+                    &uuid::Uuid::new_v4().to_string(),
+                    StubEmbedder.embed("always use podman").await.unwrap(),
+                    payload("always use podman"),
+                )
+                .await
+                .expect("seed the rule");
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+            let aged = (chrono::Utc::now() - chrono::Duration::seconds(600))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string();
+            seed_caller_and_bystander_claims(&store, tmp.path(), &aged).await;
+            let bystander_before = store
+                .get("probe", "task-a-bystander")
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .metadata;
+
+            let args = arguments(&tmp.path().to_string_lossy());
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({ "name": tool, "arguments": args })),
+            };
+            let (bus, _seen) = recording_bus();
+            let reply = process_mcp_request(
+                request,
+                Arc::new(StubEmbedder),
+                store.clone(),
+                Arc::new(crate::ingest_jobs::IngestJobs::new()),
+                None,
+                bus,
+            )
+            .await;
+
+            let (_, caller) = store.get("probe", "task-b-caller").await.unwrap().unwrap();
+            let claim = crate::task::claim::read_claim(&caller.metadata["task"])
+                .expect("the caller's claim is still there");
+            assert_ne!(
+                claim.seen_at.as_deref(),
+                Some(aged.as_str()),
+                "{tool} {args}: the receipt renews the caller's due claim: {reply}"
+            );
+            let stamps = &caller.metadata["task"];
+            for field in ["graph_queries_count", "graph_queried", "recent_queries"] {
+                assert!(stamps.get(field).is_none(), "{tool} {args}: {stamps}");
+            }
+            let (_, bystander) = store
+                .get("probe", "task-a-bystander")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                bystander.metadata, bystander_before,
+                "{tool} {args}: another session's task is left as it was"
+            );
         }
     }
 
