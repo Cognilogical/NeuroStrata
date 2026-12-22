@@ -8322,15 +8322,13 @@ async fn get_snapshot_reading_with_delivery(
     };
     // Computed off the pre-truncation list too: global and pinned Golden Rules
     // must surface regardless of whether they made the top-5 by access_count.
-    let golden_principal = arguments
-        .get("principal")
-        .and_then(|v| v.as_str())
-        .unwrap_or("admin");
+    let golden_principal =
+        resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
     let golden_rules = crate::task::collect_golden_rules_for_principal(
         &store,
         namespace,
         Some(&all_memories),
-        golden_principal,
+        &golden_principal,
     )
     .await;
     let golden_section = crate::task::format_golden_rules_section(&golden_rules);
@@ -38084,12 +38082,16 @@ mod context_plan_tests {
             .await
             .expect("pin restricted");
 
-        let created = crate::task::task_create_with_delivery(
-            json!({"namespace": "ns", "title": "check visibility", "principal": "bob"}),
-            Arc::new(LocalStubEmbedder),
-            store.clone(),
-            &ledger,
-        )
+        // Authenticated non-admin, no principal arg: must not see restricted rule.
+        let created = with_authenticated_principal("bob", async {
+            crate::task::task_create_with_delivery(
+                json!({"namespace": "ns", "title": "check visibility"}),
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                &ledger,
+            )
+            .await
+        })
         .await;
         let created: Value = serde_json::from_str(&created).expect("create json");
         let rules = created["auto_retrieved_context"]["golden_rules"]
@@ -38102,12 +38104,36 @@ mod context_plan_tests {
             "restricted rule leaked to bob: {ids:?}"
         );
 
-        let created_admin = crate::task::task_create_with_delivery(
-            json!({"namespace": "ns", "title": "check visibility admin", "principal": "admin"}),
-            Arc::new(LocalStubEmbedder),
-            store.clone(),
-            &ledger,
-        )
+        // Authenticated non-admin spoofing principal=admin must still not see it.
+        let spoofed = with_authenticated_principal("bob", async {
+            crate::task::task_create_with_delivery(
+                json!({"namespace": "ns", "title": "check visibility spoof", "principal": "admin"}),
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                &ledger,
+            )
+            .await
+        })
+        .await;
+        let spoofed: Value = serde_json::from_str(&spoofed).expect("spoof json");
+        let rules = spoofed["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .expect("rules");
+        let ids: Vec<&str> = rules.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(
+            !ids.contains(&"rule:secret"),
+            "restricted rule leaked via principal spoof: {ids:?}"
+        );
+
+        let created_admin = with_authenticated_principal("admin", async {
+            crate::task::task_create_with_delivery(
+                json!({"namespace": "ns", "title": "check visibility admin"}),
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                &ledger,
+            )
+            .await
+        })
         .await;
         let created_admin: Value = serde_json::from_str(&created_admin).expect("create json");
         let rules_admin = created_admin["auto_retrieved_context"]["golden_rules"]
@@ -38125,6 +38151,133 @@ mod context_plan_tests {
             ids_admin.contains(&"rule:secret"),
             "restricted rule should be visible to admin: {ids_admin:?}"
         );
+    }
+
+    /// A restricted Golden Rule must not leak to non-admin task_claim caller (#836).
+    #[tokio::test]
+    async fn task_claim_hides_golden_rule_not_visible_to_principal() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let (vector, mut row) = store.get("ns", "rule:a").await.expect("get").expect("row");
+        row.metadata["pinned"] = json!(true);
+        store
+            .upsert("ns", "rule:a", vector, row)
+            .await
+            .expect("pin visible");
+        let restricted = MemoryPayload {
+            content: "RULE: secret rule".to_string(),
+            user_id: "alice".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "src/secret.rs".to_string(),
+            location_lines: "1-1".to_string(),
+            metadata: json!({"pinned": true, "visible_to": ["alice"]}),
+        };
+        store
+            .upsert("ns", "rule:secret", vec![0.1f32; 4], restricted)
+            .await
+            .expect("pin restricted");
+        let created = crate::task::task_create_with_delivery(
+            json!({"namespace": "ns", "title": "claim vis"}),
+            Arc::new(LocalStubEmbedder),
+            store.clone(),
+            &ledger,
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create json");
+        let id = created["id"].as_str().expect("id");
+
+        let claimed = with_authenticated_principal("bob", async {
+            crate::task::task_claim_with_delivery(
+                json!({"namespace": "ns", "id": id, "assignee": "bob", "session_id": "sess-bob"}),
+                store.clone(),
+                &ledger,
+            )
+            .await
+        })
+        .await;
+        let claimed: Value = serde_json::from_str(&claimed).expect("claim json");
+        let rules = claimed["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .expect("rules");
+        let ids: Vec<&str> = rules.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(ids.contains(&"rule:a"), "visible rule missing: {ids:?}");
+        assert!(
+            !ids.contains(&"rule:secret"),
+            "restricted rule leaked to bob: {ids:?}"
+        );
+    }
+
+    fn assert_no_dupe_context_ids(ctx: &Value) {
+        let mut seen = std::collections::HashSet::new();
+        for list in [
+            "golden_rules",
+            "items",
+            "normative_memories",
+            "structural_anchors",
+        ] {
+            if let Some(arr) = ctx.get(list).and_then(Value::as_array) {
+                for row in arr {
+                    if let Some(id) = row.get("id").and_then(Value::as_str) {
+                        assert!(
+                            seen.insert(id.to_string()),
+                            "duplicate id {id} across context lists: {ctx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// No memory id appears in two of the four context lists (#743).
+    #[tokio::test]
+    async fn task_create_and_claim_context_lists_have_no_duplicate_memory_ids() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let norm = MemoryPayload {
+            content: "RULE: norm".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "src/one.rs".to_string(),
+            location_lines: "1-1".to_string(),
+            metadata: json!({"pinned": true}),
+        };
+        store
+            .upsert("ns", "rule:norm", vec![0.1f32; 4], norm)
+            .await
+            .unwrap();
+        let ast = MemoryPayload {
+            content: "fn f() {}".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "code_ast".to_string(),
+            agent_name: None,
+            location: "src/one.rs".to_string(),
+            location_lines: "1-2".to_string(),
+            metadata: json!({"symbol":"f"}),
+        };
+        store
+            .upsert("ns", "ast:1", vec![0.1f32; 4], ast)
+            .await
+            .unwrap();
+
+        let created = crate::task::task_create_with_delivery(
+            json!({"namespace":"ns","title":"dedupe check"}),
+            Arc::new(LocalStubEmbedder),
+            store.clone(),
+            &ledger,
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).unwrap();
+        assert_no_dupe_context_ids(&created["auto_retrieved_context"]);
+
+        let id = created["id"].as_str().unwrap();
+        let claimed = crate::task::task_claim_with_delivery(
+            json!({"namespace":"ns","id":id,"assignee":"a","session_id":"s1"}),
+            store.clone(),
+            &ledger,
+        )
+        .await;
+        let claimed: Value = serde_json::from_str(&claimed).unwrap();
+        assert_no_dupe_context_ids(&claimed["auto_retrieved_context"]);
     }
 
     /// task_create can omit auto-retrieved context when filing for later (#743).

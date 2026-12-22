@@ -9756,6 +9756,134 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
   })
 })
 
+// ──────────────────────────────────────────────────────────────────────
+// SubagentStart: the event's session owns the task context.
+// ──────────────────────────────────────────────────────────────────────
+
+describe('SubagentStart resolves the event session', () => {
+  async function withDaemon({ tasks, projectDir }, fn) {
+    const { server, url } = await createMockDaemonServer({ returnTask: tasks })
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'sub-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        projectDir,
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      return await fn()
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  }
+
+  it('injects the event session task, not another session first in-progress task', async () => {
+    const tasks = [
+      {
+        id: 'foreign',
+        session_id: 'ses-other',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_FOREIGN'
+      },
+      {
+        id: 'mine',
+        session_id: 'ses-mine',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_MINE'
+      }
+    ]
+    await withDaemon(
+      { tasks, projectDir: canonicalTempDir('ns-subagent-start-') },
+      async () => {
+        // A long-lived host may still hold another session's claim; the event
+        // session must win over it.
+        await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'neurostrata_task_claim',
+          tool_input: { id: 'foreign', session_id: 'ses-other' }
+        })
+        assert.equal(getTrackingState().activeSessionId, 'ses-other')
+        const out = await handleHookEvent({
+          hook_event_name: 'SubagentStart',
+          session_id: 'ses-mine'
+        })
+        const context = out.hookSpecificOutput.additionalContext
+        assert.match(context, /INJECTION_MINE/)
+        assert.doesNotMatch(context, /INJECTION_FOREIGN/)
+        assert.equal(getTrackingState().activeSessionId, 'ses-mine')
+        assert.equal(getTrackingState().activeTaskId, 'mine')
+      }
+    )
+  })
+
+  it('never falls back to another session in-progress task', async () => {
+    const tasks = [
+      {
+        id: 'foreign',
+        session_id: 'ses-other',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_FOREIGN'
+      }
+    ]
+    await withDaemon(
+      { tasks, projectDir: canonicalTempDir('ns-subagent-start-') },
+      async () => {
+        const out = await handleHookEvent({
+          hook_event_name: 'SubagentStart',
+          session_id: 'ses-mine'
+        })
+        const context = out.hookSpecificOutput.additionalContext
+        assert.doesNotMatch(context, /INJECTION_FOREIGN/)
+        assert.match(context, /task context unavailable/)
+      }
+    )
+  })
+
+  it('uses persisted session state when the runner has no prior process state', async () => {
+    const projectDir = canonicalTempDir('ns-subagent-start-')
+    mkdirSync(join(projectDir, '.NeuroStrata'), { recursive: true })
+    writeFileSync(
+      join(projectDir, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({ sessions: { 'ses-mine': { task_id: 'task-b' } } })
+    )
+    // Two tasks of the same session tie on session rank; the persisted claim
+    // is what names the right one.
+    const tasks = [
+      {
+        id: 'task-a',
+        session_id: 'ses-mine',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_TASK_A'
+      },
+      {
+        id: 'task-b',
+        session_id: 'ses-mine',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_TASK_B'
+      }
+    ]
+    await withDaemon({ tasks, projectDir }, async () => {
+      assert.equal(getTrackingState().activeSessionId, null)
+      assert.equal(getTrackingState().activeTaskId, null)
+      const out = await handleHookEvent({
+        hook_event_name: 'SubagentStart',
+        session_id: 'ses-mine'
+      })
+      const context = out.hookSpecificOutput.additionalContext
+      assert.match(context, /INJECTION_TASK_B/)
+      assert.doesNotMatch(context, /INJECTION_TASK_A/)
+      assert.equal(getTrackingState().activeTaskId, 'task-b')
+    })
+  })
+})
+
 describe('isZeroActionExemptShellPayload (read-only / verification commands)', () => {
   async function exempt() {
     const mod = await import('./dist/index.js')

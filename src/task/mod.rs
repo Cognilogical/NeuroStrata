@@ -6923,8 +6923,8 @@ async fn build_task_graph_context_with_rules(
 }
 
 /// The memory lists in `auto_retrieved_context` whose rows carry each memory's
-/// full metadata. `normative_memories` and `structural_anchors` repeat rows
-/// of `items`.
+/// full metadata. Each memory id should appear in at most one of these lists
+/// within a single reply (deduped for token efficiency).
 const CONTEXT_MEMORY_LISTS: [&str; 4] = [
     "golden_rules",
     "items",
@@ -8196,7 +8196,8 @@ pub async fn task_create_with_delivery(
         .get("include_context")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let principal = arg_str(&args, "principal").unwrap_or("admin");
+    let principal =
+        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
     let namespace = match required_str(&args, "namespace") {
         Ok(n) => n,
         Err(e) => return e,
@@ -8363,7 +8364,7 @@ pub async fn task_create_with_delivery(
                     &vector,
                     &payload,
                     reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
-                    principal,
+                    &principal,
                 )
                 .await;
             // Re-read the freshest row under the task claim lock so a
@@ -9598,6 +9599,8 @@ pub async fn task_claim_with_delivery(
                 .to_string()
         }
     };
+    let principal =
+        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
     // A qualified task id names its owner; a foreign prefix must not load or
     // claim a row through this namespace.
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
@@ -9759,13 +9762,9 @@ pub async fn task_claim_with_delivery(
                 )
                 .is_none()
                 {
-                    let golden = collect_golden_rules_for_principal(
-                        &store,
-                        &namespace,
-                        None,
-                        arg_str(&args, "principal").unwrap_or("admin"),
-                    )
-                    .await;
+                    let golden =
+                        collect_golden_rules_for_principal(&store, &namespace, None, &principal)
+                            .await;
                     refresh_active_session_file(
                         &store,
                         &root,
@@ -9830,7 +9829,7 @@ pub async fn task_claim_with_delivery(
         &vector,
         &task.payload,
         reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
-        arg_str(&args, "principal").unwrap_or("admin"),
+        &principal,
     )
     .await;
     {
@@ -9891,13 +9890,8 @@ pub async fn task_claim_with_delivery(
                 "refusing to write the session file into a root that does not belong to this namespace"
             );
         } else {
-            let golden = collect_golden_rules_for_principal(
-                &store,
-                &namespace,
-                None,
-                arg_str(&args, "principal").unwrap_or("admin"),
-            )
-            .await;
+            let golden =
+                collect_golden_rules_for_principal(&store, &namespace, None, &principal).await;
             refresh_active_session_file(
                 &store,
                 &root,
@@ -10155,6 +10149,8 @@ pub async fn handle_task_update(
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
         return e.to_string();
     }
+    let principal =
+        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
     // `parent_id` sets, changes or clears (empty string) the parent. A
     // non-empty value is an address like any other, judged before the row is
     // read; the move itself is checked against the task tree under the
@@ -10790,13 +10786,8 @@ pub async fn handle_task_update(
                     "refusing to write the session file without positive proof that the root belongs to this namespace"
                 );
             } else {
-                let golden = collect_golden_rules_for_principal(
-                    &store,
-                    &namespace,
-                    None,
-                    arg_str(&args, "principal").unwrap_or("admin"),
-                )
-                .await;
+                let golden =
+                    collect_golden_rules_for_principal(&store, &namespace, None, &principal).await;
                 refresh_active_session_file(
                     &store,
                     &root,
@@ -10809,14 +10800,7 @@ pub async fn handle_task_update(
             }
         }
     } else if note.is_some() && task.status() == Status::InProgress {
-        refresh_handoff_after_note(
-            &store,
-            &namespace,
-            &task,
-            &session_roots,
-            arg_str(&args, "principal").unwrap_or("admin"),
-        )
-        .await;
+        refresh_handoff_after_note(&store, &namespace, &task, &session_roots, &principal).await;
     }
     drop(_claim_guard);
     let event_id = arg_str(&args, "event_id")
@@ -11267,6 +11251,8 @@ async fn task_list_with_warnings(
         return e;
     }
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    let principal =
+        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
 
     // `status` and `assignee` are refused on a wrong type like `query` and
     // the flags: silently ignoring one returned the whole listing, and for
@@ -11492,13 +11478,7 @@ async fn task_list_with_warnings(
             .iter()
             .any(|m| gate::task_status(m) == Status::InProgress);
     let golden_rules = if needs_rules {
-        collect_golden_rules_for_principal(
-            &store,
-            &namespace,
-            None,
-            arg_str(&args, "principal").unwrap_or("admin"),
-        )
-        .await
+        collect_golden_rules_for_principal(&store, &namespace, None, &principal).await
     } else {
         Vec::new()
     };

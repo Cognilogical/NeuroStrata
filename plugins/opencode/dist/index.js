@@ -8124,7 +8124,8 @@ withPromptInjection) {
         }
         const projectRoot = effectiveProjectRoot(config);
         let target = null;
-        let targetRank = -1;
+        // Rank 0 marks another session's task: never a target, so start above it.
+        let targetRank = 0;
         let firstInProgress = null;
         for (const item of tasks) {
             if (typeof item !== 'object' || item === null)
@@ -8145,7 +8146,8 @@ withPromptInjection) {
             const sameSession = sessionMatches(recSession, recSessionToken, activeSessionId);
             // Strict specificity: an explicit preference wins, then the current
             // session+worktree, then session, then worktree, then any in_progress.
-            // A task owned by another session must never hijack this session.
+            // A task owned by another session must never hijack this session: once
+            // the session is known, a non-matching task ranks below every match.
             let rank = 1;
             if (preferredTaskId && recId === preferredTaskId)
                 rank = 5;
@@ -8156,16 +8158,22 @@ withPromptInjection) {
                 rank = 4;
             else if (activeSessionId && sameSession)
                 rank = 3;
-            else if (recWorktree && recWorktree === projectRoot)
+            else if (!activeSessionId && recWorktree && recWorktree === projectRoot)
                 rank = 2;
+            else if (activeSessionId)
+                rank = 0;
             if (rank > targetRank) {
                 target = rec;
                 targetRank = rank;
             }
         }
-        if (!target)
+        // Without a known session, the first in-progress (then first) task is the
+        // only context available. With one, an unmatched task belongs to another
+        // session: injecting it would hand this agent the wrong task.
+        if (!target && !activeSessionId)
             target = firstInProgress;
         if (!target &&
+            !activeSessionId &&
             tasks.length > 0 &&
             typeof tasks[0] === 'object' &&
             tasks[0] !== null) {
@@ -9968,7 +9976,18 @@ export async function handleHookEvent(event) {
         sessionParentLookupNeeded(eventSessionId, effectiveProjectRoot(config)))
         await resolveSessionParent(eventSessionId, effectiveProjectRoot(config));
     if (hookEventName === 'SubagentStart') {
-        const resolved = await resolveSubagentPromptInjection(config.namespace, activeTaskId);
+        // A CLI runner starts a fresh process per hook event, so module state is
+        // empty here. The event's session is the reliable identity: adopt it (and
+        // drop a task cached for another session) before resolving, or the
+        // resolver can fall back to the first in-progress task of another session.
+        if (eventSessionId && eventSessionId !== activeSessionId) {
+            activeSessionId = eventSessionId;
+            activeTaskId = null;
+        }
+        // Persisted session state covers the stateless runner too: the daemon's
+        // per-session map names this session's task without a prior hook process.
+        const persistedTaskId = readActiveTaskId(effectiveProjectRoot(config), eventSessionId ?? activeSessionId);
+        const resolved = await resolveSubagentPromptInjection(config.namespace, persistedTaskId ?? activeTaskId);
         const agentContext = resolved.ok
             ? resolved.injection
             : `NeuroStrata: task context unavailable for subagent (${resolved.reason ?? 'unknown reason'}). Refresh task context before relying on this subagent.`;
