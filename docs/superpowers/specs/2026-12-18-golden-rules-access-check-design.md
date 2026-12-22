@@ -95,5 +95,5 @@ such a row are listed under Not covered.
   session file once, and the next snapshot removes it.
 - The doctor's enrichment status and the readiness check's project folder can
   still come from a registry row the caller may not read. These three are
-  left to a follow-up issue.
+  left to a follow-up issue (neurostrata-3k42).
 - Claim emptying a file's rules when the rule read fails.
