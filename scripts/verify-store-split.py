@@ -619,6 +619,311 @@ def _is_semantic_inner_attr(inner_tokens: list[Token]) -> bool:
     return _normalized_ident_text(tok.text) not in _NON_SEMANTIC_INNER_ATTRS
 
 
+_BUILTIN_NON_MACRO_ATTRS = frozenset(
+    {
+        "allow",
+        "warn",
+        "deny",
+        "forbid",
+        "expect",
+        "doc",
+        "deprecated",
+        "must_use",
+        "cfg",
+        "inline",
+        "cold",
+        "track_caller",
+        "repr",
+        "non_exhaustive",
+        "no_mangle",
+        "export_name",
+        "link_name",
+        "link_section",
+        "used",
+        "link",
+        "target_feature",
+        "automatically_derived",
+        "test",
+        "ignore",
+        "should_panic",
+        "bench",
+        "macro_export",
+        "macro_use",
+        "no_implicit_prelude",
+        "path",
+        "recursion_limit",
+        "type_length_limit",
+        "windows_subsystem",
+        "no_std",
+        "no_main",
+        "feature",
+        "crate_name",
+        "crate_type",
+        "global_allocator",
+        "panic_handler",
+        "alloc_error_handler",
+        "lang",
+        "fundamental",
+        "may_dangle",
+        "marker",
+        "collapse_debuginfo",
+        "coverage",
+        "optimize",
+        "sanitize",
+        "no_builtins",
+        "instruction_set",
+        "naked",
+        "unwind",
+        "debugger_visualizer",
+    }
+)
+_BUILTIN_TWO_SEG_ATTRS = frozenset(
+    {
+        ("diagnostic", "on_unimplemented"),
+        ("diagnostic", "do_not_recommend"),
+    }
+)
+_BUILTIN_DERIVES = frozenset(
+    {
+        "Clone",
+        "Copy",
+        "Debug",
+        "Default",
+        "Eq",
+        "Hash",
+        "Ord",
+        "PartialEq",
+        "PartialOrd",
+    }
+)
+_BUILTIN_DERIVE_STD_MODULES = {
+    "Clone": "clone",
+    "Copy": "marker",
+    "Debug": "fmt",
+    "Default": "default",
+    "Eq": "cmp",
+    "Hash": "hash",
+    "Ord": "cmp",
+    "PartialEq": "cmp",
+    "PartialOrd": "cmp",
+}
+_BUILTIN_PRELUDE_MODS = frozenset(
+    {"v1", "rust_2015", "rust_2018", "rust_2021", "rust_2024"}
+)
+
+
+def _split_meta_commas(tokens: list[Token]) -> tuple[list[list[Token]], bool] | None:
+    if not tokens:
+        return [], False
+    parts: list[list[Token]] = []
+    current: list[Token] = []
+    saw_comma = False
+    i = 0
+    while i < len(tokens):
+        text = tokens[i].text
+        if text in ("(", "[", "{"):
+            try:
+                close = match_delim(tokens, i)
+            except VerifierError:
+                return None
+            current.extend(tokens[i:close])
+            i = close
+            continue
+        if text in (")", "]", "}"):
+            return None
+        if text == ",":
+            if not current:
+                return None
+            parts.append(current)
+            current = []
+            saw_comma = True
+            i += 1
+            continue
+        current.append(tokens[i])
+        i += 1
+    if current:
+        parts.append(current)
+    return parts, saw_comma
+
+
+def _parse_attr_path(tokens: list[Token]) -> tuple[bool, list[str], int] | None:
+    if not tokens:
+        return None
+    i = 0
+    leading_colons = False
+    if tokens[0].text == "::":
+        leading_colons = True
+        i = 1
+    if i >= len(tokens) or tokens[i].kind != "ident":
+        return None
+    segments = [_normalized_ident_text(tokens[i].text)]
+    i += 1
+    while i < len(tokens) and tokens[i].text == "::":
+        i += 1
+        if i >= len(tokens) or tokens[i].kind != "ident":
+            return None
+        segments.append(_normalized_ident_text(tokens[i].text))
+        i += 1
+    return leading_colons, segments, i
+
+
+def _is_builtin_derive_path(path_tokens: list[Token]) -> bool:
+    parsed = _parse_attr_path(path_tokens)
+    if parsed is None:
+        return False
+    leading_colons, segments, rest_idx = parsed
+    if rest_idx != len(path_tokens):
+        return False
+    if not leading_colons and len(segments) == 1 and segments[0] in _BUILTIN_DERIVES:
+        return True
+    if (
+        len(segments) == 3
+        and segments[0] in ("core", "std")
+        and segments[2] in _BUILTIN_DERIVES
+        and segments[1] == _BUILTIN_DERIVE_STD_MODULES[segments[2]]
+    ):
+        return True
+    if (
+        len(segments) == 4
+        and segments[0] in ("core", "std")
+        and segments[1] == "prelude"
+        and segments[2] in _BUILTIN_PRELUDE_MODS
+        and segments[3] in _BUILTIN_DERIVES
+    ):
+        return True
+    return False
+
+
+def _meta_is_macro_boundary(meta_tokens: list[Token]) -> bool:
+    parsed = _parse_attr_path(meta_tokens)
+    if parsed is None:
+        return True
+    leading_colons, segments, rest_idx = parsed
+    rest = meta_tokens[rest_idx:]
+    if not leading_colons and segments == ["unsafe"]:
+        if len(rest) < 2 or rest[0].text != "(":
+            return True
+        try:
+            if match_delim(rest, 0) != len(rest):
+                return True
+        except VerifierError:
+            return True
+        return _meta_is_macro_boundary(rest[1:-1])
+    if not leading_colons and segments == ["cfg_attr"]:
+        if len(rest) < 2 or rest[0].text != "(":
+            return True
+        try:
+            if match_delim(rest, 0) != len(rest):
+                return True
+        except VerifierError:
+            return True
+        split = _split_meta_commas(rest[1:-1])
+        if split is None:
+            return True
+        parts, saw_comma = split
+        if not parts or not parts[0]:
+            return True
+        if len(parts) == 1:
+            return not saw_comma
+        for part in parts[1:]:
+            if not part or _meta_is_macro_boundary(part):
+                return True
+        return False
+    if (not leading_colons and segments == ["derive"]) or tuple(segments) in {
+        ("core", "prelude", "v1", "derive"),
+        ("std", "prelude", "v1", "derive"),
+        ("core", "macros", "builtin", "derive"),
+    }:
+        if len(rest) < 2 or rest[0].text != "(":
+            return True
+        try:
+            if match_delim(rest, 0) != len(rest):
+                return True
+        except VerifierError:
+            return True
+        split = _split_meta_commas(rest[1:-1])
+        if split is None:
+            return True
+        parts, _ = split
+        return any(not _is_builtin_derive_path(part) for part in parts)
+    if not leading_colons and (
+        (len(segments) == 1 and segments[0] in _BUILTIN_NON_MACRO_ATTRS)
+        or tuple(segments) in _BUILTIN_TWO_SEG_ATTRS
+    ):
+        if not rest:
+            return False
+        if rest[0].text == "=":
+            return len(rest) < 2
+        if rest[0].text in ("(", "[", "{"):
+            try:
+                return match_delim(rest, 0) != len(rest)
+            except VerifierError:
+                return True
+        return True
+    return True
+
+
+def _item_has_macro_boundary_attr(kind: str, item_tokens: list[Token]) -> bool:
+    if kind == "inner_attr":
+        if (
+            len(item_tokens) < 5
+            or item_tokens[0].text != "#"
+            or item_tokens[1].text != "!"
+            or item_tokens[2].text != "["
+            or item_tokens[-1].text != "]"
+        ):
+            return True
+        return _meta_is_macro_boundary(item_tokens[3:-1])
+    k = 0
+    while k < len(item_tokens):
+        if item_tokens[k].kind == "doc":
+            k += 1
+            continue
+        if (
+            item_tokens[k].text == "#"
+            and k + 1 < len(item_tokens)
+            and item_tokens[k + 1].text == "["
+        ):
+            try:
+                close = match_delim(item_tokens, k + 1)
+            except VerifierError:
+                return True
+            if _meta_is_macro_boundary(item_tokens[k + 2 : close - 1]):
+                return True
+            k = close
+            continue
+        break
+    return False
+
+
+def _leading_inner_attrs_have_macro_boundary(
+    tokens: list[Token], start: int, end: int
+) -> bool:
+    k = start
+    while k < end:
+        if tokens[k].kind == "doc_inner":
+            k += 1
+            continue
+        if (
+            tokens[k].text == "#"
+            and k + 2 < end
+            and tokens[k + 1].text == "!"
+            and tokens[k + 2].text == "["
+        ):
+            try:
+                close = match_delim(tokens, k + 2)
+            except VerifierError:
+                return True
+            if close > end:
+                return True
+            if _meta_is_macro_boundary(tokens[k + 3 : close - 1]):
+                return True
+            k = close
+            continue
+        break
+    return False
+
+
 def _parse_items(
     tokens: list[Token],
     start: int,
@@ -642,6 +947,7 @@ def _parse_items(
         item_tokens: list[Token],
         name_idx: int | None = None,
         exclude_indices: set[int] | None = None,
+        macro_boundary: bool = False,
     ) -> None:
         if exclude_indices is None:
             exclude = {name_idx} if name_idx is not None else set()
@@ -649,29 +955,9 @@ def _parse_items(
             exclude = set(exclude_indices)
         key = f"{kind}:{module_prefix}::{key_tail}" if module_prefix else f"{kind}:{key_tail}"
         digest = hash_tokens(item_tokens, exclude, module_context)
+        is_boundary = macro_boundary or _item_has_macro_boundary_attr(kind, item_tokens)
         if kind == "macro_call":
-            items.append(
-                {
-                    "kind": kind,
-                    "key": key,
-                    "module": module_prefix,
-                    "file": file_rel,
-                    "line": item_tokens[0].line,
-                    "hash": digest,
-                    "tokens": len(item_tokens),
-                    "_base_key": key,
-                    "_disc": _macro_call_discriminator(item_tokens),
-                }
-            )
-            return
-        if key in seen:
-            prev_file, prev_line = seen[key]
-            raise VerifierError(
-                f"duplicate item key: {key} (first at {prev_file}:{prev_line}, again at {file_rel}:{item_tokens[0].line})"
-            )
-        seen[key] = (file_rel, item_tokens[0].line)
-        items.append(
-            {
+            entry = {
                 "kind": kind,
                 "key": key,
                 "module": module_prefix,
@@ -679,8 +965,31 @@ def _parse_items(
                 "line": item_tokens[0].line,
                 "hash": digest,
                 "tokens": len(item_tokens),
+                "_base_key": key,
+                "_disc": _macro_call_discriminator(item_tokens),
             }
-        )
+            if is_boundary:
+                entry["macro_boundary"] = True
+            items.append(entry)
+            return
+        if key in seen:
+            prev_file, prev_line = seen[key]
+            raise VerifierError(
+                f"duplicate item key: {key} (first at {prev_file}:{prev_line}, again at {file_rel}:{item_tokens[0].line})"
+            )
+        seen[key] = (file_rel, item_tokens[0].line)
+        entry = {
+            "kind": kind,
+            "key": key,
+            "module": module_prefix,
+            "file": file_rel,
+            "line": item_tokens[0].line,
+            "hash": digest,
+            "tokens": len(item_tokens),
+        }
+        if is_boundary:
+            entry["macro_boundary"] = True
+        items.append(entry)
 
     def record_inner(kind: str, inner_tokens: list[Token]) -> None:
         own = hash_tokens(inner_tokens)
@@ -785,7 +1094,14 @@ def _parse_items(
             close = match_delim(tokens, i)
             item_tokens = list(prefix) + list(head)
             _append_tokens(item_tokens, tokens, i, close)
-            record("extern", f"foreign#{extern_count}", item_tokens)
+            record(
+                "extern",
+                f"foreign#{extern_count}",
+                item_tokens,
+                macro_boundary=_leading_inner_attrs_have_macro_boundary(
+                    tokens, i + 1, close - 1
+                ),
+            )
             i = close
             continue
 
@@ -828,6 +1144,8 @@ def _parse_items(
             item_tokens.append(tokens[i])
             i += 1
             angle_depth = 0
+            body_start: int | None = None
+            body_close: int | None = None
             while i < end:
                 text = tokens[i].text
                 if text in ("(", "["):
@@ -844,6 +1162,9 @@ def _parse_items(
                     i += 1
                 elif text == "{":
                     close = match_delim(tokens, i)
+                    if angle_depth == 0:
+                        body_start = i
+                        body_close = close
                     _append_tokens(item_tokens, tokens, i, close)
                     i = close
                     if angle_depth == 0:
@@ -855,7 +1176,19 @@ def _parse_items(
                 else:
                     item_tokens.append(tokens[i])
                     i += 1
-            record("fn", name, item_tokens, name_idx)
+            record(
+                "fn",
+                name,
+                item_tokens,
+                name_idx,
+                macro_boundary=(
+                    body_start is not None
+                    and body_close is not None
+                    and _leading_inner_attrs_have_macro_boundary(
+                        tokens, body_start + 1, body_close - 1
+                    )
+                ),
+            )
             continue
 
         if kw in ("struct", "enum", "union", "trait"):
@@ -869,6 +1202,8 @@ def _parse_items(
             item_tokens.append(tokens[i])
             i += 1
             angle_depth = 0
+            body_start = None
+            body_close = None
             while i < end:
                 text = tokens[i].text
                 if text in ("(", "["):
@@ -885,6 +1220,9 @@ def _parse_items(
                     i += 1
                 elif text == "{":
                     close = match_delim(tokens, i)
+                    if kw == "trait" and angle_depth == 0:
+                        body_start = i
+                        body_close = close
                     _append_tokens(item_tokens, tokens, i, close)
                     i = close
                     if angle_depth == 0:
@@ -896,7 +1234,20 @@ def _parse_items(
                 else:
                     item_tokens.append(tokens[i])
                     i += 1
-            record(kw, name, item_tokens, name_idx)
+            record(
+                kw,
+                name,
+                item_tokens,
+                name_idx,
+                macro_boundary=(
+                    kw == "trait"
+                    and body_start is not None
+                    and body_close is not None
+                    and _leading_inner_attrs_have_macro_boundary(
+                        tokens, body_start + 1, body_close - 1
+                    )
+                ),
+            )
             continue
 
         if kw == "type":
@@ -1072,7 +1423,16 @@ def _parse_items(
             _append_tokens(item_tokens, tokens, body_start, body_close)
             tail_head = f"{head_text} {header_text}".strip() if head_text else header_text
             tail = f"{tail_head}::{','.join(methods)}"
-            record("impl", tail, item_tokens, None, exclude)
+            record(
+                "impl",
+                tail,
+                item_tokens,
+                None,
+                exclude,
+                macro_boundary=_leading_inner_attrs_have_macro_boundary(
+                    tokens, body_start + 1, body_close - 1
+                ),
+            )
             continue
 
         macro = _try_macro_call(tokens, i, end)
@@ -1296,6 +1656,10 @@ def load_base_manifest(path_arg: str) -> list[dict]:
             raise VerifierError(f"malformed manifest item {idx}: invalid tokens")
         if "module" in item and not isinstance(item["module"], str):
             raise VerifierError(f"malformed manifest item {idx}: invalid module")
+        if "macro_boundary" in item and not isinstance(item["macro_boundary"], bool):
+            raise VerifierError(
+                f"malformed manifest item {idx}: invalid macro_boundary"
+            )
         if "module" not in item and item["kind"] in ("impl", "macro_call"):
             raise VerifierError(
                 f"malformed manifest item {idx}: legacy {item['kind']} item {item['key']} requires explicit module"
@@ -1821,6 +2185,8 @@ def _verify_macro_sensitive_order(
             (idx, item, current_idx)
             for idx, item, current_idx in common_base
             if item["kind"] in macro_sensitive_kinds
+            or _is_macro_producer(item)
+            or _is_macro_producer(current_group[current_idx])
         ]
         if not sensitive:
             continue
@@ -1851,10 +2217,20 @@ def _verify_macro_sensitive_order(
                     )
 
 
-def _macro_bearing_modules(items: list[dict]) -> set[str]:
+def _is_macro_producer(item: dict) -> bool:
+    return item["kind"] in ("macro_rules", "macro_call") or bool(
+        item.get("macro_boundary")
+    )
+
+
+def _macro_bearing_modules(
+    items: list[dict],
+    extra_macro_keys: set[str] | None = None,
+) -> set[str]:
+    extra = extra_macro_keys or set()
     bearing: set[str] = set()
     for item in items:
-        if item["kind"] not in ("macro_rules", "macro_call"):
+        if not (_is_macro_producer(item) or item["key"] in extra):
             continue
         module = _item_enclosing_module(item)
         if not module:
@@ -1870,7 +2246,9 @@ def _inherited_macro_scope(
     item: dict,
     by_module: dict[str, list[dict]],
     macro_bearing: set[str],
+    extra_macro_keys: set[str] | None = None,
 ) -> list[str] | None:
+    extra = extra_macro_keys or set()
     target_module = _item_enclosing_module(item)
     if target_module == "store::ladybug":
         cur_mod = "store::ladybug"
@@ -1887,7 +2265,7 @@ def _inherited_macro_scope(
         rel_segments = parts[1:]
 
     def is_macro_boundary(entry: dict, parent_mod: str) -> bool:
-        if entry["kind"] in ("macro_rules", "macro_call"):
+        if _is_macro_producer(entry) or entry["key"] in extra:
             return True
         if entry["kind"] == "mod":
             leaf = _leaf_name(entry["key"])
@@ -1939,11 +2317,18 @@ def _verify_inherited_macro_scope(
         current_by_module.setdefault(_item_enclosing_module(item), []).append(item)
     for entries in current_by_module.values():
         entries.sort(key=lambda entry: (entry["file"], entry["line"]))
-    base_bearing = _macro_bearing_modules(base_items)
+    legacy_base_macro_keys = {
+        b["key"]
+        for b, c in matched_pairs
+        if "macro_boundary" not in b and _is_macro_producer(c)
+    }
+    base_bearing = _macro_bearing_modules(base_items, legacy_base_macro_keys)
     current_bearing = _macro_bearing_modules(current_items)
     base_to_current_key = {b["key"]: c["key"] for b, c in matched_pairs}
     for base_item, current_item in matched_pairs:
-        base_scope = _inherited_macro_scope(base_item, base_by_module, base_bearing)
+        base_scope = _inherited_macro_scope(
+            base_item, base_by_module, base_bearing, legacy_base_macro_keys
+        )
         current_scope = _inherited_macro_scope(
             current_item, current_by_module, current_bearing
         )

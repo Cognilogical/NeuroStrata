@@ -2886,6 +2886,8 @@ fn strip_cfg_test_range(
     module_path: &mut Vec<String>,
     out: &mut Vec<Tok>,
     external: &mut Vec<String>,
+    prod_external: &mut Vec<String>,
+    prod_inline: &mut Vec<String>,
 ) -> Result<(), String> {
     let mut delim_stack = vec![CfgDelimFrame::new(CfgDelimKind::Other)];
     let mut i = start;
@@ -2960,25 +2962,47 @@ fn strip_cfg_test_range(
                 continue;
             }
         }
-        if tokens_ident_is(tokens, i, "mod")
+        if delim_stack.len() == 1
+            && tokens_ident_is(tokens, i, "mod")
             && matches!(tokens.get(i + 1), Some(tok) if tok.kind == TokKind::Ident)
-            && tokens_is(tokens, i + 2, "{")
         {
-            let close = matching_delim_end(tokens, i + 2, "{", "}")
-                .ok_or_else(|| format!("unclosed inline mod at token {i}"))?;
-            if close > end {
-                return Err(format!("inline mod at token {i} escapes its module range"));
-            }
-            out.push(tokens[i].clone());
-            out.push(tokens[i + 1].clone());
-            out.push(tokens[i + 2].clone());
             let mod_name = normalize_macro_ident(&tokens[i + 1].text);
-            module_path.push(mod_name);
-            strip_cfg_test_range(tokens, i + 3, close - 1, module_path, out, external)?;
-            module_path.pop();
-            out.push(tokens[close - 1].clone());
-            i = close;
-            continue;
+            if tokens_is(tokens, i + 2, ";") {
+                let mut parts = module_path.clone();
+                parts.push(mod_name);
+                prod_external.push(parts.join("/"));
+                out.extend_from_slice(&tokens[i..i + 3]);
+                i += 3;
+                continue;
+            }
+            if tokens_is(tokens, i + 2, "{") {
+                let close = matching_delim_end(tokens, i + 2, "{", "}")
+                    .ok_or_else(|| format!("unclosed inline mod at token {i}"))?;
+                if close > end {
+                    return Err(format!("inline mod at token {i} escapes its module range"));
+                }
+                let mut parts = module_path.clone();
+                parts.push(mod_name.clone());
+                prod_inline.push(parts.join("/"));
+                out.push(tokens[i].clone());
+                out.push(tokens[i + 1].clone());
+                out.push(tokens[i + 2].clone());
+                module_path.push(mod_name);
+                strip_cfg_test_range(
+                    tokens,
+                    i + 3,
+                    close - 1,
+                    module_path,
+                    out,
+                    external,
+                    prod_external,
+                    prod_inline,
+                )?;
+                module_path.pop();
+                out.push(tokens[close - 1].clone());
+                i = close;
+                continue;
+            }
         }
         if let Some(def_end) = skip_production_macro_rules_definition(tokens, i)? {
             i = def_end;
@@ -3160,9 +3184,38 @@ fn strip_cfg_test_range(
     Ok(())
 }
 
+fn resolve_test_only_external_modules(
+    test_external: Vec<String>,
+    prod_external: &[String],
+    prod_inline: &[String],
+) -> Result<Vec<String>, String> {
+    let mut resolved = Vec::new();
+    for test_path in test_external {
+        if prod_external.iter().any(|prod| prod == &test_path) {
+            continue;
+        }
+        let test_prefix = format!("{test_path}/");
+        if prod_external.iter().any(|prod| {
+            let prod_prefix = format!("{prod}/");
+            test_path.starts_with(&prod_prefix) || prod.starts_with(&test_prefix)
+        }) || prod_inline
+            .iter()
+            .any(|prod| prod == &test_path || prod.starts_with(&test_prefix))
+        {
+            return Err(format!(
+                "ambiguous production and #[cfg(test)] module subtree for '{test_path}'"
+            ));
+        }
+        resolved.push(test_path);
+    }
+    Ok(resolved)
+}
+
 fn strip_cfg_test_modules(tokens: &[Tok]) -> Result<(Vec<Tok>, Vec<String>), String> {
     let mut out = Vec::new();
     let mut external = Vec::new();
+    let mut prod_external = Vec::new();
+    let mut prod_inline = Vec::new();
     let mut module_path = Vec::new();
     strip_cfg_test_range(
         tokens,
@@ -3171,7 +3224,10 @@ fn strip_cfg_test_modules(tokens: &[Tok]) -> Result<(Vec<Tok>, Vec<String>), Str
         &mut module_path,
         &mut out,
         &mut external,
+        &mut prod_external,
+        &mut prod_inline,
     )?;
+    let external = resolve_test_only_external_modules(external, &prod_external, &prod_inline)?;
     Ok((out, external))
 }
 
@@ -6239,5 +6295,135 @@ fn cfg_test_struct_field_comparisons_preserve_following_fields() {
             && !rendered.contains("HashMap")
             && !rendered.contains("1 < 2"),
         "combined fixture unexpected projection: {rendered}"
+    );
+}
+
+#[test]
+fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() {
+    let broken_override = "impl VectorStore for LadybugStore { fn missing_override(&self) {} }\n";
+    let clean_child = "pub fn ok() {}\n";
+
+    for (label, root_src, child_rel) in [
+        (
+            "not(test) then test",
+            "#[cfg(not(test))] mod shared;\n#[cfg(test)] pub mod shared;\n",
+            "ladybug/shared.rs",
+        ),
+        (
+            "test then not(test)",
+            "#[cfg(test)] pub mod shared;\n#[cfg(not(test))] mod shared;\n",
+            "ladybug/shared.rs",
+        ),
+        (
+            "raw not(test) then plain test",
+            "#[cfg(not(test))] mod r#shared;\n#[cfg(test)] pub mod shared;\n",
+            "ladybug/shared.rs",
+        ),
+        (
+            "plain not(test) then raw test",
+            "#[cfg(not(test))] mod shared;\n#[cfg(test)] pub mod r#shared;\n",
+            "ladybug/shared.rs",
+        ),
+        (
+            "nested inline mutually exclusive",
+            "mod inner {\n    #[cfg(not(test))] mod shared;\n    #[cfg(test)] pub mod shared;\n}\n",
+            "ladybug/inner/shared.rs",
+        ),
+    ] {
+        let bad_sources = [("ladybug.rs", root_src), (child_rel, broken_override)];
+        let retained = production_tokens_from_modules(&bad_sources)
+            .unwrap_or_else(|error| panic!("{label}: production scan failed: {error}"));
+        assert!(
+            retained.iter().any(|(rel, _)| rel == child_rel),
+            "{label}: surviving production declaration must retain {child_rel}"
+        );
+        assert!(
+            check_contract_overrides(&bad_sources).is_err(),
+            "{label}: broken override in retained {child_rel} must be rejected"
+        );
+
+        let clean_sources = [("ladybug.rs", root_src), (child_rel, clean_child)];
+        let retained_clean = production_tokens_from_modules(&clean_sources)
+            .unwrap_or_else(|error| panic!("{label}: clean scan failed: {error}"));
+        assert!(
+            retained_clean.iter().any(|(rel, _)| rel == child_rel),
+            "{label}: clean {child_rel} must stay retained"
+        );
+    }
+
+    // Pure test-only declaration remains excluded.
+    let test_only = [
+        ("ladybug.rs", "pub fn keep() {}\n#[cfg(test)] mod shared;\n"),
+        ("ladybug/shared.rs", broken_override),
+    ];
+    let retained_test_only =
+        production_tokens_from_modules(&test_only).expect("test-only scan must succeed");
+    assert!(
+        retained_test_only
+            .iter()
+            .all(|(rel, _)| rel != "ladybug/shared.rs"),
+        "test-only shared.rs must remain excluded"
+    );
+
+    // Ambiguous inline/external overlap must fail closed.
+    for (label, root_src) in [
+        (
+            "inline prod vs external test",
+            "#[cfg(not(test))] mod shared { mod leaf; }\n#[cfg(test)] mod shared;\n",
+        ),
+        (
+            "external prod vs inline test",
+            "#[cfg(not(test))] mod shared;\n#[cfg(test)] mod shared { mod sub; }\n",
+        ),
+    ] {
+        let sources = [("ladybug.rs", root_src), ("ladybug/shared.rs", clean_child)];
+        let Err(error) = production_tokens_from_modules(&sources) else {
+            panic!("{label}: ambiguous module ownership must fail closed");
+        };
+        assert!(
+            error.contains("ambiguous"),
+            "{label}: expected ambiguous error, got: {error}"
+        );
+    }
+
+    // Disjoint inline children retain prod_leaf and exclude test_leaf.
+    let disjoint = [
+        (
+            "ladybug.rs",
+            "#[cfg(not(test))] mod shared { mod prod_leaf; }\n#[cfg(test)] mod shared { mod test_leaf; }\n",
+        ),
+        ("ladybug/shared/prod_leaf.rs", clean_child),
+        ("ladybug/shared/test_leaf.rs", broken_override),
+    ];
+    let retained_disjoint =
+        production_tokens_from_modules(&disjoint).expect("disjoint scan must succeed");
+    assert!(
+        retained_disjoint
+            .iter()
+            .any(|(rel, _)| rel == "ladybug/shared/prod_leaf.rs"),
+        "prod_leaf.rs must be retained"
+    );
+    assert!(
+        retained_disjoint
+            .iter()
+            .all(|(rel, _)| rel != "ladybug/shared/test_leaf.rs"),
+        "test_leaf.rs must be excluded"
+    );
+
+    // Function-body mod statement must not spoof a module-level production declaration.
+    let fn_spoof = [
+        (
+            "ladybug.rs",
+            "fn f() { mod shared; }\n#[cfg(test)] mod shared;\n",
+        ),
+        ("ladybug/shared.rs", broken_override),
+    ];
+    let retained_spoof =
+        production_tokens_from_modules(&fn_spoof).expect("fn-spoof scan must succeed");
+    assert!(
+        retained_spoof
+            .iter()
+            .all(|(rel, _)| rel != "ladybug/shared.rs"),
+        "function-body mod must not retain #[cfg(test)] mod shared"
     );
 }

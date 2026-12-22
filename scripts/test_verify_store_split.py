@@ -26,10 +26,10 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
-EXPECTED_M0_GUARD_DELTA_ADDITIONS = 141
+EXPECTED_M0_GUARD_DELTA_ADDITIONS = 143
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "34ebe7df6b08ed1b601fed9489b97dff0754c56cf0e0ef1ca18ecefb99628369"
+    "06492c36e9eca5a699e53900705e43ea095cb046407d35ce1b06c3c73ef12a67"
 )
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
@@ -3316,6 +3316,288 @@ pub(crate) type Alias<T> = Vec<T>;
         )
         result = verify(plain_base, plain_root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_procedural_attributes_enforce_macro_order_and_inherited_scope(self) -> None:
+        # 1. Exact Codex Review 12 repro: swapping #[emit::selected(...)] fns around answer().
+        repro_root = self.root / "proc-attr-repro"
+        write(
+            repro_root,
+            "src/store/ladybug.rs",
+            "#[emit::selected(1)]\n"
+            "fn first() {}\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "#[emit::selected(2)]\n"
+            "fn second() {}\n",
+        )
+        repro_base = self.root / "proc-attr-repro.json"
+        self.assertEqual(inventory(repro_root, repro_base).returncode, 0)
+        result = verify(repro_base, repro_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        write(
+            repro_root,
+            "src/store/ladybug.rs",
+            "#[emit::selected(2)]\n"
+            "fn second() {}\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "#[emit::selected(1)]\n"
+            "fn first() {}\n",
+        )
+        result = verify(repro_base, repro_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("inherited macro scope", combined)
+
+        # Legacy manifest without macro_boundary still catches swapped proc-attr items.
+        legacy_doc = json.loads(repro_base.read_text(encoding="utf-8"))
+        for entry in legacy_doc["items"]:
+            entry.pop("macro_boundary", None)
+        legacy_base = self.root / "proc-attr-repro-legacy.json"
+        legacy_base.write_text(json.dumps(legacy_doc), encoding="utf-8")
+        result = verify(legacy_base, repro_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("macro-sensitive declaration order", combined)
+        self.assertIn("inherited macro scope", combined)
+
+        # 2. Attribute syntax & wrapper variants (all must fail when swapped around answer()).
+        variants = [
+            ("single-segment", "#[my_attr(1)]\nfn first() {}\n", "#[my_attr(2)]\nfn second() {}\n"),
+            ("leading-colons", "#[::emit::selected(1)]\nfn first() {}\n", "#[::allow(dead_code)]\nfn second() {}\n"),
+            ("raw-ident", "#[r#emit::selected(1)]\nfn first() {}\n", "#[r#emit::selected(2)]\nfn second() {}\n"),
+            ("cfg-attr", "#[cfg_attr(all(), emit::selected(1))]\nfn first() {}\n", "#[cfg_attr(all(), emit::selected(2))]\nfn second() {}\n"),
+            ("nested-cfg-attr", "#[cfg_attr(all(), cfg_attr(unix, emit::selected(1)))]\nfn first() {}\n", "#[cfg_attr(all(), cfg_attr(unix, emit::selected(2)))]\nfn second() {}\n"),
+            ("raw-cfg-attr", "#[r#cfg_attr(all(), emit::selected(1))]\nfn first() {}\n", "#[r#cfg_attr(all(), emit::selected(2))]\nfn second() {}\n"),
+            ("unsafe-attr", "#[unsafe(emit::selected(1))]\nfn first() {}\n", "#[unsafe(emit::selected(2))]\nfn second() {}\n"),
+            ("custom-derive", "#[derive(EmitSelected)]\nstruct First;\n", "#[derive(Debug, emit::Selected)]\nstruct Second;\n"),
+            ("cfg-attr-derive", "#[cfg_attr(all(), derive(EmitSelected))]\nstruct First;\n", "#[cfg_attr(all(), derive(EmitSelected2))]\nstruct Second;\n"),
+            ("fn-inner-attr", "fn first() {\n    #![emit::selected(1)]\n}\n", "fn second() {\n    #![emit::selected(2)]\n}\n"),
+        ]
+        for label, first_item, second_item in variants:
+            with self.subTest(variant=label):
+                vroot = self.root / f"proc-attr-{label}"
+                write(
+                    vroot,
+                    "src/store/ladybug.rs",
+                    first_item + "fn answer() -> i32 { selected!() }\n" + second_item,
+                )
+                vbase = self.root / f"proc-attr-{label}.json"
+                self.assertEqual(inventory(vroot, vbase).returncode, 0, label)
+                write(
+                    vroot,
+                    "src/store/ladybug.rs",
+                    second_item + "fn answer() -> i32 { selected!() }\n" + first_item,
+                )
+                result = verify(vbase, vroot)
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn(
+                    "macro-sensitive declaration order",
+                    result.stdout + result.stderr,
+                    label,
+                )
+
+        # Inner module procedural attributes make mod a / mod b macro-bearing.
+        inner_mod_root = self.root / "proc-attr-inner-mod"
+        write(inner_mod_root, "src/store/ladybug/a.rs", "#![emit::selected(1)]\n")
+        write(inner_mod_root, "src/store/ladybug/b.rs", "#![emit::selected(2)]\n")
+        write(inner_mod_root, "src/store/ladybug/child.rs", "")
+        write(
+            inner_mod_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "mod child;\n"
+            "#[macro_use] mod b;\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        inner_mod_base = self.root / "proc-attr-inner-mod.json"
+        self.assertEqual(inventory(inner_mod_root, inner_mod_base).returncode, 0)
+        write(
+            inner_mod_root,
+            "src/store/ladybug/child.rs",
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        write(
+            inner_mod_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\nmod child;\n#[macro_use] mod b;\n",
+        )
+        ans_map = self.root / "proc-attr-answer-map.json"
+        ans_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "fn:store::ladybug::answer": "fn:store::ladybug::child::answer"
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(inner_mod_base, inner_mod_root, "--move-map", str(ans_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        # 3a. Cross-module move-map with proc-attr fns inside a.rs / b.rs.
+        xmod_root = self.root / "proc-attr-xmod"
+        write(xmod_root, "src/store/ladybug/a.rs", "#[emit::selected(1)]\nfn first() {}\n")
+        write(xmod_root, "src/store/ladybug/b.rs", "#[emit::selected(2)]\nfn second() {}\n")
+        write(xmod_root, "src/store/ladybug/child.rs", "")
+        write(
+            xmod_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "mod child;\n"
+            "#[macro_use] mod b;\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        xmod_base = self.root / "proc-attr-xmod.json"
+        self.assertEqual(inventory(xmod_root, xmod_base).returncode, 0)
+        write(
+            xmod_root,
+            "src/store/ladybug/child.rs",
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        write(
+            xmod_root,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\nmod child;\n#[macro_use] mod b;\n",
+        )
+        result = verify(xmod_base, xmod_root, "--move-map", str(ans_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        xmod_legacy_doc = json.loads(xmod_base.read_text(encoding="utf-8"))
+        for entry in xmod_legacy_doc["items"]:
+            entry.pop("macro_boundary", None)
+        xmod_legacy_base = self.root / "proc-attr-xmod-legacy.json"
+        xmod_legacy_base.write_text(json.dumps(xmod_legacy_doc), encoding="utf-8")
+        result = verify(xmod_legacy_base, xmod_root, "--move-map", str(ans_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        # Valid control: mod child declared after both a and b.
+        xmod_ok = self.root / "proc-attr-xmod-ok"
+        write(xmod_ok, "src/store/ladybug/a.rs", "#[emit::selected(1)]\nfn first() {}\n")
+        write(xmod_ok, "src/store/ladybug/b.rs", "#[emit::selected(2)]\nfn second() {}\n")
+        write(xmod_ok, "src/store/ladybug/child.rs", "")
+        write(
+            xmod_ok,
+            "src/store/ladybug.rs",
+            "#[macro_use] mod a;\n"
+            "#[macro_use] mod b;\n"
+            "mod child;\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        xmod_ok_base = self.root / "proc-attr-xmod-ok.json"
+        self.assertEqual(inventory(xmod_ok, xmod_ok_base).returncode, 0)
+        write(xmod_ok, "src/store/ladybug/child.rs", "fn answer() -> i32 { selected!() }\n")
+        write(xmod_ok, "src/store/ladybug.rs", "#[macro_use] mod a;\n#[macro_use] mod b;\nmod child;\n")
+        result = verify(xmod_ok_base, xmod_ok, "--move-map", str(ans_map))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # 3b. Moving #[emit::selected(1)] fn first() into child while answer stays in root fails.
+        prod_move = self.root / "proc-attr-prod-move"
+        write(prod_move, "src/store/ladybug/child.rs", "")
+        write(
+            prod_move,
+            "src/store/ladybug.rs",
+            "mod child;\n"
+            "#[emit::selected(1)]\n"
+            "fn first() {}\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        prod_move_base = self.root / "proc-attr-prod-move.json"
+        self.assertEqual(inventory(prod_move, prod_move_base).returncode, 0)
+        write(prod_move, "src/store/ladybug/child.rs", "#[emit::selected(1)]\nfn first() {}\n")
+        write(prod_move, "src/store/ladybug.rs", "mod child;\nfn answer() -> i32 { selected!() }\n")
+        first_map = self.root / "proc-attr-first-map.json"
+        first_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "fn:store::ladybug::first": "fn:store::ladybug::child::first"
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(prod_move_base, prod_move, "--move-map", str(first_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        # 3c. Procedural attribute directly on mod declarations.
+        mod_attr_root = self.root / "proc-attr-on-mod"
+        write(mod_attr_root, "src/store/ladybug/a.rs", "")
+        write(mod_attr_root, "src/store/ladybug/b.rs", "")
+        write(mod_attr_root, "src/store/ladybug/child.rs", "")
+        write(
+            mod_attr_root,
+            "src/store/ladybug.rs",
+            "#[emit::selected(1)] mod a;\n"
+            "mod child;\n"
+            "#[emit::selected(2)] mod b;\n"
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        mod_attr_base = self.root / "proc-attr-on-mod.json"
+        self.assertEqual(inventory(mod_attr_root, mod_attr_base).returncode, 0)
+        write(mod_attr_root, "src/store/ladybug/child.rs", "fn answer() -> i32 { selected!() }\n")
+        write(
+            mod_attr_root,
+            "src/store/ladybug.rs",
+            "#[emit::selected(1)] mod a;\nmod child;\n#[emit::selected(2)] mod b;\n",
+        )
+        result = verify(mod_attr_base, mod_attr_root, "--move-map", str(ans_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        # 4. Built-in non-macro-producing attribute controls pass in macro-free module.
+        builtin_root = self.root / "proc-attr-builtins"
+        write(
+            builtin_root,
+            "src/store/ladybug.rs",
+            "#[allow(dead_code)]\nfn first() {}\n"
+            "#[inline]\nfn second() {}\n"
+            '#[cfg(feature = "x")]\nfn third() {}\n'
+            "#[cfg_attr(all(), allow(dead_code))]\nfn fourth() {}\n"
+            "#[derive(Debug, Clone, PartialEq, Eq)]\nstruct S;\n"
+            "#[derive(core::fmt::Debug, std::clone::Clone)]\nstruct T;\n"
+            "#[unsafe(no_mangle)]\nfn fifth() {}\n"
+            '#[diagnostic::on_unimplemented(message = "x")]\ntrait Tr {}\n'
+            "#[test]\nfn t() {}\n"
+            "fn answer() {}\n",
+        )
+        builtin_base = self.root / "proc-attr-builtins.json"
+        self.assertEqual(inventory(builtin_root, builtin_base).returncode, 0)
+        write(
+            builtin_root,
+            "src/store/ladybug.rs",
+            "fn answer() {}\n"
+            "#[test]\nfn t() {}\n"
+            '#[diagnostic::on_unimplemented(message = "x")]\ntrait Tr {}\n'
+            "#[unsafe(no_mangle)]\nfn fifth() {}\n"
+            "#[derive(core::fmt::Debug, std::clone::Clone)]\nstruct T;\n"
+            "#[derive(Debug, Clone, PartialEq, Eq)]\nstruct S;\n"
+            "#[cfg_attr(all(), allow(dead_code))]\nfn fourth() {}\n"
+            '#[cfg(feature = "x")]\nfn third() {}\n'
+            "#[inline]\nfn second() {}\n"
+            "#[allow(dead_code)]\nfn first() {}\n",
+        )
+        result = verify(builtin_base, builtin_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # 5. Manifest validation rejects non-boolean macro_boundary.
+        for bad_val in ("yes", 1):
+            with self.subTest(bad_macro_boundary=bad_val):
+                bad_doc = json.loads(repro_base.read_text(encoding="utf-8"))
+                bad_doc["items"][0]["macro_boundary"] = bad_val
+                bad_manifest = self.root / f"proc-attr-bad-{bad_val}.json"
+                bad_manifest.write_text(json.dumps(bad_doc), encoding="utf-8")
+                result = verify(bad_manifest, repro_root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid macro_boundary", result.stderr.lower())
 
     def test_enclosing_module_order_controls_pass(self) -> None:
         a_source = "macro_rules! pick { () => { 1 }; }\n"

@@ -44011,16 +44011,10 @@ eurostrata\src\daemon.rs",
         if keyword_at(bytes, j, b"mod") {
             j = skip_rust_ws(bytes, j + 3);
             let name_start = j;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
-            }
-            if j == name_start {
-                return Err(format!(
-                    "malformed #[cfg(test)] mod item at byte {name_start}"
-                ));
-            }
-            let name = normalized_raw_ident(&bytes[name_start..j]);
-            j = skip_rust_ws(bytes, j);
+            let name_end = rust_ident_end(bytes, j)
+                .ok_or_else(|| format!("malformed #[cfg(test)] mod item at byte {name_start}"))?;
+            let name = normalized_raw_ident(&bytes[name_start..name_end]);
+            j = skip_rust_ws(bytes, name_end);
             if bytes.get(j) == Some(&b';') {
                 return Ok(Some((j + 1, vec![name])));
             }
@@ -44341,6 +44335,8 @@ eurostrata\src\daemon.rs",
         module_path: &mut Vec<String>,
         out: &mut Vec<u8>,
         external: &mut Vec<String>,
+        prod_external: &mut Vec<String>,
+        prod_inline: &mut Vec<String>,
         strip_opaque_macros: bool,
     ) -> Result<(), String> {
         let mut delim_stack = vec![CfgDelimFrame::new(CfgDelimKind::Other)];
@@ -44437,17 +44433,28 @@ eurostrata\src\daemon.rs",
                     continue;
                 }
             }
-            if inline_mod_keyword_at(bytes, i) {
+            if delim_stack.len() == 1 && inline_mod_keyword_at(bytes, i) {
                 let after_mod = skip_rust_ws(bytes, i + 3);
                 if let Some(name_end) = rust_ident_end(bytes, after_mod) {
                     let name = normalized_raw_ident(&bytes[after_mod..name_end]);
                     let after_name = skip_rust_ws(bytes, name_end);
+                    if bytes.get(after_name) == Some(&b';') {
+                        let mut parts = module_path.clone();
+                        parts.push(name);
+                        prod_external.push(parts.join("/"));
+                        out.extend_from_slice(&bytes[i..after_name + 1]);
+                        i = after_name + 1;
+                        continue;
+                    }
                     if bytes.get(after_name) == Some(&b'{') {
                         let close = matching_delim_end(bytes, after_name, b'{', b'}')?
                             .ok_or_else(|| format!("unclosed inline mod at byte {i}"))?;
                         if close > end {
                             return Err(format!("inline mod at byte {i} escapes its module range"));
                         }
+                        let mut parts = module_path.clone();
+                        parts.push(name.clone());
+                        prod_inline.push(parts.join("/"));
                         out.extend_from_slice(&bytes[i..after_name + 1]);
                         module_path.push(name);
                         strip_cfg_test_range(
@@ -44457,6 +44464,8 @@ eurostrata\src\daemon.rs",
                             module_path,
                             out,
                             external,
+                            prod_external,
+                            prod_inline,
                             strip_opaque_macros,
                         )?;
                         module_path.pop();
@@ -44669,6 +44678,33 @@ eurostrata\src\daemon.rs",
         strip_cfg_test_modules_from_code_with_macro_mode(code, true)
     }
 
+    fn resolve_test_only_external_modules(
+        test_external: Vec<String>,
+        prod_external: &[String],
+        prod_inline: &[String],
+    ) -> Result<Vec<String>, String> {
+        let mut resolved = Vec::new();
+        for test_path in test_external {
+            if prod_external.iter().any(|prod| prod == &test_path) {
+                continue;
+            }
+            let test_prefix = format!("{test_path}/");
+            if prod_external.iter().any(|prod| {
+                let prod_prefix = format!("{prod}/");
+                test_path.starts_with(&prod_prefix) || prod.starts_with(&test_prefix)
+            }) || prod_inline
+                .iter()
+                .any(|prod| prod == &test_path || prod.starts_with(&test_prefix))
+            {
+                return Err(format!(
+                    "ambiguous production and #[cfg(test)] module subtree for '{test_path}'"
+                ));
+            }
+            resolved.push(test_path);
+        }
+        Ok(resolved)
+    }
+
     fn strip_cfg_test_modules_from_code_with_macro_mode(
         code: &str,
         strip_opaque_macros: bool,
@@ -44676,6 +44712,8 @@ eurostrata\src\daemon.rs",
         let bytes = code.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
         let mut external = Vec::new();
+        let mut prod_external = Vec::new();
+        let mut prod_inline = Vec::new();
         let mut module_path = Vec::new();
         strip_cfg_test_range(
             bytes,
@@ -44684,8 +44722,11 @@ eurostrata\src\daemon.rs",
             &mut module_path,
             &mut out,
             &mut external,
+            &mut prod_external,
+            &mut prod_inline,
             strip_opaque_macros,
         )?;
+        let external = resolve_test_only_external_modules(external, &prod_external, &prod_inline)?;
         Ok((String::from_utf8_lossy(&out).into_owned(), external))
     }
 
@@ -67084,6 +67125,156 @@ eurostrata\src\daemon.rs",
             error.contains("every production open"),
             "combined fixture error must name single-opener invariant: {error}"
         );
+    }
+
+    #[test]
+    fn cfg_test_mutually_exclusive_module_declarations_retain_production_children() {
+        let valid_wal = wal_recovery_source_fixture();
+        let extra_open = "pub fn extra_open(path: &str, cfg: SystemConfig) { let _ = Database::new(path, cfg); }\n";
+        let clean_child = "pub fn ok() {}\n";
+
+        // Exact Codex Review 12 repro + reversed order + raw idents + nested inline module.
+        for (label, root_src, child_rel) in [
+            (
+                "not(test) then test",
+                format!("{valid_wal}\n#[cfg(not(test))] mod shared;\n#[cfg(test)] pub mod shared;\n"),
+                "ladybug/shared.rs",
+            ),
+            (
+                "test then not(test)",
+                format!("{valid_wal}\n#[cfg(test)] pub mod shared;\n#[cfg(not(test))] mod shared;\n"),
+                "ladybug/shared.rs",
+            ),
+            (
+                "raw not(test) then plain test",
+                format!("{valid_wal}\n#[cfg(not(test))] mod r#shared;\n#[cfg(test)] pub mod shared;\n"),
+                "ladybug/shared.rs",
+            ),
+            (
+                "plain not(test) then raw test",
+                format!("{valid_wal}\n#[cfg(not(test))] mod shared;\n#[cfg(test)] pub mod r#shared;\n"),
+                "ladybug/shared.rs",
+            ),
+            (
+                "nested inline mutually exclusive",
+                format!(
+                    "{valid_wal}\nmod inner {{\n    #[cfg(not(test))] mod shared;\n    #[cfg(test)] pub mod shared;\n}}\n"
+                ),
+                "ladybug/inner/shared.rs",
+            ),
+        ] {
+            let bad_modules = vec![
+                ("ladybug.rs".to_string(), root_src.clone()),
+                (child_rel.to_string(), extra_open.to_string()),
+            ];
+            let Err(error) = check_wal_recovery_modules_contract(&bad_modules) else {
+                panic!("{label}: surviving production declaration must keep {child_rel}");
+            };
+            assert!(
+                error.contains("every production open"),
+                "{label}: expected single-opener error, got: {error}"
+            );
+
+            let ok_modules = vec![
+                ("ladybug.rs".to_string(), root_src),
+                (child_rel.to_string(), clean_child.to_string()),
+            ];
+            check_wal_recovery_modules_contract(&ok_modules)
+                .unwrap_or_else(|error| panic!("{label}: clean child must pass: {error}"));
+        }
+
+        // Pure test-only declaration remains excluded.
+        let test_only = vec![
+            (
+                "ladybug.rs".to_string(),
+                format!("{valid_wal}\n#[cfg(test)] mod shared;\n"),
+            ),
+            ("ladybug/shared.rs".to_string(), extra_open.to_string()),
+        ];
+        check_wal_recovery_modules_contract(&test_only)
+            .expect("test-only module must remain excluded");
+
+        // Ambiguous inline/external overlap must fail closed in both projections.
+        for (label, root_src) in [
+            (
+                "inline prod vs external test",
+                format!("{valid_wal}\n#[cfg(not(test))] mod shared {{ mod leaf; }}\n#[cfg(test)] mod shared;\n"),
+            ),
+            (
+                "external prod vs inline test",
+                format!("{valid_wal}\n#[cfg(not(test))] mod shared;\n#[cfg(test)] mod shared {{ mod sub; }}\n"),
+            ),
+        ] {
+            let modules = vec![
+                ("ladybug.rs".to_string(), root_src),
+                ("ladybug/shared.rs".to_string(), clean_child.to_string()),
+            ];
+            for negative in [false, true] {
+                let projection = if negative { "negative" } else { "positive" };
+                let result = if negative {
+                    production_ladybug_negative_sources(&modules)
+                } else {
+                    production_ladybug_sources(&modules)
+                };
+                let Err(error) = result else {
+                    panic!("{label} ({projection}): ambiguous module ownership must fail closed");
+                };
+                assert!(
+                    error.contains("ambiguous"),
+                    "{label} ({projection}): expected ambiguous error, got: {error}"
+                );
+            }
+        }
+
+        // Disjoint inline children retain prod_leaf and exclude test_leaf.
+        let disjoint = vec![
+            (
+                "ladybug.rs".to_string(),
+                format!(
+                    "{valid_wal}\n#[cfg(not(test))] mod shared {{ mod prod_leaf; }}\n#[cfg(test)] mod shared {{ mod test_leaf; }}\n"
+                ),
+            ),
+            (
+                "ladybug/shared/prod_leaf.rs".to_string(),
+                "pub fn prod_marker() {}\n".to_string(),
+            ),
+            (
+                "ladybug/shared/test_leaf.rs".to_string(),
+                extra_open.to_string(),
+            ),
+        ];
+        for negative in [false, true] {
+            let projection = if negative { "negative" } else { "positive" };
+            let retained = if negative {
+                production_ladybug_negative_sources(&disjoint)
+            } else {
+                production_ladybug_sources(&disjoint)
+            }
+            .unwrap_or_else(|error| panic!("disjoint ({projection}): scan failed: {error}"));
+            assert!(
+                retained
+                    .iter()
+                    .any(|(rel, _)| rel == "ladybug/shared/prod_leaf.rs"),
+                "disjoint ({projection}): prod_leaf.rs must be retained"
+            );
+            assert!(
+                retained
+                    .iter()
+                    .all(|(rel, _)| rel != "ladybug/shared/test_leaf.rs"),
+                "disjoint ({projection}): test_leaf.rs must be excluded"
+            );
+        }
+
+        // Function-body mod statement must not spoof a module-level production declaration.
+        let fn_spoof = vec![
+            (
+                "ladybug.rs".to_string(),
+                format!("{valid_wal}\nfn f() {{ mod shared; }}\n#[cfg(test)] mod shared;\n"),
+            ),
+            ("ladybug/shared.rs".to_string(), extra_open.to_string()),
+        ];
+        check_wal_recovery_modules_contract(&fn_spoof)
+            .expect("function-body mod must not retain #[cfg(test)] mod shared");
     }
 }
 
