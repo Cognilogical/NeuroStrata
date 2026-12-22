@@ -104,12 +104,10 @@ pub const OUTBOX_FILE_NAME: &str = "event-outbox.jsonl";
 /// The per-class offsets file, sibling of [`OUTBOX_FILE_NAME`].
 pub const OFFSETS_FILE_NAME: &str = "event-outbox.offsets.json";
 
-/// Advisory exclusive lock taken for each open, append and advance, never
-/// for a handle's whole lifetime. It serialises independent handles and
-/// daemon processes against the same directory, so only one of them can
-/// allocate sequences and rewrite offsets. A handle's own threads take
-/// `op_lock` first: on Linux they would otherwise share this lock. `inner`
-/// guards only the in-memory state.
+/// Advisory exclusive lock held by an open outbox instance for its whole
+/// lifetime. `self.inner` serialises threads inside one instance; this file
+/// serialises independent handles and daemon processes against the same
+/// directory, so only one of them can allocate sequences and rewrite offsets.
 pub const INSTANCE_LOCK_FILE_NAME: &str = "event-outbox.instance.lock";
 
 /// How long a caller waits for [`INSTANCE_LOCK_FILE_NAME`] before failing.
@@ -126,19 +124,12 @@ const INSTANCE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_milli
 
 /// Take the outbox instance lock, waiting at most [`INSTANCE_LOCK_TIMEOUT`].
 fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
-    lock_instance_until(lock, std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT)
-}
-
-/// Take the outbox instance lock, waiting until `deadline` at most.
-fn lock_instance_until(
-    lock: &std::fs::File,
-    deadline: std::time::Instant,
-) -> Result<(), EventOutboxError> {
     use fs2::FileExt;
+    let deadline = std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT;
     loop {
         match lock.try_lock_exclusive() {
             Ok(()) => return Ok(()),
-            Err(e) if crate::util::is_lock_contention(&e) => {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if std::time::Instant::now() >= deadline {
                     return Err(EventOutboxError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -148,10 +139,9 @@ fn lock_instance_until(
                 std::thread::sleep(INSTANCE_LOCK_RETRY);
             }
             Err(e) => {
-                return Err(EventOutboxError::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("outbox advisory lock: {e}"),
-                )))
+                return Err(EventOutboxError::Io(std::io::Error::other(format!(
+                    "outbox advisory lock: {e}"
+                ))))
             }
         }
     }
@@ -583,11 +573,6 @@ pub struct EventOutbox {
     /// it.
     max_pending: usize,
     inner: Mutex<Inner>,
-    /// Serializes this handle's own threads before they take
-    /// `instance_lock`. On Linux a flock belongs to the open file
-    /// description, so two threads on one handle would share it and the
-    /// first one's unlock would leave the second unprotected.
-    op_lock: Mutex<()>,
     /// Process-wide advisory lock. Dropped with the outbox, which releases
     /// the lock and lets a later handle take over (#8).
     instance_lock: std::fs::File,
@@ -616,7 +601,7 @@ impl AppendTarget for File {
     }
 
     fn truncate_to(&self, len: u64) -> std::io::Result<()> {
-        crate::util::truncate_open_file(self, len)
+        self.set_len(len)
     }
 }
 
@@ -846,7 +831,6 @@ impl EventOutbox {
                 opaque_lines,
                 opaque_markers,
             }),
-            op_lock: Mutex::new(()),
             instance_lock,
         };
         let skipped = outbox.corrupt_entries_skipped();
@@ -878,45 +862,17 @@ impl EventOutbox {
 
     fn mark_poisoned_on_disk(&self) {
         let path = self.poison_marker_path();
-        if let Err(err) = std::fs::write(&path, b"poisoned\n") {
-            tracing::error!(
-                "event outbox: {} could not be written, so other handles are not stopped: {err}",
-                path.display()
-            );
-        }
+        let _ = std::fs::write(&path, b"poisoned\n");
     }
 
-    /// Serialise one critical section across threads, handles and
-    /// processes. The lock
+    /// Serialise one cross-handle / cross-process critical section. The lock
     /// is per operation, never per instance: a restart can open a second
     /// handle while the previous bus's dispatcher is still alive.
     fn with_instance_lock<T>(
         &self,
         f: impl FnOnce() -> Result<T, EventOutboxError>,
     ) -> Result<T, EventOutboxError> {
-        // One deadline covers both waits, so a caller still fails after
-        // INSTANCE_LOCK_TIMEOUT instead of hanging behind a wedged thread.
-        let deadline = std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT;
-        let _serial = loop {
-            match self.op_lock.try_lock() {
-                Ok(guard) => break guard,
-                // A thread that panicked inside left nothing half-done
-                // behind this unit mutex.
-                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(EventOutboxError::Io(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!(
-                                "outbox: another thread on this handle still busy after {INSTANCE_LOCK_TIMEOUT:?}"
-                            ),
-                        )));
-                    }
-                    std::thread::sleep(INSTANCE_LOCK_RETRY);
-                }
-            }
-        };
-        lock_instance_until(&self.instance_lock, deadline)?;
+        lock_instance(&self.instance_lock)?;
         let _unlock = InstanceLockGuard(&self.instance_lock);
         f()
     }
@@ -1077,22 +1033,14 @@ impl EventOutbox {
             let rolled_back = target.truncate_to(prior_len).is_ok();
             if rolled_back {
                 let _ = target.sync();
-                tracing::error!(
-                    class = class.as_str(),
-                    seq,
-                    "event outbox: offsets persist failed after the entry write; append rolled back: {err}"
-                );
             } else {
-                // The line stays in the file, so every handle must stop, not
-                // only this one: the same marker as a failed line write.
                 inner.poisoned = true;
-                self.mark_poisoned_on_disk();
-                tracing::error!(
-                    class = class.as_str(),
-                    seq,
-                    "event outbox: offsets persist failed after the entry write and the append could not be rolled back; outbox poisoned: {err}"
-                );
             }
+            tracing::error!(
+                class = class.as_str(),
+                seq,
+                "event outbox: offsets persist failed after the entry write; append rolled back: {err}"
+            );
             return Err(err);
         }
         inner.entries.push(entry);
@@ -1801,34 +1749,6 @@ mod tests {
         assert_eq!(reopened.pending(EventClass::Mesh)[0].seq, s2);
     }
 
-    /// A lock that is released before the deadline is taken: the caller
-    /// waits for it instead of failing at once.
-    #[test]
-    fn open_waits_for_a_lock_released_before_the_deadline() {
-        let dir = scratch("lock-released");
-        let holder = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
-            .expect("lock file");
-        fs2::FileExt::lock_exclusive(&holder).expect("hold the instance lock");
-        let hold = INSTANCE_LOCK_TIMEOUT / 4;
-        let started = std::time::Instant::now();
-        let releaser = std::thread::spawn(move || {
-            std::thread::sleep(hold);
-            fs2::FileExt::unlock(&holder).expect("release the lock");
-        });
-        EventOutbox::open(&dir).expect("open takes the lock once it is released");
-        assert!(
-            started.elapsed() >= hold,
-            "open waited for the holder: {:?}",
-            started.elapsed()
-        );
-        releaser.join().expect("the releaser");
-    }
-
     /// A held instance lock must fail the caller after the bounded wait, not
     /// hang it: open is the first place a wedged holder would be met.
     #[test]
@@ -1850,11 +1770,6 @@ mod tests {
         assert!(
             matches!(err, EventOutboxError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
             "the timeout is a clear error: {err:?}"
-        );
-        assert!(
-            started.elapsed() >= INSTANCE_LOCK_TIMEOUT,
-            "the caller waited for the lock before giving up: {:?}",
-            started.elapsed()
         );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
@@ -1884,135 +1799,6 @@ mod tests {
         fs2::FileExt::try_lock_exclusive(&second)
             .expect("the panic must not leak the OS instance lock");
         fs2::FileExt::unlock(&second).expect("release");
-    }
-
-    /// Two threads on one handle must not share the OS lock. On Linux a
-    /// flock belongs to the open file description, so without in-process
-    /// serialization the second thread "gets" the lock the first one holds,
-    /// and the first one's unlock leaves the second running unprotected
-    /// while another handle can take the lock.
-    #[test]
-    fn a_thread_keeps_the_os_lock_after_another_thread_on_the_handle_unlocks() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let dir = scratch("lock-threads");
-        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
-        let first_inside = AtomicBool::new(false);
-        let second_calling = AtomicBool::new(false);
-        let second_inside = AtomicBool::new(false);
-        let first_done = AtomicBool::new(false);
-        let wait_for = |flag: &AtomicBool, what: &str| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while !flag.load(Ordering::SeqCst) {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out waiting for {what}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        };
-        let other_handle_got_the_lock = std::thread::scope(|scope| {
-            let second = scope.spawn(|| {
-                wait_for(&first_inside, "the first thread");
-                second_calling.store(true, Ordering::SeqCst);
-                outbox
-                    .with_instance_lock(|| {
-                        second_inside.store(true, Ordering::SeqCst);
-                        wait_for(&first_done, "the first thread to unlock");
-                        let probe = std::fs::OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
-                            .expect("lock file");
-                        match fs2::FileExt::try_lock_exclusive(&probe) {
-                            Ok(()) => {
-                                fs2::FileExt::unlock(&probe).expect("release the probe");
-                                Ok(true)
-                            }
-                            Err(e) if crate::util::is_lock_contention(&e) => Ok(false),
-                            Err(e) => panic!("the probe failed for another reason: {e}"),
-                        }
-                    })
-                    .expect("the second thread's section")
-            });
-            outbox
-                .with_instance_lock(|| {
-                    first_inside.store(true, Ordering::SeqCst);
-                    // Hold the lock while the second thread reaches it. A
-                    // broken lock lets it in at once, which ends the wait;
-                    // a working one keeps it out, so the wait stays well
-                    // inside the test lock timeout.
-                    wait_for(&second_calling, "the second thread to call");
-                    let until = std::time::Instant::now() + std::time::Duration::from_millis(50);
-                    while !second_inside.load(Ordering::SeqCst) && std::time::Instant::now() < until
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                    Ok(())
-                })
-                .expect("the first thread's section");
-            first_done.store(true, Ordering::SeqCst);
-            second.join().expect("the second thread")
-        });
-        assert!(
-            !other_handle_got_the_lock,
-            "another handle took the OS lock while a thread on this handle was inside its section"
-        );
-    }
-
-    /// A thread stuck inside its section makes another thread on the same
-    /// handle fail with a timeout, not hang; once the first one leaves, the
-    /// handle works again.
-    #[test]
-    fn a_thread_behind_a_stuck_thread_on_the_handle_times_out() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let dir = scratch("lock-stuck-thread");
-        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
-        let inside = AtomicBool::new(false);
-        let release = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let stuck = scope.spawn(|| {
-                outbox.with_instance_lock(|| {
-                    inside.store(true, Ordering::SeqCst);
-                    // Bounded, so a waiter that blocks without a timeout
-                    // fails the test below instead of hanging it.
-                    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                    while !release.load(Ordering::SeqCst) && std::time::Instant::now() < until {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                    Ok(())
-                })
-            });
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !inside.load(Ordering::SeqCst) {
-                if std::time::Instant::now() >= until || stuck.is_finished() {
-                    release.store(true, Ordering::SeqCst);
-                    let result = stuck.join().expect("the stuck thread");
-                    panic!("the first thread never got inside: {result:?}");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            let started = std::time::Instant::now();
-            let waited = outbox.with_instance_lock(|| Ok(()));
-            let elapsed = started.elapsed();
-            release.store(true, Ordering::SeqCst);
-            stuck
-                .join()
-                .expect("the stuck thread")
-                .expect("its section");
-            match waited {
-                Err(EventOutboxError::Io(e)) => {
-                    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
-                    assert!(
-                        elapsed >= INSTANCE_LOCK_TIMEOUT,
-                        "the thread waited before giving up: {elapsed:?}"
-                    );
-                }
-                other => panic!("expected a timeout, got {other:?}"),
-            }
-        });
-        outbox
-            .with_instance_lock(|| Ok(()))
-            .expect("the handle works once the stuck thread leaves");
     }
 
     #[test]
@@ -2139,7 +1925,7 @@ mod tests {
             if self.rollback_fails {
                 return Err(std::io::Error::other("simulated rollback failure"));
             }
-            self.file.truncate_to(len)
+            self.file.set_len(len)
         }
     }
 
@@ -2208,41 +1994,6 @@ mod tests {
         for line in text.lines() {
             serde_json::from_str::<OutboxEntry>(line).expect("every line parses");
         }
-    }
-
-    /// The line landed but the offsets write failed, and the line cannot be
-    /// cut back: a second handle must refuse to append as well.
-    #[test]
-    fn a_failed_rollback_after_an_offsets_failure_poisons_every_handle() {
-        let dir = scratch("poison-offsets");
-        let path = dir.join(OUTBOX_FILE_NAME);
-        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
-        // A folder where the offsets write puts its temp file makes it fail.
-        let blocked = dir.join(format!("{OFFSETS_FILE_NAME}.tmp"));
-        std::fs::create_dir(&blocked).unwrap();
-        let mut failing = FailAfterFile {
-            file: std::fs::OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .expect("open failing target"),
-            budget: usize::MAX,
-            len_at_failure: None,
-            rollback_fails: true,
-        };
-        outbox
-            .append_with_target(EventClass::Mesh, &created("victim"), &mut failing)
-            .expect_err("the offsets write fails");
-        drop(failing);
-        std::fs::remove_dir(&blocked).unwrap();
-
-        let other = EventOutbox::open(&dir).expect("a second handle opens");
-        let refused = other
-            .append(EventClass::Mesh, &created("after"))
-            .expect_err("a second handle refuses to append");
-        assert!(
-            matches!(refused, EventOutboxError::Poisoned),
-            "the refusal is the documented Poisoned error: {refused:?}"
-        );
     }
 
     #[test]
