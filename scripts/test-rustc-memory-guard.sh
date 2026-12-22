@@ -676,6 +676,22 @@ test_fallback_exec_failure_diagnostic() {
     return 0
 }
 
+# Test 18: the build guide keeps the wrapper on for local macOS builds. The old
+# recipe blanked it, which drops the cap now that the python3 fallback exists.
+# The CI jobs still clear it, and the guide must keep saying so.
+test_build_guide_keeps_wrapper_on_macos() {
+    local guide text
+    guide="$REPO_ROOT/docs/features-api/ops/building.md"
+    [ -f "$guide" ] || { echo "Missing $guide"; return 1; }
+    # Joined so a phrase still matches when the paragraph is rewrapped.
+    text=$(tr '\n' ' ' < "$guide")
+    [[ "$text" != *"export RUSTC_WRAPPER="* ]] || { echo "guide tells a Unix shell to blank RUSTC_WRAPPER"; return 1; }
+    [[ "$text" != *"on Windows or macOS must disable the wrapper"* ]] || { echo "guide tells macOS users to disable the wrapper"; return 1; }
+    [[ "$text" == *"without \`flock\`, such as macOS, the wrapper takes the same lock through \`python3\`"* ]] || { echo "guide does not describe the python3 fallback"; return 1; }
+    [[ "$text" == *"The CI jobs clear \`RUSTC_WRAPPER\`"* ]] || { echo "guide lost the CI override"; return 1; }
+    return 0
+}
+
 run_test "No flock and no python3 fails closed" test_missing_flock_and_python_fails_closed
 run_test "No flock uses the python3 fallback" test_missing_flock_uses_python_fallback
 run_test "Fallback lock error fails closed" test_fallback_lock_error_fails_closed
@@ -685,6 +701,7 @@ run_test "Fallback empty lock dir uses the default" test_fallback_empty_lock_dir
 run_test "Fallback exec failure diagnostic" test_fallback_exec_failure_diagnostic
 run_test "Unusable lock dir fails closed" test_unusable_lock_dir_fails_closed
 run_test "Cargo config sets two jobs and semaphore wrapper" test_cargo_config_sets_two_jobs_and_wrapper
+run_test "Build guide keeps the wrapper on macOS" test_build_guide_keeps_wrapper_on_macos
 run_test "Windows override in workflows and build.ps1" test_windows_override_in_workflows_and_buildps1
 
 echo ""
