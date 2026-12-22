@@ -3979,6 +3979,8 @@ LOCATION_DEPENDENT_MACROS = (
     "include_bytes",
     "file",
     "module_path",
+    "line",
+    "column",
 )
 
 

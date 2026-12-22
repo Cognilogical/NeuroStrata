@@ -1051,6 +1051,8 @@ fn works() {
             ("file!()", "file"),
             ("module_path!()", "module_path"),
             ('include!("part.rs")', "include"),
+            ("line!()", "line"),
+            ("column!()", "column"),
         ]
         for idx, (expr, macro_name) in enumerate(cases):
             inline_source = (
@@ -7786,10 +7788,13 @@ const D: &[u8] = include_bytes!("plain.bin");
 const r#include: usize = 1;
 const E: &str = file!();
 const F: &str = module_path!();
+const G: u32 = line!();
+const H: u32 = column!();
 ''',
         )
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
         expected_messages = [
+            "column! macro invocation at line 11 is forbidden",
             "file! macro invocation at line 8 is forbidden",
             "include! macro invocation at line 1 is forbidden",
             "include! macro invocation at line 2 is forbidden",
@@ -7797,6 +7802,7 @@ const F: &str = module_path!();
             "include_bytes! macro invocation at line 6 is forbidden",
             "include_str! macro invocation at line 3 is forbidden",
             "include_str! macro invocation at line 5 is forbidden",
+            "line! macro invocation at line 10 is forbidden",
             "module_path! macro invocation at line 9 is forbidden",
         ]
         self.assertEqual(
