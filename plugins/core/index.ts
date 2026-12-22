@@ -2847,22 +2847,6 @@ function pendingEventExpired(
   return now - start > SESSION_EVENT_PENDING_TTL_MS
 }
 
-/** Whether `e` is a start whose replaced session's end has expired in
- *  `list`: without its end the start cannot hand over, so it goes too. */
-function startOfExpiredEnd(
-  e: PendingSessionEvent,
-  list: PendingSessionEvent[],
-  now: number
-): boolean {
-  return list.some(
-    (o) =>
-      o.body.kind === 'end' &&
-      pendingPairPartner(o, e) &&
-      e.body.kind === 'start' &&
-      pendingEventExpired(o, now)
-  )
-}
-
 /** The pending reports still worth sending, oldest first: a report queued
  *  again after a failure must not go out after one queued meanwhile.
  *  Entries dated beyond the future skew are not live (P3-18). Past the cap
@@ -2898,8 +2882,7 @@ function livePendingEvents(
       (e) =>
         e.id !== excludeId &&
         e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
-        !pendingEventExpired(e, now) &&
-        !startOfExpiredEnd(e, valid, now)
+        !pendingEventExpired(e, now)
     )
     .sort((a, b) => a.at - b.at)
   while (live.filter(owned).length > cap) {
@@ -3408,10 +3391,10 @@ export class NeuroStrataMCPClient {
       // The body is built first (its excerpt is read from the transcript,
       // which can stall), then the age is checked right before the send:
       // slow answers or a slow read may have carried the report past the
-      // daemon's trust window. A start whose end expired goes with it.
+      // daemon's trust window.
       const body = pendingBody(e)
       const at = Date.now()
-      if (pendingEventExpired(e, at) || startOfExpiredEnd(e, pending, at)) {
+      if (pendingEventExpired(e, at)) {
         dropPendingSessionEvent(projectRoot, e.id, at, owned)
         continue
       }

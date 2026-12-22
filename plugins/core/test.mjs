@@ -19763,32 +19763,47 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
-  it('an expired end takes its queued start with it, and later reports still go out', async () => {
-    const d = await daemon(200)
+  // A start is judged only by its own age: its end was delivered, so it
+  // still goes out even when that end expires while its answer is slow.
+  it('a start still goes out after its end was delivered and then aged past the window', async () => {
+    let clock = Date.now()
+    const received = []
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        received.push(JSON.parse(text))
+        clock += 1000
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    const now = mock.method(Date, 'now', () => clock)
     const root = folder()
     try {
-      const now = Date.now()
       const ttl = SESSION_EVENT_PENDING_TTL_MS
-      queuePendingSessionEvent(root, report('end', 'ses-a'), now - ttl - 1000)
+      queuePendingSessionEvent(root, report('end', 'ses-a'), clock - ttl + 500)
       queuePendingSessionEvent(
         root,
         { ...report('start', 'ses-b'), replaces: 'ses-a' },
-        now - ttl + 1000
+        clock - ttl + 5000
       )
-      queuePendingSessionEvent(root, report('compact', 'ses-c'), now)
       const client = new LifecycleClient({
-        endpoint: d.endpoint,
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
         token: null,
         timeoutMs: 5000
       })
       assert.equal(await client.flushSessionEvents(root), true)
       assert.deepEqual(
-        d.reports.map((r) => `${r.kind}:${r.session_id}`),
-        ['compact:ses-c']
+        received.map((r) => `${r.kind}:${r.session_id}`),
+        ['end:ses-a', 'start:ses-b']
       )
       assert.deepEqual(pendingOf(root), [])
     } finally {
-      d.close()
+      now.mock.restore()
+      server.closeAllConnections?.()
+      server.close()
       rmSync(root, { recursive: true, force: true })
     }
   })
