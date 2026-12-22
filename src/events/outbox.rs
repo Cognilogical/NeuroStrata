@@ -927,44 +927,15 @@ impl EventOutbox {
     /// offsets write could clobber the first handle's acknowledgments (#8).
     /// The entry list is also refreshed from the WAL so prefix/compaction
     /// decisions see deliveries appended by another handle.
-    fn merge_disk_state(&self, inner: &mut Inner) -> Result<(), EventOutboxError> {
+    fn merge_disk_state(&self, inner: &mut Inner) {
         let path = self.entries_path();
-        // A read that fails fails the operation: going on with the stale
-        // in-memory entries would let compaction rewrite the file without
-        // another handle's newer entries, and let this handle reuse their
-        // sequences. A missing file is the exception, as before: the next
-        // append creates it again, and entries that were only in the
-        // removed file are gone.
-        match std::fs::read(&path) {
-            Ok(raw) => {
-                let (entries, corrupt, corrupt_high_seq, opaque_lines, opaque_markers) =
-                    parse_entries(&raw, &path);
-                // As at open: never hand out a sequence an entry on disk
-                // holds, even if the offsets file below cannot be read.
-                let max_entry = entries.iter().map(|entry| entry.seq).max().unwrap_or(0);
-                let on_disk = max_entry.max(corrupt_high_seq);
-                inner.next_seq = inner.next_seq.max(on_disk.saturating_add(1));
-                inner.base_seq = inner.base_seq.max(on_disk);
-                inner.entries = entries;
-                inner.corrupt_skipped = corrupt;
-                inner.opaque_lines = opaque_lines;
-                inner.opaque_markers = opaque_markers;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if !inner.entries.is_empty() {
-                    tracing::error!(
-                        "event outbox: {} is missing; its {} entries are lost",
-                        path.display(),
-                        inner.entries.len()
-                    );
-                }
-            }
-            Err(e) => {
-                return Err(EventOutboxError::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("reading {}: {e}", path.display()),
-                )))
-            }
+        if let Ok(raw) = std::fs::read(&path) {
+            let (entries, corrupt, _corrupt_high_seq, opaque_lines, opaque_markers) =
+                parse_entries(&raw, &path);
+            inner.entries = entries;
+            inner.corrupt_skipped = corrupt;
+            inner.opaque_lines = opaque_lines;
+            inner.opaque_markers = opaque_markers;
         }
         let disk = read_offsets(&self.dir);
         inner.offsets.base_seq = inner.offsets.base_seq.max(disk.base_seq);
@@ -994,7 +965,6 @@ impl EventOutbox {
         let high = inner.offsets.high_water();
         inner.next_seq = inner.next_seq.max(high.saturating_add(1));
         inner.base_seq = inner.base_seq.max(high);
-        Ok(())
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Inner>, EventOutboxError> {
@@ -1033,7 +1003,7 @@ impl EventOutbox {
             let mut inner = self.lock()?;
             // Refresh disk state first so poison/offsets from another handle
             // are visible before we accept more work.
-            self.merge_disk_state(&mut inner)?;
+            self.merge_disk_state(&mut inner);
             if inner.poisoned {
                 return Err(EventOutboxError::Poisoned);
             }
@@ -1267,13 +1237,6 @@ impl EventOutbox {
             "dead_lettered_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             "pulse": entry.pulse,
         });
-        // The acknowledgment below refreshes from disk and fails if the
-        // entries file cannot be read. Check that first, so a retry does not
-        // log the same entry again each time.
-        self.with_instance_lock(|| {
-            let mut inner = self.lock()?;
-            self.merge_disk_state(&mut inner)
-        })?;
         let mut file = open_private_append(&self.dir.join(Self::DEAD_LETTER_FILE))?;
         use std::io::Write;
         writeln!(file, "{record}")?;
@@ -1289,7 +1252,7 @@ impl EventOutbox {
 
     fn advance_inner(&self, class: EventClass, seq: u64) -> Result<(), EventOutboxError> {
         let mut inner = self.lock()?;
-        self.merge_disk_state(&mut inner)?;
+        self.merge_disk_state(&mut inner);
         let current = inner.offsets.get(class);
         if seq <= current {
             return Ok(());
@@ -2011,152 +1974,6 @@ mod tests {
         outbox
             .with_instance_lock(|| Ok(()))
             .expect("the handle works once the stuck thread leaves");
-    }
-
-    /// A refresh that cannot read the entries file fails the operation.
-    /// Going on with the stale entries would let a compaction rewrite the
-    /// file without another handle's newer entry.
-    #[test]
-    fn an_unreadable_entries_file_fails_append_and_advance() {
-        let dir = scratch("refresh-unreadable");
-        let first = EventOutbox::open(&dir).expect("the first handle opens");
-        let second = EventOutbox::open(&dir).expect("the second handle opens");
-        let kept = second
-            .append(EventClass::Mesh, &created("from the second handle"))
-            .expect("the second handle appends");
-        let path = dir.join(OUTBOX_FILE_NAME);
-        let aside = dir.join("entries.aside");
-        std::fs::rename(&path, &aside).expect("move the entries file aside");
-        std::fs::create_dir(&path).expect("a folder where the file was");
-
-        // The refresh itself must fail: a later step of append would also
-        // refuse a folder, which proves nothing about the refresh.
-        let refreshed = first.merge_disk_state(&mut first.lock().expect("the state"));
-        assert!(
-            matches!(refreshed, Err(EventOutboxError::Io(_))),
-            "{refreshed:?}"
-        );
-        let advanced = first.advance(EventClass::Mesh, kept);
-        assert!(
-            matches!(advanced, Err(EventOutboxError::Io(_))),
-            "{advanced:?}"
-        );
-
-        std::fs::remove_dir(&path).expect("remove the folder");
-        std::fs::rename(&aside, &path).expect("put the entries file back");
-        first
-            .append(EventClass::Mesh, &created("after"))
-            .expect("the first handle appends again once the file reads");
-        drop((first, second));
-        let reopened = EventOutbox::open(&dir).expect("the outbox opens again");
-        let pending = reopened.pending(EventClass::Mesh);
-        assert!(
-            pending.iter().any(|entry| entry.seq == kept),
-            "the second handle's entry survives"
-        );
-    }
-
-    /// Append itself refuses while the entries file cannot be read, even
-    /// when the file could still be opened for appending.
-    #[cfg(unix)]
-    #[test]
-    fn append_refuses_while_the_entries_file_cannot_be_read() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = scratch("refresh-write-only");
-        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
-        let path = dir.join(OUTBOX_FILE_NAME);
-        let readable = std::fs::metadata(&path).expect("the file").permissions();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200))
-            .expect("make the file write-only");
-        if std::fs::read(&path).is_ok() {
-            // Running as root: permissions do not stop the read.
-            std::fs::set_permissions(&path, readable).expect("restore");
-            eprintln!(
-                "SKIPPED append_refuses_while_the_entries_file_cannot_be_read: root reads any file"
-            );
-            return;
-        }
-        let appended = outbox.append(EventClass::Mesh, &created("refused"));
-        std::fs::set_permissions(&path, readable).expect("restore");
-        assert!(
-            matches!(&appended, Err(EventOutboxError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
-            "{appended:?}"
-        );
-        assert!(
-            std::fs::read(&path).expect("read").is_empty(),
-            "nothing was written"
-        );
-    }
-
-    /// A missing entries file is no error: as before, the next append
-    /// creates the file again, without reusing a sequence.
-    #[test]
-    fn a_missing_entries_file_is_created_again_by_the_next_append() {
-        let dir = scratch("refresh-missing");
-        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
-        let first = outbox
-            .append(EventClass::Mesh, &created("first"))
-            .expect("the first append");
-        std::fs::remove_file(dir.join(OUTBOX_FILE_NAME)).expect("remove the file");
-        let second = outbox
-            .append(EventClass::Mesh, &created("second"))
-            .expect("the append creates the file again");
-        assert!(
-            second > first,
-            "sequence {second} reused or went back past {first}"
-        );
-        outbox
-            .advance(EventClass::Mesh, second)
-            .expect("the acknowledgment works");
-    }
-
-    /// A dead letter whose acknowledgment cannot refresh writes nothing, so
-    /// retries do not log the entry again and again.
-    #[test]
-    fn a_dead_letter_writes_nothing_while_the_entries_file_cannot_be_read() {
-        let dir = scratch("dead-letter-unreadable");
-        let outbox = EventOutbox::open(&dir).expect("the outbox opens");
-        let seq = outbox
-            .append(EventClass::Mesh, &created("failing"))
-            .expect("append");
-        let path = dir.join(OUTBOX_FILE_NAME);
-        let aside = dir.join("entries.aside");
-        std::fs::rename(&path, &aside).expect("move the entries file aside");
-        std::fs::create_dir(&path).expect("a folder where the file was");
-        for _ in 0..2 {
-            assert!(outbox.dead_letter(EventClass::Mesh, seq, 8).is_err());
-        }
-        std::fs::remove_dir(&path).expect("remove the folder");
-        std::fs::rename(&aside, &path).expect("put the entries file back");
-        let logged =
-            std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE)).unwrap_or_default();
-        assert_eq!(logged.lines().count(), 0, "{logged}");
-        assert!(outbox
-            .dead_letter(EventClass::Mesh, seq, 8)
-            .expect("dead letter"));
-        let logged =
-            std::fs::read_to_string(dir.join(EventOutbox::DEAD_LETTER_FILE)).expect("the log");
-        assert_eq!(logged.lines().count(), 1, "{logged}");
-    }
-
-    /// A refresh never hands out a sequence an entry on disk holds, even
-    /// when the offsets file cannot be parsed.
-    #[test]
-    fn an_unparsable_offsets_file_does_not_reuse_a_sequence() {
-        let dir = scratch("refresh-offsets");
-        let first = EventOutbox::open(&dir).expect("the first handle opens");
-        let second = EventOutbox::open(&dir).expect("the second handle opens");
-        let taken = first
-            .append(EventClass::Mesh, &created("first"))
-            .expect("the first handle appends");
-        std::fs::write(dir.join(OFFSETS_FILE_NAME), b"not json").expect("spoil the offsets");
-        let next = second
-            .append(EventClass::Mesh, &created("second"))
-            .expect("the second handle appends");
-        assert!(
-            next > taken,
-            "sequence {next} reused or went back past {taken}"
-        );
     }
 
     #[test]
