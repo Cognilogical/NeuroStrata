@@ -361,7 +361,7 @@ export declare function sessionEventAuthBinding(endpoint: string, token: string 
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
  * it again when the report goes out.
  */
-export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string): boolean;
+export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string, auth?: string, tokenless?: boolean): boolean;
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
     private readonly token;

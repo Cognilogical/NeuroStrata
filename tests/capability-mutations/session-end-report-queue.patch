@@ -1,6 +1,6 @@
 --- a/plugins/core/dist/index.js
 +++ b/plugins/core/dist/index.js
-@@ -2430,7 +2430,7 @@
+@@ -2433,7 +2433,7 @@
   * when it could not be saved.
   */
  function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth, cap = SESSION_EVENT_PENDING_MAX, tokenless = false) {
@@ -9,7 +9,7 @@
      const { excerpt: _notKept, ...stored } = body;
      // The event time is stamped at queueing (P2-5): a report flushed much
      // later still carries when it happened, so the daemon's handover grace
-@@ -2688,7 +2688,7 @@
+@@ -2690,7 +2690,7 @@
                  SESSION_EVENT_PENDING_MAX;
          // Persist before posting: a runner killed mid-request must not lose
          // the report (issue #767 / neurostrata-a6q2).
@@ -20,7 +20,7 @@
                  this.pendingRoot = projectRoot;
 --- a/plugins/core/index.ts
 +++ b/plugins/core/index.ts
-@@ -2882,7 +2882,7 @@
+@@ -2887,7 +2887,7 @@
    tokenless: boolean = false
  ): PendingSessionEvent | null {
    const owned = (e: PendingSessionEvent): boolean =>
@@ -29,7 +29,7 @@
    const { excerpt: _notKept, ...stored } = body
    // The event time is stamped at queueing (P2-5): a report flushed much
    // later still carries when it happened, so the daemon's handover grace
-@@ -3224,7 +3224,7 @@
+@@ -3238,7 +3238,7 @@
        now,
        transcriptPath,
        auth,

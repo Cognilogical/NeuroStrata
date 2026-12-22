@@ -19093,6 +19093,61 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  it('a future-dated queued report does not let a new report be evicted (neurostrata-a6q2)', async () => {
+    const d = await daemon('hang')
+    const root = folder()
+    try {
+      const foreign = sessionEventAuthBinding(d.endpoint, 'token-a')
+      const own = sessionEventAuthBinding(d.endpoint, 'token-b')
+      const now = Date.now()
+      for (let i = 0; i < 9; i++)
+        queuePendingSessionEvent(
+          root,
+          report('end', `foreign-${i}`),
+          now - 1000 + i,
+          undefined,
+          foreign
+        )
+      queuePendingSessionEvent(
+        root,
+        report('end', 'foreign-future'),
+        now + 30000,
+        undefined,
+        foreign
+      )
+      queuePendingSessionEvent(
+        root,
+        report('end', 'own-old'),
+        now - 500,
+        undefined,
+        own
+      )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-b',
+        timeoutMs: 300
+      })
+      const result = await client.sendSessionEvent(
+        report('end', 'ses-new'),
+        root
+      )
+      assert.deepEqual(result, { ok: false, status: 0 })
+      const pending = pendingOf(root)
+      assert.ok(
+        pending.some((e) => e.body.session_id === 'ses-new'),
+        'the new report stays persisted despite the future-dated entry'
+      )
+      assert.equal(
+        pending.filter((e) => e.body.session_id.startsWith('foreign-')).length,
+        10,
+        'foreign-bound reports stay queued'
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('reports go out oldest first and each leaves the file once taken', async () => {
     const d = await daemon(200)
     const root = folder()

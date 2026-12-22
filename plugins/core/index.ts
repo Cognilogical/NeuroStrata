@@ -2803,7 +2803,8 @@ function livePendingEvents(
   now: number,
   cap: number = SESSION_EVENT_PENDING_MAX,
   excludeId?: string,
-  owned: (e: PendingSessionEvent) => boolean = () => true
+  owned: (e: PendingSessionEvent) => boolean = () => true,
+  protectedId?: string
 ): PendingSessionEvent[] {
   if (!Array.isArray(raw)) return []
   const live = raw
@@ -2828,13 +2829,17 @@ function livePendingEvents(
   while (live.length > cap) {
     // The newest entry is never the expendable one dropped here: a pair's
     // first half is an orphan only until its second half is queued next,
-    // and dropping it now would lose the pair being built. Reports the
-    // active client cannot flush (bound to another endpoint or token) are
-    // never evicted by it either: when they fill the cap, the new report
-    // stays as a transient MAX + 1 entry.
+    // and dropping it now would lose the pair being built. The just-queued
+    // entry is protected by identity as well, so a future-dated entry that
+    // sorts after it cannot make it the eviction victim. Reports the active
+    // client cannot flush (bound to another endpoint or token) are never
+    // evicted by it either: when they fill the cap, the new report stays as
+    // a transient MAX + 1 entry.
+    const protectedAt = (e: PendingSessionEvent, k: number): boolean =>
+      k === live.length - 1 || e.id === protectedId
     const i = live.findIndex(
       (e, k) =>
-        k < live.length - 1 && owned(e) && expendablePendingEvent(e, live)
+        !protectedAt(e, k) && owned(e) && expendablePendingEvent(e, live)
     )
     if (i >= 0) {
       live.splice(i, 1)
@@ -2842,11 +2847,11 @@ function livePendingEvents(
     }
     let droppedPair = false
     for (let first = 0; first < live.length - 1 && !droppedPair; first++) {
-      if (!owned(live[first])) continue
+      if (!owned(live[first]) || protectedAt(live[first], first)) continue
       const partner = live.findIndex(
         (e, k) =>
           k !== first &&
-          k < live.length - 1 &&
+          !protectedAt(e, k) &&
           owned(e) &&
           pendingPairPartner(live[first], e)
       )
@@ -2908,7 +2913,8 @@ function enqueuePendingSessionEvent(
           now,
           cap,
           undefined,
-          owned
+          owned,
+          entry.id
         )
       }
     }
@@ -2926,11 +2932,19 @@ export function queuePendingSessionEvent(
   body: SessionEventBody,
   now: number = Date.now(),
   transcriptPath?: string,
-  auth?: string
+  auth?: string,
+  tokenless: boolean = false
 ): boolean {
   return (
-    enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth) !==
-    null
+    enqueuePendingSessionEvent(
+      projectRoot,
+      body,
+      now,
+      transcriptPath,
+      auth,
+      SESSION_EVENT_PENDING_MAX,
+      tokenless
+    ) !== null
   )
 }
 
@@ -3246,7 +3260,8 @@ export class NeuroStrataMCPClient {
           body,
           Date.now(),
           transcriptPath,
-          auth
+          auth,
+          !this.token
         )
       )
         this.pendingRoot = projectRoot

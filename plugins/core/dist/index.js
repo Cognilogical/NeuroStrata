@@ -2374,7 +2374,7 @@ function expendablePendingEvent(e, list) {
  *  of a pair, the oldest pair goes wholesale — never one half of a pair
  *  while the other stays (P2-4). `excludeId` removes one report before the
  *  cap is applied, so dropping an over-cap report cannot evict another. */
-function livePendingEvents(raw, now, cap = SESSION_EVENT_PENDING_MAX, excludeId, owned = () => true) {
+function livePendingEvents(raw, now, cap = SESSION_EVENT_PENDING_MAX, excludeId, owned = () => true, protectedId) {
     if (!Array.isArray(raw))
         return [];
     const live = raw
@@ -2391,21 +2391,24 @@ function livePendingEvents(raw, now, cap = SESSION_EVENT_PENDING_MAX, excludeId,
     while (live.length > cap) {
         // The newest entry is never the expendable one dropped here: a pair's
         // first half is an orphan only until its second half is queued next,
-        // and dropping it now would lose the pair being built. Reports the
-        // active client cannot flush (bound to another endpoint or token) are
-        // never evicted by it either: when they fill the cap, the new report
-        // stays as a transient MAX + 1 entry.
-        const i = live.findIndex((e, k) => k < live.length - 1 && owned(e) && expendablePendingEvent(e, live));
+        // and dropping it now would lose the pair being built. The just-queued
+        // entry is protected by identity as well, so a future-dated entry that
+        // sorts after it cannot make it the eviction victim. Reports the active
+        // client cannot flush (bound to another endpoint or token) are never
+        // evicted by it either: when they fill the cap, the new report stays as
+        // a transient MAX + 1 entry.
+        const protectedAt = (e, k) => k === live.length - 1 || e.id === protectedId;
+        const i = live.findIndex((e, k) => !protectedAt(e, k) && owned(e) && expendablePendingEvent(e, live));
         if (i >= 0) {
             live.splice(i, 1);
             continue;
         }
         let droppedPair = false;
         for (let first = 0; first < live.length - 1 && !droppedPair; first++) {
-            if (!owned(live[first]))
+            if (!owned(live[first]) || protectedAt(live[first], first))
                 continue;
             const partner = live.findIndex((e, k) => k !== first &&
-                k < live.length - 1 &&
+                !protectedAt(e, k) &&
                 owned(e) &&
                 pendingPairPartner(live[first], e));
             if (partner >= 0) {
@@ -2451,7 +2454,7 @@ function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcr
                     ? state.pending_events
                     : []),
                 entry
-            ], now, cap, undefined, owned)
+            ], now, cap, undefined, owned, entry.id)
         };
     });
     return saved ? entry : null;
@@ -2461,9 +2464,8 @@ function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcr
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
  * it again when the report goes out.
  */
-export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth) {
-    return (enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth) !==
-        null);
+export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth, tokenless = false) {
+    return (enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, SESSION_EVENT_PENDING_MAX, tokenless) !== null);
 }
 /** The live pending reports, oldest first; the file keeps them until the
  *  daemon takes each one, so a runner killed mid-send loses none. */
@@ -2705,7 +2707,7 @@ export class NeuroStrataMCPClient {
         }
         else if (!result.ok && sessionEventRetriable(result.status)) {
             // Best effort: persist failed before the post, so try once more.
-            if (queuePendingSessionEvent(projectRoot, body, Date.now(), transcriptPath, auth))
+            if (queuePendingSessionEvent(projectRoot, body, Date.now(), transcriptPath, auth, !this.token))
                 this.pendingRoot = projectRoot;
         }
         return result;
