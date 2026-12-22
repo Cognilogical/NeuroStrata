@@ -12424,6 +12424,27 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     )
   })
 
+  it('bounds an over-budget status header value to the 32-byte status budget (neurostrata-ouqa)', () => {
+    const scope = wsScope(REPO_ROOT)
+    const state = wsState(scope, {
+      roots: [wsNode('rule:1', 'golden_rule', { summary: 'Rule' })]
+    })
+    const overBudget = 'status with spaces '.repeat(6) // escaped form exceeds 32 bytes
+    const rendered = renderWorkingSetFrame(state, {
+      namespace: 'ns',
+      task_id: 'task-1',
+      status: overBudget
+    })
+    assert.ok(Buffer.byteLength(rendered.text) <= 4096)
+    const m = rendered.text.match(/ \[([^\]]+)\] \| Epoch:/)
+    assert.ok(m, `status bracket not found: ${rendered.text.slice(0, 240)}`)
+    assert.ok(
+      Buffer.byteLength(m[1]) <= 32,
+      `status value exceeded 32-byte budget: ${Buffer.byteLength(m[1])} ${m[1]}`
+    )
+    assert.match(m[1], /^[0-9a-f]+$/)
+  })
+
   it('delivers Golden Rules the frame could not hold on later calls', () => {
     const scope = wsScope(REPO_ROOT)
     // Ids long enough that even zero-length summaries cannot all fit: the
@@ -16336,7 +16357,11 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     // The rendered bound applies after escaping: these values keep their
     // stable identity instead of tripling into the handoff's share.
     assert.ok(header.includes(wsHash('%'.repeat(128))), header)
-    assert.ok(header.includes(wsHash('%'.repeat(32))), header)
+    // Status budget is 32 bytes: the digest is clamped to the slot, preserving
+    // a stable identity prefix rather than overflowing the header.
+    const statusHash = wsHash('%'.repeat(32))
+    assert.ok(header.includes(statusHash.slice(0, 32)), header)
+    assert.ok(!header.includes(statusHash), header)
     assert.ok(!header.includes('%25%25%25%25'), header)
     const line = delta.text
       .split('\n')
@@ -17495,7 +17520,8 @@ describe('Task 5: quantized stride window projection', () => {
       part(`AGENTS.md says: ${tier0('old')}`),
       part(`${tier0('old')}Host instructions after the block.`),
       part(`${tier0('old')}Host text between. ${tier0('old')}`),
-      part(tier0('old'))
+      // Looks like the marker but is not a complete plugin-owned block.
+      part(tier0('old').replace('[NeuroStrata End Immortal Prefix]', ''))
     ]
     const system = [...hostSystem]
     core.upsertWorkingSetSystemPrefix(system, tier0('one'))
@@ -17509,18 +17535,71 @@ describe('Task 5: quantized stride window projection', () => {
       id: 'neurostrata-frame'
     })
     const hostMessages = [
-      // A pasted frame that is the whole message, early and as the newest one.
-      user(delta('pasted')),
+      // Pasted/quoted frames (not plugin-owned tagged blocks) must not be touched.
       user(`what is this? ${delta('pasted')}`),
       user(`${delta('pasted')}what is this?`),
       user([part(delta('pasted')), { type: 'image', image: 'x' }]),
-      user(delta('pasted'))
+      // Looks like a frame but is not a complete plugin-owned block.
+      user(delta('pasted').replace(WORKING_SET_FRAME_CLOSE, '')),
+      // Host-id-bearing message with exact frame text is still host-owned (ns-838).
+      { ...user(delta('pasted')), id: 'msg_host_pasted' }
     ]
     const messages = [...hostMessages]
     core.upsertWorkingSetMessageTailDelta(messages, delta('one'))
     assert.deepEqual(messages, [...hostMessages, ownFrame(delta('one'))])
     core.upsertWorkingSetMessageTailDelta(messages, delta('two'))
     assert.deepEqual(messages, [...hostMessages, ownFrame(delta('two'))])
+  })
+
+  it('sweeps an untagged legacy tier0 part and leaves untagged frame messages untouched (ns-838)', async () => {
+    const core = await import('./dist/index.js')
+    const tier0 = (rule) =>
+      `[NeuroStrata Golden Rules — IMMORTAL PREFIX]\n  - ${rule}\n[NeuroStrata End Immortal Prefix]\n`
+    const delta = (note) =>
+      `${WORKING_SET_FRAME_OPEN} ${note}\n${WORKING_SET_FRAME_CLOSE}\n`
+    const part = (text) => ({ type: 'text', text })
+    const ownPart = (text) => ({
+      ...part(text),
+      metadata: { neurostrata: true }
+    })
+    const user = (content) => ({ role: 'user', content })
+    const ownFrame = (content) => ({
+      ...user(content),
+      id: 'neurostrata-frame'
+    })
+
+    // Legacy untagged own blocks (pre-#837 shape): no metadata/id, but text matches.
+    const system = [part(tier0('legacy')), part('host')]
+    core.upsertWorkingSetSystemPrefix(system, tier0('new'))
+    assert.deepEqual(system, [ownPart(tier0('new')), part('host')])
+
+    const messages = [user(delta('legacy')), user('hello')]
+    core.upsertWorkingSetMessageTailDelta(messages, delta('new'))
+    assert.deepEqual(messages, [
+      user(delta('legacy')),
+      user('hello'),
+      ownFrame(delta('new'))
+    ])
+  })
+
+  it('leaves a message with the frame id but without frame-open text untouched (ns-838)', async () => {
+    const core = await import('./dist/index.js')
+    const delta = (note) =>
+      `${WORKING_SET_FRAME_OPEN} ${note}\n${WORKING_SET_FRAME_CLOSE}\n`
+    const user = (content) => ({ role: 'user', content })
+    const ownFrame = (content) => ({
+      ...user(content),
+      id: 'neurostrata-frame'
+    })
+    // A message that carries the ownership id but is not a frame (crafted/imported).
+    const impostor = { ...user('user wrote this'), id: 'neurostrata-frame' }
+    const messages = [impostor, user('hello')]
+    core.upsertWorkingSetMessageTailDelta(messages, delta('real'))
+    assert.deepEqual(messages, [
+      impostor,
+      user('hello'),
+      ownFrame(delta('real'))
+    ])
   })
 
   it('a changed start handoffs block replaces only the one the plugin added', async () => {
@@ -17556,8 +17635,13 @@ describe('Task 5: quantized stride window projection', () => {
     const shapes = [(text) => [{ type: 'text', text }], (text) => text]
     for (const [name, copy] of Object.entries(copies))
       for (const content of shapes) {
-        // The user pasted exactly what the plugin sends on call 1 and call 4.
-        const hostSystem = [{ type: 'text', text: tier0('call 1') }]
+        // The user pasted text that looks like the plugin's blocks (not tagged as own).
+        const hostSystem = [
+          {
+            type: 'text',
+            text: `${tier0('call 1')}Host instructions after the block.`
+          }
+        ]
         const hostMessages = ['call 1', 'call 4'].map((note) => ({
           id: `msg_${note}`,
           role: 'user',
@@ -18203,9 +18287,13 @@ describe('session lifecycle reports reach the daemon', () => {
       })
       const result = await client.sendSessionEvent(body(), root)
       assert.deepEqual(result, { ok: false, status: 404 })
-      assert.equal(
-        existsSync(join(root, '.NeuroStrata', 'active_session.json')),
-        false,
+      const statePath = join(root, '.NeuroStrata', 'active_session.json')
+      const state = existsSync(statePath)
+        ? JSON.parse(readFileSync(statePath, 'utf8'))
+        : {}
+      assert.deepEqual(
+        state.pending_events,
+        undefined,
         'an older daemon is not asked again'
       )
     } finally {
@@ -18655,6 +18743,19 @@ describe('session start, end and compaction reports', () => {
       )
       assert.equal(lastAssistantExcerpt(path).length, 600)
       assert.equal(lastAssistantExcerpt(join(dir, 'missing.jsonl')), undefined)
+      const said = (text) =>
+        JSON.stringify({ type: 'assistant', message: { content: text } })
+      writeFileSync(
+        path,
+        [
+          said('Read the spec'),
+          said('Wrote the parser'),
+          said('No response requested.')
+        ].join('\n')
+      )
+      assert.equal(lastAssistantExcerpt(path), 'Wrote the parser')
+      writeFileSync(path, said('No response requested.'))
+      assert.equal(lastAssistantExcerpt(path), undefined)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -18739,6 +18840,477 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       const [kept] = pendingOf(root)
       assert.equal(kept.body.kind, 'end')
       assert.equal(typeof kept.id, 'string')
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('saves an end report before posting so a killed hook leaves it for the next start (neurostrata-a6q2)', async () => {
+    const reports = []
+    const state = { mode: 'hang-once' }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        if (req.url !== '/session/event') {
+          res.writeHead(503)
+          res.end()
+          return
+        }
+        if (state.mode === 'hang-once') {
+          state.mode = 'ok'
+          return // never answer: simulates a hook killed mid-request
+        }
+        reports.push(JSON.parse(text))
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+    const root = folder()
+    try {
+      const client = new LifecycleClient({
+        endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const sending = client.sendSessionEvent(report('end', 'ses-a'), root)
+      // The POST is in flight (server accepted and never answers).
+      await new Promise((r) => setTimeout(r, 200))
+      const pending = pendingOf(root)
+      assert.equal(pending.length, 1, 'end report is saved before the answer')
+      assert.equal(pending[0].body.kind, 'end')
+      assert.equal(pending[0].body.session_id, 'ses-a')
+      assert.equal(typeof pending[0].id, 'string')
+      // The in-flight request times out; the queued entry stays.
+      const result = await sending
+      assert.deepEqual(result, { ok: false, status: 0 })
+      assert.equal(
+        pendingOf(root).length,
+        1,
+        'killed hook leaves the report queued'
+      )
+
+      // Next start flushes the pending end first (issue #767 acceptance).
+      const next = new LifecycleClient({
+        endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const started = await next.sendSessionEvent(
+        report('start', 'ses-b'),
+        root
+      )
+      assert.equal(started.ok, true)
+      assert.deepEqual(
+        reports.map((r) => [r.kind, r.session_id]),
+        [
+          ['end', 'ses-a'],
+          ['start', 'ses-b']
+        ]
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('removes the queued end report after a successful answer (neurostrata-a6q2)', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const result = await client.sendSessionEvent(report('end', 'ses-a'), root)
+      assert.deepEqual(result, { ok: true, status: 200 })
+      assert.deepEqual(
+        d.reports.map((r) => [r.kind, r.session_id]),
+        [['end', 'ses-a']]
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('drops the queued entry on a non-retriable 404 answer (neurostrata-a6q2)', async () => {
+    const d = await daemon(404)
+    const root = folder()
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const result = await client.sendSessionEvent(report('end', 'ses-a'), root)
+      assert.deepEqual(result, { ok: false, status: 404 })
+      assert.equal(d.reports.length, 1)
+      assert.equal(d.reports[0].kind, 'end')
+      assert.equal(d.reports[0].session_id, 'ses-a')
+      assert.equal(typeof d.reports[0].occurred_at, 'string')
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a new report does not evict a queued report when the daemon is back (neurostrata-a6q2)', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const now = Date.now()
+      for (let i = 0; i < 10; i++)
+        queuePendingSessionEvent(
+          root,
+          report('end', `ses-${i}`),
+          now - 1000 + i
+        )
+      assert.equal(pendingOf(root).length, 10)
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const result = await client.sendSessionEvent(
+        report('end', 'ses-new'),
+        root
+      )
+      assert.deepEqual(result, { ok: true, status: 200 })
+      assert.deepEqual(
+        d.reports.map((r) => r.session_id),
+        [...Array.from({ length: 10 }, (_, i) => `ses-${i}`), 'ses-new']
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a full queue of reports bound to another token is not evicted by a new report (neurostrata-a6q2)', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const binding = sessionEventAuthBinding(d.endpoint, 'token-a')
+      const now = Date.now()
+      for (let i = 0; i < 10; i++)
+        queuePendingSessionEvent(
+          root,
+          report('end', `ses-${i}`),
+          now - 1000 + i,
+          undefined,
+          binding
+        )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-b',
+        timeoutMs: 5000
+      })
+      const result = await client.sendSessionEvent(
+        report('end', 'ses-new'),
+        root
+      )
+      assert.deepEqual(result, { ok: true, status: 200 })
+      assert.deepEqual(
+        d.reports.map((r) => r.session_id),
+        ['ses-new']
+      )
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.session_id),
+        Array.from({ length: 10 }, (_, i) => `ses-${i}`),
+        'reports the active token cannot flush stay queued'
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a drop after a non-retriable answer does not prune foreign-bound reports (neurostrata-a6q2)', async () => {
+    const d = await daemon(404)
+    const root = folder()
+    try {
+      const now = Date.now()
+      const names = []
+      for (let i = 0; i < 10; i++) {
+        names.push(`a-${i}`)
+        queuePendingSessionEvent(
+          root,
+          report('end', `a-${i}`),
+          now - 2000 + i,
+          undefined,
+          sessionEventAuthBinding(d.endpoint, 'token-a')
+        )
+      }
+      for (let i = 0; i < 3; i++) {
+        const token = `token-${'bcd'[i]}`
+        const id = `${token}-report`
+        names.push(id)
+        queuePendingSessionEvent(
+          root,
+          report('end', id),
+          now - 1000 + i,
+          undefined,
+          sessionEventAuthBinding(d.endpoint, token)
+        )
+      }
+      assert.equal(pendingOf(root).length, 13)
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-e',
+        timeoutMs: 5000
+      })
+      const result = await client.sendSessionEvent(
+        report('end', 'ses-new'),
+        root
+      )
+      assert.deepEqual(result, { ok: false, status: 404 })
+      assert.deepEqual(
+        d.reports.map((r) => r.session_id),
+        ['ses-new']
+      )
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.session_id),
+        names,
+        'a drop never prunes reports bound to another token'
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a report is persisted before posting even when the queue is full of foreign-bound entries (neurostrata-a6q2)', async () => {
+    const d = await daemon('hang')
+    const root = folder()
+    try {
+      const binding = sessionEventAuthBinding(d.endpoint, 'token-a')
+      const now = Date.now()
+      for (let i = 0; i < 10; i++)
+        queuePendingSessionEvent(
+          root,
+          report('end', `ses-${i}`),
+          now - 1000 + i,
+          undefined,
+          binding
+        )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-b',
+        timeoutMs: 5000
+      })
+      const sending = client.sendSessionEvent(report('end', 'ses-new'), root)
+      await new Promise((r) => setTimeout(r, 200))
+      const pending = pendingOf(root)
+      assert.equal(pending.length, 11, 'new report persisted over the cap')
+      assert.ok(
+        pending.some((e) => e.body.session_id === 'ses-new'),
+        'new report is on disk while posting'
+      )
+      assert.deepEqual(
+        pending
+          .filter((e) => e.body.session_id !== 'ses-new')
+          .map((e) => e.body.session_id),
+        Array.from({ length: 10 }, (_, i) => `ses-${i}`),
+        'reports the active token cannot flush stay queued'
+      )
+      assert.deepEqual(await sending, { ok: false, status: 0 })
+      const after = pendingOf(root)
+      assert.ok(
+        after.some((e) => e.body.session_id === 'ses-new'),
+        'timed-out report stays queued for the next start'
+      )
+      assert.equal(after.length, 11)
+      // A second report while the daemon is away keeps both own reports
+      // queued; it never evicts a foreign-bound or earlier own report.
+      const second = await client.sendSessionEvent(
+        report('end', 'ses-new2'),
+        root
+      )
+      assert.deepEqual(second, { ok: false, status: 0 })
+      const capped = pendingOf(root)
+      assert.equal(
+        capped.length,
+        12,
+        'both own reports are kept alongside foreign-bound ones'
+      )
+      assert.deepEqual(
+        capped
+          .filter((e) => /^ses-\d+$/.test(e.body.session_id))
+          .map((e) => e.body.session_id),
+        Array.from({ length: 10 }, (_, i) => `ses-${i}`),
+        'foreign-bound reports stay queued'
+      )
+      assert.deepEqual(
+        capped
+          .filter(
+            (e) =>
+              e.body.session_id === 'ses-new' ||
+              e.body.session_id === 'ses-new2'
+          )
+          .map((e) => e.body.session_id),
+        ['ses-new', 'ses-new2'],
+        'neither deliverable own report is evicted'
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a flush delivers the active client own report past the cap (neurostrata-a6q2)', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const now = Date.now()
+      queuePendingSessionEvent(
+        root,
+        report('end', 'own-oldest'),
+        now - 3000,
+        undefined,
+        sessionEventAuthBinding(d.endpoint, 'token-own')
+      )
+      for (let i = 0; i < 11; i++) {
+        queuePendingSessionEvent(
+          root,
+          report('end', `foreign-${i}`),
+          now - 2000 + i,
+          undefined,
+          sessionEventAuthBinding(d.endpoint, `token-foreign-${i}`)
+        )
+      }
+      assert.equal(pendingOf(root).length, 12)
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-own',
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports.map((r) => r.session_id),
+        ['own-oldest']
+      )
+      assert.equal(
+        pendingOf(root).length,
+        11,
+        'foreign-bound reports stay queued'
+      )
+      assert.ok(
+        pendingOf(root).every((e) => e.body.session_id.startsWith('foreign-')),
+        'the own report was delivered and removed'
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('enqueueing own reports keeps them when foreign-bound reports exceed the cap (neurostrata-a6q2)', () => {
+    const root = folder()
+    try {
+      const endpoint = 'http://127.0.0.1:1/mcp'
+      const now = Date.now()
+      for (let i = 0; i < 12; i++) {
+        queuePendingSessionEvent(
+          root,
+          report('end', `foreign-${i}`),
+          now - 3000 + i,
+          undefined,
+          sessionEventAuthBinding(endpoint, `token-foreign-${i}`)
+        )
+      }
+      const own = sessionEventAuthBinding(endpoint, 'token-own')
+      queuePendingSessionEvent(
+        root,
+        report('end', 'own-1'),
+        now - 1000,
+        undefined,
+        own
+      )
+      queuePendingSessionEvent(
+        root,
+        report('end', 'own-2'),
+        now - 500,
+        undefined,
+        own
+      )
+      const pending = pendingOf(root)
+      assert.equal(pending.length, 14)
+      assert.deepEqual(
+        pending
+          .filter((e) => e.body.session_id.startsWith('own-'))
+          .map((e) => e.body.session_id),
+        ['own-1', 'own-2'],
+        'both deliverable own reports are kept'
+      )
+      assert.equal(
+        pending.filter((e) => e.body.session_id.startsWith('foreign-')).length,
+        12,
+        'foreign-bound reports stay queued'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a future-dated queued report does not let a new report be evicted (neurostrata-a6q2)', async () => {
+    const d = await daemon('hang')
+    const root = folder()
+    try {
+      const foreign = sessionEventAuthBinding(d.endpoint, 'token-a')
+      const own = sessionEventAuthBinding(d.endpoint, 'token-b')
+      const now = Date.now()
+      for (let i = 0; i < 9; i++)
+        queuePendingSessionEvent(
+          root,
+          report('end', `foreign-${i}`),
+          now - 1000 + i,
+          undefined,
+          foreign
+        )
+      queuePendingSessionEvent(
+        root,
+        report('end', 'foreign-future'),
+        now + 30000,
+        undefined,
+        foreign
+      )
+      queuePendingSessionEvent(
+        root,
+        report('end', 'own-old'),
+        now - 500,
+        undefined,
+        own
+      )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-b',
+        timeoutMs: 300
+      })
+      const result = await client.sendSessionEvent(
+        report('end', 'ses-new'),
+        root
+      )
+      assert.deepEqual(result, { ok: false, status: 0 })
+      const pending = pendingOf(root)
+      assert.ok(
+        pending.some((e) => e.body.session_id === 'ses-new'),
+        'the new report stays persisted despite the future-dated entry'
+      )
+      assert.equal(
+        pending.filter((e) => e.body.session_id.startsWith('foreign-')).length,
+        10,
+        'foreign-bound reports stay queued'
+      )
     } finally {
       d.close()
       rmSync(root, { recursive: true, force: true })

@@ -49,7 +49,7 @@
 
 ## Evidence trail
 
-- Current head `e630a653` (merge of `main` `bda6fa1b`, #794): PR #814 is
+- Head at time of write `e630a653` (historical; later heads landed before merge) (merge of `main` `bda6fa1b`, #794): PR #814 is
   `MERGEABLE` (draft, `REVIEW_REQUIRED`), no longer `CONFLICTING`. Targeted tests
   at this head: `claim_sends_a_related_ruling_once_per_context`,
   `claim_restores_rulings_when_epoch_changes_before_finalize`, `related_ruling`

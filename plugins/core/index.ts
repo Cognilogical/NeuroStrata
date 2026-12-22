@@ -2762,6 +2762,18 @@ export function sessionEventAuthBinding(
     .digest('hex')
 }
 
+/** Whether a queued report belongs to this client: one bound to its own
+ *  endpoint/token, or a legacy unbound report when the client has no token.
+ *  A caller with no binding owns only unbound reports. */
+function sessionEventOwned(
+  e: PendingSessionEvent,
+  binding: string | undefined,
+  tokenless: boolean
+): boolean {
+  if (binding === undefined) return !e.auth
+  return e.auth === binding || (tokenless && !e.auth)
+}
+
 /** Whether `a` and `b` are the two halves of one handover: an end of the
  *  session a queued start replaces (#672 PR #631 P3-20). */
 function pendingPairPartner(
@@ -2793,11 +2805,21 @@ function expendablePendingEvent(
 
 /** The pending reports still worth sending, oldest first: a report queued
  *  again after a failure must not go out after one queued meanwhile.
- *  Entries dated beyond the future skew are not live (P3-18). Past
- *  SESSION_EVENT_PENDING_MAX the oldest expendable report goes first; when
- *  every report is one half of a pair, the oldest pair goes wholesale —
- *  never one half of a pair while the other stays (P2-4). */
-function livePendingEvents(raw: unknown, now: number): PendingSessionEvent[] {
+ *  Entries dated beyond the future skew are not live (P3-18). Past the cap
+ *  the oldest expendable report the caller owns goes first; reports bound
+ *  to another endpoint or token are never evicted and do not count toward
+ *  the cap; when every owned report is one half of a pair, the oldest pair
+ *  goes wholesale — never one half of a pair while the other stays (P2-4).
+ *  `excludeId` removes one report before the cap is applied, so dropping an
+ *  over-cap report cannot evict another. */
+function livePendingEvents(
+  raw: unknown,
+  now: number,
+  cap: number = SESSION_EVENT_PENDING_MAX,
+  excludeId?: string,
+  owned: (e: PendingSessionEvent) => boolean = () => true,
+  protectedId?: string
+): PendingSessionEvent[] {
   if (!Array.isArray(raw)) return []
   const live = raw
     .filter(
@@ -2813,30 +2835,47 @@ function livePendingEvents(raw: unknown, now: number): PendingSessionEvent[] {
     )
     .filter(
       (e) =>
+        e.id !== excludeId &&
         e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
         now - e.at <= SESSION_EVENT_PENDING_TTL_MS
     )
     .sort((a, b) => a.at - b.at)
-  while (live.length > SESSION_EVENT_PENDING_MAX) {
+  while (live.filter(owned).length > cap) {
     // The newest entry is never the expendable one dropped here: a pair's
     // first half is an orphan only until its second half is queued next,
-    // and dropping it now would lose the pair being built.
+    // and dropping it now would lose the pair being built. The just-queued
+    // entry is protected by identity as well, so a future-dated entry that
+    // sorts after it cannot make it the eviction victim. The cap counts
+    // only reports the caller owns: reports bound to another endpoint or
+    // token are never evicted by it and never crowd out its own queue.
+    const protectedAt = (e: PendingSessionEvent, k: number): boolean =>
+      k === live.length - 1 || e.id === protectedId
     const i = live.findIndex(
-      (e, k) => k < live.length - 1 && expendablePendingEvent(e, live)
+      (e, k) =>
+        !protectedAt(e, k) && owned(e) && expendablePendingEvent(e, live)
     )
     if (i >= 0) {
       live.splice(i, 1)
       continue
     }
-    const partner = live.findIndex(
-      (e, k) => k > 0 && pendingPairPartner(live[0], e)
-    )
-    if (partner > 0) {
-      live.splice(partner, 1)
-      live.splice(0, 1)
-      continue
+    let droppedPair = false
+    for (let first = 0; first < live.length - 1 && !droppedPair; first++) {
+      if (!owned(live[first]) || protectedAt(live[first], first)) continue
+      const partner = live.findIndex(
+        (e, k) =>
+          k !== first &&
+          !protectedAt(e, k) &&
+          owned(e) &&
+          pendingPairPartner(live[first], e)
+      )
+      if (partner >= 0) {
+        live.splice(Math.max(first, partner), 1)
+        live.splice(Math.min(first, partner), 1)
+        droppedPair = true
+      }
     }
-    live.pop()
+    if (droppedPair) continue
+    break
   }
   return live
 }
@@ -2848,15 +2887,20 @@ function sessionStatePath(projectRoot: string): string {
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out.
+ * it again when the report goes out. Returns the queued entry, or null
+ * when it could not be saved.
  */
-export function queuePendingSessionEvent(
+function enqueuePendingSessionEvent(
   projectRoot: string,
   body: SessionEventBody,
   now: number = Date.now(),
   transcriptPath?: string,
-  auth?: string
-): boolean {
+  auth?: string,
+  cap: number = SESSION_EVENT_PENDING_MAX,
+  tokenless: boolean = false
+): PendingSessionEvent | null {
+  const owned = (e: PendingSessionEvent): boolean =>
+    sessionEventOwned(e, auth, tokenless)
   const { excerpt: _notKept, ...stored } = body
   // The event time is stamped at queueing (P2-5): a report flushed much
   // later still carries when it happened, so the daemon's handover grace
@@ -2865,7 +2909,7 @@ export function queuePendingSessionEvent(
   const entry: PendingSessionEvent = { id: randomUUID(), at: now, body: stored }
   if (transcriptPath) entry.transcript_path = transcriptPath
   if (auth) entry.auth = auth
-  return mutateSessionFileLocked(
+  const saved = mutateSessionFileLocked(
     projectRoot,
     sessionStatePath(projectRoot),
     (current) => {
@@ -2879,10 +2923,41 @@ export function queuePendingSessionEvent(
               : []),
             entry
           ],
-          now
+          now,
+          cap,
+          undefined,
+          owned,
+          entry.id
         )
       }
     }
+  )
+  return saved ? entry : null
+}
+
+/**
+ * Keeps a report for a retry in `active_session.json` (#467's lock). Its
+ * excerpt is not written: `transcriptPath` is, and the excerpt is read from
+ * it again when the report goes out.
+ */
+export function queuePendingSessionEvent(
+  projectRoot: string,
+  body: SessionEventBody,
+  now: number = Date.now(),
+  transcriptPath?: string,
+  auth?: string,
+  tokenless: boolean = false
+): boolean {
+  return (
+    enqueuePendingSessionEvent(
+      projectRoot,
+      body,
+      now,
+      transcriptPath,
+      auth,
+      SESSION_EVENT_PENDING_MAX,
+      tokenless
+    ) !== null
   )
 }
 
@@ -2890,33 +2965,48 @@ export function queuePendingSessionEvent(
  *  daemon takes each one, so a runner killed mid-send loses none. */
 function readPendingSessionEvents(
   projectRoot: string,
-  now: number
+  now: number,
+  cap: number = SESSION_EVENT_PENDING_MAX,
+  owned?: (e: PendingSessionEvent) => boolean
 ): PendingSessionEvent[] {
   let pending: PendingSessionEvent[] = []
   mutateSessionFileLocked(
     projectRoot,
     sessionStatePath(projectRoot),
     (current) => {
-      pending = livePendingEvents(current?.pending_events, now)
+      pending = livePendingEvents(
+        current?.pending_events,
+        now,
+        cap,
+        undefined,
+        owned
+      )
       return undefined
     }
   )
   return pending
 }
 
-/** Removes the report the daemon took (or will never take) from the file. */
+/** Removes the report the daemon took (or will never take) from the file.
+ *  A drop never trims live reports over the cap, so it never evicts another
+ *  report bound to the same or a different endpoint or token. */
 function dropPendingSessionEvent(
   projectRoot: string,
   id: string,
-  now: number
+  now: number,
+  owned: (e: PendingSessionEvent) => boolean
 ): void {
   mutateSessionFileLocked(
     projectRoot,
     sessionStatePath(projectRoot),
     (current) => {
       if (current === null || !('pending_events' in current)) return undefined
-      const rest = livePendingEvents(current.pending_events, now).filter(
-        (e) => e.id !== id
+      const rest = livePendingEvents(
+        current.pending_events,
+        now,
+        Number.POSITIVE_INFINITY,
+        id,
+        owned
       )
       if (rest.length > 0) return { ...current, pending_events: rest }
       const { pending_events: _done, ...state } = current
@@ -3102,10 +3192,17 @@ export class NeuroStrataMCPClient {
 
   /**
    * Sends a lifecycle report after any earlier ones still pending for
-   * `projectRoot`, keeping order. A report the daemon did not answer is
-   * kept for a retry before this session's next NeuroStrata call. When an
-   * earlier report finds the daemon still away, this one is queued without
-   * a second request, so a hook waits for one timeout at most.
+   * `projectRoot`, keeping order. The report is persisted before it is
+   * posted so a hook killed mid-request leaves it in `pending_events` for
+   * the next start to flush. Once the daemon answers, the exact queued
+   * entry is removed (including a non-retriable answer such as 404 from an
+   * older daemon); only a retriable failure keeps it queued. When the
+   * queue is at its cap, earlier reports go out first so persisting this
+   * one cannot evict a report the daemon can take now. A queue still full
+   * of reports bound to another endpoint or token lets this one sit over
+   * the cap rather than evicting them. When an earlier report
+   * finds the daemon still away, this one stays queued without a second
+   * request, so a hook waits for one timeout at most.
    */
   async sendSessionEvent(
     rawBody: SessionEventBody,
@@ -3118,24 +3215,76 @@ export class NeuroStrataMCPClient {
     const body = rawBody.occurred_at
       ? rawBody
       : { ...rawBody, occurred_at: new Date().toISOString() }
-    const keep = () => {
+    const now = Date.now()
+    const auth = sessionEventAuthBinding(this.endpoint, this.token)
+    // At the cap, deliver the older queued reports before persisting this
+    // one: enqueueing first would evict a report the daemon can now take.
+    // Reports bound to another endpoint or token are skipped by the flush
+    // and still fill the queue; when the cap is still full after the flush,
+    // this one report is persisted over the cap instead of evicting a
+    // live report the active token cannot send. It is still saved before
+    // posting, so a killed runner loses nothing.
+    let entry: PendingSessionEvent | null = null
+    const pendingAtCap =
+      readPendingSessionEvents(projectRoot, now).length >=
+      SESSION_EVENT_PENDING_MAX
+    if (pendingAtCap) {
+      if (!(await this.flushSessionEvents(projectRoot))) {
+        const queued = enqueuePendingSessionEvent(
+          projectRoot,
+          body,
+          now,
+          transcriptPath,
+          auth,
+          SESSION_EVENT_PENDING_MAX,
+          !this.token
+        )
+        if (queued) this.pendingRoot = projectRoot
+        return { ok: false, status: 0 }
+      }
+    }
+    const stillAtCap =
+      pendingAtCap &&
+      readPendingSessionEvents(projectRoot, now).length >=
+        SESSION_EVENT_PENDING_MAX
+    // Persist before posting: a runner killed mid-request must not lose
+    // the report (issue #767 / neurostrata-a6q2).
+    entry = enqueuePendingSessionEvent(
+      projectRoot,
+      body,
+      now,
+      transcriptPath,
+      auth,
+      stillAtCap ? SESSION_EVENT_PENDING_MAX + 1 : SESSION_EVENT_PENDING_MAX,
+      !this.token
+    )
+    if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
+      if (entry) this.pendingRoot = projectRoot
+      return { ok: false, status: 0 }
+    }
+    const result = await this.postSessionEvent(body)
+    if (entry) {
+      if (result.ok || !sessionEventRetriable(result.status)) {
+        dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) =>
+          sessionEventOwned(e, auth, !this.token)
+        )
+      } else {
+        this.pendingRoot = projectRoot
+      }
+    } else if (!result.ok && sessionEventRetriable(result.status)) {
+      // Best effort: persist failed before the post, so try once more.
       if (
         queuePendingSessionEvent(
           projectRoot,
           body,
           Date.now(),
           transcriptPath,
-          sessionEventAuthBinding(this.endpoint, this.token)
+          auth,
+          !this.token
         )
       )
         this.pendingRoot = projectRoot
     }
-    if (!(await this.flushSessionEvents(projectRoot))) {
-      keep()
-      return { ok: false, status: 0 }
-    }
-    const result = await this.postSessionEvent(body)
-    if (!result.ok && sessionEventRetriable(result.status)) keep()
     return result
   }
 
@@ -3145,25 +3294,39 @@ export class NeuroStrataMCPClient {
    * is away; that report and the later ones stay. Two runners may send the
    * same report: the daemon applies a replay as a no-op (an end finds the
    * claim already ended, a start finds it already moved).
+   *
+   * `excludeId` skips one entry that the caller is already sending, so the
+   * same report is not posted twice in one call while still letting earlier
+   * pending reports go first.
    */
-  async flushSessionEvents(projectRoot: string): Promise<boolean> {
+  async flushSessionEvents(
+    projectRoot: string,
+    excludeId?: string
+  ): Promise<boolean> {
     const now = Date.now()
-    const pending = readPendingSessionEvents(projectRoot, now)
+    const binding = sessionEventAuthBinding(this.endpoint, this.token)
+    const owned = (e: PendingSessionEvent): boolean =>
+      sessionEventOwned(e, binding, !this.token)
+    const pending = readPendingSessionEvents(
+      projectRoot,
+      now,
+      Number.POSITIVE_INFINITY,
+      owned
+    )
     this.pendingRoot = null
     // Only reports queued under this client's authority go out with its
     // token (P2-11): a planted or missing-auth entry is never delivered by a
     // tokened client. Legacy no-auth entries are accepted only for no-token
     // clients (cannot bypass a real token binding).
-    const binding = sessionEventAuthBinding(this.endpoint, this.token)
     for (const e of pending) {
-      const legacyNoToken = !this.token && !e.auth
-      if (!legacyNoToken && e.auth !== binding) continue
+      if (excludeId && e.id === excludeId) continue
+      if (!sessionEventOwned(e, binding, !this.token)) continue
       const result = await this.postSessionEvent(pendingBody(e))
       if (!result.ok && sessionEventRetriable(result.status)) {
         this.pendingRoot = projectRoot
         return false
       }
-      dropPendingSessionEvent(projectRoot, e.id, now)
+      dropPendingSessionEvent(projectRoot, e.id, now, owned)
       rememberStartHandoffs(e.body, result)
     }
     return true
@@ -6152,8 +6315,14 @@ function wsHeaderValue(value: unknown, maxBytes: number): string {
   const escaped = wsEscapeFrameToken(clean || '-')
   // maxBytes bounds the rendered value. Escaping expands a token up to 3x, so
   // a value that fits raw can still overflow once escaped and eat the handoff
-  // reserve. Such a value keeps its stable SHA-256 identity instead.
-  if (Buffer.byteLength(escaped) > maxBytes) return wsSha(clean)
+  // reserve. Such a value keeps a stable SHA-256 identity instead, clamped to
+  // the caller's byte budget so a status slot never exceeds its documented cap.
+  if (Buffer.byteLength(escaped) > maxBytes) {
+    const hash = wsSha(clean)
+    return Buffer.byteLength(hash) <= maxBytes
+      ? hash
+      : wsTruncateUtf8(hash, maxBytes)
+  }
   return escaped
 }
 function wsRenderNodeLine(
@@ -6890,7 +7059,10 @@ function wsIsOwnPart(value: unknown): boolean {
   return wsRecord(wsRecord(value)?.metadata)?.[WS_OWN_PART_KEY] === true
 }
 function wsIsOwnMessage(value: unknown): boolean {
-  return wsRecord(value)?.id === WS_OWN_MESSAGE_ID
+  return (
+    wsRecord(value)?.id === WS_OWN_MESSAGE_ID &&
+    wsMessageText(value).startsWith(WORKING_SET_FRAME_OPEN)
+  )
 }
 
 /** Append the immutable-prefix system part, or replace the one added before. */
@@ -6900,17 +7072,51 @@ export function upsertWorkingSetSystemPrefix(
   marker: string = WORKING_SET_TIER0_OPEN
 ): boolean {
   if (!Array.isArray(system)) return false
-  const index = system.findIndex(
-    (value) => wsIsOwnPart(value) && wsPartText(value).startsWith(marker)
+  const isOwnTagged = (value: unknown) =>
+    wsIsOwnPart(value) && wsPartText(value).startsWith(marker)
+  const isLegacyOwn = (value: unknown) => {
+    if (wsIsOwnPart(value)) return false
+    const t = wsPartText(value)
+    if (!t.startsWith(marker)) return false
+    // Sweep only exact legacy plugin-owned tier0 blocks (open+close, no host tail).
+    if (marker === WORKING_SET_TIER0_OPEN) {
+      const trimmed = t.trimEnd()
+      return (
+        trimmed.endsWith(WORKING_SET_TIER0_CLOSE) &&
+        t.indexOf(WORKING_SET_TIER0_CLOSE) ===
+          t.lastIndexOf(WORKING_SET_TIER0_CLOSE)
+      )
+    }
+    return false
+  }
+  const taggedIndex = system.findIndex(isOwnTagged)
+  const legacyIndexes: number[] = []
+  for (let i = 0; i < system.length; i++) {
+    if (i !== taggedIndex && isLegacyOwn(system[i])) legacyIndexes.push(i)
+  }
+  if (
+    taggedIndex !== -1 &&
+    wsPartText(system[taggedIndex]) === tier0Text &&
+    legacyIndexes.length === 0
   )
-  if (index !== -1 && wsPartText(system[index]) === tier0Text) return false
+    return false
   const part = {
     type: 'text',
     text: tier0Text,
     metadata: { [WS_OWN_PART_KEY]: true }
   }
-  if (index !== -1) system[index] = part
-  else system.push(part)
+  if (taggedIndex !== -1) {
+    system[taggedIndex] = part
+  } else if (legacyIndexes.length > 0) {
+    const firstLegacy = legacyIndexes.shift() as number
+    system[firstLegacy] = part
+  } else {
+    system.push(part)
+    return true
+  }
+  for (let j = legacyIndexes.length - 1; j >= 0; j--) {
+    system.splice(legacyIndexes[j] as number, 1)
+  }
   return true
 }
 
@@ -6920,17 +7126,18 @@ export function upsertWorkingSetMessageTailDelta(
   deltaText: string
 ): boolean {
   if (!Array.isArray(messages)) return false
-  const index = messages.findIndex(wsIsOwnMessage)
+  const taggedIndex = messages.findIndex(wsIsOwnMessage)
   if (
-    index !== -1 &&
-    index === messages.length - 1 &&
-    wsMessageText(messages[index]) === deltaText
+    taggedIndex !== -1 &&
+    taggedIndex === messages.length - 1 &&
+    wsMessageText(messages[taggedIndex]) === deltaText
   )
     return false
   const message = Object.assign(wsUserMessage(messages, deltaText), {
     id: WS_OWN_MESSAGE_ID
   })
-  if (index !== -1) messages.splice(index, 1)
+  // Replace only the tagged own frame; untagged frame-shaped text could be user input.
+  if (taggedIndex !== -1) messages.splice(taggedIndex, 1)
   messages.push(message)
   return true
 }
@@ -12469,7 +12676,8 @@ export function lastAssistantExcerpt(
       asString(message.role) === 'assistant'
     if (!assistant) continue
     const said = messageText(message.content).replace(/\s+/g, ' ').trim()
-    if (said) return said.slice(0, max)
+    if (said && !/^no response requested\.?$/i.test(said))
+      return said.slice(0, max)
   }
   return undefined
 }

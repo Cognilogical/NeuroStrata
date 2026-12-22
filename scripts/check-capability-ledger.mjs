@@ -269,6 +269,405 @@ function existsRepoFile(root, rel) {
   return { ok: fs.existsSync(abs), abs, rel: norm.value }
 }
 
+function lstatOrNull(abs) {
+  try {
+    return { ok: true, stat: fs.lstatSync(abs) }
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return { ok: true, stat: null }
+    return { ok: false, error: e }
+  }
+}
+
+function findSymlinkInRepoPath(root, rel) {
+  const parts = rel.split('/')
+  let cur = root
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i])
+    const res = lstatOrNull(cur)
+    if (!res.ok) {
+      return {
+        error: res.error,
+        rel: parts.slice(0, i + 1).join('/')
+      }
+    }
+    if (!res.stat) return null
+    if (res.stat.isSymbolicLink()) {
+      return {
+        symlink: true,
+        rel: parts.slice(0, i + 1).join('/')
+      }
+    }
+  }
+  return null
+}
+
+function collectRsFiles(dir, ctx, errors, out = []) {
+  const top = lstatOrNull(dir)
+  if (!top.ok) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}: cannot inspect module directory ${dir}: ${top.error.message}`
+      )
+    )
+    return out
+  }
+  if (!top.stat) return out
+  if (top.stat.isSymbolicLink()) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}: module directory is a symlink and will not be followed: ${dir}`
+      )
+    )
+    return out
+  }
+  if (!top.stat.isDirectory()) {
+    errors.push(
+      err(CAPABILITIES_FILE, `${ctx}: module path is not a directory: ${dir}`)
+    )
+    return out
+  }
+  let names
+  try {
+    names = fs.readdirSync(dir)
+  } catch (e) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}: module directory ${dir} is unreadable: ${e.message}`
+      )
+    )
+    return out
+  }
+  names.sort()
+  for (const name of names) {
+    const p = path.join(dir, name)
+    const meta = lstatOrNull(p)
+    if (!meta.ok) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `${ctx}: cannot inspect module entry ${p}: ${meta.error.message}`
+        )
+      )
+      continue
+    }
+    if (!meta.stat) continue
+    if (meta.stat.isSymbolicLink()) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `${ctx}: module directory contains a symlink and will not follow it: ${p}`
+        )
+      )
+      continue
+    }
+    if (meta.stat.isDirectory()) collectRsFiles(p, ctx, errors, out)
+    else if (meta.stat.isFile() && name.endsWith('.rs')) out.push(p)
+  }
+  return out
+}
+
+function isIdentStartCode(code) {
+  return (
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95
+  )
+}
+
+function isIdentContinueCode(code) {
+  return isIdentStartCode(code) || (code >= 48 && code <= 57)
+}
+
+function rustRawStringEnd(text, start) {
+  let i = start
+  if (text[i] === 'b' || text[i] === 'c') {
+    if (text[i + 1] !== 'r') return -1
+    i += 1
+  }
+  if (text[i] !== 'r') return -1
+  i += 1
+  let hashes = 0
+  while (text[i] === '#') {
+    hashes += 1
+    i += 1
+  }
+  if (text[i] !== '"') return -1
+  i += 1
+  while (i < text.length) {
+    if (text[i] === '"') {
+      let j = i + 1
+      let seen = 0
+      while (seen < hashes && text[j] === '#') {
+        j += 1
+        seen += 1
+      }
+      if (seen === hashes) return j
+    }
+    i += 1
+  }
+  return text.length
+}
+
+function rustNormalStringEnd(text, quote) {
+  let i = quote + 1
+  while (i < text.length) {
+    if (text[i] === '\\') {
+      i += 2
+      continue
+    }
+    if (text[i] === '"') return i + 1
+    i += 1
+  }
+  return text.length
+}
+
+function rustCharLiteralEnd(text, quote) {
+  if (text[quote + 1] === '\\') {
+    const escape = quote + 2
+    if (text[escape] === 'u' && text[escape + 1] === '{') {
+      const close = text.indexOf('}', escape + 2)
+      if (close === -1) return -1
+      return text[close + 1] === "'" ? close + 2 : -1
+    }
+    if (text[escape] === 'x') {
+      return text[escape + 3] === "'" ? escape + 4 : -1
+    }
+    return text[escape + 1] === "'" ? escape + 2 : -1
+  }
+  const cp = text.codePointAt(quote + 1)
+  if (cp === undefined) return -1
+  const width = cp > 0xffff ? 2 : 1
+  return text[quote + 1 + width] === "'" ? quote + 2 + width : -1
+}
+
+function rustDeclarationTokens(text) {
+  const tokens = []
+  let i = 0
+  const n = text.length
+  while (i < n) {
+    const ch = text[i]
+    if (/\s/.test(ch)) {
+      i += 1
+      continue
+    }
+    if (ch === '/' && text[i + 1] === '/') {
+      i += 2
+      while (i < n && text[i] !== '\n') i += 1
+      continue
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      let depth = 1
+      i += 2
+      while (i < n && depth > 0) {
+        if (text[i] === '/' && text[i + 1] === '*') {
+          depth += 1
+          i += 2
+        } else if (text[i] === '*' && text[i + 1] === '/') {
+          depth -= 1
+          i += 2
+        } else {
+          i += 1
+        }
+      }
+      continue
+    }
+    const rawEnd = rustRawStringEnd(text, i)
+    if (rawEnd !== -1) {
+      i = rawEnd
+      continue
+    }
+    if (ch === '"') {
+      i = rustNormalStringEnd(text, i)
+      continue
+    }
+    if ((ch === 'b' || ch === 'c') && text[i + 1] === '"') {
+      i = rustNormalStringEnd(text, i + 1)
+      continue
+    }
+    if (ch === "'") {
+      const charEnd = rustCharLiteralEnd(text, i)
+      if (charEnd !== -1) {
+        i = charEnd
+        continue
+      }
+      const nextCode = text.charCodeAt(i + 1)
+      if (isIdentStartCode(nextCode)) {
+        i += 1
+        while (isIdentContinueCode(text.charCodeAt(i))) i += 1
+        continue
+      }
+      tokens.push({ kind: 'punct', text: "'" })
+      i += 1
+      continue
+    }
+    if ((ch === 'b' || ch === 'c') && text[i + 1] === "'") {
+      const charEnd = rustCharLiteralEnd(text, i + 1)
+      if (charEnd !== -1) {
+        i = charEnd
+        continue
+      }
+    }
+    if (
+      ch === 'r' &&
+      text[i + 1] === '#' &&
+      isIdentStartCode(text.charCodeAt(i + 2))
+    ) {
+      let j = i + 3
+      while (isIdentContinueCode(text.charCodeAt(j))) j += 1
+      tokens.push({ kind: 'ident', text: text.slice(i, j) })
+      i = j
+      continue
+    }
+    const code = text.charCodeAt(i)
+    if (isIdentStartCode(code)) {
+      let j = i + 1
+      while (isIdentContinueCode(text.charCodeAt(j))) j += 1
+      tokens.push({ kind: 'ident', text: text.slice(i, j) })
+      i = j
+      continue
+    }
+    if (code >= 48 && code <= 57) {
+      let j = i + 1
+      while (j < n && /[0-9A-Za-z_.]/.test(text[j])) j += 1
+      i = j
+      continue
+    }
+    tokens.push({ kind: 'punct', text: ch })
+    i += 1
+  }
+  return tokens
+}
+
+function rustDelimiterMatches(tokens) {
+  const pairs = { '(': ')', '[': ']', '{': '}' }
+  const stack = []
+  const matches = new Map()
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]
+    if (tok.kind !== 'punct') continue
+    if (pairs[tok.text]) {
+      stack.push(i)
+    } else if (tok.text === ')' || tok.text === ']' || tok.text === '}') {
+      const open = stack.pop()
+      if (open !== undefined && pairs[tokens[open].text] === tok.text) {
+        matches.set(open, i)
+        matches.set(i, open)
+      }
+    }
+  }
+  return matches
+}
+
+function hasRustFnDeclaration(text, symbol) {
+  const tokens = rustDeclarationTokens(text)
+  const matches = rustDelimiterMatches(tokens)
+  const afterGroup = (openIndex) => {
+    const close = matches.get(openIndex)
+    return close === undefined ? tokens.length : close + 1
+  }
+  const isGroupOpen = (tok) =>
+    tok &&
+    tok.kind === 'punct' &&
+    (tok.text === '(' || tok.text === '[' || tok.text === '{')
+  let prev2 = null
+  let prev1 = null
+  let i = 0
+  while (i < tokens.length) {
+    const tok = tokens[i]
+    if (tok.kind === 'punct' && tok.text === '#') {
+      let j = i + 1
+      if (tokens[j] && tokens[j].kind === 'punct' && tokens[j].text === '!') {
+        j += 1
+      }
+      if (isGroupOpen(tokens[j]) && tokens[j].text === '[') {
+        i = afterGroup(j)
+        prev2 = null
+        prev1 = null
+        continue
+      }
+    }
+    if (
+      tok.kind === 'ident' &&
+      (tok.text === 'macro_rules' || tok.text === 'r#macro_rules') &&
+      tokens[i + 1] &&
+      tokens[i + 1].kind === 'punct' &&
+      tokens[i + 1].text === '!'
+    ) {
+      let j = i + 2
+      if (tokens[j] && tokens[j].kind === 'ident') j += 1
+      if (isGroupOpen(tokens[j])) i = afterGroup(j)
+      else i = j
+      prev2 = null
+      prev1 = null
+      continue
+    }
+    if (
+      tok.kind === 'punct' &&
+      tok.text === '!' &&
+      isGroupOpen(tokens[i + 1])
+    ) {
+      i = afterGroup(i + 1)
+      prev2 = null
+      prev1 = null
+      continue
+    }
+    if (
+      tok.kind === 'punct' &&
+      (tok.text === '(' || tok.text === '<') &&
+      prev2 &&
+      prev2.kind === 'ident' &&
+      prev2.text === 'fn' &&
+      prev1 &&
+      prev1.kind === 'ident' &&
+      (prev1.text === symbol || prev1.text === `r#${symbol}`)
+    ) {
+      return true
+    }
+    prev2 = prev1
+    prev1 = tok
+    i += 1
+  }
+  return false
+}
+
+function hasRustFnSymbol(candidates, symbol, ctx, errors) {
+  for (const abs of candidates) {
+    const meta = lstatOrNull(abs)
+    if (!meta.ok) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `${ctx}: cannot inspect file ${abs}: ${meta.error.message}`
+        )
+      )
+      continue
+    }
+    if (!meta.stat) continue
+    if (meta.stat.isSymbolicLink()) {
+      errors.push(
+        err(
+          CAPABILITIES_FILE,
+          `${ctx}: candidate file is a symlink and will not be followed: ${abs}`
+        )
+      )
+      continue
+    }
+    if (!meta.stat.isFile()) continue
+    let text
+    try {
+      text = readText(abs)
+    } catch (e) {
+      errors.push(
+        err(CAPABILITIES_FILE, `${ctx}: cannot read file ${abs}: ${e.message}`)
+      )
+      continue
+    }
+    if (hasRustFnDeclaration(text, symbol)) return true
+  }
+  return false
+}
+
 export function validateAnchor(anchor, root, ctx) {
   const errors = []
   if (!isObject(anchor))
@@ -276,26 +675,135 @@ export function validateAnchor(anchor, root, ctx) {
   const file = anchor.file
   const symbol = anchor.symbol
   const kind = anchor.kind
-  const f = existsRepoFile(root, file)
-  if (!f.ok) {
+  const normalized = normalizeRepoPath(file, `${ctx}.file`)
+  if (!normalized.ok) {
     errors.push(
       err(CAPABILITIES_FILE, `${ctx}.file missing or invalid: ${file}`)
     )
     return errors
   }
-  if (!fs.existsSync(f.abs)) {
+  const abs = path.join(root, normalized.value)
+  const symlinkCheck = findSymlinkInRepoPath(root, normalized.value)
+  if (symlinkCheck && symlinkCheck.error) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}.file cannot be inspected (${symlinkCheck.rel}): ${symlinkCheck.error.message}`
+      )
+    )
+    return errors
+  }
+  if (symlinkCheck && symlinkCheck.symlink) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}.file path contains a symlink and will not be followed: ${symlinkCheck.rel}`
+      )
+    )
+    return errors
+  }
+  const absStat = lstatOrNull(abs)
+  if (!absStat.ok) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}.file cannot be inspected: ${file}: ${absStat.error.message}`
+      )
+    )
+    return errors
+  }
+  const stat = absStat.stat
+  if (stat && stat.isSymbolicLink()) {
+    errors.push(
+      err(
+        CAPABILITIES_FILE,
+        `${ctx}.file is a symlink and will not be followed: ${file}`
+      )
+    )
+    return errors
+  }
+  if (kind === 'rust_fn') {
+    if (stat && !stat.isDirectory() && !stat.isFile()) {
+      errors.push(
+        err(CAPABILITIES_FILE, `${ctx}.file is not a regular file: ${file}`)
+      )
+      return errors
+    }
+    const candidates = []
+    if (stat && stat.isFile()) {
+      candidates.push(abs)
+    } else {
+      if (stat && stat.isDirectory()) {
+        collectRsFiles(abs, `${ctx}.file`, errors, candidates)
+        if (errors.length > 0) return errors
+      }
+      const extensionless = path.posix.extname(normalized.value) === ''
+      if (extensionless) {
+        const sibling = `${abs}.rs`
+        const siblingStat = lstatOrNull(sibling)
+        if (!siblingStat.ok) {
+          errors.push(
+            err(
+              CAPABILITIES_FILE,
+              `${ctx}.file sibling cannot be inspected (${file}.rs): ${siblingStat.error.message}`
+            )
+          )
+          return errors
+        }
+        if (siblingStat.stat) {
+          if (siblingStat.stat.isSymbolicLink()) {
+            errors.push(
+              err(
+                CAPABILITIES_FILE,
+                `${ctx}.file sibling is a symlink and will not be followed: ${file}.rs`
+              )
+            )
+            return errors
+          }
+          if (!siblingStat.stat.isFile()) {
+            errors.push(
+              err(
+                CAPABILITIES_FILE,
+                `${ctx}.file sibling is not a regular file: ${file}.rs`
+              )
+            )
+            return errors
+          }
+          candidates.push(sibling)
+        }
+      }
+      if (!stat && candidates.length === 0) {
+        errors.push(err(CAPABILITIES_FILE, `${ctx}.file not found: ${file}`))
+        return errors
+      }
+    }
+    const before = errors.length
+    const found = hasRustFnSymbol(candidates, symbol, `${ctx}.file`, errors)
+    if (errors.length > before) return errors
+    if (!found)
+      errors.push(err(CAPABILITIES_FILE, `${ctx}.symbol not found: ${symbol}`))
+    return errors
+  }
+  if (!stat) {
     errors.push(err(CAPABILITIES_FILE, `${ctx}.file not found: ${file}`))
     return errors
   }
-  const content = readText(f.abs)
-  if (kind === 'rust_fn') {
-    const re = new RegExp(
-      `(^|\\n)\\s*(pub(\\([^)]*\\))?\\s+)?(async\\s+)?fn\\s+${escapeRegExp(symbol)}\\s*[(<]`,
-      'm'
+  if (!stat.isFile()) {
+    errors.push(
+      err(CAPABILITIES_FILE, `${ctx}.file is not a regular file: ${file}`)
     )
-    if (!re.test(content))
-      errors.push(err(CAPABILITIES_FILE, `${ctx}.symbol not found: ${symbol}`))
-  } else if (kind === 'ts_fn') {
+    return errors
+  }
+  let content
+  try {
+    content = readText(abs)
+  } catch (e) {
+    errors.push(
+      err(CAPABILITIES_FILE, `${ctx}.file is unreadable: ${file}: ${e.message}`)
+    )
+    return errors
+  }
+  if (kind === 'ts_fn') {
     const re = new RegExp(
       `(^|\\n)\\s*(export\\s+)?(async\\s+)?function\\s+${escapeRegExp(symbol)}\\b|(^|\\n)\\s*(export\\s+)?const\\s+${escapeRegExp(symbol)}\\b`,
       'm'

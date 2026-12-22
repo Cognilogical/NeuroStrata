@@ -1587,7 +1587,7 @@ async fn annotate_conflicting(
         None => {
             return Err(anyhow::anyhow!(
                 "row {id} metadata is not a JSON object; cannot annotate the conflict"
-            ))
+            ));
         }
     };
     let mut mesh = metadata
@@ -1755,9 +1755,9 @@ async fn apply_one(
                 if let (Some(accepted_ts), Some(candidate_ts)) = (accepted_v7, candidate_v7) {
                     if candidate_ts < accepted_ts {
                         return Disposition::Ignored(format!(
-                                    "{id}: stale bundle revision refused — candidate update_id {} predates accepted {accepted}",
-                                    record.update_id
-                                ));
+                            "{id}: stale bundle revision refused — candidate update_id {} predates accepted {accepted}",
+                            record.update_id
+                        ));
                     }
                 }
             }
@@ -2699,12 +2699,16 @@ pub fn verify_record_signature(
                 crate::rdf::dataset_canonical::rdf_authenticates_ordering(record, &rdf.quads)
             })
             .unwrap_or_else(|| {
-                record.bus_generation.is_none() && record.applied_origins.is_empty()
+                // Unreachable today: `verified_rdf` requires an RDF payload.
+                // Keep the predicate aligned with the full ordering set.
+                record.bus_generation.is_none()
+                    && record.bus_seq.is_none()
+                    && record.applied_origins.is_empty()
             });
         if !ordering_authenticated {
             return SignatureDisposition::Invalid(
                 "RDF-only signature does not authenticate the record's ordering metadata \
-                 (bus_generation/applied_origins)"
+                 (bus_generation/bus_seq/applied_origins)"
                     .to_string(),
             );
         }
@@ -5201,6 +5205,40 @@ mod tests {
             0,
             "nothing reached the store"
         );
+    }
+
+    /// #781: when an RDF-only signature verifies but the payload does not
+    /// authenticate the record's ordering metadata, the refusal names every
+    /// ordering field (bus_generation/bus_seq/applied_origins).
+    #[test]
+    fn rdf_only_signature_invalid_reason_names_all_ordering_fields() {
+        let id = Uuid::new_v4();
+        let mut record = rdf_bearing_record(id, "missing bus seq in rdf");
+        // Record carries bus_seq, but the RDF quads do not include a busSeq quad.
+        record.bus_seq = Some(7);
+        let key_dir = scratch("rdf-only-missing-bus-seq-key");
+        let key_path = key_dir.join("signing.key");
+        sign_record_legacy_rdf(&mut record, &key_path);
+        let signers = vec![signer_entry_for(&record)];
+
+        let disposition = verify_record_signature(&record, &signers);
+        match disposition {
+            SignatureDisposition::Invalid(reason) => {
+                assert!(
+                    reason.contains("bus_generation"),
+                    "reason must name bus_generation: {reason}"
+                );
+                assert!(
+                    reason.contains("bus_seq"),
+                    "reason must name bus_seq: {reason}"
+                );
+                assert!(
+                    reason.contains("applied_origins"),
+                    "reason must name applied_origins: {reason}"
+                );
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
     }
 
     /// 54-A: an RDF-only verification must NOT stamp the owner-grade

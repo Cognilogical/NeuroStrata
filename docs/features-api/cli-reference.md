@@ -10,17 +10,44 @@ NeuroStrata provides a standalone compiled CLI binary (`neurostrata-mcp`) alongs
 
 ### `daemon`
 
-Starts the NeuroStrata MCP server (HTTP loopback on `127.0.0.1:34343` and/or stdio transport). Only one daemon instance may hold the store lock at a time. When a CLI command auto-starts the daemon, the detached process does not inherit the starting session's identity environment; caller session identity is supplied per request; a task held by a live session cannot be claimed again, and the OpenCode, Claude and Codex plugins stamp the caller's real id (OpenClaw and Hermes do not yet, #790, and the GitHub CLI install wires no `preToolUse`). File-governance MCP calls accept absolute paths, resolving equivalent relative and absolute spellings against the caller and registered project roots; pending file-touch recall requires `request_id` unless control-only (settled/forget only, no files). See [MCP & HTTP API](mcp-and-http-api.md).
+Starts the NeuroStrata MCP server (HTTP loopback on `127.0.0.1:34343` by default and/or stdio transport). The daemon and every first-party client (CLI commands, MCP proxy, setup health checks) resolve one bind/dial address: global `--addr <host:port>` (accepted before or after the subcommand) > `NEUROSTRATA_DAEMON_ADDR` > `NEUROSTRATA_DAEMON_PORT` (port-only override applied to the config-file host, or to the default host when no config field is set) > config `daemon_addr` > default `127.0.0.1:34343`. Only numeric loopback addresses (`127.0.0.0/8` and `::1`) are accepted; `localhost` and non-loopback values are refused with a `loopback-only` error naming the source before the daemon binds or a client dials. Port 0 is refused at every rung, because clients and health checks cannot reach the OS-assigned ephemeral port. `status` and daemon startup report the resolved address and deciding source as `<addr> (source: <source>)`. A CLI or environment override is recorded as `--addr` in the service unit installed by `setup`, because a service does not inherit the shell environment; a config-file or default address is resolved by the daemon itself. Only one daemon instance may hold the store lock at a time. When a CLI command auto-starts the daemon, the detached process does not inherit the starting session's identity environment; caller session identity is supplied per request; a task held by a live session cannot be claimed again, and the OpenCode, Claude, Codex, OpenClaw and Hermes plugins stamp the caller's real id (the GitHub CLI install wires no `preToolUse`). File-governance MCP calls accept absolute paths, resolving equivalent relative and absolute spellings against the caller and registered project roots; pending file-touch recall requires `request_id` unless control-only (settled/forget only, no files). The daemon's startup completion-outbox recovery pass stays armed after a clean pass so a later emit failure is replayed without restart (ns-748). See [MCP & HTTP API](mcp-and-http-api.md).
 
 ```bash
 neurostrata-mcp daemon
+neurostrata-mcp daemon --addr 127.0.0.1:34344
+NEUROSTRATA_DAEMON_ADDR=127.0.0.1:34344 neurostrata-mcp daemon
 ```
+
+#### Running two instances on one host
+
+Each instance needs its own store and token/config directory (a separate `HOME` is the simplest isolation) and a distinct loopback address. A default instance and a second instance on `127.0.0.1:34344` can run at the same time; neither reads the other's store:
+
+```bash
+# Instance A: default HOME, store, token, and address 127.0.0.1:34343
+neurostrata-mcp daemon
+
+# Instance B: isolated HOME/config/store and address 127.0.0.1:34344
+mkdir -p /tmp/neurostrata-b/.config/neurostrata
+cat > /tmp/neurostrata-b/.config/neurostrata/config.json <<'JSON'
+{"db_path": "/tmp/neurostrata-b/store.db", "daemon_addr": "127.0.0.1:34344"}
+JSON
+HOME=/tmp/neurostrata-b neurostrata-mcp --addr 127.0.0.1:34344 daemon
+
+# Clients for instance B use the same HOME and address:
+HOME=/tmp/neurostrata-b neurostrata-mcp --addr 127.0.0.1:34344 status
+```
+
+`NEUROSTRATA_DAEMON_ADDR` or `NEUROSTRATA_DAEMON_PORT` can replace `--addr`/`daemon_addr` for instance B; the config field alone also works when the clients share that `HOME`. The MCP proxy (no subcommand) uses the same resolved address, so `HOME=/tmp/neurostrata-b neurostrata-mcp --addr 127.0.0.1:34344` proxies to instance B. Never point two daemons at the same store file.
+
+Two pieces stay default-port only (a known limitation, scoped out of this change). The systemd backup timer (`scripts/backup.sh`) reads only `NEUROSTRATA_DAEMON_PORT` (default `34343`) for its health check and does not use the shared resolver, so an instance on an alternate address must not rely on that timer until `scripts/backup.sh` resolves the shared address: use the default-port instance for backups, or disable or adjust the backup timer for the alternate instance. Harness plugins also default their `endpoint` to `http://127.0.0.1:34343/mcp`; for a second instance, configure each harness plugin's `endpoint` setting to the alternate address (see [Harness Plugins](../extend/harness-plugins.md)).
 
 Startup fails before any hook, daemon, or database work when the retired `NEUROSTRATA_BUFFER_POOL_MB` variable is set or the loaded config contains `storage_hygiene.buffer_pool_mb`. The error names the exact byte replacement: `NEUROSTRATA_BUFFER_POOL_BYTES=<mb * 1048576>` or `store.buffer_pool_bytes=<mb * 1048576>`. The megabyte spellings are recognized only to produce that error, never as pool configuration; bytes-only settings govern (`neurostrata-o6d1`, `#414`). See [Building](ops/building.md).
 
+The daemon keeps its idle database threads until it stops, because the engine does not free the memory of a thread that has ended (`#904`); reads after an idle pause reuse the same blocking threads, and the regression test keeps one connection and prepared statements per thread so the memory assertion is stable (`neurostrata-7c8t`).
+
 ### `status`
 
-Read-only preflight check reporting store health, lock holder, and whether the running daemon matches the on-disk binary build.
+Read-only preflight check reporting store health, lock holder, and whether the running daemon matches the on-disk binary build. The daemon line names the resolved address and deciding source, for example `daemon: listening on 127.0.0.1:34344 (source: --addr), answering`.
 
 ```bash
 neurostrata-mcp status
@@ -266,7 +293,9 @@ successful promotion, the active bundle is copied into the serving location so
 
 ### `laya`
 
-Fetches a pinned, checksum-verified Laya ONNX duplicate-judgment bundle into `artifacts/laya-bundle` by default. Downloads are staged in an isolated directory and validated there load-equivalently: the staged bundle must pass the same strict `load()` checks as a served bundle (declared identity, non-empty string `embedder_id`, a parseable `tokenizer.json` for every non-stub bundle, manifest/calibration declarations and hashes, model shape, an external trust anchor pin, and a usable ONNX inference session for non-stub models) before the target symlink is atomically re-pointed at the new content directory. The external trust anchor comes from operator config (`laya_model_sha256` defaults to the compiled shipped-model pin, `laya_calibration_sha256` is required whenever a bundle carries calibration data, `laya_temperature` defaults to `1.0`, `laya_model_version` defaults to the compiled shipped version, and `laya_calibration_tier` defaults to `proxy_internal` with `gold` opt-in) or the fetch path's compiled-in shipped pin; manifest-declared hashes, temperature, model identity, and calibration tier must agree with it and never self-authenticate, and a Gold-tier manifest must declare `model_sha256` matching the anchor. A manifest that passes a weaker identity/`embedder_id` check but cannot actually load is rejected rather than swapped in; the fetchable set equals the loadable set. `load()` is the single strict gate for malformed declarations, while an ORT session that cannot be opened degrades to `Unavailable`/`Degraded`. Readers never see a missing bundle, a failed or invalid fetch leaves any usable installed bundle untouched, concurrent fetches cannot interleave their files, and an interrupted legacy conversion is journaled for recovery on the next fetch or load.
+<!-- neurostrata-ouqa issue #841: laya fetch/anchor contract wording -->
+
+Fetches a pinned, checksum-verified Laya ONNX duplicate-judgment bundle into `artifacts/laya-bundle` by default. Downloads are staged in an isolated directory and validated there load-equivalently: the staged bundle must pass the same strict `load()` checks as a served bundle (declared identity, non-empty string `embedder_id`, a parseable `tokenizer.json` for every non-stub bundle, manifest/calibration declarations and hashes, model shape, an external trust anchor pin, and a usable ONNX inference session for non-stub models) before the target symlink is atomically re-pointed at the new content directory. The external trust anchor comes from operator config (`laya_model_sha256` defaults to the compiled shipped-model pin, `laya_calibration_sha256` is required whenever a bundle carries calibration data, `laya_temperature` defaults to `1.0`, `laya_model_version` defaults to the compiled shipped version, and `laya_calibration_tier` defaults to `proxy_internal` with `gold` opt-in); the `laya` CLI reads operator config when it exists and validates against that configured anchor, falling back to the shipped anchor when no config file exists (a present but unreadable or malformed config still fails closed). `LayaOnnxProvider::fetch_model` uses the compiled-in shipped anchor, while `fetch_model_with_anchor` accepts an explicit operator anchor. Manifest-declared hashes, temperature, model identity, and calibration tier must agree with the anchor and never self-authenticate, and a Gold-tier manifest must declare `model_sha256` matching the anchor. A manifest that passes a weaker identity/`embedder_id` check but cannot actually load is rejected rather than swapped in. The fetchable set equals the load-usable set: `load()` may return `Ok` with `RuntimeState::Unavailable`/`Degraded` when no usable inference session and no calibration are available, but fetch validation rejects such a bundle rather than swapping it in. `load()` is the single strict gate for malformed declarations, while an ORT session that cannot be opened degrades to `Unavailable`/`Degraded`. Readers never see a missing bundle, a failed or invalid fetch leaves any usable installed bundle untouched, concurrent fetches cannot interleave their files, and an interrupted legacy conversion is journaled for recovery on the next fetch or load.
 
 ```bash
 neurostrata-mcp laya [MODEL] [--out-dir <dir>]

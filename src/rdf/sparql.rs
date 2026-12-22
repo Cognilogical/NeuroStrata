@@ -14,8 +14,8 @@ use spareval::QueryEvaluator;
 use spargebra::SparqlParser;
 
 use crate::parser::ingest::split_scoped_id;
-use crate::store::ladybug::{active_generations_by_source_of, is_retired_at};
-use std::collections::{HashMap, HashSet};
+use crate::store::ladybug::{checked_generations_by_source_of, is_retired_at};
+use std::collections::HashMap;
 
 /// Configuration for SPARQL query execution.
 #[derive(Debug, Clone)]
@@ -124,12 +124,9 @@ pub async fn project_sparql_dataset_with_meta_async(
     // `with_conn` requires a 'static closure, so the namespace is copied in.
     let ns_owned = namespace.to_string();
     let (by_source, active_set, _max_code_gen) = store
-        .with_conn(move |conn| Ok(active_generations_by_source_of(conn, &ns_owned)))
+        .with_conn(move |conn| checked_generations_by_source_of(conn, &ns_owned))
         .await
-        .unwrap_or_else(|_err| {
-            tracing::warn!("active_generations_by_source_of query failed for '{namespace}'");
-            (HashMap::new(), HashSet::new(), None)
-        });
+        .map_err(|e| format!("Failed to read active generations for '{namespace}': {e}"))?;
 
     let memories = store
         .list_memories(namespace, None, None)

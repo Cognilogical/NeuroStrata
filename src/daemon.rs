@@ -313,7 +313,10 @@ fn is_loopback_host(value: &str) -> bool {
     } else {
         value.split(':').next().unwrap_or(value)
     };
-    matches!(host, "127.0.0.1" | "::1") || host.eq_ignore_ascii_case("localhost")
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Whether an `Origin` header value names this machine. Only a loopback
@@ -637,11 +640,16 @@ pub async fn start_daemon(
             let _ = crate::task::harness_plugins::boot_install_project_context(dir);
         }
     }
-    // The port the MCP proxy and CLI hardcode; changing it changes the wire
-    // contract, so production never does. Tests pass an ephemeral address to
-    // `start_daemon_on` directly.
+    // Resolved once from flag, environment, config, or the built-in default;
+    // no component keeps a private copy of the address. Tests pass an
+    // ephemeral address to `start_daemon_on` directly.
+    let addr = crate::daemon_addr::current_result()?;
+    eprintln!(
+        "NeuroStrata daemon address resolved: {}",
+        addr.status_description()
+    );
     start_daemon_on(
-        "127.0.0.1:34343".to_string(),
+        addr.addr().to_string(),
         embedder,
         vector_store,
         deduplication_config,
@@ -697,6 +705,47 @@ pub(crate) fn build_thalamic_bus(
     }
 }
 
+pub(crate) async fn startup_recovery_pass(
+    store: &Arc<dyn VectorStore>,
+    bus: &Arc<ThalamicBus>,
+) -> bool {
+    let pulses = crate::task::replay_pending_completion_events(store, bus).await;
+    // Legacy staged follow-ups whose parent already finished are opened in the
+    // same recovery loop: the commit list did not exist when they were parked,
+    // so nothing else would ever activate them.
+    let activation = crate::task::activate_legacy_staged_follow_ups(store).await;
+    let clean = pulses.emitted.is_empty()
+        && !pulses.pending
+        && activation.activated.is_empty()
+        && !activation.pending;
+    if !clean {
+        tracing::warn!(
+            "startup recovery pending: {} completion pulse(s), {} follow-up(s) activated, replay pending: {}, activation pending: {}; retrying",
+            pulses.emitted.len(),
+            activation.activated.len(),
+            pulses.pending,
+            activation.pending
+        );
+    }
+    clean
+}
+
+pub(crate) async fn run_startup_recovery_loop(
+    store: Arc<dyn VectorStore>,
+    bus: Arc<ThalamicBus>,
+    period: std::time::Duration,
+) {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let _clean = startup_recovery_pass(&store, &bus).await;
+        // Stay armed even after a clean pass: a completion whose emit fails
+        // after this pass leaves a durable outbox row that must be replayed
+        // without a daemon restart (ns-748).
+    }
+}
+
 fn register_default_subscribers(
     bus: &Arc<ThalamicBus>,
     vector_store: Arc<dyn VectorStore>,
@@ -710,48 +759,18 @@ fn register_default_subscribers(
     bus.register(Box::new(
         crate::events::subscribers::PostIngestNormalize::new(),
     ));
-    // One recovery runs once subscribers are in place: the bus cannot replay
-    // a pulse lost between the parent's commit and `emit`. It uses durable
+    // Recovery runs once subscribers are in place: the bus cannot replay a
+    // pulse lost between the parent's commit and `emit`. It uses durable
     // store state, not in-memory bus state, so it needs no old process. A
     // transient store error must not strand it until the next daemon
-    // restart: repeat the pass while it reports unfinished work.
+    // restart, and a later emit failure must not wait for a restart either.
     let replay_store = vector_store.clone();
     let replay_bus = Arc::clone(bus);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(crate::store::ladybug::in_background("completion-replay", async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                let pulses =
-                    crate::task::replay_pending_completion_events(&replay_store, &replay_bus).await;
-                // Legacy staged follow-ups whose parent already finished are
-                // opened in the same recovery loop: the commit list did not
-                // exist when they were parked, so nothing else would ever
-                // activate them.
-                let activation =
-                    crate::task::activate_legacy_staged_follow_ups(&replay_store).await;
-                // Exit only when the pass is genuinely finished: no work done
-                // this pass AND nothing left pending. A pass whose scan failed
-                // reports pending with empty lists -- reading that as "done"
-                // would strand the retained work until the next restart,
-                // which is what this loop exists to prevent.
-                if pulses.emitted.is_empty()
-                    && !pulses.pending
-                    && activation.activated.is_empty()
-                    && !activation.pending
-                {
-                    break;
-                }
-                tracing::warn!(
-                    "startup recovery pending: {} completion pulse(s), {} follow-up(s) activated, replay pending: {}, activation pending: {}; retrying",
-                    pulses.emitted.len(),
-                    activation.activated.len(),
-                    pulses.pending,
-                    activation.pending
-                );
-            }
-        }));
+        handle.spawn(crate::store::ladybug::in_background(
+            "completion-replay",
+            run_startup_recovery_loop(replay_store, replay_bus, std::time::Duration::from_secs(30)),
+        ));
     } else {
         tracing::warn!(
             "no current tokio runtime; skipping startup recovery loop (pending completion events will not be replayed in this process)"
@@ -1439,6 +1458,7 @@ pub(crate) async fn start_daemon_on(
     vector_store: Arc<dyn VectorStore>,
     deduplication_config: Option<DeduplicationConfig>,
 ) -> anyhow::Result<()> {
+    crate::daemon_addr::validate_loopback_addr(&bind_addr, "daemon bind address")?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     // Program Task 3 (c): classify procedure rows written before trust
@@ -3413,6 +3433,101 @@ async fn handle_http_learning_control(
     clippy::cloned_ref_to_slice_refs
 )]
 mod tests {
+    /// #748: recovery loop must stay armed after a clean pass so a completion
+    /// whose emit fails later is replayed without a daemon restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_recovery_loop_stays_armed_after_clean_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: std::sync::Arc<dyn crate::traits::VectorStore> = std::sync::Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store"),
+        );
+        store.init("MyProj").await.unwrap();
+
+        let task_id = "task-rearm";
+        let lesson_id = "lesson-rearm";
+        let now = chrono::Utc::now().timestamp();
+        let task_payload = crate::traits::MemoryPayload {
+            content: "done task".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({
+                "task": { "status": "done", "updated_at": now, "history": [] },
+                "namespace": "MyProj"
+            }),
+        };
+        store
+            .upsert("MyProj", task_id, vec![0.0; 4], task_payload)
+            .await
+            .unwrap();
+        let lesson_payload = crate::traits::MemoryPayload {
+            content: "lesson".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "extracted_from": [task_id] }),
+        };
+        store
+            .upsert("MyProj", lesson_id, vec![0.0; 4], lesson_payload)
+            .await
+            .unwrap();
+        let outbox_id = crate::task::completion_event_outbox_id(task_id);
+        let outbox_payload = crate::traits::MemoryPayload {
+            content: lesson_id.to_string(),
+            user_id: "system".to_string(),
+            memory_type: "event_outbox".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({
+                "event_outbox": {
+                    "task_id": task_id,
+                    "lesson_id": lesson_id,
+                    "namespace": "MyProj",
+                    "staged_at": now
+                },
+                "eligibility": "private"
+            }),
+        };
+
+        // Clean pass first (no outbox row yet), then row appears after loop is
+        // already armed; the loop must replay it without restart.
+        let bus = std::sync::Arc::new(crate::events::ThalamicBus::new(32));
+        let handle = tokio::spawn(super::run_startup_recovery_loop(
+            store.clone(),
+            bus.clone(),
+            std::time::Duration::from_millis(20),
+        ));
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            store.get("MyProj", &outbox_id).await.unwrap().is_none(),
+            "no row before insertion"
+        );
+
+        store
+            .upsert("MyProj", &outbox_id, vec![0.0; 4], outbox_payload)
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if store.get("MyProj", &outbox_id).await.unwrap().is_none() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "re-armed loop must replay outbox row added after a clean pass (ns-748)"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        handle.abort();
+    }
+
     #[test]
     fn mcp_envelope_validation_accepts_a_well_formed_request() {
         let request = serde_json::json!({
@@ -4488,6 +4603,25 @@ mod tests {
     /// startup served before finishing the bus, this is the request that
     /// would catch it, at the same endpoint Step 7 curls against the live
     /// daemon.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_daemon_on_refuses_a_non_loopback_bind_before_binding() {
+        let err = start_daemon_on(
+            "0.0.0.0:34343".to_string(),
+            Arc::new(StubEmbedder { dimensions: 8 }),
+            Arc::new(RecordingStore::default()),
+            None,
+        )
+        .await
+        .expect_err("non-loopback bind must be refused");
+        let said = err.to_string();
+        assert!(
+            said.contains("loopback-only")
+                && said.contains("non-loopback")
+                && said.contains("daemon bind address"),
+            "the refusal must name the restriction and the origin: {said}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_bus_is_live_before_the_first_request() {
         // This test spawns outside the spawn_test_daemon funnel, so it
@@ -6400,8 +6534,12 @@ mod tests {
             worktree: Some(root_s.clone()),
             branch: None,
             claimed_at: Some(at.clone()),
+            last_claimed_at: None,
+            earlier_claims: vec![],
             seen_at: Some(at.clone()),
             ended: None,
+            revived_at: None,
+            end_event_ids: vec![],
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
