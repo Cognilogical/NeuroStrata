@@ -79,7 +79,8 @@ function readArguments() {
         'old-binary': { type: 'string' },
         'model-cache': { type: 'string' },
         skip: { type: 'string' },
-        keep: { type: 'boolean', default: false }
+        keep: { type: 'boolean', default: false },
+        logs: { type: 'string' }
       }
     }).values
   } catch (e) {
@@ -118,7 +119,10 @@ function readArguments() {
   const cache = v['model-cache'] && path.resolve(v['model-cache'])
   if (cache && !fs.statSync(cache, { throwIfNoEntry: false })?.isDirectory())
     refuse(`--model-cache: no such folder: ${cache}`)
-  return { binary, old, cache, skip, keep: v.keep }
+  const logsTo = v.logs && path.resolve(v.logs)
+  if (logsTo && !fs.statSync(logsTo, { throwIfNoEntry: false })?.isDirectory())
+    refuse(`--logs: no such folder: ${logsTo}`)
+  return { binary, old, cache, skip, keep: v.keep, logsTo }
 }
 
 const options = readArguments()
@@ -364,7 +368,8 @@ const daemon = {
     const { home, bin, id } = this.expected
     this.expected = null
     const at = { home, cwd: WORK, log: 'shutdown.log' }
-    const stop = await run(bin, ['shutdown'], at)
+    // The CLI itself waits up to 90s, or 240s for a daemon that hangs.
+    const stop = await run(bin, ['shutdown'], at, 250_000)
     need(
       stop.code === 0,
       `shutdown exited ${stop.code}: ${lastLines(stop.tail)}`
@@ -569,9 +574,13 @@ async function makeProject(mcp, name, { harness, factLater = false } = {}) {
     }
   )
   if (!factLater) p.factId = await saveFact(mcp, p)
+  // Not the defaults, so a store that drops them shows it.
+  p.label = marker('label')
   const task = await mcp.call('neurostrata_task_create', {
     namespace: p.ns,
-    title: `Smoke task ${name}`
+    title: `Smoke task ${name}`,
+    priority: 1,
+    labels: [p.label]
   })
   p.taskId = JSON.parse(task).task?.id
   need(p.taskId, `task_create gave no task id: ${task.slice(0, 200)}`)
@@ -600,8 +609,16 @@ async function records(home, p) {
   need(rule.metadata.pinned === true, 'the rule is not pinned')
   need(fact.content.includes(p.fact), 'the fact lost its text')
   need(fact.location.includes(p.linked), 'the fact lost its file')
-  const { status, claim, history } = task.metadata.task ?? {}
+  const { status, claim, history, priority, labels, task_type } =
+    task.metadata.task ?? {}
   need(status && Array.isArray(history), 'the task lost its status or notes')
+  need(priority === 1, `the task's priority is ${priority}, not 1`)
+  need(labels?.includes(p.label), 'the task lost its label')
+  if (p.note)
+    need(
+      history.some((h) => h.note?.includes(p.note)),
+      'the task lost its note'
+    )
   return {
     rule: { content: rule.content, type: rule.memory_type },
     fact: {
@@ -612,8 +629,9 @@ async function records(home, p) {
     task: {
       content: task.content,
       status,
-      priority: task.metadata.task.priority ?? null,
-      labels: task.metadata.task.labels ?? null,
+      type: task_type ?? null,
+      priority,
+      labels,
       holder: claim?.holder ?? null,
       ended: claim?.ended ?? null,
       history
@@ -660,7 +678,7 @@ async function readTask(mcp, home, p) {
     handoffs: notes.flatMap((text) => {
       // "handoff (<reason>, <time>): <text>": src/task/session_events.rs
       // reads its own notes back by the same prefix.
-      const m = /^handoff \(([^,)]+)[,)]/.exec(text)
+      const m = /^handoff \(([^,)]+), \d{4}-\d\d-\d\dT[^)]*\): /.exec(text)
       return m ? [{ reason: m[1], text }] : []
     })
   }
@@ -991,7 +1009,8 @@ const claude = {
           session.id ??= e.session_id
         if (e.type === 'result') {
           answered++
-          if (e.is_error) session.errorResult ??= e.result ?? e.subtype
+          if (e.is_error)
+            session.errorResult ??= e.result || e.subtype || 'no text'
         }
       } catch {
         // Not an event.
@@ -1319,10 +1338,14 @@ async function firstSession(a) {
   ]
   const session = await runSession(a, p, turns, true)
   Object.assign(session, s)
+  // The end note may follow the compaction note or, since the end replays
+  // into the latest handoff, take its place: either way it is a new latest.
   session.before = s.compacted?.handoffs.length ?? 0
+  const compactNote = s.compacted?.handoffs.at(-1)?.text
   session.closed = await poll(async () => {
     const t = await readTask(client, HOME, p)
-    return t.ended && t.handoffs.length > session.before && t
+    const latest = t.handoffs.at(-1)
+    return t.ended && latest && latest.text !== compactNote && t
   }, 30_000)
   // A second end note may land after the first one: read again a little later.
   if (session.closed) await sleep(3000)
@@ -1345,7 +1368,8 @@ function clean(s) {
 /** A refusal because the claim is live: its code where the program sends
  *  one (src/task/claim.rs), else older programs' wording. */
 const refusedAsLive = (text) => {
-  const code = /\[code: (\w+)\]/.exec(text)?.[1]
+  // The last code wins, as in refusal_code(): a reply may quote another.
+  const code = [...text.matchAll(/\[code: (\w+)\]/g)].at(-1)?.[1]
   return code ? code === 'holder_live' : /claim\b.*\blive\b/i.test(text)
 }
 
@@ -1461,7 +1485,8 @@ const firstChecks = {
     )
     judge(
       s,
-      s.last.handoffs.length === s.before + 1,
+      s.last.handoffs.length <= s.before + 1 &&
+        s.last.handoffs.at(-1).text === note.text,
       'more than one new handoff note'
     )
   }
@@ -1538,6 +1563,7 @@ async function whyNoStart(home, bin) {
   const at = { home, cwd: WORK, log: 'status.log' }
   await run(bin, ['status'], at, 20_000).catch(() => {})
   await stopAll(bin)
+  need(!movedOn || home !== HOME, 'the run moved on')
   const log = 'daemon-foreground.log'
   const p = child(bin, ['daemon'], { home, cwd: WORK, log })
   await within(p.done, 30_000, '').catch(() => {})
@@ -1546,6 +1572,7 @@ async function whyNoStart(home, bin) {
 }
 
 async function start() {
+  need(newVersion.ok, `--version: ${newVersion.text}`)
   try {
     client = await Mcp.open(HOME, NEW)
     await client.call('neurostrata_list_namespaces', {})
@@ -1566,6 +1593,7 @@ async function restart() {
     if (p?.taskId && p.factId) before.push([p, await records(HOME, p)])
   await client.close()
   await daemon.shutdown()
+  need(!movedOn, 'the run moved on')
   client = await Mcp.open(HOME, NEW, MINUTE)
   await client.call('neurostrata_list_namespaces', {}, ownProject.ns)
   await daemon.adopt(HOME, NEW)
@@ -1599,11 +1627,18 @@ function migratePoolSetting(home) {
 }
 
 async function upgrade() {
+  need(oldVersion.ok, `the older release's --version: ${oldVersion.text}`)
   const home = makeHome('upgrade-home')
   let mcp = await Mcp.open(home, OLD)
   await daemon.adopt(home, OLD)
   diagnose = { home, bin: OLD }
   const p = await makeProject(mcp, 'upgrade')
+  p.note = marker('note')
+  await mcp.call('neurostrata_task_update', {
+    id: p.taskId,
+    namespace: p.ns,
+    note: `Smoke note ${p.note}`
+  })
   const was = await records(home, p)
   await mcp.close()
   await daemon.shutdown()
@@ -1638,7 +1673,10 @@ async function versionOf(bin) {
     cwd: WORK,
     log: 'version.log'
   })
-  return code === 0 ? tail.trim() : `--version exited ${code}`
+  const text = tail.trim()
+  return code === 0 && /\d+\.\d+/.test(text)
+    ? { ok: true, text }
+    : { ok: false, text: `exited ${code}: ${lastLines(tail)}` }
 }
 
 let stopping = false
@@ -1660,8 +1698,10 @@ process.on('exit', () => {
     }
 })
 
-console.log(`testing  ${await versionOf(NEW)}  sha256 ${options.binary.digest}`)
-console.log(`older    ${await versionOf(OLD)}  sha256 ${options.old.digest}`)
+const newVersion = await versionOf(NEW)
+const oldVersion = await versionOf(OLD)
+console.log(`testing  ${newVersion.text}  sha256 ${options.binary.digest}`)
+console.log(`older    ${oldVersion.text}  sha256 ${options.old.digest}`)
 if (agents.length)
   console.log(`agents   ${agents.map((a) => a.pkg).join('  ')}`)
 
@@ -1688,7 +1728,7 @@ for (const a of [claude, codex, opencode]) {
     ['session', ['start']]
   ])
 }
-await check('restart', ['start'], 3 * MINUTE, restart)
+await check('restart', ['start'], 6 * MINUTE, restart)
 await check('kept', ['restart'], MINUTE, kept)
 for (const a of [claude, codex, opencode])
   await agentChecks(
@@ -1720,6 +1760,12 @@ const count = (r) => [...results.values()].filter((x) => x === r).length
 console.log(
   `${count('PASS')} passed, ${count('FAIL')} failed, ${count('SKIP')} skipped in ${Math.round((Date.now() - began) / 1000)}s`
 )
-if (count('FAIL') > 0 || options.keep) console.log(`logs are in ${root}`)
+if (count('FAIL') > 0 && options.logsTo && !options.keep) {
+  // Only the logs leave the container, not the programs, stores and installs.
+  const kept = path.join(options.logsTo, path.basename(root))
+  fs.cpSync(logs, kept, { recursive: true })
+  fs.rmSync(root, { recursive: true, force: true })
+  console.log(`logs are in ${kept}`)
+} else if (count('FAIL') > 0 || options.keep) console.log(`logs are in ${root}`)
 else fs.rmSync(root, { recursive: true, force: true })
 process.exit(count('FAIL') > 0 ? 1 : 0)

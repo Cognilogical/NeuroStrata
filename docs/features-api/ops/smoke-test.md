@@ -21,7 +21,7 @@ checks only that part.
 | `<agent> claim`          | A task claimed through the agent is held by the agent's real session, and another session cannot take it.          |
 | `<agent> compact`        | Compacting the running session writes a handoff note on the task, with the right reason, and the claim stays live. |
 | `<agent> after-compact`  | The first request after the compaction carries the handoff note back to the agent.                                 |
-| `<agent> end`            | Ending the session writes another note and ends the claim.                                                         |
+| `<agent> end`            | Ending the session writes a new latest note, after or in place of the compaction note, and ends the claim.         |
 | `<agent> session`        | The agent program ran its whole first session and ended without an error.                                          |
 | `restart`                | `neurostrata-mcp shutdown` stops the daemon, and the next MCP program starts a new one.                            |
 | `kept`                   | Rules, facts and tasks read back the same after the restart.                                                       |
@@ -70,8 +70,9 @@ for d in smoke/new smoke/old; do
 done
 ```
 
-A program you built yourself works too: pass `target/release/neurostrata-mcp`
-as `--binary`.
+A program you built yourself on Linux works too: add
+`-v "$PWD/target/release:/build:ro"` to the command below and pass
+`--binary /build/neurostrata-mcp`.
 
 Then run the script in a container. The named volume keeps the 547 MB search
 model between runs. Do not let two runs share one volume at the same time.
@@ -81,28 +82,29 @@ model between runs. Do not let two runs share one volume at the same time.
 mkdir -p smoke/logs
 podman run --rm --init --memory 3g --cpus 2 \
   -v "$PWD/scripts:/scripts:ro" -v "$PWD/smoke:/smoke:ro" \
-  -v "$PWD/smoke/logs:/logs" -e TMPDIR=/logs \
+  -v "$PWD/smoke/logs:/logs" \
   -v neurostrata-smoke-models:/models \
   neurostrata-smoke node /scripts/smoke-test.mjs \
   --binary /smoke/new/dist/linux/neurostrata-mcp \
   --old-binary /smoke/old/dist/linux/neurostrata-mcp \
-  --model-cache /models
+  --model-cache /models --logs /logs
 ```
 
 The first run with a new volume downloads the model, so it is also the only
 run that covers a slow first start.
 
-| Flag                 | Meaning                                                                                                                                                                                                            |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--binary PATH`      | The program to test. Required.                                                                                                                                                                                     |
-| `--old-binary PATH`  | An older release, which writes the store for `upgrade`. Required, and must not be the same file.                                                                                                                   |
-| `--model-cache DIR`  | A folder only this test uses, for the search model. Without it, the model is downloaded each run.                                                                                                                  |
-| `--skip NAME[,NAME]` | Leaves out `claude`, `codex`, `opencode`, `handoff` (claims, compaction, notes, next sessions, and Codex's file memory, which needs a claim; the first session then only reads and touches the file) or `upgrade`. |
-| `--keep`             | Keeps the temporary folder after a pass. After a failure it is always kept.                                                                                                                                        |
+| Flag                 | Meaning                                                                                                                                                                                                                                                           |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--binary PATH`      | The program to test. Required.                                                                                                                                                                                                                                    |
+| `--old-binary PATH`  | An older release, which writes the store for `upgrade`. Required, and must not be the same file.                                                                                                                                                                  |
+| `--model-cache DIR`  | A folder only this test uses, for the search model. Without it, the model is downloaded each run.                                                                                                                                                                 |
+| `--skip NAME[,NAME]` | Leaves out `claude`, `codex`, `opencode`, `handoff` (claims, compaction, notes, `next`, and Codex's file memory, which needs a claim; the first session then only reads and touches the file, and the next session still runs for `corrected-rule`) or `upgrade`. |
+| `--keep`             | Keeps the whole temporary folder, after a pass too.                                                                                                                                                                                                               |
+| `--logs DIR`         | After a failure, copies only the logs to a new folder in `DIR` and removes the rest. Without it, the whole temporary folder is kept.                                                                                                                              |
 
 Exit codes: 0 when nothing failed, 1 when a check failed, 2 when the script
 refused to run. After a failure the last line names the folder with the logs,
-which `TMPDIR=/logs` keeps in `smoke/logs` after the container is gone:
+which `--logs /logs` keeps in `smoke/logs` after the container is gone:
 each program's output, the daemon's status, and every request the scripted
 model received.
 
@@ -131,9 +133,10 @@ newer programs refuse that megabyte key by design. Before `upgrade` starts the
 program under test, the script moves the value to `store.buffer_pool_bytes`,
 as a user upgrading from v1.19.1 must.
 
-v1.19.1 itself writes no handoff notes, so `claim`, `compact`,
-`after-compact`, `end` and `next` fail when it is the program under test. `--skip handoff` leaves them
-out.
+When v1.19.1 is the program under test, `claim` fails because v1.19.1 records
+the session id the model passes, not the agent's real one. It writes no
+handoff notes either, so `compact`, `after-compact`, `end` and `next` fail.
+`--skip handoff` leaves all of them out.
 
 ## Limits
 
