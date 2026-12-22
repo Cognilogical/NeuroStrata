@@ -53,7 +53,7 @@
   "inventory": {
     "schema_version": 1,
     "item_count": 1738,
-    "inventory_sha256": "23d01faef6e930f7477fe58712c8ecbf25fc3f690a7d11856b42755e5caa4493",
+    "inventory_sha256": "43c90ba0bf5810f0ce18b91defb07aa6b17bd307efd012b0accce80f5d5878b4",
     "files": ["src/store/ladybug.rs"]
   },
   "guards": [

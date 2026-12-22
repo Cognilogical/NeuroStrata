@@ -794,6 +794,36 @@ def _is_builtin_derive_path(path_tokens: list[Token]) -> bool:
     return False
 
 
+def _is_valid_cfg_predicate(tokens: list[Token]) -> bool:
+    if not tokens:
+        return False
+    if len(tokens) == 1:
+        return tokens[0].kind == "ident"
+    if len(tokens) == 3 and tokens[0].kind == "ident" and tokens[1].text == "=":
+        return tokens[2].kind in ("string", "char", "number") or (
+            tokens[2].kind == "ident" and tokens[2].text in ("true", "false")
+        )
+    if (
+        len(tokens) >= 3
+        and tokens[0].kind == "ident"
+        and tokens[0].text in ("all", "any", "not")
+        and tokens[1].text == "("
+    ):
+        try:
+            if match_delim(tokens, 1) != len(tokens):
+                return False
+        except VerifierError:
+            return False
+        split = _split_meta_commas(tokens[2:-1])
+        if split is None:
+            return False
+        parts, _ = split
+        if tokens[0].text == "not":
+            return len(parts) == 1 and _is_valid_cfg_predicate(parts[0])
+        return all(_is_valid_cfg_predicate(part) for part in parts)
+    return False
+
+
 def _meta_is_macro_boundary(meta_tokens: list[Token]) -> bool:
     parsed = _parse_attr_path(meta_tokens)
     if parsed is None:
@@ -809,6 +839,15 @@ def _meta_is_macro_boundary(meta_tokens: list[Token]) -> bool:
         except VerifierError:
             return True
         return _meta_is_macro_boundary(rest[1:-1])
+    if not leading_colons and segments == ["cfg"]:
+        if len(rest) < 2 or rest[0].text != "(":
+            return True
+        try:
+            if match_delim(rest, 0) != len(rest):
+                return True
+        except VerifierError:
+            return True
+        return not _is_valid_cfg_predicate(rest[1:-1])
     if not leading_colons and segments == ["cfg_attr"]:
         if len(rest) < 2 or rest[0].text != "(":
             return True
@@ -821,7 +860,7 @@ def _meta_is_macro_boundary(meta_tokens: list[Token]) -> bool:
         if split is None:
             return True
         parts, saw_comma = split
-        if not parts or not parts[0]:
+        if not parts or not parts[0] or not _is_valid_cfg_predicate(parts[0]):
             return True
         if len(parts) == 1:
             return not saw_comma
@@ -829,11 +868,18 @@ def _meta_is_macro_boundary(meta_tokens: list[Token]) -> bool:
             if not part or _meta_is_macro_boundary(part):
                 return True
         return False
-    if (not leading_colons and segments == ["derive"]) or tuple(segments) in {
-        ("core", "prelude", "v1", "derive"),
-        ("std", "prelude", "v1", "derive"),
-        ("core", "macros", "builtin", "derive"),
-    }:
+    if (
+        (not leading_colons and segments == ["derive"])
+        or (len(segments) == 2 and segments[0] in ("core", "std") and segments[1] == "derive")
+        or (
+            len(segments) == 4
+            and segments[0] in ("core", "std")
+            and segments[1] == "prelude"
+            and segments[2] in _BUILTIN_PRELUDE_MODS
+            and segments[3] == "derive"
+        )
+        or tuple(segments) == ("core", "macros", "builtin", "derive")
+    ):
         if len(rest) < 2 or rest[0].text != "(":
             return True
         try:
@@ -853,7 +899,13 @@ def _meta_is_macro_boundary(meta_tokens: list[Token]) -> bool:
         if not rest:
             return False
         if rest[0].text == "=":
-            return len(rest) < 2
+            if len(rest) != 2:
+                return True
+            val = rest[1]
+            return not (
+                val.kind in ("string", "char", "number")
+                or (val.kind == "ident" and val.text in ("true", "false"))
+            )
         if rest[0].text in ("(", "[", "{"):
             try:
                 return match_delim(rest, 0) != len(rest)
@@ -965,11 +1017,10 @@ def _parse_items(
                 "line": item_tokens[0].line,
                 "hash": digest,
                 "tokens": len(item_tokens),
+                "macro_boundary": is_boundary,
                 "_base_key": key,
                 "_disc": _macro_call_discriminator(item_tokens),
             }
-            if is_boundary:
-                entry["macro_boundary"] = True
             items.append(entry)
             return
         if key in seen:
@@ -986,9 +1037,8 @@ def _parse_items(
             "line": item_tokens[0].line,
             "hash": digest,
             "tokens": len(item_tokens),
+            "macro_boundary": is_boundary,
         }
-        if is_boundary:
-            entry["macro_boundary"] = True
         items.append(entry)
 
     def record_inner(kind: str, inner_tokens: list[Token]) -> None:
@@ -2056,6 +2106,17 @@ def _verify_macro_sensitive_order(
     current_by_module: dict[str, list[dict]] = {}
     for item in current_items:
         current_by_module.setdefault(_item_enclosing_module(item), []).append(item)
+    current_by_key = {item["key"]: item for item in current_items}
+    legacy_base_macro_keys = {
+        item["key"]
+        for item in base_items
+        if "macro_boundary" not in item
+        and _is_macro_producer(
+            current_by_key.get(renames.get(item["key"], item["key"]), {"kind": ""})
+        )
+    }
+    base_controlled = _macro_controlled_modules(base_items, legacy_base_macro_keys)
+    current_controlled = _macro_controlled_modules(current_items)
     for module in sorted(set(base_by_module) & set(current_by_module)):
         base_group = sorted(
             base_by_module[module], key=lambda item: (item["file"], item["line"])
@@ -2181,13 +2242,18 @@ def _verify_macro_sensitive_order(
             target_key = renames.get(key, key)
             if target_key in current_pos:
                 common_base.append((idx, item, current_pos[target_key]))
-        sensitive = [
-            (idx, item, current_idx)
-            for idx, item, current_idx in common_base
-            if item["kind"] in macro_sensitive_kinds
-            or _is_macro_producer(item)
-            or _is_macro_producer(current_group[current_idx])
-        ]
+        if _is_in_controlled_module(module, base_controlled) or _is_in_controlled_module(
+            module, current_controlled
+        ):
+            sensitive = list(common_base)
+        else:
+            sensitive = [
+                (idx, item, current_idx)
+                for idx, item, current_idx in common_base
+                if item["kind"] in macro_sensitive_kinds
+                or _is_macro_producer(item)
+                or _is_macro_producer(current_group[current_idx])
+            ]
         if not sensitive:
             continue
         reported: set[tuple[str, str]] = set()
@@ -2221,6 +2287,31 @@ def _is_macro_producer(item: dict) -> bool:
     return item["kind"] in ("macro_rules", "macro_call") or bool(
         item.get("macro_boundary")
     )
+
+
+def _macro_controlled_modules(
+    items: list[dict],
+    extra_macro_keys: set[str] | None = None,
+) -> set[str]:
+    extra = extra_macro_keys or set()
+    controlled: set[str] = set()
+    for item in items:
+        if not (_is_macro_producer(item) or item["key"] in extra):
+            continue
+        parent = _item_enclosing_module(item)
+        if item["kind"] == "mod":
+            leaf = _leaf_name(item["key"])
+            controlled.add(f"{parent}::{leaf}" if parent else leaf)
+        elif item["kind"] == "inner_attr":
+            controlled.add(parent)
+    return controlled
+
+
+def _is_in_controlled_module(module: str, controlled: set[str]) -> bool:
+    for prefix in controlled:
+        if not prefix or module == prefix or module.startswith(f"{prefix}::"):
+            return True
+    return False
 
 
 def _macro_bearing_modules(
@@ -2286,6 +2377,8 @@ def _inherited_macro_scope(
         for entry in entries[:mod_idx]:
             if is_macro_boundary(entry, cur_mod):
                 scope.append(entry["key"])
+        if _is_macro_producer(entries[mod_idx]) or entries[mod_idx]["key"] in extra:
+            scope.append(entries[mod_idx]["key"])
         cur_mod = f"{cur_mod}::{seg}" if cur_mod else seg
 
     entries = by_module.get(target_module, [])
@@ -2399,6 +2492,10 @@ def verify_tree(
             elif current_item is None:
                 failures.append(
                     f"unmatched approved-delta change: {key} (not found in current tree)"
+                )
+            elif "macro_boundary" not in base_item:
+                failures.append(
+                    f"invalid approved-delta change: legacy manifest item {key} requires explicit macro_boundary"
                 )
             elif base_item["hash"] != expected_base:
                 failures.append(

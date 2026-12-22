@@ -430,8 +430,18 @@ tokio::task_local! { static T: i32; }
         for item in doc["items"]:
             self.assertEqual(
                 set(item),
-                {"kind", "key", "module", "file", "line", "hash", "tokens"},
+                {
+                    "kind",
+                    "key",
+                    "module",
+                    "file",
+                    "line",
+                    "hash",
+                    "tokens",
+                    "macro_boundary",
+                },
             )
+            self.assertIsInstance(item["macro_boundary"], bool)
             self.assertEqual(len(item["hash"]), 64)
             self.assertGreater(item["tokens"], 0)
             self.assertIsInstance(item["line"], int)
@@ -3598,6 +3608,267 @@ pub(crate) type Alias<T> = Vec<T>;
                 result = verify(bad_manifest, repro_root)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("invalid macro_boundary", result.stderr.lower())
+
+        # 6. Round 2 (Mistral P1 #1): mod-attached proc-macro controls child order & scope.
+        mod_inline_root = self.root / "proc-attr-mod-inline"
+        write(
+            mod_inline_root,
+            "src/store/ladybug.rs",
+            "#[emit::selected(1)]\n"
+            "mod a {\n"
+            "    fn first() {}\n"
+            "    fn answer() -> i32 { selected!() }\n"
+            "    fn second() {}\n"
+            "}\n",
+        )
+        mod_inline_base = self.root / "proc-attr-mod-inline.json"
+        self.assertEqual(inventory(mod_inline_root, mod_inline_base).returncode, 0)
+        write(
+            mod_inline_root,
+            "src/store/ladybug.rs",
+            "#[emit::selected(1)]\n"
+            "mod a {\n"
+            "    fn second() {}\n"
+            "    fn answer() -> i32 { selected!() }\n"
+            "    fn first() {}\n"
+            "}\n",
+        )
+        result = verify(mod_inline_base, mod_inline_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+
+        mod_ext_root = self.root / "proc-attr-mod-ext"
+        write(mod_ext_root, "src/store/ladybug.rs", "#[emit::selected(1)] mod a;\n")
+        write(
+            mod_ext_root,
+            "src/store/ladybug/a.rs",
+            "fn first() {}\nfn answer() -> i32 { selected!() }\nfn second() {}\n",
+        )
+        mod_ext_base = self.root / "proc-attr-mod-ext.json"
+        self.assertEqual(inventory(mod_ext_root, mod_ext_base).returncode, 0)
+        write(
+            mod_ext_root,
+            "src/store/ladybug/a.rs",
+            "fn second() {}\nfn answer() -> i32 { selected!() }\nfn first() {}\n",
+        )
+        result = verify(mod_ext_base, mod_ext_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+
+        mod_ext_legacy_doc = json.loads(mod_ext_base.read_text(encoding="utf-8"))
+        for entry in mod_ext_legacy_doc["items"]:
+            entry.pop("macro_boundary", None)
+        mod_ext_legacy = self.root / "proc-attr-mod-ext-legacy.json"
+        mod_ext_legacy.write_text(json.dumps(mod_ext_legacy_doc), encoding="utf-8")
+        result = verify(mod_ext_legacy, mod_ext_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+
+        mod_inner_root = self.root / "proc-attr-mod-inner"
+        write(mod_inner_root, "src/store/ladybug.rs", "mod a;\n")
+        write(
+            mod_inner_root,
+            "src/store/ladybug/a.rs",
+            "#![emit::selected(1)]\n"
+            "fn first() {}\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "fn second() {}\n",
+        )
+        mod_inner_base = self.root / "proc-attr-mod-inner.json"
+        self.assertEqual(inventory(mod_inner_root, mod_inner_base).returncode, 0)
+        write(
+            mod_inner_root,
+            "src/store/ladybug/a.rs",
+            "#![emit::selected(1)]\n"
+            "fn second() {}\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "fn first() {}\n",
+        )
+        result = verify(mod_inner_base, mod_inner_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
+
+        # Moving answer out of #[emit::selected(1)] mod a into root is rejected.
+        mod_escape_root = self.root / "proc-attr-mod-escape"
+        write(mod_escape_root, "src/store/ladybug.rs", "#[emit::selected(1)] mod a;\n")
+        write(
+            mod_escape_root,
+            "src/store/ladybug/a.rs",
+            "fn answer() -> i32 { selected!() }\n",
+        )
+        mod_escape_base = self.root / "proc-attr-mod-escape.json"
+        self.assertEqual(inventory(mod_escape_root, mod_escape_base).returncode, 0)
+        write(
+            mod_escape_root,
+            "src/store/ladybug.rs",
+            "#[emit::selected(1)] mod a;\nfn answer() -> i32 { selected!() }\n",
+        )
+        write(mod_escape_root, "src/store/ladybug/a.rs", "")
+        esc_map = self.root / "proc-attr-mod-escape-map.json"
+        esc_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "fn:store::ladybug::a::answer": "fn:store::ladybug::answer"
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(mod_escape_base, mod_escape_root, "--move-map", str(esc_map))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("changed:", combined)
+        self.assertIn("fn:store::ladybug::a::answer", combined)
+        self.assertIn("fn:store::ladybug::answer", combined)
+
+        # 7. Round 2 (Mistral P1 #2): legacy manifest + approved-delta removing proc-attr fails closed.
+        rm_root = self.root / "proc-attr-legacy-remove"
+        write(
+            rm_root,
+            "src/store/ladybug.rs",
+            "#[emit::selected(1)]\nfn first() {}\nfn answer() -> i32 { selected!() }\n",
+        )
+        rm_base = self.root / "proc-attr-legacy-remove-base.json"
+        self.assertEqual(inventory(rm_root, rm_base).returncode, 0)
+        write(
+            rm_root,
+            "src/store/ladybug.rs",
+            "#[allow(dead_code)]\nfn first() {}\nfn answer() -> i32 { selected!() }\n",
+        )
+        rm_cur = self.root / "proc-attr-legacy-remove-cur.json"
+        self.assertEqual(inventory(rm_root, rm_cur).returncode, 0)
+        rm_delta = self.root / "proc-attr-legacy-remove-delta.json"
+        write_delta(
+            rm_delta,
+            {
+                "schema_version": 1,
+                "additions": [],
+                "changes": [
+                    {
+                        "key": "fn:store::ladybug::first",
+                        "base_hash": item_hashes(rm_base)["fn:store::ladybug::first"],
+                        "head_hash": item_hashes(rm_cur)["fn:store::ladybug::first"],
+                    }
+                ],
+            },
+        )
+        result = verify(rm_base, rm_root, "--approved-delta", str(rm_delta))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+        rm_legacy_doc = json.loads(rm_base.read_text(encoding="utf-8"))
+        for entry in rm_legacy_doc["items"]:
+            entry.pop("macro_boundary", None)
+        rm_legacy_base = self.root / "proc-attr-legacy-remove-legacy.json"
+        rm_legacy_base.write_text(json.dumps(rm_legacy_doc), encoding="utf-8")
+        result = verify(rm_legacy_base, rm_root, "--approved-delta", str(rm_delta))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertIn("legacy manifest item", combined)
+        self.assertIn("requires explicit macro_boundary", combined)
+
+        # 8. Round 2 (Mistral P2 #3): malformed name-value trailing tokens & invalid cfg/cfg_attr predicates fail closed.
+        for label, bad_attr in [
+            ("nv-trailing-junk", '#[allow = "x" junk]'),
+            ("cfg-attr-bad-pred", "#[cfg_attr(emit::selected(1), allow(dead_code))]"),
+            ("cfg-bad-pred", "#[cfg(emit::selected(1))]"),
+        ]:
+            with self.subTest(malformed_attr=label):
+                mroot = self.root / f"proc-attr-{label}"
+                write(
+                    mroot,
+                    "src/store/ladybug.rs",
+                    f"{bad_attr}\nfn first() {{}}\nfn answer() -> i32 {{ selected!() }}\nfn second() {{}}\n",
+                )
+                mbase = self.root / f"proc-attr-{label}.json"
+                self.assertEqual(inventory(mroot, mbase).returncode, 0, label)
+                write(
+                    mroot,
+                    "src/store/ladybug.rs",
+                    f"fn second() {{}}\nfn answer() -> i32 {{ selected!() }}\n{bad_attr}\nfn first() {{}}\n",
+                )
+                result = verify(mbase, mroot)
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn(
+                    "macro-sensitive declaration order",
+                    result.stdout + result.stderr,
+                    label,
+                )
+
+        valid_cfg_root = self.root / "proc-attr-valid-cfg"
+        write(
+            valid_cfg_root,
+            "src/store/ladybug.rs",
+            '#[doc = "hi"]\nfn first() {}\n'
+            '#[cfg(any(test, feature = "x"))]\nfn second() {}\n'
+            "#[cfg_attr(not(test), allow(dead_code))]\nfn third() {}\n"
+            "#[cfg_attr(all(),)]\nfn fourth() {}\n"
+            "fn answer() {}\n",
+        )
+        valid_cfg_base = self.root / "proc-attr-valid-cfg.json"
+        self.assertEqual(inventory(valid_cfg_root, valid_cfg_base).returncode, 0)
+        write(
+            valid_cfg_root,
+            "src/store/ladybug.rs",
+            "fn answer() {}\n"
+            "#[cfg_attr(all(),)]\nfn fourth() {}\n"
+            "#[cfg_attr(not(test), allow(dead_code))]\nfn third() {}\n"
+            '#[cfg(any(test, feature = "x"))]\nfn second() {}\n'
+            '#[doc = "hi"]\nfn first() {}\n',
+        )
+        result = verify(valid_cfg_base, valid_cfg_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # 9. Round 2 (Mistral P2 #4): core::derive and std::derive built-in derives pass; custom fails.
+        derive_ok_root = self.root / "proc-attr-std-core-derive"
+        write(
+            derive_ok_root,
+            "src/store/ladybug.rs",
+            "#[core::derive(Debug)]\nstruct A;\n"
+            "#[::core::derive(Clone)]\nstruct B;\n"
+            "#[std::derive(Debug)]\nstruct C;\n"
+            "#[::std::derive(PartialEq)]\nstruct D;\n"
+            "#[core::prelude::rust_2021::derive(Debug)]\nstruct E;\n"
+            "fn answer() {}\n",
+        )
+        derive_ok_base = self.root / "proc-attr-std-core-derive.json"
+        self.assertEqual(inventory(derive_ok_root, derive_ok_base).returncode, 0)
+        write(
+            derive_ok_root,
+            "src/store/ladybug.rs",
+            "fn answer() {}\n"
+            "#[core::prelude::rust_2021::derive(Debug)]\nstruct E;\n"
+            "#[::std::derive(PartialEq)]\nstruct D;\n"
+            "#[std::derive(Debug)]\nstruct C;\n"
+            "#[::core::derive(Clone)]\nstruct B;\n"
+            "#[core::derive(Debug)]\nstruct A;\n",
+        )
+        result = verify(derive_ok_base, derive_ok_root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        derive_custom_root = self.root / "proc-attr-core-derive-custom"
+        write(
+            derive_custom_root,
+            "src/store/ladybug.rs",
+            "#[core::derive(EmitSelected)]\nstruct A;\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "struct B;\n",
+        )
+        derive_custom_base = self.root / "proc-attr-core-derive-custom.json"
+        self.assertEqual(inventory(derive_custom_root, derive_custom_base).returncode, 0)
+        write(
+            derive_custom_root,
+            "src/store/ladybug.rs",
+            "struct B;\n"
+            "fn answer() -> i32 { selected!() }\n"
+            "#[core::derive(EmitSelected)]\nstruct A;\n",
+        )
+        result = verify(derive_custom_base, derive_custom_root)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro-sensitive declaration order", result.stdout + result.stderr)
 
     def test_enclosing_module_order_controls_pass(self) -> None:
         a_source = "macro_rules! pick { () => { 1 }; }\n"
