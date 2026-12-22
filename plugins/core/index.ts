@@ -2961,30 +2961,30 @@ function enqueuePendingSessionEvent(
   }
   if (transcriptPath) entry.transcript_path = transcriptPath
   if (auth) entry.auth = auth
+  // A report already too old to send is not kept: saving the file without
+  // it is not a success.
+  let kept = false
   const saved = mutateSessionFileLocked(
     projectRoot,
     sessionStatePath(projectRoot),
     (current) => {
       const state = current ?? {}
-      return {
-        ...state,
-        pending_events: livePendingEvents(
-          [
-            ...(Array.isArray(state.pending_events)
-              ? state.pending_events
-              : []),
-            entry
-          ],
-          now,
-          cap,
-          undefined,
-          owned,
-          entry.id
-        )
-      }
+      const pending = livePendingEvents(
+        [
+          ...(Array.isArray(state.pending_events) ? state.pending_events : []),
+          entry
+        ],
+        now,
+        cap,
+        undefined,
+        owned,
+        entry.id
+      )
+      kept = pending.some((e) => e === entry)
+      return { ...state, pending_events: pending }
     }
   )
-  return saved ? entry : null
+  return saved && kept ? entry : null
 }
 
 /**

@@ -19740,10 +19740,14 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
           (Date.now() - SESSION_EVENT_PENDING_TTL_MS - 20 * 1000) / 1000
         )
       )
-      queuePendingSessionEvent(root, {
-        ...report('end', 'ses-a'),
-        occurred_at: old
-      })
+      assert.equal(
+        queuePendingSessionEvent(root, {
+          ...report('end', 'ses-a'),
+          occurred_at: old
+        }),
+        false,
+        'a report too old to send is not reported as kept'
+      )
       const client = new LifecycleClient({
         endpoint: d.endpoint,
         token: null,
@@ -19815,10 +19819,14 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       const old = new Date(
         Date.now() - SESSION_EVENT_PENDING_TTL_MS - 20 * 1000
       ).toISOString()
-      queuePendingSessionEvent(root, {
-        ...report('end', 'ses-a'),
-        occurred_at: old
-      })
+      assert.equal(
+        queuePendingSessionEvent(root, {
+          ...report('end', 'ses-a'),
+          occurred_at: old
+        }),
+        false,
+        'a report too old to send is not reported as kept'
+      )
       const client = new LifecycleClient({
         endpoint: d.endpoint,
         token: null,
