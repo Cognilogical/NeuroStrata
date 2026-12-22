@@ -1,0 +1,16 @@
+--- a/src/task/session_events.rs
++++ b/src/task/session_events.rs
+@@ -1386,12 +1386,7 @@
+     };
+     let at = utc(w.now);
+     let root_str = w.root.to_string_lossy();
+-    let target = if end {
+-        recovered_target(&rows, session, handoff, &root_str, &at)
+-            .or_else(|| worked_on(&rows, session, &at))
+-    } else {
+-        worked_on(&rows, session, &at)
+-    };
++    let target: Option<String> = None; // mutation: drop active-task selection
+     let saw_event = handoff
+         .event_id
+         .is_some_and(|event_id| session_saw_event(&rows, session, event_id));

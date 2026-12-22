@@ -72,6 +72,12 @@ pub struct PastClaim {
     pub ended: Ended,
 }
 
+/// How many repeat claims before the last one a claim keeps.
+const EARLIER_CLAIMS_MAX: usize = 16;
+
+/// How many end-report event ids a claim keeps for untimed replay checks.
+const END_EVENT_IDS_MAX: usize = 16;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claim {
     pub holder: Holder,
@@ -81,10 +87,28 @@ pub struct Claim {
     pub branch: Option<String>,
     #[serde(default)]
     pub claimed_at: Option<String>,
+    /// When the holder last claimed the task again: `claimed_at` keeps the
+    /// first time, and this says which of its tasks it turned to last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_claimed_at: Option<String>,
+    /// The repeat claims before `last_claimed_at`, oldest first, at most
+    /// [`EARLIER_CLAIMS_MAX`]: a report sent late needs the latest claim from
+    /// before its event, not the latest of all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_claims: Vec<String>,
     #[serde(default)]
     pub seen_at: Option<String>,
     #[serde(default)]
     pub ended: Option<Ended>,
+    /// When the holder's next call brought the claim back after its session
+    /// ended: an end from before that must not end the claim again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revived_at: Option<String>,
+    /// The bounded, control-stripped event ids of end reports applied to
+    /// this claim, oldest first, at most [`END_EVENT_IDS_MAX`]: an untimed
+    /// replay of one after a revival must not end the claim again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub end_event_ids: Vec<String>,
     #[serde(default)]
     pub history: Vec<PastClaim>,
     /// Read from the old fields; never serialized.
@@ -221,8 +245,12 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
         worktree: view.worktree.map(str::to_string),
         branch: view.branch.map(str::to_string),
         claimed_at: None,
+        last_claimed_at: None,
+        earlier_claims: vec![],
         seen_at: None,
         ended: None,
+        revived_at: None,
+        end_event_ids: vec![],
         history,
         legacy: true,
         corrupt_downgraded,
@@ -1031,14 +1059,70 @@ pub fn replace_holder(claim: &mut Claim, new: Holder, at: &str, reason: EndReaso
 fn install(claim: &mut Claim, holder: Holder, at: &str) {
     claim.holder = holder;
     claim.claimed_at = Some(at.into());
+    claim.last_claimed_at = None;
+    claim.earlier_claims.clear();
     claim.seen_at = Some(at.into());
     claim.ended = None;
+    claim.revived_at = None;
+    claim.end_event_ids.clear();
 }
 
-/// Clears `ended` and renews `seen_at`, keeping `claimed_at`.
+/// Clears `ended` and renews `seen_at`, keeping `claimed_at`. Also renews a
+/// live claim, which has no `ended`: its recorded `revived_at` stays.
 pub fn revive(claim: &mut Claim, at: &str) {
-    claim.ended = None;
+    if claim.ended.take().is_some() {
+        claim.revived_at = Some(at.into());
+    }
     claim.seen_at = Some(at.into());
+}
+
+/// Records that the holder claimed the task again at `at`.
+pub fn claim_again(claim: &mut Claim, at: &str) {
+    if let Some(earlier) = claim.last_claimed_at.replace(at.into()) {
+        if earlier != at {
+            claim.earlier_claims.push(earlier);
+        }
+    }
+    let extra = claim
+        .earlier_claims
+        .len()
+        .saturating_sub(EARLIER_CLAIMS_MAX);
+    claim.earlier_claims.drain(..extra);
+}
+
+/// Records that an end report carrying `event_id` was applied to this
+/// claim; returns whether the claim changed. The caller passes an id already
+/// bounded and control-stripped like the handoff marker.
+pub fn note_end_event(claim: &mut Claim, event_id: &str) -> bool {
+    if event_id.is_empty() || claim.end_event_ids.iter().any(|e| e == event_id) {
+        return false;
+    }
+    claim.end_event_ids.push(event_id.to_string());
+    let extra = claim.end_event_ids.len().saturating_sub(END_EVENT_IDS_MAX);
+    claim.end_event_ids.drain(..extra);
+    true
+}
+
+/// Whether an end report carrying `event_id` was already applied to this
+/// claim: an untimed replay after a revival must not end it again.
+pub fn saw_end_event(claim: &Claim, event_id: &str) -> bool {
+    claim.end_event_ids.iter().any(|e| e == event_id)
+}
+
+/// Whether a timed session-end report repeats an end from before the claim
+/// was last taken or revived: `event_at` is when the session ended on the
+/// client, and an end from before the claim cycle belongs to a previous one.
+pub fn is_replayed_end(claim: &Claim, event_at: Option<i64>) -> bool {
+    let Some(t) = event_at else {
+        return false;
+    };
+    let epoch = |at: &Option<String>| {
+        at.as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at.trim()).ok())
+            .map(|at| at.timestamp())
+    };
+    epoch(&claim.revived_at).is_some_and(|revived| t <= revived)
+        || epoch(&claim.claimed_at).is_some_and(|claimed| t < claimed)
 }
 
 /// The claim state with liveness withdrawn: a terminal or unreadable-status
@@ -1204,8 +1288,12 @@ mod tests {
             worktree: Some("/w".into()),
             branch: Some("b".into()),
             claimed_at: Some(ts(seen_ago)),
+            last_claimed_at: None,
+            earlier_claims: vec![],
             seen_at: Some(ts(seen_ago)),
             ended: None,
+            revived_at: None,
+            end_event_ids: vec![],
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
@@ -1591,6 +1679,48 @@ mod tests {
         assert!(c.ended.is_none());
         assert_eq!(c.seen_at, Some(ts(0)));
         assert_eq!(c.claimed_at, claimed);
+        assert_eq!(c.revived_at, Some(ts(0)), "a revival is recorded");
+    }
+
+    #[test]
+    fn renewing_a_live_claim_does_not_record_a_revival() {
+        let mut c = claim(10);
+        c.revived_at = Some(ts(20));
+        revive(&mut c, &ts(0));
+        assert_eq!(c.seen_at, Some(ts(0)));
+        assert_eq!(c.revived_at, Some(ts(20)), "a live renewal keeps it");
+        let mut fresh = claim(10);
+        revive(&mut fresh, &ts(0));
+        assert!(fresh.revived_at.is_none());
+    }
+
+    #[test]
+    fn an_end_before_the_revival_is_a_replay() {
+        let mut c = claim(100);
+        let _ = end_claim(&mut c, EndReason::SessionEnded, &ts(90), None, None);
+        revive(&mut c, &ts(50));
+        assert!(is_replayed_end(&c, Some(NOW - 90)), "the old end");
+        assert!(is_replayed_end(&c, Some(NOW - 50)), "at the revival");
+        assert!(!is_replayed_end(&c, Some(NOW - 40)), "a later end");
+        assert!(!is_replayed_end(&c, None), "untimed is not judged here");
+    }
+
+    #[test]
+    fn repeat_claims_are_kept_up_to_the_cap_and_go_with_the_holder() {
+        let mut c = claim(100);
+        claim_again(&mut c, &ts(90));
+        claim_again(&mut c, &ts(90));
+        assert!(c.earlier_claims.is_empty(), "one claim, not two");
+        for ago in (0..=EARLIER_CLAIMS_MAX as i64 + 1).rev() {
+            claim_again(&mut c, &ts(ago));
+        }
+        assert_eq!(c.last_claimed_at, Some(ts(0)));
+        assert_eq!(c.earlier_claims.len(), EARLIER_CLAIMS_MAX);
+        assert_eq!(c.earlier_claims.last(), Some(&ts(1)), "the latest stay");
+        replace_holder(&mut c, holder("B"), &ts(0), EndReason::TakenOver);
+        assert!(
+            c.last_claimed_at.is_none() && c.earlier_claims.is_empty() && c.revived_at.is_none()
+        );
     }
 
     #[test]
@@ -2476,12 +2606,30 @@ mod tests {
             1,
             "a resolver Caller with no agent: the row is attributed by session alone",
         ),
+        (
+            "src/task/mod.rs",
+            "c.holder.agent_id",
+            1,
+            "repeat-claim tracking compares the existing holder's agent with the caller's",
+        ),
+        (
+            "src/task/mod.rs",
+            "held.holder.agent_id",
+            1,
+            "repeat-claim tracking ignores a subagent's call on the session's claim",
+        ),
+        (
+            "src/task/mod.rs",
+            "holder.agent_id",
+            2,
+            "repeat-claim tracking compares the caller's agent on the idempotent and open-task claim paths",
+        ),
         // Handover carries the fragment to the new session's holder.
         (
             "src/task/session_events.rs",
             "c.holder.agent_id",
-            2,
-            "handover sorts the session's own claim first and copies the agent to the new holder",
+            3,
+            "handover sorts the session's own claim first, copies the agent to the new holder, and worked_on prefers the session's own claim",
         ),
         (
             "src/task/session_events.rs",
