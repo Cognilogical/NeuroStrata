@@ -7233,6 +7233,15 @@ export const __giveBackTest = {
     },
     recoveryWindowMs: FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS
 };
+/** Removes from `map[key]` only the entries a call carried: another touch
+ *  may have queued more while that call was in flight. */
+function dropSent(map, key, sent) {
+    const rest = (map.get(key) ?? []).filter((r) => !sent.includes(r));
+    if (rest.length > 0)
+        map.set(key, rest);
+    else
+        map.delete(key);
+}
 /** Gives `requests` back; on failure they are kept for the next call. */
 async function giveBackRequests(namespace, session, requests) {
     if (!mcpClient || requests.length === 0 || !session.session_id)
@@ -7660,12 +7669,17 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             ...(settled.length > 0 ? { settled } : {})
         })));
         if (retry.length > 0) {
-            failedGiveBacks.delete(retryKey);
+            // A wildcard covers the whole queue; otherwise keep what another touch
+            // queued meanwhile.
+            if (retry.includes(FORGET_ALL_MARKER))
+                failedGiveBacks.delete(retryKey);
+            else
+                dropSent(failedGiveBacks, retryKey, retry);
             if (retry.includes(FORGET_ALL_MARKER))
                 forgetGiveBackEvicted(retryKey);
         }
         if (settled.length > 0)
-            settledPending.delete(retryKey);
+            dropSent(settledPending, retryKey, settled);
         // Adopt the daemon's epoch: the next touch compares against it, not
         // against this process's memory of an older one (F0373).
         if (sessionId && mcpClient)

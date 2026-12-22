@@ -2761,6 +2761,40 @@ describe('file touch through context_plan', () => {
           calls.some((args) => (args.settled ?? []).includes(touch.request_id)),
           `${harness}: and confirmed once the reply was written`
         )
+        // A reply that cannot be written is never confirmed: this also fails
+        // if the runner lets handleHookEvent confirm before the write.
+        const lostSession = `ses-lost-${harness}`
+        await new Promise((resolveRun, rejectRun) => {
+          const child = spawn(process.execPath, [runner], {
+            cwd: projectDir,
+            env,
+            stdio: ['pipe', 'pipe', 'ignore']
+          })
+          child.stdout.destroy()
+          child.on('error', rejectRun)
+          child.on('close', () => resolveRun())
+          child.stdin.end(
+            JSON.stringify({
+              hook_event_name: 'PreToolUse',
+              tool_name: 'Read',
+              tool_input: { file_path: 'src/a.rs' },
+              session_id: lostSession,
+              cwd: projectDir
+            })
+          )
+        })
+        const lost = counters.contextPlanArgs.filter(
+          (args) => args.session_id === lostSession
+        )
+        const lostTouch = lost.find((args) => args.files?.length)
+        assert.equal(lostTouch?.pending, true, `${harness}: lost read is held`)
+        assert.equal(
+          lost.some((args) =>
+            (args.settled ?? []).includes(lostTouch.request_id)
+          ),
+          false,
+          `${harness}: an unwritten reply is not confirmed`
+        )
       }
     } finally {
       server.close()
