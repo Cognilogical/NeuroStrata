@@ -164,6 +164,446 @@ test('missing symbol fails', () => {
   assert.match(r.stderr, /missing_fn/)
 })
 
+test('anchor file may name a module directory and resolve rust_fn in a child file', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.mkdirSync(path.join(repo.dir, 'src/module/nested'), { recursive: true })
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/module/child.rs'),
+    'pub fn child_entry() {}\n'
+  )
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/module/nested/leaf.rs'),
+    'pub async fn nested_entry() {}\n'
+  )
+  const ledger = baseLedger()
+  ledger.capabilities[0].entrypoints[0] = {
+    kind: 'rust_fn',
+    file: 'src/module',
+    symbol: 'nested_entry'
+  }
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.equal(r.status, 0, r.stderr + r.stdout)
+})
+
+test('module directory anchor resolves the module root sibling file', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/module.rs'),
+    'pub fn module_root_entry() {}\n'
+  )
+  const ledger = baseLedger()
+  ledger.capabilities[0].entrypoints[0] = {
+    kind: 'rust_fn',
+    file: 'src/module',
+    symbol: 'module_root_entry'
+  }
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.equal(r.status, 0, r.stderr + r.stdout)
+})
+
+test('module directory anchor fails when the symbol is missing', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.mkdirSync(path.join(repo.dir, 'src/module'), { recursive: true })
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/module/child.rs'),
+    'pub fn child_entry() {}\n'
+  )
+  const ledger = baseLedger()
+  ledger.capabilities[0].entrypoints[0] = {
+    kind: 'rust_fn',
+    file: 'src/module',
+    symbol: 'missing_child_fn'
+  }
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /missing_child_fn/)
+})
+
+test('module directory anchor fails when the root is missing', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  const ledger = baseLedger()
+  ledger.capabilities[0].entrypoints[0] = {
+    kind: 'rust_fn',
+    file: 'src/missing_module',
+    symbol: 'entry'
+  }
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /src\/missing_module/)
+})
+
+test('module directory anchor rejects malformed paths', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  const cases = [
+    ['src/../../escape', /stay within repository/],
+    ['src\\module', /forward slashes/],
+    ['/tmp/module', /repository-relative/]
+  ]
+  for (const [file, expected] of cases) {
+    const ledger = baseLedger()
+    ledger.capabilities[0].entrypoints[0] = {
+      kind: 'rust_fn',
+      file,
+      symbol: 'entry'
+    }
+    writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+    const r = run(
+      ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+      repo.dir
+    )
+    assert.notEqual(r.status, 0, file)
+    assert.match(r.stderr, expected, file)
+  }
+})
+
+test('directory anchor recursively resolves deeply nested rust files and fails on missing symbol', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.mkdirSync(path.join(repo.dir, 'src/module/deep/deeper'), {
+    recursive: true
+  })
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/module/deep/deeper/leaf.rs'),
+    'pub async fn deep_entry() {}\n'
+  )
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/module/deep/deeper/notes.txt'),
+    'pub fn notes_only_entry() {}\n'
+  )
+  const ledger = baseLedger()
+  ledger.capabilities[0].entrypoints[0] = {
+    kind: 'rust_fn',
+    file: 'src/module',
+    symbol: 'deep_entry'
+  }
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  let r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.equal(r.status, 0, r.stderr + r.stdout)
+
+  ledger.capabilities[0].entrypoints[0].symbol = 'notes_only_entry'
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /notes_only_entry/)
+  assert.match(r.stderr, /not found/)
+
+  ledger.capabilities[0].entrypoints[0].symbol = 'missing_deep_entry'
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /missing_deep_entry/)
+})
+
+test('file anchor rejects line-comment, block-comment, and string-literal-only symbols', () => {
+  const cases = [
+    ['line comment', '// pub fn entry() -> String { write_it(); read_it() }\n'],
+    [
+      'block comment',
+      '/*\npub fn entry() -> String { write_it(); read_it() }\n*/\n'
+    ],
+    [
+      'string literal',
+      'const FAKE: &str = "\npub fn entry() -> String { write_it(); read_it() }\n";\n'
+    ],
+    [
+      'raw string literal',
+      'const FAKE: &str = r#"\npub fn entry() -> String { write_it(); read_it() }\n"#;\n'
+    ],
+    ['char literal', "const FAKE: char = 'f';\n"]
+  ]
+  for (const [label, fakeEntry] of cases) {
+    const repo = mkrepo()
+    writeFixtureRepo(repo)
+    fs.writeFileSync(
+      path.join(repo.dir, 'src/lib.rs'),
+      `${fakeEntry}pub fn write_it() {}\npub fn read_it() -> String { "ok".into() }\n`
+    )
+    const r = run(
+      ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+      repo.dir
+    )
+    assert.notEqual(r.status, 0, label)
+    assert.match(r.stderr, /entry/, label)
+    assert.match(r.stderr, /not found/, label)
+  }
+})
+
+test('opaque macro inputs and macro_rules definitions do not satisfy rust_fn declarations', () => {
+  const cases = [
+    [
+      'stringify invocation',
+      'const FAKE: &str = stringify!(fn entry() -> String { write_it(); read_it() });\n'
+    ],
+    [
+      'macro_rules definition',
+      'macro_rules! fake_entry { () => { pub fn entry() -> String { write_it(); read_it() } } }\n'
+    ],
+    [
+      'item macro invocation',
+      'fake_entry! { pub fn entry() -> String { write_it(); read_it() } }\n'
+    ],
+    [
+      'attribute macro argument',
+      '#[fake_macro(fn entry() -> String { write_it(); read_it() })]\npub fn other() {}\n'
+    ]
+  ]
+  for (const [label, fakeEntry] of cases) {
+    const repo = mkrepo()
+    writeFixtureRepo(repo)
+    fs.writeFileSync(
+      path.join(repo.dir, 'src/lib.rs'),
+      `${fakeEntry}pub fn write_it() {}\npub fn read_it() -> String { "ok".into() }\n`
+    )
+    const r = run(
+      ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+      repo.dir
+    )
+    assert.notEqual(r.status, 0, label)
+    assert.match(r.stderr, /entry/, label)
+    assert.match(r.stderr, /not found/, label)
+  }
+})
+
+test('file anchor accepts real declaration qualifiers and generics', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/lib.rs'),
+    'pub(crate) async fn entry<T: Clone>() -> String { write_it(); read_it() }\npub fn write_it() {}\npub fn read_it() -> String { "ok".into() }\n'
+  )
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.equal(r.status, 0, r.stderr + r.stdout)
+})
+
+test('module directory anchor rejects comment-only and string-only symbols', () => {
+  const cases = [
+    ['line comment', '// pub fn module_entry() {}\n'],
+    ['block comment', '/*\npub fn module_entry() {}\n*/\n'],
+    ['string literal', 'const FAKE: &str = "\npub fn module_entry() {}\n";\n'],
+    [
+      'raw string literal',
+      'const FAKE: &str = r#"\npub fn module_entry() {}\n"#;\n'
+    ]
+  ]
+  for (const [label, content] of cases) {
+    const repo = mkrepo()
+    writeFixtureRepo(repo)
+    fs.mkdirSync(path.join(repo.dir, 'src/module'), { recursive: true })
+    fs.writeFileSync(path.join(repo.dir, 'src/module/child.rs'), content)
+    const ledger = baseLedger()
+    ledger.capabilities[0].entrypoints[0] = {
+      kind: 'rust_fn',
+      file: 'src/module',
+      symbol: 'module_entry'
+    }
+    writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+    const r = run(
+      ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+      repo.dir
+    )
+    assert.notEqual(r.status, 0, label)
+    assert.match(r.stderr, /module_entry/, label)
+    assert.match(r.stderr, /not found/, label)
+  }
+})
+
+test('module directory anchor accepts a real qualified async generic declaration', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.mkdirSync(path.join(repo.dir, 'src/module/nested'), { recursive: true })
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/module/nested/child.rs'),
+    'pub(crate) async fn module_entry<T: Clone>() {}\n'
+  )
+  const ledger = baseLedger()
+  ledger.capabilities[0].entrypoints[0] = {
+    kind: 'rust_fn',
+    file: 'src/module',
+    symbol: 'module_entry'
+  }
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.equal(r.status, 0, r.stderr + r.stdout)
+})
+
+test('symlinked anchor file is rejected', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.symlinkSync('lib.rs', path.join(repo.dir, 'src/link.rs'))
+  const ledger = baseLedger()
+  ledger.capabilities[0].entrypoints[0] = {
+    kind: 'rust_fn',
+    file: 'src/link.rs',
+    symbol: 'entry'
+  }
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /symlink/i)
+  assert.match(r.stderr, /src\/link\.rs/)
+})
+
+test('symlinked module directory anchor is rejected', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.mkdirSync(path.join(repo.dir, 'src/real_module'), { recursive: true })
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/real_module/child.rs'),
+    'pub fn real_entry() {}\n'
+  )
+  fs.symlinkSync('real_module', path.join(repo.dir, 'src/linked_module'))
+  const ledger = baseLedger()
+  ledger.capabilities[0].entrypoints[0] = {
+    kind: 'rust_fn',
+    file: 'src/linked_module',
+    symbol: 'real_entry'
+  }
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /symlink/i)
+  assert.match(r.stderr, /src\/linked_module/)
+})
+
+test('symlinked sibling module root is rejected', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/real_root.rs'),
+    'pub fn module_root_entry() {}\n'
+  )
+  fs.symlinkSync('real_root.rs', path.join(repo.dir, 'src/module.rs'))
+  const ledger = baseLedger()
+  ledger.capabilities[0].entrypoints[0] = {
+    kind: 'rust_fn',
+    file: 'src/module',
+    symbol: 'module_root_entry'
+  }
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /symlink/i)
+  assert.match(r.stderr, /src\/module\.rs/)
+})
+
+test('symlink nested inside a module directory is rejected', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/real.rs'),
+    'pub fn hidden_entry() {}\n'
+  )
+  fs.mkdirSync(path.join(repo.dir, 'src/module'), { recursive: true })
+  fs.symlinkSync('../real.rs', path.join(repo.dir, 'src/module/link.rs'))
+  const ledger = baseLedger()
+  ledger.capabilities[0].entrypoints[0] = {
+    kind: 'rust_fn',
+    file: 'src/module',
+    symbol: 'hidden_entry'
+  }
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /symlink/i)
+  assert.match(r.stderr, /src\/module\/link\.rs/)
+})
+
+test('symlinked intermediate directory in an anchor path is rejected', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.mkdirSync(path.join(repo.dir, 'src/real_dir'), { recursive: true })
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/real_dir/file.rs'),
+    'pub fn nested_file_entry() {}\n'
+  )
+  fs.symlinkSync('real_dir', path.join(repo.dir, 'src/linked_dir'))
+  const ledger = baseLedger()
+  ledger.capabilities[0].entrypoints[0] = {
+    kind: 'rust_fn',
+    file: 'src/linked_dir/file.rs',
+    symbol: 'nested_file_entry'
+  }
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /symlink/i)
+  assert.match(r.stderr, /src\/linked_dir/)
+})
+
+test('missing .rs anchor does not resolve through a .rs.rs sibling', () => {
+  const repo = mkrepo()
+  writeFixtureRepo(repo)
+  fs.writeFileSync(
+    path.join(repo.dir, 'src/foo.rs.rs'),
+    'pub fn accidental_rs_rs_entry() {}\n'
+  )
+  const ledger = baseLedger()
+  ledger.capabilities[0].entrypoints[0] = {
+    kind: 'rust_fn',
+    file: 'src/foo.rs',
+    symbol: 'accidental_rs_rs_entry'
+  }
+  writeJson(path.join(repo.dir, 'docs/capabilities.json'), ledger)
+  const r = run(
+    ['validate', '--root', '.', '--base', 'HEAD', '--head', 'HEAD'],
+    repo.dir
+  )
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /src\/foo\.rs/)
+  assert.match(r.stderr, /not found/)
+})
+
 test('missing witness fails', () => {
   const repo = mkrepo()
   writeFixtureRepo(repo)
