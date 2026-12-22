@@ -1087,7 +1087,7 @@ test('a subagent PostToolUse does not consume the parent working-set frame', asy
   }
 })
 
-test('hook runner sends whole Golden Rules in order on PostToolUse and names the rest', async () => {
+test('hook runner rotates the deferred Golden Rules window on PostToolUse', async () => {
   const { spawnSync } = await import('node:child_process')
   const { fileURLToPath } = await import('node:url')
   const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
@@ -1168,25 +1168,27 @@ test('hook runner sends whole Golden Rules in order on PostToolUse and names the
       assert.equal(call.status, 0, call.stderr)
       return JSON.parse(call.stdout).hookSpecificOutput.additionalContext
     }
-    const first = run('call-1')
-    const second = run('call-2')
-    assert.doesNotMatch(first, /\[NeuroStrata Golden Rule Manifest\]/)
-    assert.match(first, /\[NeuroStrata Golden Rules Not Shown\] count=3 \|/)
     const shown = (frame) =>
-      frame.split('\n').filter((line) => line.startsWith('  - rule:'))
-    // Whole rules in list order, never cut.
-    assert.deepEqual(
-      shown(first),
-      [0, 1].map(
-        (i) => `  - rule:deferred-${i}-${'x'.repeat(900)} | ${'s'.repeat(512)}`
-      )
-    )
-    // The rules block is unchanged, so the next call does not send it again.
-    assert.equal(shown(second ?? '').length, 0, second)
+      (frame ?? '').split('\n').filter((line) => line.startsWith('  - rule:'))
+    const seen = new Set()
+    const frames = []
+    for (let i = 1; i <= 6; i++) {
+      const frame = run(`call-${i}`)
+      frames.push(frame)
+      for (const line of shown(frame)) {
+        // Every rule sent is whole, never cut.
+        assert.match(line, /^  - rule:deferred-\d-x{900} \| s{512}$/)
+        seen.add(line.match(/deferred-(\d)/)[1])
+      }
+    }
+    assert.doesNotMatch(frames[0], /\[NeuroStrata Golden Rule Manifest\]/)
+    assert.match(frames[0], /\[NeuroStrata Golden Rules Not Shown\]/)
+    assert.notEqual(shown(frames[0])[0], shown(frames[1])[0])
+    assert.equal(seen.size, 5, `rules sent: ${[...seen]}`)
     const saved = JSON.parse(
       readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
     )
-    assert.equal(saved.working_set.rule_window_seq, 2)
+    assert.equal(saved.working_set.rule_window_seq, 6)
     assert.equal(saved.working_set.turn_seq, 0)
   } finally {
     rmSync(root, { recursive: true, force: true })

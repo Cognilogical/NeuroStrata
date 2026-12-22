@@ -233,6 +233,7 @@ import {
   renderWorkingSetFrame,
   renderWorkingSetTier0Prefix,
   renderWorkingSetDeltaFrame,
+  renderWorkingSetCompactionSummary,
   upsertWorkingSetFrame,
   projectWorkingSetMessages,
   runWorkingSetToolCycle,
@@ -12419,6 +12420,52 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     assert.notEqual(after.goldenFingerprint, frame.goldenFingerprint)
   })
 
+  it('the delta frame never cuts a Golden Rule whose last sentence carries the point', () => {
+    const scope = wsScope(REPO_ROOT)
+    const summary = `Builds go through the build script. ${'Filler. '.repeat(70)}Never run cargo directly.`
+    const delta = renderWorkingSetDeltaFrame(
+      wsState(scope, {
+        roots: [wsNode('rule:point', 'golden_rule', { summary })]
+      }),
+      { namespace: 'ns' }
+    )
+    assert.ok(Buffer.byteLength(summary) > 512)
+    assert.ok(delta.text.includes(`  - rule:point | ${summary}\n`), delta.text)
+  })
+
+  it('the compaction summary keeps a Golden Rule whose last sentence carries the point whole', () => {
+    const scope = wsScope(REPO_ROOT)
+    const summary = `Builds go through the build script. ${'Filler. '.repeat(70)}Never run cargo directly.`
+    const text = renderWorkingSetCompactionSummary(
+      wsState(scope, {
+        roots: [wsNode('rule:point', 'golden_rule', { summary })]
+      }),
+      {}
+    )
+    assert.ok(text.includes(`[Rules] rule:point ${summary}`), text)
+    assert.ok(text.endsWith(WORKING_SET_FRAME_CLOSE), text)
+  })
+
+  it('working-set state keeps a Golden Rule node whole past 512 bytes', async () => {
+    const root = canonicalTempDir('ns-gr-state-whole-')
+    try {
+      const scope = wsScope(root)
+      const summary = `Builds go through the build script. ${'Filler. '.repeat(70)}Never run cargo directly.`
+      wsParent(
+        root,
+        wsState(scope, {
+          roots: [wsNode('rule:point', 'golden_rule', { summary })]
+        })
+      )
+      const loaded = await loadWorkingSet(scope)
+      const node = loaded.roots.find((n) => n.id === 'rule:point')
+      assert.ok(node, 'the rule node survives validation')
+      assert.equal(node.summary, summary)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('shows whole overflowing Golden Rules in order and names the rest before using the manifest fallback', () => {
     const scope = wsScope(REPO_ROOT)
     const rules = Array.from({ length: 30 }, (_, i) =>
@@ -12603,7 +12650,7 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     }
   })
 
-  it('keeps the same whole Golden Rules on consecutive tool calls that do not advance the turn', async () => {
+  it('rotates the deferred Golden Rules window on consecutive tool calls that do not advance the turn', async () => {
     const root = canonicalTempDir('ns-core-ws-deferred-rotate-')
     try {
       const scope = wsScope(root)
@@ -12633,11 +12680,26 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       }
       const firstShown = (frame) =>
         frame.split('\n').find((line) => line.startsWith('  - rule:'))
-      // Whole rules in list order: the window does not rotate, so the rules
-      // block stays the same and is not sent again.
-      assert.equal(firstShown(first.frame), firstShown(second.frame))
-      assert.equal(second.goldenFingerprint, first.goldenFingerprint)
-      assert.equal((await loadWorkingSet(scope)).rule_window_seq, 2)
+      // Each later call leads with the next rule, whole.
+      const whole = /^  - rule:deferred-\d-x{900} \| s{512}$/
+      assert.match(firstShown(first.frame), whole)
+      assert.match(firstShown(second.frame), whole)
+      assert.notEqual(firstShown(first.frame), firstShown(second.frame))
+      assert.notEqual(second.goldenFingerprint, first.goldenFingerprint)
+      // After one call per rule, every rule has been sent and the window
+      // rests at the list start, so the rules block stops changing.
+      const seen = new Set(
+        [first.frame, second.frame].map((f) => firstShown(f))
+      )
+      let last = second
+      for (let i = 3; i <= 6; i++) {
+        last = await cycle(`rotate-${i}`)
+        seen.add(firstShown(last.frame))
+      }
+      assert.equal(seen.size, 5)
+      const rest = await cycle('rotate-7')
+      assert.equal(rest.goldenFingerprint, last.goldenFingerprint)
+      assert.equal((await loadWorkingSet(scope)).rule_window_seq, 7)
       assert.equal(
         (await loadWorkingSet(scope)).turn_seq,
         0,
@@ -17309,7 +17371,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: over-budget rules are sent whole once, the rest named', async () => {
+  it('golden: rotating over-budget rules are each sent whole', async () => {
     const rules = Array.from({ length: 5 }, (_, i) =>
       wsNode(`rule:rot-${i}-${'x'.repeat(900)}`, 'golden_rule', {
         label: `r${i}`,
@@ -17319,37 +17381,31 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     const { root, scope, path } = setup('ns-gr-rotate-', rules)
     try {
       const mod = await import('./dist/index.js')
-      const linesOf = (text) =>
-        text.split('\n').filter((line) => line.startsWith('  - rule:rot-'))
-      const cycle = await toolCycle(scope, 'rot-0')
-      const text = await mod.workingSetInjection(scope, cycle)
-      const shown = linesOf(text)
-      assert.ok(shown.length > 0 && shown.length < rules.length, text)
-      shown.forEach((line, i) =>
-        assert.equal(
-          line,
-          `  - rule:rot-${i}-${'x'.repeat(900)} | ${'s'.repeat(512)}`
-        )
-      )
-      assert.ok(
-        text.includes(
-          `[NeuroStrata Golden Rules Not Shown] count=${rules.length - shown.length} |`
-        ),
-        text
-      )
-      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
-      assert.equal(saved.golden_injected_fingerprint, cycle.goldenFingerprint)
-      // The same rules on the next call: the block is not sent again.
-      const next = await toolCycle(scope, 'rot-1')
-      assert.equal(next.goldenFingerprint, cycle.goldenFingerprint)
-      const again = await mod.workingSetInjection(scope, next)
-      assert.equal(linesOf(again ?? '').length, 0, again)
+      const seen = new Set()
+      for (let i = 0; i < 10 && seen.size < 5; i++) {
+        const cycle = await toolCycle(scope, `rot-${i}`)
+        const text = (await mod.workingSetInjection(scope, cycle)) ?? ''
+        for (const line of text
+          .split('\n')
+          .filter((l) => l.startsWith('  - rule:rot-'))) {
+          const n = line.match(/rule:rot-(\d)/)[1]
+          // Every rule sent is whole.
+          assert.equal(
+            line,
+            `  - rule:rot-${n}-${'x'.repeat(900)} | ${'s'.repeat(512)}`
+          )
+          seen.add(n)
+        }
+        const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+        assert.equal(saved.golden_injected_fingerprint, cycle.goldenFingerprint)
+      }
+      assert.equal(seen.size, 5, `rules sent: ${[...seen]}`)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
 
-  it('golden: a rule too big for the frame is named, never cut (was F0461)', async () => {
+  it('golden: a rule too big to share the frame is sent whole on its own call, never cut (was F0461)', async () => {
     const root = canonicalTempDir('ns-gr-starv-')
     try {
       const core = await import('./dist/index.js')
@@ -17372,14 +17428,14 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         )
         assert.ok(Buffer.byteLength(frame.text) <= 4096, frame.text)
         assert.equal(frame.goldenBranch, 'partial')
-        // The first rule is whole on every call, the rest are named by count.
+        // Each call leads with the next rule, whole; the rest are named.
         assert.ok(
           frame.text.includes(
-            `  - rule:huge-0-${'y'.repeat(3600)} | the point\n`
+            `  - rule:huge-${i}-${'y'.repeat(3600)} | the point\n`
           ),
           frame.text
         )
-        assert.ok(!frame.text.includes('  - rule:huge-1-'), frame.text)
+        assert.equal(frame.text.split('\n  - rule:huge-').length, 2)
         assert.ok(
           frame.text.includes('[NeuroStrata Golden Rules Not Shown] count=2 |'),
           frame.text

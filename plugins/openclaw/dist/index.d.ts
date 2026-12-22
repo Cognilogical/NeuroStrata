@@ -566,6 +566,9 @@ export declare const WORKING_SET_SUMMARY_MAX_BYTES = 512;
  *  WORKING_SET_SUMMARY_MAX_BYTES but is a separate budget: changing the cap on
  *  a rule's text must not silently resize the id manifest (or the reverse). */
 export declare const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512;
+/** A Golden Rule node keeps its whole text (rule 7760cf16): this bound only
+ *  guards the state file; a rule over it is refused, never cut. */
+export declare const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES: number;
 export declare const WORKING_SET_FRAME_OPEN = "[NeuroStrata Active Context]";
 export declare const WORKING_SET_FRAME_CLOSE = "[NeuroStrata End Active Context]";
 /** What the frame limit leaves once 1,024 bytes are kept for the task header

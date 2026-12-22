@@ -3806,6 +3806,9 @@ export const WORKING_SET_SUMMARY_MAX_BYTES = 512
  *  WORKING_SET_SUMMARY_MAX_BYTES but is a separate budget: changing the cap on
  *  a rule's text must not silently resize the id manifest (or the reverse). */
 export const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512
+/** A Golden Rule node keeps its whole text (rule 7760cf16): this bound only
+ *  guards the state file; a rule over it is refused, never cut. */
+export const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES = 64 * 1024
 export const WORKING_SET_FRAME_OPEN = '[NeuroStrata Active Context]'
 export const WORKING_SET_FRAME_CLOSE = '[NeuroStrata End Active Context]'
 /** What the frame limit leaves once 1,024 bytes are kept for the task header
@@ -4548,7 +4551,13 @@ function wsValidateNode(
     return null
   if (
     !wsText(rec.label, 128, true) ||
-    !wsText(rec.summary, WORKING_SET_SUMMARY_MAX_BYTES, true)
+    !wsText(
+      rec.summary,
+      rec.kind === 'golden_rule'
+        ? WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES
+        : WORKING_SET_SUMMARY_MAX_BYTES,
+      true
+    )
   )
     return null
   const governing_ids = wsVisibleIds(rec.governing_ids)
@@ -6534,13 +6543,25 @@ export function renderWorkingSetFrame(
     const fitsFrame = (body: string): boolean =>
       taskHeaderBytes + Buffer.byteLength(body) <= availableBytes
     // Whole rules in list order, the rest named: a rule is never cut to make
-    // room (rule 7760cf16).
+    // room (rule 7760cf16). The rules left out still arrive on later calls of
+    // the epoch (rules 62b965e6, 8911b8e3): each call starts the window one
+    // rule later (rule_window_seq advances once per tool cycle), so after
+    // one call per rule every rule has led a window and been sent whole.
+    // Then the window stays at the list start and the mark stops changing.
+    const step = state.turn_seq + (state.rule_window_seq ?? 0)
+    const start = step < golden.length ? step : 0
+    const rotate = <T>(items: T[]): T[] => [
+      ...items.slice(start),
+      ...items.slice(0, start)
+    ]
     const fitted = taskHeaders.every(
       ({ line }) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES
     )
       ? wsFitWholeGoldenRules(
-          golden.map((node) => ({ id: node.id, summary: node.summary })),
-          wholeGolden,
+          rotate(
+            golden.map((node) => ({ id: node.id, summary: node.summary }))
+          ),
+          rotate(wholeGolden),
           asString(activeSession.namespace) ?? state.namespace,
           fitsFrame
         )
@@ -6549,7 +6570,9 @@ export function renderWorkingSetFrame(
       goldenBranch = 'partial'
       goldenLines.push(fitted)
       // The mark covers every rule, shown or named, so an edit to a rule the
-      // frame left out is still sent.
+      // frame left out is still sent; the window start makes each later
+      // window go out too.
+      if (start > 0) goldenMarkLines.push(`[window] start=${start}\n`)
       goldenMarkLines.push(...wholeGolden)
       workingLines.push(...taskHeaders.map((entry) => entry.line))
     } else {
@@ -6833,10 +6856,9 @@ export function renderWorkingSetDeltaFrame(
   const goldenLines = options?.omitImmortalRules
     ? []
     : wsGoldenRules(state, parent).map((rule) =>
-        wsGoldenProjection(
-          { id: rule.id } as WorkingSetNode,
-          wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)
-        )
+        // Whole: a rule that does not fit sends the frame to the oversize
+        // fallback below, never a cut rule (rule 7760cf16).
+        wsGoldenProjection({ id: rule.id } as WorkingSetNode, rule.summary)
       )
   const baseBytes =
     Buffer.byteLength(header + handoff + workingHeading + close) +
@@ -6904,9 +6926,9 @@ export function renderWorkingSetCompactionSummary(
 ): string {
   const parent = wsRecord(activeSession) ?? {}
   const rules = wsGoldenRules(state, parent)
+  // Rules stay whole (rule 7760cf16); only the rest of the summary is bounded.
+  const ruleLines = rules.map((rule) => `[Rules] ${rule.id} ${rule.summary}`)
   const lines = [
-    '[NeuroStrata Compaction Summary]',
-    ...rules.map((rule) => `[Rules] ${rule.id} ${rule.summary}`),
     `[Task] ${asString(parent.task_id ?? parent.active_task_id) ?? '-'} ${asString(parent.status) ?? '-'}`,
     `[Roots] ${state.roots
       .filter((node) => !IMMORTAL_KINDS.has(node.kind))
@@ -6915,10 +6937,14 @@ export function renderWorkingSetCompactionSummary(
     `[Edges] ${state.edges
       .map((edge) => `${edge.from} -${edge.kind}-> ${edge.to}`)
       .join(',')}`,
-    `[Restore] stubs=${state.evicted_stubs.length + state.tool_output_stubs.length} heap=LadybugDB`,
-    WORKING_SET_FRAME_CLOSE
+    `[Restore] stubs=${state.evicted_stubs.length + state.tool_output_stubs.length} heap=LadybugDB`
   ]
-  return wsTruncateUtf8(lines.join('\n'), WORKING_SET_SUMMARY_MAX_BYTES)
+  return [
+    '[NeuroStrata Compaction Summary]',
+    ...ruleLines,
+    wsTruncateUtf8(lines.join('\n'), WORKING_SET_SUMMARY_MAX_BYTES),
+    WORKING_SET_FRAME_CLOSE
+  ].join('\n')
 }
 
 function wsPartText(value: unknown): string {
@@ -7419,6 +7445,12 @@ async function wsExpansion(
     if (!id || !kind || !NODE_KINDS.has(kind) || kind === 'recall_text')
       return null
     const summary = asString(value.summary) ?? asString(value.content) ?? id
+    // A rule too big for the state file is refused, never cut.
+    if (
+      kind === 'golden_rule' &&
+      Buffer.byteLength(summary) > WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES
+    )
+      return null
     const collection =
       IMMORTAL_KINDS.has(kind) || PINNED_KINDS.has(kind) ? 'roots' : 'young_gen'
     const expand_tool =
@@ -7433,7 +7465,10 @@ async function wsExpansion(
       id,
       kind,
       label: wsTruncateUtf8(asString(value.label) ?? id, 128),
-      summary: wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
+      summary:
+        kind === 'golden_rule'
+          ? summary
+          : wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
       governing_ids:
         wsGoverningIds(
           Array.isArray(value.governing_ids)
