@@ -376,8 +376,8 @@ export declare class NeuroStrataMCPClient {
      *  epoch is the daemon's generation counter, not this process's guess:
      *  a clear or compaction in another process advances it, so a touch
      *  sends the stale known_epoch and the daemon re-sends what the caller
-     *  may have lost (F0373). Empty after a restart, so the first touch
-     *  re-derives it from the daemon's reply instead of trusting memory. */
+     *  may have lost (F0373). Empty after a restart: the first touch then
+     *  sends no known_epoch and adopts the epoch from the daemon's reply. */
     private contextEpochs;
     /** Daemon memory advisory captured on the last errored tool call, drained by
      *  the plugin's execute.after handler so the agent sees it as a suffix line
@@ -405,9 +405,8 @@ export declare class NeuroStrataMCPClient {
      */
     recallEpochUnsure(): Promise<boolean>;
     /** The daemon's context epoch this process last saw for a session, if
-     *  any. Unknown after a restart: the first touch sends 0 as known_epoch,
-     *  which no real epoch equals, so the daemon re-sends everything once and
-     *  its reply re-derives the value (F0373). */
+     *  any. Unknown after a restart: the touch then sends no known_epoch and
+     *  its reply gives the value (F0373). */
     knownContextEpoch(key: string): number | undefined;
     /** Adopts the daemon's epoch from a file-touch reply. */
     noteContextEpoch(key: string, epoch: unknown): void;

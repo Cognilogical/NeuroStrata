@@ -2484,8 +2484,8 @@ export class NeuroStrataMCPClient {
      *  epoch is the daemon's generation counter, not this process's guess:
      *  a clear or compaction in another process advances it, so a touch
      *  sends the stale known_epoch and the daemon re-sends what the caller
-     *  may have lost (F0373). Empty after a restart, so the first touch
-     *  re-derives it from the daemon's reply instead of trusting memory. */
+     *  may have lost (F0373). Empty after a restart: the first touch then
+     *  sends no known_epoch and adopts the epoch from the daemon's reply. */
     contextEpochs = new Map();
     /** Daemon memory advisory captured on the last errored tool call, drained by
      *  the plugin's execute.after handler so the agent sees it as a suffix line
@@ -2562,9 +2562,8 @@ export class NeuroStrataMCPClient {
         return this.pendingRoot !== null || this.reportsInFlight > 0;
     }
     /** The daemon's context epoch this process last saw for a session, if
-     *  any. Unknown after a restart: the first touch sends 0 as known_epoch,
-     *  which no real epoch equals, so the daemon re-sends everything once and
-     *  its reply re-derives the value (F0373). */
+     *  any. Unknown after a restart: the touch then sends no known_epoch and
+     *  its reply gives the value (F0373). */
     knownContextEpoch(key) {
         return this.contextEpochs.get(key);
     }
@@ -7527,12 +7526,17 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             ...(opts?.agentId ? { agent_id: opts.agentId } : {})
         }
         : {};
-    // The epoch this process last saw from the daemon. 0 when unknown (after
-    // a restart or a first touch): no real epoch equals it, so the daemon
-    // re-sends everything once and its reply re-derives the value (F0373).
+    // The epoch this process last saw from the daemon, sent so a clear or
+    // compaction from another process cannot hide memories (F0373). An
+    // unknown epoch is left out, not sent as 0: a process with no epoch has
+    // no old view to correct, and the daemon's own record of the session
+    // (which every reported clear and compaction resets) decides. Claude Code
+    // and Codex start a new process for every hook, so a 0 here would make
+    // every touch look stale and send a file's memories again on each touch.
+    // The reply gives the value for the next touch in this process.
     const epochKey = giveBackKey(namespace, session);
     const knownEpoch = sessionId
-        ? (mcpClient.knownContextEpoch(epochKey) ?? 0)
+        ? mcpClient.knownContextEpoch(epochKey)
         : undefined;
     // The caller's worktree, so the daemon reads that checkout's generation
     // and credits its task, as task_claim's `worktree` does.

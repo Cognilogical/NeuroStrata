@@ -2542,9 +2542,9 @@ describe('file touch through context_plan', () => {
         })
       await touch()
       assert.equal(
-        first.counters.contextPlanArgs[0].known_epoch,
-        0,
-        'an unknown epoch is sent as 0, which no real epoch equals'
+        'known_epoch' in first.counters.contextPlanArgs[0],
+        false,
+        'an unknown epoch is left out, so the daemon record decides'
       )
       const second = await touch()
       assert.equal(
@@ -2580,18 +2580,23 @@ describe('file touch through context_plan', () => {
     } finally {
       first.server.close()
     }
-    // A plugin restart forgets the in-memory epoch; the first touch then
-    // re-derives it from the daemon instead of suppressing on memory.
+    // A new process (a plugin restart, or a Claude Code or Codex hook, which
+    // runs one per call) has no epoch: it sends none, and the daemon's record
+    // of the session holds back what the session already received.
+    resetModuleState()
     const restarted = await touchDaemon({ ledger })
     try {
       const after = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
         sessionId: 's1'
       })
-      assert.equal(restarted.counters.contextPlanArgs[0].known_epoch, 0)
+      assert.equal(
+        'known_epoch' in restarted.counters.contextPlanArgs[0],
+        false
+      )
       assert.equal(
         after[0].snippets.length,
-        1,
-        'a restarted plugin suppresses nothing it cannot re-derive'
+        0,
+        'a new process does not resend what the session already has'
       )
       await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
         sessionId: 's1'
