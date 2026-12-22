@@ -3936,11 +3936,26 @@ fn pinned_generations_from_daemon_list(
 
 #[cfg(test)]
 mod runtime_tests {
-    use lbug::{Connection, Database, SystemConfig};
-    use std::collections::HashSet;
+    use lbug::{Connection, Database, PreparedStatement, SystemConfig};
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Barrier};
 
     const THREADS: usize = 4;
+
+    thread_local! {
+        // One connection per thread and database, with each query prepared
+        // once. Reusing the same prepared statement keeps the engine's
+        // per-thread result-set allocation (keyed by statement descriptor)
+        // stable instead of swapping in a fresh one for every query.
+        static PER_THREAD: RefCell<HashMap<usize, ThreadDb>> = RefCell::new(HashMap::new());
+    }
+
+    struct ThreadDb {
+        // Drop the prepared statements before the connection that owns them.
+        statements: HashMap<String, PreparedStatement>,
+        conn: Connection<'static>,
+    }
 
     fn run(db: &Database, query: &str) -> Vec<Vec<lbug::Value>> {
         let conn = Connection::new(db).unwrap();
@@ -3948,8 +3963,33 @@ mod runtime_tests {
         rows.map(|row| row.unwrap()).collect()
     }
 
-    fn pool_bytes(db: &Database) -> u64 {
-        let rows = run(db, "CALL bm_info() RETURN mem_usage");
+    fn run_prepared(db: &Arc<Database>, query: &str) -> Vec<Vec<lbug::Value>> {
+        let key = Arc::as_ptr(db) as usize;
+        PER_THREAD.with(|cell| {
+            let mut dbs = cell.borrow_mut();
+            let entry = dbs.entry(key).or_insert_with(|| {
+                // The test database outlives every thread that reads it, so a
+                // leaked strong reference gives its connection a 'static
+                // lifetime for the thread-local.
+                let leaked: &'static Arc<Database> = Box::leak(Box::new(Arc::clone(db)));
+                let leaked: &'static Database = leaked;
+                ThreadDb {
+                    statements: HashMap::new(),
+                    conn: Connection::new(leaked).unwrap(),
+                }
+            });
+            if !entry.statements.contains_key(query) {
+                let statement = entry.conn.prepare(query).unwrap();
+                entry.statements.insert(query.to_string(), statement);
+            }
+            let statement = entry.statements.get_mut(query).unwrap();
+            let rows = entry.conn.execute(statement, vec![]).unwrap();
+            rows.map(|row| row.unwrap()).collect()
+        })
+    }
+
+    fn pool_bytes(db: &Arc<Database>) -> u64 {
+        let rows = run_prepared(db, "CALL bm_info() RETURN mem_usage");
         rows[0][0].to_string().parse().unwrap()
     }
 
@@ -3962,7 +4002,7 @@ mod runtime_tests {
             let (db, barrier) = (db.clone(), barrier.clone());
             reads.spawn_blocking(move || {
                 barrier.wait();
-                let rows = run(&db, "MATCH (n:N) RETURN n.id, n.text ORDER BY n.id");
+                let rows = run_prepared(&db, "MATCH (n:N) RETURN n.id, n.text ORDER BY n.id");
                 assert_eq!(rows.len(), 1000);
                 std::thread::current().id()
             });
@@ -3994,6 +4034,9 @@ mod runtime_tests {
         runtime.block_on(async {
             let threads = read_on_all_threads(&db).await;
             assert_eq!(threads.len(), THREADS);
+            // Each thread reuses its prepared statement and result set, so a
+            // live thread adds no pool memory across the pause; an expired
+            // thread would allocate fresh result sets after the pause.
             let before = pool_bytes(&db);
             tokio::time::sleep(std::time::Duration::from_secs(12)).await;
             assert_eq!(read_on_all_threads(&db).await, threads);
