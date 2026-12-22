@@ -3626,21 +3626,25 @@ describe('file touch through context_plan', () => {
     }
   })
 
-  for (const [label, queued] of [
-    ['an ordinary retry', ['old']],
-    ['a wildcard retry', ['*']]
+  for (const [label, queued, evicted, sent, left] of [
+    ['an ordinary retry', ['old'], false, ['old'], ['late']],
+    // A failure folds into a queued wildcard, which stays for next time.
+    ['a queued wildcard retry', ['*'], false, ['*'], ['*']],
+    ['an eviction wildcard retry', ['old'], true, ['*'], ['late']]
   ]) {
-    it(`keeps a give-back queued while ${label} is in flight`, async () => {
+    it(`keeps a give-back that failed while ${label} was in flight`, async () => {
       __giveBackTest.failed().clear()
       __giveBackTest.resetEvicted()
-      const session = { session_id: `s-race-${queued[0]}` }
+      const session = { session_id: `s-race-${label}` }
       const key = __giveBackTest.giveBackKey('pref-ns', session)
       __giveBackTest.failed().set(key, [...queued])
+      if (evicted) __giveBackTest.noteEvicted(key)
       const { server, calls } = await scriptedDaemon((args) => {
         if (args.forget_request) {
           // Another touch's give-back fails while this retry is in flight.
-          const now = __giveBackTest.failed().get(key) ?? []
-          __giveBackTest.failed().set(key, [...now, 'late'])
+          __giveBackTest.appendBounded(__giveBackTest.failed(), key, ['late'], {
+            collapseOnOverflow: __giveBackTest.forgetAllMarker
+          })
         }
         return { files: (args.files ?? []).map((path) => ({ path })) }
       })
@@ -3648,10 +3652,10 @@ describe('file touch through context_plan', () => {
         await prefetchMemoriesForFiles('pref-ns', ['src/race.ts'], {
           sessionId: session.session_id
         })
-        assert.deepEqual(calls[0].forget_request, queued)
+        assert.deepEqual(calls[0].forget_request, sent)
         assert.deepEqual(
           __giveBackTest.failed().get(key),
-          ['late'],
+          left,
           'only what the retry sent leaves the queue'
         )
       } finally {

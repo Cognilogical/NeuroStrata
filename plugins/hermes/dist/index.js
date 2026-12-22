@@ -7652,10 +7652,10 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     };
     const requestId = randomUUID();
     const retryKey = giveBackKey(namespace, session);
-    // A copy: another touch may add to the queue while this call is in flight.
-    const queuedRetry = sessionId
-        ? [...(failedGiveBacks.get(retryKey) ?? [])]
-        : [];
+    // Another touch may add to the queue while this call is in flight; every
+    // change replaces the list, so the reference tells whether one did.
+    const queuedBefore = sessionId ? failedGiveBacks.get(retryKey) : undefined;
+    const queuedRetry = [...(queuedBefore ?? [])];
     const overflowRecovery = Boolean(sessionId && giveBackOverflowRecovery(retryKey));
     const retry = overflowRecovery ? [FORGET_ALL_MARKER] : queuedRetry;
     const settled = sessionId ? (settledPending.get(retryKey) ?? []) : [];
@@ -7672,9 +7672,13 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             ...(settled.length > 0 ? { settled } : {})
         })));
         if (retry.length > 0) {
-            // A wildcard covers the queue as it was sent, not what another touch
-            // queued while this call was in flight.
-            dropSent(failedGiveBacks, retryKey, [...queuedRetry, ...retry]);
+            // Drop only what this call sent. A give-back that failed meanwhile and
+            // was folded into a queued wildcard keeps that wildcard for next time.
+            const queuedNow = failedGiveBacks.get(retryKey);
+            const sent = [...queuedRetry, ...retry];
+            dropSent(failedGiveBacks, retryKey, queuedNow !== queuedBefore && queuedNow?.includes(FORGET_ALL_MARKER)
+                ? sent.filter((r) => r !== FORGET_ALL_MARKER)
+                : sent);
             if (retry.includes(FORGET_ALL_MARKER))
                 forgetGiveBackEvicted(retryKey);
         }
