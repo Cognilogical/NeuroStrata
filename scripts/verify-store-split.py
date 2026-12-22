@@ -1744,6 +1744,7 @@ def load_approved_delta(path_arg: str) -> dict:
         "description",
         "additions",
         "changes",
+        "upstream",
     }
     unknown = sorted(set(doc) - allowed)
     if unknown:
@@ -1820,7 +1821,170 @@ def load_approved_delta(path_arg: str) -> dict:
             raise VerifierError(f"duplicate approved-delta key: {key}")
         seen.add(key)
         changes[key] = (base_hash, head_hash)
-    return {"additions": additions, "changes": changes}
+    upstream = _parse_upstream_section(doc.get("upstream"))
+    for section, parsed in (("additions", additions), ("changes", changes)):
+        overlaps = sorted(set(upstream[section]) & set(parsed))
+        if overlaps:
+            raise VerifierError(
+                "malformed approved-delta: upstream "
+                f"{section} overlaps top-level {section}: {overlaps}"
+            )
+    rename_keys = set(upstream["renames"]) | {
+        rename[0] for rename in upstream["renames"].values()
+    }
+    clash = sorted(rename_keys & (set(additions) | set(changes)))
+    if clash:
+        raise VerifierError(
+            "malformed approved-delta: upstream renames overlap other sections: "
+            f"{clash}"
+        )
+    return {"additions": additions, "changes": changes, "upstream": upstream}
+
+
+_UPSTREAM_FIELDS = {"commit", "additions", "changes", "renames", "drops"}
+
+
+def _parse_upstream_section(raw: object) -> dict:
+    empty = {"commit": None, "additions": {}, "changes": {}, "renames": {}, "drops": {}}
+    if raw is None:
+        return empty
+    if not isinstance(raw, dict):
+        raise VerifierError("malformed approved-delta: upstream must be an object")
+    unknown = sorted(set(raw) - _UPSTREAM_FIELDS)
+    if unknown:
+        raise VerifierError(
+            f"malformed approved-delta: unknown upstream fields {unknown}"
+        )
+    commit = raw.get("commit")
+    if not isinstance(commit, str) or not commit:
+        raise VerifierError(
+            "malformed approved-delta: upstream requires a non-empty commit"
+        )
+    additions: dict[str, str] = {}
+    changes: dict[str, tuple[str, str]] = {}
+    renames: dict[str, tuple[str, str, str]] = {}
+    drops: dict[str, str] = {}
+    seen: set[str] = set()
+    rename_targets: set[str] = set()
+    for idx, entry in enumerate(raw.get("additions", [])):
+        if not isinstance(entry, dict) or set(entry) != {"key", "hash"}:
+            raise VerifierError(
+                f"malformed approved-delta upstream addition {idx}: "
+                "expected key and hash"
+            )
+        key = entry["key"]
+        digest = entry["hash"]
+        if not isinstance(key, str) or not key:
+            raise VerifierError(
+                f"malformed approved-delta upstream addition {idx}: invalid key"
+            )
+        if not _is_sha256_hex(digest):
+            raise VerifierError(
+                f"malformed approved-delta upstream addition {idx}: invalid hash for {key}"
+            )
+        if key in seen:
+            raise VerifierError(f"duplicate approved-delta upstream key: {key}")
+        seen.add(key)
+        additions[key] = digest
+    for idx, entry in enumerate(raw.get("changes", [])):
+        if not isinstance(entry, dict) or set(entry) != {
+            "key",
+            "base_hash",
+            "head_hash",
+        }:
+            raise VerifierError(
+                f"malformed approved-delta upstream change {idx}: "
+                "expected key, base_hash, head_hash"
+            )
+        key = entry["key"]
+        base_hash = entry["base_hash"]
+        head_hash = entry["head_hash"]
+        if not isinstance(key, str) or not key:
+            raise VerifierError(
+                f"malformed approved-delta upstream change {idx}: invalid key"
+            )
+        if not _is_sha256_hex(base_hash) or not _is_sha256_hex(head_hash):
+            raise VerifierError(
+                f"malformed approved-delta upstream change {idx}: invalid hash for {key}"
+            )
+        if key in seen:
+            raise VerifierError(f"duplicate approved-delta upstream key: {key}")
+        seen.add(key)
+        changes[key] = (base_hash, head_hash)
+    for idx, entry in enumerate(raw.get("renames", [])):
+        if not isinstance(entry, dict) or set(entry) != {
+            "from",
+            "to",
+            "from_hash",
+            "to_hash",
+        }:
+            raise VerifierError(
+                f"malformed approved-delta upstream rename {idx}: "
+                "expected from, to, from_hash, to_hash"
+            )
+        source = entry["from"]
+        target = entry["to"]
+        from_hash = entry["from_hash"]
+        to_hash = entry["to_hash"]
+        if not isinstance(source, str) or not source:
+            raise VerifierError(
+                f"malformed approved-delta upstream rename {idx}: invalid from key"
+            )
+        if not isinstance(target, str) or not target:
+            raise VerifierError(
+                f"malformed approved-delta upstream rename {idx}: invalid to key"
+            )
+        if source == target:
+            raise VerifierError(
+                f"malformed approved-delta upstream rename {idx}: "
+                f"from and to are identical for {source}"
+            )
+        if not _is_sha256_hex(from_hash) or not _is_sha256_hex(to_hash):
+            raise VerifierError(
+                "malformed approved-delta upstream rename "
+                f"{idx}: invalid hash for {source}"
+            )
+        if source in seen:
+            raise VerifierError(
+                f"duplicate approved-delta upstream key: {source}"
+            )
+        if target in rename_targets:
+            raise VerifierError(
+                f"duplicate approved-delta upstream rename target: {target}"
+            )
+        if target in seen:
+            raise VerifierError(
+                f"duplicate approved-delta upstream key: {target}"
+            )
+        seen.add(source)
+        rename_targets.add(target)
+        renames[source] = (target, from_hash, to_hash)
+    for idx, entry in enumerate(raw.get("drops", [])):
+        if not isinstance(entry, dict) or set(entry) != {"key", "hash"}:
+            raise VerifierError(
+                f"malformed approved-delta upstream drop {idx}: expected key and hash"
+            )
+        key = entry["key"]
+        digest = entry["hash"]
+        if not isinstance(key, str) or not key:
+            raise VerifierError(
+                f"malformed approved-delta upstream drop {idx}: invalid key"
+            )
+        if not _is_sha256_hex(digest):
+            raise VerifierError(
+                f"malformed approved-delta upstream drop {idx}: invalid hash for {key}"
+            )
+        if key in seen:
+            raise VerifierError(f"duplicate approved-delta upstream key: {key}")
+        seen.add(key)
+        drops[key] = digest
+    return {
+        "commit": commit,
+        "additions": additions,
+        "changes": changes,
+        "renames": renames,
+        "drops": drops,
+    }
 
 
 def _leaf_name(key: str) -> str:
@@ -2771,6 +2935,8 @@ def _verify_inherited_macro_scope(
     matched_pairs: list[tuple[dict, dict]],
     failures: list[str],
     current_tokens_by_key: dict[str, list[Token]] | None = None,
+    ignored_base_keys: frozenset[str] | set[str] = frozenset(),
+    ignored_current_keys: frozenset[str] | set[str] = frozenset(),
 ) -> None:
     tokens_by_key = current_tokens_by_key or {}
     base_by_module: dict[str, list[dict]] = {}
@@ -2799,6 +2965,12 @@ def _verify_inherited_macro_scope(
         current_scope = _inherited_macro_scope(
             current_item, current_by_module, current_bearing
         )
+        if base_scope is not None and ignored_base_keys:
+            base_scope = [k for k in base_scope if k not in ignored_base_keys]
+        if current_scope is not None and ignored_current_keys:
+            current_scope = [
+                k for k in current_scope if k not in ignored_current_keys
+            ]
         base_module = _item_enclosing_module(base_item)
         current_module = _item_enclosing_module(current_item)
         same_module = base_module == current_module
@@ -3156,6 +3328,110 @@ def verify_tree(
             else:
                 valid_changes[key] = (expected_base, expected_head)
     ordered_kinds = {"use", "extern"}
+    valid_upstream_renames: dict[str, tuple[str, str, str]] = {}
+    valid_upstream_drops: dict[str, str] = {}
+    if approved_delta is not None:
+        upstream = approved_delta["upstream"]
+        for key in sorted(upstream["additions"]):
+            expected_hash = upstream["additions"][key]
+            if key in base_by_key:
+                failures.append(
+                    f"invalid approved-delta upstream addition: {key} is already in base manifest"
+                )
+            elif key not in current_by_key:
+                failures.append(
+                    f"unmatched approved-delta upstream addition: {key} (not found in current tree)"
+                )
+            elif current_by_key[key]["hash"] != expected_hash:
+                failures.append(
+                    f"approved-delta upstream addition hash mismatch: {key} "
+                    f"(expected {expected_hash}, got {current_by_key[key]['hash']})"
+                )
+            else:
+                valid_additions[key] = expected_hash
+        for key in sorted(upstream["changes"]):
+            expected_base, expected_head = upstream["changes"][key]
+            base_item = base_by_key.get(key)
+            current_item = current_by_key.get(key)
+            if base_item is None:
+                failures.append(
+                    f"invalid approved-delta upstream change: {key} is not in base manifest"
+                )
+            elif current_item is None:
+                failures.append(
+                    f"unmatched approved-delta upstream change: {key} (not found in current tree)"
+                )
+            elif base_item["hash"] != expected_base:
+                failures.append(
+                    f"approved-delta upstream base hash mismatch: {key} "
+                    f"(expected {expected_base}, base has {base_item['hash']})"
+                )
+            elif current_item["hash"] == base_item["hash"]:
+                failures.append(
+                    f"stale approved-delta upstream change: {key} is unchanged from base hash"
+                )
+            elif current_item["hash"] != expected_head:
+                failures.append(
+                    f"approved-delta upstream head hash mismatch: {key} "
+                    f"(expected {expected_head}, got {current_item['hash']})"
+                )
+            else:
+                valid_changes[key] = (expected_base, expected_head)
+        for source in sorted(upstream["renames"]):
+            target, from_hash, to_hash = upstream["renames"][source]
+            base_item = base_by_key.get(source)
+            current_item = current_by_key.get(target)
+            if base_item is None:
+                failures.append(
+                    f"invalid approved-delta upstream rename: {source} is not in base manifest"
+                )
+            elif base_item["hash"] != from_hash:
+                failures.append(
+                    f"approved-delta upstream rename base hash mismatch: {source} "
+                    f"(expected {from_hash}, base has {base_item['hash']})"
+                )
+            elif base_item["kind"] in ordered_kinds:
+                failures.append(
+                    f"invalid approved-delta upstream rename: {source} is an ordered "
+                    "kind and requires a move-map"
+                )
+            elif target in base_by_key:
+                failures.append(
+                    f"invalid approved-delta upstream rename: target {target} is already "
+                    "in base manifest"
+                )
+            elif current_item is None:
+                failures.append(
+                    f"unmatched approved-delta upstream rename: {source} "
+                    f"(target {target} not found in current tree)"
+                )
+            elif current_item["hash"] != to_hash:
+                failures.append(
+                    f"approved-delta upstream rename target hash mismatch: {source} "
+                    f"(expected {to_hash} for {target}, got {current_item['hash']})"
+                )
+            else:
+                valid_upstream_renames[source] = (target, from_hash, to_hash)
+        for key in sorted(upstream["drops"]):
+            expected_hash = upstream["drops"][key]
+            base_item = base_by_key.get(key)
+            if base_item is None:
+                failures.append(
+                    f"invalid approved-delta upstream drop: {key} is not in base manifest"
+                )
+            elif base_item["hash"] != expected_hash:
+                failures.append(
+                    f"approved-delta upstream drop hash mismatch: {key} "
+                    f"(expected {expected_hash}, base has {base_item['hash']})"
+                )
+            elif key in current_by_key:
+                failures.append(
+                    f"stale approved-delta upstream drop: {key} is still present in current tree"
+                )
+            else:
+                valid_upstream_drops[key] = expected_hash
+    used_upstream_renames: set[str] = set()
+    used_upstream_drops: set[str] = set()
     used_renames: set[str] = set()
     used_changes: set[str] = set()
     used_additions: set[str] = set()
@@ -3205,6 +3481,21 @@ def verify_tree(
 
     for base_item in unmatched_base:
         base_key = base_item["key"]
+        if base_key in valid_upstream_drops:
+            used_upstream_drops.add(base_key)
+            continue
+        if base_key in valid_upstream_renames:
+            target, _from_hash, _to_hash = valid_upstream_renames[base_key]
+            if target not in remaining:
+                failures.append(
+                    f"duplicate: {base_key} (upstream rename target {target} already matched)"
+                )
+                continue
+            current_item = remaining.pop(target)
+            claimed.add(target)
+            matched_pairs.append((base_item, current_item))
+            used_upstream_renames.add(base_key)
+            continue
         if base_key in renames:
             used_renames.add(base_key)
             target = renames[base_key]
@@ -3263,8 +3554,33 @@ def verify_tree(
                 f"missing: {base_key} ({base_item['file']}:{base_item['line']})"
             )
 
+    ignored_base_scope: set[str] = set()
+    ignored_current_scope: set[str] = set()
+    if approved_delta is not None:
+        upstream_raw = approved_delta["upstream"]
+        ignored_base_scope = set(upstream_raw["drops"]) | set(upstream_raw["renames"])
+        approved_added_keys = set(approved_delta["additions"]) | set(
+            upstream_raw["additions"]
+        )
+        for key in sorted(approved_added_keys):
+            item = current_by_key.get(key)
+            if item is None:
+                continue
+            if item["kind"] in ("macro_call", "macro_rules"):
+                continue
+            ignored_current_scope.add(key)
+        ignored_current_scope |= {
+            rename[0] for rename in upstream_raw["renames"].values()
+        }
+
     _verify_inherited_macro_scope(
-        base_items, current_items, matched_pairs, failures, current_tokens_by_key
+        base_items,
+        current_items,
+        matched_pairs,
+        failures,
+        current_tokens_by_key,
+        ignored_base_keys=ignored_base_scope,
+        ignored_current_keys=ignored_current_scope,
     )
 
     for old in sorted(renames):
@@ -3282,6 +3598,12 @@ def verify_tree(
             used_additions.add(key)
             continue
         failures.append(f"unexpected: {key} ({item['file']}:{item['line']})")
+    for source in sorted(valid_upstream_renames):
+        if source not in used_upstream_renames:
+            failures.append(f"unused approved-delta upstream rename: {source}")
+    for key in sorted(valid_upstream_drops):
+        if key not in used_upstream_drops:
+            failures.append(f"unused approved-delta upstream drop: {key}")
     for key in sorted(valid_additions):
         if key not in used_additions:
             failures.append(

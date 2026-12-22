@@ -29,8 +29,12 @@ BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
 EXPECTED_M0_GUARD_DELTA_ADDITIONS = 144
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "619be7229893704c3b7e7bc7dc3ea824c7ce3e1a82573269ce3db7bf0c86cfff"
+    "8e6eb86df46e8292efae9abd69e33d71d616db3f4cf9563f8a6dd0a8f9026c7b"
 )
+EXPECTED_M0_UPSTREAM_ADDITIONS = 37
+EXPECTED_M0_UPSTREAM_CHANGES = 34
+EXPECTED_M0_UPSTREAM_RENAMES = 4
+EXPECTED_M0_UPSTREAM_DROPS = 1
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
 )
@@ -6019,7 +6023,7 @@ pub(crate) type Alias<T> = Vec<T>;
             )
         self.assertEqual(
             set(delta) - {"issue", "milestone", "base_commit", "description"},
-            {"schema_version", "additions", "changes"},
+            {"schema_version", "additions", "changes", "upstream"},
         )
         for entry in delta["additions"]:
             self.assertEqual(set(entry), {"key", "hash"})
@@ -6039,6 +6043,43 @@ pub(crate) type Alias<T> = Vec<T>;
             [entry["key"] for entry in delta["changes"]],
             sorted(entry["key"] for entry in delta["changes"]),
         )
+
+        upstream = delta["upstream"]
+        self.assertEqual(
+            set(upstream),
+            {"commit", "additions", "changes", "renames", "drops"},
+        )
+        self.assertRegex(upstream["commit"], r"\A[0-9a-f]{40}\Z")
+        self.assertEqual(
+            len(upstream["additions"]), EXPECTED_M0_UPSTREAM_ADDITIONS
+        )
+        self.assertEqual(len(upstream["changes"]), EXPECTED_M0_UPSTREAM_CHANGES)
+        self.assertEqual(len(upstream["renames"]), EXPECTED_M0_UPSTREAM_RENAMES)
+        self.assertEqual(len(upstream["drops"]), EXPECTED_M0_UPSTREAM_DROPS)
+        self.assertEqual(
+            [entry["key"] for entry in upstream["additions"]],
+            sorted(entry["key"] for entry in upstream["additions"]),
+        )
+        self.assertEqual(
+            [entry["key"] for entry in upstream["changes"]],
+            sorted(entry["key"] for entry in upstream["changes"]),
+        )
+        self.assertEqual(
+            [entry["from"] for entry in upstream["renames"]],
+            sorted(entry["from"] for entry in upstream["renames"]),
+        )
+        self.assertEqual(
+            [entry["key"] for entry in upstream["drops"]],
+            sorted(entry["key"] for entry in upstream["drops"]),
+        )
+        for entry in upstream["renames"]:
+            self.assertEqual(set(entry), {"from", "to", "from_hash", "to_hash"})
+            self.assertRegex(entry["from_hash"], r"\A[0-9a-f]{64}\Z")
+            self.assertRegex(entry["to_hash"], r"\A[0-9a-f]{64}\Z")
+            self.assertNotEqual(entry["from"], entry["to"])
+        for entry in upstream["drops"]:
+            self.assertEqual(set(entry), {"key", "hash"})
+            self.assertRegex(entry["hash"], r"\A[0-9a-f]{64}\Z")
 
         with tempfile.TemporaryDirectory() as tmp:
             clean_root = Path(tmp)
@@ -6089,6 +6130,136 @@ pub(crate) type Alias<T> = Vec<T>;
             combined = (result.stdout + result.stderr).lower()
             self.assertIn("unexpected", combined)
             self.assertIn("unrelated_mutation", combined)
+
+    def test_upstream_delta_authorizes_main_drift(self) -> None:
+        base_root = self.root / "upstream-base"
+        write(
+            base_root,
+            "src/store/ladybug.rs",
+            "use std::fmt;\nuse std::io;\nfn old_name() -> i32 { 1 }\nfn gone() {}\n",
+        )
+        base = self.root / "upstream-base.json"
+        self.assertEqual(inventory(base_root, base).returncode, 0)
+        base_items = {
+            item["key"]: item for item in load_strict_json(base)["items"]
+        }
+        cur = self.root / "upstream-cur.json"
+        write(
+            base_root,
+            "src/store/ladybug.rs",
+            "use std::fmt;\nuse std::io;\nfn new_name() -> i32 { 2 }\n",
+        )
+        self.assertEqual(inventory(base_root, cur).returncode, 0)
+        cur_items = {
+            item["key"]: item for item in load_strict_json(cur)["items"]
+        }
+        old_key = "fn:store::ladybug::old_name"
+        new_key = "fn:store::ladybug::new_name"
+        drop_key = "fn:store::ladybug::gone"
+        rename = {
+            "from": old_key,
+            "to": new_key,
+            "from_hash": base_items[old_key]["hash"],
+            "to_hash": cur_items[new_key]["hash"],
+        }
+
+        def delta(**upstream: object) -> Path:
+            path = self.root / f"upstream-delta-{len(list(self.root.iterdir()))}.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "additions": [],
+                        "changes": [],
+                        "upstream": {"commit": "a" * 40, **upstream},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return path
+
+        # 1. An upstream rename with content change is authorized.
+        result = verify(base, base_root, "--approved-delta", str(delta(renames=[rename])))
+        self.assertNotEqual(result.returncode, 0)  # drop still unauthorized
+        drop = {"key": drop_key, "hash": base_items[drop_key]["hash"]}
+        ok_delta = delta(renames=[rename], drops=[drop])
+        result = verify(base, base_root, "--approved-delta", str(ok_delta))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # 2. Tampered rename hashes fail closed.
+        bad = dict(rename, from_hash="0" * 64)
+        result = verify(
+            base, base_root, "--approved-delta", str(delta(renames=[bad], drops=[drop]))
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rename base hash mismatch", result.stdout + result.stderr)
+
+        # 3. Ordered kinds cannot be authorized through the upstream section.
+        use_key = "use:store::ladybug::import#1"
+        use_rename = {
+            "from": use_key,
+            "to": "use:store::ladybug::import#2",
+            "from_hash": base_items[use_key]["hash"],
+            "to_hash": cur_items["use:store::ladybug::import#2"]["hash"],
+        }
+        result = verify(
+            base,
+            base_root,
+            "--approved-delta",
+            str(delta(renames=[use_rename], drops=[drop])),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ordered", result.stdout + result.stderr)
+
+        # 4. A drop whose key is still present is stale.
+        stale = {"key": use_key, "hash": base_items[use_key]["hash"]}
+        result = verify(
+            base, base_root, "--approved-delta", str(delta(renames=[rename], drops=[stale]))
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stale approved-delta upstream drop", result.stdout + result.stderr)
+
+        # 5. The upstream section requires a commit.
+        no_commit = self.root / "upstream-no-commit.json"
+        no_commit.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "additions": [],
+                    "changes": [],
+                    "upstream": {"renames": [rename], "drops": [drop]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(base, base_root, "--approved-delta", str(no_commit))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires a non-empty commit", result.stdout + result.stderr)
+
+        # 6. Upstream additions may not overlap the M0 additions list.
+        overlap = self.root / "upstream-overlap.json"
+        overlap.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "additions": [
+                        {"key": new_key, "hash": cur_items[new_key]["hash"]}
+                    ],
+                    "changes": [],
+                    "upstream": {
+                        "commit": "a" * 40,
+                        "additions": [
+                            {"key": new_key, "hash": cur_items[new_key]["hash"]}
+                        ],
+                        "drops": [drop],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(base, base_root, "--approved-delta", str(overlap))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("overlaps top-level additions", result.stdout + result.stderr)
 
     def test_move_map_allows_declared_impl_method_rename(self) -> None:
         write(
