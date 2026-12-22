@@ -2,4 +2,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-exec python3 "$SCRIPT_DIR/test_verify_store_split.py" "$@"
+
+# With explicit unittest selectors, run only the verifier suite they name.
+if [ "$#" -gt 0 ]; then
+  exec python3 "$SCRIPT_DIR/test_verify_store_split.py" "$@"
+fi
+
+python3 "$SCRIPT_DIR/test_verify_store_split.py"
+exec python3 "$SCRIPT_DIR/test_verify_m1_test_extraction.py"
