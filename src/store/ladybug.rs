@@ -61109,6 +61109,12 @@ eurostrata\src\daemon.rs",
         strip_opaque_macros: bool,
     ) -> Result<(), String> {
         let mut delim_stack = vec![CfgDelimFrame::new(CfgDelimKind::Other)];
+        // A module declaration belongs to this module file unless a brace block
+        // encloses it. Balanced delimiters would make the root-frame test
+        // equivalent, but the scan also sees text whose delimiters do not
+        // balance (test fixtures, partially stripped items), and a missed
+        // declaration would hand the child module to the test-only declaration.
+        let mut brace_depth = 0usize;
         let mut i = start;
         while i < end {
             if let Some(lit_end) = rust_literal_end(bytes, i)? {
@@ -61202,7 +61208,7 @@ eurostrata\src\daemon.rs",
                     continue;
                 }
             }
-            if delim_stack.len() == 1 && inline_mod_keyword_at(bytes, i) {
+            if brace_depth == 0 && inline_mod_keyword_at(bytes, i) {
                 let after_mod = skip_rust_ws(bytes, i + 3);
                 if let Some(name_end) = rust_ident_end(bytes, after_mod) {
                     let name = normalized_raw_ident(&bytes[after_mod..name_end]);
@@ -61398,6 +61404,7 @@ eurostrata\src\daemon.rs",
                     delim_stack.push(CfgDelimFrame::new(CfgDelimKind::Other));
                 }
                 b'{' => {
+                    brace_depth += 1;
                     let top = delim_stack.last_mut().expect("root frame");
                     let child_kind = if top.header_angle_depth == 0
                         && top.pending_decl == CfgPendingDecl::StructOrUnion
@@ -61427,6 +61434,9 @@ eurostrata\src\daemon.rs",
                     delim_stack.push(CfgDelimFrame::new(child_kind));
                 }
                 b')' | b']' | b'}' => {
+                    if byte == b'}' {
+                        brace_depth = brace_depth.saturating_sub(1);
+                    }
                     if delim_stack.len() > 1 {
                         delim_stack.pop();
                     }

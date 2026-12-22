@@ -515,7 +515,7 @@
     },
     {
       "key": "fn:store::ladybug::tests::strip_cfg_test_range",
-      "hash": "fb45b7e316930fa7daef9347ede11566f7cc754073c08250c343cb4bbe191db4"
+      "hash": "d548d118178e16ec2d190bd446d607669b7b860ac11f9cf51c04715f0bf58343"
     },
     {
       "key": "fn:store::ladybug::tests::unparseable_cfg_test_items_fail_closed_inline",
