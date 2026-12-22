@@ -5224,12 +5224,12 @@ export function renderWorkingSetFrame(state, activeSession, options) {
         const fitsFrame = (body) => taskHeaderBytes + Buffer.byteLength(body) <= availableBytes;
         // Whole rules in list order, the rest named: a rule is never cut to make
         // room (rule 7760cf16). The rules left out still arrive on later calls of
-        // the epoch (rules 62b965e6, 8911b8e3): each call starts the window one
-        // rule later (rule_window_seq advances once per tool cycle), so after
-        // one call per rule every rule has led a window and been sent whole.
-        // Then the window stays at the list start and the mark stops changing.
-        const step = state.turn_seq + (state.rule_window_seq ?? 0);
-        const start = step < golden.length ? step : 0;
+        // the epoch (rules 62b965e6, 8911b8e3): each delivered window is followed
+        // by one that starts a rule later, so after one delivery per rule every
+        // rule has led a window and been sent whole. Then the window rests on
+        // the last one and the mark stops changing.
+        const partialMark = (at) => (at > 0 ? `[window] start=${at}\n` : '') + wholeGolden.join('');
+        const start = wsNextRuleWindow(state.golden_injected_fingerprint, golden.length, partialMark, false);
         const rotate = (items) => [
             ...items.slice(start),
             ...items.slice(0, start)
@@ -5243,9 +5243,7 @@ export function renderWorkingSetFrame(state, activeSession, options) {
             // The mark covers every rule, shown or named, so an edit to a rule the
             // frame left out is still sent; the window start makes each later
             // window go out too.
-            if (start > 0)
-                goldenMarkLines.push(`[window] start=${start}\n`);
-            goldenMarkLines.push(...wholeGolden);
+            goldenMarkLines.push(partialMark(start));
             workingLines.push(...taskHeaders.map((entry) => entry.line));
         }
         else {
@@ -5257,24 +5255,20 @@ export function renderWorkingSetFrame(state, activeSession, options) {
             const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
             goldenLines.push(manifest);
             // Rules the frame could not hold still arrive: each call renders the
-            // window after the last one. rule_window_seq advances once per tool
-            // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
-            // turn_seq alone would stall), keeping the renderer pure.
+            // window after the last one delivered, read from the delivered rules
+            // mark, so the renderer stays pure.
             // workingLines is provably empty in this branch: only the two arms
             // above push to it, and neither ran. Do not charge it here.
             const availableBytes = WORKING_SET_MAX_FRAME_BYTES - baseBytes - Buffer.byteLength(manifest);
-            const start = golden.length > 0
-                ? (state.turn_seq + (state.rule_window_seq ?? 0)) % golden.length
-                : 0;
             // Mark ALL rules (not only the shown window) so an out-of-window edit
             // changes the fingerprint and the frame is re-sent (F0459), and include
-            // the window start so rotation still advances one window per tool cycle
+            // the window start so rotation still advances one window per delivery
             // (F0461) instead of latching the first window as sent forever.
-            goldenMarkLines.push(manifest);
-            goldenMarkLines.push(`[window] start=${start} count=${golden.length}\n`);
-            for (const node of golden) {
-                goldenMarkLines.push(wsGoldenProjection(node, node.summary));
-            }
+            const manifestMark = (at) => manifest +
+                `[window] start=${at} count=${golden.length}\n` +
+                wholeGolden.join('');
+            const start = wsNextRuleWindow(state.golden_injected_fingerprint, golden.length, manifestMark, true);
+            goldenMarkLines.push(manifestMark(start));
             const rotated = [...golden.slice(start), ...golden.slice(0, start)];
             let deferredUsed = 0;
             for (const node of rotated) {
@@ -5384,6 +5378,24 @@ function wsRulesNotShownLine(rules, count, namespace) {
             ? memoryTool
             : 'neurostrata_get_snapshot';
     return `[NeuroStrata Golden Rules Not Shown] count=${count} | ids:${ids.join(',')} | expand:${tool}\n`;
+}
+/** Where the next window of overflowing Golden Rules starts: one rule after
+ *  the window last delivered. `sent` is the rules mark the injection gate
+ *  recorded on delivery (`golden_injected_fingerprint`), and `markOf(at)` is
+ *  the mark this branch gives the window starting at `at`. Progress counts
+ *  delivered windows only, so a call or turn that delivers nothing never
+ *  skips one, and no lifetime counter can latch it. A mark that matches no
+ *  window (nothing sent yet this epoch, or a rule added, removed or edited
+ *  since) starts again at the list head. `wrap` keeps rotating; otherwise
+ *  the window rests on the last one once every rule has led one.
+ */
+function wsNextRuleWindow(sent, count, markOf, wrap) {
+    for (let at = 0; at < count; at++) {
+        if (wsSha(markOf(at)) !== sent)
+            continue;
+        return wrap ? (at + 1) % count : Math.min(at + 1, count - 1);
+    }
+    return 0;
 }
 /** Whole Golden Rules in list order while they fit, then the line naming the
  *  rest. `lines[i]` is the rendered line of `rules[i]`; `fits` says whether a
@@ -6386,11 +6398,6 @@ export async function runWorkingSetToolCycle(input) {
     }
     const state = await loadWorkingSet(scope);
     const parent = wsActiveParent(scope);
-    // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone;
-    // the deferred-rule window still advances on every call.
-    if (!input.advanceTurn)
-        state.rule_window_seq =
-            state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1;
     const final = wsFinalize(state, scope, parent);
     // The send decision is "this frame was never injected", nothing else: a
     // stale frame_fingerprint leg must not resend an already-injected frame

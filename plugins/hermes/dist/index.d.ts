@@ -675,8 +675,9 @@ export interface WorkingSetState {
     session_id: string;
     epoch: number;
     turn_seq: number;
-    /** Rotation cursor for the deferred Golden Rule window. It is separate from
-     *  the turn clock so tool calls rotate rules without aging the working set. */
+    /** Retired rotation counter, kept so older session files still load. The
+     *  deferred Golden Rule window now follows the delivered rules mark
+     *  (`golden_injected_fingerprint`); nothing reads or advances this. */
     rule_window_seq: number;
     active_turn_id: string | null;
     recent_event_ids: string[];

@@ -239,6 +239,7 @@ import {
   runWorkingSetToolCycle,
   runWorkingSetContextCycle,
   runWorkingSetTurnBoundary,
+  workingSetInjection,
   markWorkingSetTouches,
   wsSyncBridges,
   wsRecallMemoryIds,
@@ -12567,14 +12568,30 @@ describe('working-set GC cycles, sweep, and rendering', () => {
         summary: 's'.repeat(512)
       })
     )
-    const frames = [0, 1, 2, 3, 4].map((turn) =>
-      renderWorkingSetFrame(
+    // Each call follows the window last delivered: the rules mark it left.
+    const frames = []
+    let sent = '0'.repeat(64)
+    for (let call = 0; call < rules.length; call++) {
+      const frame = renderWorkingSetFrame(
         wsState(scope, {
           roots: [...rules, ...wsBigTaskHeaders()],
-          turn_seq: turn
+          golden_injected_fingerprint: sent
         }),
         {}
       )
+      frames.push(frame)
+      sent = frame.goldenFingerprint
+    }
+    // The window after the last one wraps to the list head.
+    assert.equal(
+      renderWorkingSetFrame(
+        wsState(scope, {
+          roots: [...rules, ...wsBigTaskHeaders()],
+          golden_injected_fingerprint: sent
+        }),
+        {}
+      ).goldenFingerprint,
+      frames[0].goldenFingerprint
     )
     for (const frame of frames) {
       assert.ok(frame.text.includes('[NeuroStrata Golden Rule Manifest]'))
@@ -12661,8 +12678,10 @@ describe('working-set GC cycles, sweep, and rendering', () => {
         })
       )
       wsParent(root, wsState(scope, { roots: rules }))
-      const cycle = (eventId) =>
-        runWorkingSetToolCycle({
+      // Each frame goes through the injection gate, as a hook sends it: the
+      // window moves on only once the previous one was delivered.
+      const cycle = async (eventId) => {
+        const result = await runWorkingSetToolCycle({
           scope,
           eventId,
           toolName: 'Bash',
@@ -12672,6 +12691,9 @@ describe('working-set GC cycles, sweep, and rendering', () => {
           isError: false,
           advanceTurn: false
         })
+        await workingSetInjection(scope, result)
+        return result
+      }
       const first = await cycle('rotate-1')
       const second = await cycle('rotate-2')
       for (const { frame } of [first, second]) {
@@ -12687,7 +12709,7 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       assert.notEqual(firstShown(first.frame), firstShown(second.frame))
       assert.notEqual(second.goldenFingerprint, first.goldenFingerprint)
       // After one call per rule, every rule has been sent and the window
-      // rests at the list start, so the rules block stops changing.
+      // rests on the last one, so the rules block stops changing.
       const seen = new Set(
         [first.frame, second.frame].map((f) => firstShown(f))
       )
@@ -12699,12 +12721,70 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       assert.equal(seen.size, 5)
       const rest = await cycle('rotate-7')
       assert.equal(rest.goldenFingerprint, last.goldenFingerprint)
-      assert.equal((await loadWorkingSet(scope)).rule_window_seq, 7)
       assert.equal(
         (await loadWorkingSet(scope)).turn_seq,
         0,
         'tool cycles must not advance the TTL turn'
       )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rotates Golden Rules that arrive late in the session by delivered windows, not by lifetime counters', async () => {
+    const root = canonicalTempDir('ns-core-ws-late-rotate-')
+    try {
+      const scope = wsScope(root)
+      const rule = (i, text = 's'.repeat(512)) =>
+        wsNode(`rule:late-${i}-${'x'.repeat(900)}`, 'golden_rule', {
+          label: `r${i}`,
+          summary: text
+        })
+      const rules = Array.from({ length: 5 }, (_, i) => rule(i))
+      // The rules overflow only from turn 10 on, after many tool calls: the
+      // turn and tool counters are already past the rule count.
+      wsParent(
+        root,
+        wsState(scope, { roots: rules, turn_seq: 10, rule_window_seq: 40 })
+      )
+      const lead = (frame) =>
+        frame
+          .split('\n')
+          .find((line) => line.startsWith('  - rule:'))
+          .match(/late-(\d)/)[1]
+      const call = async (eventId, options) => {
+        const result = await runWorkingSetToolCycle({
+          scope,
+          eventId,
+          toolName: 'Bash',
+          toolInput: { command: 'true' },
+          rawText: 'ok\n',
+          outputIsText: true,
+          isError: false,
+          advanceTurn: false,
+          ...(options?.subagent ? { subagent: true } : {})
+        })
+        await workingSetInjection(scope, result, options)
+        return lead(result.frame)
+      }
+      const leads = [await call('late-1')]
+      // A subagent call sees the frame but records no delivery for the main
+      // agent, and a Stop boundary delivers nothing: neither moves the window.
+      assert.equal(await call('late-sub', { subagent: true }), '1')
+      await runWorkingSetTurnBoundary(scope, 'late-stop', 'turn-11', true)
+      for (let i = 2; i <= 5; i++) leads.push(await call(`late-${i}`))
+      assert.deepEqual(leads, ['0', '1', '2', '3', '4'])
+      // A changed rule set starts the rotation over, so the edited rules
+      // arrive in list order again.
+      const held = await loadWorkingSet(scope)
+      assert.notEqual(held.golden_injected_mac, '', 'a delivery was recorded')
+      // Same length, so the stored root order (by byte cost) still holds.
+      held.roots = held.roots.map((node) =>
+        node.id === rules[3].id ? rule(3, 'C' + 's'.repeat(511)) : node
+      )
+      wsParent(root, held)
+      assert.equal(await call('late-edit-1'), '0')
+      assert.equal(await call('late-edit-2'), '1')
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -15649,14 +15729,7 @@ describe('PR #435 regression tests', () => {
       // pre-boundary marks, and another writer can leave frame_fingerprint
       // out of step with the frame last_injected_fingerprint was taken from.
       // (A tool cycle itself persists both from the same finalized frame.)
-      // Rewind rule_window_seq so the next no-op tool cycle (which increments
-      // it once for advanceTurn:false) lands on the same value and produces
-      // the same finalized fingerprint.
       session.working_set.frame_fingerprint = '0'.repeat(64)
-      session.working_set.rule_window_seq =
-        (session.working_set.rule_window_seq ?? 0) === 0
-          ? 0
-          : session.working_set.rule_window_seq - 1
       writeFileSync(sessionFile, JSON.stringify(session))
 
       const second = await runWorkingSetToolCycle({
@@ -17417,15 +17490,14 @@ describe('golden rules once per epoch: workingSetInjection', () => {
           summary: 'the point'
         })
       )
+      // Each call follows the window last delivered: the rules mark it left.
+      let sent = '0'.repeat(64)
       for (let i = 0; i < 3; i++) {
         const frame = core.renderWorkingSetFrame(
-          wsState(scope, {
-            roots,
-            turn_seq: i,
-            rule_window_seq: 0
-          }),
+          wsState(scope, { roots, golden_injected_fingerprint: sent }),
           parent
         )
+        sent = frame.goldenFingerprint
         assert.ok(Buffer.byteLength(frame.text) <= 4096, frame.text)
         assert.equal(frame.goldenBranch, 'partial')
         // Each call leads with the next rule, whole; the rest are named.

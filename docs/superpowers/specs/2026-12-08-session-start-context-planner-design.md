@@ -105,11 +105,12 @@ intentional: it replaces, it does not duplicate.
 
 When even the shortened Golden Rules cannot fit, the frame renders the
 manifest (`count`, `ids_sha256`, expand hint) and then a window of the rules
-themselves. The window starts at `(turn_seq + rule_window_seq) % count`:
-`turn_seq` advances with turns, and `rule_window_seq` advances on every tool
-cycle that does not advance a turn, so each later tool call starts where the
-previous one stopped and every rule is delivered within `count` calls. The
-manifest keeps the set identifiable while the window drains it.
+themselves. The window starts one rule after the window last delivered, read
+from the stored rules mark (`golden_injected_fingerprint`), so only a delivery
+moves it: a call or turn that delivers nothing never skips a window, and every
+rule is delivered within `count` deliveries. A mark that names no window of the
+current rules (nothing sent yet, or a rule changed) starts again at the list
+head. The manifest keeps the set identifiable while the window drains it.
 
 ### 3.4 A cold daemon does not hold session start
 

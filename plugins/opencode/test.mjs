@@ -1188,7 +1188,6 @@ test('hook runner rotates the deferred Golden Rules window on PostToolUse', asyn
     const saved = JSON.parse(
       readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
     )
-    assert.equal(saved.working_set.rule_window_seq, 6)
     assert.equal(saved.working_set.turn_seq, 0)
   } finally {
     rmSync(root, { recursive: true, force: true })
