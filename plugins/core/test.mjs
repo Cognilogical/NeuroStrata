@@ -18268,19 +18268,7 @@ describe('session lifecycle reports reach the daemon', () => {
       const result = await client.postSessionEvent(body())
       assert.deepEqual(result, { ok: true, status: 200 })
       assert.equal(d.seen[0].path, '/session/event')
-      // A new report is stamped with its event time and identity, so a
-      // resend of it is a replay to the daemon, not a new end.
-      const {
-        occurred_at: occurredAt,
-        event_id: eventId,
-        ...rest
-      } = d.seen[0].body
-      assert.deepEqual(rest, body())
-      assert.ok(!Number.isNaN(Date.parse(occurredAt)), 'stamped event time')
-      assert.equal(typeof eventId, 'string', 'stamped identity')
-      // A resend carries the same identity and time, unchanged.
-      await client.postSessionEvent(d.seen[0].body)
-      assert.deepEqual(d.seen[1].body, d.seen[0].body)
+      assert.deepEqual(d.seen[0].body, body())
     } finally {
       d.server.close()
     }
@@ -19542,11 +19530,10 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         token: null,
         timeoutMs: 5000
       })
-      // The daemon takes the first, then fails. The flush sends queued
-      // reports through the raw postSessionReport.
-      const original = client.postSessionReport.bind(client)
+      // The daemon takes the first, then fails.
+      const original = client.postSessionEvent.bind(client)
       let calls = 0
-      client.postSessionReport = async (b) =>
+      client.postSessionEvent = async (b) =>
         ++calls === 1 ? original(b) : { ok: false, status: 503 }
       assert.equal(await client.flushSessionEvents(root), false)
       assert.deepEqual(

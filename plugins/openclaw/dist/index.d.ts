@@ -406,14 +406,7 @@ export declare class NeuroStrataMCPClient {
      * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
      * older daemon without the route gives `{ok: false, status: 404}`.
      */
-    /** Posts one report once, without the queue. A report that has no event
-     *  time or identity yet is a new one: it is stamped with both, so the
-     *  daemon can still tell a later resend of it from a new end. A report
-     *  that already carries them is sent as it is. */
     postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
-    /** Posts a report exactly as given: the flush sends a queued report
-     *  this way, so one an older plugin queued keeps having no event_id. */
-    private postSessionReport;
     /**
      * Whether the daemon may not know yet that the context was emptied: a
      * report is still queued after a retry, or one is in flight. A file
