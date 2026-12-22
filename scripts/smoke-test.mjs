@@ -1800,7 +1800,7 @@ function survived(was, now) {
   return changedField(was, now) === null
 }
 
-/** Fields whose appearance would retire a row that had none. */
+/** Fields that can retire a row when they appear; `retires` reads the value. */
 const RETIRING = [
   'archived',
   'retired',
@@ -1834,7 +1834,7 @@ function changedField(was, now, at = '') {
     if (c) return c
   }
   for (const k of Object.keys(now))
-    if (!(k in was)) {
+    if (!Object.hasOwn(was, k)) {
       const r = retiring(now[k], k)
       if (r) return `${at ? `${at}.` : ''}${r} appeared`
     }
@@ -1842,9 +1842,27 @@ function changedField(was, now, at = '') {
 }
 
 /** The path of a retiring field set anywhere in an added value, or null. */
+/** Whether field `k` with value `v` retires a row, as the store reads it:
+ *  archived_flag() in src/lexical.rs, is_retired_at() in
+ *  src/formal_kernel.rs, and lifecycle states other than "active". */
+function retires(k, v) {
+  const flag = (x) =>
+    x === true ||
+    (typeof x === 'number' && x !== 0) ||
+    x === 'true' ||
+    x === '1'
+  if (k === 'archived' || k === 'retired') return flag(v)
+  if (k === 'superseded_by') return v != null
+  if (k === 'valid_to') {
+    const t = typeof v === 'number' ? v * (v < 1e12 ? 1000 : 1) : Date.parse(v)
+    return v != null && !(t > Date.now())
+  }
+  if (k === 'lifecycle_state') return v != null && v !== 'active'
+  return false
+}
+
 function retiring(v, at) {
-  if (RETIRING.includes(at.split('.').at(-1)) && v != null && v !== false)
-    return at
+  if (retires(at.split('.').at(-1), v)) return `${at} = ${JSON.stringify(v)}`
   if (!v || typeof v !== 'object') return null
   for (const [k, x] of Object.entries(v)) {
     const r = retiring(x, `${at}.${k}`)
