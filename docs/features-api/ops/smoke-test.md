@@ -144,7 +144,7 @@ the session's checks fail with "capture limit reached".
 
 ## What a run costs
 
-With the model already in the volume, a full run took about two minutes on a
+With the model already in the volume, a full run took about six minutes on a
 two-core container. The first run with a new volume adds about a minute for
 the model download. The daemon peaked at about 1.1 GB. Every run so far finished without running out
 of memory in a container limited to 2 GB, which it reaches only with the system's file cache included.
@@ -155,17 +155,24 @@ The three agent programs are installed from npm on each run.
 These checks fail on main today because of open bugs, not because of the
 script:
 
-- `rules` and `corrected-rule`, in all three agents: session start reads the
+- `rules` and `corrected-rule`, in every agent: session start reads the
   pinned rules from `.NeuroStrata/active_session.json`, which is not rewritten
   when a rule is added or corrected.
-- `opencode next`: an OpenCode session does not show the last handoff note.
-- `opencode after-compact`: after OpenCode compacts, the next request does not
+- `opencode next` and `opencode-code next`: an OpenCode session does not show
+  the last handoff note.
+- `opencode after-compact` and `opencode-code after-compact`: after OpenCode
+  compacts, the next request does not
   carry the handoff note. Claude Code and Codex do.
 - `claude file-memory` and `codex file-memory`: the plugin sends a known epoch
   of 0 from a process that has seen none, and Claude Code and Codex start a new
   process for every hook, so the fact is sent again on every touch.
-- `mid-rule`, in all three agents: NeuroStrata does not yet send a corrected
+- `mid-rule`, in every agent: NeuroStrata does not yet send a corrected
   rule to sessions that are already running.
+- `worktree-compact` and `worktree-end`, in Claude Code and OpenCode: the
+  daemon refuses the compaction and end reports of a session whose claim names
+  another worktree, so no note is written and the claim stays live.
+- `subagent`, in Claude Code, Codex and OpenCode: the subagent's first request does not carry
+  its parent's task.
 
 v1.19.1 writes `storage_hygiene.buffer_pool_mb` into every new config, and
 newer programs refuse that megabyte key by design. Before `upgrade` starts the
@@ -182,6 +189,9 @@ handoff notes either, so `compact`, `after-compact`, `end` and `next` fail.
 - The `claim` check reads the refusal's `[code: ...]`. Programs older than
   those codes are judged by the refusal's wording plus an unchanged live
   holder.
+- Codex starts subagents only with its `multi_agent_v2` feature, which the
+  test turns on. `codex exec` refuses `wait_agent`, so the parent waits with a
+  short `sleep` while its subagent runs.
 - Codex reads files through its shell, which brings no memory tied to a file.
   The test checks an edit there instead.
 - Codex runs with `gpt-5.5`, the newest model this Codex version knows that

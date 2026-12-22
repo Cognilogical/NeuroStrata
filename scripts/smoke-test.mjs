@@ -1215,18 +1215,20 @@ const codex = {
   }),
   // spawn_agent is one of the tools Codex defers behind tool_search; a call
   // by name reaches it, as the NeuroStrata calls do.
-  // multi_agent_v2 offers spawn_agent and wait_agent in the collaboration
-  // namespace; a subagent runs beside its parent, which waits for it.
+  // multi_agent_v2 offers spawn_agent in the collaboration namespace. The
+  // subagent runs beside its parent, which `codex exec` refuses to wait for
+  // with wait_agent, so the parent sleeps meanwhile.
   spawn: (p) => ({
     tool: 'spawn_agent',
     server: 'collaboration',
-    args: { task_name: 'look', message: `Please look at ${p.plain}.` }
+    args: {
+      task_name: 'look',
+      message: `Please look at ${p.plain}.`,
+      fork_turns: 'none'
+    }
   }),
-  waitChild: {
-    tool: 'wait_agent',
-    server: 'collaboration',
-    args: { timeout_ms: 60_000 }
-  },
+  waitChild: { tool: 'exec_command', args: { cmd: 'sleep 15' } },
+  encryptsTasks: true,
   edit: (p, file, from, to) => ({
     tool: 'apply_patch',
     patch: `*** Begin Patch\n*** Update File: ${file}\n@@\n-${from}\n+${to}\n*** End Patch`
@@ -2160,14 +2162,19 @@ async function subagentSession(a) {
   const s = { at: {} }
   const asked = `Please look at ${p.plain}.`
   // Whose request it is shows in its first user message: the parent's is
-  // the prompt, the subagent's is what the parent asked it.
+  // the prompt, the subagent's is what the parent asked it. The subagent
+  // starts without the parent's history.
   const fromChild = (index) => {
     const body = s.model?.work[index]?.body ?? {}
-    const first = (body.messages ?? body.input ?? []).find(
-      (m) => m.role === 'user'
+    const said = (body.messages ?? body.input ?? [])
+      .filter((m) => m.role === 'user')
+      .map((m) => JSON.stringify(m.content ?? ''))
+    // Codex sends the subagent its task encrypted, so only the parent's
+    // prompt tells them apart there.
+    return (
+      !said.some((t) => t.includes('Please start.')) &&
+      (a.encryptsTasks || said.some((t) => t.includes(asked)))
     )
-    const text = JSON.stringify(first?.content ?? '')
-    return text.includes(asked) && !text.includes('Please start.')
   }
   // The parent waits for its subagent in Claude Code and OpenCode, but the
   // order is read from each request, not assumed.
@@ -2176,8 +2183,11 @@ async function subagentSession(a) {
       s.at.child ??= index
       return { say: 'Looked.' }
     }
-    if (a.waitChild && !s.waited) {
+    // A parent that goes on before its subagent asked waits once; its
+    // request after the wait is one turn more.
+    if (a.waitChild && !s.waited && s.at.child === undefined) {
       s.waited = true
+      s.model.turns.unshift(next)
       return a.waitChild
     }
     s.afterChild = await readTask(client, HOME, p)
@@ -2194,8 +2204,7 @@ async function subagentSession(a) {
       return a.spawn(p)
     },
     next,
-    next,
-    ...(a.waitChild ? [next] : [])
+    next
   ]
   const model = { work: [] }
   s.model = model
