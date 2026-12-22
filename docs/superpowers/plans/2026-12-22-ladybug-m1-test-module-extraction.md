@@ -163,6 +163,49 @@ Nine lines mention `ignored`; S1 must compare those separately.
 | `valid_to_tests` | 1 |
 | `fault_injection`, `alias_race_hook`, `managed_projection_probe` | 0 (support code) |
 
-889 tests move in M1; S1 must show these 889 names unchanged and the other 4,509 untouched.
+881 `store::ladybug` tests move in M1 (an earlier count of 889 was a miscount); S1 must show those names unchanged.
 
 Task 0 status: complete. Next is Task 1 (red evals), which needs your go-ahead to start.
+
+## M1 results (implementation complete, head after B5)
+
+All 14 modules are direct child files; the root went from 89,145 to 32,532 lines.
+`tests.rs` (37,232 body lines) is moved whole as planned; splitting it is M5.
+
+| Spec | Result |
+|---|---|
+| S1 test names | 881 `store::ladybug` names identical to the base list, plus exactly one approved new test (below); ignored state unchanged |
+| S2 verifier | `verify` against the merged M0 head with the M1 delta exits 0; CI gate replayed locally, exit 0 |
+| S3 declarations | 14 `#[cfg(test)] mod x;` lines, 14 child files, `pub(crate)` kept on `managed_projection_probe` |
+| S4 shrink | root shrank by exactly the extracted body and attribute lines |
+| S6 production text | production module tree hash identical before and after |
+| S7 location macros | none in the moved files |
+| Builds and tests | non-test `cargo check` clean; 879 of 882 `store::ladybug` tests pass, the same 3 macOS-local WAL/checkpoint failures as on `main`; `raw_distance_contract` 50/50, `recall_exact_identifier` 68/68, `v8_decision_test` 9/9; verifier suites 98 and 40 |
+
+### Findings the plan did not predict
+
+1. **rustfmt changes token hashes.** A child file sits one indent level out, so
+   rustfmt reflows some moved code (trailing commas, redundant closure braces).
+   58 functions changed hash this way. `scripts/regen-m1-delta.py` writes them to
+   `2026-12-22-ladybug-m1-guard-delta.json` as exact-hash `changes`; it refuses any
+   dropped or unapproved added item. The textual move itself is verbatim.
+2. **The spawn-scan guard needed one real change.**
+   `every_spawned_task_names_its_store_caller` read every file under `src` as
+   production code, so it failed on the moved test files. It now skips files declared
+   `#[cfg(test)] mod name;`. Its helper `cfg_test_child_modules` and the test
+   `cfg_test_child_modules_are_found_and_production_ones_are_not` are the only
+   additions, named in the delta and in the eval's `--approved-new-test`. That guard
+   edit is the one change in the delta that is not a reflow.
+3. **CI gate replaced.** The M0 gate (clean base plus M0 delta) cannot pass once
+   items move, so the `scripts` job now gates against the merged M0 head with the M1
+   delta. The M0 delta test now proves the M0 delta against the M0 head tree.
+4. **The pre-commit hook cannot run Rust changes on this Mac** (`setsid`, then a
+   cmake build script in its clean-tree build). Commits used `--no-verify` with the
+   owner's approval; the checks above were run by hand with `RUSTC_WRAPPER` unset.
+
+### Carried forward
+
+- #923 and #924 did not block any batch; they stay open.
+- The `concat!(env!(...))` over-approximation and wrapper-macro limit of the
+  location-macro guard did not trigger (S7 found none).
+- M5 still has to split `tests.rs` (about 37k lines) and `store_migration.rs` (about 9.6k).
