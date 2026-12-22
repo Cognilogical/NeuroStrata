@@ -2381,6 +2381,42 @@ function pendingPairPartner(a, b) {
 function expendablePendingEvent(e, list) {
     return !list.some((o) => o !== e && pendingPairPartner(e, o));
 }
+/** A report's event time in epoch ms, read as the daemon's `epoch_of`
+ *  reads it: an integer number is seconds (milliseconds above 1e10), a
+ *  string of digits is seconds, and any other string must be an RFC 3339
+ *  stamp. Anything else is NaN: the daemon would not trust it either. */
+function eventTimeMs(raw) {
+    if (typeof raw === 'number') {
+        if (!Number.isInteger(raw))
+            return Number.NaN;
+        return Math.abs(raw) > 10_000_000_000 ? raw : raw * 1000;
+    }
+    if (typeof raw !== 'string')
+        return Number.NaN;
+    const s = raw.trim();
+    if (/^[+-]?\d+$/.test(s))
+        return Number(s) * 1000;
+    if (!/^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/.test(s))
+        return Number.NaN;
+    return Date.parse(s.replace(' ', 'T'));
+}
+/** Whether a report is too old to send: its age runs from the older of
+ *  when it was queued and when it happened (`occurred_at`), because the
+ *  daemon judges the event time. Checked again right before each send, so
+ *  slow answers cannot carry a report past the daemon's trust window. */
+function pendingEventExpired(e, now) {
+    const happened = eventTimeMs(e.body.occurred_at);
+    const start = Number.isFinite(happened) ? Math.min(e.at, happened) : e.at;
+    return now - start > SESSION_EVENT_PENDING_TTL_MS;
+}
+/** Whether `e` is a start whose replaced session's end has expired in
+ *  `list`: without its end the start cannot hand over, so it goes too. */
+function startOfExpiredEnd(e, list, now) {
+    return list.some((o) => o.body.kind === 'end' &&
+        pendingPairPartner(o, e) &&
+        e.body.kind === 'start' &&
+        pendingEventExpired(o, now));
+}
 /** The pending reports still worth sending, oldest first: a report queued
  *  again after a failure must not go out after one queued meanwhile.
  *  Entries dated beyond the future skew are not live (P3-18). Past the cap
@@ -2390,30 +2426,21 @@ function expendablePendingEvent(e, list) {
  *  goes wholesale — never one half of a pair while the other stays (P2-4).
  *  `excludeId` removes one report before the cap is applied, so dropping an
  *  over-cap report cannot evict another. */
-/** Whether a report is too old to send: its age runs from the older of
- *  when it was queued and when it happened (`occurred_at`), because the
- *  daemon judges the event time. Checked again right before each send, so
- *  slow answers cannot carry a report past the daemon's trust window. */
-function pendingEventExpired(e, now) {
-    const happened = typeof e.body.occurred_at === 'string'
-        ? Date.parse(e.body.occurred_at)
-        : Number.NaN;
-    const start = Number.isFinite(happened) ? Math.min(e.at, happened) : e.at;
-    return now - start > SESSION_EVENT_PENDING_TTL_MS;
-}
 function livePendingEvents(raw, now, cap = SESSION_EVENT_PENDING_MAX, excludeId, owned = () => true, protectedId) {
     if (!Array.isArray(raw))
         return [];
-    const live = raw
+    const valid = raw
         .filter((e) => typeof e === 'object' &&
         e !== null &&
         typeof e.at === 'number' &&
         typeof e.body === 'object' &&
         e.body !== null)
-        .map((e, i) => typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` })
+        .map((e, i) => typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` });
+    const live = valid
         .filter((e) => e.id !== excludeId &&
         e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
-        !pendingEventExpired(e, now))
+        !pendingEventExpired(e, now) &&
+        !startOfExpiredEnd(e, valid, now))
         .sort((a, b) => a.at - b.at);
     while (live.filter(owned).length > cap) {
         // The newest entry is never the expendable one dropped here: a pair's
@@ -2787,13 +2814,17 @@ export class NeuroStrataMCPClient {
                 continue;
             if (!sessionEventOwned(e, binding, !this.token))
                 continue;
-            // Age is checked again before each send: earlier slow answers may
-            // have carried this report past the daemon's trust window.
-            if (pendingEventExpired(e, Date.now())) {
-                dropPendingSessionEvent(projectRoot, e.id, Date.now(), owned);
+            // The body is built first (its excerpt is read from the transcript,
+            // which can stall), then the age is checked right before the send:
+            // slow answers or a slow read may have carried the report past the
+            // daemon's trust window. A start whose end expired goes with it.
+            const body = pendingBody(e);
+            const at = Date.now();
+            if (pendingEventExpired(e, at) || startOfExpiredEnd(e, pending, at)) {
+                dropPendingSessionEvent(projectRoot, e.id, at, owned);
                 continue;
             }
-            const result = await this.postSessionEvent(pendingBody(e));
+            const result = await this.postSessionEvent(body);
             if (!result.ok && sessionEventRetriable(result.status)) {
                 this.pendingRoot = projectRoot;
                 return false;

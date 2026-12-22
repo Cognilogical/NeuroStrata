@@ -18772,6 +18772,8 @@ import {
   sessionEventAuthBinding,
   SESSION_EVENT_PENDING_TTL_MS
 } from './dist/index.js'
+import fsModule from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 
 describe('pending lifecycle reports stay until the daemon takes them', () => {
   /** Records each report; `state.status` answers it ('hang' never does). */
@@ -19635,29 +19637,32 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
   })
 
   it('a report is checked for age right before each send, so slow answers never carry one past the window', async () => {
+    // A fake clock: each answer moves it 1 s, so the test does not depend
+    // on real time.
+    let clock = Date.now()
     const received = []
     const server = http.createServer((req, res) => {
       let text = ''
       req.on('data', (c) => (text += c))
       req.on('end', () => {
-        received.push({ body: JSON.parse(text), at: Date.now() })
-        setTimeout(() => {
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
-        }, 1000)
+        received.push({ body: JSON.parse(text), at: clock })
+        clock += 1000
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
       })
     })
     await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    const now = mock.method(Date, 'now', () => clock)
     const root = folder()
     try {
-      const now = Date.now()
+      const start = clock
       const ttl = SESSION_EVENT_PENDING_TTL_MS
       // Left to live: 0.5 s, 1.5 s, 1.8 s and a fresh one. Each answer
       // takes 1 s, so the third is past the window when its turn comes.
-      queuePendingSessionEvent(root, report('end', 'ses-a'), now - ttl + 500)
-      queuePendingSessionEvent(root, report('end', 'ses-b'), now - ttl + 1500)
-      queuePendingSessionEvent(root, report('end', 'ses-c'), now - ttl + 1800)
-      queuePendingSessionEvent(root, report('end', 'ses-d'), now)
+      queuePendingSessionEvent(root, report('end', 'ses-a'), start - ttl + 500)
+      queuePendingSessionEvent(root, report('end', 'ses-b'), start - ttl + 1500)
+      queuePendingSessionEvent(root, report('end', 'ses-c'), start - ttl + 1800)
+      queuePendingSessionEvent(root, report('end', 'ses-d'), start)
       const client = new LifecycleClient({
         endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
         token: null,
@@ -19675,8 +19680,115 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         )
       assert.deepEqual(pendingOf(root), [])
     } finally {
+      now.mock.restore()
       server.closeAllConnections?.()
       server.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('the age is checked after the transcript is read, right before the send', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    const transcript = join(root, 'transcript.jsonl')
+    writeFileSync(
+      transcript,
+      JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: 'Done.' }] }
+      })
+    )
+    let clock = Date.now()
+    const now = mock.method(Date, 'now', () => clock)
+    const realOpen = fsModule.openSync
+    try {
+      queuePendingSessionEvent(
+        root,
+        report('end', 'ses-a'),
+        clock - SESSION_EVENT_PENDING_TTL_MS + 1000,
+        transcript
+      )
+      // A transcript read that stalls past the report's last second.
+      fsModule.openSync = (path, ...rest) => {
+        if (path === transcript) clock += 5000
+        return realOpen(path, ...rest)
+      }
+      syncBuiltinESMExports()
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(d.reports, [], 'the expired report is not sent')
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      fsModule.openSync = realOpen
+      syncBuiltinESMExports()
+      now.mock.restore()
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('an occurred_at in epoch seconds is aged as the daemon reads it', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const old = String(
+        Math.floor(
+          (Date.now() - SESSION_EVENT_PENDING_TTL_MS - 20 * 1000) / 1000
+        )
+      )
+      queuePendingSessionEvent(root, {
+        ...report('end', 'ses-a'),
+        occurred_at: old
+      })
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      const sent = await client.sendSessionEvent(
+        { ...report('end', 'ses-b'), occurred_at: old },
+        root
+      )
+      assert.equal(sent.ok, false)
+      assert.deepEqual(d.reports, [], 'neither stale report is sent')
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('an expired end takes its queued start with it, and later reports still go out', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const now = Date.now()
+      const ttl = SESSION_EVENT_PENDING_TTL_MS
+      queuePendingSessionEvent(root, report('end', 'ses-a'), now - ttl - 1000)
+      queuePendingSessionEvent(
+        root,
+        { ...report('start', 'ses-b'), replaces: 'ses-a' },
+        now - ttl + 1000
+      )
+      queuePendingSessionEvent(root, report('compact', 'ses-c'), now)
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports.map((r) => `${r.kind}:${r.session_id}`),
+        ['compact:ses-c']
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
       rmSync(root, { recursive: true, force: true })
     }
   })
