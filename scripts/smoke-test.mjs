@@ -1827,20 +1827,24 @@ function changedField(was, now, at = '') {
   return null
 }
 
-/** The path of a retiring field set anywhere in an added value, or null. */
-/** The rule and fact still come up in NeuroStrata's own search, which
- *  leaves out retired rows, so the store itself judges that they are live. */
+/** The rule and fact still come up, by id, in NeuroStrata's own search,
+ *  which leaves out retired rows, and the task is still listed: the store
+ *  itself judges that they are live. */
 async function stillLive(mcp, p) {
-  for (const [what, word, query] of [
-    ['rule', p.rule, `Keep the word ${p.rule} in mind.`],
-    ['fact', p.fact, `The linked file needs the word ${p.fact}.`]
+  for (const [what, id, query] of [
+    ['rule', p.ruleId, `Keep the word ${p.rule} in mind.`],
+    ['fact', p.factId, `The linked file needs the word ${p.fact}.`]
   ]) {
     const text = await mcp.call('neurostrata_search_memory', {
       namespace: p.ns,
       query
     })
-    need(text.includes(word), `the ${what} no longer comes up in search`)
+    // The row itself, by id: a replacement row with the same words would
+    // hide a retired original.
+    need(text.includes(id), `the ${what} no longer comes up in search`)
   }
+  const tasks = await mcp.call('neurostrata_task_list', { namespace: p.ns })
+  need(tasks.includes(p.taskId), 'the task is no longer listed')
 }
 
 async function kept() {
