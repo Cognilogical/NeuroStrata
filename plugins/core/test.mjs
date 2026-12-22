@@ -2609,6 +2609,63 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('a read is held until its hook confirms it, so a lost reply is resent', async () => {
+    const ledger = new Map()
+    // A Claude Code read: the hook confirms its touch before it exits.
+    let mock = await touchDaemon({ ledger })
+    try {
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Read',
+        tool_input: { file_path: 'src/foo.ts' },
+        session_id: 's-read'
+      })
+      const [touch, settle] = mock.counters.contextPlanArgs
+      assert.equal(touch.pending, true, 'a read is sent held')
+      assert.ok(touch.request_id)
+      assert.deepEqual(settle?.settled, [touch.request_id], 'and confirmed')
+    } finally {
+      mock.server.close()
+      resetModuleState()
+    }
+    // The next hook is a new process: the confirmed read holds the memory.
+    mock = await touchDaemon({ ledger })
+    try {
+      const again = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's-read',
+        pending: true
+      })
+      assert.equal(again[0].snippets.length, 0, 'sent once')
+    } finally {
+      mock.server.close()
+      resetModuleState()
+    }
+    // A reply that never reached the agent is never confirmed: the next
+    // process gets the memory again, a duplicate rather than a gap. (Its
+    // own session: the mock gives every file the same memory.)
+    mock = await touchDaemon({ ledger })
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/bar.ts'], {
+        sessionId: 's-lost',
+        pending: true
+      })
+    } finally {
+      mock.server.close()
+      resetModuleState()
+    }
+    mock = await touchDaemon({ ledger })
+    try {
+      const resent = await prefetchMemoriesForFiles('pref-ns', ['src/bar.ts'], {
+        sessionId: 's-lost',
+        pending: true
+      })
+      assert.equal(resent[0].snippets.length, 1, 'the lost reply is resent')
+    } finally {
+      mock.server.close()
+      resetModuleState()
+    }
+  })
+
   it('a memory mutation clears only the mutating session pending touches (F0465)', async () => {
     const { server } = await touchDaemon({ ledger: new Map() })
     try {

@@ -9434,6 +9434,8 @@ const executeAfterHandler = async (output, secondArg) => {
                     snippets = await prefetchMemoriesForFile(config.namespace, fp, {
                         recordLedgerDir: config.projectRoot,
                         resolved,
+                        // Confirmed right after the lookup, so a lost reply is resent.
+                        pending: true,
                         sessionId: prefetchSessionId,
                         ...(agentId ? { agentId } : {})
                     });
@@ -9619,8 +9621,12 @@ const executeBeforeHandler = async (input) => {
         recalls = await prefetchMemoriesForFiles(config.namespace, files, {
             recordLedgerDir: config.projectRoot,
             projectRoot: config.projectRoot,
-            // The guard may yet deny a mutating call.
-            pending: isMutatingTool(toolName),
+            // Held until confirmed, reads too: the daemon counts the memories only
+            // once this hook confirms the call went ahead. A reply that never reached
+            // the agent (a timeout, a killed hook) is then sent again after the
+            // daemon's settle window: a duplicate, never a gap. The confirm runs in
+            // this same hook, so no state has to outlive the hook process.
+            pending: true,
             sessionId: prefetchSessionId,
             ...(agentId ? { agentId } : {})
         });
@@ -9969,11 +9975,15 @@ export async function handleHookEvent(event) {
             const canonicalTouch = eventSessionId
                 ? callerSession(eventSessionId, touchSession.agentId)
                 : { sessionId: undefined, agentId: touchSession.agentId };
-            // The guard may yet deny a mutating call.
             recalls = await prefetchMemoriesForFiles(config.namespace, files, {
                 sessionId: canonicalTouch.sessionId,
                 ...(canonicalTouch.agentId ? { agentId: canonicalTouch.agentId } : {}),
-                pending: isMutatingTool(toolNameRaw)
+                // Held until confirmed, reads too: the daemon counts the memories only
+                // once this hook confirms the call went ahead. A reply that never reached
+                // the agent (a timeout, a killed hook) is then sent again after the
+                // daemon's settle window: a duplicate, never a gap. The confirm runs in
+                // this same hook, so no state has to outlive the hook process.
+                pending: true
             });
         }
         const recallBlock = formatFileTouchRecallBlocks(recalls) || undefined;
