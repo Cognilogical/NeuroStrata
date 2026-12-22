@@ -1241,7 +1241,8 @@ const opencode = {
       }
     )
     let exited = false
-    c.done.then(() => (exited = true))
+    c.once('exit', () => (exited = true))
+    let stopped
     try {
       const found = await poll(() => {
         const url = /listening on (http:\/\/\S+)/.exec(c.tail)?.[1]
@@ -1288,8 +1289,15 @@ const opencode = {
       need(!exited, `its server exited on its own: ${lastLines(c.tail)}`)
     } finally {
       killGroup(c, 'SIGTERM')
-      await within(c.done, 10_000, '').catch(() => killGroup(c, 'SIGKILL'))
+      stopped = await within(c.done, 10_000, '').catch(() => {
+        killGroup(c, 'SIGKILL')
+        return 'SIGKILL'
+      })
     }
+    need(
+      [0, 143, 'SIGTERM'].includes(stopped),
+      `its server stopped with ${stopped} instead of ending on SIGTERM`
+    )
   }
 }
 
@@ -1567,7 +1575,10 @@ const firstChecks = {
         s.compacted.handoffs.at(-1).text.trim(),
         p.first
       ),
-      'the handoff note did not reach the first request after the compaction'
+      s.model.added(s.at.afterCompact, noteHead(s.compacted.handoffs.at(-1))) >
+        0
+        ? 'the handoff note reached the first request after the compaction, but not whole'
+        : 'the handoff note did not reach the first request after the compaction'
     )
   },
   end(s, a, p) {
@@ -1640,8 +1651,13 @@ const nextChecks = {
   'next-session': clean,
   async next(s, a, p) {
     const notes = (await readTask(client, HOME, p)).handoffs
-    const latest = notes.at(-1)
-    need(latest?.text.includes(p.second), 'the end note left the store')
+    // The end note as `end` saw it, so a note changed since cannot pass.
+    const latest = a.first && (await a.first()).closed.handoffs.at(-1)
+    need(latest, 'no end note was recorded')
+    need(
+      notes.at(-1)?.text === latest.text,
+      'the end note changed in the store after the session ended'
+    )
     // A second end note that came after the end check shows here.
     const ends = notes.filter((n) => n.reason === a.endReason).length
     need(ends === 1, `${ends} end notes in the store`)
@@ -1651,7 +1667,7 @@ const nextChecks = {
       s.model.addedTogether(0, latest.text.trim(), p.second),
       firstAt(s, noteHead(latest)) < 0
         ? late(s, noteHead(latest), 'the latest handoff note')
-        : 'the handoff note reached the first request cut short, without its paths'
+        : 'the handoff note reached the first request, but not whole'
     )
   },
   'corrected-rule'(s, a, p) {
@@ -1894,7 +1910,8 @@ const compareVersions = (a, b) => {
     if (x[i] === undefined) return -1
     if (y[i] === undefined) return 1
     const [nx, ny] = [/^\d+$/.test(x[i]), /^\d+$/.test(y[i])]
-    if (nx && ny && +x[i] !== +y[i]) return +x[i] - +y[i]
+    if (nx && ny && BigInt(x[i]) !== BigInt(y[i]))
+      return BigInt(x[i]) < BigInt(y[i]) ? -1 : 1
     if (nx !== ny) return nx ? -1 : 1
     if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1
   }

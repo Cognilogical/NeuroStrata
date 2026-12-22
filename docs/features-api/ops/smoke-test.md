@@ -20,7 +20,7 @@ checks only that part.
 | `<agent> file-memory`    | A fact tied to a file reaches the model when the agent touches that file, and only once.                                                              |
 | `<agent> claim`          | A task claimed through the agent is held by the agent's real session, and another session cannot take it.                                             |
 | `<agent> compact`        | Compacting the running session writes a handoff note on the task, with the right reason, and the claim stays live.                                    |
-| `<agent> after-compact`  | The first request after the compaction carries the handoff note back to the agent.                                                                    |
+| `<agent> after-compact`  | The first request after the compaction that offers tools carries the whole handoff note back to the agent.                                            |
 | `<agent> end`            | Ending the session writes a new latest note, after or in place of the compaction note, and ends the claim.                                            |
 | `<agent> session`        | The agent program ran its whole first session and ended without an error.                                                                             |
 | `restart`                | `neurostrata-mcp shutdown` stops the daemon, and the next MCP program starts a new one.                                                               |
@@ -32,9 +32,12 @@ checks only that part.
 
 `<agent>` is `claude`, `codex` or `opencode`. Every check looks for random
 words the script made up, or for the whole text of a note the script read
-from the store, never for NeuroStrata's wording. Two exceptions: `start`
-fails on a message saying the daemon is not running, and `claim` reads the
-refusal's code, or its wording in programs older than the codes. A check that needs
+from the store, never for NeuroStrata's wording. Three exceptions: `start`
+fails on a message saying the daemon is not running, `claim` reads the
+refusal's code, or its wording in programs older than the codes; and
+`compact`, `after-compact`, `end` and `next` find handoff notes in the store by
+their `handoff (<reason>, <time>): ` header, the same way NeuroStrata reads
+them back. A check that needs
 another one which failed prints `FAIL ... not run`, so it never counts as
 passed.
 
