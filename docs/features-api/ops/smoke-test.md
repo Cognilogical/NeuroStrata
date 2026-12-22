@@ -13,22 +13,23 @@ checks only that part.
 
 ## What it checks
 
-| Check                    | What has to happen                                                                                                                                    |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `start`                  | The first MCP program finds no daemon, starts one, and answers a tool call, without saying the daemon is not running.                                 |
-| `<agent> rules`          | A pinned rule is in the session's first request that offers the model tools.                                                                          |
-| `<agent> file-memory`    | A fact tied to a file reaches the model when the agent touches that file, and only once.                                                              |
-| `<agent> claim`          | A task claimed through the agent is held by the agent's real session, and another session cannot take it.                                             |
-| `<agent> compact`        | Compacting the running session writes a handoff note on the task, with the right reason, and the claim stays live.                                    |
-| `<agent> after-compact`  | The first request after the compaction that offers tools carries the whole handoff note back to the agent.                                            |
-| `<agent> end`            | Ending the session writes a new latest note, after or in place of the compaction note, and ends the claim.                                            |
-| `<agent> session`        | The agent program ran its whole first session and ended without an error.                                                                             |
-| `restart`                | `neurostrata-mcp shutdown` stops the daemon, and the next MCP program starts a new one.                                                               |
-| `kept`                   | Rules, facts and tasks read back the same after the restart.                                                                                          |
-| `<agent> next`           | The agent's next session in the same folder gets the last handoff note, whole, in its first request that offers tools, and the task has one end note. |
-| `<agent> corrected-rule` | After a pinned rule is corrected, the next session's first request that offers tools has the new text, and no request has the old one.                |
-| `<agent> next-session`   | The agent program ran its next session and ended without an error.                                                                                    |
-| `upgrade`                | The program reads back the rule, fact and task that the older release wrote, unchanged.                                                               |
+| Check                    | What has to happen                                                                                                                                                 |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `start`                  | The first MCP program finds no daemon, starts one, and answers a tool call, without saying the daemon is not running.                                              |
+| `<agent> rules`          | A pinned rule is in the session's first request that offers the model tools.                                                                                       |
+| `<agent> file-memory`    | A fact tied to a file reaches the model when the agent touches that file, and only once.                                                                           |
+| `<agent> claim`          | A task claimed through the agent is held by the agent's real session, and another session cannot take it.                                                          |
+| `<agent> compact`        | Compacting the running session writes a handoff note on the task, with the right reason, and the claim stays live.                                                 |
+| `<agent> after-compact`  | The first request after the compaction that offers tools carries the whole handoff note back to the agent.                                                         |
+| `<agent> end`            | Ending the session writes a new latest note, after or in place of the compaction note, and ends the claim.                                                         |
+| `<agent> session`        | The agent program ran its whole first session and ended without an error.                                                                                          |
+| `restart`                | `neurostrata-mcp shutdown` stops the daemon, and the next MCP program starts a new one.                                                                            |
+| `kept`                   | Rules, facts and tasks read back the same after the restart: every stored field, metadata included, unchanged; only fields the program adds on its own may appear. |
+| `<agent> next`           | The agent's next session in the same folder gets the last handoff note, whole, in its first request that offers tools, and the task has one end note.              |
+| `<agent> corrected-rule` | After a pinned rule is corrected, the next session's first request that offers tools has the new text, and no request has the old one.                             |
+| `<agent> next-session`   | The agent program ran its next session and ended without an error.                                                                                                 |
+| `upgrade`                | The program reads back the rule, fact and task that the older release wrote, by the same rule as `kept`.                                                           |
+| `stop`                   | Every daemon the run started stops through `neurostrata-mcp shutdown`, the last one included.                                                                      |
 
 `<agent>` is `claude`, `codex` or `opencode`. Every check looks for random
 words the script made up, or for the whole text of a note the script read

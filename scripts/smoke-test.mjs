@@ -631,11 +631,16 @@ async function records(home, p) {
       'the task lost its note'
     )
   return {
-    rule: { content: rule.content, type: rule.memory_type },
+    rule: {
+      content: rule.content,
+      type: rule.memory_type,
+      metadata: rule.metadata
+    },
     fact: {
       content: fact.content,
       type: fact.memory_type,
-      location: fact.location
+      location: fact.location,
+      metadata: fact.metadata
     },
     // The whole stored task state, so no field can change unseen.
     task: {
@@ -1793,14 +1798,35 @@ async function restart() {
   await daemon.adopt(HOME, NEW)
 }
 
+/** Every field `was` had stands unchanged in `now`. A metadata field the
+ *  program adds on its own, such as a repaired rule's `source`, is allowed;
+ *  everything else must match whole. */
+function survived(was, now) {
+  return changedField(was, now) === null
+}
+
+/** The first field of `was` that `now` lost or changed, or null. */
+function changedField(was, now) {
+  if (!was || !now || typeof was !== 'object' || Array.isArray(was))
+    return isDeepStrictEqual(was, now) ? null : '(value)'
+  for (const k of Object.keys(was)) {
+    if (k === 'metadata') {
+      for (const m of Object.keys(was.metadata ?? {}))
+        if (!isDeepStrictEqual(was.metadata[m], now.metadata?.[m]))
+          return `metadata.${m}: ${JSON.stringify(was.metadata[m])} -> ${JSON.stringify(now.metadata?.[m])}`
+    } else if (!isDeepStrictEqual(was[k], now[k])) return k
+  }
+  return null
+}
+
 async function kept() {
   need(before.length > 0, 'nothing was saved before the restart')
   for (const [p, was] of before) {
     const now = await records(HOME, p)
     for (const what of Object.keys(was))
       need(
-        isDeepStrictEqual(now[what], was[what]),
-        `the ${what} of ${p.ns} changed`
+        survived(was[what], now[what]),
+        `the ${what} of ${p.ns} changed: ${changedField(was[what], now[what])}`
       )
   }
 }
@@ -1842,6 +1868,13 @@ async function upgrade() {
   diagnose = { home, bin: NEW }
   mcp = await Mcp.open(home, NEW)
   await daemon.adopt(home, NEW)
+  // Read the rows before the tool reads below, which count as accesses.
+  const now = await records(home, p)
+  for (const what of Object.keys(was))
+    need(
+      survived(was[what], now[what]),
+      `the ${what} changed: ${changedField(was[what], now[what])}`
+    )
   await mcp.call(
     'neurostrata_get_memory',
     { id: p.ruleId, namespace: p.ns },
@@ -1852,9 +1885,6 @@ async function upgrade() {
     { id: p.factId, namespace: p.ns },
     p.fact
   )
-  const now = await records(home, p)
-  for (const what of Object.keys(was))
-    need(isDeepStrictEqual(now[what], was[what]), `the ${what} changed`)
   await mcp.close()
 }
 
@@ -2019,9 +2049,10 @@ for (const a of [claude, codex, opencode])
   )
 
 // `upgrade` stands alone: it runs whatever happened before, on its own clock.
+let stopFailure = null
 if (daemon.expected) {
   client?.process.stdin.end()
-  await daemon.shutdown().catch(() => {})
+  await daemon.shutdown().catch((e) => (stopFailure ??= e))
 }
 daemon.expected = null
 movedOn = true
@@ -2029,7 +2060,11 @@ movedOn = true
 // starts may reach the fixed port while `upgrade` runs.
 await stopAll()
 await check('upgrade', [], 10 * MINUTE, upgrade, { ownClock: true })
-if (daemon.expected) await daemon.shutdown().catch(() => {})
+if (daemon.expected) await daemon.shutdown().catch((e) => (stopFailure ??= e))
+// Each daemon the run started must stop the way a user stops it.
+await check('stop', [], MINUTE, async () =>
+  need(!stopFailure, `a daemon did not stop: ${stopFailure?.message}`)
+)
 
 await Promise.race([installing, sleep(1000)])
 await stopAll()
