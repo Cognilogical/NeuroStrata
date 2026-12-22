@@ -842,6 +842,32 @@ class Model {
           this.countIn(body.system ?? body.instructions, word)
       : 0
   }
+  /** Whether one string added to work request `index` (see `added`) holds
+   *  every one of `words`: a note delivered whole, not cut. */
+  addedTogether(index, ...words) {
+    const body = this.work[index]?.body
+    let found = false
+    const walk = (v) => {
+      if (found) return
+      if (typeof v === 'string') {
+        found = words.every((w) => v.includes(w))
+        return
+      }
+      if (!v || typeof v !== 'object') return
+      if (/^(tool_use|function_call|custom_tool_call)$/.test(v.type)) return
+      if (this.memoryCalls.has(v.tool_use_id ?? v.call_id ?? v.tool_call_id))
+        return
+      for (const [key, x] of Object.entries(v))
+        if (key !== 'tool_calls') walk(x)
+    }
+    if (body)
+      for (const v of [
+        body.messages ?? body.input,
+        body.system ?? body.instructions
+      ])
+        walk(v)
+    return found
+  }
   /** How often `word` stands in `v`, leaving out the model's own calls and
    *  the replies of the NeuroStrata tools it called. */
   countIn(v, word) {
@@ -1356,7 +1382,9 @@ async function firstSession(a) {
   // With --skip handoff, the session only reads and touches the file: no
   // claim, no compaction, no end to wait for.
   if (options.skip.has('handoff')) {
-    // Codex touches the file by editing, which needs a claim: read only.
+    // Codex touches the file by editing, which needs a claim: it only reads,
+    // and its fact is saved here so `kept` still covers its project.
+    if (a.edits) p.factId = await saveFact(client, p)
     const turns = a.edits
       ? [() => a.look(p, p.plain), { say: 'Done.' }]
       : [() => a.look(p, p.plain), touch(1), touch(2), { say: 'Done.' }]
@@ -1531,8 +1559,11 @@ const firstChecks = {
     judge(s, s.compacted, 'no handoff note was written at the compaction')
     judge(
       s,
-      s.model.added(s.at.afterCompact, noteHead(s.compacted.handoffs.at(-1))) >
-        0,
+      s.model.addedTogether(
+        s.at.afterCompact,
+        noteHead(s.compacted.handoffs.at(-1)),
+        p.first
+      ),
       'the handoff note did not reach the first request after the compaction'
     )
   },
@@ -1605,11 +1636,20 @@ const noteHead = (note) => note.text.slice(0, note.text.indexOf('): ') + 1)
 const nextChecks = {
   'next-session': clean,
   async next(s, a, p) {
-    const latest = (await readTask(client, HOME, p)).handoffs.at(-1)
+    const notes = (await readTask(client, HOME, p)).handoffs
+    const latest = notes.at(-1)
     need(latest?.text.includes(p.second), 'the end note left the store')
+    // A second end note that came after the end check shows here.
+    const ends = notes.filter((n) => n.reason === a.endReason).length
+    need(ends === 1, `${ends} end notes in the store`)
     judge(s, s.model.work.length > 0, 'the model was never asked')
-    const head = noteHead(latest)
-    judge(s, firstAt(s, head) === 0, late(s, head, 'the latest handoff note'))
+    judge(
+      s,
+      s.model.addedTogether(0, noteHead(latest), p.second),
+      firstAt(s, noteHead(latest)) < 0
+        ? late(s, noteHead(latest), 'the latest handoff note')
+        : 'the handoff note reached the first request cut short, without its paths'
+    )
   },
   'corrected-rule'(s, a, p) {
     judge(s, s.model.work.length > 0, 'the model was never asked')
@@ -1708,14 +1748,6 @@ async function restart() {
 
 async function kept() {
   need(before.length > 0, 'nothing was saved before the restart')
-  // A second end note that came after the end check would show here.
-  for (const a of agents)
-    if (a.project?.taskId && !options.skip.has('handoff')) {
-      const ends = (await readTask(client, HOME, a.project)).handoffs.filter(
-        (n) => n.reason === a.endReason
-      )
-      need(ends.length <= 1, `${a.name}: ${ends.length} end notes`)
-    }
   for (const [p, was] of before) {
     const now = await records(HOME, p)
     for (const what of Object.keys(was))
@@ -1843,6 +1875,19 @@ process.on('exit', () => {
 
 const newVersion = await versionOf(NEW)
 const oldVersion = await versionOf(OLD)
+// `upgrade` reads what the older release wrote: a newer --old-binary would
+// test a downgrade. Equal versions (a nightly and its release) are allowed.
+const semver = (v) => /(\d+)\.(\d+)\.(\d+)/.exec(v.text)?.slice(1).map(Number)
+const [nv, ov] = [semver(newVersion), semver(oldVersion)]
+if (nv && ov && !options.skip.has('upgrade')) {
+  const diff = ov.map((x, i) => x - nv[i]).find((d) => d !== 0) ?? 0
+  if (diff > 0) {
+    fs.rmSync(root, { recursive: true, force: true })
+    refuse(
+      `--old-binary (${oldVersion.text}) is newer than --binary (${newVersion.text})`
+    )
+  }
+}
 console.log(`testing  ${newVersion.text}  sha256 ${options.binary.digest}`)
 console.log(`older    ${oldVersion.text}  sha256 ${options.old.digest}`)
 if (agents.length)

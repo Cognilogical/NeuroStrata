@@ -13,25 +13,27 @@ checks only that part.
 
 ## What it checks
 
-| Check                    | What has to happen                                                                                                 |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `start`                  | The first MCP program finds no daemon, starts one, and answers a tool call.                                        |
-| `<agent> rules`          | A pinned rule reaches the model before the agent's first NeuroStrata call.                                         |
-| `<agent> file-memory`    | A fact tied to a file reaches the model when the agent touches that file, and only once.                           |
-| `<agent> claim`          | A task claimed through the agent is held by the agent's real session, and another session cannot take it.          |
-| `<agent> compact`        | Compacting the running session writes a handoff note on the task, with the right reason, and the claim stays live. |
-| `<agent> after-compact`  | The first request after the compaction carries the handoff note back to the agent.                                 |
-| `<agent> end`            | Ending the session writes a new latest note, after or in place of the compaction note, and ends the claim.         |
-| `<agent> session`        | The agent program ran its whole first session and ended without an error.                                          |
-| `restart`                | `neurostrata-mcp shutdown` stops the daemon, and the next MCP program starts a new one.                            |
-| `kept`                   | Rules, facts and tasks read back the same after the restart.                                                       |
-| `<agent> next`           | The agent's next session in the same folder gets the last handoff note.                                            |
-| `<agent> corrected-rule` | After a pinned rule is corrected, the next session gets the new text and never the old one.                        |
-| `<agent> next-session`   | The agent program ran its next session and ended without an error.                                                 |
-| `upgrade`                | The program reads back the rule, fact and task that the older release wrote, unchanged.                            |
+| Check                    | What has to happen                                                                                                                  |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `start`                  | The first MCP program finds no daemon, starts one, and answers a tool call, without saying the daemon is not running.               |
+| `<agent> rules`          | A pinned rule is in the session's first request to the model.                                                                       |
+| `<agent> file-memory`    | A fact tied to a file reaches the model when the agent touches that file, and only once.                                            |
+| `<agent> claim`          | A task claimed through the agent is held by the agent's real session, and another session cannot take it.                           |
+| `<agent> compact`        | Compacting the running session writes a handoff note on the task, with the right reason, and the claim stays live.                  |
+| `<agent> after-compact`  | The first request after the compaction carries the handoff note back to the agent.                                                  |
+| `<agent> end`            | Ending the session writes a new latest note, after or in place of the compaction note, and ends the claim.                          |
+| `<agent> session`        | The agent program ran its whole first session and ended without an error.                                                           |
+| `restart`                | `neurostrata-mcp shutdown` stops the daemon, and the next MCP program starts a new one.                                             |
+| `kept`                   | Rules, facts and tasks read back the same after the restart.                                                                        |
+| `<agent> next`           | The agent's next session in the same folder gets the last handoff note, whole, in its first request, and the task has one end note. |
+| `<agent> corrected-rule` | After a pinned rule is corrected, the next session's first request has the new text, and no request has the old one.                |
+| `<agent> next-session`   | The agent program ran its next session and ended without an error.                                                                  |
+| `upgrade`                | The program reads back the rule, fact and task that the older release wrote, unchanged.                                             |
 
 `<agent>` is `claude`, `codex` or `opencode`. Every check looks for random
-words the script made up, never for NeuroStrata's wording. A check that needs
+words the script made up, or for the exact header of a note the script read
+from the store, never for NeuroStrata's wording. The one exception is `start`,
+which fails on a message saying the daemon is not running. A check that needs
 another one which failed prints `FAIL ... not run`, so it never counts as
 passed.
 
@@ -93,14 +95,14 @@ podman run --rm --init --memory 2g --cpus 2 \
 The first run with a new volume downloads the model, so it is also the only
 run that covers a slow first start.
 
-| Flag                 | Meaning                                                                                                                                                                                                                                                           |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--binary PATH`      | The program to test. Required.                                                                                                                                                                                                                                    |
-| `--old-binary PATH`  | An older release, which writes the store for `upgrade`. Required, and must not be the same file.                                                                                                                                                                  |
-| `--model-cache DIR`  | A folder only this test uses, for the search model. Without it, the model is downloaded each run.                                                                                                                                                                 |
-| `--skip NAME[,NAME]` | Leaves out `claude`, `codex`, `opencode`, `handoff` (claims, compaction, notes, `next`, and Codex's file memory, which needs a claim; the first session then only reads and touches the file, and the next session still runs for `corrected-rule`) or `upgrade`. |
-| `--keep`             | Keeps the whole temporary folder, after a pass too.                                                                                                                                                                                                               |
-| `--logs DIR`         | After a failure, an interruption or with `--keep`, copies the logs to a new folder in `DIR`; without `--keep` the rest of the temporary folder is removed. Without it, the whole temporary folder is kept after a failure.                                        |
+| Flag                 | Meaning                                                                                                                                                                                                                                                                                         |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--binary PATH`      | The program to test. Required.                                                                                                                                                                                                                                                                  |
+| `--old-binary PATH`  | An older release, which writes the store for `upgrade`. Required, and must not be the same file.                                                                                                                                                                                                |
+| `--model-cache DIR`  | A folder only this test uses, for the search model. Without it, the model is downloaded each run.                                                                                                                                                                                               |
+| `--skip NAME[,NAME]` | Leaves out `claude`, `codex`, `opencode`, `handoff` (claims, compaction, notes, `next`, and Codex's file memory, which needs a claim; the first session then only reads, plus touches the file in Claude Code and OpenCode, and the next session still runs for `corrected-rule`) or `upgrade`. |
+| `--keep`             | Keeps the whole temporary folder, after a pass too.                                                                                                                                                                                                                                             |
+| `--logs DIR`         | After a failure, an interruption or with `--keep`, copies the logs to a new folder in `DIR`; without `--keep` the rest of the temporary folder is removed. Without it, the whole temporary folder is kept after a failure.                                                                      |
 
 Exit codes: 0 when nothing failed, 1 when a check failed, 2 when the script
 refused to run. After a failure the last line names the folder with the logs,
@@ -112,8 +114,8 @@ model received.
 
 With the model already in the volume, a full run took about two minutes on a
 two-core container. The first run with a new volume adds about a minute for
-the model download. The daemon peaked at about 1.1 GB. Every run so far passed in a container
-limited to 2 GB, which it reaches only with the system's file cache included.
+the model download. The daemon peaked at about 1.1 GB. Every run so far finished without running out
+of memory in a container limited to 2 GB, which it reaches only with the system's file cache included.
 The three agent programs are installed from npm on each run.
 
 ## Known results
