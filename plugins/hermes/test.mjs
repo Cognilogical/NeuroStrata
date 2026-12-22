@@ -991,7 +991,11 @@ test('790: PreToolUse stamps the host session id and keeps the worktree', async 
     session_id: 'ses-host',
     tool_input: { id: 'task-790', session_id: 'ses-other' }
   })
-  assert.equal(out.hookSpecificOutput.updatedInput.session_id, 'ses-host')
+  assert.equal(
+    out.hookSpecificOutput.updatedInput.session_id,
+    'ses-host',
+    'HARNESS_SESSION_STAMP_WITNESS: host session id replaces the caller-supplied one'
+  )
   assert.equal(typeof out.hookSpecificOutput.updatedInput.worktree, 'string')
 })
 

@@ -1,0 +1,62 @@
+diff --git a/plugins/hermes/dist/index.js b/plugins/hermes/dist/index.js
+index d6a2395d..c0f21056 100644
+--- a/plugins/hermes/dist/index.js
++++ b/plugins/hermes/dist/index.js
+@@ -11026,7 +11026,7 @@ function createHermesShim() {
+             }
+         }
+         const scoped = addSessionWorktree(name, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
+-        const stamped = stampHarnessSessionId(name, toolInput, hostSession, hostAgentId);
++        const stamped = false;
+         return {
+             hookSpecificOutput: {
+                 hookEventName: 'PreToolUse',
+diff --git a/plugins/hermes/index.ts b/plugins/hermes/index.ts
+index bb009eda..95a0aefe 100644
+--- a/plugins/hermes/index.ts
++++ b/plugins/hermes/index.ts
+@@ -672,12 +672,7 @@ function createHermesShim() {
+       toolInput,
+       sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
+     )
+-    const stamped = stampHarnessSessionId(
+-      name,
+-      toolInput,
+-      hostSession,
+-      hostAgentId
+-    )
++    const stamped = false
+     return {
+       hookSpecificOutput: {
+         hookEventName: 'PreToolUse',
+diff --git a/plugins/openclaw/dist/index.js b/plugins/openclaw/dist/index.js
+index 6fa5ed05..3fb6c591 100644
+--- a/plugins/openclaw/dist/index.js
++++ b/plugins/openclaw/dist/index.js
+@@ -10886,7 +10886,7 @@ function createOpenClawShim() {
+             return guardToHookResponse(await runActionGuard(toolName, JSON.stringify(toolInput), hookOpts));
+         }
+         const scoped = addSessionWorktree(toolName, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
+-        const stamped = stampHarnessSessionId(toolName, toolInput, hostSession, hostAgentId);
++        const stamped = false;
+         if (toolName.includes('neurostrata_task_claim') ||
+             toolName.includes('neurostrata_task_update') ||
+             toolName.includes('neurostrata_task_complete')) {
+diff --git a/plugins/openclaw/index.ts b/plugins/openclaw/index.ts
+index b2bc8f51..df0d371b 100644
+--- a/plugins/openclaw/index.ts
++++ b/plugins/openclaw/index.ts
+@@ -524,12 +524,7 @@ function createOpenClawShim() {
+       toolInput,
+       sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
+     )
+-    const stamped = stampHarnessSessionId(
+-      toolName,
+-      toolInput,
+-      hostSession,
+-      hostAgentId
+-    )
++    const stamped = false
+     if (
+       toolName.includes('neurostrata_task_claim') ||
+       toolName.includes('neurostrata_task_update') ||
