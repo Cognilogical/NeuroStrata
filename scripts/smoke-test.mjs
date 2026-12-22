@@ -373,15 +373,18 @@ const daemon = {
       'the daemon was replaced during this check'
     )
   },
-  /** Stops the daemon the way a user does and proves that it stopped. */
-  /** Every shutdown's outcome, for the `stop` check. */
+  /** Every shutdown's outcome, for the `stop` check: 'pending' until it
+   *  settles, then null or the failure. */
   stops: [],
+  /** Stops the daemon the way a user does and proves that it stopped. */
   async shutdown() {
+    if (!this.expected) return
+    const at = this.stops.push('pending') - 1
     try {
       await this.stopOnce()
-      this.stops.push(null)
+      this.stops[at] = null
     } catch (e) {
-      this.stops.push(e.message)
+      this.stops[at] = e.message
       throw e
     }
   },
@@ -1791,9 +1794,8 @@ async function restart() {
   await daemon.adopt(HOME, NEW)
 }
 
-/** Every field `was` had stands unchanged in `now`. A metadata field the
- *  program adds on its own, such as a repaired rule's `source`, is allowed;
- *  everything else must match whole. */
+/** Every value `was` had, at any depth, stands unchanged in `now`. Fields
+ *  `now` adds are allowed, unless they retire the row (see `RETIRING`). */
 function survived(was, now) {
   return changedField(was, now) === null
 }
@@ -1812,7 +1814,16 @@ const RETIRING = [
  *  fields are allowed: a newer program may add its own. */
 function changedField(was, now, at = '') {
   const show = (v) => JSON.stringify(v)?.slice(0, 80)
-  if (!was || typeof was !== 'object' || Array.isArray(was))
+  if (Array.isArray(was)) {
+    if (!Array.isArray(now) || now.length !== was.length)
+      return `${at || '(value)'}: ${show(was)} -> ${show(now)}`
+    for (let i = 0; i < was.length; i++) {
+      const c = changedField(was[i], now[i], `${at}[${i}]`)
+      if (c) return c
+    }
+    return null
+  }
+  if (!was || typeof was !== 'object')
     return isDeepStrictEqual(was, now)
       ? null
       : `${at || '(value)'}: ${show(was)} -> ${show(now)}`
@@ -1822,9 +1833,23 @@ function changedField(was, now, at = '') {
     const c = changedField(was[k], now[k], at ? `${at}.${k}` : k)
     if (c) return c
   }
-  for (const k of RETIRING)
-    if (!(k in was) && k in now && now[k] != null && now[k] !== false)
-      return `${at ? `${at}.` : ''}${k} appeared: ${show(now[k])}`
+  for (const k of Object.keys(now))
+    if (!(k in was)) {
+      const r = retiring(now[k], k)
+      if (r) return `${at ? `${at}.` : ''}${r} appeared`
+    }
+  return null
+}
+
+/** The path of a retiring field set anywhere in an added value, or null. */
+function retiring(v, at) {
+  if (RETIRING.includes(at.split('.').at(-1)) && v != null && v !== false)
+    return at
+  if (!v || typeof v !== 'object') return null
+  for (const [k, x] of Object.entries(v)) {
+    const r = retiring(x, `${at}.${k}`)
+    if (r) return r
+  }
   return null
 }
 
@@ -2075,6 +2100,10 @@ await check(
   [],
   MINUTE,
   async () => {
+    need(
+      !daemon.stops.includes('pending'),
+      'a shutdown was still running when the run ended'
+    )
     const failed = daemon.stops.filter(Boolean)
     need(daemon.stops.length > 0, 'no daemon was ever stopped')
     need(!failed.length, `a daemon did not stop: ${failed[0]}`)
