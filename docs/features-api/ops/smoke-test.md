@@ -100,7 +100,7 @@ run that covers a slow first start.
 | `--model-cache DIR`  | A folder only this test uses, for the search model. Without it, the model is downloaded each run.                                                                                                                                                                 |
 | `--skip NAME[,NAME]` | Leaves out `claude`, `codex`, `opencode`, `handoff` (claims, compaction, notes, `next`, and Codex's file memory, which needs a claim; the first session then only reads and touches the file, and the next session still runs for `corrected-rule`) or `upgrade`. |
 | `--keep`             | Keeps the whole temporary folder, after a pass too.                                                                                                                                                                                                               |
-| `--logs DIR`         | After a failure, copies only the logs to a new folder in `DIR` and removes the rest. Without it, the whole temporary folder is kept.                                                                                                                              |
+| `--logs DIR`         | After a failure, an interruption or with `--keep`, copies the logs to a new folder in `DIR`; without `--keep` the rest of the temporary folder is removed. Without it, the whole temporary folder is kept after a failure.                                        |
 
 Exit codes: 0 when nothing failed, 1 when a check failed, 2 when the script
 refused to run. After a failure the last line names the folder with the logs,

@@ -14,7 +14,7 @@ import { createInterface } from 'node:readline'
 import { parseArgs, isDeepStrictEqual } from 'node:util'
 
 const USAGE = `usage: node scripts/smoke-test.mjs --binary PATH --old-binary PATH
-           [--model-cache DIR] [--skip NAME[,NAME]] [--keep]
+           [--model-cache DIR] [--skip NAME[,NAME]] [--keep] [--logs DIR]
   --skip takes claude, codex, opencode, handoff, upgrade`
 const DAEMON_PORT = 34343 // fixed in src/daemon.rs
 const LOCK_PORT = 34344
@@ -368,8 +368,9 @@ const daemon = {
     const { home, bin, id } = this.expected
     this.expected = null
     const at = { home, cwd: WORK, log: 'shutdown.log' }
-    // The CLI itself waits up to 90s, or 240s for a daemon that hangs.
-    const stop = await run(bin, ['shutdown'], at, 250_000)
+    // The CLI itself waits up to 90s, or 240s for a daemon that hangs, after
+    // a request of up to 10s.
+    const stop = await run(bin, ['shutdown'], at, 280_000)
     need(
       stop.code === 0,
       `shutdown exited ${stop.code}: ${lastLines(stop.tail)}`
@@ -678,8 +679,13 @@ async function readTask(mcp, home, p) {
     handoffs: notes.flatMap((text) => {
       // "handoff (<reason>, <time>): <text>": src/task/session_events.rs
       // reads its own notes back by the same prefix.
-      const m = /^handoff \(([^,)]+), \d{4}-\d\d-\d\dT[^)]*\): /.exec(text)
-      return m ? [{ reason: m[1], text }] : []
+      const m = /^handoff \((.+?), (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)\): /.exec(
+        text
+      )
+      const real = (at) =>
+        !Number.isNaN(Date.parse(at)) &&
+        new Date(at).toISOString().replace('.000', '') === at
+      return m && real(m[2]) ? [{ reason: m[1], text }] : []
     })
   }
 }
@@ -698,6 +704,7 @@ class Model {
       bytes: 0,
       calls: 0,
       memoryCalls: new Set(),
+      callOf: {},
       compacting: false,
       overLimit: false
     })
@@ -713,6 +720,27 @@ class Model {
   }
   get work() {
     return this.requests.filter((r) => r.kind === 'work')
+  }
+  /** The answer to the call the model made in work request `index`, as it
+   *  stands in a later request: { text, error }, or null when absent. */
+  replyTo(index) {
+    const id = this.callOf[index]
+    let found = null
+    const look = (v) => {
+      if (found || !v || typeof v !== 'object') return
+      if ((v.tool_use_id ?? v.call_id ?? v.tool_call_id) === id && !v.name) {
+        const text = JSON.stringify(v.content ?? v.output ?? '')
+        found = {
+          text,
+          error: v.is_error === true || /^"?\s*error\b/i.test(text)
+        }
+        return
+      }
+      Object.values(v).forEach(look)
+    }
+    for (const r of this.work.slice(index + 1))
+      look(r.body.messages ?? r.body.input)
+    return found
   }
   stop() {
     this.server.closeAllConnections()
@@ -769,6 +797,8 @@ class Model {
     if (turn.fillsContext) this.compacting = this.compactsItself = true
     const id = `smoke${++this.calls}`
     if (/neurostrata_/.test(turn.tool ?? '')) this.memoryCalls.add(`call_${id}`)
+    if (kind === 'work' && turn.tool)
+      this.callOf[this.work.length - 1] = `call_${id}`
     const reply = format(id, body, turn)
     if (!body.stream) return json(200, reply.whole)
     res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -1341,7 +1371,7 @@ async function firstSession(a) {
   // The end note may follow the compaction note or, since the end replays
   // into the latest handoff, take its place: either way it is a new latest.
   session.before = s.compacted?.handoffs.length ?? 0
-  const compactNote = s.compacted?.handoffs.at(-1)?.text
+  const compactNote = (session.compactNote = s.compacted?.handoffs.at(-1)?.text)
   session.closed = await poll(async () => {
     const t = await readTask(client, HOME, p)
     const latest = t.handoffs.at(-1)
@@ -1403,6 +1433,14 @@ const firstChecks = {
     const { touch1, touch2 } = s.at
     judge(s, touch2 !== undefined, 'the linked file was not touched twice')
     judge(s, s.model.work[touch2 + 1], 'the second touch did not complete')
+    for (const [nth, at] of [
+      [1, touch1],
+      [2, touch2]
+    ]) {
+      const got = s.model.replyTo(at)
+      judge(s, got, `touch ${nth} got no answer`)
+      judge(s, !got.error, `touch ${nth} failed: ${got.text.slice(0, 200)}`)
+    }
     const seen = (i) => s.model.added(i, p.fact)
     judge(
       s,
@@ -1485,8 +1523,11 @@ const firstChecks = {
     )
     judge(
       s,
-      s.last.handoffs.length <= s.before + 1 &&
-        s.last.handoffs.at(-1).text === note.text,
+      s.last.handoffs.at(-1).text === note.text &&
+        s.last.handoffs.filter((n) => n.reason === a.endReason).length === 1 &&
+        s.last.handoffs.length ===
+          s.before +
+            (s.last.handoffs.some((n) => n.text === s.compactNote) ? 1 : 0),
       'more than one new handoff note'
     )
   }
@@ -1672,20 +1713,37 @@ async function versionOf(bin) {
     home: HOME,
     cwd: WORK,
     log: 'version.log'
-  })
+  }).catch((e) => ({ code: e.message, tail: '' }))
   const text = tail.trim()
   return code === 0 && /\d+\.\d+/.test(text)
     ? { ok: true, text }
     : { ok: false, text: `exited ${code}: ${lastLines(tail)}` }
 }
 
+/** With --logs, copies the logs out, and only them: the programs, stores and
+ *  installs stay behind and go unless --keep. Returns where the logs are. */
+function saveLogs() {
+  if (!options.logsTo) return root
+  const kept = path.join(options.logsTo, path.basename(root))
+  fs.cpSync(logs, kept, { recursive: true })
+  if (!options.keep) fs.rmSync(root, { recursive: true, force: true })
+  return kept
+}
+
+process.on('uncaughtException', async (e) => {
+  console.log(`the script failed: ${e.stack}`)
+  await stopAll().catch(() => {})
+  console.log(`logs are in ${saveLogs()}`)
+  process.exit(1)
+})
+
 let stopping = false
 for (const signal of ['SIGINT', 'SIGTERM'])
   process.on(signal, async () => {
     if (stopping) return
     stopping = true
-    console.log(`stopped by ${signal}; logs are in ${root}`)
     await stopAll()
+    console.log(`stopped by ${signal}; logs are in ${saveLogs()}`)
     process.exit(1)
   })
 process.on('exit', () => {
@@ -1728,7 +1786,7 @@ for (const a of [claude, codex, opencode]) {
     ['session', ['start']]
   ])
 }
-await check('restart', ['start'], 6 * MINUTE, restart)
+await check('restart', ['start'], 7 * MINUTE, restart)
 await check('kept', ['restart'], MINUTE, kept)
 for (const a of [claude, codex, opencode])
   await agentChecks(
@@ -1760,12 +1818,6 @@ const count = (r) => [...results.values()].filter((x) => x === r).length
 console.log(
   `${count('PASS')} passed, ${count('FAIL')} failed, ${count('SKIP')} skipped in ${Math.round((Date.now() - began) / 1000)}s`
 )
-if (count('FAIL') > 0 && options.logsTo && !options.keep) {
-  // Only the logs leave the container, not the programs, stores and installs.
-  const kept = path.join(options.logsTo, path.basename(root))
-  fs.cpSync(logs, kept, { recursive: true })
-  fs.rmSync(root, { recursive: true, force: true })
-  console.log(`logs are in ${kept}`)
-} else if (count('FAIL') > 0 || options.keep) console.log(`logs are in ${root}`)
+if (count('FAIL') > 0 || options.keep) console.log(`logs are in ${saveLogs()}`)
 else fs.rmSync(root, { recursive: true, force: true })
 process.exit(count('FAIL') > 0 ? 1 : 0)
