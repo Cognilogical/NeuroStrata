@@ -3636,6 +3636,23 @@ def verify_tree(
         ignored_current_keys=ignored_current_scope,
     )
 
+    for base_item, current_item in matched_pairs:
+        if base_item["file"] == current_item["file"]:
+            continue
+        names: list[str] = []
+        for _line, name in _find_location_macro_invocations(
+            current_tokens_by_key.get(current_item["key"], [])
+        ):
+            if name not in names:
+                names.append(name)
+        for name in names:
+            failures.append(
+                f"location-dependent macro {name}! in relocated item "
+                f"{base_item['key']} -> {current_item['key']} "
+                f"({current_item['file']}:{current_item['line']}): "
+                "resolve inputs before moving"
+            )
+
     for old in sorted(renames):
         if old not in base_by_key:
             failures.append(f"missing: move-map source not in base manifest: {old}")
@@ -3956,16 +3973,33 @@ def _normalized_ident_text(text: str) -> str:
     return text[2:] if text.startswith("r#") else text
 
 
-def _find_include_macros(tokens: list[Token]) -> list[int]:
-    lines: list[int] = []
+LOCATION_DEPENDENT_MACROS = (
+    "include",
+    "include_str",
+    "include_bytes",
+    "file",
+    "module_path",
+)
+
+
+def _find_location_macro_invocations(tokens: list[Token]) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
     for idx in range(len(tokens) - 2):
         tok = tokens[idx]
-        if tok.kind == "ident" and _normalized_ident_text(tok.text) == "include":
-            nxt = tokens[idx + 1]
-            delim = tokens[idx + 2]
-            if nxt.text == "!" and delim.text in ("(", "[", "{"):
-                lines.append(tok.line)
-    return lines
+        if tok.kind != "ident":
+            continue
+        name = _normalized_ident_text(tok.text)
+        if name not in LOCATION_DEPENDENT_MACROS:
+            continue
+        nxt = tokens[idx + 1]
+        delim = tokens[idx + 2]
+        if nxt.text == "!" and delim.text in ("(", "[", "{"):
+            found.append((tok.line, name))
+    return found
+
+
+def _find_include_macros(tokens: list[Token]) -> list[int]:
+    return [line for line, _name in _find_location_macro_invocations(tokens)]
 
 
 def _tokens_mention_path(tokens: list[Token], start: int, end: int) -> bool:
@@ -4233,12 +4267,12 @@ def scan_layout(root_arg: str, config: dict, enforce: bool) -> dict:
                     f"{rel} is forbidden; the module root is {LAYOUT_ROOT_REL}",
                 )
             )
-        for line in _find_include_macros(tokens_by_rel[rel]):
+        for line, name in _find_location_macro_invocations(tokens_by_rel[rel]):
             violations.append(
                 _layout_violation(
                     "include_macro",
                     rel,
-                    f"include! macro invocation at line {line} is forbidden",
+                    f"{name}! macro invocation at line {line} is forbidden",
                 )
             )
         for line in _find_path_attributes(tokens_by_rel[rel]):

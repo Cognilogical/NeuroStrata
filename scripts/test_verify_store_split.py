@@ -1044,6 +1044,42 @@ fn works() {
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
 
+    def test_relocated_location_dependent_macros_fail_closed(self) -> None:
+        cases = [
+            ('include_str!("data.txt")', "include_str"),
+            ('include_bytes!("data.bin")', "include_bytes"),
+            ("file!()", "file"),
+            ("module_path!()", "module_path"),
+            ('include!("part.rs")', "include"),
+        ]
+        for idx, (expr, macro_name) in enumerate(cases):
+            inline_source = (
+                "#[cfg(test)]\nmod tests {\n"
+                f"    const VALUE: &str = {expr};\n"
+                "}\n"
+            )
+            case_root = self.root / f"loc-macro-{idx}"
+            write(case_root, "src/store/ladybug.rs", inline_source)
+            base = case_root / "base.json"
+            self.assertEqual(
+                inventory(case_root, base).returncode, 0, macro_name
+            )
+            write(
+                case_root,
+                "src/store/ladybug.rs",
+                "#[cfg(test)]\nmod tests;\n",
+            )
+            write(
+                case_root,
+                "src/store/ladybug/tests.rs",
+                f"const VALUE: &str = {expr};\n",
+            )
+            result = verify(base, case_root)
+            self.assertNotEqual(result.returncode, 0, macro_name)
+            combined = (result.stdout + result.stderr).lower()
+            self.assertIn("location-dependent macro", combined, macro_name)
+            self.assertIn(macro_name, combined, macro_name)
+
     def test_raw_module_identifier_inline_extraction_normalizes_names(self) -> None:
         for attr in ('#[cfg(test)]', '#[cfg(feature = "x")]'):
             label = attr
@@ -7337,11 +7373,20 @@ class LayoutGuardTests(unittest.TestCase):
         )
         rules = [violation["rule"] for violation in doc["violations"]]
         self.assertIn("oversize_root", rules)
-        self.assertNotIn("include_macro", rules)
+        self.assertIn("include_macro", rules)
         self.assertNotIn("orphan_file", rules)
         self.assertNotIn("missing_root", rules)
         self.assertNotIn("symlink", rules)
         self.assertEqual(doc["counts"]["by_rule"]["oversize_root"], 1)
+        self.assertEqual(doc["counts"]["by_rule"]["include_macro"], 1)
+        self.assertEqual(
+            [
+                violation["message"]
+                for violation in doc["violations"]
+                if violation["rule"] == "include_macro"
+            ],
+            ["include_str! macro invocation at line 50714 is forbidden"],
+        )
 
         write(self.root, "src/store/ladybug.rs", "fn root() {}\n" + "// line\n" * 500)
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
@@ -7680,14 +7725,45 @@ const B: &[u8] = include_bytes!("b.bin");
         )
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
         self.assertEqual(
-            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [(v["rule"], v["path"], v["message"]) for v in doc["violations"]],
             [
-                ("include_macro", "src/store/ladybug.rs"),
-                ("include_macro", "src/store/ladybug/child.rs"),
+                (
+                    "include_macro",
+                    "src/store/ladybug.rs",
+                    "include! macro invocation at line 7 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug.rs",
+                    "include_bytes! macro invocation at line 10 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug.rs",
+                    "include_str! macro invocation at line 9 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/child.rs",
+                    "include! macro invocation at line 4 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/child.rs",
+                    "include_str! macro invocation at line 2 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/safe.rs",
+                    "include_bytes! macro invocation at line 4 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/safe.rs",
+                    "include_str! macro invocation at line 3 is forbidden",
+                ),
             ],
         )
-        self.assertIn("line 7", doc["violations"][0]["message"])
-        self.assertIn("line 4", doc["violations"][1]["message"])
         self.assertEqual(
             [entry["path"] for entry in doc["files"]],
             [
@@ -7708,33 +7784,31 @@ const B: &[u8] = r#include_bytes!("allowed.bin");
 const C: &str = include_str!("plain.txt");
 const D: &[u8] = include_bytes!("plain.bin");
 const r#include: usize = 1;
+const E: &str = file!();
+const F: &str = module_path!();
 ''',
         )
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        expected_messages = [
+            "file! macro invocation at line 8 is forbidden",
+            "include! macro invocation at line 1 is forbidden",
+            "include! macro invocation at line 2 is forbidden",
+            "include_bytes! macro invocation at line 4 is forbidden",
+            "include_bytes! macro invocation at line 6 is forbidden",
+            "include_str! macro invocation at line 3 is forbidden",
+            "include_str! macro invocation at line 5 is forbidden",
+            "module_path! macro invocation at line 9 is forbidden",
+        ]
         self.assertEqual(
             [(v["rule"], v["path"], v["message"]) for v in doc["violations"]],
-            [
-                (
-                    "include_macro",
-                    "src/store/ladybug.rs",
-                    "include! macro invocation at line 1 is forbidden",
-                ),
-                (
-                    "include_macro",
-                    "src/store/ladybug.rs",
-                    "include! macro invocation at line 2 is forbidden",
-                ),
-            ],
+            [("include_macro", "src/store/ladybug.rs", message) for message in expected_messages],
         )
         report = run_layout(self.root)
         self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
         report_doc = json.loads(report.stdout)
         self.assertEqual(
-            [(v["rule"], v["path"]) for v in report_doc["violations"]],
-            [
-                ("include_macro", "src/store/ladybug.rs"),
-                ("include_macro", "src/store/ladybug.rs"),
-            ],
+            [(v["rule"], v["path"], v["message"]) for v in report_doc["violations"]],
+            [("include_macro", "src/store/ladybug.rs", message) for message in expected_messages],
         )
 
     def test_layout_empty_tree_and_output_file_determinism(self) -> None:
