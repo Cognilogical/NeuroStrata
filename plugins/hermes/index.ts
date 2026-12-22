@@ -21,6 +21,7 @@ import {
   resolveHookProjectDir,
   resolveProjectRoot,
   runWorkingSetTurnBoundary,
+  stampHarnessSessionId,
   upsertWorkingSetFrame,
   usableNamespace,
   type GuardValidateResult,
@@ -461,12 +462,25 @@ function createHermesShim() {
   async function beforeTool(input: any): Promise<void> {
     const name = toolName(input)
     const args = firstRecord(input?.input, input?.args)
+    if (
+      input &&
+      typeof input === 'object' &&
+      args !== input.input &&
+      args !== input.args
+    ) {
+      if ('input' in input || !('args' in input)) input.input = args
+      if ('args' in input) input.args = args
+    }
     addSessionWorktree(name, args, sessionProjectDir)
     // Only a host-provided event id names this session: a tool's
     // caller-supplied session_id argument must never repoint the
     // working-set scope (#517).
     const hostSession =
-      asString(input?.session_id) ?? asString(input?.sessionID)
+      asString(input?.session_id) ??
+      asString(input?.sessionId) ??
+      asString(input?.sessionID)
+    const hostAgentId = asString(input?.agent_id) ?? asString(input?.agentId)
+    stampHarnessSessionId(name, args, hostSession, hostAgentId)
     await markTool(input)
     const injection = await injectSubagent(input)
     if (!injection.ok) {
@@ -600,6 +614,11 @@ function createHermesShim() {
     const toolInput = firstRecord(
       event.tool_input ?? event.input ?? event.args ?? {}
     )
+    const hostSession =
+      asString(event.session_id) ??
+      asString(event.sessionID) ??
+      asString(event.sessionId)
+    const hostAgentId = asString(event.agent_id) ?? asString(event.agentId)
 
     if (hookEventName !== 'PreToolUse') {
       if (hookEventName === 'Stop' && typeof event.transcript === 'string') {
@@ -615,9 +634,10 @@ function createHermesShim() {
     await markTool({
       tool: name,
       input: toolInput,
-      session_id: event.session_id,
+      session_id: hostSession,
       tool_use_id: event.tool_use_id
     })
+    let injected = false
     if (isSubagentTool(name)) {
       const injection = await injectSubagent({ tool: name, input: toolInput })
       if (!injection.ok) {
@@ -629,12 +649,24 @@ function createHermesShim() {
           }
         }
       }
+      injected = true
     }
+    const scoped = addSessionWorktree(
+      name,
+      toolInput,
+      sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
+    )
+    const stamped = stampHarnessSessionId(
+      name,
+      toolInput,
+      hostSession,
+      hostAgentId
+    )
     if (HERMES_MUTATING_TOOLS.includes(name)) {
       const guard = await runMutatingToolGuard({
         name,
         args: toolInput,
-        session_id: asString(event.session_id) ?? activeSessionId ?? undefined
+        session_id: hostSession ?? activeSessionId ?? undefined
       })
       if (guard.verdict === 'reject') {
         return {
@@ -655,16 +687,11 @@ function createHermesShim() {
         }
       }
     }
-    const scoped = addSessionWorktree(
-      name,
-      toolInput,
-      sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
-    )
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'allow',
-        ...(scoped ? { updatedInput: toolInput } : {})
+        ...(scoped || stamped || injected ? { updatedInput: toolInput } : {})
       }
     }
   }

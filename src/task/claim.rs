@@ -2567,8 +2567,8 @@ mod tests {
         (
             "src/task/mod.rs",
             "\"agent_id\"",
-            6,
-            "three tool schemas declare it and three claim paths read it (claim, update's claim, update's takeover)",
+            7,
+            "three tool schemas declare it and four paths read it (claim, update's claim, update's takeover, update's caller-context actor)",
         ),
         (
             "src/task/mod.rs",

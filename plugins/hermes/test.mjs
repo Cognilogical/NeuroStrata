@@ -628,6 +628,11 @@ test('subagent hook denies on task_list error and allows with the daemon block',
         assert.equal(target.prompt.includes(SUBAGENT_CONTEXT_MARKER), false)
       } else {
         assert.ok(target.prompt.includes('### Hermes daemon injection'))
+        assert.ok(
+          out.hookSpecificOutput.updatedInput.prompt.includes(
+            '### Hermes daemon injection'
+          )
+        )
       }
     } finally {
       mod.resetState()
@@ -975,6 +980,145 @@ test('PR #400: invalid env namespace copied into config is ignored', async () =>
 
 import { readFileSync, writeFileSync } from 'node:fs'
 import { writeMarker as writeGcMarker } from '../../tests/fixtures/root-marker-layout.mjs'
+
+// ── #790: the harness session id replaces a caller-supplied one ─────────
+test('790: PreToolUse stamps the host session id and keeps the worktree', async () => {
+  const mod = await import('./dist/index.js')
+  mod.resetState()
+  const out = await mod.default.handleHookEvent({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'neurostrata_task_claim',
+    session_id: 'ses-host',
+    tool_input: { id: 'task-790', session_id: 'ses-other' }
+  })
+  assert.equal(
+    out.hookSpecificOutput.updatedInput.session_id,
+    'ses-host',
+    'HARNESS_SESSION_STAMP_WITNESS: host session id replaces the caller-supplied one'
+  )
+  assert.equal(typeof out.hookSpecificOutput.updatedInput.worktree, 'string')
+})
+
+test('790: PreToolUse fills the host session id when the call names none', async () => {
+  const mod = await import('./dist/index.js')
+  mod.resetState()
+  const out = await mod.default.handleHookEvent({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'neurostrata_get_snapshot',
+    session_id: 'ses-host',
+    tool_input: {}
+  })
+  assert.equal(out.hookSpecificOutput.updatedInput.session_id, 'ses-host')
+  assert.equal(typeof out.hookSpecificOutput.updatedInput.worktree, 'string')
+})
+
+test('790: no host session id leaves the PreToolUse call unchanged', async () => {
+  const mod = await import('./dist/index.js')
+  mod.resetState()
+  const toolInput = { id: 'task-790', project_root: '/own' }
+  const out = await mod.default.handleHookEvent({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'neurostrata_task_claim',
+    tool_input: toolInput
+  })
+  assert.equal(out.hookSpecificOutput.updatedInput, undefined)
+  assert.equal('session_id' in toolInput, false)
+})
+
+test('790: a changed session id alone still returns updatedInput', async () => {
+  const mod = await import('./dist/index.js')
+  mod.resetState()
+  const out = await mod.default.handleHookEvent({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'neurostrata_task_claim',
+    session_id: 'ses-host',
+    tool_input: { id: 'task-790', project_root: '/own' }
+  })
+  assert.equal(out.hookSpecificOutput.updatedInput.session_id, 'ses-host')
+  assert.equal(out.hookSpecificOutput.updatedInput.project_root, '/own')
+  assert.equal(out.hookSpecificOutput.updatedInput.worktree, undefined)
+})
+
+test('790: PreToolUse accepts sessionID and passes the host agent id', async () => {
+  const mod = await import('./dist/index.js')
+  mod.resetState()
+  const out = await mod.default.handleHookEvent({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'neurostrata_task_claim',
+    sessionID: 'ses-host',
+    agent_id: 'agent-7',
+    tool_input: {
+      id: 'task-790',
+      session_id: 'ses-other',
+      agent_id: 'agent-wrong'
+    }
+  })
+  assert.equal(out.hookSpecificOutput.updatedInput.session_id, 'ses-host')
+  assert.equal(out.hookSpecificOutput.updatedInput.agent_id, 'agent-7')
+})
+
+test('790: beforeTool stamps args in place with the host session id', async () => {
+  const root = markerTempDir('ns-hermes-stamp-')
+  try {
+    writeHermesWorkingSetParent(root)
+    const { mod, hooks } = await registerHermesGc(root)
+    const call = {
+      tool: 'neurostrata_task_claim',
+      input: { id: 'task-790', session_id: 'ses-other' },
+      session_id: 'ses-host',
+      agent_id: 'agent-7'
+    }
+    await hooks.beforeToolCall(call)
+    assert.equal(call.input.session_id, 'ses-host')
+    assert.equal(call.input.agent_id, 'agent-7')
+    mod.resetState()
+  } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
+
+test('790: beforeTool never treats a caller-supplied id as the host id', async () => {
+  const root = markerTempDir('ns-hermes-stamp-foreign-')
+  try {
+    writeHermesWorkingSetParent(root)
+    const { mod, hooks } = await registerHermesGc(root)
+    const call = {
+      tool: 'neurostrata_task_claim',
+      input: { id: 'task-790', session_id: 'ses-other' }
+    }
+    await hooks.beforeToolCall(call)
+    assert.equal(call.input.session_id, 'ses-other')
+    mod.resetState()
+  } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
+
+test('790: beforeTool stamps an empty or absent args record', async () => {
+  const root = markerTempDir('ns-hermes-stamp-empty-')
+  try {
+    writeHermesWorkingSetParent(root)
+    const { mod, hooks } = await registerHermesGc(root)
+    const empty = {
+      tool: 'neurostrata_get_snapshot',
+      input: {},
+      session_id: 'ses-host'
+    }
+    await hooks.beforeToolCall(empty)
+    assert.equal(empty.input.session_id, 'ses-host')
+    assert.equal(typeof empty.input.worktree, 'string')
+    const absent = {
+      tool: 'neurostrata_get_snapshot',
+      session_id: 'ses-host'
+    }
+    await hooks.beforeToolCall(absent)
+    assert.equal(absent.input.session_id, 'ses-host')
+    assert.equal(typeof absent.input.worktree, 'string')
+    mod.resetState()
+  } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
 
 function writeHermesWorkingSetParent(root) {
   writeGcMarker(root, 'gc-hermes')

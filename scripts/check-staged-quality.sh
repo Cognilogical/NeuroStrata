@@ -23,26 +23,9 @@ cd "$ROOT"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLIPPY_FILTER="$SCRIPT_DIR/clippy-staged-diagnostics.mjs"
 
-classify_shebang() {
-    local line="${1%$'\r'}"
-    if [[ "$line" =~ ^#!/(bin|usr/bin)/bash([[:space:]]|$) ]]; then
-        printf 'bash'
-        return 0
-    fi
-    if [[ "$line" =~ ^#!/usr/bin/env[[:space:]]+(-S[[:space:]]+)?bash([[:space:]]|$) ]]; then
-        printf 'bash'
-        return 0
-    fi
-    if [[ "$line" =~ ^#!/(bin|usr/bin)/sh([[:space:]]|$) ]]; then
-        printf 'sh'
-        return 0
-    fi
-    if [[ "$line" =~ ^#!/usr/bin/env[[:space:]]+(-S[[:space:]]+)?sh([[:space:]]|$) ]]; then
-        printf 'sh'
-        return 0
-    fi
-    printf ''
-}
+# S5 (ns-822): shared classification helper (parity with fixer).
+# shellcheck source=scripts/staged-quality-common.sh
+. "$SCRIPT_DIR/staged-quality-common.sh"
 
 warn_staged_quality() {
     echo "warning: $*" >&2
@@ -372,19 +355,18 @@ if [ ${#StagedFiles[@]} -gt 0 ]; then
             warn_staged_quality "cannot create staged-quality cache dir '$STAGED_CACHE_WORKDIR'; falling back to ephemeral staged-quality workspace"
             STAGED_CACHE_MODE="ephemeral"
         else
-            if exec {STAGED_CACHE_LOCK_FD}>"$STAGED_CACHE_WORKDIR/lock"; then
-                if ! flock -x "$STAGED_CACHE_LOCK_FD"; then
+            if exec 9>"$STAGED_CACHE_WORKDIR/lock"; then
+                if ! flock -x 9; then
                     warn_staged_quality "cannot lock staged-quality cache '$STAGED_CACHE_WORKDIR/lock'; falling back to ephemeral staged-quality workspace"
-                    exec {STAGED_CACHE_LOCK_FD}>&- 2>/dev/null || true
+                    exec 9>&- 2>/dev/null || true
                     STAGED_CACHE_LOCK_FD=""
                     STAGED_CACHE_MODE="ephemeral"
+                else
+                    STAGED_CACHE_LOCK_FD="9"
                 fi
             else
                 warn_staged_quality "cannot open staged-quality cache lock '$STAGED_CACHE_WORKDIR/lock'; falling back to ephemeral staged-quality workspace"
-                if [ -n "${STAGED_CACHE_LOCK_FD:-}" ]; then
-                    exec {STAGED_CACHE_LOCK_FD}>&- 2>/dev/null || true
-                    STAGED_CACHE_LOCK_FD=""
-                fi
+                STAGED_CACHE_LOCK_FD=""
                 STAGED_CACHE_MODE="ephemeral"
             fi
         fi
@@ -397,7 +379,7 @@ if [ ${#StagedFiles[@]} -gt 0 ]; then
         if ! mkdir -p "$CHECK_ROOT" "$CLIPPY_TARGET_DIR"; then
             warn_staged_quality "cannot prepare staged-quality cache workspace '$STAGED_CACHE_WORKDIR'; falling back to ephemeral staged-quality workspace"
             if [ -n "${STAGED_CACHE_LOCK_FD:-}" ]; then
-                exec {STAGED_CACHE_LOCK_FD}>&- 2>/dev/null || true
+                exec 9>&- 2>/dev/null || true
                 STAGED_CACHE_LOCK_FD=""
             fi
             CHECK_ROOT="$STAGED_TMPDIR/tree"
@@ -435,9 +417,10 @@ for file in ${StagedFiles[@]+"${StagedFiles[@]}"}; do
         # Data/artifact formats with no dedicated linter here: never probe a
         # (possibly multi-megabyte, single-line) file for a shebang. This arm
         # sits below every explicit linter extension so their routing is intact.
-        *.map|*.lock|*.toml|*.png|*.jpg|*.jpeg|*.gif|*.webp|*.ico|*.woff|*.woff2|*.ttf|*.wasm|*.rlib|*.rmeta|*.d) ;;
         *)
-            if [ -f "$CHECK_ROOT/$file" ] && [ ! -L "$CHECK_ROOT/$file" ]; then
+            if sq_is_data_artifact_path "$file"; then
+                :
+            elif [ -f "$CHECK_ROOT/$file" ] && [ ! -L "$CHECK_ROOT/$file" ]; then
                 # Bound the header read: the shebang lives in the first line,
                 # and unbounded reads of huge single-line files are slow.
                 # 1024 bytes covers long shebangs (P3-3/ns-842) while remaining bounded.
@@ -550,26 +533,40 @@ if [ "$PRODUCTION_ONLY" -eq 1 ]; then
     exit 0
 fi
 
-# ── Check 1: Rust formatting ────────────────────────────────────────────────
-# Read the crate edition from the staged snapshot (CHECK_ROOT), not the working
-# tree, so rustfmt matches the staged content it actually checks.
-EDITION=""
-if [ -f "$CHECK_ROOT/Cargo.toml" ]; then
-    EDITION="$(sed -n 's/^edition[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' "$CHECK_ROOT/Cargo.toml" 2>/dev/null | head -n 1 || true)"
-fi
-if [ -z "$EDITION" ]; then
-    EDITION="2021"
-fi
+# ── Check 1: Rust formatting (edition per crate, S5/S6 ns-822) ───────────────
+edition_for_rust_file() {
+    local file="$1" dir toml ed
+    dir="$(dirname "$CHECK_ROOT/$file")"
+    while [ "$dir" != "$CHECK_ROOT" ] && [ "$dir" != "/" ] && [ "$dir" != "." ]; do
+        toml="$dir/Cargo.toml"
+        if [ -f "$toml" ]; then
+            ed="$(sed -n 's/^edition[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' "$toml" 2>/dev/null | head -n 1 || true)"
+            if [ -n "$ed" ]; then printf '%s' "$ed"; return 0; fi
+        fi
+        dir="$(dirname "$dir")"
+    done
+    toml="$CHECK_ROOT/Cargo.toml"
+    if [ -f "$toml" ]; then
+        ed="$(sed -n 's/^edition[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\)".*/\1/p' "$toml" 2>/dev/null | head -n 1 || true)"
+        if [ -n "$ed" ]; then printf '%s' "$ed"; return 0; fi
+    fi
+    printf '2021'
+}
 
 if [ ${#RustFiles[@]} -gt 0 ]; then
     RUSTFMT=$(resolve_tool rustfmt node_modules/.bin/rustfmt || true)
     if [ -z "$RUSTFMT" ]; then
         missing_tool rustfmt "rustup component add rustfmt"
     fi
-    (cd "$CHECK_ROOT" && "$RUSTFMT" --edition "$EDITION" --config skip_children=true --check "${RustFiles[@]}") || {
-        echo "error: rustfmt check failed" >&2
-        exit 1
-    }
+    for rust_file in "${RustFiles[@]}"; do
+        rust_edition="$(edition_for_rust_file "$rust_file")"
+        # S6 (ns-822): protect leading-dash filenames.
+        safe_rust_file="./$rust_file"
+        (cd "$CHECK_ROOT" && "$RUSTFMT" --edition "$rust_edition" --config skip_children=true --check "$safe_rust_file") || {
+            echo "error: rustfmt check failed: $rust_file" >&2
+            exit 1
+        }
+    done
 fi
 
 # ── Check 2: Rust/Cargo Clippy ──────────────────────────────────────────────
@@ -595,7 +592,10 @@ if [ ${#PRETTIER_FILES[@]} -gt 0 ]; then
     if [ ! -x "$ROOT/node_modules/.bin/prettier" ]; then
         missing_tool prettier "npm ci"
     fi
-    (cd "$CHECK_ROOT" && "$ROOT/node_modules/.bin/prettier" --check "${PRETTIER_FILES[@]}") || {
+    # S6 (ns-822): protect leading-dash filenames.
+    SAFE_PRETTIER_FILES=()
+    for pf in "${PRETTIER_FILES[@]}"; do SAFE_PRETTIER_FILES+=("./$pf"); done
+    (cd "$CHECK_ROOT" && "$ROOT/node_modules/.bin/prettier" --check -- "${SAFE_PRETTIER_FILES[@]}") || {
         echo "error: prettier check failed" >&2
         exit 1
     }
@@ -613,7 +613,9 @@ if [ ${#ShellFiles[@]} -gt 0 ]; then
     if [ -z "$SHELLCHECK" ]; then
         missing_tool shellcheck "shellcheck --help for installation instructions"
     fi
-    (cd "$CHECK_ROOT" && "$SHELLCHECK" "${ShellFiles[@]}") || {
+    SAFE_SHELL_FILES=()
+    for sf in "${ShellFiles[@]}"; do SAFE_SHELL_FILES+=("./${sf#./}"); done
+    (cd "$CHECK_ROOT" && "$SHELLCHECK" -- "${SAFE_SHELL_FILES[@]}") || {
         echo "error: shellcheck failed" >&2
         exit 1
     }
