@@ -639,11 +639,27 @@ os.waitpid = waitpid" "$tmpdir/fake-rustc" 2>&1) || rc=$?
     return 0
 }
 
+# Test 16: run directly, the helper treats an empty lock directory as unset, the
+# way the shell's ${VAR:-default} does. It only asks for the path: the default
+# directory is the host's live one, so taking a slot there could stall a build.
+test_fallback_empty_lock_dir_uses_default() {
+    local helper_dir="$REPO_ROOT/scripts" default actual value
+    command -v python3 >/dev/null 2>&1 || { echo "SKIP: python3 unavailable on this host"; return 0; }
+    default="/var/tmp/neurostrata-rustc-$(id -u)"
+    for value in "" "/var/tmp/custom-locks"; do
+        actual=$(NEUROSTRATA_RUSTC_LOCK_DIR="$value" PYTHONPATH="$helper_dir" PYTHONDONTWRITEBYTECODE=1 \
+            python3 -c 'import rustc_memory_guard_lock as g; print(g.lock_dir())') || return 1
+        [ "$actual" = "${value:-$default}" ] || { echo "lock dir '$value': expected '${value:-$default}', got '$actual'"; return 1; }
+    done
+    return 0
+}
+
 run_test "No flock and no python3 fails closed" test_missing_flock_and_python_fails_closed
 run_test "No flock uses the python3 fallback" test_missing_flock_uses_python_fallback
 run_test "Fallback lock error fails closed" test_fallback_lock_error_fails_closed
 run_test "Fallback cancellation during startup" test_fallback_cancellation_during_startup
 run_test "Fallback compiler signal dispositions" test_fallback_compiler_signal_dispositions
+run_test "Fallback empty lock dir uses the default" test_fallback_empty_lock_dir_uses_default
 run_test "Unusable lock dir fails closed" test_unusable_lock_dir_fails_closed
 run_test "Cargo config sets two jobs and semaphore wrapper" test_cargo_config_sets_two_jobs_and_wrapper
 run_test "Windows override in workflows and build.ps1" test_windows_override_in_workflows_and_buildps1

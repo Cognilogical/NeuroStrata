@@ -42,8 +42,10 @@ def slot_count() -> int:
 
 
 def lock_dir() -> str:
-    return os.environ.get(
-        "NEUROSTRATA_RUSTC_LOCK_DIR", "/var/tmp/neurostrata-rustc-%d" % os.getuid()
+    # An empty value counts as unset, matching the shell wrapper's default.
+    return (
+        os.environ.get("NEUROSTRATA_RUSTC_LOCK_DIR")
+        or "/var/tmp/neurostrata-rustc-%d" % os.getuid()
     )
 
 
