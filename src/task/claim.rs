@@ -104,9 +104,10 @@ pub struct Claim {
     /// ended: an end from before that must not end the claim again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revived_at: Option<String>,
-    /// The bounded, control-stripped event ids of end reports applied to
-    /// this claim, oldest first, at most [`END_EVENT_IDS_MAX`]: an untimed
-    /// replay of one after a revival must not end the claim again.
+    /// The event ids of end reports that reached this claim, oldest first,
+    /// at most [`END_EVENT_IDS_MAX`]: whether the end ended it or only found
+    /// it stale. A resend of one is a replay whatever its stamp, timed or
+    /// untimed, and must not end the claim again after a revival or renewal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub end_event_ids: Vec<String>,
     #[serde(default)]
@@ -1090,9 +1091,9 @@ pub fn claim_again(claim: &mut Claim, at: &str) {
     claim.earlier_claims.drain(..extra);
 }
 
-/// Records that an end report carrying `event_id` was applied to this
-/// claim; returns whether the claim changed. The caller passes an id already
-/// bounded and control-stripped like the handoff marker.
+/// Records that an end report carrying `event_id` reached this claim (ended
+/// it, or found it stale); returns whether the claim changed. The caller
+/// passes an id the report reader already validated.
 pub fn note_end_event(claim: &mut Claim, event_id: &str) -> bool {
     if event_id.is_empty() || claim.end_event_ids.iter().any(|e| e == event_id) {
         return false;
@@ -1103,8 +1104,8 @@ pub fn note_end_event(claim: &mut Claim, event_id: &str) -> bool {
     true
 }
 
-/// Whether an end report carrying `event_id` was already applied to this
-/// claim: an untimed replay after a revival must not end it again.
+/// Whether an end report carrying `event_id` already reached this claim: a
+/// resend of it, timed or untimed, must not end the claim again.
 pub fn saw_end_event(claim: &Claim, event_id: &str) -> bool {
     claim.end_event_ids.iter().any(|e| e == event_id)
 }

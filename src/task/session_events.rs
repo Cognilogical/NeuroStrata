@@ -158,13 +158,20 @@ impl SessionEvent {
                 .unwrap_or(false),
             excerpt: text("excerpt"),
             occurred_at: epoch_of(v.get("occurred_at")),
-            // The id is the replay key and is compared whole: one longer than
-            // a handoff note keeps, or with control characters, would be
-            // cut or changed there and could match another id, so it reads
-            // as absent and the report is judged like an older plugin's.
-            event_id: text("event_id").filter(|id| {
-                id.chars().count() <= EVENT_ID_MAX_CHARS && !id.chars().any(char::is_control)
-            }),
+            // The id is the replay key and is compared whole, exactly as sent
+            // (never trimmed: ids that differ only in whitespace are distinct).
+            // One longer than a handoff note keeps, with control characters,
+            // or blank, would be cut, changed or empty there, so it reads as
+            // absent and the report is judged like an older plugin's.
+            event_id: v
+                .get("event_id")
+                .and_then(Value::as_str)
+                .filter(|id| {
+                    !id.trim().is_empty()
+                        && id.chars().count() <= EVENT_ID_MAX_CHARS
+                        && !id.chars().any(char::is_control)
+                })
+                .map(str::to_string),
         }
     }
 }
@@ -766,7 +773,9 @@ fn quoted_excerpt(excerpt: &str) -> String {
 /// The longest event id the daemon accepts; a longer one reads as absent.
 const EVENT_ID_MAX_CHARS: usize = 128;
 
-/// The bounded, control-stripped event identity written into a handoff note.
+/// The event identity written into a handoff note and kept on the claim.
+/// `SessionEvent::from_json` already refused an over-long id or one with
+/// control characters, so for a report this returns the id unchanged.
 fn safe_event_id(event_id: &str) -> String {
     event_id
         .chars()
@@ -1458,15 +1467,22 @@ async fn note_session_tasks(
                     && safe_end_event.is_some()
                     && repeat));
         let ending = end && live && !replayed_end;
-        if !is_target && !ending {
+        // Every held claim an identified end reaches keeps its id, even one
+        // it does not end (stale, or a replay): a stale claim renewed by its
+        // holder's next call reads as live, and a resend of this end must
+        // still be a replay. Only the id is recorded; neither `ended` nor the
+        // lease changes. A legacy claim has no place for it and is skipped.
+        let record_event = end && !ending && !held.legacy && !saw_claim_event;
+        let record_event = record_event.then_some(safe_end_event.as_deref()).flatten();
+        if !is_target && !ending && record_event.is_none() {
             continue;
         }
-        if repeat && !ending {
+        if repeat && !ending && record_event.is_none() {
             continue;
         }
         let write_handoff =
             is_target && !repeat && !replayed_end && replaces_handoff(&value, w.now);
-        if !write_handoff && !ending {
+        if !write_handoff && !ending && record_event.is_none() {
             continue;
         }
         let mut noted = if write_handoff {
@@ -1559,12 +1575,19 @@ async fn note_session_tasks(
                 }
             }
             claim::write_claim(task_obj_mut(&mut noted.payload), &held, None);
+        } else if let Some(event_id) = record_event {
+            claim::note_end_event(&mut held, event_id);
+            claim::write_claim(task_obj_mut(&mut noted.payload), &held, None);
         }
         keep_legacy_lease(&task, &mut noted);
         let task = noted;
         if let Err(e) = save_task(w.store, w.namespace, &task.id, vector, task.payload).await {
             tracing::warn!("session {session}: handoff on {} not saved: {e}", task.id);
             w.did.failed.push(format!("{}: {e}", task.id));
+            continue;
+        }
+        if !write_handoff && !ending {
+            // Only the event id was recorded: nothing to report.
             continue;
         }
         let mut entry = Map::new();
@@ -5240,6 +5263,105 @@ mod tests {
         assert!(
             claim_of(&f.store, "t-1").await.ended.is_some(),
             "a different id is a new end: {reply}"
+        );
+    }
+
+    /// An identified end that finds the claims stale (the target and
+    /// another) records its id on both without ending them. Once the
+    /// holder's next call renews them, a resend of that end, timed or
+    /// untimed, is a replay and leaves both live.
+    #[tokio::test]
+    async fn an_end_that_finds_stale_claims_still_keeps_them_from_its_resend() {
+        for timed in [true, false] {
+            let f = fixture().await;
+            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 7200).await;
+            seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW - 7200).await;
+            agent_note(&f, "t-1", "ses-a", NOW - 7100).await;
+            let mut end = event("end", "ses-a", &f.root());
+            end["event_id"] = json!("evt-1");
+            if timed {
+                end["occurred_at"] = json!(utc(NOW));
+            }
+            send(&f, "admin", end.clone(), NOW).await;
+            for id in ["t-1", "t-2"] {
+                let c = claim_of(&f.store, id).await;
+                assert!(c.ended.is_none(), "timed={timed} {id}: stale, not ended");
+                assert_eq!(
+                    c.end_event_ids,
+                    vec!["evt-1".to_string()],
+                    "timed={timed} {id}"
+                );
+            }
+            assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 1);
+            let root = f.root();
+            for id in ["t-1", "t-2"] {
+                assert!(
+                    crate::task::resolve::renew_seen_at(
+                        &f.store,
+                        NS,
+                        id,
+                        "ses-a",
+                        NOW + 30,
+                        Some(root.as_str()),
+                        crate::task::claim::ReviveCall::Write,
+                    )
+                    .await,
+                    "timed={timed} {id}: the holder's call renews"
+                );
+            }
+            let again = send(&f, "admin", end, NOW + 60).await;
+            for id in ["t-1", "t-2"] {
+                assert!(
+                    claim_of(&f.store, id).await.ended.is_none(),
+                    "timed={timed} {id}: the resend is a replay: {again}"
+                );
+            }
+        }
+    }
+
+    /// The event id is read exactly as sent: control characters anywhere
+    /// and over-length ids (whitespace counted) read as absent, a blank id
+    /// is absent, and ids that differ only in whitespace stay distinct.
+    #[tokio::test]
+    async fn an_event_id_is_validated_as_sent_and_never_trimmed() {
+        let read = |id: &str| SessionEvent::from_json(&json!({ "event_id": id })).event_id;
+        assert_eq!(read("\u{1}evt"), None, "leading control");
+        assert_eq!(read("evt\u{1}"), None, "trailing control");
+        assert_eq!(read("evt\n"), None, "trailing newline is a control");
+        assert_eq!(read("   "), None, "blank");
+        assert_eq!(
+            read(&format!("{} ", "e".repeat(128))),
+            None,
+            "over-length with a space"
+        );
+        assert_eq!(read(" evt").as_deref(), Some(" evt"));
+        assert_eq!(read("evt ").as_deref(), Some("evt "));
+        assert_eq!(read("evt").as_deref(), Some("evt"));
+
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let mut first = event("end", "ses-a", &f.root());
+        first["event_id"] = json!("evt");
+        send(&f, "admin", first, NOW + 5).await;
+        let root = f.root();
+        assert!(
+            crate::task::resolve::renew_seen_at(
+                &f.store,
+                NS,
+                "t-1",
+                "ses-a",
+                NOW + 30,
+                Some(root.as_str()),
+                crate::task::claim::ReviveCall::Write,
+            )
+            .await
+        );
+        let mut second = event("end", "ses-a", &root);
+        second["event_id"] = json!("evt ");
+        let reply = send(&f, "admin", second, NOW + 40).await;
+        assert!(
+            claim_of(&f.store, "t-1").await.ended.is_some(),
+            "a whitespace-distinct id is a new end: {reply}"
         );
     }
 
