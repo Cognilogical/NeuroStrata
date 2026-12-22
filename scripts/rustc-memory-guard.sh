@@ -62,7 +62,31 @@ trap cleanup INT TERM HUP
 
 [ $# -eq 0 ] && die "no compiler command provided" 1
 
-command -v flock >/dev/null 2>&1 || die "flock is required but unavailable; failing closed" 1
+# `flock` ships with util-linux and does not exist on macOS, where this wrapper
+# still has to work: without it, a local macOS build and both macOS CI legs had
+# to blank RUSTC_WRAPPER to compile anything, which silently dropped the cap.
+# The helper below takes the same slot files with the same BSD lock through
+# Python's fcntl, so the cap on this host is identical. It is not a cap across
+# hosts: a VM sharing the directory can keep its own locks. With neither flock
+# nor python3 there is no way to hold the cap, so keep failing closed.
+if ! command -v flock >/dev/null 2>&1; then
+    command -v python3 >/dev/null 2>&1 || die "flock is unavailable and python3 is missing; cannot cap compiler concurrency; failing closed" 1
+    # The helper sits beside this file, which may have been started by bare name
+    # or through a symlink. Older macOS readlink lacks -f, so follow links by hand.
+    self="${BASH_SOURCE[0]}"
+    hops=0
+    while [ -L "$self" ]; do
+        [ "$hops" -lt 40 ] || die "too many symlinks resolving ${BASH_SOURCE[0]}; failing closed" 1
+        hops=$((hops + 1))
+        target=$(readlink "$self") || die "cannot resolve symlink $self; failing closed" 1
+        case "$target" in
+            /*) self="$target" ;;
+            *) case "$self" in */*) self="${self%/*}/$target" ;; *) self="$target" ;; esac ;;
+        esac
+    done
+    case "$self" in */*) self_dir="${self%/*}" ;; *) self_dir="." ;; esac
+    exec python3 "$self_dir/rustc_memory_guard_lock.py" "$@"
+fi
 
 if [ -e "$NEUROSTRATA_RUSTC_LOCK_DIR" ] && [ ! -d "$NEUROSTRATA_RUSTC_LOCK_DIR" ]; then
     die "lock directory path exists but is not a directory: $NEUROSTRATA_RUSTC_LOCK_DIR" 1
