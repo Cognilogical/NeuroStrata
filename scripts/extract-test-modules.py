@@ -78,8 +78,18 @@ def find_modules(src: str, names: set[str]):
 
 
 def plan(root: Path, names: list[str]):
-    src = (root / ROOT_REL).read_text()
-    found = find_modules(src, set(names))
+    raw = (root / ROOT_REL).read_bytes()
+    if b"\r" in raw:
+        # The move must keep string literals byte-identical, which a newline
+        # rewrite would not; refuse rather than normalise silently.
+        raise SystemExit(f"{ROOT_REL}: CRLF line endings are not supported")
+    src = raw.decode("utf-8")
+    try:
+        found = find_modules(src, set(names))
+    except Exception as exc:  # the verifier tokenizer raises VerifierError
+        if isinstance(exc, SystemExit):
+            raise
+        raise SystemExit(f"cannot parse {ROOT_REL}: {exc}") from exc
     missing = [n for n in names if n not in found]
     if missing:
         raise SystemExit(f"modules not found at top level: {missing}")

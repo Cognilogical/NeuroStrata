@@ -9,4 +9,5 @@ if [ "$#" -gt 0 ]; then
 fi
 
 python3 "$SCRIPT_DIR/test_verify_store_split.py"
-exec python3 "$SCRIPT_DIR/test_verify_m1_test_extraction.py"
+python3 "$SCRIPT_DIR/test_verify_m1_test_extraction.py"
+exec python3 "$SCRIPT_DIR/test_extract_m1_tools.py"
