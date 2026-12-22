@@ -122,6 +122,12 @@ function readArguments() {
   const logsTo = v.logs && path.resolve(v.logs)
   if (logsTo && !fs.statSync(logsTo, { throwIfNoEntry: false })?.isDirectory())
     refuse(`--logs: no such folder: ${logsTo}`)
+  if (logsTo)
+    try {
+      fs.accessSync(logsTo, fs.constants.W_OK)
+    } catch {
+      refuse(`--logs: cannot write to ${logsTo}`)
+    }
   return { binary, old, cache, skip, keep: v.keep, logsTo }
 }
 
@@ -1440,6 +1446,13 @@ const firstChecks = {
       const got = s.model.replyTo(at)
       judge(s, got, `touch ${nth} got no answer`)
       judge(s, !got.error, `touch ${nth} failed: ${got.text.slice(0, 200)}`)
+      // A read proves itself by the file's text; an edit by the file below.
+      if (!a.edits)
+        judge(
+          s,
+          got.text.includes('fn linked()'),
+          `touch ${nth} did not read the file: ${got.text.slice(0, 200)}`
+        )
     }
     const seen = (i) => s.model.added(i, p.fact)
     judge(
@@ -1525,9 +1538,12 @@ const firstChecks = {
       s,
       s.last.handoffs.at(-1).text === note.text &&
         s.last.handoffs.filter((n) => n.reason === a.endReason).length === 1 &&
+        // Notes other than the compaction and end notes stay as they were.
         s.last.handoffs.length ===
-          s.before +
-            (s.last.handoffs.some((n) => n.text === s.compactNote) ? 1 : 0),
+          s.before -
+            (s.compactNote ? 1 : 0) +
+            (s.last.handoffs.some((n) => n.text === s.compactNote) ? 1 : 0) +
+            1,
       'more than one new handoff note'
     )
   }
@@ -1725,16 +1741,27 @@ async function versionOf(bin) {
 function saveLogs() {
   if (!options.logsTo) return root
   const kept = path.join(options.logsTo, path.basename(root))
-  fs.cpSync(logs, kept, { recursive: true })
+  try {
+    fs.cpSync(logs, kept, { recursive: true })
+  } catch (e) {
+    console.log(`could not copy the logs to ${kept}: ${e.message}`)
+    return root
+  }
   if (!options.keep) fs.rmSync(root, { recursive: true, force: true })
   return kept
 }
 
+let failing = false
 process.on('uncaughtException', async (e) => {
-  console.log(`the script failed: ${e.stack}`)
-  await stopAll().catch(() => {})
-  console.log(`logs are in ${saveLogs()}`)
-  process.exit(1)
+  if (failing) return
+  failing = true
+  try {
+    console.log(`the script failed: ${e.stack}`)
+    await stopAll().catch(() => {})
+    console.log(`logs are in ${saveLogs()}`)
+  } finally {
+    process.exit(1)
+  }
 })
 
 let stopping = false
