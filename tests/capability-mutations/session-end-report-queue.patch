@@ -1,89 +1,40 @@
-diff --git a/plugins/core/dist/index.js b/plugins/core/dist/index.js
-index be4573a2..310e8300 100644
 --- a/plugins/core/dist/index.js
 +++ b/plugins/core/dist/index.js
-@@ -2649,13 +2649,8 @@ export class NeuroStrataMCPClient {
-         const auth = sessionEventAuthBinding(this.endpoint, this.token);
-         // At the cap, deliver the older queued reports before persisting this
-         // one: enqueueing first would evict a report the daemon can now take.
--        // Reports bound to another endpoint or token are skipped by the flush
--        // and still fill the queue; persisting over them would evict a live
--        // report the active token cannot send, so post without queueing then.
--        let entry = null;
--        const pendingAtCap = readPendingSessionEvents(projectRoot, now).length >=
--            SESSION_EVENT_PENDING_MAX;
--        if (pendingAtCap) {
-+        if (readPendingSessionEvents(projectRoot, now).length >=
-+            SESSION_EVENT_PENDING_MAX) {
-             if (!(await this.flushSessionEvents(projectRoot))) {
-                 const queued = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth);
-                 if (queued)
-@@ -2663,13 +2658,9 @@ export class NeuroStrataMCPClient {
-                 return { ok: false, status: 0 };
-             }
-         }
--        if (!pendingAtCap ||
--            readPendingSessionEvents(projectRoot, now).length <
--                SESSION_EVENT_PENDING_MAX) {
--            // Persist before posting: a runner killed mid-request must not lose
--            // the report (issue #767 / neurostrata-a6q2).
--            entry = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth);
--        }
-+        // Persist before posting: a runner killed mid-request must not lose the
-+        // report (issue #767 / neurostrata-a6q2).
-+        const entry = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth);
+@@ -2430,7 +2430,7 @@
+  * when it could not be saved.
+  */
+ function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth, cap = SESSION_EVENT_PENDING_MAX, tokenless = false) {
+-    const owned = (e) => auth === undefined ? !e.auth : e.auth === auth || (tokenless && !e.auth);
++    const owned = (e) => true;
+     const { excerpt: _notKept, ...stored } = body;
+     // The event time is stamped at queueing (P2-5): a report flushed much
+     // later still carries when it happened, so the daemon's handover grace
+@@ -2688,7 +2688,7 @@
+                 SESSION_EVENT_PENDING_MAX;
+         // Persist before posting: a runner killed mid-request must not lose
+         // the report (issue #767 / neurostrata-a6q2).
+-        entry = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, stillAtCap ? SESSION_EVENT_PENDING_MAX + 1 : SESSION_EVENT_PENDING_MAX, !this.token);
++        entry = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, stillAtCap ? SESSION_EVENT_PENDING_MAX : SESSION_EVENT_PENDING_MAX, !this.token);
          if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
              if (entry)
                  this.pendingRoot = projectRoot;
-diff --git a/plugins/core/index.ts b/plugins/core/index.ts
-index f23df45d..d2f22c56 100644
 --- a/plugins/core/index.ts
 +++ b/plugins/core/index.ts
-@@ -3147,14 +3147,10 @@ export class NeuroStrataMCPClient {
-     const auth = sessionEventAuthBinding(this.endpoint, this.token)
-     // At the cap, deliver the older queued reports before persisting this
-     // one: enqueueing first would evict a report the daemon can now take.
--    // Reports bound to another endpoint or token are skipped by the flush
--    // and still fill the queue; persisting over them would evict a live
--    // report the active token cannot send, so post without queueing then.
--    let entry: PendingSessionEvent | null = null
--    const pendingAtCap =
-+    if (
-       readPendingSessionEvents(projectRoot, now).length >=
-       SESSION_EVENT_PENDING_MAX
--    if (pendingAtCap) {
-+    ) {
-       if (!(await this.flushSessionEvents(projectRoot))) {
-         const queued = enqueuePendingSessionEvent(
-           projectRoot,
-@@ -3167,21 +3163,15 @@ export class NeuroStrataMCPClient {
-         return { ok: false, status: 0 }
-       }
-     }
--    if (
--      !pendingAtCap ||
--      readPendingSessionEvents(projectRoot, now).length <
--        SESSION_EVENT_PENDING_MAX
--    ) {
--      // Persist before posting: a runner killed mid-request must not lose
--      // the report (issue #767 / neurostrata-a6q2).
--      entry = enqueuePendingSessionEvent(
--        projectRoot,
--        body,
--        now,
--        transcriptPath,
--        auth
--      )
--    }
-+    // Persist before posting: a runner killed mid-request must not lose the
-+    // report (issue #767 / neurostrata-a6q2).
-+    const entry = enqueuePendingSessionEvent(
-+      projectRoot,
-+      body,
-+      now,
-+      transcriptPath,
-+      auth
-+    )
+@@ -2882,7 +2882,7 @@
+   tokenless: boolean = false
+ ): PendingSessionEvent | null {
+   const owned = (e: PendingSessionEvent): boolean =>
+-    auth === undefined ? !e.auth : e.auth === auth || (tokenless && !e.auth)
++    true
+   const { excerpt: _notKept, ...stored } = body
+   // The event time is stamped at queueing (P2-5): a report flushed much
+   // later still carries when it happened, so the daemon's handover grace
+@@ -3224,7 +3224,7 @@
+       now,
+       transcriptPath,
+       auth,
+-      stillAtCap ? SESSION_EVENT_PENDING_MAX + 1 : SESSION_EVENT_PENDING_MAX,
++      stillAtCap ? SESSION_EVENT_PENDING_MAX : SESSION_EVENT_PENDING_MAX,
+       !this.token
+     )
      if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
-       if (entry) this.pendingRoot = projectRoot
-       return { ok: false, status: 0 }

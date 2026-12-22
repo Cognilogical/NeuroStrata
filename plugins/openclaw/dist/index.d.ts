@@ -420,9 +420,11 @@ export declare class NeuroStrataMCPClient {
      * entry is removed (including a non-retriable answer such as 404 from an
      * older daemon); only a retriable failure keeps it queued. When the
      * queue is at its cap, earlier reports go out first so persisting this
-     * one cannot evict a report the daemon can take now. When an earlier
-     * report finds the daemon still away, this one stays queued without a
-     * second request, so a hook waits for one timeout at most.
+     * one cannot evict a report the daemon can take now. A queue still full
+     * of reports bound to another endpoint or token lets this one sit over
+     * the cap (MAX + 1) rather than evicting them. When an earlier report
+     * finds the daemon still away, this one stays queued without a second
+     * request, so a hook waits for one timeout at most.
      */
     sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
     /**

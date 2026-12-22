@@ -2369,11 +2369,12 @@ function expendablePendingEvent(e, list) {
 }
 /** The pending reports still worth sending, oldest first: a report queued
  *  again after a failure must not go out after one queued meanwhile.
- *  Entries dated beyond the future skew are not live (P3-18). Past
- *  SESSION_EVENT_PENDING_MAX the oldest expendable report goes first; when
- *  every report is one half of a pair, the oldest pair goes wholesale —
- *  never one half of a pair while the other stays (P2-4). */
-function livePendingEvents(raw, now) {
+ *  Entries dated beyond the future skew are not live (P3-18). Past the cap
+ *  the oldest expendable report goes first; when every report is one half
+ *  of a pair, the oldest pair goes wholesale — never one half of a pair
+ *  while the other stays (P2-4). `excludeId` removes one report before the
+ *  cap is applied, so dropping an over-cap report cannot evict another. */
+function livePendingEvents(raw, now, cap = SESSION_EVENT_PENDING_MAX, excludeId, owned = () => true) {
     if (!Array.isArray(raw))
         return [];
     const live = raw
@@ -2383,25 +2384,39 @@ function livePendingEvents(raw, now) {
         typeof e.body === 'object' &&
         e.body !== null)
         .map((e, i) => typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` })
-        .filter((e) => e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
+        .filter((e) => e.id !== excludeId &&
+        e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
         now - e.at <= SESSION_EVENT_PENDING_TTL_MS)
         .sort((a, b) => a.at - b.at);
-    while (live.length > SESSION_EVENT_PENDING_MAX) {
+    while (live.length > cap) {
         // The newest entry is never the expendable one dropped here: a pair's
         // first half is an orphan only until its second half is queued next,
-        // and dropping it now would lose the pair being built.
-        const i = live.findIndex((e, k) => k < live.length - 1 && expendablePendingEvent(e, live));
+        // and dropping it now would lose the pair being built. Reports the
+        // active client cannot flush (bound to another endpoint or token) are
+        // never evicted by it either: when they fill the cap, the new report
+        // stays as a transient MAX + 1 entry.
+        const i = live.findIndex((e, k) => k < live.length - 1 && owned(e) && expendablePendingEvent(e, live));
         if (i >= 0) {
             live.splice(i, 1);
             continue;
         }
-        const partner = live.findIndex((e, k) => k > 0 && pendingPairPartner(live[0], e));
-        if (partner > 0) {
-            live.splice(partner, 1);
-            live.splice(0, 1);
-            continue;
+        let droppedPair = false;
+        for (let first = 0; first < live.length - 1 && !droppedPair; first++) {
+            if (!owned(live[first]))
+                continue;
+            const partner = live.findIndex((e, k) => k !== first &&
+                k < live.length - 1 &&
+                owned(e) &&
+                pendingPairPartner(live[first], e));
+            if (partner >= 0) {
+                live.splice(Math.max(first, partner), 1);
+                live.splice(Math.min(first, partner), 1);
+                droppedPair = true;
+            }
         }
-        live.pop();
+        if (droppedPair)
+            continue;
+        break;
     }
     return live;
 }
@@ -2414,7 +2429,8 @@ function sessionStatePath(projectRoot) {
  * it again when the report goes out. Returns the queued entry, or null
  * when it could not be saved.
  */
-function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth) {
+function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth, cap = SESSION_EVENT_PENDING_MAX, tokenless = false) {
+    const owned = (e) => auth === undefined ? !e.auth : e.auth === auth || (tokenless && !e.auth);
     const { excerpt: _notKept, ...stored } = body;
     // The event time is stamped at queueing (P2-5): a report flushed much
     // later still carries when it happened, so the daemon's handover grace
@@ -2435,7 +2451,7 @@ function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcr
                     ? state.pending_events
                     : []),
                 entry
-            ], now)
+            ], now, cap, undefined, owned)
         };
     });
     return saved ? entry : null;
@@ -2451,10 +2467,10 @@ export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), tr
 }
 /** The live pending reports, oldest first; the file keeps them until the
  *  daemon takes each one, so a runner killed mid-send loses none. */
-function readPendingSessionEvents(projectRoot, now) {
+function readPendingSessionEvents(projectRoot, now, cap = SESSION_EVENT_PENDING_MAX, owned) {
     let pending = [];
     mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
-        pending = livePendingEvents(current?.pending_events, now);
+        pending = livePendingEvents(current?.pending_events, now, cap, undefined, owned);
         return undefined;
     });
     return pending;
@@ -2464,7 +2480,7 @@ function dropPendingSessionEvent(projectRoot, id, now) {
     mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
         if (current === null || !('pending_events' in current))
             return undefined;
-        const rest = livePendingEvents(current.pending_events, now).filter((e) => e.id !== id);
+        const rest = livePendingEvents(current.pending_events, now, SESSION_EVENT_PENDING_MAX + 1, id);
         if (rest.length > 0)
             return { ...current, pending_events: rest };
         const { pending_events: _done, ...state } = current;
@@ -2634,9 +2650,11 @@ export class NeuroStrataMCPClient {
      * entry is removed (including a non-retriable answer such as 404 from an
      * older daemon); only a retriable failure keeps it queued. When the
      * queue is at its cap, earlier reports go out first so persisting this
-     * one cannot evict a report the daemon can take now. When an earlier
-     * report finds the daemon still away, this one stays queued without a
-     * second request, so a hook waits for one timeout at most.
+     * one cannot evict a report the daemon can take now. A queue still full
+     * of reports bound to another endpoint or token lets this one sit over
+     * the cap (MAX + 1) rather than evicting them. When an earlier report
+     * finds the daemon still away, this one stays queued without a second
+     * request, so a hook waits for one timeout at most.
      */
     async sendSessionEvent(rawBody, projectRoot, transcriptPath) {
         // Every report carries its event time, direct or queued: the daemon
@@ -2650,26 +2668,27 @@ export class NeuroStrataMCPClient {
         // At the cap, deliver the older queued reports before persisting this
         // one: enqueueing first would evict a report the daemon can now take.
         // Reports bound to another endpoint or token are skipped by the flush
-        // and still fill the queue; persisting over them would evict a live
-        // report the active token cannot send, so post without queueing then.
+        // and still fill the queue; when the cap is still full after the flush,
+        // this one report is persisted over the cap (MAX + 1) instead of
+        // evicting a live report the active token cannot send. It is still
+        // saved before posting, so a killed runner loses nothing.
         let entry = null;
         const pendingAtCap = readPendingSessionEvents(projectRoot, now).length >=
             SESSION_EVENT_PENDING_MAX;
         if (pendingAtCap) {
             if (!(await this.flushSessionEvents(projectRoot))) {
-                const queued = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth);
+                const queued = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, SESSION_EVENT_PENDING_MAX, !this.token);
                 if (queued)
                     this.pendingRoot = projectRoot;
                 return { ok: false, status: 0 };
             }
         }
-        if (!pendingAtCap ||
-            readPendingSessionEvents(projectRoot, now).length <
-                SESSION_EVENT_PENDING_MAX) {
-            // Persist before posting: a runner killed mid-request must not lose
-            // the report (issue #767 / neurostrata-a6q2).
-            entry = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth);
-        }
+        const stillAtCap = pendingAtCap &&
+            readPendingSessionEvents(projectRoot, now).length >=
+                SESSION_EVENT_PENDING_MAX;
+        // Persist before posting: a runner killed mid-request must not lose
+        // the report (issue #767 / neurostrata-a6q2).
+        entry = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, stillAtCap ? SESSION_EVENT_PENDING_MAX + 1 : SESSION_EVENT_PENDING_MAX, !this.token);
         if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
             if (entry)
                 this.pendingRoot = projectRoot;
@@ -2704,13 +2723,13 @@ export class NeuroStrataMCPClient {
      */
     async flushSessionEvents(projectRoot, excludeId) {
         const now = Date.now();
-        const pending = readPendingSessionEvents(projectRoot, now);
+        const binding = sessionEventAuthBinding(this.endpoint, this.token);
+        const pending = readPendingSessionEvents(projectRoot, now, SESSION_EVENT_PENDING_MAX + 1, (e) => e.auth === binding || (!this.token && !e.auth));
         this.pendingRoot = null;
         // Only reports queued under this client's authority go out with its
         // token (P2-11): a planted or missing-auth entry is never delivered by a
         // tokened client. Legacy no-auth entries are accepted only for no-token
         // clients (cannot bypass a real token binding).
-        const binding = sessionEventAuthBinding(this.endpoint, this.token);
         for (const e of pending) {
             if (excludeId && e.id === excludeId)
                 continue;

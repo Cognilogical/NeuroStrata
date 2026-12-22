@@ -19022,6 +19022,77 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  it('a report is persisted before posting even when the queue is full of foreign-bound entries (neurostrata-a6q2)', async () => {
+    const d = await daemon('hang')
+    const root = folder()
+    try {
+      const binding = sessionEventAuthBinding(d.endpoint, 'token-a')
+      const now = Date.now()
+      for (let i = 0; i < 10; i++)
+        queuePendingSessionEvent(
+          root,
+          report('end', `ses-${i}`),
+          now - 1000 + i,
+          undefined,
+          binding
+        )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-b',
+        timeoutMs: 5000
+      })
+      const sending = client.sendSessionEvent(report('end', 'ses-new'), root)
+      await new Promise((r) => setTimeout(r, 200))
+      const pending = pendingOf(root)
+      assert.equal(pending.length, 11, 'new report persisted over the cap')
+      assert.ok(
+        pending.some((e) => e.body.session_id === 'ses-new'),
+        'new report is on disk while posting'
+      )
+      assert.deepEqual(
+        pending
+          .filter((e) => e.body.session_id !== 'ses-new')
+          .map((e) => e.body.session_id),
+        Array.from({ length: 10 }, (_, i) => `ses-${i}`),
+        'reports the active token cannot flush stay queued'
+      )
+      assert.deepEqual(await sending, { ok: false, status: 0 })
+      const after = pendingOf(root)
+      assert.ok(
+        after.some((e) => e.body.session_id === 'ses-new'),
+        'timed-out report stays queued for the next start'
+      )
+      assert.equal(after.length, 11)
+      // A second report while the daemon is away replaces the active
+      // client's own queued report at the over-cap slot, never a foreign one.
+      const second = await client.sendSessionEvent(
+        report('end', 'ses-new2'),
+        root
+      )
+      assert.deepEqual(second, { ok: false, status: 0 })
+      const capped = pendingOf(root)
+      assert.equal(capped.length, 11, 'still one transient over-cap slot')
+      assert.deepEqual(
+        capped
+          .filter(
+            (e) =>
+              e.body.session_id.startsWith('ses-') &&
+              e.body.session_id !== 'ses-new2'
+          )
+          .map((e) => e.body.session_id),
+        Array.from({ length: 10 }, (_, i) => `ses-${i}`),
+        'foreign-bound reports stay queued'
+      )
+      assert.ok(
+        capped.some((e) => e.body.session_id === 'ses-new2'),
+        'the newest own report is kept'
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('reports go out oldest first and each leaves the file once taken', async () => {
     const d = await daemon(200)
     const root = folder()
