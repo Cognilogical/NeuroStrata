@@ -7796,13 +7796,9 @@ async fn record_graph_query_inner(
             guard.push((ns.clone(), tool_name.to_string(), query_hint.to_string()));
         }
     }
-    // This runs on every graph-first lookup. It used to list the WHOLE
-    // namespace each time (+50 to +300 MB per call in the daemon log); name only the rows it needs: the task rows, the
-    // registry row by its fixed id, and directory rows only when the registry
-    // row has no project root.
-    let Ok(rows) = store.list(&ns, None, Some("task")).await else {
-        return;
-    };
+    // This runs on every graph-first lookup, so it reads only the rows it
+    // needs: the registry row by its fixed id, directory rows only when the
+    // registry row has no project root, and the task rows only to count.
     let now = chrono::Utc::now().timestamp();
     // A search hint is free text written to the task's recent_queries stamp
     // and the session ledger. The #411 amendment scrubs free text rather than
@@ -7888,6 +7884,10 @@ async fn record_graph_query_inner(
     // under the per-task claim lock from the claim path so concurrent dispatches
     // cannot lose increments across their `.await` points.
     if count_task {
+        let rows = store
+            .list(&ns, None, Some("task"))
+            .await
+            .unwrap_or_default();
         if let Some(r) = rows
             .iter()
             .filter(|r| gate::is_task(r) && gate::task_status(r) == Status::InProgress)
@@ -14318,8 +14318,8 @@ pub(crate) fn is_current_hook(content: &str, kind: HookKind) -> bool {
     hook_marker_sha(content).as_deref() == Some(kind.scaffold_sha256().as_str())
 }
 
-/// The scaffolded `pre-commit` hook: records the module-query ledger and
-/// stamps `graph_queried` on the active task before any commit lands.
+/// The scaffolded `pre-commit` hook: warns when a staged file has no recorded
+/// lookup in the session ledger. It writes no task row.
 pub(crate) const SCAFFOLDED_PRE_COMMIT_HOOK: &str = r#"#!/bin/bash
 # NeuroStrata pre-commit hook — scaffolded by neurostrata-bootstrap.
 #

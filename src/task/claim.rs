@@ -2684,8 +2684,8 @@ mod tests {
         (
             "src/server.rs",
             "agent_id:",
-            4,
-            "the claim and update paths build the holder from the argument; two resolver callers carry no agent",
+            3,
+            "the claim and update paths build the holder from the argument; one resolver caller carries no agent",
         ),
     ];
 
