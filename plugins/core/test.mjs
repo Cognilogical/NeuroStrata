@@ -152,6 +152,7 @@ import {
   getTrackingState,
   resetClientForTesting,
   handleHookEvent,
+  hookReplyWritten,
   handleClaudeHookEvent,
   buildSubagentContextHeader,
   injectSubagentPrompt,
@@ -2609,21 +2610,40 @@ describe('file touch through context_plan', () => {
     }
   })
 
-  it('a read is held until its hook confirms it, so a lost reply is resent', async () => {
+  it('a read is held until its hook wrote the reply, so a lost reply is resent', async () => {
     const ledger = new Map()
-    // A Claude Code read: the hook confirms its touch before it exits.
-    let mock = await touchDaemon({ ledger })
-    try {
-      await handleHookEvent({
+    const readFoo = (session) =>
+      handleHookEvent({
         hook_event_name: 'PreToolUse',
         tool_name: 'Read',
         tool_input: { file_path: 'src/foo.ts' },
-        session_id: 's-read'
+        session_id: session
       })
-      const [touch, settle] = mock.counters.contextPlanArgs
+    // A Claude Code read: the runner confirms after it wrote the reply.
+    let mock = await touchDaemon({ ledger })
+    try {
+      const reply = await readFoo('s-read')
+      const [touch] = mock.counters.contextPlanArgs
       assert.equal(touch.pending, true, 'a read is sent held')
       assert.ok(touch.request_id)
-      assert.deepEqual(settle?.settled, [touch.request_id], 'and confirmed')
+      assert.equal(
+        mock.counters.contextPlanArgs.length,
+        1,
+        'nothing is confirmed before the reply is written'
+      )
+      assert.equal(
+        JSON.stringify(reply).includes('hookReplyWritten'),
+        false,
+        'the confirmation stays off the reply JSON'
+      )
+      await hookReplyWritten(reply)
+      assert.deepEqual(
+        mock.counters.contextPlanArgs[1]?.settled,
+        [touch.request_id],
+        'confirmed once written'
+      )
+      await hookReplyWritten(reply)
+      assert.equal(mock.counters.contextPlanArgs.length, 2, 'only once')
     } finally {
       mock.server.close()
       resetModuleState()
@@ -2631,38 +2651,65 @@ describe('file touch through context_plan', () => {
     // The next hook is a new process: the confirmed read holds the memory.
     mock = await touchDaemon({ ledger })
     try {
-      const again = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
-        sessionId: 's-read',
-        pending: true
-      })
-      assert.equal(again[0].snippets.length, 0, 'sent once')
+      await readFoo('s-read')
+      const [touch] = mock.counters.contextPlanArgs
+      assert.equal('known_epoch' in touch, false)
+      assert.equal(ledger.get('s-read').delivered.size, 1)
+      assert.deepEqual(
+        ledger.get('s-read').pending.get(touch.request_id),
+        [],
+        'sent once: the second read carries nothing'
+      )
     } finally {
       mock.server.close()
       resetModuleState()
     }
-    // A reply that never reached the agent is never confirmed: the next
+    // A hook killed before it wrote its reply never confirms it: the next
     // process gets the memory again, a duplicate rather than a gap. (Its
     // own session: the mock gives every file the same memory.)
     mock = await touchDaemon({ ledger })
     try {
-      await prefetchMemoriesForFiles('pref-ns', ['src/bar.ts'], {
-        sessionId: 's-lost',
-        pending: true
-      })
+      await readFoo('s-lost')
     } finally {
       mock.server.close()
       resetModuleState()
     }
     mock = await touchDaemon({ ledger })
     try {
-      const resent = await prefetchMemoriesForFiles('pref-ns', ['src/bar.ts'], {
-        sessionId: 's-lost',
-        pending: true
-      })
-      assert.equal(resent[0].snippets.length, 1, 'the lost reply is resent')
+      await readFoo('s-lost')
+      const [touch] = mock.counters.contextPlanArgs
+      assert.equal(
+        ledger.get('s-lost').pending.get(touch.request_id)?.length,
+        1,
+        'the unwritten reply is sent again'
+      )
     } finally {
       mock.server.close()
       resetModuleState()
+    }
+  })
+
+  it('every per-hook runner confirms a handler reply after writing it', () => {
+    // The confirm must follow the stdout write: a runner that skips it leaves
+    // every read unconfirmed (sent again each touch), and one that confirms
+    // first can lose a reply the agent never got.
+    for (const harness of ['claude', 'codex', 'github-cli', 'opencode']) {
+      const source = readFileSync(
+        fileURLToPath(new URL(`../${harness}/cli-hook.mjs`, import.meta.url)),
+        'utf8'
+      )
+      const writes = [
+        ...source.matchAll(
+          /await writeStdout\(JSON\.stringify\((out|shaped)\)\)\n\s*(.*)/g
+        )
+      ]
+      assert.ok(writes.length > 0, `${harness}: no handler reply write found`)
+      for (const [, , next] of writes)
+        assert.match(
+          next,
+          /^await mod\.hookReplyWritten\?\.\((out|reply)\)/,
+          `${harness}: a handler reply is written without hookReplyWritten`
+        )
     }
   })
 
@@ -4664,6 +4711,41 @@ describe('OpenCode handlers join a relative tool path onto the ctx folder', () =
         'settle is the last daemon call of the touch'
       )
       assert.ok(out?.additionalContext, 'the recall block is still returned')
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('a read is sent held and settled on the before and after paths', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-read-held-'))
+    try {
+      const h = await startOpenCode(url, root, { v2: true })
+      const settledFor = (touch) =>
+        counters.contextPlanArgs.some((args) =>
+          (args.settled ?? []).includes(touch.request_id)
+        )
+      await h['execute.before']({
+        tool: 'read',
+        input: { path: 'lib.rs' },
+        sessionID: 'ses-read-before'
+      })
+      const before = counters.contextPlanArgs.find(
+        (args) => args.session_id === 'ses-read-before' && args.files?.length
+      )
+      assert.equal(before.pending, true, 'the before-handler read is held')
+      assert.ok(settledFor(before), 'and settled')
+      await h['execute.after']({
+        ...afterRead('other.rs'),
+        sessionID: 'ses-read-after'
+      })
+      const after = counters.contextPlanArgs.find(
+        (args) => args.session_id === 'ses-read-after' && args.files?.length
+      )
+      assert.equal(after.pending, true, 'the after-handler read is held')
+      assert.ok(settledFor(after), 'and settled')
     } finally {
       server.close()
       rmSync(root, { recursive: true, force: true })

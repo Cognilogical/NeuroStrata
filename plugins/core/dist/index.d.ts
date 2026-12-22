@@ -1064,8 +1064,10 @@ export declare function prefetchMemoriesForFiles(namespace: string, filePaths: s
     agentId?: string | null;
     /** A harness that reports no context reset: every call is stateless. */
     stateless?: boolean;
-    /** The guard may still deny the call (a mutating tool): what it sends
-     *  keeps no other touch from sending it until it is confirmed. */
+    /** Held until confirmed: what it sends counts as delivered only once the
+     *  caller settles it (the guard allowed the call and the agent got the
+     *  reply). Until then it keeps no other touch from sending the same
+     *  memories. */
     pending?: boolean;
 }): Promise<FileRecall[]>;
 /**
@@ -1081,11 +1083,15 @@ export declare function prefetchMemoriesForFile(namespace: string, filePath: str
 /** The recall block of a file touch: one section per file with snippets. */
 export declare function formatFileTouchRecallBlocks(recalls: FileRecall[]): string;
 type RecallRef = Pick<FileRecall, 'path' | 'request'>;
+/** Runs the confirmation `handleHookEvent` attached to `reply`, once. A
+ *  reply with none (a denial, another event) does nothing. */
+export declare function hookReplyWritten(reply: unknown): Promise<void>;
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled on daemon
- * (local map only as fallback when daemon call fails).
+ * re-inject them. A pending touch (every session touch: the guard may deny an edit, and a
+ * reply may not reach the agent) is settled on the daemon (local map only as
+ * fallback when the daemon call fails).
  */
 export declare function confirmPrefetchDelivery(namespace: string, recalls: RecallRef[]): Promise<void>;
 /**

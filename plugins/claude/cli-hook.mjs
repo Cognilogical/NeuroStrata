@@ -331,6 +331,7 @@ async function main() {
     const shaped =
       name === 'Stop' || name === 'SubagentStop' ? stopReply(reply) : reply
     await writeStdout(JSON.stringify(shaped))
+    await mod.hookReplyWritten?.(reply)
     return
   }
   let out
@@ -398,6 +399,7 @@ ${lifecycleText}`
       : lifecycleText
   }
   await writeStdout(JSON.stringify(out))
+  await mod.hookReplyWritten?.(out)
 }
 main().catch(async (err) => {
   const reason = String(err)

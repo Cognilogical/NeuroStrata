@@ -6989,10 +6989,11 @@ function setPendingPrefetch(key, entry) {
     }
 }
 /**
- * Pending touches (a mutating call the guard may deny) the guard allowed,
- * by giveBackKey: sent as `settled` with the session's next file touch, so
- * what they showed counts as delivered from then on. Bounded; a hook
- * process that exits first leaves the daemon's settle window to do it.
+ * Pending touches whose settle call failed, by giveBackKey: sent as
+ * `settled` with the session's next file touch, so what they showed counts
+ * as delivered from then on. Bounded; when a hook process exits first, the
+ * daemon drops the unsettled record after its settle window and the memory
+ * is sent again.
  */
 const settledPending = new Map();
 /**
@@ -7728,11 +7729,33 @@ function takePending(namespace, recalls) {
     }
     return taken;
 }
+/** Confirms a hook reply's file memory once the runner has written the
+ *  reply: a per-hook runner (Claude Code, Codex, GitHub CLI, OpenCode CLI)
+ *  calls `hookReplyWritten` after its stdout write, so a hook that dies
+ *  before the agent got the reply never confirms it and the next touch sends
+ *  the memory again. Keyed by the reply object; kept off the JSON. */
+const replyConfirmations = new WeakMap();
+function confirmAfterWrite(reply, confirm) {
+    replyConfirmations.set(reply, confirm);
+    return reply;
+}
+/** Runs the confirmation `handleHookEvent` attached to `reply`, once. A
+ *  reply with none (a denial, another event) does nothing. */
+export async function hookReplyWritten(reply) {
+    if (typeof reply !== 'object' || reply === null)
+        return;
+    const confirm = replyConfirmations.get(reply);
+    if (!confirm)
+        return;
+    replyConfirmations.delete(reply);
+    await confirm();
+}
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled on daemon
- * (local map only as fallback when daemon call fails).
+ * re-inject them. A pending touch (every session touch: the guard may deny an edit, and a
+ * reply may not reach the agent) is settled on the daemon (local map only as
+ * fallback when the daemon call fails).
  */
 export async function confirmPrefetchDelivery(namespace, recalls) {
     const bySession = new Map();
@@ -9622,10 +9645,11 @@ const executeBeforeHandler = async (input) => {
             recordLedgerDir: config.projectRoot,
             projectRoot: config.projectRoot,
             // Held until confirmed, reads too: the daemon counts the memories only
-            // once this hook confirms the call went ahead. A reply that never reached
-            // the agent (a timeout, a killed hook) is then sent again after the
-            // daemon's settle window: a duplicate, never a gap. The confirm runs in
-            // this same hook, so no state has to outlive the hook process.
+            // once this hook confirms the agent got them. A reply that never reached
+            // the agent (a timeout, a hook killed before its reply was written) is
+            // never confirmed, so the next touch sends the memories again: a
+            // duplicate, never a gap. The confirm runs in this same hook, so no state
+            // has to outlive the hook process.
             pending: true,
             sessionId: prefetchSessionId,
             ...(agentId ? { agentId } : {})
@@ -9810,7 +9834,12 @@ export async function initialize(ctx) {
     }
     // Claude Code style hook events.
     if (ctx?.hooks?.PreToolUse && typeof ctx.hooks.PreToolUse === 'function') {
-        await ctx.hooks.PreToolUse(async (event) => handleHookEvent(event));
+        await ctx.hooks.PreToolUse(async (event) => {
+            // In process there is no write step: the host has the reply now.
+            const reply = await handleHookEvent(event);
+            await hookReplyWritten(reply);
+            return reply;
+        });
     }
     // Fix 2: Register beforeToolExec, beforeToolCall, beforeCommand, and onTurnEnd hooks
     // (used by Codex / GitHub CLI hosts that route tool calls through these hook names).
@@ -9979,10 +10008,11 @@ export async function handleHookEvent(event) {
                 sessionId: canonicalTouch.sessionId,
                 ...(canonicalTouch.agentId ? { agentId: canonicalTouch.agentId } : {}),
                 // Held until confirmed, reads too: the daemon counts the memories only
-                // once this hook confirms the call went ahead. A reply that never reached
-                // the agent (a timeout, a killed hook) is then sent again after the
-                // daemon's settle window: a duplicate, never a gap. The confirm runs in
-                // this same hook, so no state has to outlive the hook process.
+                // once this hook confirms the agent got them. A reply that never reached
+                // the agent (a timeout, a hook killed before its reply was written) is
+                // never confirmed, so the next touch sends the memories again: a
+                // duplicate, never a gap. The confirm runs in this same hook, so no state
+                // has to outlive the hook process.
                 pending: true
             });
         }
@@ -10081,8 +10111,8 @@ export async function handleHookEvent(event) {
             if (!shellExempt)
                 bumpMutationsSinceNote(session_id, active_task_id, worktree);
         }
-        await confirmPrefetchDelivery(config.namespace, recalls);
-        return {
+        // Confirmed only after the runner wrote this reply (hookReplyWritten).
+        return confirmAfterWrite({
             ...(recallBlock ? { systemMessage: recallBlock } : {}),
             hookSpecificOutput: {
                 hookEventName: 'PreToolUse',
@@ -10090,7 +10120,7 @@ export async function handleHookEvent(event) {
                 updatedInput: toolInput,
                 ...(agentContext ? { additionalContext: agentContext } : {})
             }
-        };
+        }, () => confirmPrefetchDelivery(config.namespace, recalls));
     }
     if (['Stop', 'SubagentStop'].includes(hookEventName)) {
         const transcript = asString(event.transcript) ??

@@ -8644,10 +8644,11 @@ function setPendingPrefetch(
 }
 
 /**
- * Pending touches (a mutating call the guard may deny) the guard allowed,
- * by giveBackKey: sent as `settled` with the session's next file touch, so
- * what they showed counts as delivered from then on. Bounded; a hook
- * process that exits first leaves the daemon's settle window to do it.
+ * Pending touches whose settle call failed, by giveBackKey: sent as
+ * `settled` with the session's next file touch, so what they showed counts
+ * as delivered from then on. Bounded; when a hook process exits first, the
+ * daemon drops the unsettled record after its settle window and the memory
+ * is sent again.
  */
 const settledPending = new Map<string, string[]>()
 
@@ -9287,8 +9288,10 @@ export async function prefetchMemoriesForFiles(
     agentId?: string | null
     /** A harness that reports no context reset: every call is stateless. */
     stateless?: boolean
-    /** The guard may still deny the call (a mutating tool): what it sends
-     *  keeps no other touch from sending it until it is confirmed. */
+    /** Held until confirmed: what it sends counts as delivered only once the
+     *  caller settles it (the guard allowed the call and the agent got the
+     *  reply). Until then it keeps no other touch from sending the same
+     *  memories. */
     pending?: boolean
   }
 ): Promise<FileRecall[]> {
@@ -9535,11 +9538,37 @@ function takePending(namespace: string, recalls: RecallRef[]) {
   return taken
 }
 
+/** Confirms a hook reply's file memory once the runner has written the
+ *  reply: a per-hook runner (Claude Code, Codex, GitHub CLI, OpenCode CLI)
+ *  calls `hookReplyWritten` after its stdout write, so a hook that dies
+ *  before the agent got the reply never confirms it and the next touch sends
+ *  the memory again. Keyed by the reply object; kept off the JSON. */
+const replyConfirmations = new WeakMap<object, () => Promise<void>>()
+
+function confirmAfterWrite<T extends object>(
+  reply: T,
+  confirm: () => Promise<void>
+): T {
+  replyConfirmations.set(reply, confirm)
+  return reply
+}
+
+/** Runs the confirmation `handleHookEvent` attached to `reply`, once. A
+ *  reply with none (a denial, another event) does nothing. */
+export async function hookReplyWritten(reply: unknown): Promise<void> {
+  if (typeof reply !== 'object' || reply === null) return
+  const confirm = replyConfirmations.get(reply)
+  if (!confirm) return
+  replyConfirmations.delete(reply)
+  await confirm()
+}
+
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled on daemon
- * (local map only as fallback when daemon call fails).
+ * re-inject them. A pending touch (every session touch: the guard may deny an edit, and a
+ * reply may not reach the agent) is settled on the daemon (local map only as
+ * fallback when the daemon call fails).
  */
 export async function confirmPrefetchDelivery(
   namespace: string,
@@ -11820,10 +11849,11 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       recordLedgerDir: config.projectRoot,
       projectRoot: config.projectRoot,
       // Held until confirmed, reads too: the daemon counts the memories only
-      // once this hook confirms the call went ahead. A reply that never reached
-      // the agent (a timeout, a killed hook) is then sent again after the
-      // daemon's settle window: a duplicate, never a gap. The confirm runs in
-      // this same hook, so no state has to outlive the hook process.
+      // once this hook confirms the agent got them. A reply that never reached
+      // the agent (a timeout, a hook killed before its reply was written) is
+      // never confirmed, so the next touch sends the memories again: a
+      // duplicate, never a gap. The confirm runs in this same hook, so no state
+      // has to outlive the hook process.
       pending: true,
       sessionId: prefetchSessionId,
       ...(agentId ? { agentId } : {})
@@ -12049,9 +12079,12 @@ export async function initialize(ctx: any): Promise<void> {
 
   // Claude Code style hook events.
   if (ctx?.hooks?.PreToolUse && typeof ctx.hooks.PreToolUse === 'function') {
-    await ctx.hooks.PreToolUse(async (event: Record<string, unknown>) =>
-      handleHookEvent(event)
-    )
+    await ctx.hooks.PreToolUse(async (event: Record<string, unknown>) => {
+      // In process there is no write step: the host has the reply now.
+      const reply = await handleHookEvent(event)
+      await hookReplyWritten(reply)
+      return reply
+    })
   }
 
   // Fix 2: Register beforeToolExec, beforeToolCall, beforeCommand, and onTurnEnd hooks
@@ -12270,10 +12303,11 @@ export async function handleHookEvent(
         sessionId: canonicalTouch.sessionId,
         ...(canonicalTouch.agentId ? { agentId: canonicalTouch.agentId } : {}),
         // Held until confirmed, reads too: the daemon counts the memories only
-        // once this hook confirms the call went ahead. A reply that never reached
-        // the agent (a timeout, a killed hook) is then sent again after the
-        // daemon's settle window: a duplicate, never a gap. The confirm runs in
-        // this same hook, so no state has to outlive the hook process.
+        // once this hook confirms the agent got them. A reply that never reached
+        // the agent (a timeout, a hook killed before its reply was written) is
+        // never confirmed, so the next touch sends the memories again: a
+        // duplicate, never a gap. The confirm runs in this same hook, so no state
+        // has to outlive the hook process.
         pending: true
       })
     }
@@ -12392,16 +12426,19 @@ export async function handleHookEvent(
       if (!shellExempt)
         bumpMutationsSinceNote(session_id, active_task_id, worktree)
     }
-    await confirmPrefetchDelivery(config.namespace, recalls)
-    return {
-      ...(recallBlock ? { systemMessage: recallBlock } : {}),
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'allow',
-        updatedInput: toolInput,
-        ...(agentContext ? { additionalContext: agentContext } : {})
-      }
-    }
+    // Confirmed only after the runner wrote this reply (hookReplyWritten).
+    return confirmAfterWrite(
+      {
+        ...(recallBlock ? { systemMessage: recallBlock } : {}),
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'allow',
+          updatedInput: toolInput,
+          ...(agentContext ? { additionalContext: agentContext } : {})
+        }
+      },
+      () => confirmPrefetchDelivery(config.namespace, recalls)
+    )
   }
 
   if (['Stop', 'SubagentStop'].includes(hookEventName)) {

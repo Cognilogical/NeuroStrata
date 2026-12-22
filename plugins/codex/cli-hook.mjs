@@ -342,6 +342,7 @@ async function main() {
   if (!hasWorkingSet && typeof handler === 'function') {
     const out = await handler(event)
     await writeStdout(JSON.stringify(out))
+    await mod.hookReplyWritten?.(out)
     return
   }
   const name = eventName(event)
@@ -386,6 +387,7 @@ ${lifecycleText}`
       : lifecycleText
   }
   await writeStdout(JSON.stringify(out))
+  await mod.hookReplyWritten?.(out)
 }
 main().catch(async (err) => {
   const reason = String(err)
