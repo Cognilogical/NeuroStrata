@@ -673,7 +673,7 @@ async fn search_inner_with_prefilter(
             // Active generations for this namespace, resolved per source so a
             // row is validated against the source that owns it (not just any
             // active generation in the namespace). Read once per search.
-            let active = ActiveGenerations::read(conn, &namespace);
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
 
             // Types the caller did not ask for are excluded in the queries, so
             // they are never read and never consume the candidate budget.
@@ -1198,7 +1198,7 @@ async fn search_inner_with_prefilter(
             // Read again: a row retired while this turn was awaited carries a
             // later stamp than the first turn's clock.
             let now = chrono::Utc::now().timestamp();
-            let active = ActiveGenerations::read(conn, &namespace);
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
             let rejections = |row: &SearchResult, when_picked: bool| {
                 let (active, at) = if when_picked {
                     (&picked_active, picked_at)
@@ -10862,8 +10862,9 @@ fn clear_abandoned_staging(conn: &Connection, namespace: &str, now: i64) -> Resu
 /// just any active generation in the namespace.
 ///
 /// A failed read warns and counts as no pointers: a partial set would let
-/// generation filters hide current rows or expose superseded ones. A caller
-/// that keeps the answer uses [`checked_generations_by_source_of`].
+/// generation filters hide current rows or expose superseded ones. Production
+/// readers use [`checked_generations_by_source_of`] instead.
+#[cfg(test)]
 pub(crate) fn active_generations_by_source_of(
     conn: &Connection,
     namespace: &str,
@@ -10881,7 +10882,7 @@ type GenerationsBySource = (
 );
 
 /// [`active_generations_by_source_of`], with a failed read reported as such.
-fn checked_generations_by_source_of(
+pub(crate) fn checked_generations_by_source_of(
     conn: &Connection,
     namespace: &str,
 ) -> Result<GenerationsBySource> {
@@ -11002,6 +11003,7 @@ pub(crate) struct ActiveGenerations {
 }
 
 impl ActiveGenerations {
+    #[cfg(test)]
     pub(crate) fn read(conn: &Connection, namespace: &str) -> Self {
         Self::of(active_generations_by_source_of(conn, namespace))
     }
@@ -13049,7 +13051,7 @@ impl LadybugStore {
             // row is validated against the source that owns it (not just any
             // active generation in the namespace). Read once per search.
             let (by_source, active_set, max_code_gen) =
-                active_generations_by_source_of(conn, &namespace);
+                checked_generations_by_source_of(conn, &namespace)?;
 
             let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
 
@@ -13954,9 +13956,12 @@ impl LadybugStore {
                         location_lines,
                         metadata,
                     };
-                    let active = snapshots
-                        .entry(ns.clone())
-                        .or_insert_with(|| ActiveGenerations::read(conn, &ns));
+                    let active = match snapshots.entry(ns.clone()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(ActiveGenerations::read_checked(conn, &ns)?)
+                        }
+                    };
                     let source = row_source_key(&payload.metadata);
                     if !active.reaches_source(&id, &ns, &payload.memory_type, source) {
                         continue;
@@ -14343,7 +14348,7 @@ impl LadybugStore {
         // ACL revoke cannot survive into the response.
         let recheck_ns = namespace.to_string();
         let current = self
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
             .await?;
         let before_revalidation = results.len();
         let results = revalidate_lexical_results(
@@ -20008,7 +20013,7 @@ pub(crate) async fn revalidate_lexical_snapshot_page(
 ) -> Result<Vec<crate::traits::SearchResult>> {
     let recheck_ns = namespace.to_string();
     let active = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+        .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
         .await?;
     let expanded = expanded_lexical_domains(store, namespace, domains).await;
     revalidate_lexical_results(
@@ -20148,7 +20153,7 @@ pub(crate) async fn search_lexical_paged(
     let cap_restricted = requested_limit > limit;
     let ns_owned = namespace.to_string();
     let mut active = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &ns_owned)))
+        .with_conn(move |conn| ActiveGenerations::read_checked(conn, &ns_owned))
         .await?;
     let expanded = expanded_lexical_domains(store, namespace, domains).await;
     let now = chrono::Utc::now().timestamp();
@@ -20223,7 +20228,7 @@ pub(crate) async fn search_lexical_paged(
         // flipped an active generation in the meantime.
         let recheck_ns = namespace.to_string();
         let current = store
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
             .await?;
         let removed = retain_reachable_lexical_results(&mut results, &current, namespace);
         active = current;
@@ -20290,7 +20295,7 @@ pub(crate) async fn search_lexical_paged(
         examined = offset.saturating_add(fallback_examined);
         let recheck_ns = namespace.to_string();
         let current = store
-            .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+            .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
             .await?;
         retain_reachable_lexical_results(&mut fallback_results, &current, namespace);
         results = fallback_results;
@@ -20303,7 +20308,7 @@ pub(crate) async fn search_lexical_paged(
 
     let recheck_ns = namespace.to_string();
     let current = store
-        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+        .with_conn(move |conn| ActiveGenerations::read_checked(conn, &recheck_ns))
         .await?;
     let before_revalidation = results.len();
     let results = revalidate_lexical_results(
@@ -22929,7 +22934,7 @@ impl VectorStore for LadybugStore {
             // ns-748: dedup candidates must honor active-generation/scoped-row
             // filtering so superseded or staged/unpublished rows cannot block
             // writes or be linked as existing memories.
-            let active = ActiveGenerations::read(conn, &namespace);
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
 
             const FETCH_MULTIPLIER: usize = 10;
             let fetch_limit = limit.max(1) * FETCH_MULTIPLIER;
@@ -23085,7 +23090,7 @@ impl VectorStore for LadybugStore {
             // ns-748: dedup candidates must honor active-generation/scoped-row
             // filtering so superseded or staged/unpublished rows cannot block
             // writes or be linked as existing memories.
-            let active = ActiveGenerations::read(conn, &namespace);
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
 
             let type_filter = if is_procedure_scope {
                 "AND m.memory_type = 'procedure'".to_string()
@@ -25260,7 +25265,7 @@ impl VectorStore for LadybugStore {
         }
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
-            let active = ActiveGenerations::read(conn, &namespace);
+            let active = ActiveGenerations::read_checked(conn, &namespace)?;
             let prefix = crate::parser::ingest::generation_scoped_id(&namespace, generation, "");
             let query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id STARTS WITH '{}' RETURN m.id, m.memory_type, m.location, m.metadata",
@@ -26081,7 +26086,7 @@ fn edge_hits_from_rows(
             },
             conn,
             now,
-        ) {
+        )? {
             census.note(&id, key, fan_type == "directory");
         }
         // The join read this hit's fan-out in full, whether or not the hit
@@ -26620,7 +26625,7 @@ fn census_target_key(
     census_target: CensusTarget<'_>,
     conn: &Connection,
     now: i64,
-) -> Option<(String, String, String)> {
+) -> Result<Option<(String, String, String)>> {
     let CensusTarget {
         target,
         target_ns,
@@ -26634,7 +26639,7 @@ fn census_target_key(
         || is_mesh_conflicting(metadata)
         || is_registry_row(metadata)
     {
-        return None;
+        return Ok(None);
     }
     let owner_ns = split_scoped_id(target)
         .map(|(ns, _, _)| ns)
@@ -26644,11 +26649,14 @@ fn census_target_key(
                 .map(|(ns, _)| ns.to_string())
         })
         .unwrap_or_else(|| target_ns.to_string());
-    let active = active_by_ns
-        .entry(owner_ns.clone())
-        .or_insert_with(|| ActiveGenerations::read(conn, &owner_ns));
+    let active = match active_by_ns.entry(owner_ns.clone()) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(ActiveGenerations::read_checked(conn, &owner_ns)?)
+        }
+    };
     if !active.reaches(target, &owner_ns, target_type, metadata) {
-        return None;
+        return Ok(None);
     }
     let source_key = row_source_key(metadata).unwrap_or("").to_string();
     let raw_path = if location.is_empty() {
@@ -26661,7 +26669,7 @@ fn census_target_key(
         .map(|(f, _)| f)
         .unwrap_or(raw_path)
         .to_string();
-    Some((owner_ns, source_key, file_path))
+    Ok(Some((owner_ns, source_key, file_path)))
 }
 
 /// The distinct-file census of a hit set.
@@ -26753,7 +26761,8 @@ fn read_fan_out(
                 },
                 conn,
                 now,
-            ) else {
+            )?
+            else {
                 continue;
             };
             census.note(&id, key, target_type == "directory");
@@ -26860,7 +26869,8 @@ fn read_fallback_fan_out(
             },
             conn,
             now,
-        ) else {
+        )?
+        else {
             continue;
         };
         census.note(&id, key, target_type == "directory");
@@ -34091,8 +34101,8 @@ eurostrata\src\daemon.rs",
             ),
             ("empty", json!({"visible_to": []}), &["*"]),
             ("absent", json!({}), &["*"]),
-            ("legacy-null", json!({"visible_to": null}), &["*"]),
-            ("legacy-nonarray", json!({"visible_to": 42}), &["*"]),
+            ("legacy-null", json!({"visible_to": null}), &[]),
+            ("legacy-nonarray", json!({"visible_to": 42}), &[]),
         ];
         for (id, metadata, _) in &cases {
             let mut payload = retired_test_payload("rule", "owner", metadata.clone());
@@ -38081,6 +38091,113 @@ eurostrata\src\daemon.rs",
             .unwrap();
         store.ensure_lexical_loaded("probe").await.unwrap_err();
         assert!(!store.lexical_loaded.read().unwrap().contains("probe"));
+    }
+
+    /// A lexical search must fail closed when the active-generation pointers
+    /// cannot be read: an empty snapshot would otherwise skip generation
+    /// filtering and admit superseded or staged rows.
+    #[tokio::test]
+    async fn lexical_search_fails_closed_when_generations_cannot_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(root.path().join("no-gen.lbug"), 4)
+            .expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        // Warm the loaded partition first, so the read under test is the
+        // search path's own generation snapshot rather than the index load.
+        let initial = store
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "anything",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
+            .await
+            .expect("initial search loads the partition");
+        assert!(initial.results.is_empty());
+        store
+            .write_with_deadline("dropping the pointers", |conn| {
+                conn.query("DROP TABLE IngestGeneration")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let result = store
+            .search_lexical(crate::traits::LexicalSearchRequest {
+                namespace: "probe",
+                query: "anything",
+                limit: 10,
+                include_tasks: false,
+                include_archived: false,
+                domains: &[],
+                principal: "admin",
+                fuzzy_max_distance: 0,
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "lexical search must not skip generation filtering on read error"
+        );
+    }
+
+    /// List, generation summary, and the linked-files census must all report
+    /// a generation-pointer read error instead of filtering with an empty
+    /// snapshot that admits superseded or staged rows.
+    #[tokio::test]
+    async fn generation_readers_fail_closed_when_pointers_cannot_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(root.path().join("no-gen.lbug"), 4)
+            .expect("open temp database");
+        store.init("probe").await.expect("create the schema");
+        store
+            .write_with_deadline("dropping the pointers", |conn| {
+                conn.query("DROP TABLE IngestGeneration")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(
+            store.list("probe", None, None).await.is_err(),
+            "list must not skip generation filtering on read error"
+        );
+        assert!(
+            store.generation_summary("probe", 1).await.is_err(),
+            "generation summary must report a read error"
+        );
+        let census_err = store
+            .with_conn(|conn| {
+                let metadata = serde_json::json!({});
+                let mut active_by_ns = std::collections::HashMap::new();
+                census_target_key(
+                    CensusTarget {
+                        target: "probe:1:foo",
+                        target_ns: "probe",
+                        location: "foo.rs",
+                        target_type: "file",
+                        metadata: &metadata,
+                        active_by_ns: &mut active_by_ns,
+                    },
+                    conn,
+                    0,
+                )
+                .map(|_| ())
+            })
+            .await;
+        assert!(
+            census_err.is_err(),
+            "linked-files census must not skip generation filtering on read error"
+        );
+        let sparql_err = crate::rdf::sparql::project_sparql_dataset_with_meta_async(
+            "probe", false, false, &store,
+        )
+        .await;
+        assert!(
+            sparql_err.is_err(),
+            "SPARQL projection must not skip generation filtering on read error"
+        );
     }
 
     /// Superseded-generation targets left behind after re-ingestion do not
