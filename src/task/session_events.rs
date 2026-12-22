@@ -158,7 +158,13 @@ impl SessionEvent {
                 .unwrap_or(false),
             excerpt: text("excerpt"),
             occurred_at: epoch_of(v.get("occurred_at")),
-            event_id: text("event_id"),
+            // The id is the replay key and is compared whole: one longer than
+            // a handoff note keeps, or with control characters, would be
+            // cut or changed there and could match another id, so it reads
+            // as absent and the report is judged like an older plugin's.
+            event_id: text("event_id").filter(|id| {
+                id.chars().count() <= EVENT_ID_MAX_CHARS && !id.chars().any(char::is_control)
+            }),
         }
     }
 }
@@ -757,12 +763,15 @@ fn quoted_excerpt(excerpt: &str) -> String {
     format!("\"{}\"", cut(neutral.trim(), HANDOFF_EXCERPT_MAX_CHARS))
 }
 
+/// The longest event id the daemon accepts; a longer one reads as absent.
+const EVENT_ID_MAX_CHARS: usize = 128;
+
 /// The bounded, control-stripped event identity written into a handoff note.
 fn safe_event_id(event_id: &str) -> String {
     event_id
         .chars()
         .filter(|c| !c.is_control())
-        .take(128)
+        .take(EVENT_ID_MAX_CHARS)
         .collect()
 }
 
@@ -5190,6 +5199,48 @@ mod tests {
             "the retry ends the claim that missed the end: {reply}"
         );
         assert!(claim_of(&f.store, "t-1").await.ended.is_some());
+    }
+
+    /// An event id longer than the daemon keeps reads as absent, so two ids
+    /// that share their first 128 characters are never taken for one: the
+    /// second, untimed, ends the revived claim as an older plugin's would.
+    #[tokio::test]
+    async fn event_ids_sharing_a_128_character_prefix_are_not_one_replay_key() {
+        let prefix = "e".repeat(128);
+        let first_id = format!("{prefix}-1");
+        let second_id = format!("{prefix}-2");
+        assert!(SessionEvent::from_json(&json!({ "event_id": first_id }))
+            .event_id
+            .is_none());
+        let at_limit = SessionEvent::from_json(&json!({ "event_id": prefix }));
+        assert_eq!(at_limit.event_id.as_deref(), Some(prefix.as_str()));
+
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let mut first = event("end", "ses-a", &f.root());
+        first["event_id"] = json!(first_id);
+        send(&f, "admin", first, NOW + 5).await;
+        let root = f.root();
+        assert!(
+            crate::task::resolve::renew_seen_at(
+                &f.store,
+                NS,
+                "t-1",
+                "ses-a",
+                NOW + 30,
+                Some(root.as_str()),
+                crate::task::claim::ReviveCall::Write,
+            )
+            .await,
+            "the holder's call revives"
+        );
+        let mut second = event("end", "ses-a", &root);
+        second["event_id"] = json!(second_id);
+        let reply = send(&f, "admin", second, NOW + 40).await;
+        assert!(
+            claim_of(&f.store, "t-1").await.ended.is_some(),
+            "a different id is a new end: {reply}"
+        );
     }
 
     /// A revived claim that got no handoff is still spared a repeated timed
