@@ -977,6 +977,7 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     for (const name of [
       'sessionStart',
       'postToolUse',
+      'subagentStart',
       'sessionEnd',
       'preCompact'
     ]) {
@@ -989,6 +990,26 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     assert.equal(copilotPre.hookSpecificOutput, undefined)
   } finally {
     rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('subagentStart reaches the launch context instead of a no-op', () => {
+  const root = canonicalTempDir('ns-github-subagent-start-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const { reply } = runGithubReply(
+      { cwd: root, sessionId: 'ses-github-gc' },
+      'subagentStart',
+      root
+    )
+    // The daemon is unreachable: the fail-closed advisory still proves the
+    // event reached the plugin handler rather than the no-op reply.
+    assert.match(
+      reply.additionalContext ?? '',
+      /task context unavailable for subagent/
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })
 
