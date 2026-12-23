@@ -4986,11 +4986,7 @@ mod tests {
         .unwrap();
         let db = root.join("db").join("ladybug.db");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
-        std::fs::write(
-            config_dir.join("config.json"),
-            serde_json::json!({ "db_path": db.to_string_lossy() }).to_string(),
-        )
-        .unwrap();
+        _home.publish_config(&serde_json::json!({ "db_path": db.to_string_lossy() }).to_string());
         assert_eq!(
             crate::config::Config::default_path().unwrap(),
             config_dir.join("config.json"),
