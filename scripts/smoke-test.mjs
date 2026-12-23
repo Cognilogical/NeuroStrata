@@ -716,6 +716,7 @@ async function readTask(mcp, home, p) {
   const notes = (task.history ?? []).map((h) => h.note ?? '')
   return {
     holder: task.session_token ?? task.session_id ?? claim?.holder?.session_id,
+    worktree: task.worktree,
     live,
     ended: Boolean(claim?.ended),
     knowsClaims: Boolean(claim),
@@ -2370,6 +2371,13 @@ const sharedChecks = {
       s.claimed.holder === s.id || s.claimed.holder === sessionToken(s.id),
       "the claim is not held by the session's own id"
     )
+    // The claim must name the first worktree, or the case is an ordinary
+    // same-worktree session.
+    judge(
+      s,
+      s.claimed.worktree === p.dir,
+      `the claim names worktree ${s.claimed.worktree}, not ${p.dir}`
+    )
     judge(s, s.compacted, 'no new handoff note within 30s of the compaction')
     const note = s.compacted.handoffs.at(-1)
     judge(
@@ -2378,6 +2386,11 @@ const sharedChecks = {
       `the note's reason is "${note.reason}", not "${a.compactReason}"`
     )
     judge(s, s.compacted.live, 'the claim is no longer live')
+    judge(
+      s,
+      s.compacted.holder === s.claimed.holder,
+      'the claim moved to another session at the compaction'
+    )
   },
   'worktree-end'(s) {
     judge(s, s.closed, 'no end and new note within 30s of the session end')
@@ -2484,6 +2497,11 @@ const sharedChecks = {
       `the note is an end note ("${note.reason}"), not a compaction note`
     )
     judge(s, s.compacted.live, 'the claim is no longer live')
+    judge(
+      s,
+      s.beforeCompact?.holder && s.compacted.holder === s.beforeCompact.holder,
+      'the claim moved to another session at the compaction'
+    )
   },
   'auto-session': clean
 }
@@ -2998,7 +3016,7 @@ for (const a of [claude, opencode])
     once(() => worktreeSession(a)),
     [
       ['worktree-compact', ['kept']],
-      ['worktree-end', ['kept']],
+      ['worktree-end', [`${a.name} worktree-compact`]],
       ['worktree-session', ['kept']]
     ]
   )
