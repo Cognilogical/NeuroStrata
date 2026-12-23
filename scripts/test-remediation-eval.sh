@@ -22,6 +22,33 @@ tool_dir() {
   done
 }
 
+# BEGIN split-ok cases (no cargo work)
+# Native engine output can land between a test's name and its `ok`, which
+# then arrives on a line of its own. Each fixture command prints such a log.
+split_suite() {
+  local suite=$1
+  shift
+  local script='printf "%s\n"' line
+  for line in "$@"; do script+=" '$line'"; done
+  script+=" 'test result: ok. 1 passed; 0 failed; 0 ignored;'"
+  jq -n --arg s "$suite" --arg c "$script" \
+    '{version:1, suites:{($s):{commands:[$c], tests:["m::split"], thresholds:{ignored:0}}}}' \
+    > "$tmp/split-$suite.json"
+}
+run_split() {
+  EVAL_REGISTRY="$tmp/split-$1.json" EVAL_ALLOW_DIRTY=1 \
+    bash "$root/scripts/remediation-eval.sh" "$1" >/dev/null 2>&1
+}
+split_suite split-ok 'test m::split ... Warning: one' 'Warning: two' 'ok'
+run_split split-ok || fail "an ok split from its test name by engine output was missed"
+split_suite next-test-ok 'test m::split ... Warning: one' 'test m::other ... ok' 'ok'
+run_split next-test-ok && fail "another test's ok was credited to a split name"
+split_suite never-ok 'test m::split ... Warning: one' 'Warning: ok'
+run_split never-ok && fail "a split name with no ok line passed"
+split_suite ignored 'test m::split ... ignored' 'ok'
+run_split ignored && fail "an ignored test was credited with a later ok"
+# END split-ok cases
+
 cat > "$tmp/registry.json" <<'JSON'
 {
   "version": 1,
