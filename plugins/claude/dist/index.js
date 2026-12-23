@@ -10221,7 +10221,9 @@ export async function handleHookEvent(event) {
                     const text = await mcpClient.callTool('neurostrata_guard_validate', {
                         namespace: config.namespace,
                         session_id,
-                        active_task_id,
+                        // Omitted, not null, when no task is known: the schema declares
+                        // an optional string.
+                        ...(active_task_id != null ? { active_task_id } : {}),
                         worktree,
                         action_type: toolNameRaw,
                         payload: guardPayload,

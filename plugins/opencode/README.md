@@ -94,12 +94,12 @@ attaches it automatically:
 
 `adapterStatus()` reports what the shim could actually reach:
 
-| state | meaning |
-|---|---|
+| state           | meaning                                                                                                                          |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `uninitialized` | `initialize()` has not run, or ran in a per-event CLI hook process (`perEventProcess: true`), which skips the `tools/list` probe |
-| `ready` | the core answered `tools/list` and exposes every tool this shim needs |
-| `degraded` | the core is reachable but does not expose a tool this shim needs (`missingTools`) |
-| `unavailable` | the core could not be reached, or the guard could not answer |
+| `ready`         | the core answered `tools/list` and exposes every tool this shim needs                                                            |
+| `degraded`      | the core is reachable but does not expose a tool this shim needs (`missingTools`)                                                |
+| `unavailable`   | the core could not be reached, or the guard could not answer                                                                     |
 
 A degraded or unavailable core fails the guard closed in strict mode: the
 write is refused with the reason, not waved through.
@@ -107,11 +107,13 @@ write is refused with the reason, not waved through.
 ## API
 
 ### `validateBeforeWriteEdit(actionType, payload, cwd)`
+
 Calls `neurostrata_guard_validate` with the action over `tools/call`, unwraps
 `result.content[].text` and reads the verdict from its `bucket`. Returns
 `{ allowed: boolean, reason?: string, verdict }`.
 
 ### `detectIntentsAndNudge(text, turnHasTaskCreate)`
+
 Runs the lexical detector on the text. If signals are found and
 `turnHasTaskCreate` is false, returns a nudge message to inject. The core
 exposes no intent-detection tool — the earlier `neurostrata_detect_task_intents`
@@ -127,6 +129,7 @@ runs in the shim and nothing is written.
 ## Honest Advertising
 
 This shim **advertises blocking wires honestly**:
+
 - It does NOT silently swallow rejections — the Zero-Action Start rejection surfaces to the user.
 - It does NOT fake task creation — the nudge is advisory only; the user must still call `neurostrata_task_create`.
 - It reports `guard_validate` verdict verbatim (pass/reject + reasons + constraints).

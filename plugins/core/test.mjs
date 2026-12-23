@@ -285,6 +285,7 @@ function createMockDaemonServer({
     memoriesForFilePaths: [],
     contextPlanArgs: [],
     guardArgs: [],
+    guardBodies: [],
     taskListArgs: []
   }
   return new Promise((resolve) => {
@@ -437,6 +438,7 @@ function createMockDaemonServer({
           if (name === 'neurostrata_guard_validate') {
             counters.guardValidate++
             counters.guardArgs.push(params.arguments ?? {})
+            counters.guardBodies.push(body)
             // `guardReject` may be a boolean or a getter, so a test can flip the
             // verdict between two calls against the same mock daemon.
             const reject =
@@ -1697,7 +1699,13 @@ describe('resolveActiveTaskFromDaemon', () => {
       assert.equal(counters.taskList, 0)
       assert.equal(counters.guardValidate, 1)
       assert.equal(counters.guardArgs[0].session_id, 'sess-d1')
-      assert.equal(counters.guardArgs[0].active_task_id, null)
+      // No task id means no key: the schema declares an optional string, so
+      // the request must not carry null for it.
+      assert.equal(
+        Object.hasOwn(counters.guardArgs[0], 'active_task_id'),
+        false
+      )
+      assert.equal(counters.guardBodies[0].includes('"active_task_id"'), false)
 
       // The guard reads "unknown" as no session, so the hook still names the
       // task it finds.
@@ -11075,6 +11083,27 @@ describe('installer CLI hook runner contract', () => {
         assert.ok(
           !calls.some((c) => c.method === 'tools/list'),
           `the installed runner must not send tools/list for ${adapter}`
+        )
+        // A per-event runner leaves task resolution to the guard.
+        const toolCalls = calls.filter((c) => c.method === 'tools/call')
+        assert.equal(
+          toolCalls.filter((c) => c.params?.name === 'neurostrata_task_list')
+            .length,
+          0,
+          `the installed runner must not list tasks for ${adapter}`
+        )
+        const guardCalls = toolCalls.filter(
+          (c) => c.params?.name === 'neurostrata_guard_validate'
+        )
+        assert.equal(
+          guardCalls.length,
+          1,
+          `exactly one guard call for ${adapter}`
+        )
+        assert.equal(
+          guardCalls[0].params?.arguments?.session_id,
+          'runner-contract-test',
+          `the guard call must carry the fixture session for ${adapter}`
         )
       } finally {
         server.close()
