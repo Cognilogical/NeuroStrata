@@ -1,0 +1,171 @@
+{
+  "additions": [
+    {
+      "key": "mod:store::ladybug::turn",
+      "hash": "e55cffc81a5ad8cfe85239d944a3ae9513645a9eed79bc884f51b80b2760fc46"
+    },
+    {
+      "key": "use:store::ladybug::import#12",
+      "hash": "45fa531d76b6347373c2ce4d21471d37249a945133428de3793299afc36ce2b8"
+    },
+    {
+      "key": "use:store::ladybug::import#13",
+      "hash": "07f80e43e73a13ea36148622107e95a9159debfcf4b275a2b6d5e16785d8c141"
+    },
+    {
+      "key": "use:store::ladybug::import#14",
+      "hash": "61641a9e14a7eb8bf62bc0468d80f6da8c6a580374e08b87eed66634fde5b020"
+    },
+    {
+      "key": "use:store::ladybug::import#15",
+      "hash": "2d74eef8e471160526a7e545bca18e87a9099c51fc1c5e6d41314dfe9ea5debe"
+    },
+    {
+      "key": "use:store::ladybug::import#16",
+      "hash": "dd21e48895b0447991ff6a56bcbe8384da87435e4d93847fedfc2de740f389f0"
+    },
+    {
+      "key": "use:store::ladybug::turn::import#1",
+      "hash": "84c825f0c077be1fa36f75b04d54913d414e2e0a1779c77087dc906731026095"
+    },
+    {
+      "key": "use:store::ladybug::turn::import#2",
+      "hash": "bead6277284234642983d7e10fbfe255967dee5ee65ec92a0c986c855de77ae5"
+    }
+  ],
+  "changes": [
+    {
+      "from_key": "const:store::ladybug::BUSY_WARN_INTERVAL",
+      "to_key": "const:store::ladybug::turn::BUSY_WARN_INTERVAL",
+      "from_hash": "04debd5531c8471cd467748dcb73b9bdbf8b5a94c3d69aae193d7ad3da5cc574",
+      "to_hash": "5443729040d6c4a1f8fe37285ce53b43af1934c2917a3c3d61f5da8395686891",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "const:store::ladybug::LONG_TURN_WARN",
+      "to_key": "const:store::ladybug::turn::LONG_TURN_WARN",
+      "from_hash": "4ee63dab1454fd1ef34f0c9bc0778ad72e332601a008e1c9218294b755eac7f0",
+      "to_hash": "98e6a3ac5ed3d48309f8b866ba0da30fba0061eb2a4d25ffa46cfd9b777f4e7c",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "const:store::ladybug::MAX_TAG_CHARS",
+      "to_key": "const:store::ladybug::turn::MAX_TAG_CHARS",
+      "from_hash": "8bcb02ebef01493284a3b8e6b12a58efb8397fd8e07e2ea10233266c918d6ce4",
+      "to_hash": "672821ffad4571e4b5d9a90a8925843bc5b43e7c24854a274007916abffc3a97",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "const:store::ladybug::READ_TURN_BUDGET",
+      "to_key": "const:store::ladybug::turn::READ_TURN_BUDGET",
+      "from_hash": "564cbd073cf0fa8d2067b974dea39ac7c943a7dea433a16c46dde0908b5b2774",
+      "to_hash": "372a5d4d3cc3a2fd3f8d82efb5f93d3585b869c38331a7a3a5533410ed0f9295",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "fn:store::ladybug::annotate_store_busy",
+      "to_key": "fn:store::ladybug::turn::annotate_store_busy",
+      "from_hash": "b5aad892c95093e9aa9845dcbb105f16ffff20fd5110bbc21f7652e72a4cf9d3",
+      "to_hash": "585e67b2b23153ca82b49052deb2715a0b632f8459501f8d23f6ba2ac2321176",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "fn:store::ladybug::bounded",
+      "to_key": "fn:store::ladybug::turn::bounded",
+      "from_hash": "1fafb76c26f548a916083ac64899ff0a7f9245c8213f58a8b078fece2153e0e8",
+      "to_hash": "dfb69c3e0d3e29cefafda809f6d823d2af2d68bdf71f990493c19129d2d39453",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "fn:store::ladybug::read_holder",
+      "to_key": "fn:store::ladybug::turn::read_holder",
+      "from_hash": "9082e5fa6f1a42abc10c2e68efc5b4a65b5b5341d012a08118650d73a90ea758",
+      "to_hash": "14f71f57dcd378c7255943df2ac5ab2919918b79566c5eb331ab589efaa710a8",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "fn:store::ladybug::wait_for_turn",
+      "to_key": "fn:store::ladybug::turn::wait_for_turn",
+      "from_hash": "a76f8bbc7a8a973ab5ea97e8c90c2ae64ee5be5c4766a368f1565638a42170f0",
+      "to_hash": "0fb636ce4d4957b63f8bf8c75fdf3d8d617c805bba956bfc5cd1d957c0041b78",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "fn:store::ladybug::warn_if_still_held",
+      "to_key": "fn:store::ladybug::turn::warn_if_still_held",
+      "from_hash": "58da19ddcf631530afcbebb45a2fd140b8f9ee0fd7d63982023475b68fbdf7ef",
+      "to_hash": "0f9dd36c54f6609ca3ffba839552c9c3c29d30f86d71a7a2673f13984dd826de",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "impl:store::ladybug::HolderMark::claim",
+      "to_key": "impl:store::ladybug::turn::HolderMark::claim",
+      "from_hash": "2f46a0620c2f7ae7165d4996048a45be4cb566a692c41f4bb730566aa2498de2",
+      "to_hash": "f4434178728daa55f751b387a758840fc055bb888adccf09a22af1d8c342d5c9",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "impl:store::ladybug::StoreTurn::new",
+      "to_key": "impl:store::ladybug::turn::StoreTurn::new",
+      "from_hash": "1d4adc8ad49a3b5a26d58e8093fb0de96b0bbeb0d761348dd118282ffec5cd92",
+      "to_hash": "6d157b618ff37382d2189532d8d6d162aef7bd9f695cb380e7495fdc42928019",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "impl:store::ladybug::TurnHolder::held,describe_with,describe_full,describe_for",
+      "to_key": "impl:store::ladybug::turn::TurnHolder::held,describe_with,describe_full,describe_for",
+      "from_hash": "8afef6ed66e1e42f178bfda0c98b28593edc2ccb5939e3dc1ae2c7e57bbfc11a",
+      "to_hash": "dbeaafdf9fba7eb3b6fc338ffd5e36d80371741b8f86bb9c3c013cc7caa885b0",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "struct:store::ladybug::HolderMark",
+      "to_key": "struct:store::ladybug::turn::HolderMark",
+      "from_hash": "2ad8ff4a493c4536bd1e9c736685ba88d344ef2616bc306a41d7f49780dcb0da",
+      "to_hash": "138d55671de7f85732ae1581731f334a7d200c960513c6fbf2d1a04c5eea5edf",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "struct:store::ladybug::StoreBusy",
+      "to_key": "struct:store::ladybug::turn::StoreBusy",
+      "from_hash": "332aa6c7357112834c761d26b99b228553a6081b2187724188f79a91124ceb3a",
+      "to_hash": "bf8ef1b0d3abc88e23a86fdfc6f1685db38574365d23ba40487f6075d4533d08",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "struct:store::ladybug::StoreCaller",
+      "to_key": "struct:store::ladybug::turn::StoreCaller",
+      "from_hash": "71ad60841b1c4a2c33a8e5b0c6701657dd408d505db34a3223ef859ea89d2643",
+      "to_hash": "56fa945e30d9791e417c6fcf607de1adb8e53540ce65264b99adb572eddcc7e7",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "struct:store::ladybug::StoreTurn",
+      "to_key": "struct:store::ladybug::turn::StoreTurn",
+      "from_hash": "d67899dad18a16d028e41464efa344db61628fd4fd961b8658633101c783cbf8",
+      "to_hash": "a21ee41de6c84d83d2e052386a423994f92994b5a95f045fab42c3ec8c3221f1",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "struct:store::ladybug::TurnHolder",
+      "to_key": "struct:store::ladybug::turn::TurnHolder",
+      "from_hash": "230b4c8d78aecbe23d0ab7b35619222c964b9be2274c4640dffcb5649c6ee1e4",
+      "to_hash": "3ff4292a558d1c6748525a1e2d28dc1ca8dc150fdfa7949f9b07942cf036cbf0",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    },
+    {
+      "from_key": "struct:store::ladybug::TurnSlot",
+      "to_key": "struct:store::ladybug::turn::TurnSlot",
+      "from_hash": "532ee541d29b5d6ff18fb1d490c19a40529e2f4b99993d526850295c5a50420c",
+      "to_hash": "c2ae69d8a1c10474808b7dae2be6002253b1ba37ca2ebeb0ae735ee17a008d8d",
+      "reason": "pub(super): the turn slot's holder, last-warn and released-hold fields are read by the store's sibling test modules"
+    },
+    {
+      "from_key": "type:store::ladybug::HolderSlot",
+      "to_key": "type:store::ladybug::turn::HolderSlot",
+      "from_hash": "b73e0ae7321d938be66de1ee9ed19e3c448d87e96d44b5ca0797d493b954b7ae",
+      "to_hash": "91f597f3b72d475270f2841f3db739110c81558d55fa437ae349b658d43d3776",
+      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+    }
+  ]
+}
