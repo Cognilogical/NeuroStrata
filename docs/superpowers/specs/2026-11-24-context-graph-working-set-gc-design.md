@@ -1025,7 +1025,10 @@ Rules:
 7. The `4096` UTF-8 byte budget bounds every line that is not a rule: a frame
    passes it only by the whole rules it carries. When the task headers alone
    overflow, they are dropped for that frame, never a rule.
-8. Fingerprint is SHA-256 over the exact final frame UTF-8 bytes.
+8. Fingerprint is SHA-256 over the exact final frame UTF-8 bytes. A lean
+   render (`omitGoldenRules`) returns the full frame's fingerprint, so leaving
+   out rules already delivered does not change the frame's identity; the
+   injection gate records the SHA-256 of the lean text it sends.
 
 Immortal means retained in working state. Frame projection may be compacted;
 the node is never demoted or removed.
@@ -1062,8 +1065,9 @@ state (`task_header`, `PinnedRoot`, `YoungGen`, `edges`, `EvictedStub`,
   `[NeuroStrata Golden Rules Not Shown] count=<N> | ids:<id>,... | expand:<...>`.
   The `ids:` manifest is capped at `GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512`
   UTF-8 bytes and ends with `...` when capped. `expand:` names
-  `neurostrata_get_memory (namespace <ns>, else global)` when every listed id is
-  a fetchable memory id, `neurostrata_get_snapshot` when every listed id is
+  `neurostrata_get_memory (namespace global, else <ns>)` when every listed id
+  is a fetchable memory id (global first, the order the daemon's collector
+  picks a rule when both namespaces hold the id), `neurostrata_get_snapshot` when every listed id is
   opaque (or the manifest is capped), and both with per-tool counts when the
   manifest mixes fetchable memory ids and ids only a snapshot explains.
 

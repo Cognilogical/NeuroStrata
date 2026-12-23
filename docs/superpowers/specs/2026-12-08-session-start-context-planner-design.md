@@ -59,7 +59,9 @@ the budget alone (only a rule too big to ever fit is skipped). The
 they fit (`(Golden Rules not shown: ...)`) and ends with the
 `(+N more Golden Rules: call neurostrata_get_snapshot)` pointer.
 `format_golden_rules_section` (the snapshot body) sends every rule whole with
-no byte cap: it is the complete source that pointer names.
+no byte cap: it is the complete source that pointer names. The snapshot's
+domain strap never shows a Golden Rule: the rule is already whole in its own
+section.
 
 `persist_session_file_dropping_stale` writes `handoff_note` and the budgeted
 `golden_rules`. When the active task has no note, a previous task's

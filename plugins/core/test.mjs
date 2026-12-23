@@ -16304,7 +16304,7 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     const left = ids.slice(shown.length)
     assert.ok(
       tier0.text.includes(
-        `[NeuroStrata Golden Rules Not Shown] count=${left.length} | ids:${left.join(',')} | expand:neurostrata_get_memory (namespace NeuroStrata, else global)\n`
+        `[NeuroStrata Golden Rules Not Shown] count=${left.length} | ids:${left.join(',')} | expand:neurostrata_get_memory (namespace global, else NeuroStrata)\n`
       ),
       tier0.text
     )
@@ -16473,7 +16473,9 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     assert.ok(ids.endsWith('...'))
     assert.ok(!/%[0-9A-F]?$/u.test(ids.slice(0, -3)), 'no partial escape')
     assert.ok(
-      line.includes(`expand:neurostrata_get_memory (namespace ${namespace}`)
+      line.includes(
+        `expand:neurostrata_get_memory (namespace global, else ${namespace})`
+      )
     )
     assert.ok(line.includes('neurostrata_get_snapshot for the rest'))
   })
@@ -16558,7 +16560,7 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     assert.ok(line, tier0.text)
     assert.ok(
       line.includes(
-        `neurostrata_get_memory (namespace ${scope.namespace}, else global) for 1`
+        `neurostrata_get_memory (namespace global, else ${scope.namespace}) for 1`
       ),
       line
     )
@@ -20553,6 +20555,42 @@ describe('Golden Rule delivery invariants', () => {
     }
   })
 
+  it('legacy: a rule copy an unreleased build fetched is dropped on load', async () => {
+    const root = canonicalTempDir('ns-gr-inv-legacy-')
+    try {
+      const core = await import('./dist/index.js')
+      const scope = wsScope(root)
+      const kept = wsNode('golden:kept', 'golden_rule', {
+        summary: 'kept rule text'
+      })
+      const legacy = wsNode('golden:left-out', 'golden_rule', {
+        label: uuid(9),
+        memory_type: 'left_out_golden_rule',
+        summary: 'removed rule text'
+      })
+      // Stored roots keep the working set's order: larger byte cost first,
+      // then id.
+      const roots = [kept, legacy].sort(
+        (a, b) => b.byte_cost - a.byte_cost || (a.id < b.id ? -1 : 1)
+      )
+      wsParent(root, wsState(scope, { roots }), { golden_rules: [] })
+      const back = await core.loadWorkingSet(scope)
+      assert.deepEqual(
+        back.roots.map((node) => node.id),
+        ['golden:kept']
+      )
+      for (const golden_rules of [[], [ruleLine(uuid(2), 'new rule text')]]) {
+        const frame = core.renderWorkingSetFrame(back, {
+          namespace: 'NeuroStrata',
+          golden_rules
+        })
+        assert.ok(!frame.text.includes('removed rule text'), frame.text)
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('persist: a frame led by a rule over the budget still saves the state', async () => {
     const root = canonicalTempDir('ns-gr-inv-persist-')
     try {
@@ -20592,6 +20630,7 @@ describe('Golden Rule delivery invariants', () => {
       assert.ok(!lean.text.includes('rule 0 '), lean.text)
       assert.ok(lean.text.includes('file:src/lean.rs'), lean.text)
       assert.equal(lean.goldenFingerprint, full.goldenFingerprint)
+      assert.equal(lean.usedBytes, Buffer.byteLength(lean.text))
     }
   })
 
@@ -20601,18 +20640,15 @@ describe('Golden Rule delivery invariants', () => {
     const { parent } = sessionRules(Array(600).fill(160))
     const state = wsState(scope)
     const rest = deliver(core, state, parent, 1000).at(-1).goldenFingerprint
-    const time = (sent) => {
-      let best = Infinity
-      for (let rep = 0; rep < 5; rep++) {
-        const t = process.hrtime.bigint()
-        core.renderWorkingSetFrame(state, parent, { rulesSent: sent })
-        best = Math.min(best, Number(process.hrtime.bigint() - t) / 1e6)
-      }
-      return best
+    const hashes = (sent) => {
+      const before = core.wsShaCallsForTesting()
+      core.renderWorkingSetFrame(state, parent, { rulesSent: sent })
+      return core.wsShaCallsForTesting() - before
     }
-    const base = time('')
-    const found = time(rest)
-    assert.ok(found <= base * 4 + 20, `${found} ms vs ${base} ms`)
+    // The rest window is the last one the search reaches: at most two marks
+    // per position (next= and rest=), never one per pair of positions.
+    const extra = hashes(rest) - hashes('')
+    assert.ok(extra <= 2 * 600 + 2, `${extra} extra hashes for 600 rules`)
     assert.equal(
       core.renderWorkingSetFrame(state, parent, { rulesSent: rest })
         .goldenFingerprint,

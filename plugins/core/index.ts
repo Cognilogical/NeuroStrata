@@ -4179,8 +4179,15 @@ function wsTruncateUtf8(text: string, maxBytes: number): string {
   }
   return out
 }
+let wsShaCalls = 0
 function wsSha(text: string): string {
+  wsShaCalls++
   return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+/** Test seam: how many working-set hashes have been taken so far, so a test
+ *  measures the cursor search in hashes rather than in wall-clock time. */
+export function wsShaCallsForTesting(): number {
+  return wsShaCalls
 }
 function wsCanonicalProjectRoot(projectRoot: string): string | null {
   try {
@@ -4748,6 +4755,9 @@ function wsSameOrder<T>(
     if (compare(values[i], sorted[i]) !== 0) return false
   return true
 }
+/** `memory_type` of the Golden Rule copies an unreleased fork build fetched
+ *  and stored; `wsValidateState` drops them. */
+const WS_LEGACY_LEFT_OUT_RULE = 'left_out_golden_rule'
 function wsValidateState(
   value: unknown,
   scope: WorkingSetScope
@@ -4848,10 +4858,26 @@ function wsValidateState(
     digests.some((digest) => digest === null)
   )
     return null
-  const rootNodes = roots as WorkingSetNode[]
+  // A Golden Rule copy fetched by an unreleased build (memory_type
+  // `left_out_golden_rule`) is never a rule source: the plugin keeps no copy
+  // of a rule the daemon did not send (rule a11806d4), so loading drops it.
+  const legacyIds = new Set(
+    (roots as WorkingSetNode[])
+      .filter(
+        (node) =>
+          node.kind === 'golden_rule' &&
+          node.memory_type === WS_LEGACY_LEFT_OUT_RULE
+      )
+      .map((node) => node.id)
+  )
+  const rootNodes = (roots as WorkingSetNode[]).filter(
+    (node) => !legacyIds.has(node.id)
+  )
   const youngNodes = young as WorkingSetNode[]
   const stubNodes = stubs as WorkingSetStub[]
-  const edgeNodes = edges as WorkingSetEdge[]
+  const edgeNodes = (edges as WorkingSetEdge[]).filter(
+    (edge) => !legacyIds.has(edge.from) && !legacyIds.has(edge.to)
+  )
   const toolStubNodes = toolStubs as ToolOutputStub[]
   const digestNodes = digests as ToolOutputDigest[]
   const allIds = [...rootNodes, ...youngNodes, ...stubNodes].map(
@@ -6518,6 +6544,9 @@ export function renderWorkingSetFrame(
   return {
     text,
     usedBytes: Buffer.byteLength(text),
+    // A lean render keeps the full frame's fingerprint (#670): the frame's
+    // identity does not change because its delivered rules are left out.
+    // The injection gate records wsSha of the lean text it actually sends.
     fingerprint: wsSha(fullText),
     goldenFingerprint: window.fingerprint,
     goldenBranch: window.branch
@@ -6636,6 +6665,17 @@ function wsEscapeManifestId(value: string): string {
 
 const WS_RULES_NOT_SHOWN_TAG = '[NeuroStrata Golden Rules Not Shown]'
 
+/** How to read a left-out Golden Rule by id, in the order the daemon's
+ *  collector picks a rule (`golden_rules_among`: global rows first, then the
+ *  project's), so an id both namespaces hold reads as the rule that was
+ *  collected. */
+function wsRuleMemoryTool(namespace: string): string {
+  const ns = wsHeaderValue(namespace, 128)
+  return ns === 'global'
+    ? 'neurostrata_get_memory (namespace global)'
+    : `neurostrata_get_memory (namespace global, else ${ns})`
+}
+
 /** Names the Golden Rules a frame does not show whole.
  *
  *  `count` may exceed the rules given (rules the session file left out
@@ -6676,7 +6716,7 @@ function wsRulesNotShownLine(
   }
   if (i < count) capped = true
   if (capped) ids.push('...')
-  const memoryTool = `neurostrata_get_memory (namespace ${wsHeaderValue(namespace, 128)}, else global)`
+  const memoryTool = wsRuleMemoryTool(namespace)
   const snapshotNeeded = opaqueIds > 0 || capped
   // A Golden Rule is in the project's namespace or in global. One rule without
   // a memory id must not hide that the other ids are still fetchable, so a
@@ -6693,7 +6733,7 @@ function wsRulesNotShownLine(
 /** The longest Not Shown line `count` rules can produce: the room a window
  *  keeps so the line naming its rest always fits beside its rules. */
 function wsRulesNotShownReserve(count: number, namespace: string): number {
-  const tool = `neurostrata_get_memory (namespace ${wsHeaderValue(namespace, 128)}, else global) for ${count}; neurostrata_get_snapshot for the rest`
+  const tool = `${wsRuleMemoryTool(namespace)} for ${count}; neurostrata_get_snapshot for the rest`
   return Buffer.byteLength(
     `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${'x'.repeat(GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES)} | expand:${tool}\n`
   )

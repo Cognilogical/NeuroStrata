@@ -717,6 +717,9 @@ export interface ActiveSessionState {
     [key: string]: unknown;
 }
 export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promise<WorkingSetNode | WorkingSetStub | null>;
+/** Test seam: how many working-set hashes have been taken so far, so a test
+ *  measures the cursor search in hashes rather than in wall-clock time. */
+export declare function wsShaCallsForTesting(): number;
 /** Internal seams for the working-set tests in `test.mjs`. */
 export declare const __workingSetTest: {
     projectId(projectRoot: string): string | null;
