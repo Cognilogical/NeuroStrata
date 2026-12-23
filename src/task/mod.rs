@@ -43875,7 +43875,12 @@ exit 0
                 .all(|c| c["existing"] == json!(long_rule)),
             "{pinned_conflicts:?}"
         );
-        for h in similar.iter().filter(|h| h["id"] == "plain-long") {
+        let plain: Vec<&&Value> = similar
+            .iter()
+            .filter(|h| h["id"] == "plain-long")
+            .collect();
+        assert!(!plain.is_empty(), "the plain fact matched: {similar:?}");
+        for h in plain {
             assert_eq!(h["content"].as_str().unwrap().chars().count(), 160, "{h}");
         }
 
