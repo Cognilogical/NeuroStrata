@@ -212,6 +212,8 @@ def strip_visibility(tokens):
     while index < len(tokens):
         text = tokens[index].text
         if index in dropped:
+            # `>,` marks `>` joint; give it the spacing the comma leaves behind.
+            texts[-1] = (texts[-1][0], tokens[index].joint)
             index += 1
             continue
         bracket = _attribute_start(tokens, index)

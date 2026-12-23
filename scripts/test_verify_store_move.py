@@ -618,6 +618,22 @@ class GateTest(GateCase):
         )
         self.assertEqual(code, 0, output)
 
+    def test_rustfmt_trailing_comma_after_a_generic_parameter_passes(self):
+        main = "fn pick(first_value: u32, logged: &mut Option<(u64, u64)>) {}\n"
+        wrapped = (
+            "pub(super) fn pick(\n    first_value: u32,\n"
+            "    logged: &mut Option<(u64, u64)>,\n) {}\n"
+        )
+        base = self.make_root("base", main)
+        head = self.make_root("head", wrapped)
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {"additions": [], "changes": self.changes(base, head, {}, "widened")},
+        )
+        self.assertEqual(code, 0, output)
+
     def test_one_element_tuple_is_not_a_trailing_comma(self):
         main = "fn pick() -> (u32,) {\n    (1,)\n}\n"
         base = self.make_root("base", main)
