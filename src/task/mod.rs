@@ -46430,6 +46430,24 @@ exit 0
             )
             .await
             .expect("seed restricted pinned fact");
+        // A public fact proves the search ran and its hits reached the reply.
+        store
+            .upsert(
+                "OnceNs",
+                "public-plain",
+                vec![0.5f32; 4],
+                MemoryPayload {
+                    content: "secret pinned fact plain".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .expect("seed public fact");
         let payload = MemoryPayload {
             content: "secret pinned fact task".to_string(),
             user_id: "owner".to_string(),
@@ -46467,6 +46485,15 @@ exit 0
             );
         }
         assert!(!prompt.contains("secret pinned fact content"), "{prompt}");
+        let hit_ids: Vec<&str> = ["items", "normative_memories"]
+            .iter()
+            .flat_map(|list| ctx[*list].as_array().into_iter().flatten())
+            .filter_map(|r| r.get("id").and_then(Value::as_str))
+            .collect();
+        assert!(
+            hit_ids.contains(&"public-plain"),
+            "the search returned no hits, so nothing was checked: {ctx}"
+        );
     }
 
     // The saved copy holds no restricted Golden Rule of any kind: a pinned
