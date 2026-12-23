@@ -915,11 +915,20 @@ pub fn session_start_sections(
     if dropped_ids.is_empty() {
         return (handoff, golden);
     }
-    // Set aside the notice's smallest form (count and pointer, sized for the
-    // largest count), so a rule that fits beside the real notice is kept.
-    let reserve = golden_rules_short_notice(golden_rules.len()).len() + 1;
-    let (mut golden, dropped_ids) =
-        pack_golden_rules(golden_rules, budget.saturating_sub(reserve), render);
+    // Set aside the notice's smallest form (count and pointer), sized for the
+    // count actually left out, so a rule that fits beside the real notice is
+    // kept. Setting room aside can only leave more out; when that count needs
+    // another digit, size for it and pack again.
+    let mut sized_for = dropped_ids.len();
+    let (mut golden, dropped_ids) = loop {
+        let reserve = golden_rules_short_notice(sized_for).len() + 1;
+        let (golden, dropped_ids) =
+            pack_golden_rules(golden_rules, budget.saturating_sub(reserve), render);
+        if golden_rules_short_notice(dropped_ids.len()).len() + 1 <= reserve {
+            break (golden, dropped_ids);
+        }
+        sized_for = dropped_ids.len();
+    };
     let packed: usize = golden.iter().map(|line| line.len() + 1).sum();
     // The ids get every byte the rules left; the newline is charged here.
     let notice = golden_rules_dropped_notice(
@@ -1086,6 +1095,26 @@ mod session_start_section_tests {
         let rules = [rule("a", &content)];
         let (_, golden) = session_start_sections(None, &rules);
         assert_eq!(golden, vec![format!("[rule] a: {content}")]);
+    }
+
+    #[test]
+    fn session_start_sizes_the_notice_room_for_the_count_left_out() {
+        // Nine rules fill the budget exactly beside the one-rule notice; room
+        // sized for all ten rules' count (one more digit) would drop the ninth.
+        let short = golden_rules_short_notice(1).len();
+        let target = SESSION_START_SECTION_MAX_BYTES - short - 1;
+        let mut rules: Vec<SearchResult> = (0..8)
+            .map(|i| rule(&format!("r{i}"), &"a".repeat(400)))
+            .collect();
+        // "[rule] r8: " is 11 bytes; each line also charges its newline.
+        rules.push(rule("r8", &"b".repeat(target - 8 * 412 - 1 - 11)));
+        rules.push(rule("r9", &"c".repeat(3000)));
+        let (_, golden) = session_start_sections(None, &rules);
+        assert_eq!(golden.len(), 10, "{golden:?}");
+        assert!(golden[8].starts_with("[rule] r8: "), "{golden:?}");
+        assert_eq!(golden[9], golden_rules_short_notice(1));
+        let used: usize = golden.iter().map(|l| l.len() + 1).sum();
+        assert!(used <= SESSION_START_SECTION_MAX_BYTES, "{used}");
     }
 
     #[test]
@@ -2315,6 +2344,7 @@ pub(crate) async fn try_collect_golden_rules_public(
 /// `principal` (rebac `visible_to`). Use this for caller-facing delivery.
 /// A failed read is dropped here; a reply that shows the rules uses
 /// [`collect_golden_rules_for_principal_noting_failure`] to say so.
+#[cfg(test)]
 pub async fn collect_golden_rules_for_principal(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -6707,8 +6737,8 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
     vector: &[f32],
     payload: &MemoryPayload,
     principal: &str,
-    golden_rules: &[SearchResult],
-    read_failure: Option<&str>,
+    // The rules already read, and the line naming a failed read, if any.
+    (golden_rules, read_failure): (&[SearchResult], Option<&str>),
 ) -> (Value, String) {
     build_task_graph_context_with_rules(
         store,
@@ -6865,6 +6895,10 @@ async fn build_task_graph_context_with_rules(
         if r.id == task_id
             || seen_ids.contains(&r.id)
             || r.payload.memory_type == "task"
+            // A pinned row is a Golden Rule: it arrives whole in the rules
+            // block or not at all, never as a cut search snippet (also when
+            // the rules read failed or the caller may not read it).
+            || is_pinned_memory(&r.payload.metadata)
             || ((r.payload.memory_type == "rule" || r.payload.memory_type == "guard_rule")
                 && !rule_hit_is_visible(rules.visibility, &r.payload))
             || crate::registry::is_registry_row(&r.payload.metadata)
@@ -6971,7 +7005,14 @@ async fn build_task_graph_context_with_rules(
 
     // Synthesise up to MAX_CONCEPTUAL_BRIDGES cross-domain 2-hop bridges from the
     // retrieved seed memories to normative targets in a disjoint domain.
-    let mut excluded_ids: HashSet<String> = HashSet::new();
+    // Every collected Golden Rule, also one the budget left out, is excluded:
+    // a bridge would show it as a cut snippet.
+    let mut excluded_ids: HashSet<String> = rules
+        .golden_rules
+        .iter()
+        .map(|r| r.id.clone())
+        .chain(omitted_golden_ids.iter().cloned())
+        .collect();
     for row in golden_json
         .iter()
         .chain(held_golden_json.iter())
@@ -11856,8 +11897,7 @@ async fn task_list_with_warnings(
                 &vector,
                 &m.payload,
                 &principal,
-                &golden_rules,
-                golden_read_failure.as_deref(),
+                (&golden_rules, golden_read_failure.as_deref()),
             )
             .await;
             if let Some(obj) = summaries[i].as_object_mut() {
@@ -32246,6 +32286,56 @@ exit 0
         assert!(prompt.contains("could not be read"), "{prompt}");
         assert!(prompt.contains("global rules"), "{prompt}");
         assert!(!prompt.contains("no Golden Rules configured"), "{prompt}");
+    }
+
+    /// A pinned row is a Golden Rule: when the rules read failed, a search
+    /// hit never brings it back as a cut snippet.
+    #[tokio::test]
+    async fn a_pinned_row_never_arrives_as_a_search_snippet() {
+        let store = temp_store().await;
+        store.init("MyProj").await.expect("create the schema");
+        let content = format!("deploy through the release script {}", "x".repeat(400));
+        let vector = StubEmbedder.embed(&content).await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                "pinned-fact",
+                vector.clone(),
+                MemoryPayload {
+                    content: content.clone(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .expect("seed the pinned fact");
+        let payload = MemoryPayload {
+            content: content.clone(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let failure = "(Golden Rules: the pinned rules could not be read; call again)";
+        let (ctx, prompt) = build_task_graph_context_reusing_rules(
+            &store,
+            "MyProj",
+            "task-1",
+            &vector,
+            &payload,
+            "kenton",
+            (&[], Some(failure)),
+        )
+        .await;
+        assert!(!prompt.contains("pinned-fact"), "{prompt}");
+        assert!(!ctx.to_string().contains("pinned-fact"), "{ctx}");
+        assert!(prompt.contains(failure), "{prompt}");
     }
 
     /// Two sessions share one folder: the file's handoff is the one of the

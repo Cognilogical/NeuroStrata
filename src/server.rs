@@ -40551,6 +40551,12 @@ mod snapshot_narrow_read_tests {
             reply.contains("probe::src/hot.rs#functions:hot@cc"),
             "{reply}"
         );
+        // The reply says the rules read failed instead of showing a short
+        // list as the whole one.
+        assert!(
+            reply.contains("could not be read") && reply.contains("global rules"),
+            "{reply}"
+        );
         let after: Value =
             serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
         assert_eq!(after, before, "a failed read must not clear the rules");
