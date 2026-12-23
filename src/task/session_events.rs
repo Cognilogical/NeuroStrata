@@ -5010,27 +5010,35 @@ mod tests {
     }
 
     /// The plugin keeps an unsent report only while the daemon still trusts
-    /// its occurred_at: past OCCURRED_AT_SKEW_SECS an end is stamped at
-    /// receipt, after the start that replaced its session, and the /clear
-    /// handover is lost. The two values live in two languages, so this
-    /// reads the plugin's constant and keeps it below the daemon's.
+    /// its occurred_at: past OCCURRED_AT_SKEW_SECS an end or compact report
+    /// is stamped at receipt, after the start that replaced its session, and
+    /// the /clear handover is lost; a start is trusted up to
+    /// OCCURRED_AT_MAX_CEILING_SECS. The values live in two languages, so
+    /// this reads the plugin's constants and keeps each below the daemon's.
     #[test]
     fn the_plugin_keeps_a_report_only_while_the_daemon_trusts_its_time() {
         let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/core/index.ts");
         let src = std::fs::read_to_string(&core).expect("plugins/core/index.ts");
-        let decl = "export const SESSION_EVENT_PENDING_TTL_MS = ";
-        let at = src
-            .find(decl)
-            .expect("SESSION_EVENT_PENDING_TTL_MS in plugins/core/index.ts");
-        let rest = &src[at + decl.len()..];
-        let expr = rest.lines().next().expect("the constant's value");
-        let ttl_ms: i64 = expr
-            .split('*')
-            .map(|n| n.trim().replace('_', "").parse::<i64>().expect(expr))
-            .product();
+        let plugin_ms = |name: &str| -> i64 {
+            let decl = format!("export const {name} = ");
+            let at = src
+                .find(&decl)
+                .unwrap_or_else(|| panic!("{name} in plugins/core/index.ts"));
+            let rest = &src[at + decl.len()..];
+            let expr = rest.lines().next().expect("the constant's value");
+            expr.split('*')
+                .map(|n| n.trim().replace('_', "").parse::<i64>().expect(expr))
+                .product()
+        };
+        let ttl_ms = plugin_ms("SESSION_EVENT_PENDING_TTL_MS");
         assert!(
             ttl_ms < OCCURRED_AT_SKEW_SECS * 1000,
             "plugin TTL {ttl_ms} ms must stay below the daemon's {OCCURRED_AT_SKEW_SECS} s"
+        );
+        let start_ttl_ms = plugin_ms("SESSION_EVENT_START_PENDING_TTL_MS");
+        assert!(
+            start_ttl_ms < OCCURRED_AT_MAX_CEILING_SECS * 1000,
+            "plugin start TTL {start_ttl_ms} ms must stay below the daemon's {OCCURRED_AT_MAX_CEILING_SECS} s"
         );
     }
 
