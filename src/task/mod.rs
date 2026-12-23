@@ -924,7 +924,7 @@ pub fn session_start_sections(
         let reserve = golden_rules_short_notice(sized_for).len() + 1;
         let (golden, dropped_ids) =
             pack_golden_rules(golden_rules, budget.saturating_sub(reserve), render);
-        if golden_rules_short_notice(dropped_ids.len()).len() + 1 <= reserve {
+        if golden_rules_short_notice(dropped_ids.len()).len() < reserve {
             break (golden, dropped_ids);
         }
         sized_for = dropped_ids.len();
@@ -2247,6 +2247,18 @@ pub fn is_rule_prefixed_content(content: &str) -> bool {
         || trimmed.starts_with("Project Rule:")
 }
 
+/// True when a row of `namespace` is a Golden Rule candidate: pinned, or in
+/// `global` a rule, guard rule or rule-prefixed legacy fact. Such a row
+/// arrives whole in a rules section or not at all, never as a cut snippet
+/// (rule 7760cf16), whether or not this caller may read it or collected it.
+pub fn qualifies_as_golden_rule(namespace: &str, payload: &MemoryPayload) -> bool {
+    is_pinned_memory(&payload.metadata)
+        || (namespace == "global"
+            && (payload.memory_type == "rule"
+                || payload.memory_type == "guard_rule"
+                || is_rule_prefixed_content(&payload.content)))
+}
+
 fn is_active_golden_candidate(r: &SearchResult) -> bool {
     is_active_golden_payload(&r.payload)
 }
@@ -2470,11 +2482,7 @@ fn golden_rules_among(
         if !crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata) {
             continue;
         }
-        let qualifies = is_pinned_memory(&r.payload.metadata)
-            || r.payload.memory_type == "rule"
-            || r.payload.memory_type == "guard_rule"
-            || is_rule_prefixed_content(&r.payload.content);
-        if qualifies && seen_ids.insert(r.id.clone()) {
+        if qualifies_as_golden_rule("global", &r.payload) && seen_ids.insert(r.id.clone()) {
             out.push(r);
         }
     }
@@ -2521,11 +2529,7 @@ fn golden_rules_among_public(
         if !is_active_golden_candidate(&r) || crate::rebac::is_restricted(&r.payload.metadata) {
             continue;
         }
-        let qualifies = is_pinned_memory(&r.payload.metadata)
-            || r.payload.memory_type == "rule"
-            || r.payload.memory_type == "guard_rule"
-            || is_rule_prefixed_content(&r.payload.content);
-        if qualifies && seen_ids.insert(r.id.clone()) {
+        if qualifies_as_golden_rule("global", &r.payload) && seen_ids.insert(r.id.clone()) {
             out.push(r);
         }
     }
@@ -3467,17 +3471,20 @@ pub(crate) async fn task_payload_without_retired_entries(
         Err(_) => {
             // Fail safe: cannot verify visibility/retirement, so drop golden
             // rule entries (a known restricted rule must never survive) and keep
-            // only entries that are not golden.
-            let kept: Vec<&TaskBlockPart> = parts.iter().filter(|p| !p.is_golden).collect();
-            if kept.len() == parts.len() {
+            // only entries that are not golden. One line takes the place of the
+            // first one dropped, so a subagent never takes the block's rules
+            // for the whole list.
+            if !parts.iter().any(|p| p.is_golden) {
                 return payload.clone();
             }
             let mut lines: Vec<&str> = Vec::new();
-            for (i, part) in kept.iter().enumerate() {
-                let entries_left = kept
-                    .get(i + 1)
-                    .is_some_and(|next| next.section == part.section && next.is_entry);
-                if part.is_header && part.section != TaskBlockSection::Other && !entries_left {
+            let mut noted = false;
+            for part in &parts {
+                if part.is_golden {
+                    if !noted {
+                        lines.push(TASK_BLOCK_GOLDEN_UNCHECKED_LINE);
+                        noted = true;
+                    }
                     continue;
                 }
                 lines.extend(part.lines.iter().copied());
@@ -3561,6 +3568,11 @@ enum TaskBlockSection {
 
 /// One piece of a rendered task block: a section header, one entry with any
 /// lines that continue it, or a line of other text.
+/// Stands in a stored task block for Golden Rule entries a failed read left
+/// unverified and so dropped.
+const TASK_BLOCK_GOLDEN_UNCHECKED_LINE: &str =
+    "  - (Some Golden Rules could not be checked; call neurostrata_get_snapshot)";
+
 struct TaskBlockPart<'a> {
     section: TaskBlockSection,
     is_header: bool,
@@ -6895,10 +6907,10 @@ async fn build_task_graph_context_with_rules(
         if r.id == task_id
             || seen_ids.contains(&r.id)
             || r.payload.memory_type == "task"
-            // A pinned row is a Golden Rule: it arrives whole in the rules
-            // block or not at all, never as a cut search snippet (also when
-            // the rules read failed or the caller may not read it).
-            || is_pinned_memory(&r.payload.metadata)
+            // A Golden Rule arrives whole in the rules block or not at all,
+            // never as a cut search snippet (also when the rules read failed,
+            // the caller may not read it, or it lost content deduplication).
+            || qualifies_as_golden_rule(namespace, &r.payload)
             || ((r.payload.memory_type == "rule" || r.payload.memory_type == "guard_rule")
                 && !rule_hit_is_visible(rules.visibility, &r.payload))
             || crate::registry::is_registry_row(&r.payload.metadata)
@@ -7743,12 +7755,14 @@ async fn synthesize_conceptual_bridges(
                 }
                 // Fetch the target row so its full metadata (domain, tags,
                 // governs, location) is available for token extraction.
-                let target_metadata =
-                    if let Ok(Some((_, payload))) = ladybug.get(namespace, target_id).await {
+                // A target that is a Golden Rule, or that cannot be read to
+                // tell, is never shown: a bridge would be a cut copy of it.
+                let target_metadata = match ladybug.get(namespace, target_id).await {
+                    Ok(Some((_, payload))) if !qualifies_as_golden_rule(namespace, &payload) => {
                         payload.metadata
-                    } else {
-                        Value::Null
-                    };
+                    }
+                    _ => continue,
+                };
                 let target_location = target_metadata
                     .get("location")
                     .and_then(|v| v.as_str())
@@ -17109,6 +17123,7 @@ mod tests {
             "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
             "  - [rule] `rule-gone`: a goal line that looks like an entry",
             TASK_BLOCK_ENTRIES_HEADER,
+            TASK_BLOCK_GOLDEN_UNCHECKED_LINE,
             "  - [fact] `fact-elsewhere` (src/a.rs): Lives in another namespace.",
             "  - [fact] `fact-gone` (memory): Expired fact.",
             "continued expired fact",
@@ -17125,7 +17140,7 @@ mod tests {
         assert_eq!(
             unread.metadata["task"]["subagent_prompt_injection"],
             json!(expected_unread),
-            "a read error drops unverifiable Golden Rule entries and keeps the rest"
+            "a read error drops unverifiable Golden Rule entries, says so, and keeps the rest"
         );
     }
 
@@ -32338,6 +32353,55 @@ exit 0
         assert!(prompt.contains(failure), "{prompt}");
     }
 
+    #[tokio::test]
+    async fn a_legacy_global_rule_never_arrives_as_a_search_snippet() {
+        let store = temp_store().await;
+        store.init("global").await.expect("create the schema");
+        let content = format!(
+            "RULE: release through the signed pipeline {}",
+            "x".repeat(400)
+        );
+        let vector = StubEmbedder.embed(&content).await.unwrap();
+        store
+            .upsert(
+                "global",
+                "legacy-rule-fact",
+                vector.clone(),
+                MemoryPayload {
+                    content: content.clone(),
+                    user_id: "alice".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "visible_to": ["alice"] }),
+                },
+            )
+            .await
+            .expect("seed the legacy rule");
+        let payload = MemoryPayload {
+            content: content.clone(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (ctx, prompt) = build_task_graph_context_reusing_rules(
+            &store,
+            "global",
+            "task-1",
+            &vector,
+            &payload,
+            "kenton",
+            (&[], None),
+        )
+        .await;
+        assert!(!prompt.contains("legacy-rule-fact"), "{prompt}");
+        assert!(!ctx.to_string().contains("legacy-rule-fact"), "{ctx}");
+    }
+
     /// Two sessions share one folder: the file's handoff is the one of the
     /// task its top level names, whatever the other session does.
     #[tokio::test]
@@ -44064,6 +44128,26 @@ exit 0
             )
             .await
             .expect("seed M2 rule");
+        // M3: a pinned rule only alice may read, in a third domain. It is a
+        // Golden Rule this caller never collects, so a bridge to it would be
+        // a cut copy of a rule (and one the caller may not read).
+        store
+            .upsert(
+                "probe",
+                "mem-rule-m3-pinned",
+                vec![0.0f32, 0.0, 1.0, 0.0],
+                MemoryPayload {
+                    content: "alice's pinned billing rule".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: "src/billing.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain": "billing", "pinned": true, "visible_to": ["alice"]}),
+                },
+            )
+            .await
+            .expect("seed M3 pinned rule");
         // Filler rows at distance 0 fill the top-5, so M2 (distance 1) is not
         // retrieved and cannot appear in any context list.
         for i in 1..=2 {
@@ -44141,6 +44225,8 @@ exit 0
             ("RELATES_TO", "mem-via", "mem-rule-m1"),
             // 2-hop path to a target no context list carries.
             ("RELATES_TO", "mem-via", "mem-rule-m2"),
+            // 2-hop path to a Golden Rule the caller does not collect.
+            ("RELATES_TO", "mem-via", "mem-rule-m3-pinned"),
         ] {
             ladybug
                 .with_conn(move |conn| {
@@ -44230,6 +44316,33 @@ exit 0
             cb.iter()
                 .all(|b| b.get("id").and_then(|v| v.as_str()) != Some("mem-rule-m1")),
             "an id already emitted in a context list is never a bridge target: {cb:?}"
+        );
+        assert!(
+            cb.iter()
+                .all(|b| b.get("id").and_then(|v| v.as_str()) != Some("mem-rule-m3-pinned")),
+            "a Golden Rule is never a bridge target, collected or not: {cb:?}"
+        );
+        // With no rules collected (as when the read failed or the caller may
+        // not read them), the pinned rule is still never a bridge target.
+        let (bare, _) = build_task_graph_context_reusing_rules(
+            &store,
+            "probe",
+            "task-1",
+            &[0.0f32; 4],
+            &payload,
+            "kenton",
+            (&[], None),
+        )
+        .await;
+        let bare_cb = bare
+            .get("conceptual_bridges")
+            .and_then(|v| v.as_array())
+            .expect("conceptual_bridges is an array");
+        assert!(
+            bare_cb
+                .iter()
+                .all(|b| b.get("id").and_then(|v| v.as_str()) != Some("mem-rule-m3-pinned")),
+            "an uncollected Golden Rule is never a bridge target: {bare_cb:?}"
         );
         assert!(
             bridge
