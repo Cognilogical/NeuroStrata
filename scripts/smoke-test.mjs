@@ -19,7 +19,25 @@ const USAGE = `usage: node scripts/smoke-test.mjs --binary PATH --old-binary PAT
 const DAEMON_PORT = 34343 // fixed in src/daemon.rs
 const LOCK_PORT = 34344
 const SKIPS = ['claude', 'codex', 'opencode', 'handoff', 'upgrade']
-const HANDOFF_CHECKS = ['claim', 'compact', 'after-compact', 'end', 'next']
+// Checks that claim a task, compact or read handoff notes.
+const HANDOFF_CHECKS = [
+  'claim',
+  'compact',
+  'after-compact',
+  'end',
+  'next',
+  'clear',
+  'after-clear',
+  'worktree-compact',
+  'worktree-end',
+  'subagent',
+  'parent-claim',
+  'beside',
+  'resume',
+  'auto-compact',
+  'edit-allowed',
+  'upgraded-session'
+]
 const MINUTE = 60_000
 const MAX_LOG = 20 * 1024 * 1024
 const MAX_REQUESTS = 200
@@ -293,7 +311,9 @@ async function check(name, needs, limit, fn, { ownClock = false } = {}) {
     // `opencode-code` runs the same program as `opencode`.
     options.skip.has(agent.split('-')[0]) ||
     (options.skip.has('handoff') &&
-      (HANDOFF_CHECKS.includes(part) || name === 'codex file-memory'))
+      (HANDOFF_CHECKS.includes(part) || name === 'codex file-memory')) ||
+    // The upgraded session needs the upgrade.
+    (options.skip.has('upgrade') && part === 'upgraded-session')
   )
     return report(name, 'SKIP')
   const missing = needs.find((n) => results.get(n) !== 'PASS')
@@ -1505,7 +1525,7 @@ async function runSession(
       killGroup(session.process, 'SIGKILL')
     )
   }
-  await stopAll(path.join(root, 'agents', a.name))
+  await stopAll(path.join(root, 'agents', (a.sameInstallAs ?? a).name))
   model.stop()
   return session
 }
@@ -1802,15 +1822,31 @@ const firstChecks = {
 /** Replaces the project's rule with one naming `word`; the replacement is
  *  the live rule from then on. */
 async function correctRule(p, word, reason) {
+  const content = `Keep the word ${word} in mind.`
   const text = await client.call('neurostrata_supersede_memory', {
     namespace: p.ns,
     id: p.ruleId,
-    content: `Keep the word ${word} in mind.`,
+    content,
     reason
   })
-  const m = /^Superseded (\S+) with (\S+) in namespace /.exec(text)
-  need(m?.[1] === p.ruleId, `the rule was not replaced: ${text.slice(0, 200)}`)
-  p.ruleId = m[2]
+  // The new row is found in the store by its random word, not read from the
+  // reply's wording: search result headers carry each row's id.
+  const found = await client.call('neurostrata_search_memory', {
+    namespace: p.ns,
+    query: content
+  })
+  // Each result is its header followed by its text; only a row whose own
+  // text has the new word counts.
+  const ids = found
+    .split(/(?=--- Memory ID: )/)
+    .map((block) => [/^--- Memory ID: (\S+) ---/.exec(block)?.[1], block])
+    .filter(([id, block]) => id && id !== p.ruleId && block.includes(word))
+    .map(([id]) => id)
+  need(
+    ids.length > 0,
+    `the corrected rule is not in the store: ${text.slice(0, 200)}`
+  )
+  p.ruleId = ids[0]
 }
 
 async function nextSession(a) {
@@ -1930,16 +1966,23 @@ async function liveSession(a) {
 }
 
 /** The tool answer to the call made at work request `at`, without error. */
-const answered = (s, at, what) => {
+const answered = (s, at, what, p) => {
   judge(s, at !== undefined, `the session did not reach ${what}`)
   const got = s.model.replyTo(at)
   judge(s, got, `${what} got no answer`)
   judge(s, !got.error, `${what} failed: ${got.text.slice(0, 200)}`)
+  // Some agents hand the model a failed call as plain text with no error
+  // flag, so a call counts as answered only when its reply names the task.
+  judge(
+    s,
+    got.text.includes(p.taskId),
+    `${what} did not answer about the task: ${got.text.slice(0, 200)}`
+  )
 }
 
 const liveChecks = {
-  'cold-start'(s) {
-    answered(s, s.at.first, 'its first NeuroStrata call')
+  'cold-start'(s, a, p) {
+    answered(s, s.at.first, 'its first NeuroStrata call', p)
     judge(
       s,
       s.daemons === 1,
@@ -1955,8 +1998,8 @@ const liveChecks = {
       'no request after the correction carried the corrected rule'
     )
   },
-  'across-restart'(s) {
-    answered(s, s.at.restart, 'its call after the daemon restarted')
+  'across-restart'(s, a, p) {
+    answered(s, s.at.restart, 'its call after the daemon restarted', p)
   },
   'live-session': clean
 }
@@ -2043,7 +2086,7 @@ const claimTurn = (a, p) => () =>
  *  same server, then A goes on. B must neither take nor see A's task. */
 async function twoSessions(a) {
   const p = await caseProject(a, 'two')
-  const s = { at: {} }
+  const s = { at: {}, project: p }
   const turns = [
     (index) => {
       s.at.claim = index
@@ -2090,7 +2133,7 @@ async function twoSessions(a) {
  *  context makes OpenCode compact by itself, which must write a handoff. */
 async function autoCompactSession(a) {
   const p = await caseProject(a, 'auto')
-  const s = { at: {} }
+  const s = { at: {}, project: p }
   const turns = [
     (index) => {
       s.at.claim = index
@@ -2137,10 +2180,11 @@ async function gateSession(a) {
   // Its own project: the guard lets edits through while any task of the
   // project is in progress, and earlier sessions left this agent's one so.
   const p = await caseProject(a, 'gate')
-  const s = { at: {}, file: 'src/gated.rs' }
+  const s = { at: {}, project: p, file: 'src/gated.rs' }
   const at = path.join(p.dir, s.file)
   const [from, to] = ['fn gated() {}', `fn gated() { /* ${marker('edit')} */ }`]
   fs.writeFileSync(at, `${from}\n`)
+  s.from = `${from}\n`
   s.to = to
   const turns = [
     () => a.edit(p, s.file, from, to),
@@ -2162,7 +2206,7 @@ async function gateSession(a) {
  *  other, and the parent's claim must outlive it. */
 async function subagentSession(a) {
   const p = await caseProject(a, 'child')
-  const s = { at: {} }
+  const s = { at: {}, project: p }
   const asked = `Please look at ${p.plain}.`
   // Whose request it is shows in its first user message: the parent's is
   // the prompt, the subagent's is what the parent asked it. The subagent
@@ -2193,7 +2237,14 @@ async function subagentSession(a) {
       s.model.turns.unshift(next)
       return a.waitChild
     }
+    // A subagent may still be ending when its parent goes on, so the claim
+    // is read again for 10s: one read that lost it is enough to fail.
     s.afterChild = await readTask(client, HOME, p)
+    for (let t = 0; t < 10 && s.afterChild?.live; t++) {
+      await sleep(1000)
+      const now = await readTask(client, HOME, p)
+      if (!now?.live || now.holder !== s.afterChild.holder) s.afterChild = now
+    }
     s.parentWentOn = s.at.child !== undefined
     return { say: 'Done.' }
   }
@@ -2242,7 +2293,7 @@ async function worktreeSession(a) {
     need(r.code === 0, `git ${args[0]}: ${lastLines(r.tail)}`)
   }
   const q = { ...p, dir: second, mainDir: p.dir }
-  const s = { at: {} }
+  const s = { at: {}, project: p }
   const turns = [
     (index) => {
       s.at.claim = index
@@ -2287,8 +2338,8 @@ async function worktreeSession(a) {
 }
 
 const sharedChecks = {
-  'worktree-compact'(s, a) {
-    answered(s, s.at.claim, 'the claim for the first worktree')
+  'worktree-compact'(s, a, p) {
+    answered(s, s.at.claim, 'the claim for the first worktree', p)
     judge(s, s.claimed?.live, 'the session did not hold the claim')
     judge(s, s.compacted, 'no new handoff note within 30s of the compaction')
     const note = s.compacted.handoffs.at(-1)
@@ -2323,8 +2374,8 @@ const sharedChecks = {
       "the subagent's first request names another task"
     )
   },
-  'parent-claim'(s) {
-    answered(s, s.at.claim, 'the claim')
+  'parent-claim'(s, a, p) {
+    answered(s, s.at.claim, 'the claim', p)
     judge(s, s.claimed?.live, 'the parent did not hold the claim')
     judge(s, s.parentWentOn, 'the parent did not go on after its subagent')
     judge(
@@ -2336,10 +2387,17 @@ const sharedChecks = {
   'subagent-session': clean,
   'edit-refused'(s) {
     judge(s, s.afterRefusal !== undefined, 'the session did not go on')
-    judge(s, !s.afterRefusal.includes(s.to), 'the edit went through unclaimed')
+    judge(s, s.afterRefusal === s.from, 'the file changed before the claim')
+    // The same edit must work once claimed, so a refusal by the agent's own
+    // edit tool does not pass for the guard's.
+    judge(
+      s,
+      s.afterClaim?.includes(s.to),
+      'the same edit failed after the claim too'
+    )
   },
-  'edit-allowed'(s) {
-    answered(s, s.at.claim, 'the claim')
+  'edit-allowed'(s, a, p) {
+    answered(s, s.at.claim, 'the claim', p)
     judge(s, s.afterClaim !== undefined, 'the session did not go on')
     judge(
       s,
@@ -2349,7 +2407,7 @@ const sharedChecks = {
   },
   'gate-session': clean,
   beside(s, a, p) {
-    answered(s, s.at.claim, "session A's claim")
+    answered(s, s.at.claim, "session A's claim", p)
     judge(s, s.afterA?.live, 'session A did not hold the claim')
     judge(s, s.duringB, 'session B did not run')
     judge(
@@ -2363,8 +2421,8 @@ const sharedChecks = {
       "session B was shown session A's task"
     )
   },
-  resume(s) {
-    answered(s, s.at.resumed, "session A's task update after B")
+  resume(s, a, p) {
+    answered(s, s.at.resumed, "session A's task update after B", p)
     judge(
       s,
       s.afterResume?.live && s.afterResume.holder === s.afterA.holder,
@@ -2372,8 +2430,8 @@ const sharedChecks = {
     )
   },
   'two-sessions': clean,
-  'auto-compact'(s) {
-    answered(s, s.at.claim, 'the claim')
+  'auto-compact'(s, a, p) {
+    answered(s, s.at.claim, 'the claim', p)
     const after = s.at.afterCompact
     judge(s, after !== undefined, 'the session did not go on')
     const size = (i) => s.model.work[i].body.messages.length
@@ -2390,10 +2448,11 @@ async function agentChecks(a, session, checks) {
     await check(`${a.name} ${name}`, needs, 13 * MINUTE, async () => {
       const s = await session()
       const checks = { ...firstChecks, ...nextChecks, ...liveChecks }
+      // A case with a project of its own is judged against that project.
       await (checks[name] ?? clearChecks[name] ?? sharedChecks[name])(
         s,
         a,
-        a.project
+        s.project ?? a.project
       )
     })
 }
