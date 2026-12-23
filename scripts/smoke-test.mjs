@@ -36,7 +36,15 @@ const HANDOFF_CHECKS = [
   'resume',
   'auto-compact',
   'edit-allowed',
-  'upgraded-session'
+  'upgraded-session',
+  // The sessions behind those checks claim too, so they are left out whole.
+  'clear-session',
+  'worktree-session',
+  'subagent-session',
+  'two-sessions',
+  'auto-session',
+  'edit-refused',
+  'gate-session'
 ]
 const MINUTE = 60_000
 const MAX_LOG = 20 * 1024 * 1024
@@ -1966,7 +1974,13 @@ async function liveSession(a) {
 }
 
 /** The tool answer to the call made at work request `at`, without error. */
-const answered = (s, at, what, p) => {
+// What a successful reply holds, for each kind of call the cases make. The
+// reply is JSON inside the agent's JSON, so its quotes may be escaped.
+const CLAIMED = /\\?"claimed\\?"\s*:\s*true/
+const LISTED = /\\?"tasks\\?"\s*:\s*\[/
+const UPDATED = /\\?"appended\\?"\s*:\s*\{/
+
+const answered = (s, at, what, p, ok = /./) => {
   judge(s, at !== undefined, `the session did not reach ${what}`)
   const got = s.model.replyTo(at)
   judge(s, got, `${what} got no answer`)
@@ -1975,14 +1989,14 @@ const answered = (s, at, what, p) => {
   // flag, so a call counts as answered only when its reply names the task.
   judge(
     s,
-    got.text.includes(p.taskId),
+    got.text.includes(p.taskId) && ok.test(got.text),
     `${what} did not answer about the task: ${got.text.slice(0, 200)}`
   )
 }
 
 const liveChecks = {
   'cold-start'(s, a, p) {
-    answered(s, s.at.first, 'its first NeuroStrata call', p)
+    answered(s, s.at.first, 'its first NeuroStrata call', p, LISTED)
     judge(
       s,
       s.daemons === 1,
@@ -1999,7 +2013,7 @@ const liveChecks = {
     )
   },
   'across-restart'(s, a, p) {
-    answered(s, s.at.restart, 'its call after the daemon restarted', p)
+    answered(s, s.at.restart, 'its call after the daemon restarted', p, LISTED)
   },
   'live-session': clean
 }
@@ -2239,11 +2253,11 @@ async function subagentSession(a) {
     }
     // A subagent may still be ending when its parent goes on, so the claim
     // is read again for 10s: one read that lost it is enough to fail.
+    const held = (t) => t?.live && t.holder === s.claimed?.holder
     s.afterChild = await readTask(client, HOME, p)
-    for (let t = 0; t < 10 && s.afterChild?.live; t++) {
+    for (let t = 0; t < 10 && held(s.afterChild); t++) {
       await sleep(1000)
-      const now = await readTask(client, HOME, p)
-      if (!now?.live || now.holder !== s.afterChild.holder) s.afterChild = now
+      s.afterChild = await readTask(client, HOME, p)
     }
     s.parentWentOn = s.at.child !== undefined
     return { say: 'Done.' }
@@ -2339,7 +2353,7 @@ async function worktreeSession(a) {
 
 const sharedChecks = {
   'worktree-compact'(s, a, p) {
-    answered(s, s.at.claim, 'the claim for the first worktree', p)
+    answered(s, s.at.claim, 'the claim for the first worktree', p, CLAIMED)
     judge(s, s.claimed?.live, 'the session did not hold the claim')
     judge(s, s.compacted, 'no new handoff note within 30s of the compaction')
     const note = s.compacted.handoffs.at(-1)
@@ -2375,7 +2389,7 @@ const sharedChecks = {
     )
   },
   'parent-claim'(s, a, p) {
-    answered(s, s.at.claim, 'the claim', p)
+    answered(s, s.at.claim, 'the claim', p, CLAIMED)
     judge(s, s.claimed?.live, 'the parent did not hold the claim')
     judge(s, s.parentWentOn, 'the parent did not go on after its subagent')
     judge(
@@ -2397,7 +2411,7 @@ const sharedChecks = {
     )
   },
   'edit-allowed'(s, a, p) {
-    answered(s, s.at.claim, 'the claim', p)
+    answered(s, s.at.claim, 'the claim', p, CLAIMED)
     judge(s, s.afterClaim !== undefined, 'the session did not go on')
     judge(
       s,
@@ -2407,7 +2421,7 @@ const sharedChecks = {
   },
   'gate-session': clean,
   beside(s, a, p) {
-    answered(s, s.at.claim, "session A's claim", p)
+    answered(s, s.at.claim, "session A's claim", p, CLAIMED)
     judge(s, s.afterA?.live, 'session A did not hold the claim')
     judge(s, s.duringB, 'session B did not run')
     judge(
@@ -2422,7 +2436,7 @@ const sharedChecks = {
     )
   },
   resume(s, a, p) {
-    answered(s, s.at.resumed, "session A's task update after B", p)
+    answered(s, s.at.resumed, "session A's task update after B", p, UPDATED)
     judge(
       s,
       s.afterResume?.live && s.afterResume.holder === s.afterA.holder,
@@ -2431,7 +2445,7 @@ const sharedChecks = {
   },
   'two-sessions': clean,
   'auto-compact'(s, a, p) {
-    answered(s, s.at.claim, 'the claim', p)
+    answered(s, s.at.claim, 'the claim', p, CLAIMED)
     const after = s.at.afterCompact
     judge(s, after !== undefined, 'the session did not go on')
     const size = (i) => s.model.work[i].body.messages.length
