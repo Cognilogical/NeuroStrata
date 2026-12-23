@@ -174,9 +174,21 @@ def _signature_commas(tokens):
     rustfmt adds one when it wraps a signature that a wider visibility made too
     long. Nowhere else is a trailing comma dropped: `(1,)` is not `(1)`.
     """
-    found = set()
+    found, skip_to = set(), 0
     for index in range(len(tokens) - 2):
+        if index < skip_to:
+            continue
+        opaque = _attribute_start(tokens, index)
+        if tokens[index].text == "!":
+            opaque = index + 1
+            if tokens[opaque].kind == "ident":
+                opaque += 1  # the name in `macro_rules! name`
+        if opaque is not None and opaque < len(tokens) and tokens[opaque].text in ("(", "[", "{"):
+            skip_to = SPLIT.match_delim(tokens, opaque)
+            continue
         if tokens[index].text != "fn" or tokens[index + 1].kind != "ident":
+            continue
+        if tokens[index + 2].text not in ("(", "<"):
             continue
         angle, cursor = 0, index + 2
         while cursor < len(tokens):
