@@ -22,7 +22,8 @@ const NO_DECISION_EVENTS = {
   sessionstart: 'SessionStart',
   sessionend: 'SessionEnd',
   precompact: 'PreCompact',
-  posttooluse: 'PostToolUse'
+  posttooluse: 'PostToolUse',
+  subagentstart: 'SubagentStart'
 }
 // The working-set bundle marks itself with this constant; a stand-in bundle
 // without it still gets the #425 route through the plugin's own handlers.
@@ -360,7 +361,10 @@ async function main() {
     SessionEnd: typeof mod.writeSessionHandoff === 'function' || hasWorkingSet,
     PreCompact: typeof mod.writeSessionHandoff === 'function' || hasWorkingSet,
     PostToolUse:
-      typeof mod.handlePostToolUseEvent === 'function' || hasWorkingSet
+      typeof mod.handlePostToolUseEvent === 'function' || hasWorkingSet,
+    SubagentStart:
+      typeof plugin?.handleHookEvent === 'function' ||
+      typeof plugin?.handleClaudeHookEvent === 'function'
   }[noDecisionEvent]
   if (noDecisionEvent && !handled) {
     await writeStdout('{}')
@@ -414,6 +418,18 @@ async function main() {
     out = {}
   } else if (name === 'Stop') {
     out = stopReply(await handler(event))
+  } else if (name === 'subagentStart' || name === 'SubagentStart') {
+    // The launch's Golden Rules, in Copilot's shape: a top-level
+    // additionalContext. The event has no agent id, and the general-purpose
+    // agent may not fire it.
+    const reply = await handler({
+      ...event,
+      hook_event_name: 'SubagentStart',
+      session_id: event.sessionId ?? event.session_id
+    })
+    const context =
+      reply?.hookSpecificOutput?.additionalContext ?? reply?.additionalContext
+    out = context ? { additionalContext: context } : {}
   } else {
     out = noOpReply(name)
   }

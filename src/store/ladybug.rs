@@ -46,16 +46,24 @@ where
     }
 }
 
-/// Parse metadata JSON string with error handling and logging
+/// Parse metadata JSON string with error handling and logging.
+///
+/// Damaged non-empty metadata fails closed for visibility: it becomes a
+/// synthetic restricted sentinel so callers never treat it as public.
+/// Non-empty JSON that parses to a non-object is also fail-closed.
 fn parse_metadata_or_warn(raw: &str, context: &str) -> Value {
     if raw.trim().is_empty() {
         return Value::Null;
     }
-    match serde_json::from_str(raw) {
-        Ok(v) => v,
+    match serde_json::from_str::<Value>(raw) {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => {
+            tracing::warn!("{} JSON is not an object; failing closed", context);
+            crate::rebac::damaged_metadata_sentinel()
+        }
         Err(e) => {
             tracing::warn!("failed to parse {} JSON: {}", context, e);
-            Value::Null
+            crate::rebac::damaged_metadata_sentinel()
         }
     }
 }
@@ -554,15 +562,7 @@ async fn search_inner_with_prefilter(
                             continue;
                         }
                         let metadata_str = format!("{}", row[7]);
-                        let metadata: Value = match serde_json::from_str(&metadata_str) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                if !metadata_str.trim().is_empty() {
-                                    tracing::warn!("corrupt metadata JSON in store row: {e}");
-                                }
-                                Value::Null
-                            }
-                        };
+                        let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
                         out.insert(
                             id,
                             MemoryPayload {
@@ -11308,8 +11308,7 @@ fn bare_ids_with_a_newer_active_twin(
             let row = row.row_result()?;
             let id = format!("{}", row[0]);
             let memory_type = format!("{}", row[1]);
-            let metadata: Value =
-                serde_json::from_str(&format!("{}", row[2])).unwrap_or(Value::Null);
+            let metadata: Value = parse_metadata_or_warn(&format!("{}", row[2]), "metadata");
             if is_active_scoped_row(
                 &id,
                 namespace,
@@ -13227,15 +13226,7 @@ impl LadybugStore {
                 let location_lines: String = format!("{}", row[6]);
                 let metadata_str: String = format!("{}", row[7]);
 
-                let metadata_val: Value = match serde_json::from_str(&metadata_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !metadata_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
+                let metadata_val: Value = parse_metadata_or_warn(&metadata_str, "metadata");
 
                 // Wave 2.1 row filter: same generation-scoped reachability the
                 // search path applies, so diagnostics never see superseded rows.
@@ -20631,15 +20622,7 @@ impl LadybugStore {
                 let location: String = format!("{}", row[5]);
                 let location_lines: String = format!("{}", row[6]);
                 let metadata_str: String = format!("{}", row[7]);
-                let metadata_val: Value = match serde_json::from_str(&metadata_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !metadata_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
+                let metadata_val: Value = parse_metadata_or_warn(&metadata_str, "metadata");
                 return Ok(Some((
                     vec,
                     MemoryPayload {
@@ -25464,15 +25447,7 @@ impl VectorStore for LadybugStore {
                 let metadata_str: String = format!("{}", row[3]);
                 // The same warning `list` gives for a row whose metadata does not
                 // parse; the row is then read as having none.
-                let metadata: Value = match serde_json::from_str(&metadata_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !metadata_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
+                let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
                 if !active.reaches(&id, &namespace, &memory_type, &metadata) {
                     continue;
                 }
@@ -25722,12 +25697,7 @@ impl VectorStore for LadybugStore {
             for row in conn.query(&query)? {
                 let row = row.row_result()?;
                 let metadata_str = format!("{}", row[7]);
-                let metadata = serde_json::from_str(&metadata_str).unwrap_or_else(|e| {
-                    if !metadata_str.trim().is_empty() {
-                        tracing::warn!("corrupt metadata JSON in store row: {e}");
-                    }
-                    Value::Null
-                });
+                let metadata = parse_metadata_or_warn(&metadata_str, "metadata");
                 let stored_id = format!("{}", row[0]);
                 let returned_id = requested_for.get(&stored_id).cloned().unwrap_or(stored_id);
                 out.push((
@@ -26237,15 +26207,7 @@ fn edge_hits_from_rows(
         let content = format!("{}", row[2]);
         let memory_type = format!("{}", row[3]);
         let metadata_str = format!("{}", row[4]);
-        let metadata: Value = match serde_json::from_str(&metadata_str) {
-            Ok(v) => v,
-            Err(e) => {
-                if !metadata_str.trim().is_empty() {
-                    tracing::warn!("corrupt metadata JSON in store row: {e}");
-                }
-                Value::Null
-            }
-        };
+        let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
 
         // The hit's own fan-out rides along with the hit: the query joins the
         // hit with every `GOVERNS`/`RELATES_TO` target it reaches, so the
@@ -26639,15 +26601,7 @@ fn read_metadata_fallback_rows(
             continue;
         }
         let metadata_str = format!("{}", row[3]);
-        let metadata: Value = match serde_json::from_str(&metadata_str) {
-            Ok(v) => v,
-            Err(e) => {
-                if !metadata_str.trim().is_empty() {
-                    tracing::warn!("corrupt metadata JSON in store row: {e}");
-                }
-                Value::Null
-            }
-        };
+        let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
         if is_archived(&metadata) || is_mesh_conflicting(&metadata) {
             continue;
         }
@@ -27916,17 +27870,7 @@ impl LadybugStore {
             let active_gens = active_generations_of(conn, &namespace);
             let now = chrono::Utc::now().timestamp();
 
-            let parse_meta = |raw: &str| -> Value {
-                match serde_json::from_str(raw) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !raw.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                }
-            };
+            let parse_meta = |raw: &str| -> Value { parse_metadata_or_warn(raw, "metadata") };
 
             let visible = |id: &str, metadata: &Value| -> bool {
                 is_active_id(id, &active_gens)
@@ -28171,15 +28115,7 @@ fn fetch_related_subgraph(
         let memory_type = format!("{}", row[1]);
         let content = format!("{}", row[2]);
         let metadata_str = format!("{}", row[3]);
-        let metadata: Value = match serde_json::from_str(&metadata_str) {
-            Ok(v) => v,
-            Err(e) => {
-                if !metadata_str.trim().is_empty() {
-                    tracing::warn!("corrupt metadata JSON in store row: {e}");
-                }
-                Value::Null
-            }
-        };
+        let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
         seed_id = Some(id.clone());
         nodes.insert(
             id.clone(),
@@ -28203,15 +28139,7 @@ fn fetch_related_subgraph(
             let memory_type = format!("{}", row[1]);
             let content = format!("{}", row[2]);
             let metadata_str = format!("{}", row[3]);
-            let metadata: Value = match serde_json::from_str(&metadata_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    if !metadata_str.trim().is_empty() {
-                        tracing::warn!("corrupt metadata JSON in store row: {e}");
-                    }
-                    Value::Null
-                }
-            };
+            let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
             let prefer = match (
                 candidate.as_ref().map(|c| c.1.as_str()),
                 memory_type.as_str(),
@@ -28660,7 +28588,17 @@ impl LadybugStore {
         if raw.trim().is_empty() {
             return Value::Null;
         }
-        serde_json::from_str(&raw).unwrap_or(Value::Null)
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => {
+                tracing::warn!("metadata JSON is not an object; failing closed");
+                crate::rebac::damaged_metadata_sentinel()
+            }
+            Err(e) => {
+                tracing::warn!("failed to parse metadata JSON: {}", e);
+                crate::rebac::damaged_metadata_sentinel()
+            }
+        }
     }
 
     /// Compact AST neighborhood for the file at `path`: its symbol nodes, the
@@ -30308,13 +30246,16 @@ async fn bounded<T>(
     }
 }
 
-/// Adds one to `access_count` and leaves the rest of the blob alone. Metadata
-/// that is missing, empty or unparseable starts a fresh object at 1 instead of
-/// failing: reading a memory must never be the thing that errors.
+/// Adds one to `access_count` and leaves the rest of the blob alone.
+/// Damaged/unparseable or non-object metadata is preserved unchanged so a read
+/// never erases an access list or other metadata; reading must never error.
 fn bump_access_count(metadata: &str) -> String {
-    let mut value: Value = serde_json::from_str(metadata).unwrap_or_else(|_| serde_json::json!({}));
+    let mut value: Value = match serde_json::from_str(metadata) {
+        Ok(v) => v,
+        Err(_) => return metadata.to_string(),
+    };
     if !value.is_object() {
-        value = serde_json::json!({});
+        return metadata.to_string();
     }
     if let Some(obj) = value.as_object_mut() {
         let count = obj
@@ -31265,13 +31206,30 @@ eurostrata\src\daemon.rs",
 
     #[test]
     fn unusable_metadata_does_not_fail_a_read() {
+        // Damaged/non-object metadata is preserved unchanged so a read never
+        // erases an access list or invents a public-looking blob.
         for junk in ["", "not json at all", "[1,2,3]", "null"] {
             assert_eq!(
                 bump_access_count(junk),
-                json!({"access_count": 1}).to_string(),
-                "junk metadata {:?} should still count the read",
+                junk.to_string(),
+                "junk metadata {:?} must be preserved unchanged",
                 junk
             );
+        }
+    }
+
+    #[test]
+    fn non_object_or_damaged_metadata_parses_fail_closed() {
+        assert_eq!(super::parse_metadata_or_warn("", "m"), Value::Null);
+        assert!(crate::rebac::is_damaged_metadata(
+            &super::parse_metadata_or_warn("not json", "m")
+        ));
+        for raw in ["[1,2,3]", "\"x\"", "1", "true", "null"] {
+            let v = super::parse_metadata_or_warn(raw, "m");
+            assert!(crate::rebac::is_damaged_metadata(&v), "{raw} => {v}");
+            assert!(crate::rebac::is_restricted(&v), "{raw} must be restricted");
+            assert!(!crate::rebac::can_read_memory("bob", "owner", &v));
+            assert!(crate::rebac::can_read_memory("admin", "owner", &v));
         }
     }
 

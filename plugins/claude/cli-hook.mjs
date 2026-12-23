@@ -299,7 +299,10 @@ async function main() {
     SessionEnd: typeof mod.writeSessionHandoff === 'function' || hasWorkingSet,
     PreCompact: typeof mod.writeSessionHandoff === 'function' || hasWorkingSet,
     PostToolUse:
-      typeof mod.handlePostToolUseEvent === 'function' || hasWorkingSet
+      typeof mod.handlePostToolUseEvent === 'function' || hasWorkingSet,
+    SubagentStart:
+      typeof plugin?.handleHookEvent === 'function' ||
+      typeof plugin?.handleClaudeHookEvent === 'function'
   }[noDecisionEvent]
   if (noDecisionEvent && !handled) {
     await writeStdout('{}')
