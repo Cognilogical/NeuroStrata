@@ -16867,9 +16867,11 @@ mod tests {
     /// after the claim (with the lines that continue them) and bridges whose
     /// path runs through one; it keeps live and unknown entries and leaves the
     /// goal and taxonomy text alone even when a line there looks like an entry.
-    /// It stays whole when the rows cannot be read.
+    /// When the rows cannot be read it drops every Golden Rule entry (and its
+    /// continuation lines), since visibility and retirement cannot be
+    /// verified, and keeps the rest of the block.
     #[tokio::test]
-    async fn task_block_drops_retired_entries_and_keeps_it_whole_on_a_read_error() {
+    async fn task_block_drops_retired_entries_and_goldens_on_a_read_error() {
         use crate::guard::testkit::MockStore;
 
         let mock = Arc::new(MockStore::new());
@@ -17007,10 +17009,28 @@ mod tests {
         task.metadata["task"]["subagent_prompt_injection"] = json!(block);
         mock.set_get_fails(true);
         let unread = task_payload_without_retired_entries(&store, "probe", &task).await;
+        let expected_unread = [
+            "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)",
+            "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+            "  - [rule] `rule-gone`: a goal line that looks like an entry",
+            TASK_BLOCK_ENTRIES_HEADER,
+            "  - [fact] `fact-elsewhere` (src/a.rs): Lives in another namespace.",
+            "  - [fact] `fact-gone` (memory): Expired fact.",
+            "continued expired fact",
+            "  - [fact] `fact-ending` (memory): Expires later, still live.",
+            TASK_BLOCK_BRIDGES_HEADER,
+            "  - fact-live -> src/a.rs -> rule-live",
+            "  - fact-live -> src/a.rs -> rule-gone",
+            "  - fact-gone -> src/b.rs -> rule-live",
+            "### Project Thesis & Domain Expertise",
+            "  - [concept:a | b] `rule-gone` (Label): a concept line",
+            "- Mandatory Graph-First Lookup Rule: ...",
+        ]
+        .join("\n");
         assert_eq!(
             unread.metadata["task"]["subagent_prompt_injection"],
-            json!(block),
-            "a read error keeps the cached block whole"
+            json!(expected_unread),
+            "a read error drops unverifiable Golden Rule entries and keeps the rest"
         );
     }
 

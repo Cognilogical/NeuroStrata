@@ -50,13 +50,14 @@ where
 ///
 /// Damaged non-empty metadata fails closed for visibility: it becomes a
 /// synthetic restricted sentinel so callers never treat it as public.
-/// Non-empty JSON that parses to a non-object is also fail-closed.
+/// Non-empty JSON that parses to a non-null non-object is also fail-closed;
+/// JSON `null` is valid empty metadata and stays `Value::Null` (public).
 fn parse_metadata_or_warn(raw: &str, context: &str) -> Value {
     if raw.trim().is_empty() {
         return Value::Null;
     }
     match serde_json::from_str::<Value>(raw) {
-        Ok(v) if v.is_object() => v,
+        Ok(v) if v.is_object() || v.is_null() => v,
         Ok(_) => {
             tracing::warn!("{} JSON is not an object; failing closed", context);
             crate::rebac::damaged_metadata_sentinel()
@@ -29370,13 +29371,20 @@ async fn bounded<T>(
     }
 }
 
-/// Adds one to `access_count` and leaves the rest of the blob alone.
-/// Damaged/unparseable or non-object metadata is preserved unchanged so a read
-/// never erases an access list or other metadata; reading must never error.
+/// Adds one to `access_count` and leaves the rest of the blob alone. Empty
+/// metadata (raw empty/whitespace or JSON `null`) counts as a fresh object.
+/// Damaged/unparseable or non-null non-object metadata is preserved unchanged
+/// so a read never erases an access list or other metadata; reading must never
+/// error.
 fn bump_access_count(metadata: &str) -> String {
-    let mut value: Value = match serde_json::from_str(metadata) {
-        Ok(v) => v,
-        Err(_) => return metadata.to_string(),
+    let mut value: Value = if metadata.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str(metadata) {
+            Ok(Value::Null) => serde_json::json!({}),
+            Ok(v) => v,
+            Err(_) => return metadata.to_string(),
+        }
     };
     if !value.is_object() {
         return metadata.to_string();
