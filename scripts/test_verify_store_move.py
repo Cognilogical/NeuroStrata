@@ -691,6 +691,20 @@ class GateTest(GateCase):
         )
         self.assertFails((code, output), "differ", "visibility")
 
+    def test_fn_inside_a_macro_does_not_open_a_signature(self):
+        body = 'stringify!(fn fake);\n    let x = %s;\n    format!("{x:?}")\n}\n'
+        main = "fn pick() -> String {\n    " + body % "(1,)"
+        head_src = "pub(super) fn pick() -> String {\n    " + body % "(1)"
+        base = self.make_root("base", main)
+        head = self.make_root("head", head_src)
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {"additions": [], "changes": self.changes(base, head, {}, "claimed visibility-only")},
+        )
+        self.assertFails((code, output), "differ", "visibility")
+
     # -- rule 8: added `mod` must carry no attributes ----------------------
     def test_cfg_test_mod_destination_fails(self):
         base = self.make_root("base", BASE_MAIN)
