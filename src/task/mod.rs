@@ -561,11 +561,13 @@ async fn ruling_candidates_still_nameable(
     let now = chrono::Utc::now().timestamp();
     rows.into_iter()
         .filter_map(|r| {
-            let payload = fresh.get(&r.id).filter(|p| ruling_may_name(p, now))?;
+            fresh.get(&r.id).filter(|p| ruling_may_name(p, now))?;
             Some(RulingRelated {
-                // A row pinned since the search is a Golden Rule now: quote it
-                // whole.
-                whole: r.whole || ruling_quotes_whole(namespace, payload),
+                // Whether to quote whole, the type and the text all come from
+                // the version the search saw, so a whole quote is never an
+                // older text judged by a newer row. A rule's current text
+                // reaches the agent whole through the Golden Rules block.
+                whole: r.whole,
                 id: r.id,
                 // Keep the searched preview text; liveness is revalidated.
                 memory_type: r.memory_type,
@@ -884,6 +886,12 @@ fn golden_rules_dropped_notice(dropped_ids: &[String], max_bytes: usize) -> Stri
     let with_ids = |ids: &str| {
         format!("(+{dropped} more Golden Rules: ids {ids}; call neurostrata_get_snapshot)")
     };
+    // The whole list first: a list that fits exactly is never shortened just
+    // because a shorter prefix plus ", ..." would be longer than it.
+    let full = with_ids(&dropped_ids.join(", "));
+    if full.len() <= max_bytes {
+        return full;
+    }
     let mut kept = 0usize;
     let mut listed = String::new();
     for (i, id) in dropped_ids.iter().enumerate() {
@@ -958,10 +966,20 @@ pub fn session_start_sections(
     for _ in 0..=golden_rules.len() {
         let need = golden_rules_full_notice(&dropped_ids).len() + 1;
         if need >= budget {
-            let short = golden_rules_short_notice(golden_rules.len()).len() + 1;
-            if short < budget {
-                (golden, dropped_ids) =
+            // Rules first: set aside only the count-and-pointer form, sized
+            // for the count actually left out. Packing against a wider room
+            // leaves more rules out, so the count only grows; widen the room
+            // until the count's own notice fits it.
+            let mut short = golden_rules_short_notice(1).len() + 1;
+            while short < budget {
+                let (kept, left_out) =
                     pack_golden_rules_within(golden_rules, budget - short, budget, render);
+                let fits = golden_rules_short_notice(left_out.len()).len() + 1;
+                (golden, dropped_ids) = (kept, left_out);
+                if fits <= short {
+                    break;
+                }
+                short = fits;
             }
             break;
         }
@@ -1204,6 +1222,43 @@ mod session_start_section_tests {
     /// over the budget, the room falls back to the count-and-pointer form and
     /// the rules are packed again, instead of keeping the large room for a
     /// list that can no longer be written whole.
+    /// The count-only notice is sized for the count actually left out: with
+    /// 100 rules and the first one kept, the notice reads +99, so a first
+    /// rule that fits beside "+99" is not dropped to make room for "+100".
+    #[test]
+    fn session_start_sizes_the_short_notice_for_the_count_left_out() {
+        let budget = SESSION_START_SECTION_MAX_BYTES;
+        let short99 = golden_rules_short_notice(99).len();
+        let prefix = "[rule] r0: ".len();
+        let first = "a".repeat(budget - short99 - 2 - prefix);
+        let mut rules = vec![rule("r0", &first)];
+        for i in 1..100 {
+            rules.push(rule(&format!("{i:0>60}"), &"c".repeat(100)));
+        }
+        let (_, golden) = session_start_sections(None, &rules);
+        assert!(
+            golden.first().is_some_and(|l| l.starts_with("[rule] r0: ")),
+            "the first rule fits beside the +99 notice: {:?}",
+            golden
+                .iter()
+                .map(|l| &l[..l.len().min(40)])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(golden.len(), 2);
+        assert_eq!(golden[1], golden_rules_short_notice(99));
+        let used: usize = golden.iter().map(|l| l.len() + 1).sum();
+        assert!(used <= budget, "{used} > {budget}");
+    }
+
+    /// A whole id list that fits exactly is sent whole, even when a shorter
+    /// prefix with ", ..." would be longer.
+    #[test]
+    fn dropped_notice_sends_a_whole_list_that_fits_exactly() {
+        let ids = vec!["r1".to_string(), "r2".to_string()];
+        let full = golden_rules_full_notice(&ids);
+        assert_eq!(golden_rules_dropped_notice(&ids, full.len()), full);
+    }
+
     #[test]
     fn session_start_keeps_the_rules_when_the_id_list_stops_fitting() {
         let note = "n".repeat(SESSION_START_HANDOFF_MAX_BYTES * 2);
@@ -22105,15 +22160,16 @@ exit 0
     /// daae1465).
     #[tokio::test]
     async fn ruling_nudge_quotes_a_rule_and_a_pinned_fact_whole() {
-        let store = store_with_namespace("MyProj").await;
         let head = format!(
             "Wait for fork CI to pass before sending a PR upstream {}",
             "a".repeat(120)
         );
-        let rule = format!("{head}, except for docs-only changes.");
-        let rule_id =
-            seed_ruling_row(&store, "MyProj", "rule", &rule, json!({ "pinned": true })).await;
         let note = "Owner: no need to wait for fork CI; builds are slow";
+
+        // An unpinned rule: whole because it is a rule.
+        let store = store_with_namespace("MyProj").await;
+        let rule = format!("{head}, except for docs-only changes.");
+        let rule_id = seed_ruling_row(&store, "MyProj", "rule", &rule, json!({})).await;
         let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
             .await
             .expect("a ruling note");
@@ -22122,31 +22178,62 @@ exit 0
         assert!(nudge.contains(&rule_id), "{nudge}");
         assert!(
             nudge.contains("except for docs-only changes."),
-            "the rule is quoted whole: {nudge}"
+            "an unpinned rule is quoted whole: {nudge}"
         );
 
+        // A pinned fact: whole because it counts as a Golden Rule.
+        let store = store_with_namespace("MyProj").await;
         let fact = format!("{head}, except on release branches.");
-        let pinned_fact = RulingRelated {
-            whole: ruling_quotes_whole(
+        let fact_id =
+            seed_ruling_row(&store, "MyProj", "fact", &fact, json!({ "pinned": true })).await;
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
+            .await
+            .expect("a ruling note");
+        let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
+        let nudge = nudge.as_str().expect("a nudge");
+        assert!(nudge.contains(&fact_id), "{nudge}");
+        assert!(
+            nudge.contains("except on release branches."),
+            "a pinned fact counts as a Golden Rule and is quoted whole: {nudge}"
+        );
+    }
+
+    /// The choice to quote whole and the text come from the same version: a
+    /// fact the search saw unpinned and then pinned with new text is named
+    /// with the searched preview, never judged whole by the newer row.
+    #[tokio::test]
+    async fn ruling_nudge_judges_whole_and_quotes_from_the_same_version() {
+        let store = store_with_namespace("MyProj").await;
+        let searched = format!("Deploy immediately after review {}", "b".repeat(140));
+        let id = seed_ruling_row(&store, "MyProj", "fact", &searched, json!({})).await;
+        let note = "Owner: deploy immediately after review";
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
+            .await
+            .expect("a ruling note");
+        assert!(rows.iter().any(|r| r.id == id && !r.whole), "{rows:?}");
+        let edited = format!("{searched}, except during incidents.");
+        store
+            .upsert(
                 "MyProj",
-                &MemoryPayload {
-                    content: fact.clone(),
-                    user_id: "owner".to_string(),
+                &id,
+                StubEmbedder.embed(&edited).await.unwrap(),
+                MemoryPayload {
+                    content: edited,
+                    user_id: "kenton".to_string(),
                     memory_type: "fact".to_string(),
                     agent_name: None,
                     location: String::new(),
                     location_lines: String::new(),
                     metadata: json!({ "pinned": true }),
                 },
-            ),
-            id: "f1".to_string(),
-            memory_type: "fact".to_string(),
-            content: fact,
-        };
-        assert!(
-            ruling_preview(&pinned_fact).contains("except on release branches."),
-            "a pinned fact counts as a Golden Rule and is quoted whole"
-        );
+            )
+            .await
+            .expect("pin and edit the row");
+        let kept =
+            ruling_candidates_still_nameable(&store, "MyProj", rows, ruling_deadline()).await;
+        let row = kept.iter().find(|r| r.id == id).expect("still nameable");
+        assert!(!row.whole, "judged by the searched version: {row:?}");
+        assert_eq!(row.content, searched);
     }
 
     #[tokio::test]
