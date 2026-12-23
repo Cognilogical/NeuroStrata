@@ -3696,6 +3696,67 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('tells apart two evictions stamped in the same millisecond', async () => {
+    __giveBackTest.failed().clear()
+    __giveBackTest.resetEvicted()
+    const session = { session_id: 's-same-ms' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    const at = Date.now()
+    __giveBackTest.noteEvicted(key, at)
+    const seen = __giveBackTest.evicted().get(key)
+    const { server } = await scriptedDaemon((args) => {
+      if (args.forget_request) __giveBackTest.noteEvicted(key, at)
+      return { files: (args.files ?? []).map((path) => ({ path })) }
+    })
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/ms.ts'], {
+        sessionId: session.session_id
+      })
+      assert.ok(
+        __giveBackTest.evicted().get(key) > seen,
+        'the second eviction outlives the wildcard that covered the first'
+      )
+    } finally {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetEvicted()
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a failed touch gives its wildcard back and keeps a newer eviction', async () => {
+    __giveBackTest.failed().clear()
+    __giveBackTest.resetEvicted()
+    const session = { session_id: 's-direct-evicted' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    const first = Date.now()
+    __giveBackTest.noteEvicted(key, first)
+    const { server, calls } = await scriptedDaemon((args) => {
+      // The touch itself fails; its direct give-back succeeds while the
+      // session's queue is evicted again.
+      if ((args.files ?? []).length > 0) return null
+      __giveBackTest.noteEvicted(key, first + 5)
+      return { files: [] }
+    })
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/direct.ts'], {
+        sessionId: session.session_id
+      })
+      const giveBack = calls.find((args) => (args.files ?? []).length === 0)
+      assert.ok([giveBack?.forget_request].flat().includes('*'))
+      assert.equal(
+        __giveBackTest.evicted().get(key),
+        first + 5,
+        'the newer eviction still sends a wildcard on the next touch'
+      )
+    } finally {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetEvicted()
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('sends a wildcard recovery once for a session evicted by the failed give-back key bound', async () => {
     __giveBackTest.failed().clear()
     __giveBackTest.resetEvicted()

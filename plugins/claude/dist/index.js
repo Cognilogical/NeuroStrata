@@ -7184,11 +7184,16 @@ function appendBounded(map, key, requests, options = {}) {
         }
     }
 }
+// Strictly increasing, so two evictions in one millisecond are told apart
+// by a wildcard recovery that saw only the first.
+let lastEvictionStamp = 0;
 /** Remembers that `key`'s failed give-back queue was evicted at the session
  *  key bound, bounded by key count, so its next touch sends one wildcard. */
 function noteGiveBackEvicted(key, now = Date.now()) {
+    const stamp = now > lastEvictionStamp ? now : lastEvictionStamp + 1;
+    lastEvictionStamp = stamp;
     evictedGiveBackKeys.delete(key);
-    evictedGiveBackKeys.set(key, now);
+    evictedGiveBackKeys.set(key, stamp);
     while (evictedGiveBackKeys.size > FAILED_GIVE_BACKS_MAX_KEYS) {
         const oldest = evictedGiveBackKeys.keys().next().value;
         if (oldest === undefined)
@@ -7233,6 +7238,7 @@ export const __giveBackTest = {
     recovery: giveBackOverflowRecovery,
     resetEvicted: () => {
         evictedGiveBackKeys.clear();
+        lastEvictionStamp = 0;
     },
     recoveryWindowMs: FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS
 };
