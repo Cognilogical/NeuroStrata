@@ -536,6 +536,14 @@ class GateTest(GateCase):
         )
         self.assertEqual(code, 0, output)
 
+    def test_conserved_file_module_turned_inline_fails(self):
+        main = "mod keep;\n\npub fn stays() -> u32 {\n    1\n}\n"
+        kept = {"keep.rs": "pub fn kept() -> u32 {\n    2\n}\n"}
+        base = self.make_root("base", main, kept)
+        head = self.make_root("head", main.replace("mod keep;", "mod keep {}"), kept)
+        code, output = self.gate(base, head, {}, {"additions": [], "changes": []})
+        self.assertFails((code, output), "inline", "mod:store::ladybug::keep")
+
     def test_raw_identifier_cfg_gate_fails(self):
         def raw(text):
             return text.replace("cfg(test)", "r#cfg(test)")

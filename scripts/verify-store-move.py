@@ -436,6 +436,11 @@ def verify(base_path, root, renames, additions, changes):
         if ("changes", key) not in used:
             failures.append(f"unused change: {key} (not a base item)")
     inline = _inline_mods(root, current, current_tokens)
+    # A conserved `mod x;` turned `mod x { }` hashes the same and unloads its file.
+    was_inline = _inline_mods(base_path, base, base_tokens)
+    for key in sorted(set(base) - was_inline):
+        if renames.get(key, key) in inline:
+            failures.append(f"{key} loaded a file at base and is now an inline module")
     for dest in sorted(destinations):
         failures.extend(
             _declaration_failures(dest, current, set(base), current_tokens, inline)
