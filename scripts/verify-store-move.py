@@ -9,7 +9,7 @@ current item is claimed twice; (5) a moved item lands in a module that held no
 items at base; (6) every move-map, addition and change entry is used; (7) every
 receiving module is declared by a `mod` chain from `store::ladybug`, and each
 link is a `mod x;` that loads a file rather than an inline `mod x { }`; (8) a
-newly added destination `mod` carries no attributes; (9) a moved item keeps the
+newly added destination `mod` carries no attributes and no visibility; (9) a moved item keeps the
 module gate (`#[cfg(..)]`, `#![cfg(..)]`) it had at base; (10) no `mod.rs` sits
 under `src/store/ladybug/`; (11) every `pub` group in declaration position is
 the base list with the `--visibility` file applied, exactly.
@@ -19,9 +19,10 @@ counts the tokens the visibility-stripped stream keeps, so a record is pinned to
 its declaration: a `pub` that moves to another field or method has another
 offset even when its name is unchanged, while a `pub` inserted ahead of an
 existing one shifts nothing. The name is the following identifier, skipping
-declaration keywords, or failing that the following token. A `(` directly after
-`pub` restricts the visibility only when it starts `crate`, `self`, `super` or
-`in`; `pub (u8, u8)` is a plain `pub` on a tuple type.
+declaration keywords; `.0`, `.1` … for a tuple-struct field, which has no name
+of its own; or failing both the following token. A `(` directly after `pub`
+restricts the visibility only when it starts `crate`, `self`, `super` or `in`;
+`pub (u8, u8)` is a plain `pub` on a tuple type.
 
 `--visibility` is required in both modes, so rule 11 cannot be switched off.
 
@@ -45,9 +46,12 @@ re-implements that parser. Name, trait-method and macro resolution stay with
 `docs/superpowers/plans/*-move-map.json` (with its siblings `*-move-delta.json`
 and `*-move-visibility.json`) verifies HEAD, read from `git archive HEAD`,
 against the merge base with that map, delta and visibility file. A change that
-deletes a marker fails. A change that adds a file a retained, unchanged marker
-names as a destination fails: that is a re-land, and a re-land needs new
-filenames. Any other change prints `no store slice in this change` and exits 0.
+deletes a marker fails. Any `mod.rs` under `src/store/ladybug/` at HEAD fails,
+marker or no marker. A change that adds a file a retained marker names as a
+destination fails, unless a marker of this change names that file too: that is a
+re-land, and a re-land needs new filenames. A modified marker whose `renames`
+did not change arms nothing. Any other change prints `no store slice in this
+change` and exits 0.
 """
 import argparse
 import importlib.util
@@ -331,6 +335,64 @@ def _restriction(tokens, index):
     return first.kind == "ident" and _bare(first.text) in RESTRICTIONS
 
 
+def _angle_close(tokens, index):
+    """The index after the `>` that closes the `<` at *index*."""
+    depth, cursor = 0, index
+    while cursor < len(tokens):
+        text = tokens[cursor].text
+        if text == "<":
+            depth += 1
+        elif text == ">":
+            depth -= 1
+            if depth == 0:
+                return cursor + 1
+        elif text in ("(", "[", "{"):
+            cursor = SPLIT.match_delim(tokens, cursor)
+            continue
+        cursor += 1
+    return cursor
+
+
+def _field_starts(tokens, start, end):
+    """Indexes of the fields in a tuple-struct body."""
+    if start >= end:
+        return []
+    starts, cursor, angle = [start], start, 0
+    while cursor < end:
+        text = tokens[cursor].text
+        if text in ("(", "[", "{"):
+            cursor = SPLIT.match_delim(tokens, cursor)
+            continue
+        if text == "<":
+            angle += 1
+        elif text == ">":
+            angle -= 1
+        elif text == "," and angle <= 0 and cursor + 1 < end:
+            starts.append(cursor + 1)
+        cursor += 1
+    return starts
+
+
+def _tuple_fields(tokens):
+    """{index of a tuple-struct field's first token: its position}."""
+    fields, index = {}, 0
+    while index < len(tokens):
+        if tokens[index].text != "struct":
+            index += 1
+            continue
+        cursor = index + 1
+        if cursor < len(tokens) and tokens[cursor].kind == "ident":
+            cursor += 1
+        if cursor < len(tokens) and tokens[cursor].text == "<":
+            cursor = _angle_close(tokens, cursor)
+        if cursor < len(tokens) and tokens[cursor].text == "(":
+            close = SPLIT.match_delim(tokens, cursor)
+            for position, start in enumerate(_field_starts(tokens, cursor + 1, close - 1)):
+                fields[start] = position
+        index += 1
+    return fields
+
+
 def _record_name(tokens, index):
     """The name the `pub` group ending at *index* applies to."""
     cursor = index
@@ -355,6 +417,7 @@ def _strip_and_record(tokens):
     """
     texts, records, index = [], [], 0
     dropped = _signature_commas(tokens) | _use_group_commas(tokens)
+    fields = _tuple_fields(tokens)
     while index < len(tokens):
         text = tokens[index].text
         if index in dropped:
@@ -381,6 +444,7 @@ def _strip_and_record(tokens):
             continue
         if text == "pub":
             offset = len(texts)
+            position = fields.get(index)
             index += 1
             if index < len(tokens) and tokens[index].text == "(" and _restriction(tokens, index):
                 close = SPLIT.match_delim(tokens, index)
@@ -388,7 +452,8 @@ def _strip_and_record(tokens):
                 index = close
             else:
                 visibility = "pub"
-            records.append((offset, _record_name(tokens, index), _compact(visibility)))
+            name = f".{position}" if position is not None else _record_name(tokens, index)
+            records.append((offset, name, _compact(visibility)))
             continue
         texts.append((text, tokens[index].joint))
         index += 1
@@ -615,6 +680,11 @@ def _declaration_failures(dest, current, base_keys, tokens, inline):
                 f"new module declaration {key} must carry no attributes "
                 "(no #[cfg(..)], no #[path]) so moved code cannot be compiled out"
             )
+        if key not in base_keys and _visibility_records(tokens[key]):
+            failures.append(
+                f"new module declaration {key} must carry no visibility; a `pub(..) mod "
+                f"{leaf};` is hashed into every item it declares"
+            )
         chain = parent
     if chain != STORE_MODULE:
         failures.append(f"module outside {STORE_MODULE}: {dest}")
@@ -802,26 +872,32 @@ def _names_file(targets, path, keys, by_key):
     return any(target in keys or by_key.get(target, {}).get("file") == path for target in targets)
 
 
-def _reland_failures(listing, head_dir, added):
+def _reland_failures(listing, head_dir, added, new_markers):
     """The re-land rule: a retained marker already names a file this change adds."""
     head_items, _ = _scan(head_dir)
     by_key = {item["key"]: item for item in head_items}
     keys_of = {}
     for item in head_items:
         keys_of.setdefault(item["file"], set()).add(item["key"])
+    armed = set()
+    for marker in new_markers:
+        armed.update(load_move_map(head_dir / marker).values())
     retained = [
         (marker, list(load_move_map(head_dir / marker).values()))
         for marker in _retained_markers(listing)
+        if marker not in new_markers
     ]
     failures = []
     for path in sorted(added):
         keys = keys_of.get(path, set())
+        if _names_file(armed, path, keys, by_key):
+            continue
         for marker, targets in retained:
             if _names_file(targets, path, keys, by_key):
                 failures.append(
                     f"re-land: {path} holds a destination of the retained move-map marker "
-                    f"{marker}, and this change adds or modifies no marker; a re-land needs "
-                    "new map, delta and visibility filenames"
+                    f"{marker}, which this change does not re-arm; a re-land needs new "
+                    "map, delta and visibility filenames"
                 )
                 break
     return failures
@@ -851,28 +927,42 @@ def run_ci(base_ref, root):
         and path.startswith(SPLIT.LAYOUT_CHILD_DIR_REL + "/")
         and path.endswith(".rs")
     ]
-    if not markers:
-        if not added:
-            print("no store slice in this change")
-            return 0
-        with tempfile.TemporaryDirectory(prefix="store-move-ci-") as tmp:
-            head_dir = _archive(root, "HEAD", Path(tmp) / "head")
-            failures = _reland_failures(listing, head_dir, added)
-        if failures:
-            for failure in failures:
-                print(f"FAIL: {failure}", file=sys.stderr)
-            return 1
+    if not markers and not added:
         print("no store slice in this change")
         return 0
-    if len(markers) > 1:
-        raise MoveError(f"more than one move-map marker in this change: {sorted(markers)}")
-    marker = sorted(markers)[0]
-    stem = marker[: -len("-move-map.json")]
-    delta_rel = stem + "-move-delta.json"
-    visibility_rel = stem + "-move-visibility.json"
     with tempfile.TemporaryDirectory(prefix="store-move-ci-") as tmp:
-        base_dir = _archive(root, merge_base, Path(tmp) / "base")
         head_dir = _archive(root, "HEAD", Path(tmp) / "head")
+        base_dir = None
+        # A modified marker arms the gate only when its renames changed.
+        new_markers = [path for path, status in markers.items() if status == "A"]
+        modified = sorted(path for path, status in markers.items() if status == "M")
+        if modified:
+            base_dir = _archive(root, merge_base, Path(tmp) / "base")
+            new_markers.extend(
+                path
+                for path in modified
+                if load_move_map(base_dir / path) != load_move_map(head_dir / path)
+            )
+        new_markers.sort()
+        if added:
+            failures = _reland_failures(listing, head_dir, added, new_markers)
+            if failures:
+                for failure in failures:
+                    print(f"FAIL: {failure}", file=sys.stderr)
+                return 1
+        if not new_markers:
+            print("no store slice in this change")
+            return 0
+        if len(new_markers) > 1:
+            raise MoveError(
+                f"more than one move-map marker in this change: {new_markers}"
+            )
+        marker = new_markers[0]
+        stem = marker[: -len("-move-map.json")]
+        delta_rel = stem + "-move-delta.json"
+        visibility_rel = stem + "-move-visibility.json"
+        if base_dir is None:
+            base_dir = _archive(root, merge_base, Path(tmp) / "base")
         if not (head_dir / delta_rel).is_file():
             raise MoveError(f"move-map marker {marker} has no sibling {delta_rel}")
         if not (head_dir / visibility_rel).is_file():
