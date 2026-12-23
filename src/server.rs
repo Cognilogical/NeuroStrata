@@ -2547,9 +2547,10 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                     }
                                 }
                                 // A file lookup picks and renews its claim by
-                                // the folder it names, else by none, as its
-                                // handler once did: the proxy's `cwd` takes no
-                                // part. Other tools use the caller root.
+                                // the folder it names; naming none, it renews
+                                // the session's folderless pick and its claim
+                                // in the proxy's `cwd`. Other tools use the
+                                // caller root.
                                 let renewal_folder = if name == "neurostrata_memories_for_file" {
                                     args_ref
                                         .and_then(|a| a.get("project_root"))
@@ -4890,8 +4891,9 @@ fn receipt_session(args: Option<&Value>) -> String {
 /// Record one file lookup in its session ledger (`queries[]`, which
 /// the pre-commit check reads; #383). A file lookup writes no task row: it
 /// neither counts on a task nor renews a claim here. The dispatch receipt
-/// renews the named session's claim, picked and bound by the call's
-/// `project_root` alone (`record_tool_receipt_renewing_in`).
+/// renews the named session's claim in the call's `project_root`, else its
+/// folderless pick and its claim in the caller's folder
+/// (`record_tool_receipt_renewing_in`).
 async fn record_graph_query_for_caller_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -22290,29 +22292,29 @@ mod tests {
 
     /// A file lookup counts nothing on a task, so the claim heartbeat rests on
     /// the dispatch receipt alone. The receipt renews the named session's due
-    /// claim in the folder the call names as `project_root`, else the claim a
-    /// call naming no folder picks; the stdio proxy's `cwd` neither picks nor
-    /// renews a claim. The ledger row goes to `project_root`, else the
-    /// registered root. Every task row the receipt does not renew is left as
-    /// it was.
+    /// claim in the folder the call names as `project_root`; naming none, it
+    /// renews the claim a call naming no folder picks and also the session's
+    /// claim in the stdio proxy's `cwd`, to which the `events[]` receipt is
+    /// attributed. The ledger row goes to `project_root`, else the registered
+    /// root. Every task row the receipt does not renew is left as it was.
     #[tokio::test]
-    async fn file_lookup_receipt_renews_only_the_project_root_claim() {
+    async fn file_lookup_receipt_renews_the_project_root_or_caller_folder_claims() {
         const MFF: &str = "neurostrata_memories_for_file";
         const PLAN: &str = "neurostrata_context_plan";
         type ArgsFor = fn(&[String; 3]) -> Value;
-        // (tool, arguments over roots [a, b (registered), c], renewed task,
+        // (tool, arguments over roots [a, b (registered), c], renewed tasks,
         // root index holding the ledger row)
-        let cases: [(&str, ArgsFor, Option<&str>, usize); 6] = [
+        let cases: [(&str, ArgsFor, &[&str], usize); 6] = [
             (
                 MFF,
                 |r| serde_json::json!({ "path": "src/lib.rs", "project_root": r[0] }),
-                Some("task-a-older"),
+                &["task-a-older"],
                 0,
             ),
             (
                 PLAN,
                 |r| serde_json::json!({ "files": ["src/lib.rs"], "project_root": r[0] }),
-                Some("task-a-older"),
+                &["task-a-older"],
                 0,
             ),
             (
@@ -22322,25 +22324,25 @@ mod tests {
                         "files": ["src/lib.rs"], "project_root": r[0], "stateless": true,
                     })
                 },
-                Some("task-a-older"),
+                &["task-a-older"],
                 0,
             ),
             (
                 MFF,
                 |r| serde_json::json!({ "path": "src/lib.rs", "cwd": r[0] }),
-                Some("task-b-newer"),
+                &["task-a-older", "task-b-newer"],
                 1,
             ),
             (
                 PLAN,
                 |r| serde_json::json!({ "files": ["src/lib.rs"], "cwd": r[0] }),
-                Some("task-b-newer"),
+                &["task-a-older", "task-b-newer"],
                 1,
             ),
             (
                 MFF,
                 |r| serde_json::json!({ "path": "src/lib.rs", "project_root": r[2] }),
-                None,
+                &[],
                 2,
             ),
         ];
@@ -22388,7 +22390,7 @@ mod tests {
             let aged_at = chrono::DateTime::parse_from_rfc3339(&aged).unwrap();
             for (id, was) in LOOKUP_TASKS.into_iter().zip(before) {
                 let now = store.get("probe", id).await.unwrap().unwrap().1.metadata;
-                if Some(id) != renewed {
+                if !renewed.contains(&id) {
                     assert_eq!(now, was, "{tool} {args}: {id} is left as it was: {reply}");
                     continue;
                 }
@@ -22416,6 +22418,27 @@ mod tests {
                 );
                 for row in rows {
                     assert_eq!(row["session_id"], "sess-caller", "{tool} {args}: {row}");
+                }
+            }
+            // A call in the proxy's `cwd` attributes its receipt to the
+            // session's claim there, in that folder's ledger.
+            if args.get("cwd").is_some() {
+                let events = |d: &tempfile::TempDir| -> Vec<Value> {
+                    std::fs::read_to_string(d.path().join(".NeuroStrata/session_queries.json"))
+                        .ok()
+                        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                        .and_then(|doc| doc["events"].as_array().cloned())
+                        .unwrap_or_default()
+                };
+                let here = events(&dirs[0]);
+                assert_eq!(here.len(), 1, "{tool} {args}: {here:?}");
+                assert_eq!(
+                    here[0]["task_id"], "task-a-older",
+                    "{tool} {args}: {here:?}"
+                );
+                assert_eq!(here[0]["tool"], MFF, "{tool} {args}: {here:?}");
+                for d in &dirs[1..] {
+                    assert!(events(d).is_empty(), "{tool} {args}: {:?}", events(d));
                 }
             }
         }

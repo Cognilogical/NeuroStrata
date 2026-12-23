@@ -8015,10 +8015,11 @@ pub(crate) fn current_session_id() -> String {
 /// `caller_root` drives attribution and the ledger root. `renewal_folder`
 /// alone picks which of the session's claims a due renewal goes to and binds
 /// that renewal to the claim's folder; most tools pass `caller_root` again.
-/// A file lookup passes its explicit `project_root` only, as its handler did:
-/// the stdio proxy injects its own `cwd`, which need not be the claim's
-/// worktree, and `None` picks the session's claim without a folder and skips
-/// the folder check in `resolve::renew_seen_at`.
+/// A file lookup passes its explicit `project_root` only: the stdio proxy
+/// injects its own `cwd`, which need not be the claim's worktree. `None`
+/// renews the session's claim picked without a folder (no folder check in
+/// `resolve::renew_seen_at`) and also the session's own claim recorded in
+/// `caller_root`, when that is another task.
 pub async fn record_tool_receipt_renewing_in(
     store: &Arc<dyn VectorStore>,
     mut fields: tool_receipts::ReceiptFields,
@@ -8083,19 +8084,31 @@ pub async fn record_tool_receipt_renewing_in(
                     } else {
                         resolve::active_task_for(&rows, &renewer, is_active)
                     };
-                    if let Some(row) = renewed.filter(|r| {
-                        resolve::renewal_due(r, &renewer, now, claim::ReviveCall::Write)
-                    }) {
-                        resolve::renew_seen_at(
-                            store,
-                            &ns,
-                            &row.id,
-                            session_id,
-                            now,
-                            renewer.folder,
-                            claim::ReviveCall::Write,
-                        )
-                        .await;
+                    // A call whose renewal names no folder (a file lookup
+                    // without `project_root`) also renews the session's own
+                    // claim in the folder it runs in, bound to that folder.
+                    let here = caller
+                        .folder
+                        .filter(|_| renewer.folder.is_none())
+                        .and_then(|folder| own.filter(|r| resolve::in_folder(r, folder)))
+                        .filter(|r| renewed.is_none_or(|n| n.id != r.id));
+                    let renewals = renewed
+                        .map(|r| (r, renewer.folder))
+                        .into_iter()
+                        .chain(here.map(|r| (r, caller.folder)));
+                    for (row, folder) in renewals {
+                        if resolve::renewal_due(row, &caller, now, claim::ReviveCall::Write) {
+                            resolve::renew_seen_at(
+                                store,
+                                &ns,
+                                &row.id,
+                                session_id,
+                                now,
+                                folder,
+                                claim::ReviveCall::Write,
+                            )
+                            .await;
+                        }
                     }
                     own.map(|r| r.id.clone())
                 }

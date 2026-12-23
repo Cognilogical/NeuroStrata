@@ -66,6 +66,14 @@ fn latest<'a>(rows: impl Iterator<Item = &'a SearchResult>) -> Option<&'a Search
         .map(|(_, r)| r)
 }
 
+/// Whether `row`'s task or claim records `folder` as its worktree.
+pub fn in_folder(row: &SearchResult, folder: &str) -> bool {
+    gate::task_in_worktree(row, folder)
+        || claim_of(row)
+            .and_then(|c| c.worktree)
+            .is_some_and(|w| crate::paths::same_location(&w, folder))
+}
+
 /// The in-progress task the caller is working on, among the rows
 /// `is_active` accepts:
 ///
@@ -91,14 +99,7 @@ pub fn active_task_for<'a>(
 ) -> Option<&'a SearchResult> {
     let is_active = &is_active;
     let active = move || rows.iter().filter(move |r| is_active(r));
-    let in_folder = |r: &SearchResult| {
-        caller.folder.is_some_and(|folder| {
-            gate::task_in_worktree(r, folder)
-                || claim_of(r)
-                    .and_then(|c| c.worktree)
-                    .is_some_and(|w| crate::paths::same_location(&w, folder))
-        })
-    };
+    let in_folder = |r: &SearchResult| caller.folder.is_some_and(|folder| in_folder(r, folder));
     // A subagent without a claim of its own works for its session: the
     // session's own claim comes before a sibling subagent's.
     let sessions_own = |r: &SearchResult| claim_of(r).is_some_and(|c| c.holder.agent_id.is_none());
