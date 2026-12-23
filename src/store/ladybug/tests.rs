@@ -466,15 +466,13 @@ fn configured_snapshot_retention_count_honors_small_and_zero_values() {
     // config already in it, keeps that from landing in another test's home.
     let _home_lock = crate::test_support::env_test_lock();
     let home = crate::rebac::tests::HomeGuard::empty();
-    home.publish_config(r#"{"db_path":"test.db"}"#);
+    // Seven differs from the built-in default of five, so the fallback
+    // assertions below prove the config was read.
+    home.publish_config(
+        r#"{"db_path":"test.db","storage_hygiene":{"snapshot_retention_count":7}}"#,
+    );
     let previous = std::env::var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT").ok();
-    let default_keep = crate::config::Config::load()
-        .ok()
-        .map(|c| c.storage_hygiene.snapshot_retention_count)
-        .unwrap_or_else(|| {
-            crate::storage::snapshot::StorageHygieneConfig::default().snapshot_retention_count
-        })
-        .max(1);
+    let configured_keep = 7;
 
     std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "2");
     assert_eq!(
@@ -491,19 +489,19 @@ fn configured_snapshot_retention_count_honors_small_and_zero_values() {
     std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "not-a-number");
     assert_eq!(
         LadybugStore::configured_snapshot_retention_count(),
-        default_keep,
+        configured_keep,
         "an unparseable override falls back to the hygiene config"
     );
-
-    match previous {
-        Some(value) => std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", value),
-        None => std::env::remove_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT"),
-    }
+    std::env::remove_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT");
     assert_eq!(
         LadybugStore::configured_snapshot_retention_count(),
-        default_keep,
-        "without an override the hygiene config default applies"
+        configured_keep,
+        "without an override the hygiene config applies"
     );
+
+    if let Some(value) = previous {
+        std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", value);
+    }
 }
 
 #[tokio::test]
