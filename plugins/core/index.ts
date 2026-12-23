@@ -4250,12 +4250,6 @@ function wsEmptyFingerprint(): string {
 function wsNoRulesFingerprint(): string {
   return wsSha('')
 }
-/** The mark of "rules exist but the frame could not carry them" (oversize
- *  fallback). It is deliberately not the empty-set mark, so a suppressed
- *  frame never reads as "there are no rules" (F0469/F0528/F0592). */
-function wsSuppressedFingerprint(): string {
-  return wsSha('working-set:golden-rules-suppressed')
-}
 
 const wsInjectionSecrets = new Map<string, string | null>()
 
@@ -5324,6 +5318,137 @@ export function evaluateWorkingSetStrideFold(
     : 'retain_raw_message'
 }
 
+/** A `neurostrata_get_memory` reply, read back into its id, type and whole
+ *  content. The trailing lines the reply adds after the content (anchors,
+ *  related ids, governs, a governs note) are taken off the end, in the
+ *  reverse of the order the daemon writes them, so the content is never
+ *  cut short. A reply with a banner (a deprecated or bounded row) or an
+ *  attempt line is not an active rule: null. */
+function wsParseMemoryReply(
+  text: string
+): { id: string; type: string; content: string } | null {
+  const head = /^--- Memory ID: (\S+) ---\nType: ([a-z_]+)\nContent: /u.exec(
+    text
+  )
+  if (!head) return null
+  let content = text.slice(head[0].length)
+  for (const trailer of [
+    /\nNOTE: the prose above lists Governs [^\n]*$/u,
+    /\nGoverns: \[[^\n]*\]$/u,
+    /\nContained By: \[[^\n]*\]$/u,
+    /\nRelated Nodes: \[[^\n]*\]$/u,
+    /\nCode Graph Locations: [^\n]*$/u,
+    /\nFile Location: [^\n]*$/u
+  ])
+    content = content.replace(trailer, '')
+  return { id: head[1], type: head[2], content }
+}
+
+/** Left-out rules this process already fetched, by namespace and id: a
+ *  hook process reads the session file several times and asks the daemon
+ *  once per rule. A failed read is not remembered: the next read asks
+ *  again, as a context still owed rules does (rule 23aaab4a). */
+const wsFetchedGoldenRules = new Map<string, WorkingSetNode>()
+
+/** Fetch one Golden Rule the session file named but left out, whole, with
+ *  the read an agent would use (`neurostrata_get_memory`, the project's
+ *  namespace, else global). Null when it cannot be read whole: it then
+ *  stays named, never shown cut. */
+async function wsFetchGoldenRule(
+  namespace: string,
+  id: string,
+  turn: number
+): Promise<WorkingSetNode | null> {
+  const memo = `${namespace}\0${id}`
+  const known = wsFetchedGoldenRules.get(memo)
+  if (known) return { ...known, last_touched_turn: turn }
+  let node: WorkingSetNode | null = null
+  if (mcpClient && wsText(id, 128))
+    for (const where of namespace === 'global'
+      ? ['global']
+      : [namespace, 'global']) {
+      let reply: ReturnType<typeof wsParseMemoryReply> = null
+      try {
+        reply = wsParseMemoryReply(
+          await mcpClient.callTool('neurostrata_get_memory', {
+            id,
+            namespace: where
+          })
+        )
+      } catch {
+        break
+      }
+      if (!reply) continue
+      // The same line the session file writes for a rule it packs.
+      const summary = wsNormalizedText(
+        `[${reply.type}] ${reply.id}: ${reply.content.replace(/\n/gu, ' ')}`
+      ).trim()
+      if (Buffer.byteLength(summary) > WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES) {
+        console.error(
+          `[NeuroStrata] warning: Golden Rule ${wsEscapeFrameToken(id).slice(0, 200)} is over ${WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES} bytes; it is named in the frame and neurostrata_get_memory shows it whole.`
+        )
+        break
+      }
+      const rule: WorkingSetNode = {
+        id: `rule:${wsSha(summary)}`,
+        kind: 'golden_rule',
+        // The left-out id it was fetched for, so the session file's list
+        // finds it again (wsGoldenRootKey).
+        label: id,
+        summary,
+        governing_ids: [],
+        byte_cost: 1,
+        last_touched_turn: turn,
+        expand_tool: 'neurostrata_get_snapshot',
+        memory_type: WS_LEFT_OUT_RULE
+      }
+      rule.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(rule, 'roots'))
+      node = rule
+      break
+    }
+  if (node) wsFetchedGoldenRules.set(memo, node)
+  return node
+}
+
+/** Make the rules the session file left out part of the working set,
+ *  whole, so every frame can deliver them (rule 62b965e6: recall must not
+ *  wait for the agent to fetch). A fetched rule the file no longer names is
+ *  dropped, so a removed or corrected rule never lingers; other stored rules
+ *  are kept but not shown while the file has rules (wsRuleSet). A rule that
+ *  cannot be fetched stays out and is named by every frame. */
+function wsAdoptLeftOutRules(
+  scope: WorkingSetScope,
+  state: WorkingSetState
+): WorkingSetState | Promise<WorkingSetState> {
+  const session = wsSessionRules(wsActiveParent(scope))
+  if (!session.present) return state
+  const named = new Set(session.leftOutIds)
+  const kept = state.roots.filter(
+    (node) =>
+      node.kind !== 'golden_rule' ||
+      node.memory_type !== WS_LEFT_OUT_RULE ||
+      named.has(node.label)
+  )
+  const have = new Set(
+    kept
+      .filter((node) => node.kind === 'golden_rule')
+      .map((node) => wsGoldenRootKey(node) ?? node.id)
+  )
+  const missing = session.leftOutIds.filter((id) => !have.has(id))
+  const pruned =
+    kept.length === state.roots.length ? state : { ...state, roots: kept }
+  // Nothing to fetch: no await, so a caller's interleaving is unchanged.
+  if (missing.length === 0 || !mcpClient) return pruned
+  return Promise.all(
+    missing.map((id) => wsFetchGoldenRule(scope.namespace, id, state.turn_seq))
+  ).then((fetched) => {
+    const found = fetched.filter((node): node is WorkingSetNode => !!node)
+    return found.length === 0
+      ? pruned
+      : { ...pruned, roots: [...pruned.roots, ...found] }
+  })
+}
+
 /** Load and strictly validate the reconstructible local L1 cache. */
 export async function loadWorkingSet(
   scopeInput: WorkingSetScope
@@ -5340,7 +5465,7 @@ export async function loadWorkingSet(
     : Object.hasOwn(loaded.parent, 'working_set')
       ? loaded.parent.working_set
       : undefined
-  if (raw === undefined) return clean
+  if (raw === undefined) return wsAdoptLeftOutRules(active, clean)
   const inspected = wsInspectWorkingSet(raw, active)
   if (inspected.refusal === 'newer') {
     // A newer-epoch working set that this build cannot adopt is refused:
@@ -5358,7 +5483,7 @@ export async function loadWorkingSet(
     // file itself stays byte-identical.
     return inspected.state ?? clean
   }
-  return inspected.state ?? clean
+  return wsAdoptLeftOutRules(active, inspected.state ?? clean)
 }
 
 /** Merge only working_set into a valid parent session file, best effort. */
@@ -6403,11 +6528,17 @@ function wsHandoffLine(
   return `[NeuroStrata Handoff] ${wsTruncateEscapedToken(wsEscapeFrameToken(note), maxBytes)}\n`
 }
 
-/** Render one bounded, marker-safe frame; state nodes are never demoted here. */
+/** Render one bounded, marker-safe frame; state nodes are never demoted here.
+ *
+ *  `rulesSent` is the Golden Rule mark the caller has verified as delivered
+ *  (its MAC checked, see `wsTrustedRulesMark`); it picks the next window of
+ *  rules that do not fit. Leave it out, or pass '' at a session start, and
+ *  the window starts at the list head.
+ */
 export function renderWorkingSetFrame(
   state: WorkingSetState,
   activeSession: Record<string, unknown>,
-  options?: { omitGoldenRules?: boolean }
+  options?: { omitGoldenRules?: boolean; rulesSent?: string }
 ): {
   text: string
   usedBytes: number
@@ -6415,7 +6546,7 @@ export function renderWorkingSetFrame(
   goldenFingerprint: string
   /** Which Golden Rule rendering arm produced the frame: a test-visible
    *  marker so a branch is asserted, never inferred from its output. */
-  goldenBranch: 'none' | 'full' | 'partial' | 'manifest' | 'suppressed'
+  goldenBranch: 'none' | 'full' | 'partial'
 } {
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
   const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
@@ -6428,284 +6559,211 @@ export function renderWorkingSetFrame(
   const young = [...state.young_gen].sort((a, b) =>
     wsNodeCompare(a, b, 'YoungGen', 'YoungGen')
   )
-  const golden = roots.filter((node) => node.kind === 'golden_rule')
-  if (golden.length === 0 && Array.isArray(activeSession.golden_rules)) {
-    for (const value of activeSession.golden_rules) {
-      if (typeof value !== 'string' || value.trim() === '') continue
-      const summary = wsNormalizedText(value).trim()
-      const id = `rule:${wsSha(summary)}`
-      const node: WorkingSetNode = {
-        id,
-        kind: 'golden_rule',
-        label: id,
-        // A rule is sent whole or named, never cut (rule 7760cf16).
-        summary,
-        governing_ids: [],
-        byte_cost: 1,
-        last_touched_turn: state.turn_seq,
-        expand_tool: 'neurostrata_get_snapshot'
-      }
-      node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, 'roots'))
-      golden.push(node)
-    }
-  }
-  const immortal = [
-    ...golden.map((node) => ({
-      node,
-      line: wsGoldenProjection(node, node.summary)
-    })),
-    ...roots
-      .filter((node) => node.kind === 'task_header')
-      .map((node) => ({ node, line: wsRenderNodeLine(node, 'roots') }))
-  ]
+  const taskHeaders = roots
+    .filter((node) => node.kind === 'task_header')
+    .map((node) => wsRenderNodeLine(node, 'roots'))
+  const taskHeaderBytes = taskHeaders.reduce(
+    (sum, line) => sum + Buffer.byteLength(line),
+    0
+  )
   const baseBytes = Buffer.byteLength(
     header + handoff + goldenHeading + workingHeading + close
   )
-  const goldenLines: string[] = []
-  let goldenBranch: 'none' | 'full' | 'partial' | 'manifest' | 'suppressed' =
-    'none'
-  // What the sent-mark fingerprint is taken over: the stable id plus the
-  // full summary of each rule. A frame may leave rules out or rotate the ones
-  // it shows, but an edit anywhere in any rule must still change the mark, or
-  // the change is never resent (#703).
-  const goldenMarkLines: string[] = []
-  const workingLines: string[] = []
-  if (
-    immortal.every(
-      ({ line }) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES
-    ) &&
-    baseBytes +
-      immortal.reduce((sum, entry) => sum + Buffer.byteLength(entry.line), 0) <=
-      WORKING_SET_MAX_FRAME_BYTES
-  ) {
-    const shownGolden = immortal.filter(
-      (entry) => entry.node.kind === 'golden_rule'
-    )
-    goldenLines.push(...shownGolden.map((entry) => entry.line))
-    if (shownGolden.length > 0) goldenBranch = 'full'
-    goldenMarkLines.push(
-      ...shownGolden.map((entry) =>
-        wsGoldenProjection(entry.node, entry.node.summary)
-      )
-    )
-    workingLines.push(
-      ...immortal
-        .filter((entry) => entry.node.kind === 'task_header')
-        .map((entry) => entry.line)
-    )
-    const candidates: Array<{
-      line: string
-      node?: WorkingSetNode
-      collection?: 'roots' | 'young_gen'
-    }> = [
-      ...roots
-        .filter((node) => !IMMORTAL_KINDS.has(node.kind))
-        .map((node) => ({
-          line: wsRenderNodeLine(node, 'roots'),
-          node,
-          collection: 'roots' as const
-        })),
-      ...young.map((node) => ({
-        line: wsRenderNodeLine(node, 'young_gen'),
+  const window = wsDecideRuleWindow({
+    ...wsRuleSet(state, activeSession),
+    sent: options?.rulesSent ?? '',
+    room: WORKING_SET_MAX_FRAME_BYTES - baseBytes - taskHeaderBytes,
+    namespace: asString(activeSession.namespace) ?? state.namespace
+  })
+  const workingLines: string[] = [...taskHeaders]
+  const candidates: Array<{
+    line: string
+    node?: WorkingSetNode
+    collection?: 'roots' | 'young_gen'
+  }> = [
+    ...roots
+      .filter((node) => !IMMORTAL_KINDS.has(node.kind))
+      .map((node) => ({
+        line: wsRenderNodeLine(node, 'roots'),
         node,
-        collection: 'young_gen' as const
+        collection: 'roots' as const
       })),
-      ...[...state.evicted_stubs]
-        .sort(wsStubCompare)
-        .map((stub) => ({ line: `[Stub] ${stub.pointer}\n` })),
-      ...[...state.tool_output_stubs]
-        .sort(wsToolCompare)
-        .map((stub) => ({ line: `[ToolStub] ${stub.pointer}\n` }))
-    ]
-    let used =
-      baseBytes +
-      goldenLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0) +
-      workingLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
-    for (const candidate of candidates) {
-      // baseBytes already carries the frame close: charging it again per
-      // candidate would defer a line that exactly fits the budget.
-      const available = WORKING_SET_MAX_FRAME_BYTES - used
-      if (candidate.node && candidate.collection) {
-        const fitted = wsFitNodeLine(
-          candidate.node,
-          candidate.collection,
-          available
-        )
-        if (fitted) {
-          workingLines.push(fitted.line)
-          used += Buffer.byteLength(fitted.line)
-        }
-      } else if (Buffer.byteLength(candidate.line) <= available) {
-        workingLines.push(candidate.line)
-        used += Buffer.byteLength(candidate.line)
-      }
-    }
-  } else if (golden.length > 0) {
-    const availableBytes = WORKING_SET_MAX_FRAME_BYTES - baseBytes
-    const taskHeaders = immortal.filter(
-      (entry) => entry.node.kind === 'task_header'
-    )
-    const taskHeaderBytes = taskHeaders.reduce(
-      (sum, entry) => sum + Buffer.byteLength(entry.line),
-      0
-    )
-    const wholeGolden = golden.map((node) =>
-      wsGoldenProjection(node, node.summary)
-    )
-    const fitsFrame = (body: string): boolean =>
-      taskHeaderBytes + Buffer.byteLength(body) <= availableBytes
-    // Whole rules in list order, the rest named: a rule is never cut to make
-    // room (rule 7760cf16). The rules left out still arrive on later calls of
-    // the epoch (rules 62b965e6, 8911b8e3): each delivered window is followed
-    // by one that starts a rule later, so after one delivery per rule every
-    // rule has led a window and been sent whole. Then the window rests on
-    // the last one and the mark stops changing. The mark is tagged at every
-    // start, the head included: a full frame of the same rules has the
-    // untagged mark, and sharing it would count the rules this window only
-    // named as sent.
-    const partialMark = (at: number): string =>
-      `[partial] start=${at}\n` + wholeGolden.join('')
-    const start = wsNextRuleWindow(
-      state.golden_injected_fingerprint,
-      golden.length,
-      partialMark
-    )
-    const rotate = <T>(items: T[]): T[] => [
-      ...items.slice(start),
-      ...items.slice(0, start)
-    ]
-    const namespace = asString(activeSession.namespace) ?? state.namespace
-    const rotatedRules = rotate(
-      golden.map((node) => ({ id: node.id, summary: node.summary }))
-    )
-    const rotatedLines = rotate(wholeGolden)
-    let fitted = taskHeaders.every(
-      ({ line }) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES
-    )
-      ? wsFitWholeGoldenRules(rotatedRules, rotatedLines, namespace, fitsFrame)
-      : null
-    // The window's lead fits alone but not beside the line naming the rest:
-    // waiting would defer it on every window, so it goes out whole, then
-    // whatever line naming the rest still fits. The rest lead later windows.
-    if (
-      fitted !== null &&
-      fitted.startsWith(WS_RULES_NOT_SHOWN_TAG) &&
-      fitsFrame(rotatedLines[0])
-    ) {
-      const lead = rotatedLines[0]
-      const rest = golden.length - 1
-      const named = wsRulesNotShownLine(rotatedRules.slice(1), rest, namespace)
-      const capped = `${WS_RULES_NOT_SHOWN_TAG} count=${rest} | ids:... | expand:neurostrata_get_snapshot\n`
-      fitted =
-        rest === 0
-          ? lead
-          : fitsFrame(lead + named)
-            ? lead + named
-            : fitsFrame(lead + capped)
-              ? lead + capped
-              : lead
-    }
-    if (fitted !== null && fitsFrame(fitted)) {
-      goldenBranch = 'partial'
-      goldenLines.push(fitted)
-      // The mark covers every rule, shown or named, so an edit to a rule the
-      // frame left out is still sent; the window start makes each later
-      // window go out too.
-      goldenMarkLines.push(partialMark(start))
-      workingLines.push(...taskHeaders.map((entry) => entry.line))
-    } else {
-      goldenBranch = 'manifest'
-      const idsHash = wsSha(
-        golden
-          .map((node) => node.id)
-          .sort()
-          .join('\n')
+    ...young.map((node) => ({
+      line: wsRenderNodeLine(node, 'young_gen'),
+      node,
+      collection: 'young_gen' as const
+    })),
+    ...[...state.evicted_stubs]
+      .sort(wsStubCompare)
+      .map((stub) => ({ line: `[Stub] ${stub.pointer}\n` })),
+    ...[...state.tool_output_stubs]
+      .sort(wsToolCompare)
+      .map((stub) => ({ line: `[ToolStub] ${stub.pointer}\n` }))
+  ]
+  // A window of rules may take the whole frame, or more (a rule is never
+  // cut to fit): the working lines get only what is left.
+  let used = baseBytes + Buffer.byteLength(window.body) + taskHeaderBytes
+  for (const candidate of candidates) {
+    // baseBytes already carries the frame close: charging it again per
+    // candidate would defer a line that exactly fits the budget.
+    const available = WORKING_SET_MAX_FRAME_BYTES - used
+    if (available <= 0) break
+    if (candidate.node && candidate.collection) {
+      const fitted = wsFitNodeLine(
+        candidate.node,
+        candidate.collection,
+        available
       )
-      const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
-      goldenLines.push(manifest)
-      // Rules the frame could not hold still arrive: each call renders the
-      // window after the last one delivered, read from the delivered rules
-      // mark, so the renderer stays pure.
-      // workingLines is provably empty in this branch: only the two arms
-      // above push to it, and neither ran. Do not charge it here.
-      const availableBytes =
-        WORKING_SET_MAX_FRAME_BYTES - baseBytes - Buffer.byteLength(manifest)
-      // Mark ALL rules (not only the shown window) so an out-of-window edit
-      // changes the fingerprint and the frame is re-sent (F0459), and include
-      // the window start so rotation still advances one window per delivery
-      // (F0461) until every rule has led one, then rests on the last.
-      const manifestMark = (at: number): string =>
-        manifest +
-        `[window] start=${at} count=${golden.length}\n` +
-        wholeGolden.join('')
-      const start = wsNextRuleWindow(
-        state.golden_injected_fingerprint,
-        golden.length,
-        manifestMark
-      )
-      goldenMarkLines.push(manifestMark(start))
-      const rotated = [...golden.slice(start), ...golden.slice(0, start)]
-      let deferredUsed = 0
-      for (const node of rotated) {
-        // Whole rules only: one that does not fit stays named by the manifest
-        // and is never cut (rule 7760cf16).
-        const line = wsGoldenProjection(node, node.summary)
-        if (deferredUsed + Buffer.byteLength(line) > availableBytes) continue
-        goldenLines.push(line)
-        deferredUsed += Buffer.byteLength(line)
+      if (fitted) {
+        workingLines.push(fitted.line)
+        used += Buffer.byteLength(fitted.line)
       }
+    } else if (Buffer.byteLength(candidate.line) <= available) {
+      workingLines.push(candidate.line)
+      used += Buffer.byteLength(candidate.line)
     }
   }
-  const assemble = (golden: string): string =>
-    header + handoff + golden + workingHeading + workingLines.join('') + close
   // A heading over an empty rule section would name rules that are not there
   // (F0599): the heading exists only when a rule line does.
-  const fullGolden =
-    goldenLines.length > 0 ? goldenHeading + goldenLines.join('') : ''
-  let fullText = assemble(fullGolden)
-  let goldenFingerprint =
-    goldenMarkLines.length > 0
-      ? wsSha(goldenMarkLines.join(''))
-      : wsNoRulesFingerprint()
-  let text = options?.omitGoldenRules ? assemble('') : fullText
-  if (Buffer.byteLength(fullText) > WORKING_SET_MAX_FRAME_BYTES) {
-    // Oversize fallback: the frame carries no rules at all. If rules exist
-    // they were suppressed, not absent: say so with a mark of its own.
-    const suppressed = golden.length > 0
-    const fallback = (golden: string): string =>
-      `${WORKING_SET_FRAME_OPEN}\n${handoff}${golden}${workingHeading}${close}`
-    fullText = fallback(suppressed ? goldenHeading : '')
-    goldenFingerprint = suppressed
-      ? wsSuppressedFingerprint()
-      : wsNoRulesFingerprint()
-    goldenBranch = suppressed ? 'suppressed' : 'none'
-    text = options?.omitGoldenRules ? fallback('') : fullText
-  }
+  const golden = window.body === '' ? '' : goldenHeading + window.body
+  let assemble = (rules: string): string =>
+    header + handoff + rules + workingHeading + workingLines.join('') + close
+  // Oversize fallback, for the parts that are not rules only: when the task
+  // headers alone overflow the frame they are dropped for this frame. The
+  // rules are never dropped or cut to make room (rule 7760cf16).
+  if (
+    Buffer.byteLength(header + handoff + workingHeading + close) +
+      taskHeaderBytes >
+    WORKING_SET_MAX_FRAME_BYTES
+  )
+    assemble = (rules: string): string =>
+      `${WORKING_SET_FRAME_OPEN}\n${handoff}${rules}${workingHeading}${close}`
+  const fullText = assemble(golden)
+  const text = options?.omitGoldenRules ? assemble('') : fullText
   return {
     text,
     usedBytes: Buffer.byteLength(text),
     fingerprint: wsSha(fullText),
-    goldenFingerprint,
-    goldenBranch
+    goldenFingerprint: window.fingerprint,
+    goldenBranch: window.branch
   }
 }
 
-function wsGoldenRules(
-  state: WorkingSetState,
-  activeSession: Record<string, unknown>
-): Array<{ id: string; summary: string }> {
-  const fromState = state.roots
-    .filter((node) => node.kind === 'golden_rule')
-    .map((node) => ({ id: node.id, summary: node.summary }))
-  if (fromState.length > 0 || !Array.isArray(activeSession.golden_rules))
-    return fromState
-  const rules: Array<{ id: string; summary: string }> = []
+/** One Golden Rule as a frame sees it. `id` is the frame id; `key` is the
+ *  memory id the rule's text names (the session file writes a rule as
+ *  `[<type>] <memory id>: <text>`), which a Not Shown line lists and which
+ *  the session file's left-out ids name. */
+type WsGoldenRuleRef = { id: string; summary: string; key?: string }
+
+const WS_SESSION_LEFT_OUT_PREFIX = '(Golden Rules not shown: '
+const WS_SESSION_MORE_NOTICE =
+  /^\(\+(\d{1,9}) more Golden Rules: call neurostrata_get_snapshot\)$/u
+const WS_RULE_LINE_KEY = /^\[[a-z_]+\] (\S+?): /u
+
+function wsRuleLineKey(summary: string): string | undefined {
+  return WS_RULE_LINE_KEY.exec(summary)?.[1]
+}
+
+/** What the session file's `golden_rules` list says: the whole rules it
+ *  packed, the ids of the rules it left out, and how many it left out
+ *  without naming. Its two notice lines are notices, never rules. */
+function wsSessionRules(activeSession: Record<string, unknown>): {
+  present: boolean
+  packed: WsGoldenRuleRef[]
+  leftOutIds: string[]
+  unnamed: number
+} {
+  const packed: WsGoldenRuleRef[] = []
+  const leftOutIds: string[] = []
+  let present = false
+  let more = 0
+  let capped = false
+  if (!Array.isArray(activeSession.golden_rules))
+    return { present, packed, leftOutIds, unnamed: 0 }
   for (const value of activeSession.golden_rules) {
     if (typeof value !== 'string' || value.trim() === '') continue
-    const summary = wsNormalizedText(value).trim()
-    rules.push({ id: `rule:${wsSha(summary)}`, summary })
+    present = true
+    const text = wsNormalizedText(value).trim()
+    const notice = WS_SESSION_MORE_NOTICE.exec(text)
+    if (notice) {
+      more += Number(notice[1])
+      continue
+    }
+    if (text.startsWith(WS_SESSION_LEFT_OUT_PREFIX) && text.endsWith(')')) {
+      for (const raw of text
+        .slice(WS_SESSION_LEFT_OUT_PREFIX.length, -1)
+        .split(', ')) {
+        const id = raw.trim()
+        if (id === '...') capped = true
+        else if (id !== '' && !leftOutIds.includes(id)) leftOutIds.push(id)
+      }
+      continue
+    }
+    const key = wsRuleLineKey(text)
+    packed.push({
+      id: `rule:${wsSha(text)}`,
+      summary: text,
+      ...(key ? { key } : {})
+    })
   }
-  return rules
+  return {
+    present,
+    packed,
+    leftOutIds,
+    unnamed: Math.max(more - leftOutIds.length, capped ? 1 : 0)
+  }
+}
+
+/** `memory_type` of a Golden Rule node fetched for an id the session file
+ *  left out; its `label` is that id. */
+const WS_LEFT_OUT_RULE = 'left_out_golden_rule'
+
+/** The memory id a stored Golden Rule node stands for: the left-out id it
+ *  was fetched for, else the id its text names; none for an opaque rule. */
+function wsGoldenRootKey(node: WorkingSetNode): string | undefined {
+  if (node.memory_type === WS_LEFT_OUT_RULE) return node.label
+  return wsRuleLineKey(node.summary)
+}
+
+/** The one list of Golden Rules every frame renders. The session file is
+ *  the source: its whole rules in order, then each rule it left out, whole
+ *  when it was fetched (a `golden_rule` root, see `wsAdoptLeftOutRules`),
+ *  else named in `unresolved`. `unnamed` counts left-out rules the file had
+ *  no room to name. Other stored rules follow, unless the file already has
+ *  the same rule: stored rules never hide what the file adds or corrects,
+ *  and no rule is dropped for being stored. */
+function wsRuleSet(
+  state: WorkingSetState,
+  activeSession: Record<string, unknown>
+): { rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number } {
+  const stored: WsGoldenRuleRef[] = state.roots
+    .filter((node) => node.kind === 'golden_rule')
+    .map((node) => {
+      const key = wsGoldenRootKey(node)
+      return { id: node.id, summary: node.summary, ...(key ? { key } : {}) }
+    })
+  const session = wsSessionRules(activeSession)
+  if (!session.present) return { rules: stored, unresolved: [], unnamed: 0 }
+  const byKey = new Map(
+    stored.flatMap((rule) => (rule.key ? [[rule.key, rule] as const] : []))
+  )
+  const rules = [...session.packed]
+  const seen = new Set(rules.map((rule) => rule.key ?? rule.id))
+  const texts = new Set(rules.map((rule) => rule.summary))
+  const unresolved: string[] = []
+  for (const id of session.leftOutIds) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    const fetched = byKey.get(id)
+    if (fetched) rules.push(fetched)
+    else unresolved.push(id)
+  }
+  for (const rule of stored)
+    if (!seen.has(rule.key ?? rule.id) && !texts.has(rule.summary)) {
+      seen.add(rule.key ?? rule.id)
+      rules.push(rule)
+    }
+  return { rules, unresolved, unnamed: session.unnamed }
 }
 
 /** One id in a Not Shown manifest: comma and pipe are the manifest's own
@@ -6717,28 +6775,17 @@ function wsEscapeManifestId(value: string): string {
   )
 }
 
-/** Names the Golden Rules the OpenCode prefix has no room for.
+const WS_RULES_NOT_SHOWN_TAG = '[NeuroStrata Golden Rules Not Shown]'
+
+/** Names the Golden Rules a frame does not show whole.
  *
- *  The manifest is bounded by GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES, not by
- *  the per-summary cap. Each id says whether `neurostrata_get_memory` can
- *  fetch it (a memory id in the session text) or only
+ *  `count` may exceed the rules given (rules the session file left out
+ *  without an id): the list then ends in `...`. The ids are bounded by
+ *  GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES. Each id says whether
+ *  `neurostrata_get_memory` can fetch it (a memory id) or only
  *  `neurostrata_get_snapshot` can (an opaque rule id, or an id the cap left
  *  out), and the expand field names every tool that the manifest needs.
  */
-type WsGoldenRuleRef = { id: string; summary: string }
-
-/** The not-yet-decided rules in priority order, without copying the tail. */
-function* wsRuleView(
-  left: WsGoldenRuleRef[],
-  rules: WsGoldenRuleRef[],
-  start: number
-): Generator<WsGoldenRuleRef> {
-  for (const rule of left) yield rule
-  for (let i = start; i < rules.length; i++) yield rules[i]
-}
-
-const WS_RULES_NOT_SHOWN_TAG = '[NeuroStrata Golden Rules Not Shown]'
-
 function wsRulesNotShownLine(
   rules: Iterable<WsGoldenRuleRef>,
   count: number,
@@ -6751,8 +6798,7 @@ function wsRulesNotShownLine(
   let i = 0
   for (const rule of rules) {
     if (i >= count || capped) break
-    // The session file writes a rule as `[<type>] <memory id>: <text>`.
-    const memoryId = /^\[[a-z_]+\] ([0-9a-f-]{36}): /.exec(rule.summary)?.[1]
+    const memoryId = rule.key ?? wsRuleLineKey(rule.summary)
     const token = wsEscapeManifestId(memoryId ?? rule.id)
     // Reserve the truncation marker while more rules can still follow, so a
     // capped manifest always says it is capped and still stays inside its cap.
@@ -6769,6 +6815,7 @@ function wsRulesNotShownLine(
     else opaqueIds++
     i++
   }
+  if (i < count) capped = true
   if (capped) ids.push('...')
   const memoryTool = `neurostrata_get_memory (namespace ${wsHeaderValue(namespace, 128)}, else global)`
   const snapshotNeeded = opaqueIds > 0 || capped
@@ -6784,76 +6831,183 @@ function wsRulesNotShownLine(
   return `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${ids.join(',')} | expand:${tool}\n`
 }
 
-/** Where the next window of overflowing Golden Rules starts: one rule after
- *  the window last delivered. `sent` is the rules mark the injection gate
- *  recorded on delivery (`golden_injected_fingerprint`), and `markOf(at)` is
- *  the mark this branch gives the window starting at `at`. Progress counts
- *  delivered windows only, so a call or turn that delivers nothing never
- *  skips one, and no lifetime counter can latch it. A mark that matches no
- *  window (nothing sent yet this epoch, or a rule added, removed or edited
- *  since) starts again at the list head. Once every rule has led a window
- *  the window rests on the last one, so the mark stops changing and the
- *  rules are not sent again until a rule changes or the session restarts
- *  (#934).
- */
-function wsNextRuleWindow(
-  sent: string,
-  count: number,
-  markOf: (at: number) => string
-): number {
-  for (let at = 0; at < count; at++) {
-    if (wsSha(markOf(at)) !== sent) continue
-    return Math.min(at + 1, count - 1)
-  }
-  return 0
-}
-
-/** Whole Golden Rules in list order while they fit, then the line naming the
- *  rest. `lines[i]` is the rendered line of `rules[i]`; `fits` says whether a
- *  rules body fits the caller's budget.
- *
- *  Priority order, not maximum count. A rule is shown only when it fits
- *  together with the reserve for the line naming everything still unshown, so
- *  one that fits alone can still be deferred by that reserve. Once such a rule
- *  is deferred the walk stops: a later smaller rule never jumps the queue.
- *  Only a rule too large to fit alone is skipped and named, because waiting
- *  for it can never pay off. No rule is ever cut (rules 9028ffc9, 7760cf16).
- */
-function wsFitWholeGoldenRules(
-  rules: WsGoldenRuleRef[],
-  lines: string[],
-  namespace: string,
-  fits: (body: string) => boolean
-): string {
-  let shown = ''
-  const left: WsGoldenRuleRef[] = []
-  let i = 0
-  for (; i < rules.length; i++) {
-    const restCount = left.length + rules.length - i - 1
-    const named =
-      restCount > 0
-        ? wsRulesNotShownLine(
-            wsRuleView(left, rules, i + 1),
-            restCount,
-            namespace
-          )
-        : ''
-    if (fits(shown + lines[i] + named)) {
-      shown += lines[i]
-      continue
-    }
-    if (fits(lines[i])) break
-    left.push(rules[i])
-  }
-  for (; i < rules.length; i++) left.push(rules[i])
-  // The reserve can leave nothing over: never print a `count=0` manifest.
-  return (
-    shown +
-    (left.length > 0 ? wsRulesNotShownLine(left, left.length, namespace) : '')
+/** The longest Not Shown line `count` rules can produce: the room a window
+ *  keeps so the line naming its rest always fits beside its rules. */
+function wsRulesNotShownReserve(count: number, namespace: string): number {
+  const tool = `neurostrata_get_memory (namespace ${wsHeaderValue(namespace, 128)}, else global) for ${count}; neurostrata_get_snapshot for the rest`
+  return Buffer.byteLength(
+    `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${'x'.repeat(GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES)} | expand:${tool}\n`
   )
 }
 
-/** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
+/** One window of Golden Rules: the text a frame carries for them and the
+ *  mark the injection gate records once it is delivered. */
+export interface WsRuleWindow {
+  body: string
+  fingerprint: string
+  branch: 'none' | 'full' | 'partial'
+  /** Index of the window's first rule. */
+  start: number
+  /** How many rules it shows whole, from `start` on, wrapping. */
+  shown: number
+}
+
+/** Decide which Golden Rules a frame shows, the one place that does.
+ *
+ *  Invariants (each has a table-driven test in test.mjs):
+ *  - Whole: a rule is shown whole or not at all, never cut.
+ *  - Named: every rule a window does not show is named in its Not Shown
+ *    line (by id while ids fit, else counted with `...`).
+ *  - Progress: every window leads with a whole rule, even one that does not
+ *    fit `room` beside the Not Shown line (the window then outgrows `room`:
+ *    a budget is for code and doc rows, never for rules); the next window
+ *    starts after the last rule the delivered one showed. So within
+ *    ceil(rules / rules per window) deliveries every rule has been sent
+ *    whole; then the window rests on the last one and its mark stops
+ *    changing.
+ *  - Change: the mark covers every rule's full text and every rule that has
+ *    no text, so an added, removed, edited or newly fetched rule restarts
+ *    the windows at the list head and is sent again.
+ *  - Cursor: `sent` is the delivered mark the caller verified ('' when it
+ *    has none, or at a session start); a mark that names no window of these
+ *    rules starts at the list head.
+ *  - Distinct: two windows of the same rules lead with different rules, so
+ *    their texts differ and a fingerprint-only gate still sends each one.
+ */
+export function wsDecideRuleWindow(input: {
+  rules: WsGoldenRuleRef[]
+  unresolved: string[]
+  unnamed: number
+  sent: string
+  room: number
+  namespace: string
+}): WsRuleWindow {
+  const { rules, unnamed, namespace } = input
+  const missing: WsGoldenRuleRef[] = input.unresolved.map((id) => ({
+    id,
+    summary: '',
+    key: id
+  }))
+  const n = rules.length
+  if (n === 0 && missing.length === 0 && unnamed === 0)
+    return {
+      body: '',
+      fingerprint: wsNoRulesFingerprint(),
+      branch: 'none',
+      start: 0,
+      shown: 0
+    }
+  const lines = rules.map((rule) =>
+    wsGoldenProjection({ id: rule.id } as WorkingSetNode, rule.summary)
+  )
+  const notice = (rest: WsGoldenRuleRef[]): string =>
+    rest.length + unnamed > 0
+      ? wsRulesNotShownLine(rest, rest.length + unnamed, namespace)
+      : ''
+  // With every rule known whole this is the hash of the rule lines alone,
+  // the same mark the OpenCode prefix records for the same rules.
+  const digest = wsSha(
+    lines.join('') +
+      (missing.length + unnamed > 0
+        ? `[unresolved] ${input.unresolved.map(wsEscapeManifestId).join(',')} unnamed=${unnamed}\n`
+        : '')
+  )
+  const full = lines.join('') + notice(missing)
+  if (n === 0 || Buffer.byteLength(full) <= input.room)
+    return {
+      body: full,
+      fingerprint: digest,
+      branch: 'full',
+      start: 0,
+      shown: n
+    }
+  const lineBytes = lines.map((line) => Buffer.byteLength(line))
+  const reserve = wsRulesNotShownReserve(
+    n + missing.length + unnamed,
+    namespace
+  )
+  // How many rules the window at `at` shows: its lead always, then each
+  // next rule in list order while it fits beside the reserve. The walk stops
+  // at the first rule that does not fit, so a later smaller rule never jumps
+  // the queue (rule 9028ffc9).
+  const shownAt = (at: number): number => {
+    let used = lineBytes[at]
+    let k = 1
+    for (; k < n; k++) {
+      const i = (at + k) % n
+      const restLeft = n - k - 1 + missing.length + unnamed
+      if (used + lineBytes[i] + (restLeft > 0 ? reserve : 0) > input.room) break
+      used += lineBytes[i]
+    }
+    return k
+  }
+  // The mark names the window and where the next one starts, so a
+  // delivered window is found again even when the room has changed since.
+  const markOf = (at: number, next: number): string =>
+    wsSha(`[window] start=${at} next=${next}\n${digest}`)
+  let start = 0
+  if (HEX64.test(input.sent))
+    search: for (let at = 0; at < n; at++)
+      for (let next = at + 1; next <= n; next++)
+        if (markOf(at, next) === input.sent) {
+          start = next >= n ? at : next
+          break search
+        }
+  const shown = shownAt(start)
+  const order = Array.from({ length: n }, (_, k) => (start + k) % n)
+  const rest = order.slice(shown).map((i) => rules[i])
+  return {
+    body:
+      order
+        .slice(0, shown)
+        .map((i) => lines[i])
+        .join('') + notice([...rest, ...missing]),
+    fingerprint: markOf(start, Math.min(start + shown, n)),
+    branch: 'partial',
+    start,
+    shown
+  }
+}
+
+/** Test seam: the window of rules a frame with `room` bytes for them gets. */
+export function renderRuleWindowForTesting(
+  state: WorkingSetState,
+  activeSession: Record<string, unknown>,
+  room: number,
+  sent = ''
+): WsRuleWindow {
+  return wsDecideRuleWindow({
+    ...wsRuleSet(state, activeSession),
+    sent,
+    room,
+    namespace: asString(activeSession.namespace) ?? state.namespace
+  })
+}
+
+/** The delivered Golden Rule mark, when its MAC proves this project and
+ *  session wrote it; '' otherwise. Only a trusted mark may move the window
+ *  of rules, or a planted mark could skip windows never delivered. */
+function wsTrustedRulesMark(
+  scope: WorkingSetScope,
+  state: WorkingSetState
+): string {
+  return wsGoldenMarkHasProvenance(
+    scope,
+    state.golden_injected_fingerprint,
+    state.golden_injected_mac
+  )
+    ? state.golden_injected_fingerprint
+    : ''
+}
+
+/** Tier 0: immortal Golden Rules only; zero volatile counters or task fields.
+ *
+ *  Every rule is shown whole, in list order, with no byte cap: the prefix is
+ *  byte-identical across calls for the provider's prompt cache, and OpenCode
+ *  rebuilds its lists for each model call, so only a rule in this prefix is
+ *  in every call (rule a75016d8). Rules the session file left out and that
+ *  could not be fetched are named.
+ */
 export function renderWorkingSetTier0Prefix(
   state: WorkingSetState,
   activeSession?: ActiveSessionState | null
@@ -6868,32 +7022,21 @@ export function renderWorkingSetTier0Prefix(
   const parent = wsRecord(activeSession) ?? {}
   const open = `${WORKING_SET_TIER0_OPEN}\n`
   const close = `${WORKING_SET_TIER0_CLOSE}\n`
-  const rules = wsGoldenRules(state, parent)
-  const lines = rules.map((rule) =>
-    wsGoldenProjection({ id: rule.id } as WorkingSetNode, rule.summary)
-  )
-  const goldenFingerprint = wsSha(lines.join(''))
-  const fits = (body: string): boolean =>
-    Buffer.byteLength(open + body + close) <= WORKING_SET_TIER0_MAX_BYTES
-  let body = lines.join('')
-  const rulesLeftOut = !fits(body)
-  if (rulesLeftOut) {
-    // Whole rules, in list order, so the text is the same on every call and
-    // stays in the provider's prompt cache. The rest are named.
-    body = wsFitWholeGoldenRules(
-      rules,
-      lines,
-      asString(parent.namespace) ?? state.namespace,
-      fits
-    )
-  }
-  const text = open + body + close
+  const ruleSet = wsRuleSet(state, parent)
+  const window = wsDecideRuleWindow({
+    ...ruleSet,
+    sent: '',
+    room: Number.POSITIVE_INFINITY,
+    namespace: asString(parent.namespace) ?? state.namespace
+  })
+  const text = open + window.body + close
   return {
     text,
     usedBytes: Buffer.byteLength(text),
     fingerprint: wsSha(text),
-    goldenFingerprint,
-    rulesLeftOut
+    goldenFingerprint:
+      window.branch === 'none' ? wsSha('') : window.fingerprint,
+    rulesLeftOut: ruleSet.unresolved.length + ruleSet.unnamed > 0
   }
 }
 
@@ -6909,7 +7052,13 @@ export function renderWorkingSetDeltaFrame(
   // The handoff goes here, not in tier 0: it has its own size limit, so it
   // takes room from the roots and stubs below, never from the Golden Rules.
   const handoff = wsHandoffLine(parent)
-  const tier0Bytes = renderWorkingSetTier0Prefix(state, activeSession).usedBytes
+  // Tier 0 has no cap for rules (they are never cut or left out): only its
+  // documented 3,072-byte share is charged here, so a long rule list never
+  // starves the task header and handoff of their 1,024 bytes.
+  const tier0Bytes = Math.min(
+    renderWorkingSetTier0Prefix(state, activeSession).usedBytes,
+    WORKING_SET_TIER0_MAX_BYTES
+  )
   const maxAllowed = Math.max(0, WORKING_SET_MAX_FRAME_BYTES - tier0Bytes)
   const budget = Math.min(
     wsU32(options?.maxBytes) ? (options!.maxBytes as number) : maxAllowed,
@@ -6917,17 +7066,20 @@ export function renderWorkingSetDeltaFrame(
   )
   const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
   const workingHeading = '[NeuroStrata Working Set]\n'
-  const goldenLines = options?.omitImmortalRules
-    ? []
-    : wsGoldenRules(state, parent).map((rule) =>
-        // Whole: a rule that does not fit sends the frame to the oversize
-        // fallback below, never a cut rule (rule 7760cf16).
-        wsGoldenProjection({ id: rule.id } as WorkingSetNode, rule.summary)
-      )
+  // Every rule whole, the ones without text named: a budget bounds the lines
+  // that are not rules, never the rules (rule 7760cf16).
+  const goldenBody = options?.omitImmortalRules
+    ? ''
+    : wsDecideRuleWindow({
+        ...wsRuleSet(state, parent),
+        sent: '',
+        room: Number.POSITIVE_INFINITY,
+        namespace: asString(parent.namespace) ?? state.namespace
+      }).body
+  const goldenText = goldenBody === '' ? '' : goldenHeading + goldenBody
+  const goldenBytes = Buffer.byteLength(goldenText)
   const baseBytes =
-    Buffer.byteLength(header + handoff + workingHeading + close) +
-    (options?.omitImmortalRules ? 0 : Buffer.byteLength(goldenHeading)) +
-    goldenLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
+    Buffer.byteLength(header + handoff + workingHeading + close) + goldenBytes
   const candidates: string[] = [
     ...state.roots
       .filter((node) => !IMMORTAL_KINDS.has(node.kind))
@@ -6951,22 +7103,22 @@ export function renderWorkingSetDeltaFrame(
   let used = baseBytes
   const workingLines: string[] = []
   for (const line of candidates) {
-    if (used + Buffer.byteLength(line) > budget) continue
+    if (used + Buffer.byteLength(line) > budget + goldenBytes) continue
     workingLines.push(line)
     used += Buffer.byteLength(line)
   }
   let text =
     header +
     handoff +
-    (options?.omitImmortalRules ? '' : goldenHeading) +
-    goldenLines.join('') +
+    goldenText +
     workingHeading +
     workingLines.join('') +
     close
-  if (Buffer.byteLength(text) > budget) {
-    // Oversize fallback: the rules and working lines are what get dropped.
-    // The task header and the handoff keep their documented share: keep as
-    // much of the handoff as the budget leaves instead of dropping it whole.
+  if (Buffer.byteLength(text) - goldenBytes > budget) {
+    // Oversize fallback: the working lines are what get dropped, never a
+    // rule. The task header and the handoff keep their documented share:
+    // keep as much of the handoff as the budget leaves instead of dropping
+    // it whole.
     const fixed = header + workingHeading + close
     const handoffPrefix = '[NeuroStrata Handoff] '
     // The handoff is one bounded line: even when an explicit maxBytes leaves
@@ -6977,8 +7129,12 @@ export function renderWorkingSetDeltaFrame(
       budget - Buffer.byteLength(fixed) - Buffer.byteLength(handoffPrefix) - 1
     )
     const keptHandoff = room > 0 ? wsHandoffLine(parent, room) : ''
-    text = header + keptHandoff + workingHeading + close
-    if (Buffer.byteLength(text) > budget) text = wsTruncateUtf8(fixed, budget)
+    text = header + keptHandoff + goldenText + workingHeading + close
+    if (Buffer.byteLength(text) - goldenBytes > budget)
+      text =
+        goldenText === ''
+          ? wsTruncateUtf8(fixed, budget)
+          : header + goldenText + workingHeading + close
   }
   return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
 }
@@ -6989,9 +7145,19 @@ export function renderWorkingSetCompactionSummary(
   activeSession?: ActiveSessionState | null
 ): string {
   const parent = wsRecord(activeSession) ?? {}
-  const rules = wsGoldenRules(state, parent)
+  const { rules, unresolved, unnamed } = wsRuleSet(state, parent)
   // Rules stay whole (rule 7760cf16); only the rest of the summary is bounded.
+  // A rule known only by id is named, so the summary never passes for the
+  // whole list when it is not.
   const ruleLines = rules.map((rule) => `[Rules] ${rule.id} ${rule.summary}`)
+  if (unresolved.length + unnamed > 0)
+    ruleLines.push(
+      `[Rules] ${wsRulesNotShownLine(
+        unresolved.map((id) => ({ id, summary: '', key: id })),
+        unresolved.length + unnamed,
+        asString(parent.namespace) ?? state.namespace
+      ).trimEnd()}`
+    )
   const lines = [
     `[Task] ${asString(parent.task_id ?? parent.active_task_id) ?? '-'} ${asString(parent.status) ?? '-'}`,
     `[Roots] ${state.roots
@@ -7573,7 +7739,9 @@ function wsFinalize(
   wsSeedActive(state, parent)
   wsSyncBridges(state, parent)
   const swept = sweepWorkingSet(state)
-  const rendered = renderWorkingSetFrame(swept, parent)
+  const rendered = renderWorkingSetFrame(swept, parent, {
+    rulesSent: wsTrustedRulesMark(scope, swept)
+  })
   swept.used_frame_bytes = rendered.usedBytes
   swept.frame_fingerprint = rendered.fingerprint
   return { state: swept, frame: rendered.text, ...rendered }
@@ -7605,7 +7773,9 @@ export async function runWorkingSetTurnBoundary(
     ? undefined
     : eventId
   if (!wsRememberEvent(state, boundaryEventId)) {
-    const rendered = renderWorkingSetFrame(state, parent)
+    const rendered = renderWorkingSetFrame(state, parent, {
+      rulesSent: wsTrustedRulesMark(scope, state)
+    })
     return {
       frame: rendered.text,
       fingerprint: rendered.fingerprint,
@@ -7620,7 +7790,9 @@ export async function runWorkingSetTurnBoundary(
     if (boundaryEventId) {
       await persistWorkingSet(scope, state)
     }
-    const rendered = renderWorkingSetFrame(state, parent)
+    const rendered = renderWorkingSetFrame(state, parent, {
+      rulesSent: wsTrustedRulesMark(scope, state)
+    })
     return {
       frame: rendered.text,
       fingerprint: rendered.fingerprint,
@@ -7646,7 +7818,8 @@ export async function runWorkingSetTurnBoundary(
       before.last_injected_fingerprint !== wsEmptyFingerprint() &&
       renderWorkingSetFrame(
         { ...final.state, turn_seq: before.turn_seq },
-        parent
+        parent,
+        { rulesSent: wsTrustedRulesMark(scope, final.state) }
       ).fingerprint === before.last_injected_fingerprint
     ) {
       final.state.last_injected_fingerprint = final.fingerprint
@@ -8133,10 +8306,16 @@ async function workingSetInjectionInner(
   if (subagent && !sessionStart && !cycle.changed) return ''
   const state = await loadWorkingSet(active)
   const parent = wsActiveParent(active)
-  const full = renderWorkingSetFrame(state, parent)
+  // A session start (startup, resume, /clear, compaction) restarts the rule
+  // windows at the list head: the frames that carried the earlier windows
+  // may be gone from the context, so every rule is sent whole again.
+  const rulesSent = sessionStart ? '' : wsTrustedRulesMark(active, state)
+  const full = renderWorkingSetFrame(state, parent, { rulesSent })
   // Send the cycle's own frame only when its fingerprint is the hash of that
   // very text: a caller-supplied HEX64 that does not name the frame is
-  // rejected and the fresh render is used instead (F0526/F0590).
+  // rejected and the fresh render is used instead (F0526/F0590). At a
+  // session start the cycle's frame is used only when it carries the rule
+  // window at the list head; a later window is rendered afresh.
   const useCycle =
     typeof cycle.frame === 'string' &&
     cycle.frame !== '' &&
@@ -8144,7 +8323,8 @@ async function workingSetInjectionInner(
     HEX64.test(cycle.fingerprint) &&
     cycle.fingerprint === wsSha(cycle.frame) &&
     typeof cycle.goldenFingerprint === 'string' &&
-    HEX64.test(cycle.goldenFingerprint)
+    HEX64.test(cycle.goldenFingerprint) &&
+    (!sessionStart || cycle.goldenFingerprint === full.goldenFingerprint)
   const fullText = useCycle ? cycle.frame! : full.text
   const fullFingerprint = useCycle ? cycle.fingerprint! : full.fingerprint
   const golden = useCycle ? cycle.goldenFingerprint! : full.goldenFingerprint
@@ -8176,7 +8356,8 @@ async function workingSetInjectionInner(
   if (subagent) return fullText
   if (!sessionStart && rulesAlreadySent) {
     const omitted = renderWorkingSetFrame(state, parent, {
-      omitGoldenRules: true
+      omitGoldenRules: true,
+      rulesSent
     })
     // The lean text is what is delivered, so record a mark for that exact
     // text: the rules mark describes only the rules it omits (F0524/F0591).
@@ -10713,6 +10894,7 @@ export function resetState(): void {
 }
 
 export function resetClientForTesting(): void {
+  wsFetchedGoldenRules.clear()
   mcpClient = undefined
   startHandoffsToShow.clear()
   openCodeSessionsHere.clear()
@@ -11049,6 +11231,7 @@ export function resetSessionEpoch(sessionId: string | null | undefined): void {
 
 export function resetAllSessionEpochs(): void {
   sessionEpochs.clear()
+  wsFetchedGoldenRules.clear()
   workingSetInjectionFingerprints.clear()
 }
 
@@ -11140,11 +11323,25 @@ export async function sessionContextHandler(
         // cycle fingerprint.
         deliveredFrameFingerprint = renderWorkingSetFrame(
           state,
-          deliveredParent
+          deliveredParent,
+          { rulesSent: wsTrustedRulesMark(scope, state) }
         ).fingerprint
       }
     } else {
-      if (!cycle.changed) return
+      // A window of rules the frame could not hold is owed until its mark is
+      // recorded, even when the frame text did not change: the gate follows
+      // the rules mark, not only the frame fingerprint.
+      if (
+        !cycle.changed &&
+        !(
+          typeof cycle.goldenFingerprint === 'string' &&
+          HEX64.test(cycle.goldenFingerprint) &&
+          cycle.goldenFingerprint !== wsNoRulesFingerprint() &&
+          cycle.goldenFingerprint !==
+            wsTrustedRulesMark(scope, await loadWorkingSet(scope))
+        )
+      )
+        return
       if (
         !Array.isArray(event.context) &&
         typeof event.content !== 'string' &&

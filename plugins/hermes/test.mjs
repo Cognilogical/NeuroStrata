@@ -1224,6 +1224,65 @@ test('working-set onTurnEnd rotates overflowing Golden Rules until each was show
   }
 })
 
+test('working-set onTurnEnd delivers a session file as the daemon writes it: whole rules, named rest, no notice as a rule', async () => {
+  const root = markerTempDir('ns-hermes-ws-session-file-')
+  try {
+    writeGcMarker(root, 'gc-hermes')
+    const id = (i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`
+    // The packed rules, then the two notice lines the daemon adds when it
+    // leaves rules out (no daemon here, so the left-out ones stay named).
+    const rules = Array.from(
+      { length: 4 },
+      (_, i) =>
+        `[rule] ${id(i)}: rule ${i} ` + `${i}`.repeat(900) + ` end ${i}.`
+    )
+    writeFileSync(
+      gcJoin(root, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({
+        namespace: 'gc-hermes',
+        session_id: 'ses-hermes-gc',
+        task_id: 'task-hermes-gc',
+        status: 'in_progress',
+        golden_rules: [
+          ...rules,
+          `(Golden Rules not shown: ${id(8)}, ${id(9)})`,
+          '(+2 more Golden Rules: call neurostrata_get_snapshot)'
+        ]
+      })
+    )
+    const { mod, hooks } = await registerHermesGc(root)
+    const frames = []
+    for (let i = 0; i < rules.length + 1; i++) {
+      const turn = {
+        role: 'assistant',
+        content: 'host text',
+        turnId: `turn-file-${i}`,
+        sessionId: 'ses-hermes-gc'
+      }
+      await hooks.onTurnEnd(turn)
+      frames.push(turn.content)
+    }
+    const esc = (text) => text.replace(/\[/gu, '%5B').replace(/\]/gu, '%5D')
+    for (const rule of rules)
+      assert.ok(
+        frames.some((frame) => frame.includes(`| ${esc(rule)}\n`)),
+        `a rule was never shown whole: ${rule.slice(0, 50)}`
+      )
+    for (const frame of frames) {
+      if (!frame.includes('[NeuroStrata Golden Rules')) continue
+      assert.ok(!frame.includes('| (Golden Rules not shown'), frame)
+      assert.ok(!frame.includes('| (+2 more'), frame)
+      assert.ok(
+        frame.includes(`${id(8)},${id(9)}`),
+        'the left-out rules are named'
+      )
+    }
+    mod.resetState()
+  } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
+
 test('working-set GC onTurnEnd upserts mutable content', async () => {
   const root = markerTempDir('ns-hermes-ws-turn-')
   try {

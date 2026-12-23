@@ -220,6 +220,9 @@ import {
   STARTUP_CAPABILITY_TIMEOUT_MS,
   WORKING_SET_SUMMARY_MAX_BYTES,
   WORKING_SET_TIER0_MAX_BYTES,
+  WORKING_SET_TIER0_OPEN,
+  WORKING_SET_TIER0_CLOSE,
+  renderRuleWindowForTesting,
   GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES,
   WORKING_SET_FRAME_OPEN,
   WORKING_SET_FRAME_CLOSE,
@@ -12512,29 +12515,26 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       rendered.text
     )
 
-    // Only when the task headers leave no room even to name the rules does
-    // the frame fall back to the manifest.
-    const manifestRules = Array.from({ length: 5 }, (_, i) =>
+    // When the task headers leave no room, the window still leads with a
+    // whole rule and names the rest: there is no hash-only manifest.
+    const tightRules = Array.from({ length: 5 }, (_, i) =>
       wsNode(`rule:${'x'.repeat(900)}-${i}`, 'golden_rule', {
         summary: 'minimum'
       })
     )
-    const manifestFrame = renderWorkingSetFrame(
-      wsState(scope, { roots: [...manifestRules, ...wsBigTaskHeaders()] }),
+    const tight = renderWorkingSetFrame(
+      wsState(scope, { roots: [...tightRules, ...wsBigTaskHeaders()] }),
       {}
     )
-    assert.equal(manifestFrame.goldenBranch, 'manifest')
-    const idsHash = wsHash(
-      manifestRules
-        .map((node) => node.id)
-        .sort()
-        .join('\n')
-    )
-    assert.ok(Buffer.byteLength(manifestFrame.text) <= 4096)
+    assert.equal(tight.goldenBranch, 'partial')
+    assert.ok(!tight.text.includes('Manifest'), tight.text)
     assert.ok(
-      manifestFrame.text.includes(
-        `[NeuroStrata Golden Rule Manifest] count=5 | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
-      )
+      tight.text.includes(`  - rule:${'x'.repeat(900)}-0 | minimum\n`),
+      tight.text
+    )
+    assert.ok(
+      tight.text.includes('[NeuroStrata Golden Rules Not Shown] count=4 |'),
+      tight.text
     )
   })
 
@@ -12561,8 +12561,8 @@ describe('working-set GC cycles, sweep, and rendering', () => {
 
   it('delivers Golden Rules the frame could not hold on later calls', () => {
     const scope = wsScope(REPO_ROOT)
-    // Task headers leave no room to name the rules: the renderer has to fall
-    // back to the manifest and defer the rest, each shown whole.
+    // Task headers leave no room: each window leads with one whole rule and
+    // names the rest; the task headers give way for that frame.
     const rules = Array.from({ length: 5 }, (_, i) =>
       wsNode(`rule:deferred-${i}-${'x'.repeat(900)}`, 'golden_rule', {
         summary: 's'.repeat(512)
@@ -12570,32 +12570,21 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     )
     // Each call follows the window last delivered: the rules mark it left.
     const frames = []
-    let sent = '0'.repeat(64)
+    let sent = ''
+    const state = wsState(scope, { roots: [...rules, ...wsBigTaskHeaders()] })
     for (let call = 0; call < rules.length; call++) {
-      const frame = renderWorkingSetFrame(
-        wsState(scope, {
-          roots: [...rules, ...wsBigTaskHeaders()],
-          golden_injected_fingerprint: sent
-        }),
-        {}
-      )
+      const frame = renderWorkingSetFrame(state, {}, { rulesSent: sent })
       frames.push(frame)
       sent = frame.goldenFingerprint
     }
     // Once every rule has led a window, the window rests on the last one:
     // the rules mark stops changing, so the hooks stop resending (#934).
     assert.equal(
-      renderWorkingSetFrame(
-        wsState(scope, {
-          roots: [...rules, ...wsBigTaskHeaders()],
-          golden_injected_fingerprint: sent
-        }),
-        {}
-      ).goldenFingerprint,
+      renderWorkingSetFrame(state, {}, { rulesSent: sent }).goldenFingerprint,
       frames[rules.length - 1].goldenFingerprint
     )
     for (const frame of frames) {
-      assert.ok(frame.text.includes('[NeuroStrata Golden Rule Manifest]'))
+      assert.ok(frame.text.includes('[NeuroStrata Golden Rules Not Shown]'))
       assert.ok(Buffer.byteLength(frame.text) <= 4096)
     }
     for (let i = 0; i < rules.length; i++)
@@ -12640,13 +12629,20 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       wsNode(`rule:${i}`, 'golden_rule', { summary: `${i}`.repeat(3820) })
     )
     const frames = []
-    let sent = '0'.repeat(64)
+    let sent = ''
     for (let call = 0; call < rules.length + 1; call++) {
       const frame = renderWorkingSetFrame(
-        wsState(scope, { roots: rules, golden_injected_fingerprint: sent }),
-        {}
+        wsState(scope, { roots: rules }),
+        {},
+        { rulesSent: sent }
       )
-      assert.ok(Buffer.byteLength(frame.text) <= 4096)
+      // One whole rule per window, the other named: the window outgrows the
+      // frame budget rather than send no rule (a budget never cuts a rule).
+      assert.equal(frame.text.split('\n  - rule:').length, 2, frame.text)
+      assert.ok(
+        frame.text.includes('[NeuroStrata Golden Rules Not Shown] count=1 |'),
+        frame.text
+      )
       frames.push(frame)
       sent = frame.goldenFingerprint
     }
@@ -12659,7 +12655,7 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       )
   })
 
-  it('F0459: manifest-branch fingerprint changes when an out-of-window rule is edited', () => {
+  it('F0459: the rules mark changes when an out-of-window rule is edited', () => {
     const scope = wsScope(REPO_ROOT)
     const rules = Array.from({ length: 5 }, (_, i) =>
       wsNode(`rule:deferred-${i}-${'x'.repeat(900)}`, 'golden_rule', {
@@ -12670,7 +12666,7 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       wsState(scope, { roots: [...rules, ...wsBigTaskHeaders()], turn_seq: 0 }),
       {}
     )
-    assert.ok(base.text.includes('[NeuroStrata Golden Rule Manifest]'))
+    assert.ok(base.text.includes('[NeuroStrata Golden Rules Not Shown]'))
     const shownIds = rules
       .filter((r) => base.text.includes(r.id))
       .map((r) => r.id)
@@ -12729,7 +12725,7 @@ describe('working-set GC cycles, sweep, and rendering', () => {
           summary: 's'.repeat(512)
         })
       )
-      wsParent(root, wsState(scope, { roots: rules }))
+      wsParent(root, wsState(scope, { roots: rules }), { golden_rules: [] })
       // Each frame goes through the injection gate, as a hook sends it: the
       // window moves on only once the previous one was delivered.
       const cycle = async (eventId) => {
@@ -12752,25 +12748,25 @@ describe('working-set GC cycles, sweep, and rendering', () => {
         assert.ok(!frame.includes('[NeuroStrata Golden Rule Manifest]'))
         assert.ok(frame.includes('[NeuroStrata Golden Rules Not Shown]'))
       }
-      const firstShown = (frame) =>
-        frame.split('\n').find((line) => line.startsWith('  - rule:'))
-      // Each later call leads with the next rule, whole.
+      const shownIn = (frame) =>
+        frame.split('\n').filter((line) => line.startsWith('  - rule:'))
+      const firstShown = (frame) => shownIn(frame)[0]
+      // Each later call leads with the rule after the last one shown, whole.
       const whole = /^  - rule:deferred-\d-x{900} \| s{512}$/
       assert.match(firstShown(first.frame), whole)
       assert.match(firstShown(second.frame), whole)
       assert.notEqual(firstShown(first.frame), firstShown(second.frame))
       assert.notEqual(second.goldenFingerprint, first.goldenFingerprint)
-      // After one call per rule, every rule has been sent and the window
-      // rests on the last one, so the rules block stops changing.
-      const seen = new Set(
-        [first.frame, second.frame].map((f) => firstShown(f))
-      )
+      // Within one call per rule every rule has been sent whole, and the
+      // window rests on the last one, so the rules block stops changing.
+      const seen = new Set([first.frame, second.frame].flatMap(shownIn))
       let last = second
-      for (let i = 3; i <= 6; i++) {
+      for (let i = 3; i <= 5 && seen.size < 5; i++) {
         last = await cycle(`rotate-${i}`)
-        seen.add(firstShown(last.frame))
+        shownIn(last.frame).forEach((line) => seen.add(line))
       }
       assert.equal(seen.size, 5)
+      for (const line of seen) assert.match(line, whole)
       const rest = await cycle('rotate-7')
       assert.equal(rest.goldenFingerprint, last.goldenFingerprint)
       assert.equal(
@@ -12822,7 +12818,8 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       // turn and tool counters are already past the rule count.
       wsParent(
         root,
-        wsState(scope, { roots: rules, turn_seq: 10, rule_window_seq: 40 })
+        wsState(scope, { roots: rules, turn_seq: 10, rule_window_seq: 40 }),
+        { golden_rules: [] }
       )
       const lead = (frame) =>
         frame
@@ -12847,10 +12844,11 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       const leads = [await call('late-1')]
       // A subagent call sees the frame but records no delivery for the main
       // agent, and a Stop boundary delivers nothing: neither moves the window.
-      assert.equal(await call('late-sub', { subagent: true }), '1')
+      // Two of these rules fit one window, so the next one leads with rule 2.
+      assert.equal(await call('late-sub', { subagent: true }), '2')
       await runWorkingSetTurnBoundary(scope, 'late-stop', 'turn-11', true)
-      for (let i = 2; i <= 5; i++) leads.push(await call(`late-${i}`))
-      assert.deepEqual(leads, ['0', '1', '2', '3', '4'])
+      for (let i = 2; i <= 3; i++) leads.push(await call(`late-${i}`))
+      assert.deepEqual(leads, ['0', '2', '4'])
       // A changed rule set starts the rotation over, so the edited rules
       // arrive in list order again.
       const held = await loadWorkingSet(scope)
@@ -12859,9 +12857,9 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       held.roots = held.roots.map((node) =>
         node.id === rules[3].id ? rule(3, 'C' + 's'.repeat(511)) : node
       )
-      wsParent(root, held)
+      wsParent(root, held, { golden_rules: [] })
       assert.equal(await call('late-edit-1'), '0')
-      assert.equal(await call('late-edit-2'), '1')
+      assert.equal(await call('late-edit-2'), '2')
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -14056,10 +14054,13 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     const root = canonicalTempDir('ns-core-ws-v2-manifest-golden-')
     try {
       const scope = wsScope(root)
-      const bigRules = Array.from(
-        { length: 40 },
-        (_, i) => `RULE-${i}: ${'x'.repeat(200)}`
-      )
+      // Rules the session file left out and that could not be fetched (no
+      // daemon here) are only named, so the full set was not delivered.
+      const bigRules = [
+        ...Array.from({ length: 4 }, (_, i) => `RULE-${i}: ${'x'.repeat(200)}`),
+        `(Golden Rules not shown: ${randomUUID()}, ${randomUUID()})`,
+        '(+2 more Golden Rules: call neurostrata_get_snapshot)'
+      ]
       const parentPath = wsParent(root, wsState(scope), {
         golden_rules: bigRules
       })
@@ -16209,6 +16210,27 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     rmSync(scope.projectRoot, { recursive: true, force: true })
   })
 
+  // The rule window a 3,072-byte block gets: the manifest and fit rules,
+  // tested at the budget these cases were written for (Tier 0 itself now
+  // carries every rule whole).
+  const tier0Window = (state, parent, sent = '') => {
+    const shell = Buffer.byteLength(
+      `${WORKING_SET_TIER0_OPEN}\n${WORKING_SET_TIER0_CLOSE}\n`
+    )
+    const window = renderRuleWindowForTesting(
+      state,
+      parent ?? {},
+      WORKING_SET_TIER0_MAX_BYTES - shell,
+      sent
+    )
+    return {
+      ...window,
+      text: window.body,
+      usedBytes: shell + Buffer.byteLength(window.body),
+      rulesLeftOut: window.body.includes('Not Shown')
+    }
+  }
+
   it('honors a tiny maxBytes without exceeding the combined frame budget', async () => {
     const core = await import('./dist/index.js')
     const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-ws5-budget-')))
@@ -16239,7 +16261,8 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
       Buffer.from(multibyte.text, 'utf8').toString('utf8'),
       multibyte.text
     )
-    assert.ok(multibyte.usedBytes <= core.WORKING_SET_TIER0_MAX_BYTES)
+    // A rule past the 3,072-byte share is still whole: no budget cuts a rule.
+    assert.ok(multibyte.text.includes('🧠🧠🧠🧠'.repeat(300)))
     rmSync(scope.projectRoot, { recursive: true, force: true })
   })
 
@@ -16274,7 +16297,7 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     const golden_rules = ids.map(
       (id, i) => `[rule] ${id}: `.padEnd(280, 'w') + `end-${i}`
     )
-    const tier0 = renderWorkingSetTier0Prefix(state, { golden_rules })
+    const tier0 = tier0Window(state, { golden_rules })
     const shown = ids.filter((_, i) => tier0.text.includes(`end-${i}\n`))
     assert.ok(shown.length >= 5, `only ${shown.length} shown`)
     assert.deepEqual(shown, ids.slice(0, shown.length))
@@ -16291,8 +16314,7 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
       shown.length
     )
     assert.ok(tier0.usedBytes <= 3072)
-    // With the rules block near its cap, the task and a long handoff still fit.
-    assert.ok(tier0.usedBytes > 2600, `${tier0.usedBytes}`)
+    assert.ok(tier0.usedBytes > 2000, `${tier0.usedBytes}`)
     const parent = {
       golden_rules,
       task_id: 'neurostrata-test',
@@ -16306,27 +16328,30 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     assert.ok(delta.text.includes('h'.repeat(WORKING_SET_SUMMARY_MAX_BYTES)))
     assert.ok(tier0.usedBytes + delta.usedBytes <= 4096)
     const later = { ...state, turn_seq: state.turn_seq + 5, rule_window_seq: 9 }
-    assert.equal(
-      renderWorkingSetTier0Prefix(later, { golden_rules }).text,
-      tier0.text
-    )
+    assert.equal(tier0Window(later, { golden_rules }).text, tier0.text)
   })
 
-  it('shows a Golden Rule over 512 bytes whole, and names one that cannot fit without dropping the others', () => {
+  it('sends a Golden Rule larger than the budget whole in its own window, then the rest', () => {
     const state = wsState(wsScope(REPO_ROOT))
     const [long, huge, short] = [randomUUID(), randomUUID(), randomUUID()]
-    const { text, usedBytes } = renderWorkingSetTier0Prefix(state, {
+    const parent = {
       golden_rules: [
         `[rule] ${huge}: `.padEnd(5000, 'w') + 'end-huge',
         `[rule] ${long}: `.padEnd(800, 'w') + 'end-long',
         `[rule] ${short}: end-short`
       ]
-    })
-    assert.ok(text.includes('end-long\n'), text)
-    assert.ok(text.includes('end-short\n'))
-    assert.ok(!text.includes('end-huge'))
-    assert.ok(text.includes(`Not Shown] count=1 | ids:${huge} |`), text)
-    assert.ok(usedBytes <= 3072)
+    }
+    const first = tier0Window(state, parent)
+    assert.ok(first.text.includes('end-huge\n'), 'the big rule leads, whole')
+    assert.ok(!first.text.includes('end-long'))
+    assert.ok(
+      first.text.includes(`Not Shown] count=2 | ids:${long},${short} |`)
+    )
+    const next = tier0Window(state, parent, first.fingerprint)
+    assert.ok(next.text.includes('end-long\n'), next.text)
+    assert.ok(next.text.includes('end-short\n'))
+    assert.ok(next.text.includes(`Not Shown] count=1 | ids:${huge} |`))
+    assert.ok(next.usedBytes <= 3072)
   })
 
   it('counts every left-out rule when their names do not all fit', async () => {
@@ -16340,9 +16365,9 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
       })
     )
     const state = wsState(scope, { roots })
-    const tier0 = core.renderWorkingSetTier0Prefix(state, null)
+    const tier0 = tier0Window(state, null)
     assert.equal(
-      core.renderWorkingSetTier0Prefix(state, null).text,
+      tier0Window(state, null).text,
       tier0.text,
       'the same state renders the same rules'
     )
@@ -16386,11 +16411,10 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
       tier0.usedBytes <= core.WORKING_SET_TIER0_MAX_BYTES,
       `tier0 is ${tier0.usedBytes} bytes`
     )
-    assert.equal(tier0.usedBytes, Buffer.byteLength(tier0.text))
     rmSync(scope.projectRoot, { recursive: true, force: true })
   })
 
-  it('defers a rule that fits alone when the reserve for the rest does not', () => {
+  it('sends a lead that fits alone but not beside the reserve, whole', () => {
     const scope = wsScope(REPO_ROOT)
     const fitsAlone = wsNode('rule:fits-alone', 'golden_rule', {
       summary: 'a'.repeat(2900)
@@ -16398,20 +16422,27 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     const reserved = wsNode('rule:reserved', 'golden_rule', {
       summary: 'b'.repeat(1000)
     })
-    const alone = renderWorkingSetTier0Prefix(
-      wsState(scope, { roots: [fitsAlone] }),
-      { namespace: scope.namespace }
-    )
+    const alone = tier0Window(wsState(scope, { roots: [fitsAlone] }), {
+      namespace: scope.namespace
+    })
     assert.ok(
       alone.text.includes('a'.repeat(2900)),
       'the fixture must fit alone'
     )
-    const both = renderWorkingSetTier0Prefix(
+    // A window always leads with a whole rule (Codex P2 on #162: a reserve
+    // that defers every lead would starve delivery): the lead goes out
+    // whole, the rest is named, and the next window carries it.
+    const both = tier0Window(wsState(scope, { roots: [fitsAlone, reserved] }), {
+      namespace: scope.namespace
+    })
+    assert.ok(both.text.includes('a'.repeat(2900)), both.text)
+    assert.ok(both.text.includes('Not Shown] count=1'), both.text)
+    const next = tier0Window(
       wsState(scope, { roots: [fitsAlone, reserved] }),
-      { namespace: scope.namespace }
+      { namespace: scope.namespace },
+      both.fingerprint
     )
-    assert.ok(!both.text.includes('a'.repeat(2900)), both.text)
-    assert.ok(both.text.includes('Not Shown] count=2'), both.text)
+    assert.ok(next.text.includes('b'.repeat(1000)), next.text)
   })
 
   it('caps a mixed fetchable/opaque manifest under a long namespace', () => {
@@ -16428,9 +16459,7 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
         summary: `${'y'.repeat(180)}-${i}`
       })
     })
-    const tier0 = renderWorkingSetTier0Prefix(wsState(scope, { roots }), {
-      namespace
-    })
+    const tier0 = tier0Window(wsState(scope, { roots }), { namespace })
     assert.ok(tier0.usedBytes <= WORKING_SET_TIER0_MAX_BYTES)
     const line = tier0.text
       .split('\n')
@@ -16459,7 +16488,7 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
         summary: 's'.repeat(512)
       })
     )
-    const tier0 = renderWorkingSetTier0Prefix(wsState(scope, { roots }), {
+    const tier0 = tier0Window(wsState(scope, { roots }), {
       namespace: scope.namespace
     })
     const line = tier0.text
@@ -16489,12 +16518,12 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     const scope = wsScope(REPO_ROOT)
     const crafted = 'rule:a,b|c%d'
     const roots = [
-      wsNode(crafted, 'golden_rule', { summary: 'o'.repeat(5000) }),
       wsNode(`rule:${randomUUID()}`, 'golden_rule', {
         summary: `[rule] ${randomUUID()}: ${'x'.repeat(180)}`
-      })
+      }),
+      wsNode(crafted, 'golden_rule', { summary: 'o'.repeat(5000) })
     ]
-    const tier0 = renderWorkingSetTier0Prefix(wsState(scope, { roots }), {
+    const tier0 = tier0Window(wsState(scope, { roots }), {
       namespace: scope.namespace
     })
     const line = tier0.text
@@ -16514,12 +16543,13 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     const scope = wsScope(REPO_ROOT)
     const memoryId = randomUUID()
     const roots = [
+      wsNode('rule:lead', 'golden_rule', { summary: 'the window lead' }),
       wsNode('rule:opaque', 'golden_rule', { summary: 'o'.repeat(5000) }),
       wsNode(`rule:${memoryId}`, 'golden_rule', {
         summary: `[rule] ${memoryId}: ${'x'.repeat(5000)}`
       })
     ]
-    const tier0 = renderWorkingSetTier0Prefix(wsState(scope, { roots }), {
+    const tier0 = tier0Window(wsState(scope, { roots }), {
       namespace: scope.namespace
     })
     const line = tier0.text
@@ -16555,7 +16585,9 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
       handoff_note: 'h'.repeat(2000)
     }
     const tier0 = renderWorkingSetTier0Prefix(state, parent)
-    assert.equal(tier0.rulesLeftOut, true)
+    // Every rule is whole in the prefix; the delta is charged only the
+    // prefix's 3,072-byte share.
+    assert.equal(tier0.rulesLeftOut, false)
     assert.ok(tier0.usedBytes > WORKING_SET_TIER0_MAX_BYTES - 512)
     const production = renderWorkingSetDeltaFrame(state, parent, {
       omitImmortalRules: true
@@ -16612,7 +16644,10 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
       handoff_note: 'h'.repeat(2000)
     }
     const delta = renderWorkingSetDeltaFrame(state, parent, { maxBytes: 1100 })
-    assert.ok(delta.usedBytes <= 1100)
+    // The budget bounds the lines that are not rules; the rule stays whole.
+    const rules = `[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n  - rule:big | ${'g'.repeat(512)}\n`
+    assert.ok(delta.text.includes(rules), delta.text)
+    assert.ok(delta.usedBytes - Buffer.byteLength(rules) <= 1100)
     const line = delta.text
       .split('\n')
       .find((entry) => entry.startsWith('[NeuroStrata Handoff] '))
@@ -16703,7 +16738,7 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
         wsNode(`rule:copy-${i}`, 'golden_rule', { summary: 's'.repeat(2000) })
       )
     )
-    const tier0 = renderWorkingSetTier0Prefix(wsState(scope, { roots }), {})
+    const tier0 = tier0Window(wsState(scope, { roots }), {})
     assert.match(tier0.text, /Not Shown/)
     assert.equal(
       slices,
@@ -16715,25 +16750,30 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
   it('defers a rule that fits alone when the reserve for the rest does not', () => {
     const scope = wsScope(REPO_ROOT)
     // The first rule fits by itself, but not together with the line naming
-    // every rule behind it. Priority order defers it instead of skipping to a
-    // later, smaller rule.
+    // every rule behind it. It is never skipped for a later, smaller rule.
     const first = wsNode(`rule:first-${'f'.repeat(1014)}`, 'golden_rule', {
       summary: '['.repeat(512)
     })
     const rest = Array.from({ length: 80 }, (_, i) =>
       wsNode(`rule:tail-${i}`, 'golden_rule', { summary: 't'.repeat(10) })
     )
-    const tier0 = renderWorkingSetTier0Prefix(
-      wsState(scope, { roots: [first, ...rest] }),
-      {}
-    )
+    const tier0 = tier0Window(wsState(scope, { roots: [first, ...rest] }), {})
     assert.equal(tier0.rulesLeftOut, true)
-    assert.ok(!tier0.text.includes('  - '), tier0.text)
+    // The lead goes out whole, so the window makes progress; the 80 rules
+    // behind it are named, in order, and lead the next window.
+    assert.equal(
+      tier0.text.split('\n').filter((l) => l.startsWith('  - ')).length,
+      1
+    )
+    assert.ok(
+      tier0.text.includes(`  - rule:first-${'f'.repeat(1014)} |`),
+      tier0.text
+    )
     const line = tier0.text
       .split('\n')
       .find((entry) => entry.startsWith('[NeuroStrata Golden Rules Not Shown]'))
     assert.ok(line, tier0.text)
-    assert.ok(line.includes('count=81'), line)
+    assert.ok(line.includes('count=80 | ids:rule:tail-0,rule:tail-1,'), line)
   })
 
   it('charges the frame close once, so a line that exactly fits is kept', () => {
@@ -17483,7 +17523,30 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     try {
       const mod = await import('./dist/index.js')
       const cycleFrame = '[NeuroStrata Working Set] CYCLE-FRAME\n'
+      // The cycle carries the rule window at the list head: it is used.
+      const head = mod.renderWorkingSetFrame(
+        await mod.loadWorkingSet(scope),
+        JSON.parse(readFileSync(path, 'utf8'))
+      ).goldenFingerprint
       const text = await mod.workingSetInjection(
+        scope,
+        {
+          changed: false,
+          frame: cycleFrame,
+          fingerprint: wsHash(cycleFrame),
+          goldenFingerprint: head
+        },
+        { sessionStart: true }
+      )
+      assert.match(text, /CYCLE-FRAME/)
+      // Session start persists both marks: the rules mark of the cycle and
+      // the frame mark as `last_injected_fingerprint`.
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.golden_injected_fingerprint, head)
+      assert.equal(saved.last_injected_fingerprint, wsHash(cycleFrame))
+      // A cycle frame that carries a later window is not used at a session
+      // start: the frame is rendered afresh from the list head.
+      const later = await mod.workingSetInjection(
         scope,
         {
           changed: false,
@@ -17493,12 +17556,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         },
         { sessionStart: true }
       )
-      assert.match(text, /CYCLE-FRAME/)
-      // Session start persists both marks: the rules mark of the cycle and
-      // the frame mark as `last_injected_fingerprint`.
-      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
-      assert.equal(saved.golden_injected_fingerprint, 'e'.repeat(64))
-      assert.equal(saved.last_injected_fingerprint, wsHash(cycleFrame))
+      assert.match(later, /always claim first/)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -17568,14 +17626,14 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         })
       )
       // Each call follows the window last delivered: the rules mark it left.
-      let sent = '0'.repeat(64)
+      let sent = ''
       for (let i = 0; i < 3; i++) {
         const frame = core.renderWorkingSetFrame(
-          wsState(scope, { roots, golden_injected_fingerprint: sent }),
-          parent
+          wsState(scope, { roots }),
+          parent,
+          { rulesSent: sent }
         )
         sent = frame.goldenFingerprint
-        assert.ok(Buffer.byteLength(frame.text) <= 4096, frame.text)
         assert.equal(frame.goldenBranch, 'partial')
         // Each call leads with the next rule, whole; the rest are named.
         assert.ok(
@@ -17632,7 +17690,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: an oversize fallback frame reports no rules sent (renderer)', async () => {
+  it('golden: an oversize fallback frame still carries the rules whole (renderer)', async () => {
     const core = await import('./dist/index.js')
     const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-gr-over-')))
     try {
@@ -17647,9 +17705,14 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       const lean = core.renderWorkingSetFrame(state, parent, {
         omitGoldenRules: true
       })
-      assert.ok(!full.text.includes('claim first'))
-      // Suppressed is not absent: the oversize fallback carries a mark of its
-      // own, never the empty-rule-set mark (F0469/F0528/F0592).
+      // The fallback drops what is not a rule, never a rule (rule 7760cf16),
+      // so the frame that went out is the one its rules mark names.
+      assert.ok(full.text.includes('  - rule:abc | claim first\n'), full.text)
+      assert.ok(!lean.text.includes('claim first'))
+      assert.ok(
+        !full.text.includes('e'.repeat(100)),
+        'the oversize header goes'
+      )
       assert.notEqual(full.goldenFingerprint, wsHash(''))
       assert.equal(full.goldenFingerprint, lean.goldenFingerprint)
       const noRules = core.renderWorkingSetFrame(wsState(scope), parent)
@@ -20162,5 +20225,438 @@ describe('bounded give-back bookkeeping (F0377/F0382)', () => {
     assert.equal(d.consume('ns', Q, 's1', 0), true)
     assert.equal(d.size(), 0)
     d.reset()
+  })
+})
+
+// ──────────────────────────────────────────────────────────────────────
+// Golden Rule delivery invariants (one decision: wsDecideRuleWindow)
+// ──────────────────────────────────────────────────────────────────────
+
+describe('Golden Rule delivery invariants', () => {
+  const TAG = '[NeuroStrata Golden Rules Not Shown]'
+  const sha = (text) => createHash('sha256').update(text).digest('hex')
+  // The frame escapes these so a rule cannot forge a frame line.
+  const esc = (text) =>
+    text.replace(
+      /[%[\]\r\n]/gu,
+      (c) => `%${Buffer.from(c).toString('hex').toUpperCase()}`
+    )
+  // A session-file rule line, as the daemon writes it.
+  const ruleLine = (id, text) => `[rule] ${id}: ${text}`
+  const uuid = (i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`
+  const sessionRules = (sizes, extra = {}) => {
+    const lines = sizes.map((size, i) =>
+      ruleLine(uuid(i), `rule ${i} `.padEnd(size, 'w') + ` end-${i}.`)
+    )
+    return {
+      lines,
+      parent: { namespace: 'NeuroStrata', golden_rules: lines, ...extra }
+    }
+  }
+  const ruleLines = (text) =>
+    text.split('\n').filter((line) => line.startsWith('  - '))
+  const notShown = (text) =>
+    text.split('\n').find((line) => line.startsWith(TAG)) ?? null
+  // Every delivery records the mark of the window it carried; the next call
+  // renders from that mark. Stops when the mark no longer changes (rest).
+  const deliver = (core, state, parent, maxCalls = 400) => {
+    const frames = []
+    let sent = ''
+    for (let call = 0; call < maxCalls; call++) {
+      const frame = core.renderWorkingSetFrame(state, parent, {
+        rulesSent: sent
+      })
+      if (frame.goldenFingerprint === sent) break
+      frames.push(frame)
+      sent = frame.goldenFingerprint
+    }
+    return frames
+  }
+  const big = () =>
+    Array.from({ length: 3 }, (_, i) =>
+      wsNode(`task:hdr-${i}-${'h'.repeat(900)}`, 'task_header', {
+        summary: 'h'.repeat(512)
+      })
+    )
+  const ROWS = [
+    { name: 'every rule fits', sizes: [200, 200, 200] },
+    { name: 'eight rules overflow', sizes: Array(8).fill(700) },
+    {
+      name: 'two rules fit alone, not beside the Not Shown line',
+      sizes: [3820, 3820]
+    },
+    { name: 'a rule larger than the frame', sizes: [5000, 300, 300] },
+    {
+      name: 'a large rule ahead of two that fit together',
+      sizes: [5000, 2200, 2200]
+    },
+    { name: 'one hundred twenty small rules', sizes: Array(120).fill(160) },
+    {
+      name: 'task headers leave no room',
+      sizes: Array(5).fill(512),
+      roots: big
+    }
+  ]
+
+  for (const row of ROWS) {
+    it(`whole, named, progress, rest, distinct: ${row.name}`, async () => {
+      const core = await import('./dist/index.js')
+      const scope = wsScope(REPO_ROOT)
+      const { lines, parent } = sessionRules(row.sizes)
+      const state = wsState(scope, { roots: row.roots ? row.roots() : [] })
+      const projection = new Map(
+        lines.map((line, i) => [`  - rule:${sha(line)} | ${esc(line)}`, i])
+      )
+      const frames = deliver(core, state, parent)
+      const seen = new Set()
+      frames.forEach((frame, call) => {
+        const shown = ruleLines(frame.text)
+          .filter((line) => !line.startsWith('  - task:'))
+          .map((line) => {
+            // Whole: every rule line is the full projection of one rule.
+            assert.ok(
+              projection.has(line),
+              `cut or unknown: ${line.slice(0, 80)}`
+            )
+            return projection.get(line)
+          })
+        // Progress: every window leads with a whole rule.
+        assert.ok(shown.length > 0, `window ${call} shows no rule`)
+        shown.forEach((i) => seen.add(i))
+        // Named: every rule this window does not show is in its Not Shown
+        // line, by id while ids fit, and counted.
+        const left = lines.map((_, i) => i).filter((i) => !shown.includes(i))
+        const named = notShown(frame.text)
+        if (left.length === 0) assert.equal(named, null, frame.text)
+        else {
+          assert.ok(named, `window ${call} leaves rules unnamed`)
+          assert.ok(named.includes(`count=${left.length} |`), named)
+          const ids = named.slice(
+            named.indexOf('ids:') + 4,
+            named.indexOf(' | expand:')
+          )
+          const listed = ids.split(',').filter((id) => id !== '...')
+          for (const id of listed) assert.ok(left.map(uuid).includes(id), id)
+          assert.ok(listed.length === left.length || ids.endsWith('...'), named)
+        }
+        // Distinct: consecutive windows differ, so a gate keyed on the frame
+        // text alone still sends each one.
+        if (call > 0) assert.notEqual(frame.text, frames[call - 1].text)
+      })
+      // Progress: every rule has been sent whole, within one delivery per rule.
+      assert.equal(seen.size, lines.length, `${seen.size}/${lines.length}`)
+      assert.ok(frames.length <= lines.length, `${frames.length} deliveries`)
+      // Rest: once every rule went out, the mark stops changing.
+      const last = frames.at(-1).goldenFingerprint
+      assert.equal(
+        core.renderWorkingSetFrame(state, parent, { rulesSent: last })
+          .goldenFingerprint,
+        last
+      )
+    })
+  }
+
+  it('change: an edit to any rule, shown or not, restarts the windows at the list head', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(REPO_ROOT)
+    const { lines, parent } = sessionRules(Array(8).fill(700))
+    const state = wsState(scope)
+    const frames = deliver(core, state, parent)
+    assert.ok(frames.length > 2)
+    for (const at of [0, lines.length - 1]) {
+      const edited = {
+        ...parent,
+        golden_rules: lines.map((l, i) => (i === at ? `${l} Edited.` : l))
+      }
+      for (const frame of frames) {
+        const next = core.renderWorkingSetFrame(state, edited, {
+          rulesSent: frame.goldenFingerprint
+        })
+        assert.notEqual(next.goldenFingerprint, frame.goldenFingerprint)
+        assert.ok(
+          next.text.includes(esc(edited.golden_rules[0])),
+          'restarts at the head'
+        )
+      }
+    }
+  })
+
+  it('cursor: without a trusted mark the window starts at the list head', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(REPO_ROOT)
+    const { lines, parent } = sessionRules(Array(8).fill(700))
+    const second = deliver(core, wsState(scope), parent)[1]
+    // A mark planted in state is not a delivered mark the caller verified.
+    const planted = wsState(scope, {
+      golden_injected_fingerprint: second.goldenFingerprint
+    })
+    const frame = core.renderWorkingSetFrame(planted, parent)
+    assert.ok(frame.text.includes(esc(lines[0])), frame.text.slice(0, 300))
+  })
+
+  it('cursor: a planted mark without a valid MAC never moves the window at the gate', async () => {
+    const root = canonicalTempDir('ns-gr-inv-cursor-')
+    try {
+      const core = await import('./dist/index.js')
+      const scope = wsScope(root)
+      const { lines, parent } = sessionRules(Array(8).fill(700))
+      const windows = deliver(core, wsState(scope), parent)
+      // The planted mark names the second-to-last window; only its MAC is bad.
+      wsParent(
+        root,
+        wsState(scope, {
+          golden_injected_fingerprint: windows.at(-2).goldenFingerprint,
+          golden_injected_mac: 'f'.repeat(64)
+        }),
+        { golden_rules: parent.golden_rules }
+      )
+      const text = await core.workingSetInjection(scope, { changed: true })
+      assert.ok(
+        text.includes(esc(lines[0])),
+        'the head window, not the last one'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('session start: after a compaction or resume every rule arrives whole again', async () => {
+    const root = canonicalTempDir('ns-gr-inv-start-')
+    try {
+      const core = await import('./dist/index.js')
+      const scope = wsScope(root)
+      const { lines, parent } = sessionRules(Array(8).fill(700))
+      wsParent(root, wsState(scope), { golden_rules: parent.golden_rules })
+      const run = async (sessionStart) => {
+        const seen = new Set()
+        for (let call = 0; call < 20; call++) {
+          const text = await core.workingSetInjection(
+            scope,
+            { changed: false },
+            call === 0 && sessionStart ? { sessionStart: true } : undefined
+          )
+          lines.forEach((line, i) => {
+            if (text.includes(`| ${esc(line)}\n`)) seen.add(i)
+          })
+        }
+        return seen
+      }
+      assert.equal((await run(true)).size, lines.length)
+      // Rested: an ordinary call has nothing new to send.
+      assert.equal((await run(false)).size, 0)
+      // Compaction: the session-start hook restarts at the list head.
+      assert.equal((await run(true)).size, lines.length)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("notices: the session file's not-shown lines are never rendered as rules", async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(REPO_ROOT)
+    const { lines } = sessionRules([300, 300])
+    const parent = {
+      namespace: 'NeuroStrata',
+      golden_rules: [
+        ...lines,
+        `(Golden Rules not shown: ${uuid(7)}, ${uuid(8)}, ...)`,
+        '(+3 more Golden Rules: call neurostrata_get_snapshot)'
+      ]
+    }
+    for (const text of [
+      core.renderWorkingSetFrame(wsState(scope), parent).text,
+      core.renderWorkingSetTier0Prefix(wsState(scope), parent).text,
+      core.renderWorkingSetCompactionSummary(wsState(scope), parent)
+    ]) {
+      assert.ok(!/\| \(Golden Rules not shown|\| \(\+3 more/u.test(text), text)
+      assert.ok(!/\[Rules\] rule:\S+ \(/u.test(text), text)
+      // The left-out rules are named, with the one the file could not name.
+      assert.ok(text.includes(`count=3 | ids:${uuid(7)},${uuid(8)},...`), text)
+    }
+  })
+
+  it('left out: rules the session file only names are fetched whole and delivered on later calls', async () => {
+    const root = canonicalTempDir('ns-gr-inv-fetch-')
+    const bodies = new Map([
+      [
+        uuid(5),
+        'Fetched rule five, whole. Its last sentence carries the point.'
+      ],
+      [uuid(6), 'Fetched rule six, whole.\nIt spans two lines.']
+    ])
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', (chunk) => (body += chunk))
+      req.on('end', () => {
+        const payload = JSON.parse(body)
+        const args = payload.params?.arguments ?? {}
+        let text = 'unused'
+        if (payload.params?.name === 'neurostrata_get_memory') {
+          calls.push(args)
+          text =
+            args.namespace === 'global' && bodies.has(args.id)
+              ? `--- Memory ID: ${args.id} ---\nType: rule\nContent: ${bodies.get(args.id)}\nRelated Nodes: ["x"]`
+              : `No memory with id '${args.id}' in namespace '${args.namespace}'.`
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            result: { content: [{ type: 'text', text }] }
+          })
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    try {
+      const core = await import('./dist/index.js')
+      core.resetClientForTesting()
+      await core.initialize({
+        config: {
+          namespace: 'NeuroStrata',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: null,
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const scope = wsScope(root)
+      const { lines } = sessionRules(Array(4).fill(800))
+      const golden_rules = [
+        ...lines,
+        `(Golden Rules not shown: ${uuid(5)}, ${uuid(6)}, ${uuid(9)})`,
+        '(+3 more Golden Rules: call neurostrata_get_snapshot)'
+      ]
+      wsParent(root, wsState(scope), { golden_rules })
+      const state = await core.loadWorkingSet(scope)
+      const parent = { namespace: 'NeuroStrata', golden_rules }
+      const want = [
+        `[rule] ${uuid(5)}: ${bodies.get(uuid(5))}`,
+        `[rule] ${uuid(6)}: ${bodies.get(uuid(6)).replace('\n', ' ')}`
+      ]
+      // OpenCode: the cached prefix carries them whole on every call.
+      const tier0 = core.renderWorkingSetTier0Prefix(state, parent)
+      for (const rule of want)
+        assert.ok(tier0.text.includes(`| ${esc(rule)}\n`), tier0.text)
+      // The one that could not be read is named, never dropped.
+      assert.ok(tier0.text.includes(`count=1 | ids:${uuid(9)} |`), tier0.text)
+      // Hook adapters: the windows deliver them whole too.
+      const frames = deliver(core, state, parent)
+      for (const rule of want)
+        assert.ok(
+          frames.some((f) => f.text.includes(`| ${esc(rule)}\n`)),
+          rule
+        )
+      // Asked once per rule and namespace, project first, then global.
+      assert.deepEqual(
+        calls.map((c) => `${c.namespace}:${c.id}`).sort(),
+        [
+          `NeuroStrata:${uuid(5)}`,
+          `NeuroStrata:${uuid(6)}`,
+          `NeuroStrata:${uuid(9)}`,
+          `global:${uuid(5)}`,
+          `global:${uuid(6)}`,
+          `global:${uuid(9)}`
+        ].sort()
+      )
+      // Persisted with the next write, so a new hook process need not ask.
+      await core.persistWorkingSet(scope, state)
+      calls.length = 0
+      core.resetAllSessionEpochs()
+      const again = await core.loadWorkingSet(scope)
+      assert.equal(
+        again.roots.filter((n) => n.kind === 'golden_rule').length,
+        2
+      )
+      assert.deepEqual(
+        calls.map((c) => c.id),
+        [uuid(9), uuid(9)]
+      )
+      // A corrected rule: the file names a new id, the old fetched rule goes.
+      const corrected = golden_rules.map((l) => l.replace(uuid(5), uuid(15)))
+      wsParent(root, again, { golden_rules: corrected })
+      const after = await core.loadWorkingSet(scope)
+      assert.ok(
+        !after.roots.some((n) => n.summary.includes(bodies.get(uuid(5)))),
+        'the stale fetched rule is dropped'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('OpenCode: the prefix carries every rule whole and stays byte-identical', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(REPO_ROOT)
+    const { lines, parent } = sessionRules(Array(12).fill(700))
+    const first = core.renderWorkingSetTier0Prefix(wsState(scope), parent)
+    for (const line of lines) assert.ok(first.text.includes(`| ${esc(line)}\n`))
+    assert.ok(!first.text.includes(TAG))
+    assert.equal(first.rulesLeftOut, false)
+    const later = core.renderWorkingSetTier0Prefix(
+      wsState(scope, { turn_seq: 9 }),
+      { ...parent, task_id: 'other', handoff_note: 'changed' }
+    )
+    assert.equal(later.text, first.text)
+    // The delta still keeps the task header and handoff share.
+    const delta = core.renderWorkingSetDeltaFrame(
+      wsState(scope),
+      { ...parent, task_id: 'task-x', handoff_note: 'h'.repeat(600) },
+      { omitImmortalRules: true }
+    )
+    assert.ok(delta.text.includes('Active Task: task-x'), delta.text)
+    assert.ok(delta.text.includes('h'.repeat(WORKING_SET_SUMMARY_MAX_BYTES)))
+  })
+
+  it('OpenCode handler: every model call carries every rule whole in the cached prefix', async () => {
+    const root = canonicalTempDir('ns-gr-inv-opencode-')
+    try {
+      const core = await import('./dist/index.js')
+      const scope = wsScope(root)
+      const { lines } = sessionRules(Array(12).fill(700))
+      wsParent(root, wsState(scope), { golden_rules: lines })
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const call = async () => {
+        const ev = {
+          sessionID: scope.sessionId,
+          system: [{ type: 'text', text: 'host system' }],
+          messages: [
+            { role: 'user', content: [{ type: 'text', text: 'hello' }] }
+          ]
+        }
+        await core.sessionContextHandler(ev, config)
+        return ev.system.map((part) => part.text).join('\n')
+      }
+      const first = await call()
+      for (const line of lines) assert.ok(first.includes(`| ${esc(line)}\n`))
+      assert.ok(!first.includes(TAG), first)
+      assert.equal(await call(), first)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('delta: a rules-bearing delta that overflows keeps every rule whole', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(REPO_ROOT)
+    const { lines, parent } = sessionRules(Array(5).fill(1000))
+    for (const maxBytes of [undefined, 600]) {
+      const delta = core.renderWorkingSetDeltaFrame(wsState(scope), parent, {
+        ...(maxBytes ? { maxBytes } : {})
+      })
+      for (const line of lines)
+        assert.ok(delta.text.includes(`| ${esc(line)}\n`))
+    }
   })
 })

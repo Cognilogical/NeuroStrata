@@ -788,9 +788,16 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
  * result itself always reaches the agent whole.
  */
 export declare function recordReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<void>;
-/** Render one bounded, marker-safe frame; state nodes are never demoted here. */
+/** Render one bounded, marker-safe frame; state nodes are never demoted here.
+ *
+ *  `rulesSent` is the Golden Rule mark the caller has verified as delivered
+ *  (its MAC checked, see `wsTrustedRulesMark`); it picks the next window of
+ *  rules that do not fit. Leave it out, or pass '' at a session start, and
+ *  the window starts at the list head.
+ */
 export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
     omitGoldenRules?: boolean;
+    rulesSent?: string;
 }): {
     text: string;
     usedBytes: number;
@@ -798,9 +805,68 @@ export declare function renderWorkingSetFrame(state: WorkingSetState, activeSess
     goldenFingerprint: string;
     /** Which Golden Rule rendering arm produced the frame: a test-visible
      *  marker so a branch is asserted, never inferred from its output. */
-    goldenBranch: 'none' | 'full' | 'partial' | 'manifest' | 'suppressed';
+    goldenBranch: 'none' | 'full' | 'partial';
 };
-/** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
+/** One Golden Rule as a frame sees it. `id` is the frame id; `key` is the
+ *  memory id the rule's text names (the session file writes a rule as
+ *  `[<type>] <memory id>: <text>`), which a Not Shown line lists and which
+ *  the session file's left-out ids name. */
+type WsGoldenRuleRef = {
+    id: string;
+    summary: string;
+    key?: string;
+};
+/** One window of Golden Rules: the text a frame carries for them and the
+ *  mark the injection gate records once it is delivered. */
+export interface WsRuleWindow {
+    body: string;
+    fingerprint: string;
+    branch: 'none' | 'full' | 'partial';
+    /** Index of the window's first rule. */
+    start: number;
+    /** How many rules it shows whole, from `start` on, wrapping. */
+    shown: number;
+}
+/** Decide which Golden Rules a frame shows, the one place that does.
+ *
+ *  Invariants (each has a table-driven test in test.mjs):
+ *  - Whole: a rule is shown whole or not at all, never cut.
+ *  - Named: every rule a window does not show is named in its Not Shown
+ *    line (by id while ids fit, else counted with `...`).
+ *  - Progress: every window leads with a whole rule, even one that does not
+ *    fit `room` beside the Not Shown line (the window then outgrows `room`:
+ *    a budget is for code and doc rows, never for rules); the next window
+ *    starts after the last rule the delivered one showed. So within
+ *    ceil(rules / rules per window) deliveries every rule has been sent
+ *    whole; then the window rests on the last one and its mark stops
+ *    changing.
+ *  - Change: the mark covers every rule's full text and every rule that has
+ *    no text, so an added, removed, edited or newly fetched rule restarts
+ *    the windows at the list head and is sent again.
+ *  - Cursor: `sent` is the delivered mark the caller verified ('' when it
+ *    has none, or at a session start); a mark that names no window of these
+ *    rules starts at the list head.
+ *  - Distinct: two windows of the same rules lead with different rules, so
+ *    their texts differ and a fingerprint-only gate still sends each one.
+ */
+export declare function wsDecideRuleWindow(input: {
+    rules: WsGoldenRuleRef[];
+    unresolved: string[];
+    unnamed: number;
+    sent: string;
+    room: number;
+    namespace: string;
+}): WsRuleWindow;
+/** Test seam: the window of rules a frame with `room` bytes for them gets. */
+export declare function renderRuleWindowForTesting(state: WorkingSetState, activeSession: Record<string, unknown>, room: number, sent?: string): WsRuleWindow;
+/** Tier 0: immortal Golden Rules only; zero volatile counters or task fields.
+ *
+ *  Every rule is shown whole, in list order, with no byte cap: the prefix is
+ *  byte-identical across calls for the provider's prompt cache, and OpenCode
+ *  rebuilds its lists for each model call, so only a rule in this prefix is
+ *  in every call (rule a75016d8). Rules the session file left out and that
+ *  could not be fetched are named.
+ */
 export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
     text: string;
     usedBytes: number;
