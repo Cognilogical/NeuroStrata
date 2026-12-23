@@ -98,5 +98,5 @@ such a row are listed under Not covered.
   there, and the next snapshot removes it.
 - The doctor's enrichment status and the readiness check's project folder can
   still come from a registry or directory row the caller may not read. These
-  are left to a follow-up issue (neurostrata-3k42).
+  and the save race above are #932 (neurostrata-3k42).
 - Claim emptying a file's rules when the rule read fails.
