@@ -129,7 +129,7 @@ fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
     loop {
         match lock.try_lock_exclusive() {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(e) if crate::util::is_lock_contention(&e) => {
                 if std::time::Instant::now() >= deadline {
                     return Err(EventOutboxError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -587,7 +587,7 @@ trait AppendTarget: Write {
     fn file_len(&self) -> std::io::Result<u64>;
     /// Flush the file's data to storage (`File::sync_data`).
     fn sync(&self) -> std::io::Result<()>;
-    /// Truncate the file to `len` (`File::set_len`): the rollback itself.
+    /// Truncate the file to `len`: the rollback itself.
     fn truncate_to(&self, len: u64) -> std::io::Result<()>;
 }
 
@@ -601,7 +601,7 @@ impl AppendTarget for File {
     }
 
     fn truncate_to(&self, len: u64) -> std::io::Result<()> {
-        self.set_len(len)
+        crate::util::truncate_open_file(self, len)
     }
 }
 
