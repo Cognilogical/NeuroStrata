@@ -6625,7 +6625,10 @@ pub async fn build_task_graph_context_with_delivery_for_principal(
         vector,
         payload,
         delivered_scope,
-        &golden_rules,
+        TaskContextRules {
+            golden_rules: &golden_rules,
+            visibility: RuleHitVisibility::Principal(principal),
+        },
     )
     .await
 }
@@ -6647,7 +6650,10 @@ pub async fn build_task_graph_context_public(
         vector,
         payload,
         None,
-        &golden_rules,
+        TaskContextRules {
+            golden_rules: &golden_rules,
+            visibility: RuleHitVisibility::Public,
+        },
     )
     .await
 }
@@ -6662,6 +6668,7 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
     task_id: &str,
     vector: &[f32],
     payload: &MemoryPayload,
+    principal: &str,
     golden_rules: &[SearchResult],
 ) -> (Value, String) {
     build_task_graph_context_with_rules(
@@ -6671,9 +6678,38 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
         vector,
         payload,
         None,
-        golden_rules,
+        TaskContextRules {
+            golden_rules,
+            visibility: RuleHitVisibility::Principal(principal),
+        },
     )
     .await
+}
+
+/// Visibility a rule hit must satisfy before the task-context block quotes it:
+/// caller-facing blocks check the caller's read access, while saved/shared
+/// copies admit only unrestricted rules (`admin` bypasses `can_read_memory`,
+/// so it must not be used to decide what a stored copy may contain).
+#[derive(Clone, Copy)]
+enum RuleHitVisibility<'a> {
+    Principal(&'a str),
+    Public,
+}
+
+fn rule_hit_is_visible(visibility: RuleHitVisibility<'_>, payload: &MemoryPayload) -> bool {
+    match visibility {
+        RuleHitVisibility::Principal(principal) => {
+            crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
+        }
+        RuleHitVisibility::Public => !crate::rebac::is_restricted(&payload.metadata),
+    }
+}
+
+/// Golden rules already read for this block plus the visibility a rule hit
+/// must satisfy before the block quotes it.
+struct TaskContextRules<'a> {
+    golden_rules: &'a [SearchResult],
+    visibility: RuleHitVisibility<'a>,
 }
 
 async fn build_task_graph_context_with_rules(
@@ -6686,12 +6722,12 @@ async fn build_task_graph_context_with_rules(
         &crate::context::delivered::DeliveredLedger,
         &crate::context::delivered::SessionScope,
     )>,
-    golden_rules: &[SearchResult],
+    rules: TaskContextRules<'_>,
 ) -> (Value, String) {
     let mut golden_json = Vec::new();
     // Every rule, also the held and deferred ones below: the byte budget is
     // for the session's own reply, and a subagent has no later call.
-    let golden_lines = golden_prompt_lines(golden_rules);
+    let golden_lines = golden_prompt_lines(rules.golden_rules);
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut golden_bytes: usize = 0;
     let mut shown_fresh: usize = 0;
@@ -6699,7 +6735,7 @@ async fn build_task_graph_context_with_rules(
     let mut held_golden_json: Vec<Value> = Vec::new();
     let mut omitted_golden_ids: Vec<String> = Vec::new();
 
-    for r in golden_rules {
+    for r in rules.golden_rules {
         // Whole, not a snippet: a session is sent a rule once, so a cut copy
         // would be the only one it gets.
         let presented =
@@ -6782,8 +6818,8 @@ async fn build_task_graph_context_with_rules(
         if r.id == task_id
             || seen_ids.contains(&r.id)
             || r.payload.memory_type == "task"
-            || r.payload.memory_type == "rule"
-            || r.payload.memory_type == "guard_rule"
+            || ((r.payload.memory_type == "rule" || r.payload.memory_type == "guard_rule")
+                && !rule_hit_is_visible(rules.visibility, &r.payload))
             || crate::registry::is_registry_row(&r.payload.metadata)
             || crate::handlers::archive_memory::is_archived(&r.payload)
         {
@@ -11768,6 +11804,7 @@ async fn task_list_with_warnings(
                 &m.id,
                 &vector,
                 &m.payload,
+                &principal,
                 &golden_rules,
             )
             .await;

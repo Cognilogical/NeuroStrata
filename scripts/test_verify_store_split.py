@@ -37,7 +37,7 @@ M1_GUARD_DELTA_PATH = (
     / "docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json"
 )
 EXPECTED_M1_GUARD_DELTA_SHA256 = (
-    "5e0d306bf444e75c0edc1b461b2e8af6cd0eded1d6747d0ffa2a0a7aa3136db2"
+    "840bfe46b991b48074e46fb765154eb64976f0248020ac2864cf3d42013cc5b1"
 )
 EXPECTED_M0_UPSTREAM_ADDITIONS = 37
 EXPECTED_M0_UPSTREAM_CHANGES = 34
@@ -8568,7 +8568,7 @@ class BaselineArtifactTests(unittest.TestCase):
             self.assertNotIn(str(REPO_ROOT), command)
             self.assertFalse(command.startswith("/"))
 
-    def test_ci_workflow_runs_store_split_verifier_and_layout(self) -> None:
+    def test_ci_workflow_runs_store_split_verifier_and_m1_gate(self) -> None:
         workflow = (
             REPO_ROOT / ".github/workflows/ci.yml"
         ).read_text(encoding="utf-8")
@@ -8580,8 +8580,17 @@ class BaselineArtifactTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", scripts_job)
         self.assertIn("bash scripts/test-verify-store-split.sh", scripts_job)
         self.assertIn(
+            "python3 scripts/verify-store-split.py inventory", scripts_job
+        )
+        self.assertIn("python3 scripts/verify-store-split.py verify", scripts_job)
+        self.assertIn(
             "python3 scripts/verify-store-split.py layout --root .", scripts_job
         )
+        self.assertIn(
+            "docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json",
+            scripts_job,
+        )
+        self.assertIn("5922473425f300f459eb86adda3898b9f5a525c9", scripts_job)
 
     def test_source_guard_validation_rejects_comment_only_reference(self) -> None:
         comment_only = (
