@@ -19095,7 +19095,13 @@ describe('session start, end and compaction reports', () => {
     // A clear queues the end of ses-a and the start of ses-b. In the next
     // hook process the first send fails once; the guard must still see ses-b,
     // not ses-a's live claim.
-    const state = { failing: Number.POSITIVE_INFINITY, started: false }
+    // The claim moves to ses-b only when the daemon took ses-a's end and then
+    // a start of ses-b that names ses-a as the session it replaces.
+    const state = {
+      failing: Number.POSITIVE_INFINITY,
+      ended: false,
+      started: false
+    }
     const seen = []
     const server = http.createServer((req, res) => {
       let text = ''
@@ -19107,20 +19113,40 @@ describe('session start, end and compaction reports', () => {
         }
         if (req.url === '/session/event') {
           const report = JSON.parse(text)
-          seen.push(report.kind)
+          const entry = {
+            kind: report.kind,
+            session: report.session_id,
+            replaces: report.replaces ?? null
+          }
           if (state.failing > 0) {
             state.failing--
+            seen.push({ ...entry, status: 503 })
             json(503, { ok: false })
             return
           }
-          if (report.kind === 'start') state.started = true
+          seen.push({ ...entry, status: 200 })
+          if (report.kind === 'end' && report.session_id === 'ses-a')
+            state.ended = true
+          if (
+            report.kind === 'start' &&
+            report.session_id === 'ses-b' &&
+            report.replaces === 'ses-a' &&
+            state.ended
+          )
+            state.started = true
           json(200, { ok: true, did: [], skipped: null, handoffs: [] })
           return
         }
         const rpc = JSON.parse(text)
         const name = rpc.params?.name
+        if (name === 'neurostrata_guard_validate')
+          seen.push({
+            kind: 'guard',
+            session: rpc.params?.arguments?.session_id ?? null
+          })
         const verdict =
-          name === 'neurostrata_guard_validate' && !state.started
+          name === 'neurostrata_guard_validate' &&
+          !(state.started && rpc.params?.arguments?.session_id === 'ses-b')
             ? {
                 bucket: 'DeterministicReject',
                 reasons: ['task held by ses-a']
@@ -19181,6 +19207,13 @@ describe('session start, end and compaction reports', () => {
         tool_name: 'Bash',
         tool_input: { command: 'cargo build' }
       })
+      // The failed end goes again before the start; the guard comes last.
+      assert.deepEqual(seen, [
+        { kind: 'end', session: 'ses-a', replaces: null, status: 503 },
+        { kind: 'end', session: 'ses-a', replaces: null, status: 200 },
+        { kind: 'start', session: 'ses-b', replaces: 'ses-a', status: 200 },
+        { kind: 'guard', session: 'ses-b' }
+      ])
       assert.equal(state.started, true, JSON.stringify(seen))
       assert.equal(
         out.hookSpecificOutput.permissionDecision,
