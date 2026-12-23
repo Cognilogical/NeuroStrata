@@ -50,6 +50,10 @@ pub fn alpha_one() -> u32 {
 }
 """
 
+# The same root declaration with the moved item back in place: the revert that
+# empties a destination file without dropping `mod child;`.
+REVERT_MAIN = BASE_MAIN + "\nmod child;\n"
+
 MOVED = "fn:store::ladybug::alpha_one"
 MOVED_TO = "fn:store::ladybug::child::alpha_one"
 
@@ -1263,6 +1267,15 @@ class GateTest(GateCase):
         )
         self.assertEqual(code, 0, output)
 
+    # -- P3: a raw identifier is a name, not a keyword --------------------
+    def test_raw_identifier_names_a_record(self):
+        code, output = self.pair(
+            "fn r#async() -> u32 {\n    1\n}\n",
+            "pub(super) fn r#async() -> u32 {\n    1\n}\n",
+            {"fn:store::ladybug::r#async": {"r#async": "pub(super)"}},
+        )
+        self.assertEqual(code, 0, output)
+
     # -- N3: a new `mod` carries no visibility ----------------------------
     def test_visible_mod_declaration_with_a_single_item_fails(self):
         base = self.make_root("base", BASE_MAIN)
@@ -1623,6 +1636,115 @@ class CiModeTest(GateCase):
             "has no sibling",
             "2026-12-22-ladybug-test-move-visibility.json",
         )
+
+    # -- P1: a re-land into a retained, still-declared file ----------------
+    def landed_slice(self, **kwargs):
+        """Land the test slice on main and merge it."""
+        self.stage_move(**kwargs)
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "slice"], self.repo)
+
+    def child_file(self, text):
+        path = self.repo / "src" / "store" / "ladybug" / "child.rs"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_reland_into_a_retained_declared_file_fails(self):
+        self.landed_slice()
+        git(["checkout", "-b", "emptied"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(
+            REVERT_MAIN, encoding="utf-8"
+        )
+        self.child_file("")
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "empty the destination and keep the declaration"], self.repo)
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "emptied"], self.repo)
+        git(["checkout", "-b", "reland"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(
+            HEAD_MAIN, encoding="utf-8"
+        )
+        self.child_file(CHILD)
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "re-land the source only"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output),
+            "re-land",
+            "src/store/ladybug/child.rs",
+            "2026-12-22-ladybug-test-move-map.json",
+        )
+
+    def test_edit_in_a_retained_module_passes(self):
+        self.landed_slice()
+        git(["checkout", "-b", "edit"], self.repo)
+        self.child_file(CHILD.replace("    1", "    11"))
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "tune the moved body"], self.repo)
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("no store slice in this change", output)
+
+    def test_new_function_in_a_retained_module_passes(self):
+        self.landed_slice()
+        git(["checkout", "-b", "extra"], self.repo)
+        self.child_file(CHILD + "\npub fn extra() -> u32 {\n    3\n}\n")
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "add an unrelated function"], self.repo)
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("no store slice in this change", output)
+
+    # -- P2: a retained marker keeps its siblings --------------------------
+    def test_retained_marker_delta_removed_fails(self):
+        self.landed_slice()
+        git(["checkout", "-b", "drop-delta"], self.repo)
+        (
+            self.repo
+            / "docs"
+            / "superpowers"
+            / "plans"
+            / "2026-12-22-ladybug-test-move-delta.json"
+        ).unlink()
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "drop the delta"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output), "sibling", "2026-12-22-ladybug-test-move-delta.json"
+        )
+
+    def test_retained_marker_visibility_edited_fails(self):
+        self.landed_slice()
+        git(["checkout", "-b", "edit-visibility"], self.repo)
+        (
+            self.repo
+            / "docs"
+            / "superpowers"
+            / "plans"
+            / "2026-12-22-ladybug-test-move-visibility.json"
+        ).write_text('{"fn:store::ladybug::child::alpha_one": {"alpha_one": ""}}\n', encoding="utf-8")
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "widen the recorded visibility"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output), "sibling", "2026-12-22-ladybug-test-move-visibility.json"
+        )
+
+    def test_added_visibility_sibling_for_a_retained_marker_passes(self):
+        self.landed_slice(write_visibility=False)
+        git(["checkout", "-b", "add-visibility"], self.repo)
+        (
+            self.repo
+            / "docs"
+            / "superpowers"
+            / "plans"
+            / "2026-12-22-ladybug-test-move-visibility.json"
+        ).write_text("{}\n", encoding="utf-8")
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "record the visibility for the merged marker"], self.repo)
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("no store slice in this change", output)
 
     # -- G-8: a re-land over a retained marker ------------------------------
     def reverted_main(self):

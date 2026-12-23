@@ -20,9 +20,10 @@ its declaration: a `pub` that moves to another field or method has another
 offset even when its name is unchanged, while a `pub` inserted ahead of an
 existing one shifts nothing. The name is the following identifier, skipping
 declaration keywords; `.0`, `.1` … for a tuple-struct field, which has no name
-of its own; or failing both the following token. A `(` directly after `pub`
-restricts the visibility only when it starts `crate`, `self`, `super` or `in`;
-`pub (u8, u8)` is a plain `pub` on a tuple type.
+of its own; or failing both the following token. A raw identifier such as
+`r#async` is always a name and keeps its prefix, as its item key does. A `(`
+directly after `pub` restricts the visibility only when it starts `crate`,
+`self`, `super` or `in`; `pub (u8, u8)` is a plain `pub` on a tuple type.
 
 `--visibility` is required in both modes, so rule 11 cannot be switched off.
 
@@ -46,12 +47,14 @@ re-implements that parser. Name, trait-method and macro resolution stay with
 `docs/superpowers/plans/*-move-map.json` (with its siblings `*-move-delta.json`
 and `*-move-visibility.json`) verifies HEAD, read from `git archive HEAD`,
 against the merge base with that map, delta and visibility file. A change that
-deletes a marker fails. Any `mod.rs` under `src/store/ladybug/` at HEAD fails,
-marker or no marker. A change that adds a file a retained marker names as a
-destination fails, unless a marker of this change names that file too: that is a
-re-land, and a re-land needs new filenames. A modified marker whose `renames`
-did not change arms nothing. Any other change prints `no store slice in this
-change` and exits 0.
+deletes a marker fails, and so does deleting or editing the delta or visibility
+file of a marker it leaves unchanged. Any `mod.rs` under `src/store/ladybug/` at
+HEAD fails, marker or no marker. A re-land slips past every marker: it re-applies
+moved source while the merged marker stays unchanged, so ci fails when an item
+key is a rename target of a retained marker, present at HEAD and absent at the
+merge base, unless a marker of this change names it. A modified marker whose
+`renames` did not change arms nothing. Any other change prints `no store slice
+in this change` and exits 0.
 """
 import argparse
 import importlib.util
@@ -64,6 +67,9 @@ import tempfile
 from pathlib import Path
 
 MARKER = re.compile(r"^docs/superpowers/plans/[^/]+-move-map\.json$")
+SIBLING = re.compile(
+    r"^docs/superpowers/plans/[^/]+-move-(?:delta|visibility)\.json$"
+)
 STORE_MODULE = "store::ladybug"
 ADDED_KINDS = ("mod", "use")
 GATE_IDENTS = frozenset({"cfg", "cfg_attr", "path"})
@@ -399,8 +405,11 @@ def _record_name(tokens, index):
     cursor = index
     while cursor < len(tokens):
         candidate = tokens[cursor]
-        if candidate.kind == "ident" and _bare(candidate.text) not in VISIBILITY_KEYWORDS:
-            return _bare(candidate.text)
+        if candidate.kind == "ident" and (
+            candidate.text.startswith("r#")
+            or _bare(candidate.text) not in VISIBILITY_KEYWORDS
+        ):
+            return candidate.text
         if candidate.text in (";", "{", "(", ")", ",", ":"):
             break
         cursor += 1
@@ -863,43 +872,66 @@ def _nested_mod_rs(listing):
     )
 
 
-def _names_file(targets, path, keys, by_key):
-    """Whether any destination *targets* key lands in *path*.
+def _store_touched(statuses):
+    """Whether the change touches the sources the move gate guards."""
+    prefix = SPLIT.LAYOUT_CHILD_DIR_REL + "/"
+    return any(
+        path == SPLIT.LAYOUT_ROOT_REL or path.startswith(prefix) for _, path in statuses
+    )
 
-    Resolution goes through the scanner, not through the key text: an `impl` key
-    embeds `::` in its header, so a target cannot be split into module and tail.
+
+def _sibling_failures(changes, retained):
+    """The sibling rule: a retained marker keeps its delta and visibility files.
+
+    A marker is the one place a slice records what it moved, so a sibling cannot
+    be edited or dropped behind it. Siblings of a marker this change changes
+    (adds, or modifies with new renames) travel with it and are allowed.
     """
-    return any(target in keys or by_key.get(target, {}).get("file") == path for target in targets)
+    stems = {path[: -len("-move-map.json")] for path in retained}
+    failures = []
+    for status, path in sorted(changes, key=lambda change: change[1]):
+        if not SIBLING.match(path) or status not in ("D", "M"):
+            continue
+        stem = path.rpartition("-move-")[0]
+        if stem not in stems:
+            continue
+        failures.append(
+            f"retained move-map marker {stem}-move-map.json keeps its sibling {path}; "
+            f"it cannot be {'deleted' if status == 'D' else 'modified'} without a new marker"
+        )
+    return failures
 
 
-def _reland_failures(listing, head_dir, added, new_markers):
-    """The re-land rule: a retained marker already names a file this change adds."""
-    head_items, _ = _scan(head_dir)
-    by_key = {item["key"]: item for item in head_items}
-    keys_of = {}
-    for item in head_items:
-        keys_of.setdefault(item["file"], set()).add(item["key"])
+def _reland_failures(retained, head_dir, base_dir, new_markers):
+    """The re-land rule: a destination came back without a marker of its own.
+
+    A re-land re-applies moved source while the merged marker stays unchanged, so
+    the marker arms nothing. Every item key that is a rename target of a retained
+    marker, present at HEAD and absent at the merge base, is that re-land. An
+    added destination file is the same rule, because its items are new keys, so
+    the check does not rest on the file's status: it must not fire for an edit
+    inside a moved module, whose keys the merge base already has.
+    """
+    if not retained:
+        return []
     armed = set()
     for marker in new_markers:
         armed.update(load_move_map(head_dir / marker).values())
-    retained = [
-        (marker, list(load_move_map(head_dir / marker).values()))
-        for marker in _retained_markers(listing)
-        if marker not in new_markers
-    ]
+    by_key = {item["key"]: item for item in _scan(head_dir)[0]}
+    base_keys = {item["key"] for item in _scan(base_dir)[0]}
     failures = []
-    for path in sorted(added):
-        keys = keys_of.get(path, set())
-        if _names_file(armed, path, keys, by_key):
-            continue
-        for marker, targets in retained:
-            if _names_file(targets, path, keys, by_key):
-                failures.append(
-                    f"re-land: {path} holds a destination of the retained move-map marker "
-                    f"{marker}, which this change does not re-arm; a re-land needs new "
-                    "map, delta and visibility filenames"
-                )
-                break
+    for marker in retained:
+        reapplied = {}
+        for target in load_move_map(head_dir / marker).values():
+            if target in armed or target in base_keys or target not in by_key:
+                continue
+            reapplied.setdefault(by_key[target]["file"], []).append(target)
+        for path in sorted(reapplied):
+            failures.append(
+                f"re-land: {path} gains {sorted(reapplied[path])[0]}, a destination of the "
+                f"retained move-map marker {marker} that the merge base does not have; "
+                "a re-land needs new map, delta and visibility filenames"
+            )
     return failures
 
 
@@ -920,14 +952,9 @@ def run_ci(base_ref, root):
     deleted = sorted(path for path, status in markers.items() if status == "D")
     if deleted:
         raise MoveError(f"move-map marker was deleted: {deleted[0]}")
-    added = [
-        path
-        for status, path in statuses
-        if status == "A"
-        and path.startswith(SPLIT.LAYOUT_CHILD_DIR_REL + "/")
-        and path.endswith(".rs")
-    ]
-    if not markers and not added:
+    siblings = [(status, path) for status, path in statuses if SIBLING.match(path)]
+    touched = _store_touched(statuses)
+    if not markers and not siblings and not touched:
         print("no store slice in this change")
         return 0
     with tempfile.TemporaryDirectory(prefix="store-move-ci-") as tmp:
@@ -944,12 +971,18 @@ def run_ci(base_ref, root):
                 if load_move_map(base_dir / path) != load_move_map(head_dir / path)
             )
         new_markers.sort()
-        if added:
-            failures = _reland_failures(listing, head_dir, added, new_markers)
-            if failures:
-                for failure in failures:
-                    print(f"FAIL: {failure}", file=sys.stderr)
-                return 1
+        retained = [
+            path for path in _retained_markers(listing) if path not in new_markers
+        ]
+        failures = _sibling_failures(siblings, retained)
+        if touched and retained:
+            if base_dir is None:
+                base_dir = _archive(root, merge_base, Path(tmp) / "base")
+            failures.extend(_reland_failures(retained, head_dir, base_dir, new_markers))
+        if failures:
+            for failure in failures:
+                print(f"FAIL: {failure}", file=sys.stderr)
+            return 1
         if not new_markers:
             print("no store slice in this change")
             return 0
