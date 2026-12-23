@@ -520,6 +520,22 @@ class GateTest(GateCase):
             "mod:store::ladybug::child",
         )
 
+    def test_inline_mod_elsewhere_does_not_hide_a_file_declaration(self):
+        unrelated = "\nmacro_rules! unrelated {\n    () => {\n        mod child {}\n    };\n}\n"
+        base = self.make_root("base", INLINE_BASE + unrelated)
+        head = self.make_root(
+            "head",
+            INLINE_HEAD.replace("mod child { }", "mod child;") + unrelated,
+            {"child.rs": "pub fn alpha_one() -> u32 {\n    1\n}\n"},
+        )
+        code, output = self.gate(
+            base,
+            head,
+            {MOVED: MOVED_TO},
+            {"additions": self.additions(base, head, moves=(MOVED_TO,)), "changes": []},
+        )
+        self.assertEqual(code, 0, output)
+
     def test_raw_identifier_cfg_gate_fails(self):
         def raw(text):
             return text.replace("cfg(test)", "r#cfg(test)")
@@ -578,6 +594,34 @@ class GateTest(GateCase):
         main = "pub fn pick() -> u32 {\n    choose!(>>)\n}\n"
         base = self.make_root("base", main)
         head = self.make_root("head", main.replace("(>>)", "(> >)"))
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {"additions": [], "changes": self.changes(base, head, {}, "claimed visibility-only")},
+        )
+        self.assertFails((code, output), "differ", "visibility")
+
+    def test_rustfmt_trailing_comma_in_a_widened_signature_passes(self):
+        main = "fn pick<F: Fn(u32) -> u32>(first_value: F, second_value: u32) -> u32 {\n    1\n}\n"
+        wrapped = (
+            "pub(super) fn pick<F: Fn(u32) -> u32>(\n    first_value: F,\n"
+            "    second_value: u32,\n) -> u32 {\n    1\n}\n"
+        )
+        base = self.make_root("base", main)
+        head = self.make_root("head", wrapped)
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {"additions": [], "changes": self.changes(base, head, {}, "widened")},
+        )
+        self.assertEqual(code, 0, output)
+
+    def test_one_element_tuple_is_not_a_trailing_comma(self):
+        main = "fn pick() -> (u32,) {\n    (1,)\n}\n"
+        base = self.make_root("base", main)
+        head = self.make_root("head", "pub(super) fn pick() -> (u32,) {\n    (1)\n}\n")
         code, output = self.gate(
             base,
             head,

@@ -65,6 +65,8 @@ only to parse and hash items. `verify-store-split.py` is not changed.
 2. A changed item is listed with both hashes and differs only in visibility, read at
    declaration position: a `pub` token inside a macro invocation or `macro_rules!` body is an
    argument, not a visibility modifier, so it is never stripped.
+   One formatting difference is also accepted: the trailing comma rustfmt adds to a `fn`
+   parameter list when a wider visibility makes the signature too long to fit on one line.
 3. The only new items are `mod` and `use` items, each listed with its hash.
 4. Items move only into modules that held no items at base.
 5. Every map and delta entry is used, and no entry is listed twice.

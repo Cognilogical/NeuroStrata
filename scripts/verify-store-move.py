@@ -168,6 +168,35 @@ def _attribute_start(tokens, index):
     return bracket if bracket < len(tokens) and tokens[bracket].text == "[" else None
 
 
+def _signature_commas(tokens):
+    """Indexes of a trailing comma closing a `fn` parameter list.
+
+    rustfmt adds one when it wraps a signature that a wider visibility made too
+    long. Nowhere else is a trailing comma dropped: `(1,)` is not `(1)`.
+    """
+    found = set()
+    for index in range(len(tokens) - 2):
+        if tokens[index].text != "fn" or tokens[index + 1].kind != "ident":
+            continue
+        angle, cursor = 0, index + 2
+        while cursor < len(tokens):
+            text = tokens[cursor].text
+            if text == "(" and angle == 0:
+                close = SPLIT.match_delim(tokens, cursor)
+                if tokens[close - 2].text == ",":
+                    found.add(close - 2)
+                break
+            if text == "(":
+                cursor = SPLIT.match_delim(tokens, cursor)
+                continue
+            if text == "<":
+                angle += 1
+            elif text == ">":  # `->` is one token
+                angle -= 1
+            cursor += 1
+    return found
+
+
 def strip_visibility(tokens):
     """(text, joint) of every token, with each declaration-position `pub`/`pub(..)` removed.
 
@@ -179,8 +208,12 @@ def strip_visibility(tokens):
     stripping it there would hide a real change.
     """
     texts, index = [], 0
+    dropped = _signature_commas(tokens)
     while index < len(tokens):
         text = tokens[index].text
+        if index in dropped:
+            index += 1
+            continue
         bracket = _attribute_start(tokens, index)
         if bracket is not None:
             close = SPLIT.match_delim(tokens, bracket)
@@ -258,7 +291,7 @@ def _module_gate(module, items, tokens):
     return tuple(gate)
 
 
-def _inline_mods(root, items):
+def _inline_mods(root, items, item_tokens):
     """Keys of `mod` items written `mod x { .. }`, which load no file."""
     caches, inline = {}, set()
     for key, item in items.items():
@@ -269,8 +302,10 @@ def _inline_mods(root, items):
             caches[rel] = SPLIT.tokenize((Path(root) / rel).read_text(encoding="utf-8"))
         tokens = caches[rel]
         leaf = _bare(key.rsplit("::", 1)[-1])
+        line = item_tokens[key][-1].line  # the declared name
         if any(
             tokens[index].text == "mod"
+            and tokens[index + 1].line == line
             and _bare(tokens[index + 1].text) == leaf
             and tokens[index + 2].text == "{"
             for index in range(len(tokens) - 2)
@@ -398,7 +433,7 @@ def verify(base_path, root, renames, additions, changes):
     for key in sorted(changes):
         if ("changes", key) not in used:
             failures.append(f"unused change: {key} (not a base item)")
-    inline = _inline_mods(root, current)
+    inline = _inline_mods(root, current, current_tokens)
     for dest in sorted(destinations):
         failures.extend(
             _declaration_failures(dest, current, set(base), current_tokens, inline)
