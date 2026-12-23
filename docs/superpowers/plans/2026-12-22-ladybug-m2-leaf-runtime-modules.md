@@ -90,8 +90,8 @@ Item tables are rebuilt in Task 0 from a fresh inventory. Known at `6abfec6c`.
 
 ### M2a #877 `turn.rs`
 
-Two spans, about 653 lines and 42 items **(re-measure)**: roughly 2431-2889 and
-29236-29433. Items: `StoreCaller` + impl, `MAX_TAG_CHARS`, `one_line`, `one_line_compose`,
+Three spans at `6abfec6c`, 43 items and 618 item lines (658 with separators): about
+2431-2889, 28900-28904 (`READ_TURN_BUDGET`) and 29240-29433. Items: `StoreCaller` + impl, `MAX_TAG_CHARS`, `one_line`, `one_line_compose`,
 `STORE_CALLER` task-local, `with_store_caller`, `current_store_caller`, `as_current_caller`,
 `in_background`, `LONG_TURN_WARN`, `BUSY_WARN_INTERVAL`, `TurnHolder` + impls, `TurnSlot`,
 `HolderSlot`, `HolderMark` (two impls and a `Drop`), `StoreTurn` + `Drop`, `read_holder`,
@@ -110,21 +110,22 @@ Stays in the root: `LadybugStore`, `DbAliasState`, `db_alias_state`, and the inh
 
 **Visibility and imports (normative).** Items keep their base visibility unless listed.
 Changing a `pub` item to `pub(super)` while re-exporting it with `pub use` is a hard error
-(E0365/E0603), so re-exported items keep `pub` or `pub(crate)`.
+(E0364/E0603), so re-exported items keep `pub` or `pub(crate)`.
 
-| Item or field                                                                                                                                    | In `turn.rs`                             | Root import                                                         |
-| ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------- | ------------------------------------------------------------------- |
-| `StoreCaller` (+ `label`, `namespace` fields)                                                                                                    | `pub(crate)` struct, fields `pub(super)` | `pub(crate) use`                                                    |
-| `with_store_caller`, `current_store_caller`, `as_current_caller`, `in_background`                                                                | base visibility                          | `pub(crate) use`                                                    |
-| `StoreBusy`, `BusyRetry`, `BUSY_RETRY_WINDOW`, `BUSY_READ_ATTEMPTS`, `is_store_busy`, `is_store_busy_pre_dispatch`, `store_busy_message`         | `pub`                                    | `pub use`                                                           |
-| `StoreBusy` fields `operation`, `budget`, `dispatched`, `held_by`                                                                                | `pub(super)`                             | n/a                                                                 |
-| `HolderMark` + `claim`, `HolderSlot`, `StoreTurn` + `new`, `bounded`, `wait_for_turn`, `warn_if_still_held`                                      | `pub(super)`                             | private `use`                                                       |
-| `TurnSlot` (+ `holder`, `last_busy_warn`, `#[cfg(test)] released_holds` fields)                                                                  | `pub(super)`                             | none in production root; tests import it through `turn`             |
-| `TurnHolder` (+ `since`, `seen`, `describe_full`), `MAX_TAG_CHARS`, `BUSY_WARN_INTERVAL`, `LONG_TURN_WARN`, `annotate_store_busy`, `read_holder` | `#[cfg(test)] pub(super)`                | `#[cfg(test)] use`                                                  |
-| `store_busy_error_for_test`                                                                                                                      | `#[cfg(test)] pub(crate)`                | `#[cfg(test)] pub(crate) use` (called from `guard/semantic.rs:934`) |
-| `READ_TURN_BUDGET`                                                                                                                               | private unless M2b needs it              | n/a                                                                 |
+| Item or field                                                                                                                                    | In `turn.rs`                                                    | Root import                                                                                      |
+| ------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `StoreCaller` (+ `label`, `namespace` fields)                                                                                                    | `pub(crate)` struct, fields `pub(super)`                        | `use` only where production names it, else `#[cfg(test)] use` (an unused `pub(crate) use` warns) |
+| `with_store_caller`, `current_store_caller`, `as_current_caller`, `in_background`                                                                | base visibility                                                 | `pub(crate) use`                                                                                 |
+| `StoreBusy`, `BusyRetry`, `BUSY_RETRY_WINDOW`, `BUSY_READ_ATTEMPTS`, `is_store_busy`, `is_store_busy_pre_dispatch`, `store_busy_message`         | `pub`                                                           | `pub use`                                                                                        |
+| `StoreBusy` fields `operation`, `budget`, `dispatched`, `held_by`                                                                                | `pub(super)`                                                    | n/a                                                                                              |
+| `HolderMark` + `claim`, `HolderSlot`, `StoreTurn` + `new`, `bounded`, `wait_for_turn`, `warn_if_still_held`                                      | `pub(super)`                                                    | private `use`                                                                                    |
+| `TurnSlot` (+ `holder`, `last_busy_warn`, `#[cfg(test)] released_holds` fields)                                                                  | `pub(super)`                                                    | none in production root; tests import it through `turn`                                          |
+| `TurnHolder` (+ `since`, `seen`, `describe_full`), `MAX_TAG_CHARS`, `BUSY_WARN_INTERVAL`, `LONG_TURN_WARN`, `annotate_store_busy`, `read_holder` | `pub(super)`, not gated: production code in `turn.rs` runs them | `#[cfg(test)] use`                                                                               |
+| `store_busy_error_for_test`                                                                                                                      | `#[cfg(test)] pub(crate)`                                       | `#[cfg(test)] pub(crate) use` (called from `guard/semantic.rs:934`)                              |
+| `READ_TURN_BUDGET`                                                                                                                               | `pub(super)`: four production sites in the root use it          | private `use`, not gated                                                                         |
 
-The table is a starting point from the consumer-map review; Task 0 confirms each row against
+Task 0 confirmed the `turn.rs` imports (`anyhow::Result`, `std::sync::Arc`) and that
+`mod turn;` has no macro-order constraint. The table is a starting point; Task 0 confirms each row against
 the real call sites and S7 enforces it. `turn.rs` imports `anyhow::Result` and
 `std::sync::Arc`, and nothing from the root except what Task 0 proves is needed. The
 `LONG_TURN_WARN` doc link to `LadybugStore::watch_held_turn` must be qualified as
