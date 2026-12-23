@@ -53,8 +53,10 @@ HEAD fails, marker or no marker. A re-land slips past every marker: it re-applie
 moved source while the merged marker stays unchanged, so ci fails when an item
 key is a rename target of a retained marker, present at HEAD and absent at the
 merge base, unless a marker of this change names it. A modified marker whose
-`renames` did not change arms nothing. Any other change prints `no store slice
-in this change` and exits 0.
+`renames` did not change arms nothing. Known limit: adding or removing a method
+in an already-moved `impl` changes that block's key, so the re-land rule cannot
+see the block come back. Any other change prints `no store slice in this change`
+and exits 0.
 """
 import argparse
 import importlib.util
@@ -280,6 +282,9 @@ def _is_use_item(tokens):
     """Whether the item is a `use` declaration, past its attributes and visibility."""
     index = 0
     while index < len(tokens):
+        if tokens[index].kind == "doc":
+            index += 1
+            continue
         bracket = _attribute_start(tokens, index)
         if bracket is not None:
             index = SPLIT.match_delim(tokens, bracket)
@@ -303,20 +308,18 @@ def _use_group_commas(tokens):
     found = set()
     if not _is_use_item(tokens):
         return found
-    index = 0
-    while index < len(tokens):
-        if tokens[index].text == "{":
-            close = SPLIT.match_delim(tokens, index)
-            comma = close - 2
-            if (
-                comma > index
-                and tokens[comma].text == ","
-                and tokens[close].line != tokens[comma].line
-            ):
-                found.add(comma)
-            index = close
+    for index, token in enumerate(tokens):
+        if token.text != "{":
             continue
-        index += 1
+        close = SPLIT.match_delim(tokens, index)
+        comma = close - 2
+        if (
+            comma > index
+            and tokens[comma].text == ","
+            # The closing brace's own line, not the line of what follows it.
+            and tokens[close - 1].line != tokens[comma].line
+        ):
+            found.add(comma)
     return found
 
 
@@ -360,11 +363,26 @@ def _angle_close(tokens, index):
     return cursor
 
 
+def _field_lead(tokens, start, end):
+    """The first real token of the field at *start*, past its docs and attributes."""
+    cursor = start
+    while cursor < end:
+        if tokens[cursor].kind == "doc":
+            cursor += 1
+            continue
+        bracket = _attribute_start(tokens, cursor)
+        if bracket is not None:
+            cursor = SPLIT.match_delim(tokens, bracket)
+            continue
+        return cursor
+    return cursor
+
+
 def _field_starts(tokens, start, end):
-    """Indexes of the fields in a tuple-struct body."""
+    """Indexes of the fields in a tuple-struct body, past their docs and attributes."""
     if start >= end:
         return []
-    starts, cursor, angle = [start], start, 0
+    bounds, cursor, angle = [start], start, 0
     while cursor < end:
         text = tokens[cursor].text
         if text in ("(", "[", "{"):
@@ -375,9 +393,11 @@ def _field_starts(tokens, start, end):
         elif text == ">":
             angle -= 1
         elif text == "," and angle <= 0 and cursor + 1 < end:
-            starts.append(cursor + 1)
+            bounds.append(cursor + 1)
         cursor += 1
-    return starts
+    limits = bounds[1:] + [end]
+    leads = [_field_lead(tokens, begin, limit) for begin, limit in zip(bounds, limits)]
+    return [lead for lead in leads if lead < end]
 
 
 def _tuple_fields(tokens):
@@ -853,8 +873,13 @@ def _archive(root, revision, dest):
 
 
 def _head_files(root):
-    """Every path at HEAD, read from the tree and not the worktree."""
-    return _git(root, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines()
+    """Every path at HEAD, read from the tree and not the worktree.
+
+    `-z` keeps git from quoting a path that is not plain ASCII, which would hide
+    a nested `mod.rs` and a marker from the checks below.
+    """
+    listing = _git(root, "ls-tree", "-r", "-z", "--name-only", "HEAD").stdout
+    return [path for path in listing.split("\0") if path]
 
 
 def _retained_markers(listing):
@@ -902,7 +927,31 @@ def _sibling_failures(changes, retained):
     return failures
 
 
-def _reland_failures(retained, head_dir, base_dir, new_markers):
+def _module_set(head_items):
+    """Every module the tree declares, including the ones only a `mod` names."""
+    modules = {item["module"] for item in head_items}
+    for item in head_items:
+        if item["kind"] != "mod":
+            continue
+        leaf = item["key"].rsplit("::", 1)[-1]
+        modules.add(f"{item['module']}::{leaf}" if item["module"] else leaf)
+    return modules
+
+
+def _destination_module(key, modules):
+    """The module a destination key lands in: the longest module the tree declares.
+
+    An `impl` key embeds `::` in its header, so the module is found by matching
+    the tree's own modules rather than by splitting the key.
+    """
+    rest = key.partition(":")[2]
+    named = [
+        module for module in modules if rest == module or rest.startswith(module + "::")
+    ]
+    return max(named, key=len) if named else None
+
+
+def _reland_failures(retained, head_dir, base_dir, new_markers, added):
     """The re-land rule: a destination came back without a marker of its own.
 
     A re-land re-applies moved source while the merged marker stays unchanged, so
@@ -914,15 +963,25 @@ def _reland_failures(retained, head_dir, base_dir, new_markers):
     """
     if not retained:
         return []
-    armed = set()
-    for marker in new_markers:
-        armed.update(load_move_map(head_dir / marker).values())
-    by_key = {item["key"]: item for item in _scan(head_dir)[0]}
+    head_items, _ = _scan(head_dir)
+    by_key = {item["key"]: item for item in head_items}
     base_keys = {item["key"] for item in _scan(base_dir)[0]}
+    modules = _module_set(head_items)
+    armed = set()
+    armed_modules = set()
+    for marker in new_markers:
+        targets = load_move_map(head_dir / marker).values()
+        armed.update(targets)
+        armed_modules.update(_destination_module(key, modules) for key in targets)
+    added_modules = {
+        "::".join(SPLIT.module_path_for_file(head_dir, head_dir / path)): path
+        for path in added
+    }
     failures = []
     for marker in retained:
+        targets = load_move_map(head_dir / marker).values()
         reapplied = {}
-        for target in load_move_map(head_dir / marker).values():
+        for target in targets:
             if target in armed or target in base_keys or target not in by_key:
                 continue
             reapplied.setdefault(by_key[target]["file"], []).append(target)
@@ -931,6 +990,21 @@ def _reland_failures(retained, head_dir, base_dir, new_markers):
                 f"re-land: {path} gains {sorted(reapplied[path])[0]}, a destination of the "
                 f"retained move-map marker {marker} that the merge base does not have; "
                 "a re-land needs new map, delta and visibility filenames"
+            )
+        # A destination file can come back empty or comment-only, so its items
+        # say nothing; the path the marker names is the signal.
+        named = {
+            module for module in (_destination_module(k, modules) for k in targets) if module
+        }
+        for module, path in sorted(added_modules.items()):
+            if module not in named or module in armed_modules:
+                continue
+            if path in reapplied:
+                continue
+            failures.append(
+                f"re-land: {path} is a destination file of the retained move-map marker "
+                f"{marker}, which this change does not re-arm; a re-land needs new map, "
+                "delta and visibility filenames"
             )
     return failures
 
@@ -953,6 +1027,13 @@ def run_ci(base_ref, root):
     if deleted:
         raise MoveError(f"move-map marker was deleted: {deleted[0]}")
     siblings = [(status, path) for status, path in statuses if SIBLING.match(path)]
+    added = [
+        path
+        for status, path in statuses
+        if status == "A"
+        and path.startswith(SPLIT.LAYOUT_CHILD_DIR_REL + "/")
+        and path.endswith(".rs")
+    ]
     touched = _store_touched(statuses)
     if not markers and not siblings and not touched:
         print("no store slice in this change")
@@ -978,7 +1059,9 @@ def run_ci(base_ref, root):
         if touched and retained:
             if base_dir is None:
                 base_dir = _archive(root, merge_base, Path(tmp) / "base")
-            failures.extend(_reland_failures(retained, head_dir, base_dir, new_markers))
+            failures.extend(
+                _reland_failures(retained, head_dir, base_dir, new_markers, added)
+            )
         if failures:
             for failure in failures:
                 print(f"FAIL: {failure}", file=sys.stderr)

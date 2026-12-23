@@ -1237,6 +1237,65 @@ class GateTest(GateCase):
         code, output = self.pair(base_main, head_main)
         self.assertFails((code, output), "differ", "visibility")
 
+    # -- F1: the dropped `use` comma is the one inside a wrapped brace -----
+    def test_use_group_comma_needs_the_brace_on_its_own_line(self):
+        base_main = "use crate::store::ladybug::{alpha_one};\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        head_main = "use crate::store::ladybug::{alpha_one,}\n;\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        code, output = self.pair(base_main, head_main)
+        self.assertFails((code, output), "differ", "visibility")
+
+    def test_doc_commented_use_group_wraps_and_passes(self):
+        base_main = "/// the one import\nuse crate::store::ladybug::{alpha_one};\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        head_main = "/// the one import\nuse crate::store::ladybug::{\n    alpha_one,\n};\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        code, output = self.pair(base_main, head_main)
+        self.assertEqual(code, 0, output)
+
+    def test_nested_use_groups_wrap_and_pass(self):
+        base_main = (
+            "use crate::store::{ladybug::{alpha_one}, other::alpha_two};\n\n"
+            "pub fn alpha_one() -> u32 {\n    1\n}\n\n"
+            "pub fn alpha_two() -> u32 {\n    2\n}\n"
+        )
+        head_main = (
+            "use crate::store::{\n    ladybug::{\n        alpha_one,\n    },\n"
+            "    other::alpha_two,\n};\n\n"
+            "pub fn alpha_one() -> u32 {\n    1\n}\n\n"
+            "pub fn alpha_two() -> u32 {\n    2\n}\n"
+        )
+        code, output = self.pair(base_main, head_main)
+        self.assertEqual(code, 0, output)
+
+    # -- F2: docs and attributes do not hide a field's position ------------
+    DOC_PAIR_BASE = "pub struct Pair(\n    /// first field\n    u8,\n    /// second field\n    u8,\n);\n"
+    DOC_PAIR_HEAD = (
+        "pub struct Pair(\n    /// first field\n    pub(super) u8,\n"
+        "    /// second field\n    pub(super) u8,\n);\n"
+    )
+
+    def test_doc_commented_fields_cannot_share_one_type_name(self):
+        code, output = self.pair(
+            self.DOC_PAIR_BASE,
+            self.DOC_PAIR_HEAD,
+            {"struct:store::ladybug::Pair": {"u8": "pub(super)"}},
+        )
+        self.assertFails((code, output), "visibility", "Pair")
+
+    def test_doc_commented_fields_are_named_by_position(self):
+        code, output = self.pair(
+            self.DOC_PAIR_BASE,
+            self.DOC_PAIR_HEAD,
+            {"struct:store::ladybug::Pair": {".0": "pub(super)", ".1": "pub(super)"}},
+        )
+        self.assertEqual(code, 0, output)
+
+    def test_attributed_field_is_named_by_position(self):
+        code, output = self.pair(
+            "pub struct Pair(\n    #[allow(dead_code)]\n    u8,\n    u8,\n);\n",
+            "pub struct Pair(\n    #[allow(dead_code)]\n    pub(super) u8,\n    u8,\n);\n",
+            {"struct:store::ladybug::Pair": {".0": "pub(super)"}},
+        )
+        self.assertEqual(code, 0, output)
+
     # -- N2: an unnamed tuple field has no name of its own -----------------
     def test_unnamed_tuple_field_is_keyed_by_position(self):
         code, output = self.pair(
@@ -1694,6 +1753,64 @@ class CiModeTest(GateCase):
         code, output = self.gate_ci()
         self.assertEqual(code, 0, output)
         self.assertIn("no store slice in this change", output)
+
+    # -- F3/F4: git path listings stay unquoted ----------------------------
+    def test_nested_mod_rs_under_a_non_ascii_directory_fails(self):
+        self.commit_slice(HEAD_MAIN, {"caf\u00e9/mod.rs": CHILD})
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output), "mod.rs", "src/store/ladybug/caf\u00e9/mod.rs"
+        )
+
+    def test_reland_over_a_non_ascii_retained_marker_fails(self):
+        self.landed_slice(
+            marker="my sl\u00edce-move-map.json",
+            delta_name="my sl\u00edce-move-delta.json",
+        )
+        git(["checkout", "-b", "revert"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(
+            BASE_MAIN, encoding="utf-8"
+        )
+        (self.repo / "src" / "store" / "ladybug" / "child.rs").unlink()
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "revert the source and keep the markers"], self.repo)
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "revert"], self.repo)
+        git(["checkout", "-b", "reland"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(
+            HEAD_MAIN, encoding="utf-8"
+        )
+        self.child_file(CHILD)
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "re-land the source only"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output), "re-land", "src/store/ladybug/child.rs", "my sl\u00edce-move-map.json"
+        )
+
+    # -- F5: an added empty destination is still a destination -------------
+    def test_reland_with_an_added_empty_destination_fails(self):
+        self.landed_slice()
+        git(["checkout", "-b", "revert"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(
+            BASE_MAIN, encoding="utf-8"
+        )
+        (self.repo / "src" / "store" / "ladybug" / "child.rs").unlink()
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "revert the source and keep the markers"], self.repo)
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "revert"], self.repo)
+        git(["checkout", "-b", "reland"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(
+            HEAD_MAIN, encoding="utf-8"
+        )
+        self.child_file("")
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "re-land with an empty destination"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output), "re-land", "src/store/ladybug/child.rs"
+        )
 
     # -- P2: a retained marker keeps its siblings --------------------------
     def test_retained_marker_delta_removed_fails(self):
