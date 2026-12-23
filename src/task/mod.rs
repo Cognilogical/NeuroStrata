@@ -261,7 +261,9 @@ struct RulingRelated {
 }
 
 /// Whether the nudge quotes a named row whole: every rule, and any row that
-/// counts as a Golden Rule (a pinned fact). Other facts keep the preview.
+/// counts as a Golden Rule ([`qualifies_as_golden_rule`]: a pinned row, or in
+/// `global` a guard rule or a fact whose text starts with `RULE:`, `RULE (`
+/// or `Project Rule:`). Other facts keep the preview.
 fn ruling_quotes_whole(namespace: &str, payload: &MemoryPayload) -> bool {
     payload.memory_type == "rule" || qualifies_as_golden_rule(namespace, payload)
 }
@@ -3690,15 +3692,43 @@ pub(crate) async fn task_payload_without_retired_entries(
     let retired_golden = retired_by(&rows, |row| {
         is_active_golden_payload(row) && !crate::rebac::is_restricted(&row.metadata)
     });
+    // A memory entry or bridge cached at claim names its row by a cut preview.
+    // If that row has counted as a Golden Rule since (it was pinned, or edited
+    // into a global rule), the preview would be a cut copy of a rule (rule
+    // daae1465), so the entry goes; the rule reaches the session whole through
+    // its rules section. A pinned row counts in any namespace; a global rule,
+    // guard rule or rule-prefixed fact counts only if the row is in `global`,
+    // so those ids are checked there alone. If that read fails they count as
+    // rules, so no cut copy can survive.
+    let maybe_global: Vec<String> = rows
+        .iter()
+        .filter(|(_, row)| {
+            !is_pinned_memory(&row.metadata) && qualifies_as_golden_rule("global", row)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let global_golden: HashSet<String> = if namespace == "global" || maybe_global.is_empty() {
+        maybe_global.into_iter().collect()
+    } else {
+        match store.get_many(&["global"], &maybe_global).await {
+            Ok(found) => found.into_iter().map(|(id, _)| id).collect(),
+            Err(_) => maybe_global.into_iter().collect(),
+        }
+    };
+    let now_golden: HashSet<&str> = rows
+        .iter()
+        .filter(|(id, row)| is_pinned_memory(&row.metadata) || global_golden.contains(id))
+        .map(|(id, _)| id.as_str())
+        .collect();
     let kept: Vec<&TaskBlockPart> = parts
         .iter()
         .filter(|p| {
-            let gone = if p.is_golden {
-                &retired_golden
-            } else {
-                &retired
-            };
-            !p.ids.iter().any(|id| gone.contains(id))
+            if p.is_golden {
+                return !p.ids.iter().any(|id| retired_golden.contains(id));
+            }
+            !p.ids
+                .iter()
+                .any(|id| retired.contains(id) || (p.is_entry && now_golden.contains(id)))
         })
         .collect();
     if kept.len() == parts.len() {
@@ -17310,6 +17340,84 @@ mod tests {
             unread.metadata["task"]["subagent_prompt_injection"],
             json!(expected_unread),
             "a read error drops unverifiable Golden Rule entries, says so, and keeps the rest"
+        );
+    }
+
+    /// A memory entry the block cached at claim as a cut preview goes when its
+    /// row has counted as a Golden Rule since: a fact pinned after the claim,
+    /// or a global fact edited to start with `RULE:`. Its preview would be a
+    /// cut copy of a rule (rule daae1465). An unpinned rule or rule-prefixed
+    /// fact in the task's own namespace is not a Golden Rule and stays.
+    #[tokio::test]
+    async fn task_block_drops_a_cached_preview_of_a_row_that_became_a_rule() {
+        use crate::guard::testkit::MockStore;
+
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let row = |memory_type: &str, content: &str, metadata: Value| MemoryPayload {
+            content: content.to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        for (ns, id, payload) in [
+            (
+                "probe",
+                "fact-pinned-later",
+                row(
+                    "fact",
+                    "Deploys go through the script, except hotfixes.",
+                    json!({ "pinned": true }),
+                ),
+            ),
+            (
+                "global",
+                "fact-now-global-rule",
+                row("fact", "RULE: never push without the gate.", json!({})),
+            ),
+            (
+                "probe",
+                "fact-plain",
+                row("fact", "The script lives in tools.", json!({})),
+            ),
+            (
+                "probe",
+                "fact-rule-prefixed-here",
+                row("fact", "RULE: local note.", json!({})),
+            ),
+        ] {
+            store.upsert(ns, id, vec![0.1; 4], payload).await.unwrap();
+        }
+        let block = [
+            "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+            TASK_BLOCK_ENTRIES_HEADER,
+            "  - [fact] `fact-pinned-later` (memory): Deploys go through the script, ...",
+            "  - [fact] `fact-now-global-rule` (memory): RULE: never push ...",
+            "  - [fact] `fact-plain` (memory): The script lives in tools.",
+            "  - [fact] `fact-rule-prefixed-here` (memory): RULE: local note.",
+            "- Mandatory Graph-First Lookup Rule: ...",
+        ]
+        .join("\n");
+        let mut task = row(
+            "task",
+            "task",
+            json!({ "task": { "status": "in_progress" } }),
+        );
+        task.metadata["task"]["subagent_prompt_injection"] = json!(block);
+
+        let current = task_payload_without_retired_entries(&store, "probe", &task).await;
+        assert_eq!(
+            current.metadata["task"]["subagent_prompt_injection"],
+            json!([
+                "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+                TASK_BLOCK_ENTRIES_HEADER,
+                "  - [fact] `fact-plain` (memory): The script lives in tools.",
+                "  - [fact] `fact-rule-prefixed-here` (memory): RULE: local note.",
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n"))
         );
     }
 
