@@ -567,18 +567,21 @@ pub(crate) mod tests {
         }
         pub(crate) fn with_default_principal(principal: &str) -> Self {
             let g = Self::empty();
-            let cfg_dir = g.home.join(".config").join("neurostrata");
-            std::fs::create_dir_all(&cfg_dir).expect("mkdir config");
-            // Write beside the file and rename it into place: a store opening
-            // in another test must never read a half-written config.
-            let staged = cfg_dir.join("config.json.tmp");
-            std::fs::write(
-                &staged,
-                format!(r#"{{"default_principal":"{}"}}"#, principal),
-            )
-            .expect("write config");
-            std::fs::rename(&staged, cfg_dir.join("config.json")).expect("publish config");
+            g.publish_default_principal(principal);
             g
+        }
+        pub(crate) fn publish_default_principal(&self, principal: &str) {
+            self.publish_config(&format!(r#"{{"default_principal":"{}"}}"#, principal));
+        }
+        /// Write the user config beside its final name and rename it into
+        /// place: a store opening in another test must never read it half
+        /// written.
+        pub(crate) fn publish_config(&self, contents: &str) {
+            let cfg_dir = self.home.join(".config").join("neurostrata");
+            std::fs::create_dir_all(&cfg_dir).expect("mkdir config");
+            let staged = cfg_dir.join("config.json.tmp");
+            std::fs::write(&staged, contents).expect("write config");
+            std::fs::rename(&staged, cfg_dir.join("config.json")).expect("publish config");
         }
     }
     impl Drop for HomeGuard {
@@ -604,12 +607,7 @@ pub(crate) mod tests {
         let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
         assert_eq!(current_authenticated_principal(), "first-principal");
-        let cfg = home
-            .home()
-            .join(".config")
-            .join("neurostrata")
-            .join("config.json");
-        std::fs::write(&cfg, r#"{"default_principal":"second-principal"}"#).unwrap();
+        home.publish_default_principal("second-principal");
         assert_eq!(current_authenticated_principal(), "second-principal");
         home.assert_isolated();
     }

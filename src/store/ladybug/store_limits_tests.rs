@@ -2,10 +2,6 @@ use super::*;
 
 const MIB: u64 = 1024 * 1024;
 
-/// Held by tests that set `NEUROSTRATA_BUFFER_POOL_MB` and by tests that load
-/// a config, since a config load rejects that variable.
-static LEGACY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn limits(pool: Option<u64>, cap: Option<u64>) -> (StoreLimits, Vec<String>) {
     resolve_store_limits(pool, cap, None, None)
 }
@@ -128,29 +124,53 @@ fn a_legacy_megabyte_env_value_is_rejected_and_never_sets_the_pool() {
 /// The env-reading wrapper itself is under test here, not only the pure
 /// `_at` helper: if `reject_legacy_pool_env` stopped reading
 /// `NEUROSTRATA_BUFFER_POOL_MB` or stopped forwarding its value, the
-/// assertions below fail. Serialized and scoped: the variable is
-/// process-wide, so the previous value is restored before the lock is
-/// released.
+/// assertions below fail.
 #[test]
 fn the_legacy_env_lookup_itself_rejects_a_set_megabyte_value() {
-    let _serial = LEGACY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let previous = std::env::var("NEUROSTRATA_BUFFER_POOL_MB").ok();
-    std::env::remove_var("NEUROSTRATA_BUFFER_POOL_MB");
-    assert!(
-        crate::config::reject_legacy_pool_env().is_ok(),
-        "an unset legacy variable is not an error"
-    );
-    std::env::set_var("NEUROSTRATA_BUFFER_POOL_MB", "768");
-    let err = crate::config::reject_legacy_pool_env()
-        .expect_err("the real env lookup must reject a set megabyte value");
-    assert!(
-        err.to_string()
-            .contains("NEUROSTRATA_BUFFER_POOL_BYTES=805306368"),
-        "{err}"
-    );
-    match previous {
-        Some(value) => std::env::set_var("NEUROSTRATA_BUFFER_POOL_MB", value),
-        None => std::env::remove_var("NEUROSTRATA_BUFFER_POOL_MB"),
+    // The variable is process-wide and every store open checks it, so it is
+    // set only in child copies of this test binary, never in this process.
+    const CHILD: &str = "NEUROSTRATA_TEST_LEGACY_ENV_CHILD";
+    match std::env::var(CHILD).as_deref() {
+        Ok("unset") => {
+            assert!(
+                crate::config::reject_legacy_pool_env().is_ok(),
+                "an unset legacy variable is not an error"
+            );
+            return;
+        }
+        Ok("set") => {
+            let err = crate::config::reject_legacy_pool_env()
+                .expect_err("the real env lookup must reject a set megabyte value");
+            assert!(
+                err.to_string()
+                    .contains("NEUROSTRATA_BUFFER_POOL_BYTES=805306368"),
+                "{err}"
+            );
+            return;
+        }
+        _ => {}
+    }
+    let exe = std::env::current_exe().expect("the test binary");
+    for mode in ["unset", "set"] {
+        let mut child = std::process::Command::new(&exe);
+        child
+            .args([
+                "--exact",
+                "store::ladybug::store_limits_tests::the_legacy_env_lookup_itself_rejects_a_set_megabyte_value",
+                "--test-threads=1",
+            ])
+            .env(CHILD, mode)
+            .env_remove("NEUROSTRATA_BUFFER_POOL_MB");
+        if mode == "set" {
+            child.env("NEUROSTRATA_BUFFER_POOL_MB", "768");
+        }
+        let out = child.output().expect("run the child test");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "the {mode} child must run this test and pass: {said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
 
@@ -182,7 +202,6 @@ fn with_limits_on_installs_the_backstop_and_pool_in_the_engine_config() {
 /// file should be) refuses the open.
 #[test]
 fn only_a_missing_config_file_means_defaults() {
-    let _serial = LEGACY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     assert_eq!(store_limits_from(&path), (None, None), "missing file");
