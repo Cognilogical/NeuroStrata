@@ -569,11 +569,15 @@ pub(crate) mod tests {
             let g = Self::empty();
             let cfg_dir = g.home.join(".config").join("neurostrata");
             std::fs::create_dir_all(&cfg_dir).expect("mkdir config");
+            // Write beside the file and rename it into place: a store opening
+            // in another test must never read a half-written config.
+            let staged = cfg_dir.join("config.json.tmp");
             std::fs::write(
-                cfg_dir.join("config.json"),
+                &staged,
                 format!(r#"{{"default_principal":"{}"}}"#, principal),
             )
             .expect("write config");
+            std::fs::rename(&staged, cfg_dir.join("config.json")).expect("publish config");
             g
         }
     }

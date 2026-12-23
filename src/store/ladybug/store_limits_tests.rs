@@ -2,6 +2,10 @@ use super::*;
 
 const MIB: u64 = 1024 * 1024;
 
+/// Held by tests that set `NEUROSTRATA_BUFFER_POOL_MB` and by tests that load
+/// a config, since a config load rejects that variable.
+static LEGACY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn limits(pool: Option<u64>, cap: Option<u64>) -> (StoreLimits, Vec<String>) {
     resolve_store_limits(pool, cap, None, None)
 }
@@ -129,7 +133,6 @@ fn a_legacy_megabyte_env_value_is_rejected_and_never_sets_the_pool() {
 /// released.
 #[test]
 fn the_legacy_env_lookup_itself_rejects_a_set_megabyte_value() {
-    static LEGACY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _serial = LEGACY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let previous = std::env::var("NEUROSTRATA_BUFFER_POOL_MB").ok();
     std::env::remove_var("NEUROSTRATA_BUFFER_POOL_MB");
@@ -179,6 +182,7 @@ fn with_limits_on_installs_the_backstop_and_pool_in_the_engine_config() {
 /// file should be) refuses the open.
 #[test]
 fn only_a_missing_config_file_means_defaults() {
+    let _serial = LEGACY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     assert_eq!(store_limits_from(&path), (None, None), "missing file");
@@ -195,9 +199,25 @@ fn only_a_missing_config_file_means_defaults() {
     );
 
     std::fs::write(&path, b"{ not json").unwrap();
-    let malformed = std::panic::catch_unwind(|| store_limits_from(&path));
-    assert!(malformed.is_err(), "a malformed config must refuse");
+    let malformed = refusal(|| store_limits_from(&path));
+    assert!(
+        malformed.contains("could not read") && malformed.contains("line 1"),
+        "a malformed config must refuse as unparsable: {malformed}"
+    );
 
-    let folder = std::panic::catch_unwind(|| store_limits_from(dir.path()));
-    assert!(folder.is_err(), "a folder at the config path must refuse");
+    let folder = refusal(|| store_limits_from(dir.path()));
+    assert!(
+        folder.contains("could not read") && folder.contains("Could not read config"),
+        "a folder at the config path must refuse as unreadable: {folder}"
+    );
+}
+
+/// The panic message of `f`, which must panic.
+fn refusal(f: impl FnOnce() -> (Option<u64>, Option<u64>) + std::panic::UnwindSafe) -> String {
+    let payload = std::panic::catch_unwind(f).expect_err("the store open must refuse");
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
 }

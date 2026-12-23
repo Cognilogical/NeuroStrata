@@ -3157,7 +3157,7 @@ fn store_limits_from(path: &std::path::Path) -> (Option<u64>, Option<u64>) {
         Ok(config) => (config.store.buffer_pool_bytes, config.store.max_db_bytes),
         Err(e) if is_not_found(&e) => (None, None),
         Err(e) => panic!(
-            "could not read {} for store limits, refusing to open without the configured                      cap: {e}. Fix the config, or remove it to use the built-in defaults.",
+            "could not read {} for store limits, refusing to open without the configured cap: {e}. Fix the config, or remove it to use the built-in defaults.",
             path.display()
         ),
     }
