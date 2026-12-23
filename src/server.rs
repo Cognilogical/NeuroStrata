@@ -4055,6 +4055,9 @@ async fn forward_mcp_request(
 }
 
 pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
+    let addr = crate::daemon_addr::current_result()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let mcp_url = addr.url("/mcp");
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin).lines();
@@ -4099,8 +4102,7 @@ pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
         // reports every tool as broken.
         let waiting_since = std::time::Instant::now();
         let response = loop {
-            let attempt =
-                forward_mcp_request(&client, "http://127.0.0.1:34343/mcp", &request).await;
+            let attempt = forward_mcp_request(&client, &mcp_url, &request).await;
 
             let still_starting = should_wait_for_startup(
                 daemon_has_answered,
@@ -4159,13 +4161,16 @@ pub async fn start_mcp_proxy(origin: DaemonOrigin) -> io::Result<()> {
             }
             Err(e) => {
                 let cause = if e.is_connect() && !daemon_has_answered {
-                    "this process started one, but it has not begun listening on                      127.0.0.1:34343 within the startup budget -- a first run                      downloads the embedding model, which can take several                      minutes; raise NEUROSTRATA_DAEMON_STARTUP_SECS, or run                      `neurostrata-mcp daemon` in a terminal to watch it start"
+                    format!(
+                        "this process started one, but it has not begun listening on {} within the startup budget -- a first run downloads the embedding model, which can take several minutes; raise NEUROSTRATA_DAEMON_STARTUP_SECS, or run `neurostrata-mcp daemon` in a terminal to watch it start",
+                        addr.addr()
+                    )
                 } else if e.is_connect() {
-                    "it is not running or is not listening on 127.0.0.1:34343"
+                    format!("it is not running or is not listening on {}", addr.addr())
                 } else if e.is_timeout() {
-                    "it did not answer in time; the work may still be running"
+                    "it did not answer in time; the work may still be running".to_string()
                 } else {
-                    "the request to it failed"
+                    "the request to it failed".to_string()
                 };
                 answer_with_error(
                     &mut writer,
@@ -18355,6 +18360,22 @@ mod tests {
     /// against the token-enforcing daemon -- the proxy is the product's
     /// primary client surface. A recording stub stands in for the daemon
     /// and captures the Authorization header of the forwarded request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_refuses_a_non_loopback_address_before_reading_stdin() {
+        let _lock = crate::test_support::env_test_lock();
+        let _addr =
+            crate::rebac::tests::EnvGuard::set(crate::daemon_addr::ENV_ADDR, "0.0.0.0:34343");
+        let err = super::start_mcp_proxy(super::DaemonOrigin::AlreadyRunning)
+            .await
+            .expect_err("non-loopback proxy address must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let said = err.to_string();
+        assert!(
+            said.contains("loopback-only") && said.contains("non-loopback"),
+            "the proxy refusal must name the loopback restriction: {said}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn proxy_forwards_the_daemon_bearer_token() {
         let _lock = token_file_test_lock();
