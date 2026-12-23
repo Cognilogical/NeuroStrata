@@ -14,6 +14,17 @@ module gate (`#[cfg(..)]`, `#![cfg(..)]`) it had at base; (10) no `mod.rs` sits
 under `src/store/ladybug/`; (11) every `pub` group in declaration position is
 the base list with the `--visibility` file applied, exactly.
 
+Rule 11 records each `pub` group as (offset, name, visibility). The offset
+counts the tokens the visibility-stripped stream keeps, so a record is pinned to
+its declaration: a `pub` that moves to another field or method has another
+offset even when its name is unchanged, while a `pub` inserted ahead of an
+existing one shifts nothing. The name is the following identifier, skipping
+declaration keywords, or failing that the following token. A `(` directly after
+`pub` restricts the visibility only when it starts `crate`, `self`, `super` or
+`in`; `pub (u8, u8)` is a plain `pub` on a tuple type.
+
+`--visibility` is required in both modes, so rule 11 cannot be switched off.
+
 `--base` is a source root: the tree the slice starts from. A manifest is not
 accepted, because a manifest generated from any tree proves nothing about the
 real base.
@@ -54,6 +65,8 @@ ADDED_KINDS = ("mod", "use")
 GATE_IDENTS = frozenset({"cfg", "cfg_attr", "path"})
 CHANGE_FIELDS = {"from_key", "to_key", "from_hash", "to_hash", "reason"}
 VISIBILITY = re.compile(r"^(?:pub|pub\(.+\))?$")
+# The only identifiers that turn `pub (..)` into a restriction on a visibility.
+RESTRICTIONS = frozenset({"crate", "in", "self", "super"})
 # Tokens that stand between a visibility and the name it applies to.
 VISIBILITY_KEYWORDS = frozenset(
     {
@@ -253,6 +266,50 @@ def _signature_commas(tokens):
     return found
 
 
+def _is_use_item(tokens):
+    """Whether the item is a `use` declaration, past its attributes and visibility."""
+    index = 0
+    while index < len(tokens):
+        bracket = _attribute_start(tokens, index)
+        if bracket is not None:
+            index = SPLIT.match_delim(tokens, bracket)
+            continue
+        text = tokens[index].text
+        if text == "pub":
+            index += 1
+            if index < len(tokens) and tokens[index].text == "(" and _restriction(tokens, index):
+                index = SPLIT.match_delim(tokens, index)
+            continue
+        return text == "use"
+    return False
+
+
+def _use_group_commas(tokens):
+    """Indexes of a trailing comma before the `}` of a multi-line `use` group.
+
+    rustfmt wraps a `use` that a widened visibility made too long and adds that
+    comma. Anywhere else a comma is a token of the code, so it stays.
+    """
+    found = set()
+    if not _is_use_item(tokens):
+        return found
+    index = 0
+    while index < len(tokens):
+        if tokens[index].text == "{":
+            close = SPLIT.match_delim(tokens, index)
+            comma = close - 2
+            if (
+                comma > index
+                and tokens[comma].text == ","
+                and tokens[close].line != tokens[comma].line
+            ):
+                found.add(comma)
+            index = close
+            continue
+        index += 1
+    return found
+
+
 def strip_visibility(tokens):
     """(text, joint) of every token, with each declaration-position `pub`/`pub(..)` removed.
 
@@ -263,8 +320,41 @@ def strip_visibility(tokens):
     a `pub` token is an argument or a body token, not a visibility modifier, so
     stripping it there would hide a real change.
     """
-    texts, index = [], 0
-    dropped = _signature_commas(tokens)
+    return _strip_and_record(tokens)[0]
+
+
+def _restriction(tokens, index):
+    """Whether the `(` at *index* restricts a visibility, rather than starting a type."""
+    if index + 1 >= len(tokens):
+        return False
+    first = tokens[index + 1]
+    return first.kind == "ident" and _bare(first.text) in RESTRICTIONS
+
+
+def _record_name(tokens, index):
+    """The name the `pub` group ending at *index* applies to."""
+    cursor = index
+    while cursor < len(tokens):
+        candidate = tokens[cursor]
+        if candidate.kind == "ident" and _bare(candidate.text) not in VISIBILITY_KEYWORDS:
+            return _bare(candidate.text)
+        if candidate.text in (";", "{", "(", ")", ",", ":"):
+            break
+        cursor += 1
+    return tokens[index].text if index < len(tokens) else ""
+
+
+def _strip_and_record(tokens):
+    """One walk for rules 2 and 11: (stripped texts, visibility records).
+
+    Each record is (offset, name, visibility). The offset counts the tokens the
+    stripped stream keeps, so a record is pinned to its declaration position:
+    a `pub` that moves to another field, method or item has another offset even
+    when its name is unchanged, and inserting a `pub` ahead of one does not
+    shift it.
+    """
+    texts, records, index = [], [], 0
+    dropped = _signature_commas(tokens) | _use_group_commas(tokens)
     while index < len(tokens):
         text = tokens[index].text
         if index in dropped:
@@ -290,13 +380,19 @@ def strip_visibility(tokens):
                 index = close
             continue
         if text == "pub":
+            offset = len(texts)
             index += 1
-            if index < len(tokens) and tokens[index].text == "(":
-                index = SPLIT.match_delim(tokens, index)
+            if index < len(tokens) and tokens[index].text == "(" and _restriction(tokens, index):
+                close = SPLIT.match_delim(tokens, index)
+                visibility = "pub(" + " ".join(t.text for t in tokens[index + 1 : close - 1]) + ")"
+                index = close
+            else:
+                visibility = "pub"
+            records.append((offset, _record_name(tokens, index), _compact(visibility)))
             continue
         texts.append((text, tokens[index].joint))
         index += 1
-    return texts
+    return texts, records
 
 
 def _compact(text):
@@ -305,66 +401,27 @@ def _compact(text):
 
 
 def _visibility_records(tokens):
-    """(name, occurrence, visibility) for every `pub` group in declaration position.
+    """(offset, name, visibility) for every `pub` group in declaration position.
 
     A `pub` inside an attribute, a macro invocation or a `macro_rules!` body is
-    an argument or a body token, not a visibility, so it is skipped. The name is
-    the following identifier, or the following token where a group before a type
-    has no name of its own, and occurrence counts earlier records of that name.
+    an argument or a body token, not a visibility, so it is skipped.
     """
-    records, seen, index = [], {}, 0
-    while index < len(tokens):
-        bracket = _attribute_start(tokens, index)
-        if bracket is not None:
-            index = SPLIT.match_delim(tokens, bracket)
-            continue
-        text = tokens[index].text
-        if text == "!":
-            index += 1
-            if index < len(tokens) and tokens[index].kind == "ident":
-                index += 1  # the name in `macro_rules! name`
-            if index < len(tokens) and tokens[index].text in ("(", "[", "{"):
-                index = SPLIT.match_delim(tokens, index)
-            continue
-        if text != "pub":
-            index += 1
-            continue
-        index += 1
-        if index < len(tokens) and tokens[index].text == "(":
-            close = SPLIT.match_delim(tokens, index)
-            visibility = "pub(" + " ".join(t.text for t in tokens[index + 1 : close - 1]) + ")"
-            index = close
-        else:
-            visibility = "pub"
-        name, cursor = None, index
-        while cursor < len(tokens):
-            candidate = tokens[cursor]
-            if candidate.kind == "ident" and _bare(candidate.text) not in VISIBILITY_KEYWORDS:
-                name = _bare(candidate.text)
-                break
-            if candidate.text in (";", "{", "(", ")", ",", ":"):
-                break
-            cursor += 1
-        if name is None:
-            name = tokens[index].text if index < len(tokens) else ""
-        occurrence = seen.get(name, 0)
-        seen[name] = occurrence + 1
-        records.append((name, occurrence, _compact(visibility)))
-    return records
+    return _strip_and_record(tokens)[1]
 
 
 def _render(records):
     if not records:
         return "nothing"
-    return ", ".join(f"{name}[{occurrence}]={visibility}" for name, occurrence, visibility in records)
+    return ", ".join(f"@{offset} {name}={visibility}" for offset, name, visibility in records)
 
 
 def _visibility_failures(entries, base_tokens, current_tokens, claimed):
-    """Rule 11: head visibility is the base list with only the file's entries applied.
+    """Rule 11: head visibility is the base records with only the file's entries applied.
 
-    The file widens a base-private declaration by naming it, so a record is
-    expected at every `pub` group either tree has, plus one for each name the
-    file adds. `""` takes a record away.
+    A record is expected at every `pub` group the base has, at the offset the
+    base pins it to, so an unlisted widening, narrowing or move fails even when
+    the name is unchanged. The file names a base-private declaration to widen
+    it, and `""` takes a record away.
     """
     failures = []
     for new_key in sorted(claimed):
@@ -372,31 +429,28 @@ def _visibility_failures(entries, base_tokens, current_tokens, claimed):
         base_records = _visibility_records(base_tokens[old_key])
         head_records = _visibility_records(current_tokens[new_key])
         listed = entries.get(new_key, {})
-        base = {(name, occurrence): visibility for name, occurrence, visibility in base_records}
-        head = {(name, occurrence) for name, occurrence, _ in head_records}
-        names = {name for name, _, _ in base_records} | {name for name, _, _ in head_records}
+        base_names = {name for _, name, _ in base_records}
+        head_at = {}
+        for offset, name, _ in head_records:
+            head_at.setdefault(name, []).append(offset)
         for name in sorted(listed):
-            if name not in names:
+            if name not in base_names and name not in head_at:
                 failures.append(
                     f"unused visibility entry: {new_key}:{name} (neither tree "
                     "declares such a visibility)"
                 )
         expected = [
-            (
-                name,
-                occurrence,
-                _compact(listed[name])
-                if name in listed
-                else base.get((name, occurrence), ""),
-            )
-            for name, occurrence, _ in head_records
+            (offset, name, _compact(listed[name]) if name in listed else visibility)
+            for offset, name, visibility in base_records
         ]
-        expected.extend(
-            (name, occurrence, _compact(listed.get(name, visibility)))
-            for (name, occurrence), visibility in base.items()
-            if (name, occurrence) not in head
-        )
-        expected = [record for record in expected if record[2]]
+        for name in sorted(listed):
+            if name in base_names:
+                continue
+            expected.extend(
+                (offset, name, _compact(listed[name])) for offset in head_at.get(name, [])
+            )
+        expected = sorted(record for record in expected if record[2])
+        head_records = sorted(head_records)
         if expected != head_records:
             failures.append(
                 f"visibility: {new_key}: the visibility file predicts {_render(expected)}, "
@@ -719,34 +773,57 @@ def _archive(root, revision, dest):
     return dest
 
 
-def _key_module(key):
-    """The module a destination key names, from its `kind:module::tail` form."""
-    rest = key.partition(":")[2]
-    return rest.rpartition("::")[0] or rest
+def _head_files(root):
+    """Every path at HEAD, read from the tree and not the worktree."""
+    return _git(root, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines()
 
 
-def _retained_markers(root):
-    """Move-map markers present at HEAD, read from the tree and not the worktree."""
-    listing = _git(root, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines()
+def _retained_markers(listing):
+    """Move-map markers present at HEAD and not replaced by this change."""
     return sorted(path for path in listing if MARKER.match(path))
 
 
-def _reland_failures(root, head_dir, added):
+def _nested_mod_rs(listing):
+    """Rule 10 at HEAD: `mod.rs` files below `src/store/ladybug/`."""
+    prefix = SPLIT.LAYOUT_CHILD_DIR_REL + "/"
+    return sorted(
+        path
+        for path in listing
+        if path.startswith(prefix) and path.rsplit("/", 1)[-1] == "mod.rs"
+    )
+
+
+def _names_file(targets, path, keys, by_key):
+    """Whether any destination *targets* key lands in *path*.
+
+    Resolution goes through the scanner, not through the key text: an `impl` key
+    embeds `::` in its header, so a target cannot be split into module and tail.
+    """
+    return any(target in keys or by_key.get(target, {}).get("file") == path for target in targets)
+
+
+def _reland_failures(listing, head_dir, added):
     """The re-land rule: a retained marker already names a file this change adds."""
-    named = {}
-    for marker in _retained_markers(root):
-        for target in load_move_map(head_dir / marker).values():
-            named.setdefault(_key_module(target), marker)
+    head_items, _ = _scan(head_dir)
+    by_key = {item["key"]: item for item in head_items}
+    keys_of = {}
+    for item in head_items:
+        keys_of.setdefault(item["file"], set()).add(item["key"])
+    retained = [
+        (marker, list(load_move_map(head_dir / marker).values()))
+        for marker in _retained_markers(listing)
+    ]
     failures = []
     for path in sorted(added):
-        module = "::".join(SPLIT.module_path_for_file(head_dir, head_dir / path))
-        marker = named.get(module)
-        if marker is not None:
-            failures.append(
-                f"re-land: {path} is a destination file of the retained move-map marker "
-                f"{marker}, and this change adds or modifies no marker; a re-land needs "
-                "new map, delta and visibility filenames"
-            )
+        keys = keys_of.get(path, set())
+        for marker, targets in retained:
+            if _names_file(targets, path, keys, by_key):
+                failures.append(
+                    f"re-land: {path} holds a destination of the retained move-map marker "
+                    f"{marker}, and this change adds or modifies no marker; a re-land needs "
+                    "new map, delta and visibility filenames"
+                )
+                break
     return failures
 
 
@@ -756,24 +833,31 @@ def run_ci(base_ref, root):
     if not merge_base:
         raise MoveError(f"no merge base between {base_ref} and HEAD")
     statuses = _name_status(root, merge_base)
+    listing = _head_files(root)
+    nested = _nested_mod_rs(listing)
+    if nested:
+        raise MoveError(
+            f"nested module root: {nested[0]} is forbidden; the module root is "
+            f"{SPLIT.LAYOUT_ROOT_REL}"
+        )
     markers = {path: status for status, path in statuses if MARKER.match(path)}
     deleted = sorted(path for path, status in markers.items() if status == "D")
     if deleted:
         raise MoveError(f"move-map marker was deleted: {deleted[0]}")
+    added = [
+        path
+        for status, path in statuses
+        if status == "A"
+        and path.startswith(SPLIT.LAYOUT_CHILD_DIR_REL + "/")
+        and path.endswith(".rs")
+    ]
     if not markers:
-        added = [
-            path
-            for status, path in statuses
-            if status == "A"
-            and path.startswith(SPLIT.LAYOUT_CHILD_DIR_REL + "/")
-            and path.endswith(".rs")
-        ]
         if not added:
             print("no store slice in this change")
             return 0
         with tempfile.TemporaryDirectory(prefix="store-move-ci-") as tmp:
             head_dir = _archive(root, "HEAD", Path(tmp) / "head")
-            failures = _reland_failures(root, head_dir, added)
+            failures = _reland_failures(listing, head_dir, added)
         if failures:
             for failure in failures:
                 print(f"FAIL: {failure}", file=sys.stderr)
@@ -817,16 +901,17 @@ def main(argv=None):
             if not args.base_ref:
                 parser.error("ci mode needs --base-ref")
             return run_ci(args.base_ref, args.root)
-        missing = [name for name in ("base", "move_map", "delta") if not getattr(args, name)]
+        missing = [
+            name for name in ("base", "move_map", "delta", "visibility") if not getattr(args, name)
+        ]
         if missing:
             parser.error(f"missing --{' --'.join(missing)}")
-        visibility = load_visibility(args.visibility) if args.visibility else None
         return verify(
             args.base,
             args.root,
             load_move_map(args.move_map),
             *load_delta(args.delta),
-            visibility=visibility,
+            visibility=load_visibility(args.visibility),
         )
     except (MoveError, SPLIT.VerifierError, subprocess.CalledProcessError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)

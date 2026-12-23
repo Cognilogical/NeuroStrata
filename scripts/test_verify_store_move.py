@@ -246,7 +246,16 @@ class GateCase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="store-move-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def gate(self, base, head, renames, delta, base_path=None, visibility=None):
+    def gate(
+        self,
+        base,
+        head,
+        renames,
+        delta,
+        base_path=None,
+        visibility=None,
+        omit_visibility=False,
+    ):
         map_path = self.tmp / "move-map.json"
         map_path.write_text(
             renames if isinstance(renames, str) else json.dumps({"renames": renames}),
@@ -266,10 +275,12 @@ class GateCase(unittest.TestCase):
             "--delta",
             str(delta_path),
         ]
-        if visibility is not None:
+        if not omit_visibility:
             visibility_path = self.tmp / "move-visibility.json"
             visibility_path.write_text(
-                visibility if isinstance(visibility, str) else json.dumps(visibility),
+                visibility
+                if isinstance(visibility, str)
+                else json.dumps({} if visibility is None else visibility),
                 encoding="utf-8",
             )
             args += ["--visibility", str(visibility_path)]
@@ -533,7 +544,11 @@ class GateTest(GateCase):
             "reason": "field visibility narrowed to pub(crate)",
         }
         code, output = self.gate(
-            base, head, {}, {"additions": [], "changes": [change]}
+            base,
+            head,
+            {},
+            {"additions": [], "changes": [change]},
+            visibility={"struct:store::ladybug::Alpha": {"count": "pub(crate)"}},
         )
         self.assertEqual(code, 0, output)
         self.assertIn("change: struct:store::ladybug::Alpha", output)
@@ -762,6 +777,7 @@ class GateTest(GateCase):
             head,
             {},
             {"additions": [], "changes": self.changes(base, head, {}, "widened")},
+            visibility={"fn:store::ladybug::pick": {"pick": "pub(super)"}},
         )
         self.assertEqual(code, 0, output)
 
@@ -778,6 +794,7 @@ class GateTest(GateCase):
             head,
             {},
             {"additions": [], "changes": self.changes(base, head, {}, "widened")},
+            visibility={"fn:store::ladybug::pick": {"pick": "pub(super)"}},
         )
         self.assertEqual(code, 0, output)
 
@@ -1094,6 +1111,76 @@ class GateTest(GateCase):
         code, output = self.visible(BASE_MAIN, '{"fn:store::ladybug::alpha_one": "pub"}')
         self.assertFails((code, output), "malformed visibility")
 
+    # -- R1: a record is pinned to its position, not only to its name ------
+    def pair(self, base_main, head_main, visibility=None):
+        base = self.make_root("base", base_main)
+        head = self.make_root("head", head_main)
+        return self.gate(
+            base,
+            head,
+            {},
+            {"additions": [], "changes": self.changes(base, head, {}, "visibility only")},
+            visibility=visibility,
+        )
+
+    def test_field_visibility_position_is_checked(self):
+        code, output = self.pair(
+            "pub struct Pair(pub u8, u8);\n", "pub struct Pair(u8, pub u8);\n"
+        )
+        self.assertFails((code, output), "visibility", "struct:store::ladybug::Pair")
+
+    def test_field_visibility_position_is_checked_backwards(self):
+        code, output = self.pair(
+            "pub struct Pair(u8, pub u8);\n", "pub struct Pair(pub u8, u8);\n"
+        )
+        self.assertFails((code, output), "visibility", "struct:store::ladybug::Pair")
+
+    def test_array_field_visibility_position_is_checked(self):
+        code, output = self.pair(
+            "pub struct Pair(pub [u8; 1], [u8; 1]);\n",
+            "pub struct Pair([u8; 1], pub [u8; 1]);\n",
+        )
+        self.assertFails((code, output), "visibility", "struct:store::ladybug::Pair")
+
+    def test_named_field_visibility_position_is_checked(self):
+        code, output = self.pair(
+            "pub struct Pair {\n    pub first: [u8; 1],\n    second: [u8; 1],\n}\n",
+            "pub struct Pair {\n    first: [u8; 1],\n    pub second: [u8; 1],\n}\n",
+        )
+        self.assertFails((code, output), "visibility", "struct:store::ladybug::Pair")
+
+    # -- R5: `--visibility` is not optional -------------------------------
+    def test_verify_mode_requires_the_visibility_file(self):
+        base = self.make_root("base", BASE_MAIN)
+        head = self.make_root("head", BASE_MAIN)
+        code, output = self.gate(
+            base, head, {}, {"additions": [], "changes": []}, omit_visibility=True
+        )
+        self.assertFails((code, output), "missing --visibility")
+
+    # -- R6: `pub (u8, u8)` is a visibility on a tuple type ---------------
+    def test_type_change_after_pub_is_not_a_visibility_change(self):
+        code, output = self.pair(
+            "pub struct Pair(pub (u8, u8));\n", "pub struct Pair(pub (u8, u16));\n"
+        )
+        self.assertFails((code, output), "differ", "visibility")
+
+    # -- R3: a rustfmt-wrapped `use` group keeps its meaning --------------
+    def test_rustfmt_wrapped_use_group_passes(self):
+        base_main = "use crate::store::ladybug::{alpha_one};\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        head_main = (
+            "use crate::store::ladybug::{\n    alpha_one,\n};\n\n"
+            "pub fn alpha_one() -> u32 {\n    1\n}\n"
+        )
+        code, output = self.pair(base_main, head_main)
+        self.assertEqual(code, 0, output)
+
+    def test_single_line_use_trailing_comma_still_differs(self):
+        base_main = "use crate::store::ladybug::{alpha_one};\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        head_main = "use crate::store::ladybug::{alpha_one,};\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        code, output = self.pair(base_main, head_main)
+        self.assertFails((code, output), "differ", "visibility")
+
 
 class RealTreeTest(GateCase):
     """Moves the three M2a spans of the real tree, cut at the base commit.
@@ -1331,6 +1418,12 @@ class CiModeTest(GateCase):
         code, output = self.gate_ci()
         self.assertEqual(code, 0, output)
         self.assertIn("conserved", output)
+
+    # -- R2: the mod.rs ban does not depend on a marker --------------------
+    def test_nested_mod_rs_without_a_marker_fails(self):
+        self.commit_slice(HEAD_MAIN, {"child/mod.rs": CHILD})
+        code, output = self.gate_ci()
+        self.assertFails((code, output), "mod.rs", "src/store/ladybug/child/mod.rs")
 
     def test_marker_with_changed_body_fails(self):
         self.stage_move(child=CHILD.replace("    1", "    11"))
