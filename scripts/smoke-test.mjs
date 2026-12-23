@@ -1088,6 +1088,9 @@ const claude = {
       subagent_type: 'general-purpose'
     }
   }),
+  // Claude Code may run the subagent in the background; the parent then
+  // ends its turn and gets a new one when the subagent's notice arrives.
+  waitChild: { say: 'Waiting for the subagent.' },
   setup(p) {
     const server = { type: 'stdio', command: NEW, args: [] }
     fs.writeFileSync(
