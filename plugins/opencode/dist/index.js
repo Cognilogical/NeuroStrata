@@ -3816,8 +3816,10 @@ function wsValidateState(value, scope) {
         return null;
     if (!wsU32(rec.turn_seq) ||
         (Object.hasOwn(rec, 'rule_window_seq') && !wsU32(rec.rule_window_seq)) ||
-        !wsU32(rec.used_frame_bytes) ||
-        rec.used_frame_bytes > WORKING_SET_MAX_FRAME_BYTES)
+        // The frame budget bounds the lines that are not rules; a whole Golden
+        // Rule may carry a frame past it (rule 7760cf16), and that frame's byte
+        // count must not make the state unsaveable.
+        !wsU32(rec.used_frame_bytes))
         return null;
     if (rec.max_frame_bytes !== WORKING_SET_MAX_FRAME_BYTES ||
         !wsU32(rec.max_idle_turns) ||
@@ -4206,115 +4208,6 @@ export function evaluateWorkingSetStrideFold(input) {
         ? 'fold_into_quantized_stub'
         : 'retain_raw_message';
 }
-/** A `neurostrata_get_memory` reply, read back into its id, type and whole
- *  content. The trailing lines the reply adds after the content (anchors,
- *  related ids, governs, a governs note) are taken off the end, in the
- *  reverse of the order the daemon writes them, so the content is never
- *  cut short. A reply with a banner (a deprecated or bounded row) or an
- *  attempt line is not an active rule: null. */
-function wsParseMemoryReply(text) {
-    const head = /^--- Memory ID: (\S+) ---\nType: ([a-z_]+)\nContent: /u.exec(text);
-    if (!head)
-        return null;
-    let content = text.slice(head[0].length);
-    for (const trailer of [
-        /\nNOTE: the prose above lists Governs [^\n]*$/u,
-        /\nGoverns: \[[^\n]*\]$/u,
-        /\nContained By: \[[^\n]*\]$/u,
-        /\nRelated Nodes: \[[^\n]*\]$/u,
-        /\nCode Graph Locations: [^\n]*$/u,
-        /\nFile Location: [^\n]*$/u
-    ])
-        content = content.replace(trailer, '');
-    return { id: head[1], type: head[2], content };
-}
-/** Left-out rules this process already fetched, by namespace and id: a
- *  hook process reads the session file several times and asks the daemon
- *  once per rule. A failed read is not remembered: the next read asks
- *  again, as a context still owed rules does (rule 23aaab4a). */
-const wsFetchedGoldenRules = new Map();
-/** Fetch one Golden Rule the session file named but left out, whole, with
- *  the read an agent would use (`neurostrata_get_memory`, the project's
- *  namespace, else global). Null when it cannot be read whole: it then
- *  stays named, never shown cut. */
-async function wsFetchGoldenRule(namespace, id, turn) {
-    const memo = `${namespace}\0${id}`;
-    const known = wsFetchedGoldenRules.get(memo);
-    if (known)
-        return { ...known, last_touched_turn: turn };
-    let node = null;
-    if (mcpClient && wsText(id, 128))
-        for (const where of namespace === 'global'
-            ? ['global']
-            : [namespace, 'global']) {
-            let reply = null;
-            try {
-                reply = wsParseMemoryReply(await mcpClient.callTool('neurostrata_get_memory', {
-                    id,
-                    namespace: where
-                }));
-            }
-            catch {
-                break;
-            }
-            if (!reply)
-                continue;
-            // The same line the session file writes for a rule it packs.
-            const summary = wsNormalizedText(`[${reply.type}] ${reply.id}: ${reply.content.replace(/\n/gu, ' ')}`).trim();
-            if (Buffer.byteLength(summary) > WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES) {
-                console.error(`[NeuroStrata] warning: Golden Rule ${wsEscapeFrameToken(id).slice(0, 200)} is over ${WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES} bytes; it is named in the frame and neurostrata_get_memory shows it whole.`);
-                break;
-            }
-            const rule = {
-                id: `rule:${wsSha(summary)}`,
-                kind: 'golden_rule',
-                // The left-out id it was fetched for, so the session file's list
-                // finds it again (wsGoldenRootKey).
-                label: id,
-                summary,
-                governing_ids: [],
-                byte_cost: 1,
-                last_touched_turn: turn,
-                expand_tool: 'neurostrata_get_snapshot',
-                memory_type: WS_LEFT_OUT_RULE
-            };
-            rule.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(rule, 'roots'));
-            node = rule;
-            break;
-        }
-    if (node)
-        wsFetchedGoldenRules.set(memo, node);
-    return node;
-}
-/** Make the rules the session file left out part of the working set,
- *  whole, so every frame can deliver them (rule 62b965e6: recall must not
- *  wait for the agent to fetch). A fetched rule the file no longer names is
- *  dropped, so a removed or corrected rule never lingers; other stored rules
- *  are kept but not shown while the file has rules (wsRuleSet). A rule that
- *  cannot be fetched stays out and is named by every frame. */
-function wsAdoptLeftOutRules(scope, state) {
-    const session = wsSessionRules(wsActiveParent(scope));
-    if (!session.present)
-        return state;
-    const named = new Set(session.leftOutIds);
-    const kept = state.roots.filter((node) => node.kind !== 'golden_rule' ||
-        node.memory_type !== WS_LEFT_OUT_RULE ||
-        named.has(node.label));
-    const have = new Set(kept
-        .filter((node) => node.kind === 'golden_rule')
-        .map((node) => wsGoldenRootKey(node) ?? node.id));
-    const missing = session.leftOutIds.filter((id) => !have.has(id));
-    const pruned = kept.length === state.roots.length ? state : { ...state, roots: kept };
-    // Nothing to fetch: no await, so a caller's interleaving is unchanged.
-    if (missing.length === 0 || !mcpClient)
-        return pruned;
-    return Promise.all(missing.map((id) => wsFetchGoldenRule(scope.namespace, id, state.turn_seq))).then((fetched) => {
-        const found = fetched.filter((node) => !!node);
-        return found.length === 0
-            ? pruned
-            : { ...pruned, roots: [...pruned.roots, ...found] };
-    });
-}
 /** Load and strictly validate the reconstructible local L1 cache. */
 export async function loadWorkingSet(scopeInput) {
     const active = wsScope(scopeInput);
@@ -4332,7 +4225,7 @@ export async function loadWorkingSet(scopeInput) {
             ? loaded.parent.working_set
             : undefined;
     if (raw === undefined)
-        return wsAdoptLeftOutRules(active, clean);
+        return clean;
     const inspected = wsInspectWorkingSet(raw, active);
     if (inspected.refusal === 'newer') {
         // A newer-epoch working set that this build cannot adopt is refused:
@@ -4347,7 +4240,7 @@ export async function loadWorkingSet(scopeInput) {
         // file itself stays byte-identical.
         return inspected.state ?? clean;
     }
-    return wsAdoptLeftOutRules(active, inspected.state ?? clean);
+    return inspected.state ?? clean;
 }
 /** Merge only working_set into a valid parent session file, best effort. */
 export async function persistWorkingSet(scopeInput, stateInput) {
@@ -5276,8 +5169,11 @@ export function renderWorkingSetFrame(state, activeSession, options) {
             .map((stub) => ({ line: `[ToolStub] ${stub.pointer}\n` }))
     ];
     // A window of rules may take the whole frame, or more (a rule is never
-    // cut to fit): the working lines get only what is left.
-    let used = baseBytes + Buffer.byteLength(window.body) + taskHeaderBytes;
+    // cut to fit): the working lines get only what is left. A frame that
+    // omits the rules charges only what it sends.
+    let used = (options?.omitGoldenRules
+        ? baseBytes - Buffer.byteLength(goldenHeading)
+        : baseBytes + Buffer.byteLength(window.body)) + taskHeaderBytes;
     for (const candidate of candidates) {
         // baseBytes already carries the frame close: charging it again per
         // candidate would defer a line that exactly fits the budget.
@@ -5370,34 +5266,23 @@ function wsSessionRules(activeSession) {
         unnamed: Math.max(more - leftOutIds.length, capped ? 1 : 0)
     };
 }
-/** `memory_type` of a Golden Rule node fetched for an id the session file
- *  left out; its `label` is that id. */
-const WS_LEFT_OUT_RULE = 'left_out_golden_rule';
-/** The memory id a stored Golden Rule node stands for: the left-out id it
- *  was fetched for, else the id its text names; none for an opaque rule. */
-function wsGoldenRootKey(node) {
-    if (node.memory_type === WS_LEFT_OUT_RULE)
-        return node.label;
-    return wsRuleLineKey(node.summary);
-}
 /** The one list of Golden Rules every frame renders. The session file is
- *  the source: its whole rules in order, then each rule it left out, whole
- *  when it was fetched (a `golden_rule` root, see `wsAdoptLeftOutRules`),
- *  else named in `unresolved`. `unnamed` counts left-out rules the file had
- *  no room to name. Other stored rules follow, unless the file already has
- *  the same rule: stored rules never hide what the file adds or corrects,
- *  and no rule is dropped for being stored. */
+ *  the source: its whole rules in order; each rule it left out is a pointer
+ *  in `unresolved` (the plugin keeps no copy of a rule the daemon did not
+ *  send, rule a11806d4). `unnamed` counts left-out rules the file had no
+ *  room to name. Other stored rules follow, unless the file already has or
+ *  names the same rule: stored rules never hide what the file adds or
+ *  corrects, and no rule is dropped for being stored. */
 function wsRuleSet(state, activeSession) {
     const stored = state.roots
         .filter((node) => node.kind === 'golden_rule')
         .map((node) => {
-        const key = wsGoldenRootKey(node);
+        const key = wsRuleLineKey(node.summary);
         return { id: node.id, summary: node.summary, ...(key ? { key } : {}) };
     });
     const session = wsSessionRules(activeSession);
     if (!session.present)
         return { rules: stored, unresolved: [], unnamed: 0 };
-    const byKey = new Map(stored.flatMap((rule) => (rule.key ? [[rule.key, rule]] : [])));
     const rules = [...session.packed];
     const seen = new Set(rules.map((rule) => rule.key ?? rule.id));
     const texts = new Set(rules.map((rule) => rule.summary));
@@ -5406,11 +5291,7 @@ function wsRuleSet(state, activeSession) {
         if (seen.has(id))
             continue;
         seen.add(id);
-        const fetched = byKey.get(id);
-        if (fetched)
-            rules.push(fetched);
-        else
-            unresolved.push(id);
+        unresolved.push(id);
     }
     for (const rule of stored)
         if (!seen.has(rule.key ?? rule.id) && !texts.has(rule.summary)) {
@@ -5496,8 +5377,8 @@ function wsRulesNotShownReserve(count, namespace) {
  *    whole; then the window rests on the last one and its mark stops
  *    changing.
  *  - Change: the mark covers every rule's full text and every rule that has
- *    no text, so an added, removed, edited or newly fetched rule restarts
- *    the windows at the list head and is sent again.
+ *    no text, so an added, removed or edited rule restarts the windows at
+ *    the list head and is sent again.
  *  - Cursor: `sent` is the delivered mark the caller verified ('' when it
  *    has none, or at a session start); a mark that names no window of these
  *    rules starts at the list head.
@@ -5557,17 +5438,25 @@ export function wsDecideRuleWindow(input) {
         }
         return k;
     };
-    // The mark names the window and where the next one starts, so a
-    // delivered window is found again even when the room has changed since.
-    const markOf = (at, next) => wsSha(`[window] start=${at} next=${next}\n${digest}`);
+    // The mark names where the next window starts, so a delivered window is
+    // found again even when the room has changed since. The last window
+    // (next = n) names its own start instead: the windows rest there. Either
+    // way one hash per position finds it, never one per pair.
+    const markOf = (at, next) => wsSha(next >= n
+        ? `[window] rest=${at}\n${digest}`
+        : `[window] next=${next}\n${digest}`);
     let start = 0;
     if (HEX64.test(input.sent))
-        search: for (let at = 0; at < n; at++)
-            for (let next = at + 1; next <= n; next++)
-                if (markOf(at, next) === input.sent) {
-                    start = next >= n ? at : next;
-                    break search;
-                }
+        for (let at = 0; at < n; at++) {
+            if (at > 0 && markOf(0, at) === input.sent) {
+                start = at;
+                break;
+            }
+            if (markOf(at, n) === input.sent) {
+                start = at;
+                break;
+            }
+        }
     const shown = shownAt(start);
     const order = Array.from({ length: n }, (_, k) => (start + k) % n);
     const rest = order.slice(shown).map((i) => rules[i]);
@@ -5604,8 +5493,8 @@ function wsTrustedRulesMark(scope, state) {
  *  Every rule is shown whole, in list order, with no byte cap: the prefix is
  *  byte-identical across calls for the provider's prompt cache, and OpenCode
  *  rebuilds its lists for each model call, so only a rule in this prefix is
- *  in every call (rule a75016d8). Rules the session file left out and that
- *  could not be fetched are named.
+ *  in every call (rule a75016d8). Rules the session file names or counts
+ *  but does not carry are named.
  */
 export function renderWorkingSetTier0Prefix(state, activeSession) {
     const parent = wsRecord(activeSession) ?? {};
@@ -8760,7 +8649,6 @@ export function resetState() {
     resetAllSessionEpochs();
 }
 export function resetClientForTesting() {
-    wsFetchedGoldenRules.clear();
     mcpClient = undefined;
     startHandoffsToShow.clear();
     openCodeSessionsHere.clear();
@@ -9036,7 +8924,6 @@ export function resetSessionEpoch(sessionId) {
 }
 export function resetAllSessionEpochs() {
     sessionEpochs.clear();
-    wsFetchedGoldenRules.clear();
     workingSetInjectionFingerprints.clear();
 }
 /**

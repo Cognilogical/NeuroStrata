@@ -103,15 +103,22 @@ intentional: it replaces, it does not duplicate.
 
 ### 3.3 Rules that did not fit arrive later
 
-When even the shortened Golden Rules cannot fit, the frame renders the
-manifest (`count`, `ids_sha256`, expand hint) and then a window of the rules
-themselves. The window starts one rule after the window last delivered, read
-from the stored rules mark (`golden_injected_fingerprint`), so only a delivery
-moves it: a call or turn that delivers nothing never skips a window, and every
-rule is delivered within `count` deliveries; then the window rests on the last
-one, so the rules stop being resent. A mark that names no window of the
-current rules (nothing sent yet, or a rule changed) starts again at the list
-head. The manifest keeps the set identifiable while the window drains it.
+One function, `wsDecideRuleWindow` (`plugins/core/index.ts`), decides every
+frame's rules from the session file's `golden_rules` list (`wsRuleSet`). When
+the whole list does not fit, the frame shows a window of whole rules: it
+always leads with one whole rule, even one larger than the 4,096-byte budget
+(the frame then grows; a budget never cuts or drops a rule), adds the next
+rules in list order while they fit, and names every rule it does not show in
+a `[NeuroStrata Golden Rules Not Shown]` line. There is no manifest line. The
+next window starts after the last rule shown, read from the delivered rules
+mark (`golden_injected_fingerprint`), and only a mark whose MAC checks moves
+it, so a call or turn that delivers nothing never skips a window. Once every
+rule went out, the window rests on the last one and the rules stop being
+resent. A session start (compaction, resume) and a mark that names no window
+of the current rules (nothing sent yet, or a rule changed) start again at the
+list head. Rules the session file names but does not carry, and those it
+counts without naming, stay pointers in the Not Shown line: the plugin keeps
+no copy of a rule the daemon did not send.
 
 ### 3.4 A cold daemon does not hold session start
 

@@ -841,8 +841,8 @@ export interface WsRuleWindow {
  *    whole; then the window rests on the last one and its mark stops
  *    changing.
  *  - Change: the mark covers every rule's full text and every rule that has
- *    no text, so an added, removed, edited or newly fetched rule restarts
- *    the windows at the list head and is sent again.
+ *    no text, so an added, removed or edited rule restarts the windows at
+ *    the list head and is sent again.
  *  - Cursor: `sent` is the delivered mark the caller verified ('' when it
  *    has none, or at a session start); a mark that names no window of these
  *    rules starts at the list head.
@@ -864,8 +864,8 @@ export declare function renderRuleWindowForTesting(state: WorkingSetState, activ
  *  Every rule is shown whole, in list order, with no byte cap: the prefix is
  *  byte-identical across calls for the provider's prompt cache, and OpenCode
  *  rebuilds its lists for each model call, so only a rule in this prefix is
- *  in every call (rule a75016d8). Rules the session file left out and that
- *  could not be fetched are named.
+ *  in every call (rule a75016d8). Rules the session file names or counts
+ *  but does not carry are named.
  */
 export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
     text: string;

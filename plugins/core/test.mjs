@@ -14054,8 +14054,8 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     const root = canonicalTempDir('ns-core-ws-v2-manifest-golden-')
     try {
       const scope = wsScope(root)
-      // Rules the session file left out and that could not be fetched (no
-      // daemon here) are only named, so the full set was not delivered.
+      // Rules the session file names but does not carry are only named, so
+      // the full set was not delivered.
       const bigRules = [
         ...Array.from({ length: 4 }, (_, i) => `RULE-${i}: ${'x'.repeat(200)}`),
         `(Golden Rules not shown: ${randomUUID()}, ${randomUUID()})`,
@@ -20292,6 +20292,15 @@ describe('Golden Rule delivery invariants', () => {
     },
     { name: 'one hundred twenty small rules', sizes: Array(120).fill(160) },
     {
+      name: 'twenty rules of 200 characters (#934)',
+      sizes: Array(20).fill(200)
+    },
+    {
+      name: 'sixty rules of 100 characters (#934)',
+      sizes: Array(60).fill(100)
+    },
+    { name: 'one rule over 512 bytes (#934)', sizes: [600] },
+    {
       name: 'task headers leave no room',
       sizes: Array(5).fill(512),
       roots: big
@@ -20475,36 +20484,21 @@ describe('Golden Rule delivery invariants', () => {
     }
   })
 
-  it('left out: rules the session file only names are fetched whole and delivered on later calls', async () => {
-    const root = canonicalTempDir('ns-gr-inv-fetch-')
-    const bodies = new Map([
-      [
-        uuid(5),
-        'Fetched rule five, whole. Its last sentence carries the point.'
-      ],
-      [uuid(6), 'Fetched rule six, whole.\nIt spans two lines.']
-    ])
+  it('left out: rules the session file only names stay named pointers and nothing is fetched', async () => {
+    const root = canonicalTempDir('ns-gr-inv-pointer-')
     const calls = []
     const server = http.createServer((req, res) => {
       let body = ''
       req.on('data', (chunk) => (body += chunk))
       req.on('end', () => {
         const payload = JSON.parse(body)
-        const args = payload.params?.arguments ?? {}
-        let text = 'unused'
-        if (payload.params?.name === 'neurostrata_get_memory') {
-          calls.push(args)
-          text =
-            args.namespace === 'global' && bodies.has(args.id)
-              ? `--- Memory ID: ${args.id} ---\nType: rule\nContent: ${bodies.get(args.id)}\nRelated Nodes: ["x"]`
-              : `No memory with id '${args.id}' in namespace '${args.namespace}'.`
-        }
+        if (payload.params?.name) calls.push(payload.params.name)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
             jsonrpc: '2.0',
             id: payload.id ?? 0,
-            result: { content: [{ type: 'text', text }] }
+            result: { content: [{ type: 'text', text: 'unused' }] }
           })
         )
       })
@@ -20528,67 +20522,102 @@ describe('Golden Rule delivery invariants', () => {
       const { lines } = sessionRules(Array(4).fill(800))
       const golden_rules = [
         ...lines,
-        `(Golden Rules not shown: ${uuid(5)}, ${uuid(6)}, ${uuid(9)})`,
-        '(+3 more Golden Rules: call neurostrata_get_snapshot)'
+        `(Golden Rules not shown: ${uuid(5)}, ${uuid(6)})`,
+        '(+2 more Golden Rules: call neurostrata_get_snapshot)'
       ]
       wsParent(root, wsState(scope), { golden_rules })
       const state = await core.loadWorkingSet(scope)
       const parent = { namespace: 'NeuroStrata', golden_rules }
-      const want = [
-        `[rule] ${uuid(5)}: ${bodies.get(uuid(5))}`,
-        `[rule] ${uuid(6)}: ${bodies.get(uuid(6)).replace('\n', ' ')}`
-      ]
-      // OpenCode: the cached prefix carries them whole on every call.
-      const tier0 = core.renderWorkingSetTier0Prefix(state, parent)
-      for (const rule of want)
-        assert.ok(tier0.text.includes(`| ${esc(rule)}\n`), tier0.text)
-      // The one that could not be read is named, never dropped.
-      assert.ok(tier0.text.includes(`count=1 | ids:${uuid(9)} |`), tier0.text)
-      // Hook adapters: the windows deliver them whole too.
-      const frames = deliver(core, state, parent)
-      for (const rule of want)
-        assert.ok(
-          frames.some((f) => f.text.includes(`| ${esc(rule)}\n`)),
-          rule
-        )
-      // Asked once per rule and namespace, project first, then global.
-      assert.deepEqual(
-        calls.map((c) => `${c.namespace}:${c.id}`).sort(),
-        [
-          `NeuroStrata:${uuid(5)}`,
-          `NeuroStrata:${uuid(6)}`,
-          `NeuroStrata:${uuid(9)}`,
-          `global:${uuid(5)}`,
-          `global:${uuid(6)}`,
-          `global:${uuid(9)}`
-        ].sort()
-      )
-      // Persisted with the next write, so a new hook process need not ask.
-      await core.persistWorkingSet(scope, state)
-      calls.length = 0
-      core.resetAllSessionEpochs()
-      const again = await core.loadWorkingSet(scope)
+      // The plugin keeps no copy of a rule the daemon did not send (rule
+      // a11806d4): no read, no stored rule.
+      assert.deepEqual(calls, [])
       assert.equal(
-        again.roots.filter((n) => n.kind === 'golden_rule').length,
-        2
+        state.roots.filter((n) => n.kind === 'golden_rule').length,
+        0
       )
-      assert.deepEqual(
-        calls.map((c) => c.id),
-        [uuid(9), uuid(9)]
-      )
-      // A corrected rule: the file names a new id, the old fetched rule goes.
-      const corrected = golden_rules.map((l) => l.replace(uuid(5), uuid(15)))
-      wsParent(root, again, { golden_rules: corrected })
-      const after = await core.loadWorkingSet(scope)
+      // Named as pointers on the prefix and on every window.
+      const tier0 = core.renderWorkingSetTier0Prefix(state, parent)
       assert.ok(
-        !after.roots.some((n) => n.summary.includes(bodies.get(uuid(5)))),
-        'the stale fetched rule is dropped'
+        tier0.text.includes(`count=2 | ids:${uuid(5)},${uuid(6)} |`),
+        tier0.text
       )
+      for (const frame of deliver(core, state, parent))
+        assert.ok(
+          frame.text.includes(uuid(5)) && frame.text.includes(uuid(6)),
+          frame.text
+        )
     } finally {
       server.close()
       resetModuleState()
       rmSync(root, { recursive: true, force: true })
     }
+  })
+
+  it('persist: a frame led by a rule over the budget still saves the state', async () => {
+    const root = canonicalTempDir('ns-gr-inv-persist-')
+    try {
+      const core = await import('./dist/index.js')
+      const scope = wsScope(root)
+      const { parent } = sessionRules([5000, 300])
+      wsParent(root, wsState(scope), { golden_rules: parent.golden_rules })
+      const state = wsState(scope, { turn_seq: 3 })
+      const frame = core.renderWorkingSetFrame(state, parent)
+      assert.ok(frame.usedBytes > 4096, String(frame.usedBytes))
+      await core.persistWorkingSet(scope, {
+        ...state,
+        turn_seq: 4,
+        used_frame_bytes: frame.usedBytes
+      })
+      const back = await core.loadWorkingSet(scope)
+      assert.equal(back.turn_seq, 4)
+      assert.equal(back.used_frame_bytes, frame.usedBytes)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('lean: a frame that omits delivered rules gives their bytes to the working lines', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(REPO_ROOT)
+    for (const sizes of [Array(8).fill(700), [5000]]) {
+      const { parent } = sessionRules(sizes)
+      const state = wsState(scope, {
+        roots: [wsNode('file:src/lean.rs', 'file', { summary: 'lean root' })]
+      })
+      const full = core.renderWorkingSetFrame(state, parent)
+      const lean = core.renderWorkingSetFrame(state, parent, {
+        omitGoldenRules: true,
+        rulesSent: ''
+      })
+      assert.ok(!lean.text.includes('rule 0 '), lean.text)
+      assert.ok(lean.text.includes('file:src/lean.rs'), lean.text)
+      assert.equal(lean.goldenFingerprint, full.goldenFingerprint)
+    }
+  })
+
+  it('cursor: finding the delivered window costs one hash per window, not per pair', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(REPO_ROOT)
+    const { parent } = sessionRules(Array(600).fill(160))
+    const state = wsState(scope)
+    const rest = deliver(core, state, parent, 1000).at(-1).goldenFingerprint
+    const time = (sent) => {
+      let best = Infinity
+      for (let rep = 0; rep < 5; rep++) {
+        const t = process.hrtime.bigint()
+        core.renderWorkingSetFrame(state, parent, { rulesSent: sent })
+        best = Math.min(best, Number(process.hrtime.bigint() - t) / 1e6)
+      }
+      return best
+    }
+    const base = time('')
+    const found = time(rest)
+    assert.ok(found <= base * 4 + 20, `${found} ms vs ${base} ms`)
+    assert.equal(
+      core.renderWorkingSetFrame(state, parent, { rulesSent: rest })
+        .goldenFingerprint,
+      rest
+    )
   })
 
   it('OpenCode: the prefix carries every rule whole and stays byte-identical', async () => {
