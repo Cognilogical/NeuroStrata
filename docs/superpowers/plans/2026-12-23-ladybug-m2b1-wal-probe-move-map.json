@@ -1,0 +1,8 @@
+{
+  "renames": {
+    "enum:store::ladybug::WalSide": "enum:store::ladybug::wal_probe::WalSide",
+    "fn:store::ladybug::try_wal_pair_sizes": "fn:store::ladybug::wal_probe::try_wal_pair_sizes",
+    "fn:store::ladybug::wal_pair_sizes": "fn:store::ladybug::wal_probe::wal_pair_sizes",
+    "impl:store::ladybug::WalSide::path,suffix,artifact_marker": "impl:store::ladybug::wal_probe::WalSide::path,suffix,artifact_marker"
+  }
+}

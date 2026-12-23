@@ -3744,35 +3744,6 @@ fn allocate_wal_artifact_path(wal_file: &std::path::Path, kind: &str) -> std::pa
     std::path::PathBuf::from(fallback_os)
 }
 
-/// Which WAL file of the pair a preservation or restore step is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WalSide {
-    Active,
-    Frozen,
-}
-
-impl WalSide {
-    fn path(self, local_path: &std::path::Path) -> std::path::PathBuf {
-        let mut os = local_path.to_path_buf().into_os_string();
-        os.push(self.suffix());
-        std::path::PathBuf::from(os)
-    }
-
-    const fn suffix(self) -> &'static str {
-        match self {
-            WalSide::Active => ".wal",
-            WalSide::Frozen => ".wal.checkpoint",
-        }
-    }
-
-    const fn artifact_marker(self) -> &'static str {
-        match self {
-            WalSide::Active => ".wal.unclean.",
-            WalSide::Frozen => ".wal.checkpoint.unclean.",
-        }
-    }
-}
-
 /// Both preserved copies of a WAL pair (`#207` B8). A refusing arm restores
 /// only the sides it needs from here; both are recorded so the operator message
 /// can name them.
@@ -3969,23 +3940,6 @@ fn observe_wal_side(
         scan,
         ..SideObservation::empty()
     }
-}
-
-/// True byte sizes of both WAL sides at one instant. An absent side is zero;
-/// any other stat error is returned so capped admission cannot treat a live
-/// WAL as smaller than it is (#453 review).
-fn try_wal_pair_sizes(local_path: &std::path::Path) -> std::io::Result<(u64, u64)> {
-    let len = |side: WalSide| match std::fs::metadata(side.path(local_path)) {
-        Ok(metadata) => Ok(metadata.len()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(e),
-    };
-    Ok((len(WalSide::Active)?, len(WalSide::Frozen)?))
-}
-
-/// Lenient WAL sizes for the accounting and checkpoint paths.
-fn wal_pair_sizes(local_path: &std::path::Path) -> (u64, u64) {
-    try_wal_pair_sizes(local_path).unwrap_or((0, 0))
 }
 
 fn wal_side_set(side: WalSide) -> crate::store::wal_accounting::SideSet {
@@ -13908,6 +13862,7 @@ macro_rules! fault_injected {
 }
 
 mod turn;
+mod wal_probe;
 
 #[cfg(test)]
 pub(crate) use self::turn::store_busy_error_for_test;
@@ -13925,6 +13880,7 @@ use self::turn::{
 pub use self::turn::{is_store_busy, store_busy_message, BusyRetry};
 #[cfg(test)]
 pub use self::turn::{is_store_busy_pre_dispatch, StoreBusy, BUSY_READ_ATTEMPTS};
+use self::wal_probe::{try_wal_pair_sizes, wal_pair_sizes, WalSide};
 
 /// What the store-open migration did (`#408`).
 ///
