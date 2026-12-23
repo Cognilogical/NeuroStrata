@@ -355,6 +355,9 @@ def _unreachable(items, inline):
     lost = {}
     for key, item in items.items():
         node = item["module"]
+        # The file that must hold the next declaration up: an inline module
+        # loads nothing, so what it declares sits in its own file.
+        source = item["file"]
         while node.startswith(STORE_MODULE + "::"):
             parent, _, leaf = node.rpartition("::")
             link = f"mod:{parent}::{leaf}"
@@ -362,9 +365,10 @@ def _unreachable(items, inline):
             if declaration is None:
                 lost[key] = f"nothing declares '{link}'"
                 break
-            if link in inline and declaration["file"] != item["file"]:
-                lost[key] = f"'{link}' is an inline module, so {item['file']} is not loaded"
+            if link in inline and declaration["file"] != source:
+                lost[key] = f"'{link}' is an inline module, so {source} is not loaded"
                 break
+            source = declaration["file"]
             node = parent
     return lost
 
