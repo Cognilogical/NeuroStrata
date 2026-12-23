@@ -10,7 +10,9 @@ items at base; (6) every move-map, addition and change entry is used; (7) every
 receiving module is declared by a `mod` chain from `store::ladybug`, and each
 link is a `mod x;` that loads a file rather than an inline `mod x { }`; (8) a
 newly added destination `mod` carries no attributes; (9) a moved item keeps the
-module gate (`#[cfg(..)]`, `#![cfg(..)]`) it had at base.
+module gate (`#[cfg(..)]`, `#![cfg(..)]`) it had at base; (10) no `mod.rs` sits
+under `src/store/ladybug/`; (11) every `pub` group in declaration position is
+the base list with the `--visibility` file applied, exactly.
 
 `--base` is a source root: the tree the slice starts from. A manifest is not
 accepted, because a manifest generated from any tree proves nothing about the
@@ -25,14 +27,16 @@ re-implements that parser. Name, trait-method and macro resolution stay with
 `rustc`, clippy, the tests and two reviewers who read every listed addition.
 
     verify-store-move.py --base <root> --root . \
-        --move-map <map.json> --delta <delta.json>
+        --move-map <map.json> --delta <delta.json> --visibility <visibility.json>
     verify-store-move.py ci --base-ref <ref> [--root .]
 
 `ci` is opt-in by marker: a change that adds or modifies
-`docs/superpowers/plans/*-move-map.json` (with its sibling `*-move-delta.json`)
-verifies HEAD, read from `git archive HEAD`, against the merge base with that
-map and delta. A change that deletes a marker fails. Any other change prints
-`no store slice in this change` and exits 0.
+`docs/superpowers/plans/*-move-map.json` (with its siblings `*-move-delta.json`
+and `*-move-visibility.json`) verifies HEAD, read from `git archive HEAD`,
+against the merge base with that map, delta and visibility file. A change that
+deletes a marker fails. A change that adds a file a retained, unchanged marker
+names as a destination fails: that is a re-land, and a re-land needs new
+filenames. Any other change prints `no store slice in this change` and exits 0.
 """
 import argparse
 import importlib.util
@@ -49,6 +53,16 @@ STORE_MODULE = "store::ladybug"
 ADDED_KINDS = ("mod", "use")
 GATE_IDENTS = frozenset({"cfg", "cfg_attr", "path"})
 CHANGE_FIELDS = {"from_key", "to_key", "from_hash", "to_hash", "reason"}
+VISIBILITY = re.compile(r"^(?:pub|pub\(.+\))?$")
+# Tokens that stand between a visibility and the name it applies to.
+VISIBILITY_KEYWORDS = frozenset(
+    {
+        "as", "async", "const", "crate", "default", "dyn", "enum", "extern", "fn",
+        "for", "impl", "in", "let", "macro_rules", "mod", "mut", "ref", "self",
+        "Self", "static", "struct", "super", "trait", "type", "union", "unsafe",
+        "use", "where",
+    }
+)
 
 
 class MoveError(Exception):
@@ -137,6 +151,32 @@ def load_delta(path):
             raise MoveError(f"duplicate delta change: {entry['from_key']}")
         changes[entry["from_key"]] = entry
     return additions, changes
+
+
+def load_visibility(path):
+    """{item key: {declared name: visibility}} from an expected-visibility file."""
+    doc = _read_json(path, "visibility")
+    if not isinstance(doc, dict):
+        raise MoveError("malformed visibility: top level must be a JSON object")
+    entries = {}
+    for key, members in doc.items():
+        if not key:
+            raise MoveError("malformed visibility: item keys must be non-empty")
+        if not isinstance(members, dict):
+            raise MoveError(
+                f"malformed visibility {key}: expected an object of name -> visibility"
+            )
+        listed = {}
+        for name, value in members.items():
+            if not name or not isinstance(value, str) or not VISIBILITY.match(
+                _compact(value)
+            ):
+                raise MoveError(
+                    f'malformed visibility {key}:{name}: expected "", "pub" or "pub(..)"'
+                )
+            listed[name] = value
+        entries[key] = listed
+    return entries
 
 
 def _scan(root):
@@ -257,6 +297,129 @@ def strip_visibility(tokens):
         texts.append((text, tokens[index].joint))
         index += 1
     return texts
+
+
+def _compact(text):
+    """A visibility without its spacing: `pub ( super )` is `pub(super)`."""
+    return "".join(text.split())
+
+
+def _visibility_records(tokens):
+    """(name, occurrence, visibility) for every `pub` group in declaration position.
+
+    A `pub` inside an attribute, a macro invocation or a `macro_rules!` body is
+    an argument or a body token, not a visibility, so it is skipped. The name is
+    the following identifier, or the following token where a group before a type
+    has no name of its own, and occurrence counts earlier records of that name.
+    """
+    records, seen, index = [], {}, 0
+    while index < len(tokens):
+        bracket = _attribute_start(tokens, index)
+        if bracket is not None:
+            index = SPLIT.match_delim(tokens, bracket)
+            continue
+        text = tokens[index].text
+        if text == "!":
+            index += 1
+            if index < len(tokens) and tokens[index].kind == "ident":
+                index += 1  # the name in `macro_rules! name`
+            if index < len(tokens) and tokens[index].text in ("(", "[", "{"):
+                index = SPLIT.match_delim(tokens, index)
+            continue
+        if text != "pub":
+            index += 1
+            continue
+        index += 1
+        if index < len(tokens) and tokens[index].text == "(":
+            close = SPLIT.match_delim(tokens, index)
+            visibility = "pub(" + " ".join(t.text for t in tokens[index + 1 : close - 1]) + ")"
+            index = close
+        else:
+            visibility = "pub"
+        name, cursor = None, index
+        while cursor < len(tokens):
+            candidate = tokens[cursor]
+            if candidate.kind == "ident" and _bare(candidate.text) not in VISIBILITY_KEYWORDS:
+                name = _bare(candidate.text)
+                break
+            if candidate.text in (";", "{", "(", ")", ",", ":"):
+                break
+            cursor += 1
+        if name is None:
+            name = tokens[index].text if index < len(tokens) else ""
+        occurrence = seen.get(name, 0)
+        seen[name] = occurrence + 1
+        records.append((name, occurrence, _compact(visibility)))
+    return records
+
+
+def _render(records):
+    if not records:
+        return "nothing"
+    return ", ".join(f"{name}[{occurrence}]={visibility}" for name, occurrence, visibility in records)
+
+
+def _visibility_failures(entries, base_tokens, current_tokens, claimed):
+    """Rule 11: head visibility is the base list with only the file's entries applied.
+
+    The file widens a base-private declaration by naming it, so a record is
+    expected at every `pub` group either tree has, plus one for each name the
+    file adds. `""` takes a record away.
+    """
+    failures = []
+    for new_key in sorted(claimed):
+        old_key = claimed[new_key]
+        base_records = _visibility_records(base_tokens[old_key])
+        head_records = _visibility_records(current_tokens[new_key])
+        listed = entries.get(new_key, {})
+        base = {(name, occurrence): visibility for name, occurrence, visibility in base_records}
+        head = {(name, occurrence) for name, occurrence, _ in head_records}
+        names = {name for name, _, _ in base_records} | {name for name, _, _ in head_records}
+        for name in sorted(listed):
+            if name not in names:
+                failures.append(
+                    f"unused visibility entry: {new_key}:{name} (neither tree "
+                    "declares such a visibility)"
+                )
+        expected = [
+            (
+                name,
+                occurrence,
+                _compact(listed[name])
+                if name in listed
+                else base.get((name, occurrence), ""),
+            )
+            for name, occurrence, _ in head_records
+        ]
+        expected.extend(
+            (name, occurrence, _compact(listed.get(name, visibility)))
+            for (name, occurrence), visibility in base.items()
+            if (name, occurrence) not in head
+        )
+        expected = [record for record in expected if record[2]]
+        if expected != head_records:
+            failures.append(
+                f"visibility: {new_key}: the visibility file predicts {_render(expected)}, "
+                f"the tree has {_render(head_records)}"
+            )
+    for key in sorted(entries):
+        if key not in claimed:
+            failures.append(f"unused visibility entry: {key} (not a conserved item)")
+    return failures
+
+
+def _mod_rs_failures(root):
+    """Rule 10: no `mod.rs` below `src/store/ladybug/`, which the layout scan allows."""
+    child = Path(root) / SPLIT.LAYOUT_CHILD_DIR_REL
+    if not child.is_dir():
+        return []
+    root = Path(root)
+    return [
+        f"nested module root: {path.relative_to(root).as_posix()} is forbidden; "
+        f"the module root is {SPLIT.LAYOUT_ROOT_REL}"
+        for path in SPLIT._collect_child_rs_files(root, child)
+        if path.name == "mod.rs"
+    ]
 
 
 def _attribute_tokens(tokens):
@@ -404,7 +567,7 @@ def _declaration_failures(dest, current, base_keys, tokens, inline):
     return failures
 
 
-def verify(base_path, root, renames, additions, changes):
+def verify(base_path, root, renames, additions, changes, visibility=None):
     base_items, base_tokens = load_base(base_path)
     current_items, current_tokens = _scan(root)
     base = {item["key"]: item for item in base_items}
@@ -412,7 +575,7 @@ def verify(base_path, root, renames, additions, changes):
     if len(current) != len(current_items):
         raise MoveError("duplicate item key in the current tree")
     base_modules = {item["module"] for item in base_items}
-    failures, claimed, used, destinations = [], {}, set(), set()
+    failures, claimed, used, destinations = _mod_rs_failures(root), {}, set(), set()
 
     for item in sorted(base_items, key=lambda entry: entry["key"]):
         old_key = item["key"]
@@ -507,6 +670,10 @@ def verify(base_path, root, renames, additions, changes):
         failures.extend(
             _declaration_failures(dest, current, set(base), current_tokens, inline)
         )
+    if visibility is not None:
+        failures.extend(
+            _visibility_failures(visibility, base_tokens, current_tokens, claimed)
+        )
 
     if failures:
         for failure in failures:
@@ -557,11 +724,8 @@ def run_ci(base_ref, root):
     merge_base = _git(root, "merge-base", base_ref, "HEAD").stdout.strip()
     if not merge_base:
         raise MoveError(f"no merge base between {base_ref} and HEAD")
-    markers = {
-        path: status
-        for status, path in _name_status(root, merge_base)
-        if MARKER.match(path)
-    }
+    statuses = _name_status(root, merge_base)
+    markers = {path: status for status, path in statuses if MARKER.match(path)}
     deleted = sorted(path for path, status in markers.items() if status == "D")
     if deleted:
         raise MoveError(f"move-map marker was deleted: {deleted[0]}")
@@ -571,14 +735,22 @@ def run_ci(base_ref, root):
     if len(markers) > 1:
         raise MoveError(f"more than one move-map marker in this change: {sorted(markers)}")
     marker = sorted(markers)[0]
-    delta_rel = marker[: -len("-move-map.json")] + "-move-delta.json"
+    stem = marker[: -len("-move-map.json")]
+    delta_rel = stem + "-move-delta.json"
+    visibility_rel = stem + "-move-visibility.json"
     with tempfile.TemporaryDirectory(prefix="store-move-ci-") as tmp:
         base_dir = _archive(root, merge_base, Path(tmp) / "base")
         head_dir = _archive(root, "HEAD", Path(tmp) / "head")
         if not (head_dir / delta_rel).is_file():
             raise MoveError(f"move-map marker {marker} has no sibling {delta_rel}")
+        if not (head_dir / visibility_rel).is_file():
+            raise MoveError(f"move-map marker {marker} has no sibling {visibility_rel}")
         return verify(
-            base_dir, head_dir, load_move_map(head_dir / marker), *load_delta(head_dir / delta_rel)
+            base_dir,
+            head_dir,
+            load_move_map(head_dir / marker),
+            *load_delta(head_dir / delta_rel),
+            visibility=load_visibility(head_dir / visibility_rel),
         )
 
 
@@ -589,6 +761,7 @@ def main(argv=None):
     parser.add_argument("--root", default=".", help="tree to verify (default: .)")
     parser.add_argument("--move-map", dest="move_map", help="move-map JSON")
     parser.add_argument("--delta", help="delta JSON")
+    parser.add_argument("--visibility", help="expected-visibility JSON")
     parser.add_argument("--base-ref", dest="base_ref", help="ci mode: the ref to merge-base against")
     args = parser.parse_args(argv)
     try:
@@ -599,7 +772,14 @@ def main(argv=None):
         missing = [name for name in ("base", "move_map", "delta") if not getattr(args, name)]
         if missing:
             parser.error(f"missing --{' --'.join(missing)}")
-        return verify(args.base, args.root, load_move_map(args.move_map), *load_delta(args.delta))
+        visibility = load_visibility(args.visibility) if args.visibility else None
+        return verify(
+            args.base,
+            args.root,
+            load_move_map(args.move_map),
+            *load_delta(args.delta),
+            visibility=visibility,
+        )
     except (MoveError, SPLIT.VerifierError, subprocess.CalledProcessError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
