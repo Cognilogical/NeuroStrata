@@ -1269,7 +1269,11 @@ test('working-set onTurnEnd delivers a session file as the daemon writes it: who
     for (const frame of frames) {
       if (!frame.includes('[NeuroStrata Golden Rules')) continue
       assert.ok(!frame.includes('| (+2 more'), frame)
-      assert.ok(!frame.includes('| (+2 more'), frame)
+      // No notice of any count, nor an older ids line, is shown as a rule.
+      assert.ok(
+        !/\| \((?:\+\d+ more|Golden Rules not shown)/u.test(frame),
+        frame
+      )
       assert.ok(
         frame.includes(`${id(8)},${id(9)}`),
         'the left-out rules are named'

@@ -54,12 +54,20 @@ Superseded: the first-sentence fallback is gone, because a rule cut to its
 first sentence loses the sentence that carries a correction. Golden Rules are
 never cut. `pack_golden_rules` keeps whole rules in list order while their
 rendered lines fit and stops at the first rule that does not fit but could fit
-the budget alone (only a rule too big to ever fit is skipped). The
-`active_session.json` writer then lists the ids of the rules left out while
-they fit (`(Golden Rules not shown: ...)`) and ends with the
-`(+N more Golden Rules: call neurostrata_get_snapshot)` pointer.
+the budget alone (only a rule too big to ever fit is skipped). When a rule is
+left out, `session_start_sections` packs again with room set aside for the
+notice's short form, then writes one notice line,
+`(+N more Golden Rules: ids a, b; call neurostrata_get_snapshot)`, that lists
+the ids of the rules left out while they fit the bytes the rules left (`, ...`
+marks the rest; with no room for an id it is
+`(+N more Golden Rules: call neurostrata_get_snapshot)`). When every rule fits
+the whole budget, no room is set aside and there is no notice.
 `format_golden_rules_section` (the snapshot body) sends every rule whole with
-no byte cap: it is the complete source that pointer names. The snapshot's
+no byte cap: it is the complete source that pointer names. When a rules read
+fails, the snapshot section, `neurostrata_task_list`'s `golden_rules_prompt`
+and the caller's task context (`auto_retrieved_context.golden_rules_read_failure`
+and a line in `subagent_prompt_injection`) say so in a line of their own,
+beside the rules that could be read, instead of showing no rules. The snapshot's
 domain strap never shows a Golden Rule: the rule is already whole in its own
 section.
 

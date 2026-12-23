@@ -20869,6 +20869,34 @@ describe('Golden Rule delivery invariants', () => {
     }
   })
 
+  it('legacy: an older ids line is read as left-out ids, never as a rule', async () => {
+    const root = canonicalTempDir('ns-gr-inv-legacy-ids-')
+    try {
+      const core = await import('./dist/index.js')
+      const scope = wsScope(root)
+      const { lines } = sessionRules([200])
+      const golden_rules = [
+        ...lines,
+        `(Golden Rules not shown: ${uuid(3)}, ${uuid(4)})`,
+        '(+2 more Golden Rules: call neurostrata_get_snapshot)'
+      ]
+      wsParent(root, wsState(scope), { golden_rules })
+      const state = await core.loadWorkingSet(scope)
+      const parent = { namespace: 'NeuroStrata', golden_rules }
+      const tier0 = core.renderWorkingSetTier0Prefix(state, parent)
+      assert.ok(
+        tier0.text.includes(`count=2 | ids:${uuid(3)},${uuid(4)} |`),
+        tier0.text
+      )
+      assert.ok(!tier0.text.includes('Golden Rules not shown'), tier0.text)
+      for (const frame of deliver(core, state, parent))
+        assert.ok(!frame.text.includes('Golden Rules not shown'), frame.text)
+    } finally {
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('legacy: a rule copy an unreleased build fetched is dropped on load', async () => {
     const root = canonicalTempDir('ns-gr-inv-legacy-')
     try {

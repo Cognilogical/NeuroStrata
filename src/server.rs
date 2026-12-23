@@ -8351,14 +8351,21 @@ async fn get_snapshot_reading_with_delivery(
     };
     // Computed off the pre-truncation list too: global and pinned Golden Rules
     // must surface regardless of whether they made the top-5 by access_count.
-    let golden_rules = crate::task::collect_golden_rules_for_principal(
-        &store,
-        namespace,
-        Some(&all_memories),
-        &snapshot_principal,
-    )
-    .await;
-    let golden_section = crate::task::format_golden_rules_section(&golden_rules);
+    // A failed read is said in the section: the snapshot is the complete
+    // source omitted-rule notices point to, so a short list never passes for
+    // the whole one.
+    let (golden_rules, golden_read_failure) =
+        crate::task::collect_golden_rules_for_principal_noting_failure(
+            &store,
+            namespace,
+            Some(&all_memories),
+            &snapshot_principal,
+        )
+        .await;
+    let golden_section = crate::task::format_golden_rules_section_noting(
+        &golden_rules,
+        golden_read_failure.as_deref(),
+    );
     // A session is shown where its own work stopped: the latest handoff of
     // the tasks it holds (one it inherited on `/clear` included) and of the
     // folder's tasks whose claim ended. Absent without a session.

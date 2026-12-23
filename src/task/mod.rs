@@ -814,10 +814,13 @@ pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
         })
 }
 
-/// Pack Golden Rules into a byte budget: whole rules only. A rule that does
-/// not fit whole is omitted entirely (never cut to a sentence). `render` shapes
-/// one line for the caller's surface and its bytes are what the budget charges.
-/// Returns the lines that fit and the ids of rules that did not fit.
+/// Pack Golden Rules into a byte budget, whole rules only, in list order.
+/// `render` shapes one line for the caller's surface and its bytes are what
+/// the budget charges. A rule is never cut: the walk stops at the first rule
+/// that does not fit but could fit the budget alone, so a later, smaller rule
+/// never goes ahead of it; only a rule too big to ever fit is skipped (rule
+/// 9028ffc9). Returns the lines that fit and the ids of the rules left out,
+/// in list order.
 pub fn pack_golden_rules(
     golden_rules: &[SearchResult],
     max_bytes: usize,
@@ -826,68 +829,72 @@ pub fn pack_golden_rules(
     let mut lines: Vec<String> = Vec::new();
     let mut used = 0usize;
     let mut dropped_ids: Vec<String> = Vec::new();
-    for rule in golden_rules {
+    for (idx, rule) in golden_rules.iter().enumerate() {
         let content = rule.payload.content.replace('\n', " ");
-        let room = max_bytes.saturating_sub(used);
+        let whole = render(rule, &content);
         // Charge the joining newline up front: every consumer renders one
         // line per entry, so a line that exactly fills the raw room would
         // still overrun the budget by its separator.
-        if room <= 1 {
-            dropped_ids.push(rule.id.clone());
+        if whole.len() < max_bytes.saturating_sub(used) {
+            used += whole.len() + 1;
+            lines.push(whole);
             continue;
         }
-        let whole = render(rule, &content);
-        if whole.len() < room {
-            used += whole.len() + 1; // the newline joining it to the block
-            lines.push(whole);
-        } else {
-            dropped_ids.push(rule.id.clone());
+        dropped_ids.push(rule.id.clone());
+        if whole.len() < max_bytes {
+            dropped_ids.extend(golden_rules[idx + 1..].iter().map(|r| r.id.clone()));
+            break;
         }
     }
     (lines, dropped_ids)
 }
 
-fn golden_rules_dropped_notice(dropped_ids: &[String]) -> String {
+/// The notice for the Golden Rules left out, in at most `max_bytes`:
+/// `(+N more Golden Rules: ids a, b; call neurostrata_get_snapshot)`. Ids are
+/// listed while they fit the room given, ", ..." marks the rest; with no room
+/// for even one id the notice keeps the count and the pointer only. Empty when
+/// nothing was left out or not even the short form fits.
+fn golden_rules_dropped_notice(dropped_ids: &[String], max_bytes: usize) -> String {
     let dropped = dropped_ids.len();
     if dropped == 0 {
         return String::new();
     }
-    let ids = dropped_ids.join(", ");
-    let notice =
-        format!("(+{dropped} more Golden Rules: ids {ids}; call neurostrata_get_snapshot)");
-    if notice.len() <= 320 {
-        return notice;
-    }
-    // Keep the count and the recovery pointer inside budget when ids are long.
-    let mut kept: Vec<String> = Vec::new();
-    for id in dropped_ids {
-        let candidate = format!(
-            "(+{dropped} more Golden Rules: ids {}; call neurostrata_get_snapshot)",
-            kept.iter()
-                .cloned()
-                .chain(std::iter::once(id.clone()))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        if candidate.len() > 260 {
+    let short = golden_rules_short_notice(dropped);
+    let with_ids = |ids: &str| {
+        format!("(+{dropped} more Golden Rules: ids {ids}; call neurostrata_get_snapshot)")
+    };
+    let mut kept = 0usize;
+    let mut listed = String::new();
+    for (i, id) in dropped_ids.iter().enumerate() {
+        let sep = if i == 0 { "" } else { ", " };
+        let more = if i + 1 < dropped { ", ..." } else { "" };
+        let candidate = format!("{listed}{sep}{id}");
+        if with_ids(&format!("{candidate}{more}")).len() > max_bytes {
             break;
         }
-        kept.push(id.clone());
+        listed = candidate;
+        kept += 1;
     }
-    if kept.is_empty() {
-        format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)")
-    } else {
-        let suffix = if kept.len() < dropped { ", ..." } else { "" };
-        format!(
-            "(+{dropped} more Golden Rules: ids {}{suffix}; call neurostrata_get_snapshot)",
-            kept.join(", ")
-        )
+    if kept == 0 {
+        return if short.len() <= max_bytes {
+            short
+        } else {
+            String::new()
+        };
     }
+    let more = if kept < dropped { ", ..." } else { "" };
+    with_ids(&format!("{listed}{more}"))
+}
+
+/// The notice without ids: the smallest form, and the room packing sets aside
+/// once a rule is left out.
+fn golden_rules_short_notice(dropped: usize) -> String {
+    format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)")
 }
 
 /// The named session-start sections within one byte budget: `handoff_note`
-/// first, then `golden_rules` (whole rules while they fit, then a notice with
-/// the ids of the rest; a rule is never cut). This is the
+/// first, then `golden_rules` (whole rules in list order while they fit, then
+/// a notice with the ids of the rest; a rule is never cut). This is the
 /// `active_session.json` pair a plugin injects.
 pub fn session_start_sections(
     handoff_note: Option<&str>,
@@ -899,55 +906,30 @@ pub fn session_start_sections(
         .filter(|note| !note.is_empty());
     let used = handoff.as_ref().map(|note| note.len() + 1).unwrap_or(0);
     let budget = SESSION_START_SECTION_MAX_BYTES.saturating_sub(used);
-    // Reserve room for a dropped notice so it is never silently lost. The
-    // notice always includes count + get_snapshot pointer; IDs are included
-    // when they fit (golden_rules_dropped_notice enforces its own cap).
-    let reserve = if golden_rules.is_empty() {
-        0
-    } else {
-        golden_rules_dropped_notice(
-            &golden_rules
-                .iter()
-                .map(|r| r.id.clone())
-                .collect::<Vec<_>>(),
-        )
-        .len()
-            + 1
+    let render = |r: &SearchResult, snippet: &str| {
+        format!("[{}] {}: {}", r.payload.memory_type, r.id, snippet)
     };
-    let mut budget_for_rules = budget.saturating_sub(reserve);
-    loop {
-        let (golden, dropped_ids) =
-            pack_golden_rules(golden_rules, budget_for_rules, |r, snippet| {
-                format!("[{}] {}: {}", r.payload.memory_type, r.id, snippet)
-            });
-        if dropped_ids.is_empty() {
-            return (handoff, golden);
-        }
-        let notice = golden_rules_dropped_notice(&dropped_ids);
-        let used_bytes =
-            used + golden.iter().map(|line| line.len() + 1).sum::<usize>() + notice.len() + 1;
-        if used_bytes <= SESSION_START_SECTION_MAX_BYTES {
-            let mut out = golden;
-            out.push(notice);
-            return (handoff, out);
-        }
-        if golden.is_empty() || budget_for_rules == 0 {
-            // Keep a budget-fit notice only.
-            let mut out = golden;
-            let n = truncate_bytes(
-                &notice,
-                SESSION_START_SECTION_MAX_BYTES
-                    .saturating_sub(used + out.iter().map(|l| l.len() + 1).sum::<usize>()),
-            );
-            if !n.is_empty() {
-                out.push(n);
-            }
-            return (handoff, out);
-        }
-        // Shrink budget and repack so we can fit the real notice (IDs may grow
-        // as more rules are dropped).
-        budget_for_rules = budget_for_rules.saturating_sub(64);
+    // The notice is charged only when a rule is left out: when every rule
+    // fits the whole budget, none is left out for the notice's sake.
+    let (golden, dropped_ids) = pack_golden_rules(golden_rules, budget, render);
+    if dropped_ids.is_empty() {
+        return (handoff, golden);
     }
+    // Set aside the notice's smallest form (count and pointer, sized for the
+    // largest count), so a rule that fits beside the real notice is kept.
+    let reserve = golden_rules_short_notice(golden_rules.len()).len() + 1;
+    let (mut golden, dropped_ids) =
+        pack_golden_rules(golden_rules, budget.saturating_sub(reserve), render);
+    let packed: usize = golden.iter().map(|line| line.len() + 1).sum();
+    // The ids get every byte the rules left; the newline is charged here.
+    let notice = golden_rules_dropped_notice(
+        &dropped_ids,
+        budget.saturating_sub(packed).saturating_sub(1),
+    );
+    if !notice.is_empty() {
+        golden.push(notice);
+    }
+    (handoff, golden)
 }
 
 #[cfg(test)]
@@ -1075,20 +1057,88 @@ mod session_start_section_tests {
         let last = golden.last().expect("a last line");
         let delivered = golden.iter().filter(|line| line.starts_with('[')).count();
         let dropped_ids: Vec<String> = rules.iter().skip(delivered).map(|r| r.id.clone()).collect();
-        assert_eq!(last, &golden_rules_dropped_notice(&dropped_ids));
+        // Room is left, so every id left out is named.
+        assert_eq!(last, &golden_rules_dropped_notice(&dropped_ids, usize::MAX));
         assert!(last.contains("call neurostrata_get_snapshot"));
+    }
+
+    #[test]
+    fn pack_stops_at_the_first_rule_that_could_fit_alone() {
+        // A later smaller rule never jumps the queue; a rule too big to ever
+        // fit is skipped (rule 9028ffc9).
+        let rules = [
+            rule("a", &"a".repeat(50)),
+            rule("huge", &"h".repeat(500)),
+            rule("b", &"b".repeat(60)),
+            rule("c", "c"),
+        ];
+        let (lines, left_out) =
+            pack_golden_rules(&rules, 100, |r, snippet| format!("{}: {}", r.id, snippet));
+        assert_eq!(lines, vec![format!("a: {}", "a".repeat(50))]);
+        assert_eq!(left_out, vec!["huge", "b", "c"]);
+    }
+
+    #[test]
+    fn session_start_reserves_the_notice_only_when_a_rule_is_left_out() {
+        // One rule whose line fits the whole 4,096-byte budget, but not once
+        // the notice is set aside: it is sent whole, with no notice.
+        let content = "x".repeat(4090 - "[rule] a: ".len());
+        let rules = [rule("a", &content)];
+        let (_, golden) = session_start_sections(None, &rules);
+        assert_eq!(golden, vec![format!("[rule] a: {content}")]);
+    }
+
+    #[test]
+    fn session_start_keeps_a_rule_that_fits_beside_the_real_notice() {
+        // The worst-case notice (every id) would not leave room for "b", but
+        // the real notice names one short id: "b" is kept.
+        let ids: Vec<String> = (0..30).map(|i| format!("{:036}", i)).collect();
+        let mut rules = vec![rule(&ids[0], &"x".repeat(3000))];
+        rules.push(rule(&ids[1], &"y".repeat(900)));
+        for id in &ids[2..] {
+            rules.push(rule(id, &"z".repeat(4000)));
+        }
+        let (_, golden) = session_start_sections(None, &rules);
+        assert_eq!(golden.len(), 3, "{golden:?}");
+        assert!(golden[1].starts_with(&format!("[rule] {}: y", ids[1])));
+        assert!(golden[2].starts_with("(+28 more Golden Rules: ids "));
+        let used: usize = golden.iter().map(|g| g.len() + 1).sum();
+        assert!(used <= SESSION_START_SECTION_MAX_BYTES, "{used}");
+    }
+
+    #[test]
+    fn dropped_notice_names_every_id_the_room_allows() {
+        let ids: Vec<String> = (0..10).map(|i| format!("{:036}", i)).collect();
+        // Room for all: every id, no ", ...".
+        let all = golden_rules_dropped_notice(&ids, 4096);
+        for id in &ids {
+            assert!(all.contains(id.as_str()), "{all}");
+        }
+        assert!(!all.contains(", ..."), "{all}");
+        // Less room: ids while they fit, then ", ...", never over the room.
+        let some = golden_rules_dropped_notice(&ids, 200);
+        assert!(some.len() <= 200, "{some}");
+        assert!(
+            some.contains(ids[0].as_str()) && some.contains(", ...;"),
+            "{some}"
+        );
+        // No room for one id: the count and the pointer only.
+        let short = golden_rules_dropped_notice(&ids, 70);
+        assert_eq!(short, golden_rules_short_notice(10));
+        // Not even that: nothing.
+        assert_eq!(golden_rules_dropped_notice(&ids, 10), "");
     }
 
     /// F4/F0225: the delivered and dropped counts are asserted from a
     /// fixture-side model, not read back off the SUT's own output. The model,
     /// from the constants alone: the handoff is capped at 1024 bytes (1025
-    /// with its newline), leaving 3071 of 4096. The 40-rule notice is 53
-    /// bytes (+1 newline), so packing gets 3017. A whole 200-word rule line
-    /// is "[rule] rN: " + 1000 = 1011 bytes, so r0 and r1 fit whole (2024); a
-    /// shortened rule is the same prefix + 200 chars + "..." = 214 bytes, so
-    /// r2..r5 fit (856 more, 2884 total) and r6..r39 (34 rules) do not fit in
-    /// the remaining 133. The notice then fits (2884 + 1025 + 53 < 4096).
-    /// Any shared formatting bug that changed a count would break this.
+    /// with its newline), leaving 3071 of 4096. A whole 200-word rule line is
+    /// "[rule] rN: " + 1000 = 1011 bytes (+1 newline). Packed with the whole
+    /// 3071, r0..r2 fit (3036) and r3 does not, so a rule is left out. The
+    /// notice's short form for 40 rules is 54 bytes (+1), so packing gets 3016:
+    /// r0 and r1 fit (2024), r2 needs 1012 of the 992 left, and could fit
+    /// alone, so packing stops there. The notice then has 3071 - 2024 - 1 =
+    /// 1046 bytes, room for all 38 ids r2..r39 (180 bytes with separators).
     #[test]
     fn session_start_sections_pins_the_independently_expected_counts() {
         let note = "n".repeat(SESSION_START_HANDOFF_MAX_BYTES * 2);
@@ -1097,23 +1147,14 @@ mod session_start_section_tests {
             .collect();
         let (handoff, golden) = session_start_sections(Some(&note), &rules);
         assert_eq!(handoff.unwrap().len(), SESSION_START_HANDOFF_MAX_BYTES);
-        // Whole rules only (no sentence-shortening fallback), then one notice.
-        assert!(golden.len() >= 2, "{golden:?}");
+        assert_eq!(golden_rules_short_notice(40).len(), 54);
         let whole = |i: usize| format!("[rule] r{i}: {}", "word ".repeat(200));
-        for (i, line) in golden.iter().enumerate() {
-            if line.starts_with("(+") {
-                assert!(line.contains("more Golden Rules"), "{line}");
-                assert!(line.contains("call neurostrata_get_snapshot"), "{line}");
-                // last line is the notice
-                assert_eq!(i, golden.len() - 1, "{golden:?}");
-            } else {
-                assert_eq!(*line, whole(i), "rule {i} must be whole: {golden:?}");
-            }
-        }
-        let delivered = golden.iter().filter(|l| !l.starts_with("(+")).count();
-        let notice = golden.last().unwrap();
-        assert!(notice.contains(&format!("(+{} more Golden Rules:", rules.len() - delivered)));
-        assert!(notice.contains("ids "), "{notice}");
+        let ids: Vec<String> = (2..40).map(|i| format!("r{i}")).collect();
+        let notice = format!(
+            "(+38 more Golden Rules: ids {}; call neurostrata_get_snapshot)",
+            ids.join(", ")
+        );
+        assert_eq!(golden, vec![whole(0), whole(1), notice]);
     }
 
     /// A rule whose last sentence carries the point: cutting it to its first
@@ -1126,6 +1167,38 @@ mod session_start_section_tests {
                 "Filler that explains why. ".repeat(20)
             ),
         )
+    }
+
+    #[test]
+    fn session_start_never_cuts_a_rule_whose_last_sentence_carries_the_point() {
+        let big = rule("big", &"word ".repeat(700));
+        let point = rule_with_point_last("point");
+        let rules = [big.clone(), point.clone(), rule("small", "short rule")];
+        let (_, golden) = session_start_sections(None, &rules);
+        let whole = |r: &SearchResult| {
+            format!(
+                "[{}] {}: {}",
+                r.payload.memory_type, r.id, r.payload.content
+            )
+        };
+        // Every rule line is a whole rule; "point" is never shortened.
+        for line in golden.iter().filter(|line| line.starts_with('[')) {
+            assert!(
+                rules.iter().any(|r| &whole(r) == line),
+                "a rule line was cut: {line}"
+            );
+        }
+        assert!(
+            !golden.iter().any(|line| line.contains("Builds go through")
+                && !line.contains("Never run cargo directly.")),
+            "{golden:?}"
+        );
+        // A rule left out is named by id in the notice that ends the block.
+        if !golden.contains(&whole(&point)) {
+            let notice = golden.last().expect("a notice");
+            assert!(notice.starts_with("(+"), "{golden:?}");
+            assert!(notice.contains("point"), "{golden:?}");
+        }
     }
 
     #[test]
@@ -2240,23 +2313,64 @@ pub(crate) async fn try_collect_golden_rules_public(
 
 /// Like [`collect_golden_rules`] but filters rules by read visibility for
 /// `principal` (rebac `visible_to`). Use this for caller-facing delivery.
+/// A failed read is dropped here; a reply that shows the rules uses
+/// [`collect_golden_rules_for_principal_noting_failure`] to say so.
 pub async fn collect_golden_rules_for_principal(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
     principal: &str,
 ) -> Vec<SearchResult> {
+    collect_golden_rules_for_principal_noting_failure(store, namespace, local_memories, principal)
+        .await
+        .0
+}
+
+/// [`collect_golden_rules_for_principal`], plus a line naming any read that
+/// failed: the rules that could be read come back, and the line says the list
+/// may be incomplete, so a failed read is never taken for "no rules".
+pub async fn collect_golden_rules_for_principal_noting_failure(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+    principal: &str,
+) -> (Vec<SearchResult>, Option<String>) {
+    let mut failed: Vec<String> = Vec::new();
+    let mut note_failure = |what: String, err: anyhow::Error| {
+        let detail: String = err
+            .to_string()
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(200)
+            .collect();
+        tracing::warn!(namespace, rows = %what, error = %detail, "could not read Golden Rules");
+        failed.push(format!("{what}: {detail}"));
+        Vec::new()
+    };
     let global_rows: Vec<SearchResult> = match local_memories {
         Some(slice) if namespace == "global" => slice.to_vec(),
-        _ => store.list("global", None, None).await.unwrap_or_default(),
+        _ => match store.list("global", None, None).await {
+            Ok(rows) => rows,
+            Err(err) => note_failure("global rules".to_string(), err),
+        },
     };
     let proj_rows: Vec<SearchResult> = match local_memories {
         _ if namespace == "global" => Vec::new(),
         Some(slice) => slice.to_vec(),
         // Only pinned rows qualify here, so ask the store for those.
-        None => store.list_pinned(namespace).await.unwrap_or_default(),
+        None => match store.list_pinned(namespace).await {
+            Ok(rows) => rows,
+            Err(err) => note_failure(format!("pinned rules of {namespace}"), err),
+        },
     };
-    golden_rules_among(global_rows, proj_rows, principal)
+    let rules = golden_rules_among(global_rows, proj_rows, principal);
+    let note = (!failed.is_empty()).then(|| {
+        format!(
+            "(Some Golden Rules could not be read ({}); the rules listed here may be incomplete. Call again to read them.)",
+            failed.join("; ")
+        )
+    });
+    (rules, note)
 }
 
 /// Numeric-aware id tie-break (e.g. `rule-2` < `rule-10`).
@@ -2410,6 +2524,26 @@ fn golden_rules_among_public(
     out
 }
 
+const GOLDEN_RULES_SECTION_HEADER: &str = "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):";
+
+/// [`format_golden_rules_section`] plus the line naming a failed rules read,
+/// so the section is never taken for the whole list when it is not; with no
+/// rule read at all the section is the header and that line.
+pub fn format_golden_rules_section_noting(
+    golden_rules: &[SearchResult],
+    read_failure: Option<&str>,
+) -> String {
+    let mut out = format_golden_rules_section(golden_rules);
+    if let Some(note) = read_failure {
+        if out.is_empty() {
+            out.push_str(GOLDEN_RULES_SECTION_HEADER);
+        }
+        out.push_str("\n  - ");
+        out.push_str(note);
+    }
+    out
+}
+
 /// Render the Golden Rules block for `neurostrata_get_snapshot`: every rule
 /// whole, with no byte cap. The snapshot is the one complete source of rules
 /// that the session-start pointer sends agents to (rule 7760cf16).
@@ -2417,7 +2551,7 @@ pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     if golden_rules.is_empty() {
         return String::new();
     }
-    let mut out = String::from("### Golden Rules (Global & Pinned — ALWAYS ENFORCED):");
+    let mut out = String::from(GOLDEN_RULES_SECTION_HEADER);
     for r in golden_rules {
         out.push_str(&format!(
             "\n  - [{}] `{}`: {}",
@@ -6518,7 +6652,8 @@ pub async fn build_task_graph_context_with_delivery_for_principal(
     )>,
     principal: &str,
 ) -> (Value, String) {
-    let golden_rules = collect_golden_rules_for_principal(store, namespace, None, principal).await;
+    let (golden_rules, read_failure) =
+        collect_golden_rules_for_principal_noting_failure(store, namespace, None, principal).await;
     build_task_graph_context_with_rules(
         store,
         namespace,
@@ -6529,6 +6664,7 @@ pub async fn build_task_graph_context_with_delivery_for_principal(
         TaskContextRules {
             golden_rules: &golden_rules,
             visibility: RuleHitVisibility::Principal(principal),
+            read_failure: read_failure.as_deref(),
         },
     )
     .await
@@ -6554,6 +6690,7 @@ pub async fn build_task_graph_context_public(
         TaskContextRules {
             golden_rules: &golden_rules,
             visibility: RuleHitVisibility::Public,
+            read_failure: None,
         },
     )
     .await
@@ -6571,6 +6708,7 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
     payload: &MemoryPayload,
     principal: &str,
     golden_rules: &[SearchResult],
+    read_failure: Option<&str>,
 ) -> (Value, String) {
     build_task_graph_context_with_rules(
         store,
@@ -6582,6 +6720,7 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
         TaskContextRules {
             golden_rules,
             visibility: RuleHitVisibility::Principal(principal),
+            read_failure,
         },
     )
     .await
@@ -6611,6 +6750,8 @@ fn rule_hit_is_visible(visibility: RuleHitVisibility<'_>, payload: &MemoryPayloa
 struct TaskContextRules<'a> {
     golden_rules: &'a [SearchResult],
     visibility: RuleHitVisibility<'a>,
+    /// The line naming a failed rules read, when one failed.
+    read_failure: Option<&'a str>,
 }
 
 async fn build_task_graph_context_with_rules(
@@ -6628,7 +6769,12 @@ async fn build_task_graph_context_with_rules(
     let mut golden_json = Vec::new();
     // Every rule, also the held and deferred ones below: the byte budget is
     // for the session's own reply, and a subagent has no later call.
-    let golden_lines = golden_prompt_lines(rules.golden_rules);
+    let mut golden_lines = golden_prompt_lines(rules.golden_rules);
+    // A failed read is said in the block, so a subagent never takes a short
+    // list for the whole one.
+    if let Some(note) = rules.read_failure {
+        golden_lines.push(format!("  - {note}"));
+    }
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut golden_bytes: usize = 0;
     let mut shown_fresh: usize = 0;
@@ -6985,6 +7131,9 @@ async fn build_task_graph_context_with_rules(
     }
     if !held_golden_json.is_empty() {
         auto_retrieved_context["held_golden_rules_snapshot"] = json!(held_golden_json);
+    }
+    if let Some(note) = rules.read_failure {
+        auto_retrieved_context["golden_rules_read_failure"] = json!(note);
     }
     if !omitted_golden_ids.is_empty() {
         auto_retrieved_context["golden_rules_omitted"] = json!(omitted_golden_ids);
@@ -11669,10 +11818,11 @@ async fn task_list_with_warnings(
     // every block in one reply then describes the same rule snapshot, and the
     // read repeats with the listing, not with each row in it. Every in-progress
     // row still gets its block -- nothing is truncated.
-    let golden_rules = if include_prompt_injection {
-        collect_golden_rules_for_principal(&store, &namespace, None, &principal).await
+    let (golden_rules, golden_read_failure) = if include_prompt_injection {
+        collect_golden_rules_for_principal_noting_failure(&store, &namespace, None, &principal)
+            .await
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     for (i, m) in tasks.iter().enumerate() {
         if include_prompt_injection && gate::task_status(m) == Status::InProgress {
@@ -11707,6 +11857,7 @@ async fn task_list_with_warnings(
                 &m.payload,
                 &principal,
                 &golden_rules,
+                golden_read_failure.as_deref(),
             )
             .await;
             if let Some(obj) = summaries[i].as_object_mut() {
@@ -11723,7 +11874,10 @@ async fn task_list_with_warnings(
         "tasks": summaries,
     });
     if include_prompt_injection {
-        let section = format_golden_rules_section(&golden_rules);
+        // A failed read is said; "no Golden Rules configured" only when the
+        // reads worked and found none.
+        let section =
+            format_golden_rules_section_noting(&golden_rules, golden_read_failure.as_deref());
         let golden_rules_prompt = if section.is_empty() {
             "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):\n  - (no Golden Rules configured)".to_string()
         } else {
@@ -32010,6 +32164,90 @@ exit 0
         assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
     }
 
+    /// The snapshot is the complete source of rules: a failed read of the
+    /// global rules is named in the section, never passed off as a full list.
+    #[tokio::test]
+    async fn snapshot_rules_name_a_failed_global_read() {
+        let store = store_with_namespace("MyProj").await;
+        let pinned = SearchResult {
+            id: "pinned-1".to_string(),
+            score: 1.0,
+            payload: MemoryPayload {
+                content: "Run the parser tests before a push.".to_string(),
+                user_id: "kenton".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "pinned": true }),
+            },
+            evidence: None,
+        };
+        let local = [pinned];
+        let (rules, failure) = collect_golden_rules_for_principal_noting_failure(
+            &store,
+            "MyProj",
+            Some(&local),
+            "admin",
+        )
+        .await;
+        assert_eq!(rules.len(), 1);
+        assert!(failure.is_none());
+
+        let mut faulty = FaultStore::new(store.clone());
+        faulty.fail_list = true;
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        let (rules, failure) = collect_golden_rules_for_principal_noting_failure(
+            &faulty,
+            "MyProj",
+            Some(&local),
+            "admin",
+        )
+        .await;
+        assert_eq!(rules.len(), 1, "the project's own rules still come back");
+        let note = failure.expect("the failed global read is named");
+        assert!(note.contains("global rules"), "{note}");
+        let section = format_golden_rules_section_noting(&rules, Some(&note));
+        assert!(
+            section.contains("Run the parser tests before a push."),
+            "{section}"
+        );
+        assert!(section.contains("could not be read"), "{section}");
+        // With no rule at all the section still says what failed.
+        let empty = format_golden_rules_section_noting(&[], Some(&note));
+        assert!(empty.starts_with("### Golden Rules"), "{empty}");
+        assert!(empty.contains("could not be read"), "{empty}");
+    }
+
+    /// A subagent's Golden Rules prompt says a failed read rather than "no
+    /// Golden Rules configured".
+    #[tokio::test]
+    async fn task_list_rules_prompt_names_a_failed_read() {
+        let store = store_with_namespace("MyProj").await;
+        let healthy = handle_task_list(
+            json!({ "namespace": "MyProj", "include_prompt_injection": true }),
+            store.clone(),
+        )
+        .await;
+        let healthy: Value = serde_json::from_str(&healthy).expect("json reply");
+        let prompt = healthy["golden_rules_prompt"].as_str().expect("prompt");
+        assert!(prompt.contains("no Golden Rules configured"), "{prompt}");
+
+        let mut faulty = FaultStore::new(store.clone());
+        faulty.fail_list_namespace = Some("global".to_string());
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        let reply = handle_task_list(
+            json!({ "namespace": "MyProj", "include_prompt_injection": true }),
+            faulty,
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&reply).expect("json reply");
+        let prompt = reply["golden_rules_prompt"].as_str().expect("prompt");
+        assert!(prompt.contains("could not be read"), "{prompt}");
+        assert!(prompt.contains("global rules"), "{prompt}");
+        assert!(!prompt.contains("no Golden Rules configured"), "{prompt}");
+    }
+
     /// Two sessions share one folder: the file's handoff is the one of the
     /// task its top level names, whatever the other session does.
     #[tokio::test]
@@ -46974,6 +47212,8 @@ exit 0
         /// Fail every delete, to reach the outbox row's retained-on-error leg.
         fail_delete: std::sync::atomic::AtomicBool,
         fail_list: bool,
+        /// Fail only the list calls for this namespace.
+        fail_list_namespace: Option<String>,
         /// Fail the bounded task-row lookup instead (F0342): the related-rulings
         /// stage no longer reads the full list, so its error path is injected here.
         fail_task_rows: bool,
@@ -47003,6 +47243,7 @@ exit 0
                 hide_extracted_on_call: None,
                 fail_delete: std::sync::atomic::AtomicBool::new(false),
                 fail_list: false,
+                fail_list_namespace: None,
                 fail_task_rows: false,
                 fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(false),
                 fail_get_id: None,
@@ -47085,7 +47326,10 @@ exit 0
             user_id: Option<&str>,
             memory_type: Option<&str>,
         ) -> anyhow::Result<Vec<SearchResult>> {
-            if self.fail_list || self.list_armed.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.fail_list
+                || self.fail_list_namespace.as_deref() == Some(namespace)
+                || self.list_armed.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 anyhow::bail!("{}", self.list_failure_message);
             }
             let after_commit = self

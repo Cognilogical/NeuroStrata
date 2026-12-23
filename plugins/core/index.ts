@@ -6571,6 +6571,10 @@ type WsGoldenRuleRef = { id: string; summary: string; key?: string }
 const WS_SESSION_MORE_NOTICE =
   /^\(\+(\d{1,9}) more Golden Rules: (?:ids (.*?); )?call neurostrata_get_snapshot\)$/u
 const WS_SESSION_MORE_PREFIX = /^\(\+(\d{1,9}) more Golden Rules:/u
+// An older daemon's ids line, written beside the `(+N more ...)` pointer:
+// `(Golden Rules not shown: a, b[, ...])`. A file written by it may still be
+// on disk, so its ids are read as left-out ids, never as a rule.
+const WS_SESSION_LEGACY_IDS = /^\(Golden Rules not shown: (.*)\)$/u
 const WS_RULE_LINE_KEY = /^\[[a-z_]+\] (\S+?): /u
 
 function wsRuleLineKey(summary: string): string | undefined {
@@ -6601,6 +6605,15 @@ function wsSessionRules(activeSession: Record<string, unknown>): {
     if (notice) {
       more += Number(notice[1])
       for (const raw of (notice[2] ?? '').split(', ')) {
+        const id = raw.trim()
+        if (id === '...') capped = true
+        else if (id !== '' && !leftOutIds.includes(id)) leftOutIds.push(id)
+      }
+      continue
+    }
+    const legacy = WS_SESSION_LEGACY_IDS.exec(text)
+    if (legacy) {
+      for (const raw of (legacy[1] ?? '').split(', ')) {
         const id = raw.trim()
         if (id === '...') capped = true
         else if (id !== '' && !leftOutIds.includes(id)) leftOutIds.push(id)
