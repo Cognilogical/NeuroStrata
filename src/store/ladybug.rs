@@ -13922,10 +13922,9 @@ pub(crate) use self::turn::{
 use self::turn::{
     bounded, wait_for_turn, warn_if_still_held, HolderMark, HolderSlot, StoreTurn, READ_TURN_BUDGET,
 };
-pub use self::turn::{
-    is_store_busy, is_store_busy_pre_dispatch, store_busy_message, BusyRetry, StoreBusy,
-    BUSY_READ_ATTEMPTS, BUSY_RETRY_WINDOW,
-};
+pub use self::turn::{is_store_busy, store_busy_message, BusyRetry};
+#[cfg(test)]
+pub use self::turn::{is_store_busy_pre_dispatch, StoreBusy, BUSY_READ_ATTEMPTS};
 
 /// What the store-open migration did (`#408`).
 ///
