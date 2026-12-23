@@ -2258,14 +2258,18 @@ export function extractToolNames(result) {
 export const SESSION_EVENT_TIMEOUT_MS = 1500;
 /** Reports kept for a retry, oldest dropped first. */
 export const SESSION_EVENT_PENDING_MAX = 10;
-/** A report older than this is dropped, and claims go stale as usual. The
- *  daemon trusts an end's occurred_at only up to 300 s old
- *  (OCCURRED_AT_SKEW_SECS in src/task/session_events.rs); a report sent
- *  later is stamped with receipt time, which can fall after the start that
- *  replaced the session and cost the /clear handover. The 10 s margin
- *  covers the daemon's whole-second check. A Rust test keeps this below the
- *  daemon's value. */
+/** An end or compaction report older than this is dropped, and claims go
+ *  stale as usual. The daemon trusts an end's or compaction's occurred_at
+ *  only up to 300 s old (OCCURRED_AT_SKEW_SECS in
+ *  src/task/session_events.rs); a report sent later is stamped with
+ *  receipt time, which can fall after the start that replaced the session
+ *  and cost the /clear handover. The 10 s margin covers the daemon's
+ *  whole-second check. A Rust test keeps this below the daemon's value. */
 export const SESSION_EVENT_PENDING_TTL_MS = 290 * 1000;
+/** A start report older than this is dropped. The daemon trusts a start's
+ *  occurred_at for up to a day, and a clear or compact start opens a new
+ *  recall epoch, so a start keeps the queue's 10 minutes. */
+export const SESSION_EVENT_START_PENDING_TTL_MS = 10 * 60 * 1000;
 /** How far a queued report's stamp may lie ahead of the reader's clock and
  *  still be live (#672 PR #631 P3-18): two runners re-queueing out of
  *  order, or a small clock step, must not drop a live report — but a
@@ -2402,12 +2406,17 @@ function eventTimeMs(raw) {
 }
 /** Whether a report is too old to send: its age runs from the older of
  *  when it was queued and when it happened (`occurred_at`), because the
- *  daemon judges the event time. Checked again right before each send, so
- *  slow answers cannot carry a report past the daemon's trust window. */
+ *  daemon judges the event time, and the limit is its kind's (a start's
+ *  10 minutes, an end's or compaction's 290 s). Checked again right before
+ *  each send, so slow answers cannot carry a report past the daemon's
+ *  trust window. */
 function pendingEventExpired(e, now) {
     const happened = eventTimeMs(e.body.occurred_at);
     const start = Number.isFinite(happened) ? Math.min(e.at, happened) : e.at;
-    return now - start > SESSION_EVENT_PENDING_TTL_MS;
+    const ttl = e.body.kind === 'start'
+        ? SESSION_EVENT_START_PENDING_TTL_MS
+        : SESSION_EVENT_PENDING_TTL_MS;
+    return now - start > ttl;
 }
 /** The pending reports still worth sending, oldest first: a report queued
  *  again after a failure must not go out after one queued meanwhile.

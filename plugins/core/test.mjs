@@ -19087,7 +19087,8 @@ describe('session start, end and compaction reports', () => {
 import {
   queuePendingSessionEvent,
   sessionEventAuthBinding,
-  SESSION_EVENT_PENDING_TTL_MS
+  SESSION_EVENT_PENDING_TTL_MS,
+  SESSION_EVENT_START_PENDING_TTL_MS
 } from './dist/index.js'
 import fsModule from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
@@ -19928,6 +19929,46 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       assert.deepEqual(
         d.reports.map((r) => r.session_id),
         ['ses-live']
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // Only end and compact reports are held to the daemon's 300 s: it trusts
+  // a start's occurred_at for up to a day, and a clear or compact start
+  // opens a new recall epoch, so a start keeps its 10 minutes.
+  it('a start is kept for 10 minutes, an end or compaction only under 5', async () => {
+    assert.equal(SESSION_EVENT_START_PENDING_TTL_MS, 10 * 60 * 1000)
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const now = Date.now()
+      const late = now - 400 * 1000
+      // Oldest first: a queue write drops entries dated past its own clock.
+      queuePendingSessionEvent(
+        root,
+        report('start', 'ses-stale-start'),
+        now - 11 * 60 * 1000
+      )
+      queuePendingSessionEvent(root, report('end', 'ses-end'), late)
+      queuePendingSessionEvent(root, report('compact', 'ses-compact'), late)
+      queuePendingSessionEvent(
+        root,
+        { ...report('start', 'ses-start'), reason: 'clear' },
+        late
+      )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports.map((r) => r.session_id),
+        ['ses-start']
       )
       assert.deepEqual(pendingOf(root), [])
     } finally {
