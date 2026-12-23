@@ -272,7 +272,8 @@ function createMockDaemonServer({
   ledger = null,
   oldPlanner = false,
   taskListMode = 'ok',
-  conceptualBridges = null
+  conceptualBridges = null,
+  goldenRulesPrompt = null
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -387,6 +388,9 @@ function createMockDaemonServer({
                 : taskListMode === 'malformed-shape'
                   ? JSON.stringify({ unexpected: true })
                   : JSON.stringify({
+                      ...(goldenRulesPrompt
+                        ? { golden_rules_prompt: goldenRulesPrompt }
+                        : {}),
                       tasks:
                         taskListMode === 'missing-injection'
                           ? [
@@ -410,7 +414,6 @@ function createMockDaemonServer({
                               : (returnTask ?? [
                                   {
                                     id: 'task-d1',
-                                    session_id: 'sess-d1',
                                     status: 'in_progress',
                                     subagent_prompt_injection:
                                       '### Injected daemon context'
@@ -1544,7 +1547,7 @@ describe('resolveActiveTaskFromDaemon', () => {
         hooks: {}
       }
       await initialize(ctx)
-      const res = await resolveActiveTaskFromDaemon('ns', null, true)
+      const res = await resolveActiveTaskFromDaemon('ns', null, true, 'sess-d1')
       assert.equal(res.taskId, 'task-d1')
       assert.equal(res.sessionId, 'sess-d1')
       assert.equal(res.promptInjection, '### Injected daemon context')
@@ -9570,9 +9573,10 @@ describe('regression: variable-valued Code Mode task IDs / notes', () => {
 describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
   const root = process.cwd()
 
-  async function withDaemon(tasks, fn) {
+  async function withDaemon(tasks, fn, options = {}) {
     const { server, url, counters } = await createMockDaemonServer({
-      returnTask: tasks
+      returnTask: tasks,
+      ...options
     })
     try {
       resetClientForTesting()
@@ -9722,13 +9726,45 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
     })
   })
 
-  it('honors an explicit preferredTaskId across sessions and adopts its session', async () => {
+  it('honors an explicit preferredTaskId when no session is known and adopts its session', async () => {
+    const tasks = [
+      {
+        id: 'first',
+        status: 'in_progress',
+        subagent_prompt_injection: 'FIRST'
+      },
+      {
+        id: 'preferred',
+        session_id: 'ses-preferred',
+        worktree: '/tmp/other-wt',
+        status: 'in_progress',
+        subagent_prompt_injection: 'PREFERRED'
+      }
+    ]
+    await withDaemon(tasks, async () => {
+      const res = await resolveActiveTaskFromDaemon(
+        'scope-ns',
+        'preferred',
+        true
+      )
+      assert.equal(res.taskId, 'preferred')
+      assert.equal(res.sessionId, 'ses-preferred')
+      assert.equal(
+        getTrackingState().activeSessionId,
+        'ses-preferred',
+        'explicit preference may adopt a session when none is known'
+      )
+    })
+  })
+
+  it('never hands a preferred task of another session to a known session', async () => {
     const tasks = [
       {
         id: 'mine',
         session_id: 'ses-mine',
         worktree: root,
-        status: 'in_progress'
+        status: 'in_progress',
+        subagent_prompt_injection: 'MINE'
       },
       {
         id: 'preferred',
@@ -9745,13 +9781,294 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
         'preferred',
         true
       )
-      assert.equal(res.taskId, 'preferred')
-      assert.equal(res.sessionId, 'ses-preferred')
+      assert.equal(res.taskId, 'mine')
+      assert.equal(res.promptInjection, 'MINE')
       assert.equal(
         getTrackingState().activeSessionId,
-        'ses-preferred',
-        'explicit preference may adopt a session'
+        'ses-mine',
+        'a preferred task never switches a known session'
       )
+    })
+  })
+
+  it('with no session, skips tasks that name one and takes the first unowned in-progress', async () => {
+    const tasks = [
+      {
+        id: 'owned',
+        session_id: 'ses-other',
+        status: 'in_progress',
+        subagent_prompt_injection: 'OWNED'
+      },
+      {
+        id: 'unowned',
+        status: 'in_progress',
+        subagent_prompt_injection: 'UNOWNED'
+      }
+    ]
+    await withDaemon(tasks, async () => {
+      const res = await resolveActiveTaskFromDaemon('scope-ns', null, true)
+      assert.equal(res.taskId, 'unowned')
+      assert.equal(res.promptInjection, 'UNOWNED')
+      assert.equal(getTrackingState().activeSessionId, null)
+    })
+  })
+
+  it('with no session, prefers a worktree task without a session id', async () => {
+    const tasks = [
+      {
+        id: 'first',
+        status: 'in_progress',
+        subagent_prompt_injection: 'FIRST'
+      },
+      {
+        id: 'worktree',
+        worktree: root,
+        status: 'in_progress',
+        subagent_prompt_injection: 'WORKTREE'
+      }
+    ]
+    await withDaemon(tasks, async () => {
+      const res = await resolveActiveTaskFromDaemon('scope-ns', null, true)
+      assert.equal(res.taskId, 'worktree')
+      assert.equal(res.promptInjection, 'WORKTREE')
+    })
+  })
+
+  it('with no session, falls to the first task without a session id when none is in progress', async () => {
+    const tasks = [
+      {
+        id: 'owned-open',
+        session_id: 'ses-other',
+        status: 'open'
+      },
+      { id: 'unowned-open', status: 'open' }
+    ]
+    await withDaemon(tasks, async () => {
+      const res = await resolveActiveTaskFromDaemon('scope-ns', null, true)
+      assert.equal(res.taskId, 'unowned-open')
+    })
+  })
+
+  it('a known session gets the Golden Rules when no task row carries its session', async () => {
+    const tasks = [
+      {
+        id: 'foreign',
+        session_id: 'ses-other',
+        status: 'in_progress',
+        subagent_prompt_injection: 'FOREIGN'
+      },
+      {
+        id: 'unowned',
+        status: 'in_progress',
+        subagent_prompt_injection: 'UNOWNED'
+      }
+    ]
+    await withDaemon(
+      tasks,
+      async () => {
+        await seedSession('ses-mine')
+        const res = await resolveActiveTaskFromDaemon('scope-ns', null, true)
+        assert.equal(res.taskId, null)
+        assert.equal(res.promptInjection, 'GOLDEN_RULES')
+        assert.equal(res.promptInjectionState, 'available')
+      },
+      { goldenRulesPrompt: 'GOLDEN_RULES' }
+    )
+  })
+})
+
+// ──────────────────────────────────────────────────────────────────────
+// SubagentStart: the event's session owns the task context.
+// ──────────────────────────────────────────────────────────────────────
+
+describe('SubagentStart resolves the event session', () => {
+  async function withDaemon({ tasks, projectDir, ...options }, fn) {
+    const { server, url } = await createMockDaemonServer({
+      returnTask: tasks,
+      ...options
+    })
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'sub-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        projectDir,
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      return await fn()
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  }
+
+  it('injects the event session task, not another session first in-progress task', async () => {
+    const tasks = [
+      {
+        id: 'foreign',
+        session_id: 'ses-other',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_FOREIGN'
+      },
+      {
+        id: 'mine',
+        session_id: 'ses-mine',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_MINE'
+      }
+    ]
+    await withDaemon(
+      { tasks, projectDir: canonicalTempDir('ns-subagent-start-') },
+      async () => {
+        // A long-lived host may still hold another session's claim; the event
+        // session must win over it.
+        await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'neurostrata_task_claim',
+          tool_input: { id: 'foreign', session_id: 'ses-other' }
+        })
+        assert.equal(getTrackingState().activeSessionId, 'ses-other')
+        const out = await handleHookEvent({
+          hook_event_name: 'SubagentStart',
+          session_id: 'ses-mine'
+        })
+        const context = out.hookSpecificOutput.additionalContext
+        assert.match(context, /INJECTION_MINE/)
+        assert.doesNotMatch(context, /INJECTION_FOREIGN/)
+        assert.equal(getTrackingState().activeSessionId, 'ses-mine')
+        assert.equal(getTrackingState().activeTaskId, 'mine')
+      }
+    )
+  })
+
+  it('starts a subagent with the Golden Rules when no task matches the session', async () => {
+    const tasks = [
+      {
+        id: 'foreign',
+        session_id: 'ses-other',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_FOREIGN'
+      }
+    ]
+    await withDaemon(
+      {
+        tasks,
+        projectDir: canonicalTempDir('ns-subagent-start-'),
+        goldenRulesPrompt: 'GOLDEN_RULES_MINE'
+      },
+      async () => {
+        const out = await handleHookEvent({
+          hook_event_name: 'SubagentStart',
+          session_id: 'ses-mine'
+        })
+        const context = out.hookSpecificOutput.additionalContext
+        assert.doesNotMatch(context, /INJECTION_FOREIGN/)
+        assert.doesNotMatch(context, /task context unavailable/)
+        assert.match(context, /GOLDEN_RULES_MINE/)
+        assert.equal(getTrackingState().activeTaskId, null)
+      }
+    )
+  })
+
+  it('never injects a task row that names no session into a known session', async () => {
+    const tasks = [
+      {
+        id: 'unowned',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_UNOWNED'
+      }
+    ]
+    await withDaemon(
+      {
+        tasks,
+        projectDir: canonicalTempDir('ns-subagent-start-'),
+        goldenRulesPrompt: 'GOLDEN_RULES_MINE'
+      },
+      async () => {
+        const out = await handleHookEvent({
+          hook_event_name: 'SubagentStart',
+          session_id: 'ses-mine'
+        })
+        const context = out.hookSpecificOutput.additionalContext
+        assert.doesNotMatch(context, /INJECTION_UNOWNED/)
+        assert.match(context, /GOLDEN_RULES_MINE/)
+      }
+    )
+  })
+
+  it('the event session claim wins over a persisted sibling task id', async () => {
+    const projectDir = canonicalTempDir('ns-subagent-start-')
+    mkdirSync(join(projectDir, '.NeuroStrata'), { recursive: true })
+    writeFileSync(
+      join(projectDir, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({ sessions: { 'ses-mine': { task_id: 'foreign' } } })
+    )
+    const tasks = [
+      {
+        id: 'foreign',
+        session_id: 'ses-other',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_FOREIGN'
+      },
+      {
+        id: 'mine',
+        session_id: 'ses-mine',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_MINE'
+      }
+    ]
+    await withDaemon({ tasks, projectDir }, async () => {
+      const out = await handleHookEvent({
+        hook_event_name: 'SubagentStart',
+        session_id: 'ses-mine'
+      })
+      const context = out.hookSpecificOutput.additionalContext
+      assert.match(context, /INJECTION_MINE/)
+      assert.doesNotMatch(context, /INJECTION_FOREIGN/)
+      assert.equal(getTrackingState().activeTaskId, 'mine')
+    })
+  })
+
+  it('uses persisted session state when the runner has no prior process state', async () => {
+    const projectDir = canonicalTempDir('ns-subagent-start-')
+    mkdirSync(join(projectDir, '.NeuroStrata'), { recursive: true })
+    writeFileSync(
+      join(projectDir, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({ sessions: { 'ses-mine': { task_id: 'task-b' } } })
+    )
+    // Two tasks of the same session tie on session rank; the persisted claim
+    // is what names the right one.
+    const tasks = [
+      {
+        id: 'task-a',
+        session_id: 'ses-mine',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_TASK_A'
+      },
+      {
+        id: 'task-b',
+        session_id: 'ses-mine',
+        status: 'in_progress',
+        subagent_prompt_injection: 'INJECTION_TASK_B'
+      }
+    ]
+    await withDaemon({ tasks, projectDir }, async () => {
+      assert.equal(getTrackingState().activeSessionId, null)
+      assert.equal(getTrackingState().activeTaskId, null)
+      const out = await handleHookEvent({
+        hook_event_name: 'SubagentStart',
+        session_id: 'ses-mine'
+      })
+      const context = out.hookSpecificOutput.additionalContext
+      assert.match(context, /INJECTION_TASK_B/)
+      assert.doesNotMatch(context, /INJECTION_TASK_A/)
+      assert.equal(getTrackingState().activeTaskId, 'task-b')
     })
   })
 })

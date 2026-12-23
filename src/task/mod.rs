@@ -814,51 +814,75 @@ pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
         })
 }
 
-/// Pack Golden Rules into a byte budget: whole rules while they fit, then the
-/// rest by first sentence. `render` shapes one line for the caller's surface
-/// (snapshot text, session file) and its bytes are what the budget charges.
-/// Returns the lines that fit and how many rules did not.
+/// Pack Golden Rules into a byte budget: whole rules only. A rule that does
+/// not fit whole is omitted entirely (never cut to a sentence). `render` shapes
+/// one line for the caller's surface and its bytes are what the budget charges.
+/// Returns the lines that fit and the ids of rules that did not fit.
 pub fn pack_golden_rules(
     golden_rules: &[SearchResult],
     max_bytes: usize,
     render: impl Fn(&SearchResult, &str) -> String,
-) -> (Vec<String>, usize) {
+) -> (Vec<String>, Vec<String>) {
     let mut lines: Vec<String> = Vec::new();
     let mut used = 0usize;
-    let mut dropped = 0usize;
-    for (idx, rule) in golden_rules.iter().enumerate() {
+    let mut dropped_ids: Vec<String> = Vec::new();
+    for rule in golden_rules {
         let content = rule.payload.content.replace('\n', " ");
         let room = max_bytes.saturating_sub(used);
         // Charge the joining newline up front: every consumer renders one
         // line per entry, so a line that exactly fills the raw room would
         // still overrun the budget by its separator.
-        // J-8: once no room remains for even a minimal line, stop scanning.
         if room <= 1 {
-            dropped += golden_rules.len().saturating_sub(idx);
-            break;
+            dropped_ids.push(rule.id.clone());
+            continue;
         }
-        let fits = |line: &str| line.len() < room;
         let whole = render(rule, &content);
-        let line = if fits(&whole) {
-            Some(whole)
+        if whole.len() < room {
+            used += whole.len() + 1; // the newline joining it to the block
+            lines.push(whole);
         } else {
-            let shortened = render(rule, &first_sentence(&content));
-            fits(&shortened).then_some(shortened)
-        };
-        match line {
-            Some(line) => {
-                used += line.len() + 1; // the newline joining it to the block
-                lines.push(line);
-            }
-            None => dropped += 1,
+            dropped_ids.push(rule.id.clone());
         }
     }
-    (lines, dropped)
+    (lines, dropped_ids)
 }
 
-fn golden_rules_dropped_notice(dropped: usize) -> String {
-    // J-21: one canonical notice text across snapshot and session-start surfaces.
-    format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)")
+fn golden_rules_dropped_notice(dropped_ids: &[String]) -> String {
+    let dropped = dropped_ids.len();
+    if dropped == 0 {
+        return String::new();
+    }
+    let ids = dropped_ids.join(", ");
+    let notice =
+        format!("(+{dropped} more Golden Rules: ids {ids}; call neurostrata_get_snapshot)");
+    if notice.len() <= 320 {
+        return notice;
+    }
+    // Keep the count and the recovery pointer inside budget when ids are long.
+    let mut kept: Vec<String> = Vec::new();
+    for id in dropped_ids {
+        let candidate = format!(
+            "(+{dropped} more Golden Rules: ids {}; call neurostrata_get_snapshot)",
+            kept.iter()
+                .cloned()
+                .chain(std::iter::once(id.clone()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if candidate.len() > 260 {
+            break;
+        }
+        kept.push(id.clone());
+    }
+    if kept.is_empty() {
+        format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)")
+    } else {
+        let suffix = if kept.len() < dropped { ", ..." } else { "" };
+        format!(
+            "(+{dropped} more Golden Rules: ids {}{suffix}; call neurostrata_get_snapshot)",
+            kept.join(", ")
+        )
+    }
 }
 
 /// The named session-start sections within one byte budget: `handoff_note`
@@ -874,38 +898,55 @@ pub fn session_start_sections(
         .filter(|note| !note.is_empty());
     let used = handoff.as_ref().map(|note| note.len() + 1).unwrap_or(0);
     let budget = SESSION_START_SECTION_MAX_BYTES.saturating_sub(used);
-    // J-13: reserve room for a possible dropped notice so it is never silently lost.
+    // Reserve room for a dropped notice so it is never silently lost. The
+    // notice always includes count + get_snapshot pointer; IDs are included
+    // when they fit (golden_rules_dropped_notice enforces its own cap).
     let reserve = if golden_rules.is_empty() {
         0
     } else {
-        golden_rules_dropped_notice(golden_rules.len()).len() + 1
+        golden_rules_dropped_notice(
+            &golden_rules
+                .iter()
+                .map(|r| r.id.clone())
+                .collect::<Vec<_>>(),
+        )
+        .len()
+            + 1
     };
-    let (mut golden, mut dropped) = pack_golden_rules(
-        golden_rules,
-        budget.saturating_sub(reserve),
-        |r, snippet| format!("[{}] {}: {}", r.payload.memory_type, r.id, snippet),
-    );
-    if dropped > 0 {
-        // The notice is part of the same budget: make room by shedding the
-        // last packed lines, counting them as dropped rather than pretending
-        // they were delivered.
-        let mut used = used + golden.iter().map(|line| line.len() + 1).sum::<usize>();
-        loop {
-            let notice = golden_rules_dropped_notice(dropped);
-            if used + notice.len() < SESSION_START_SECTION_MAX_BYTES {
-                golden.push(notice);
-                break;
-            }
-            match golden.pop() {
-                Some(line) => {
-                    used -= line.len() + 1;
-                    dropped += 1;
-                }
-                None => break,
-            }
+    let mut budget_for_rules = budget.saturating_sub(reserve);
+    loop {
+        let (golden, dropped_ids) =
+            pack_golden_rules(golden_rules, budget_for_rules, |r, snippet| {
+                format!("[{}] {}: {}", r.payload.memory_type, r.id, snippet)
+            });
+        if dropped_ids.is_empty() {
+            return (handoff, golden);
         }
+        let notice = golden_rules_dropped_notice(&dropped_ids);
+        let used_bytes =
+            used + golden.iter().map(|line| line.len() + 1).sum::<usize>() + notice.len() + 1;
+        if used_bytes <= SESSION_START_SECTION_MAX_BYTES {
+            let mut out = golden;
+            out.push(notice);
+            return (handoff, out);
+        }
+        if golden.is_empty() || budget_for_rules == 0 {
+            // Keep a budget-fit notice only.
+            let mut out = golden;
+            let n = truncate_bytes(
+                &notice,
+                SESSION_START_SECTION_MAX_BYTES
+                    .saturating_sub(used + out.iter().map(|l| l.len() + 1).sum::<usize>()),
+            );
+            if !n.is_empty() {
+                out.push(n);
+            }
+            return (handoff, out);
+        }
+        // Shrink budget and repack so we can fit the real notice (IDs may grow
+        // as more rules are dropped).
+        budget_for_rules = budget_for_rules.saturating_sub(64);
     }
-    (handoff, golden)
 }
 
 #[cfg(test)]
@@ -944,21 +985,22 @@ mod session_start_section_tests {
         let rules = [rule("a", "first rule"), rule("b", "second rule")];
         let (lines, dropped) =
             pack_golden_rules(&rules, 4096, |r, snippet| format!("{}: {}", r.id, snippet));
-        assert_eq!(dropped, 0);
+        assert!(dropped.is_empty());
         assert_eq!(lines, vec!["a: first rule", "b: second rule"]);
     }
 
     #[test]
-    fn pack_falls_back_to_the_first_sentence_not_a_mid_sentence_cut() {
+    fn pack_omits_a_rule_whole_when_it_does_not_fit() {
         let long_tail = "Second sentence that would be sliced in the middle. ".repeat(20);
         let rules = [rule("a", &format!("First sentence. {long_tail}"))];
-        // Room for the first sentence only, plus the newline that joins it.
+        // Room for the first sentence only would have been enough before, but
+        // the whole rule must not be cut to a sentence.
         let budget = "a: First sentence.".len() + 1;
         let (lines, dropped) = pack_golden_rules(&rules, budget, |r, snippet| {
             format!("{}: {}", r.id, snippet)
         });
-        assert_eq!(dropped, 0);
-        assert_eq!(lines, vec!["a: First sentence.".to_string()]);
+        assert!(lines.is_empty());
+        assert_eq!(dropped, vec!["a".to_string()]);
     }
 
     #[test]
@@ -974,7 +1016,7 @@ mod session_start_section_tests {
             format!("{}: {}", r.id, snippet)
         });
         assert_eq!(lines, vec![first.to_string()]);
-        assert_eq!(dropped, 1);
+        assert_eq!(dropped, vec!["b".to_string()]);
         let packed: usize = lines.iter().map(|line| line.len() + 1).sum();
         assert!(packed <= budget, "packed {packed} exceeds budget {budget}");
 
@@ -983,7 +1025,7 @@ mod session_start_section_tests {
             format!("{}: {}", r.id, snippet)
         });
         assert_eq!(lines.len(), 2);
-        assert_eq!(dropped, 0);
+        assert!(dropped.is_empty());
         let packed: usize = lines.iter().map(|line| line.len() + 1).sum();
         assert_eq!(packed, budget + 1);
     }
@@ -995,7 +1037,7 @@ mod session_start_section_tests {
         let (lines, dropped) =
             pack_golden_rules(&rules, 4010, |r, snippet| format!("{}: {}", r.id, snippet));
         assert_eq!(lines.len(), 1);
-        assert_eq!(dropped, 1);
+        assert_eq!(dropped, vec!["b".to_string()]);
     }
 
     #[test]
@@ -1027,13 +1069,13 @@ mod session_start_section_tests {
                 .is_some_and(|last| last.contains("more Golden Rules")),
             "dropped rules are named, not silently lost: {golden:?}"
         );
-        // J-13/J-21: the notice names exactly the rules that were not
-        // delivered; the count comes from the delivered lines, never from the
-        // notice's own text.
+        // The notice names exactly the rules that were not delivered and
+        // points to get_snapshot; the count comes from delivered lines.
         let last = golden.last().expect("a last line");
         let delivered = golden.iter().filter(|line| line.starts_with('[')).count();
-        let dropped = rules.len() - delivered;
-        assert_eq!(last, &golden_rules_dropped_notice(dropped));
+        let dropped_ids: Vec<String> = rules.iter().skip(delivered).map(|r| r.id.clone()).collect();
+        assert_eq!(last, &golden_rules_dropped_notice(&dropped_ids));
+        assert!(last.contains("call neurostrata_get_snapshot"));
     }
 
     /// F4/F0225: the delivered and dropped counts are asserted from a
@@ -1054,18 +1096,23 @@ mod session_start_section_tests {
             .collect();
         let (handoff, golden) = session_start_sections(Some(&note), &rules);
         assert_eq!(handoff.unwrap().len(), SESSION_START_HANDOFF_MAX_BYTES);
-        assert_eq!(golden.len(), 7, "{golden:?}");
+        // Whole rules only (no sentence-shortening fallback), then one notice.
+        assert!(golden.len() >= 2, "{golden:?}");
         let whole = |i: usize| format!("[rule] r{i}: {}", "word ".repeat(200));
-        let shortened = |i: usize| format!("[rule] r{i}: {}...", "word ".repeat(40));
-        assert_eq!(golden[0], whole(0));
-        assert_eq!(golden[1], whole(1));
-        for (slot, i) in (2..6).enumerate() {
-            assert_eq!(golden[2 + slot], shortened(i), "rule {i}");
+        for (i, line) in golden.iter().enumerate() {
+            if line.starts_with("(+") {
+                assert!(line.contains("more Golden Rules"), "{line}");
+                assert!(line.contains("call neurostrata_get_snapshot"), "{line}");
+                // last line is the notice
+                assert_eq!(i, golden.len() - 1, "{golden:?}");
+            } else {
+                assert_eq!(*line, whole(i), "rule {i} must be whole: {golden:?}");
+            }
         }
-        assert_eq!(
-            golden[6],
-            "(+34 more Golden Rules: call neurostrata_get_snapshot)"
-        );
+        let delivered = golden.iter().filter(|l| !l.starts_with("(+")).count();
+        let notice = golden.last().unwrap();
+        assert!(notice.contains(&format!("(+{} more Golden Rules:", rules.len() - delivered)));
+        assert!(notice.contains("ids "), "{notice}");
     }
 
     #[test]
@@ -1090,18 +1137,27 @@ mod session_start_section_tests {
             section.len(),
             SESSION_START_SECTION_MAX_BYTES
         );
-        // J-13/J-21: the canonical notice names exactly the rules left out;
-        // the count comes from the rendered rule lines, never from the notice.
+        // The canonical notice names exactly the rules left out and points to
+        // get_snapshot; the count comes from rendered rule lines.
         let last = section.rsplit('\n').next().expect("a last line");
-        let delivered = section
+        let delivered_ids: Vec<String> = section
             .lines()
-            .filter(|line| line.starts_with("  - ["))
-            .count();
-        let dropped = rules.len() - delivered;
+            .filter_map(|line| {
+                let m = line.strip_prefix("  - [rule] `")?;
+                Some(m.split('`').next()?.to_string())
+            })
+            .collect();
+        let dropped_ids: Vec<String> = rules
+            .iter()
+            .map(|r| r.id.clone())
+            .filter(|id| !delivered_ids.iter().any(|d| d == id))
+            .collect();
         assert_eq!(
             last,
-            format!("  - {}", golden_rules_dropped_notice(dropped))
+            format!("  - {}", golden_rules_dropped_notice(&dropped_ids))
         );
+        assert!(last.contains("call neurostrata_get_snapshot"));
+        assert!(last.contains("ids "));
     }
 
     #[test]
@@ -2178,7 +2234,18 @@ fn is_active_golden_payload(payload: &MemoryPayload) -> bool {
 /// memory, or rule-prefixed (`RULE:` / `RULE (` / `Project Rule:`) memory
 /// qualifies. In a project namespace, any active `pinned: true` memory
 /// qualifies.
+#[cfg(test)]
 pub async fn collect_golden_rules(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+) -> Vec<SearchResult> {
+    collect_golden_rules_for_principal(store, namespace, local_memories, "admin").await
+}
+
+/// Public-only Golden Rules: unrestricted or wildcard ACL only. Restricted
+/// rules are excluded regardless of caller identity.
+pub async fn collect_golden_rules_public(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
@@ -2190,10 +2257,57 @@ pub async fn collect_golden_rules(
     let proj_rows: Vec<SearchResult> = match local_memories {
         _ if namespace == "global" => Vec::new(),
         Some(slice) => slice.to_vec(),
+        None => store.list_pinned(namespace).await.unwrap_or_default(),
+    };
+    golden_rules_among_public(global_rows, proj_rows)
+}
+
+/// Fallible public-only Golden Rules read. `local_memories` lets a caller
+/// reuse a namespace listing it already holds; a failed `global` read is
+/// returned rather than mistaken for an empty rule set.
+pub(crate) async fn try_collect_golden_rules_public_with_local(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let global_rows: Vec<SearchResult> = match local_memories {
+        Some(slice) if namespace == "global" => slice.to_vec(),
+        _ => store.list("global", None, None).await?,
+    };
+    let proj_rows: Vec<SearchResult> = match local_memories {
+        _ if namespace == "global" => Vec::new(),
+        Some(slice) => slice.to_vec(),
+        None => store.list_pinned(namespace).await?,
+    };
+    Ok(golden_rules_among_public(global_rows, proj_rows))
+}
+
+pub(crate) async fn try_collect_golden_rules_public(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> anyhow::Result<Vec<SearchResult>> {
+    try_collect_golden_rules_public_with_local(store, namespace, None).await
+}
+
+/// Like [`collect_golden_rules`] but filters rules by read visibility for
+/// `principal` (rebac `visible_to`). Use this for caller-facing delivery.
+pub async fn collect_golden_rules_for_principal(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+    principal: &str,
+) -> Vec<SearchResult> {
+    let global_rows: Vec<SearchResult> = match local_memories {
+        Some(slice) if namespace == "global" => slice.to_vec(),
+        _ => store.list("global", None, None).await.unwrap_or_default(),
+    };
+    let proj_rows: Vec<SearchResult> = match local_memories {
+        _ if namespace == "global" => Vec::new(),
+        Some(slice) => slice.to_vec(),
         // Only pinned rows qualify here, so ask the store for those.
         None => store.list_pinned(namespace).await.unwrap_or_default(),
     };
-    golden_rules_among(global_rows, proj_rows)
+    golden_rules_among(global_rows, proj_rows, principal)
 }
 
 /// Numeric-aware id tie-break (e.g. `rule-2` < `rule-10`).
@@ -2246,32 +2360,21 @@ fn natural_cmp_id(a: &str, b: &str) -> std::cmp::Ordering {
     ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
-/// [`collect_golden_rules`] for a caller that must not take a failed read for
-/// "no rules": the first failed read's error.
-async fn try_collect_golden_rules(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-) -> anyhow::Result<Vec<SearchResult>> {
-    let global_rows = store.list("global", None, None).await?;
-    let proj_rows = if namespace == "global" {
-        Vec::new()
-    } else {
-        store.list_pinned(namespace).await?
-    };
-    Ok(golden_rules_among(global_rows, proj_rows))
-}
-
 /// The Golden Rules among the global rows and a project namespace's rows,
 /// pinned first, each id and each text once.
 fn golden_rules_among(
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
+    principal: &str,
 ) -> Vec<SearchResult> {
     let mut out: Vec<SearchResult> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     for r in global_rows {
         if !is_active_golden_candidate(&r) {
+            continue;
+        }
+        if !crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata) {
             continue;
         }
         let qualifies = is_pinned_memory(&r.payload.metadata)
@@ -2285,6 +2388,9 @@ fn golden_rules_among(
 
     for r in proj_rows {
         if !is_active_golden_candidate(&r) {
+            continue;
+        }
+        if !crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata) {
             continue;
         }
         if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
@@ -2310,38 +2416,92 @@ fn golden_rules_among(
     out
 }
 
+/// Public-only Golden Rules: unrestricted or wildcard ACL only.
+fn golden_rules_among_public(
+    global_rows: Vec<SearchResult>,
+    proj_rows: Vec<SearchResult>,
+) -> Vec<SearchResult> {
+    let mut out: Vec<SearchResult> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for r in global_rows {
+        if !is_active_golden_candidate(&r) || crate::rebac::is_restricted(&r.payload.metadata) {
+            continue;
+        }
+        let qualifies = is_pinned_memory(&r.payload.metadata)
+            || r.payload.memory_type == "rule"
+            || r.payload.memory_type == "guard_rule"
+            || is_rule_prefixed_content(&r.payload.content);
+        if qualifies && seen_ids.insert(r.id.clone()) {
+            out.push(r);
+        }
+    }
+
+    for r in proj_rows {
+        if !is_active_golden_candidate(&r) || crate::rebac::is_restricted(&r.payload.metadata) {
+            continue;
+        }
+        if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
+            out.push(r);
+        }
+    }
+
+    out.sort_by(|a, b| {
+        let a_pin = is_pinned_memory(&a.payload.metadata);
+        let b_pin = is_pinned_memory(&b.payload.metadata);
+        let a_not_guard = a.payload.memory_type != "guard_rule";
+        let b_not_guard = b.payload.memory_type != "guard_rule";
+        b_pin
+            .cmp(&a_pin)
+            .then_with(|| b_not_guard.cmp(&a_not_guard))
+            .then_with(|| natural_cmp_id(&a.id, &b.id))
+    });
+    let mut seen_content: HashSet<String> = HashSet::new();
+    out.retain(|r| seen_content.insert(r.payload.content.trim().to_string()));
+    out
+}
+
 /// Render the Golden Rules block for `neurostrata_get_snapshot`. Whole rules
-/// fit first; the rest are named by their first sentence, and the count of
-/// rules the budget left out is never silently lost.
+/// only fit; omitted rules are listed by id with a pointer to
+/// `neurostrata_get_snapshot`, and the notice is never silently lost.
 pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     if golden_rules.is_empty() {
         return String::new();
     }
     let header = "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):";
-    // J-3: the header and a possible dropped notice share the rule budget.
-    // Reserve the notice for the worst case (every rule dropped) so it can
-    // never be appended past the limit or silently lost (J-13, J-21). The
-    // reserve is the exact rendered notice, prefix included, not a magic pad.
     let notice_prefix = "\n  - ";
-    let notice_reserve =
-        notice_prefix.len() + golden_rules_dropped_notice(golden_rules.len()).len();
-    let budget = SESSION_START_SECTION_MAX_BYTES
+    let worst_notice = golden_rules_dropped_notice(
+        &golden_rules
+            .iter()
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>(),
+    );
+    let notice_reserve = notice_prefix.len() + worst_notice.len();
+    let mut budget = SESSION_START_SECTION_MAX_BYTES
         .saturating_sub(header.len())
         .saturating_sub(notice_reserve);
-    let (lines, dropped) = pack_golden_rules(golden_rules, budget, |r, snippet| {
-        format!(
-            "  - [{}] `{}`: {}",
-            r.payload.memory_type,
-            r.id,
-            snippet.replace('\n', " ")
-        )
-    });
-    let notice = if dropped > 0 {
-        format!("{notice_prefix}{}", golden_rules_dropped_notice(dropped))
-    } else {
-        String::new()
-    };
-    assemble_golden_rules_section(header, &lines, &notice)
+    loop {
+        let (lines, dropped_ids) = pack_golden_rules(golden_rules, budget, |r, snippet| {
+            format!(
+                "  - [{}] `{}`: {}",
+                r.payload.memory_type,
+                r.id,
+                snippet.replace('\n', " ")
+            )
+        });
+        if dropped_ids.is_empty() {
+            return assemble_golden_rules_section(header, &lines, "");
+        }
+        let notice = format!(
+            "{notice_prefix}{}",
+            golden_rules_dropped_notice(&dropped_ids)
+        );
+        let section = assemble_golden_rules_section(header, &lines, &notice);
+        if section.len() <= SESSION_START_SECTION_MAX_BYTES || budget == 0 {
+            return section;
+        }
+        budget = budget.saturating_sub(64);
+    }
 }
 
 /// Join the header, packed rule lines and notice under the hard budget.
@@ -3206,7 +3366,8 @@ fn restored_task_context(mut restored: Value, full_rows: bool) -> Value {
 /// a hybrid search and lists the namespace, which took seconds on a large
 /// store, longer than session start waits. An entry whose row is not found is
 /// kept (it may live in a namespace this read does not ask), and if the rows
-/// cannot be read the cached block is kept whole.
+/// cannot be read the cached block keeps its non-golden entries only (golden
+/// entries are dropped because visibility and retirement cannot be verified).
 pub(crate) async fn task_payload_without_retired_entries(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -3236,15 +3397,40 @@ pub(crate) async fn task_payload_without_retired_entries(
     } else {
         vec![namespace, "global"]
     };
-    let Ok(rows) = store.get_many(&namespaces, &ids).await else {
-        return payload.clone();
+    let rows = match store.get_many(&namespaces, &ids).await {
+        Ok(rows) => rows,
+        Err(_) => {
+            // Fail safe: cannot verify visibility/retirement, so drop golden
+            // rule entries (a known restricted rule must never survive) and keep
+            // only entries that are not golden.
+            let kept: Vec<&TaskBlockPart> = parts.iter().filter(|p| !p.is_golden).collect();
+            if kept.len() == parts.len() {
+                return payload.clone();
+            }
+            let mut lines: Vec<&str> = Vec::new();
+            for (i, part) in kept.iter().enumerate() {
+                let entries_left = kept
+                    .get(i + 1)
+                    .is_some_and(|next| next.section == part.section && next.is_entry);
+                if part.is_header && part.section != TaskBlockSection::Other && !entries_left {
+                    continue;
+                }
+                lines.extend(part.lines.iter().copied());
+            }
+            let mut current = payload.clone();
+            task_obj_mut(&mut current).insert(
+                "subagent_prompt_injection".to_string(),
+                json!(lines.join("\n")),
+            );
+            return current;
+        }
     };
     let now = chrono::Utc::now().timestamp();
     let is_live = |row: &MemoryPayload| is_live_memory(row, now);
     // An id is dropped only when no row found for it passes; the same id can
     // exist once in the task's namespace and once in `global`. Golden entries
-    // are held to the test that picked them (`collect_golden_rules`), the
-    // others to the retirement checks search applies.
+    // are held to the test that picked them and must be public for shared
+    // session files. Other entries use the retirement checks search applies.
     fn retired_by(
         rows: &[(String, MemoryPayload)],
         passes: impl Fn(&MemoryPayload) -> bool,
@@ -3260,7 +3446,9 @@ pub(crate) async fn task_payload_without_retired_entries(
             .collect()
     }
     let retired = retired_by(&rows, is_live);
-    let retired_golden = retired_by(&rows, is_active_golden_payload);
+    let retired_golden = retired_by(&rows, |row| {
+        is_active_golden_payload(row) && !crate::rebac::is_restricted(&row.metadata)
+    });
     let kept: Vec<&TaskBlockPart> = parts
         .iter()
         .filter(|p| {
@@ -5831,7 +6019,7 @@ async fn refresh_handoff_after_note(
     // The file's rules are replaced with these, so a failed read must not
     // pass for an empty list. The note is saved on the task either way, and
     // the next claim or snapshot here writes it to the file.
-    let golden = match try_collect_golden_rules(store, namespace).await {
+    let golden = match try_collect_golden_rules_public(store, namespace).await {
         Ok(golden) => golden,
         Err(err) => {
             tracing::warn!(
@@ -6378,6 +6566,7 @@ const TASK_GOLDEN_RULE_MAX_BYTES: usize = 6500;
 
 /// Auto-retrieve relevant governing rules, memories, code symbols, and 1-hop
 /// graph edges for a task, and format a ready-to-paste subagent prompt block.
+#[cfg(test)]
 pub async fn build_task_graph_context(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -6392,6 +6581,7 @@ pub async fn build_task_graph_context(
 /// consume the reply budget. Otherwise a rule deferred by the cap is deferred
 /// again on every later call: the earlier rules still use the whole budget
 /// before `leave_out_delivered` can take them out (#746 review finding 1).
+#[cfg(test)]
 pub async fn build_task_graph_context_with_delivery(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -6403,7 +6593,31 @@ pub async fn build_task_graph_context_with_delivery(
         &crate::context::delivered::SessionScope,
     )>,
 ) -> (Value, String) {
-    let golden_rules = collect_golden_rules(store, namespace, None).await;
+    build_task_graph_context_with_delivery_for_principal(
+        store,
+        namespace,
+        task_id,
+        vector,
+        payload,
+        delivered_scope,
+        "admin",
+    )
+    .await
+}
+
+pub async fn build_task_graph_context_with_delivery_for_principal(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    vector: &[f32],
+    payload: &MemoryPayload,
+    delivered_scope: Option<(
+        &crate::context::delivered::DeliveredLedger,
+        &crate::context::delivered::SessionScope,
+    )>,
+    principal: &str,
+) -> (Value, String) {
+    let golden_rules = collect_golden_rules_for_principal(store, namespace, None, principal).await;
     build_task_graph_context_with_rules(
         store,
         namespace,
@@ -6411,7 +6625,35 @@ pub async fn build_task_graph_context_with_delivery(
         vector,
         payload,
         delivered_scope,
-        &golden_rules,
+        TaskContextRules {
+            golden_rules: &golden_rules,
+            visibility: RuleHitVisibility::Principal(principal),
+        },
+    )
+    .await
+}
+
+/// Public-only variant for stored/shared copies. No caller delivery scope is
+/// passed, so building this block never charges the reply ledger.
+pub async fn build_task_graph_context_public(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    vector: &[f32],
+    payload: &MemoryPayload,
+) -> (Value, String) {
+    let golden_rules = collect_golden_rules_public(store, namespace, None).await;
+    build_task_graph_context_with_rules(
+        store,
+        namespace,
+        task_id,
+        vector,
+        payload,
+        None,
+        TaskContextRules {
+            golden_rules: &golden_rules,
+            visibility: RuleHitVisibility::Public,
+        },
     )
     .await
 }
@@ -6426,6 +6668,7 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
     task_id: &str,
     vector: &[f32],
     payload: &MemoryPayload,
+    principal: &str,
     golden_rules: &[SearchResult],
 ) -> (Value, String) {
     build_task_graph_context_with_rules(
@@ -6435,9 +6678,38 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
         vector,
         payload,
         None,
-        golden_rules,
+        TaskContextRules {
+            golden_rules,
+            visibility: RuleHitVisibility::Principal(principal),
+        },
     )
     .await
+}
+
+/// Visibility a rule hit must satisfy before the task-context block quotes it:
+/// caller-facing blocks check the caller's read access, while saved/shared
+/// copies admit only unrestricted rules (`admin` bypasses `can_read_memory`,
+/// so it must not be used to decide what a stored copy may contain).
+#[derive(Clone, Copy)]
+enum RuleHitVisibility<'a> {
+    Principal(&'a str),
+    Public,
+}
+
+fn rule_hit_is_visible(visibility: RuleHitVisibility<'_>, payload: &MemoryPayload) -> bool {
+    match visibility {
+        RuleHitVisibility::Principal(principal) => {
+            crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
+        }
+        RuleHitVisibility::Public => !crate::rebac::is_restricted(&payload.metadata),
+    }
+}
+
+/// Golden rules already read for this block plus the visibility a rule hit
+/// must satisfy before the block quotes it.
+struct TaskContextRules<'a> {
+    golden_rules: &'a [SearchResult],
+    visibility: RuleHitVisibility<'a>,
 }
 
 async fn build_task_graph_context_with_rules(
@@ -6450,19 +6722,20 @@ async fn build_task_graph_context_with_rules(
         &crate::context::delivered::DeliveredLedger,
         &crate::context::delivered::SessionScope,
     )>,
-    golden_rules: &[SearchResult],
+    rules: TaskContextRules<'_>,
 ) -> (Value, String) {
     let mut golden_json = Vec::new();
     // Every rule, also the held and deferred ones below: the byte budget is
     // for the session's own reply, and a subagent has no later call.
-    let golden_lines = golden_prompt_lines(golden_rules);
+    let golden_lines = golden_prompt_lines(rules.golden_rules);
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut golden_bytes: usize = 0;
     let mut shown_fresh: usize = 0;
     let mut held_golden_ids: Vec<String> = Vec::new();
     let mut held_golden_json: Vec<Value> = Vec::new();
+    let mut omitted_golden_ids: Vec<String> = Vec::new();
 
-    for r in golden_rules {
+    for r in rules.golden_rules {
         // Whole, not a snippet: a session is sent a rule once, so a cut copy
         // would be the only one it gets.
         let presented =
@@ -6503,6 +6776,7 @@ async fn build_task_graph_context_with_rules(
             // Defer whole rule: exclude from this call's delivered context, and
             // do NOT record delivery keys so a later call can send it whole
             // once budget is free.
+            omitted_golden_ids.push(r.id.clone());
             seen_ids.insert(r.id.clone());
             continue;
         }
@@ -6544,6 +6818,8 @@ async fn build_task_graph_context_with_rules(
         if r.id == task_id
             || seen_ids.contains(&r.id)
             || r.payload.memory_type == "task"
+            || ((r.payload.memory_type == "rule" || r.payload.memory_type == "guard_rule")
+                && !rule_hit_is_visible(rules.visibility, &r.payload))
             || crate::registry::is_registry_row(&r.payload.metadata)
             || crate::handlers::archive_memory::is_archived(&r.payload)
         {
@@ -6610,6 +6886,10 @@ async fn build_task_graph_context_with_rules(
             break;
         }
     }
+    // The full retrieved set, in rank order, before the dedupe below empties
+    // `items` of every categorized row: graph expansion (edges, seeds,
+    // routing, bridges) must still see the normative and structural rows.
+    let retrieved_hits = hits_json.clone();
     // Partition the retrieved items into reserved normative memories and structural anchors.
     let normative_memories: Vec<Value> = hits_json
         .iter()
@@ -6627,10 +6907,37 @@ async fn build_task_graph_context_with_rules(
         .take(MAX_STRUCTURAL_ANCHORS)
         .cloned()
         .collect();
+    // Deduplicate within a single reply: a memory appears once across the
+    // categorized lists and the general items list (issue #743 token burn).
+    let mut categorized_ids: HashSet<String> = HashSet::new();
+    for row in normative_memories.iter().chain(structural_anchors.iter()) {
+        if let Some(id) = row.get("id").and_then(Value::as_str) {
+            categorized_ids.insert(id.to_string());
+        }
+    }
+    hits_json.retain(|row| {
+        row.get("id")
+            .and_then(Value::as_str)
+            .map(|id| !categorized_ids.contains(id))
+            .unwrap_or(true)
+    });
 
     // Synthesise up to MAX_CONCEPTUAL_BRIDGES cross-domain 2-hop bridges from the
     // retrieved seed memories to normative targets in a disjoint domain.
-    let conceptual_bridges = synthesize_conceptual_bridges(store, namespace, &hits_json).await;
+    let mut excluded_ids: HashSet<String> = HashSet::new();
+    for row in golden_json
+        .iter()
+        .chain(held_golden_json.iter())
+        .chain(hits_json.iter())
+        .chain(normative_memories.iter())
+        .chain(structural_anchors.iter())
+    {
+        if let Some(id) = row.get("id").and_then(Value::as_str) {
+            excluded_ids.insert(id.to_string());
+        }
+    }
+    let conceptual_bridges =
+        synthesize_conceptual_bridges(store, namespace, &retrieved_hits, &excluded_ids).await;
 
     // Context-budgeted (<= 1200 chars) unrestricted Project Thesis & matched SKOS concepts (`neurostrata-f0bn`).
     let (project_thesis, domain_concepts, mut taxonomy_prompt) =
@@ -6647,7 +6954,7 @@ async fn build_task_graph_context_with_rules(
     let mut expansion_error: Option<String> = None;
 
     // Metadata-declared edges (GOVERNS / DEPENDS_ON / calls / imports).
-    for h in &hits_json {
+    for h in &retrieved_hits {
         let sid = h.get("id").and_then(|v| v.as_str()).unwrap_or("");
         if sid.is_empty() {
             continue;
@@ -6682,7 +6989,7 @@ async fn build_task_graph_context_with_rules(
     let metadata_edge_count = related_edges.len();
 
     // 1-hop graph edges via LadybugStore::related (bounded).
-    let seeds: Vec<String> = hits_json
+    let seeds: Vec<String> = retrieved_hits
         .iter()
         .filter_map(|h| h.get("id").and_then(|v| v.as_str()).map(String::from))
         .take(MAX_RELATED_SEEDS)
@@ -6745,7 +7052,7 @@ async fn build_task_graph_context_with_rules(
     // caller. Default task metadata fires nothing, so existing context tests
     // are unchanged; the overall cap stays at three actions (§5).
     let task_triggers = task_routing_triggers(namespace, &payload.metadata);
-    let lookup_ids: Vec<String> = hits_json
+    let lookup_ids: Vec<String> = retrieved_hits
         .iter()
         .filter_map(|h| h.get("id").and_then(Value::as_str).map(String::from))
         .collect();
@@ -6777,6 +7084,12 @@ async fn build_task_graph_context_with_rules(
     }
     if !held_golden_json.is_empty() {
         auto_retrieved_context["held_golden_rules_snapshot"] = json!(held_golden_json);
+    }
+    if !omitted_golden_ids.is_empty() {
+        auto_retrieved_context["golden_rules_omitted"] = json!(omitted_golden_ids);
+        auto_retrieved_context["golden_rules_omitted_note"] = json!(
+            "Some Golden Rules were omitted from this reply for budget; call neurostrata_get_snapshot to retrieve them."
+        );
     }
 
     let mut bridges_prompt = conceptual_bridges
@@ -6854,8 +7167,8 @@ async fn build_task_graph_context_with_rules(
 }
 
 /// The memory lists in `auto_retrieved_context` whose rows carry each memory's
-/// full metadata. `normative_memories` and `structural_anchors` repeat rows
-/// of `items`.
+/// full metadata. Each memory id should appear in at most one of these lists
+/// within a single reply (deduped for token efficiency).
 const CONTEXT_MEMORY_LISTS: [&str; 4] = [
     "golden_rules",
     "items",
@@ -7101,18 +7414,27 @@ fn leave_out_delivered(
 ) -> Vec<String> {
     use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
     let field = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
-    // The other two memory lists repeat rows of `items`.
+    // Plan over every memory list (golden_rules, items, normative_memories,
+    // structural_anchors). Some rows may appear in only one list after #743
+    // dedupe, so planning must not ignore categorized-only rows.
     // Hold on the mode-independent fingerprint: an unchanged row stays held
     // across a short/full switch, while a content or metadata change misses.
-    let items: Vec<DeliveryItem> = ["golden_rules", "items"]
+    let mut seen: HashSet<String> = HashSet::new();
+    let items: Vec<DeliveryItem> = CONTEXT_MEMORY_LISTS
         .iter()
         .filter_map(|list| context[*list].as_array())
         .flatten()
-        .map(|row| DeliveryItem {
-            id: field(row, "id"),
-            // Mode-independent identity: unchanged rows stay held across a
-            // short/full switch, while content or metadata changes miss.
-            content: metadata_fingerprint(row),
+        .filter_map(|row| {
+            let id = field(row, "id");
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            Some(DeliveryItem {
+                id,
+                // Mode-independent identity: unchanged rows stay held across a
+                // short/full switch, while content or metadata changes miss.
+                content: metadata_fingerprint(row),
+            })
         })
         .collect();
     let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
@@ -7249,6 +7571,7 @@ async fn synthesize_conceptual_bridges(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     items: &[Value],
+    excluded_ids: &HashSet<String>,
 ) -> Value {
     let mut bridges: Vec<Value> = Vec::new();
     let mut seen_targets: HashSet<String> = HashSet::new();
@@ -7317,7 +7640,7 @@ async fn synthesize_conceptual_bridges(
                     } else {
                         continue;
                     };
-                if seen_targets.contains(target_id) {
+                if seen_targets.contains(target_id) || excluded_ids.contains(target_id) {
                     continue;
                 }
                 let target_node = match result.nodes.iter().find(|n| n.id == target_id) {
@@ -8113,6 +8436,17 @@ pub async fn task_create_with_delivery(
     store: Arc<dyn VectorStore>,
     delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
+    let include_context = match args.get("include_context") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => {
+            return format!(
+                "ERROR: neurostrata_task_create.include_context must be a boolean, got {other}"
+            )
+        }
+    };
+    let principal =
+        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
     let namespace = match required_str(&args, "namespace") {
         Ok(n) => n,
         Err(e) => return e,
@@ -8262,16 +8596,31 @@ pub async fn task_create_with_delivery(
     .await
     {
         Ok((id, mut payload)) => {
+            if !include_context {
+                return encode_task_reply(json!({
+                    "id": id,
+                    "namespace": namespace,
+                    "task": task_summary(&id, &payload, false),
+                    "redactions": redactions_json(&redactions),
+                }));
+            }
             let vector = emb.embed(&payload.content).await.unwrap_or_default();
-            let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery(
-                &store,
-                &namespace,
-                &id,
-                &vector,
-                &payload,
-                reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
-            )
-            .await;
+            let (mut hits_json, subagent_prompt) =
+                build_task_graph_context_with_delivery_for_principal(
+                    &store,
+                    &namespace,
+                    &id,
+                    &vector,
+                    &payload,
+                    reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
+                    &principal,
+                )
+                .await;
+            // Public-only block for the stored/shared task row; reply keeps the
+            // caller-filtered view. No delivered_scope so this does not charge
+            // the reply ledger.
+            let (_public_ctx, public_prompt) =
+                build_task_graph_context_public(&store, &namespace, &id, &vector, &payload).await;
             // Re-read the freshest row under the task claim lock so a
             // concurrent create/update cannot be overwritten mid-context-build.
             let claim_mutex = claim_lock(&id);
@@ -8281,7 +8630,7 @@ pub async fn task_create_with_delivery(
                     let obj = task_obj_mut(&mut latest_task.payload);
                     obj.insert(
                         "subagent_prompt_injection".to_string(),
-                        json!(subagent_prompt),
+                        json!(public_prompt),
                     );
                 }
                 // The task exists and the reply carries the block, so only the
@@ -8296,7 +8645,7 @@ pub async fn task_create_with_delivery(
                 let obj = task_obj_mut(&mut payload);
                 obj.insert(
                     "subagent_prompt_injection".to_string(),
-                    json!(subagent_prompt),
+                    json!(public_prompt),
                 );
             }
             let full_rows = wants_metadata(&args);
@@ -9504,6 +9853,8 @@ pub async fn task_claim_with_delivery(
                 .to_string()
         }
     };
+    let principal =
+        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
     // A qualified task id names its owner; a foreign prefix must not load or
     // claim a row through this namespace.
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
@@ -9665,16 +10016,27 @@ pub async fn task_claim_with_delivery(
                 )
                 .is_none()
                 {
-                    let golden = collect_golden_rules(&store, &namespace, None).await;
-                    refresh_active_session_file(
-                        &store,
-                        &root,
-                        &namespace,
-                        &golden,
-                        Some((&id, &task.payload)),
-                        None,
-                    )
-                    .await;
+                    match try_collect_golden_rules_public(&store, &namespace).await {
+                        Ok(golden) => {
+                            refresh_active_session_file(
+                                &store,
+                                &root,
+                                &namespace,
+                                &golden,
+                                Some((&id, &task.payload)),
+                                None,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                operation = "task_claim",
+                                task_id = %id,
+                                error = %err,
+                                "could not read Golden Rules; leaving session file unchanged"
+                            );
+                        }
+                    }
                 }
             }
             let mut body = json!({
@@ -9723,20 +10085,23 @@ pub async fn task_claim_with_delivery(
     // BEFORE the single save, while _claim_guard is still held, so a
     // concurrent claim cannot observe a row without the injection.
 
-    let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery(
+    let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery_for_principal(
         &store,
         &namespace,
         &id,
         &vector,
         &task.payload,
         reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
+        &principal,
     )
     .await;
+    let (_public_ctx, public_prompt) =
+        build_task_graph_context_public(&store, &namespace, &id, &vector, &task.payload).await;
     {
         let obj = task_obj_mut(&mut task.payload);
         obj.insert(
             "subagent_prompt_injection".to_string(),
-            json!(subagent_prompt),
+            json!(public_prompt),
         );
     }
     if let Err(e) = save_task(
@@ -9790,16 +10155,27 @@ pub async fn task_claim_with_delivery(
                 "refusing to write the session file into a root that does not belong to this namespace"
             );
         } else {
-            let golden = collect_golden_rules(&store, &namespace, None).await;
-            refresh_active_session_file(
-                &store,
-                &root,
-                &namespace,
-                &golden,
-                Some((&id, &task.payload)),
-                None,
-            )
-            .await;
+            match try_collect_golden_rules_public(&store, &namespace).await {
+                Ok(golden) => {
+                    refresh_active_session_file(
+                        &store,
+                        &root,
+                        &namespace,
+                        &golden,
+                        Some((&id, &task.payload)),
+                        None,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        operation = "task_claim",
+                        task_id = %id,
+                        error = %err,
+                        "could not read Golden Rules; leaving session file unchanged"
+                    );
+                }
+            }
         }
     }
     // After the new claim is written: a file there that names this task under
@@ -10516,9 +10892,21 @@ pub async fn handle_task_update(
         }
     }
 
-    let refreshed_prompt = if rename_note.is_some() && task.status() == Status::InProgress {
+    let transitioned_into_in_progress =
+        from != Status::InProgress && task.status() == Status::InProgress;
+    let needs_prompt = task.status() == Status::InProgress
+        && (rename_note.is_some()
+            || transitioned_into_in_progress
+            || task
+                .payload
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("subagent_prompt_injection"))
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty()));
+    let refreshed_prompt = if needs_prompt {
         let (_hits, prompt) =
-            build_task_graph_context(&store, &namespace, &id, &vector, &task.payload).await;
+            build_task_graph_context_public(&store, &namespace, &id, &vector, &task.payload).await;
         Some(prompt)
     } else {
         None
@@ -10538,12 +10926,12 @@ pub async fn handle_task_update(
     // Field updates ride on whatever the transition produced.
     {
         let obj = task_obj_mut(&mut task.payload);
-        if rename_note.is_some() {
-            if let Some(prompt) = refreshed_prompt {
-                obj.insert("subagent_prompt_injection".to_string(), json!(prompt));
-            } else {
-                obj.remove("subagent_prompt_injection");
-            }
+        if let Some(prompt) = refreshed_prompt {
+            obj.insert("subagent_prompt_injection".to_string(), json!(prompt));
+        } else if rename_note.is_some() {
+            // Renamed but not in_progress: drop stale block so a later claim/update
+            // rebuilds a fresh public-only one.
+            obj.remove("subagent_prompt_injection");
         }
         if let Some(p) = priority {
             obj.insert("priority".to_string(), json!(p));
@@ -10683,16 +11071,27 @@ pub async fn handle_task_update(
                     "refusing to write the session file without positive proof that the root belongs to this namespace"
                 );
             } else {
-                let golden = collect_golden_rules(&store, &namespace, None).await;
-                refresh_active_session_file(
-                    &store,
-                    &root,
-                    &namespace,
-                    &golden,
-                    Some((&id, &task.payload)),
-                    Some(&id),
-                )
-                .await;
+                match try_collect_golden_rules_public(&store, &namespace).await {
+                    Ok(golden) => {
+                        refresh_active_session_file(
+                            &store,
+                            &root,
+                            &namespace,
+                            &golden,
+                            Some((&id, &task.payload)),
+                            Some(&id),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            operation = "task_update",
+                            task_id = %id,
+                            error = %err,
+                            "could not read Golden Rules; leaving session file unchanged"
+                        );
+                    }
+                }
             }
         }
     } else if note.is_some() && task.status() == Status::InProgress {
@@ -11147,6 +11546,8 @@ async fn task_list_with_warnings(
         return e;
     }
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    let principal =
+        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
 
     // `status` and `assignee` are refused on a wrong type like `query` and
     // the flags: silently ignoring one returned the whole listing, and for
@@ -11367,12 +11768,8 @@ async fn task_list_with_warnings(
     // every block in one reply then describes the same rule snapshot, and the
     // read repeats with the listing, not with each row in it. Every in-progress
     // row still gets its block -- nothing is truncated.
-    let needs_rules = include_prompt_injection
-        && tasks
-            .iter()
-            .any(|m| gate::task_status(m) == Status::InProgress);
-    let golden_rules = if needs_rules {
-        collect_golden_rules(&store, &namespace, None).await
+    let golden_rules = if include_prompt_injection {
+        collect_golden_rules_for_principal(&store, &namespace, None, &principal).await
     } else {
         Vec::new()
     };
@@ -11407,6 +11804,7 @@ async fn task_list_with_warnings(
                 &m.id,
                 &vector,
                 &m.payload,
+                &principal,
                 &golden_rules,
             )
             .await;
@@ -11418,12 +11816,21 @@ async fn task_list_with_warnings(
 
     // Compact, unlike the other task replies: a listing is many rows, and
     // indentation adds to each one.
-    json!({
+    let mut out = json!({
         "namespace": namespace,
         "count": summaries.len(),
         "tasks": summaries,
-    })
-    .to_string()
+    });
+    if include_prompt_injection {
+        let section = format_golden_rules_section(&golden_rules);
+        let golden_rules_prompt = if section.is_empty() {
+            "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):\n  - (no Golden Rules configured)".to_string()
+        } else {
+            section
+        };
+        out["golden_rules_prompt"] = json!(golden_rules_prompt);
+    }
+    out.to_string()
 }
 
 // ── tool: neurostrata_task_complete ────────────────────────────────────────
@@ -16460,9 +16867,11 @@ mod tests {
     /// after the claim (with the lines that continue them) and bridges whose
     /// path runs through one; it keeps live and unknown entries and leaves the
     /// goal and taxonomy text alone even when a line there looks like an entry.
-    /// It stays whole when the rows cannot be read.
+    /// When the rows cannot be read it drops every Golden Rule entry (and its
+    /// continuation lines), since visibility and retirement cannot be
+    /// verified, and keeps the rest of the block.
     #[tokio::test]
-    async fn task_block_drops_retired_entries_and_keeps_it_whole_on_a_read_error() {
+    async fn task_block_drops_retired_entries_and_goldens_on_a_read_error() {
         use crate::guard::testkit::MockStore;
 
         let mock = Arc::new(MockStore::new());
@@ -16600,10 +17009,28 @@ mod tests {
         task.metadata["task"]["subagent_prompt_injection"] = json!(block);
         mock.set_get_fails(true);
         let unread = task_payload_without_retired_entries(&store, "probe", &task).await;
+        let expected_unread = [
+            "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)",
+            "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+            "  - [rule] `rule-gone`: a goal line that looks like an entry",
+            TASK_BLOCK_ENTRIES_HEADER,
+            "  - [fact] `fact-elsewhere` (src/a.rs): Lives in another namespace.",
+            "  - [fact] `fact-gone` (memory): Expired fact.",
+            "continued expired fact",
+            "  - [fact] `fact-ending` (memory): Expires later, still live.",
+            TASK_BLOCK_BRIDGES_HEADER,
+            "  - fact-live -> src/a.rs -> rule-live",
+            "  - fact-live -> src/a.rs -> rule-gone",
+            "  - fact-gone -> src/b.rs -> rule-live",
+            "### Project Thesis & Domain Expertise",
+            "  - [concept:a | b] `rule-gone` (Label): a concept line",
+            "- Mandatory Graph-First Lookup Rule: ...",
+        ]
+        .join("\n");
         assert_eq!(
             unread.metadata["task"]["subagent_prompt_injection"],
-            json!(block),
-            "a read error keeps the cached block whole"
+            json!(expected_unread),
+            "a read error drops unverifiable Golden Rule entries and keeps the rest"
         );
     }
 
@@ -18543,18 +18970,27 @@ exit 0
         );
         assert!(ctx.get("compact").is_none());
         assert!(full["auto_retrieved_context"].get("note").is_none());
-        let items = ctx["items"].as_array().unwrap();
-        assert!(!items.is_empty(), "the fixture memories are retrieved");
-        for row in items {
+        // Rows are split across the memory lists (#743 dedupe), so read them
+        // all: every delivered row is trimmed, and the full form keeps each
+        // memory's metadata.
+        let delivered_rows = |ctx: &Value| -> Vec<Value> {
+            CONTEXT_MEMORY_LISTS
+                .iter()
+                .flat_map(|list| ctx[*list].as_array().cloned().unwrap_or_default())
+                .collect()
+        };
+        let rows = delivered_rows(ctx);
+        assert!(!rows.is_empty(), "the fixture memories are retrieved");
+        for row in &rows {
             assert!(
                 row.get("metadata").is_none() && row.get("calls").is_none(),
                 "{row}"
             );
         }
         assert!(
-            full["auto_retrieved_context"]["items"][0]
-                .get("metadata")
-                .is_some(),
+            delivered_rows(&full["auto_retrieved_context"])
+                .iter()
+                .any(|row| row.get("metadata").is_some()),
             "include_metadata: true keeps each memory's metadata"
         );
         let keys = |v: &Value| -> Vec<String> {
@@ -20027,6 +20463,162 @@ exit 0
             panic!("create child failed: {reply} -- {e}");
         });
         parsed["id"].as_str().expect("child id").to_string()
+    }
+
+    #[tokio::test]
+    async fn public_task_prompt_omits_restricted_rule_but_caller_reply_can_include_it() {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init probe");
+        let public_rule = MemoryPayload {
+            content: "ALWAYS: public rule".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"pinned": true, "governs": ["global"]}),
+        };
+        let secret_rule = MemoryPayload {
+            content: "ALWAYS: secret rule".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"pinned": true, "governs": ["global"], "visible_to": ["alice"]}),
+        };
+        store
+            .upsert("OnceNs", "pub-rule", vec![0.1; 4], public_rule)
+            .await
+            .unwrap();
+        store
+            .upsert("OnceNs", "sec-rule", vec![0.1; 4], secret_rule)
+            .await
+            .unwrap();
+        let payload = MemoryPayload {
+            content: "do work".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (_ctx_admin, prompt_admin) = build_task_graph_context_with_delivery_for_principal(
+            &store,
+            "OnceNs",
+            "task-1",
+            &[0.1f32; 4],
+            &payload,
+            None,
+            "alice",
+        )
+        .await;
+        assert!(prompt_admin.contains("secret rule"));
+        assert!(prompt_admin.contains("public rule"));
+
+        let (_ctx_public, prompt_public) =
+            build_task_graph_context_public(&store, "OnceNs", "task-1", &[0.1f32; 4], &payload)
+                .await;
+        assert!(prompt_public.contains("public rule"));
+        assert!(!prompt_public.contains("secret rule"));
+        assert!(!prompt_public.contains("sec-rule"));
+
+        // Shared session file must use public-only rules.
+        let root = std::env::temp_dir().join(format!("ns-session-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        // Minimal git repo marker so refresh doesn't bail? refresh checks registry root; but no registry row means warning+return.
+        // Instead test sanitizer directly for stored payload shape.
+        let mut stored_payload = payload.clone();
+        stored_payload.metadata = json!({"task": {"subagent_prompt_injection": prompt_admin}});
+        let sanitized =
+            task_payload_without_retired_entries(&store, "OnceNs", &stored_payload).await;
+        let sanitized_prompt = sanitized.metadata["task"]["subagent_prompt_injection"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            sanitized_prompt.contains("public rule"),
+            "{sanitized_prompt}"
+        );
+        assert!(
+            !sanitized_prompt.contains("secret rule"),
+            "{sanitized_prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn task_update_rebuilds_public_prompt_on_transition_to_in_progress() {
+        let store = store_with_namespace("MyProj").await;
+        // Restricted rule (caller would see if readable) + public rule.
+        let public_rule = MemoryPayload {
+            content: "ALWAYS: public rule".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"pinned": true, "governs": ["global"]}),
+        };
+        let secret_rule = MemoryPayload {
+            content: "ALWAYS: secret rule".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"pinned": true, "governs": ["global"], "visible_to": ["alice"]}),
+        };
+        store
+            .upsert("MyProj", "pub-rule", vec![0.1; 4], public_rule)
+            .await
+            .unwrap();
+        store
+            .upsert("MyProj", "sec-rule", vec![0.1; 4], secret_rule)
+            .await
+            .unwrap();
+
+        let create = handle_task_create(
+            json!({ "namespace": "MyProj", "title": "resume work", "include_context": false }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&create).expect("create json");
+        let id = created["id"].as_str().unwrap().to_string();
+        let (_, row0) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert!(
+            row0.metadata["task"]
+                .get("subagent_prompt_injection")
+                .is_none()
+                || row0.metadata["task"]["subagent_prompt_injection"]
+                    .as_str()
+                    .unwrap_or("")
+                    .is_empty()
+        );
+
+        let to_blocked = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "blocked", "note": "waiting", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!to_blocked.starts_with("ERROR"), "{to_blocked}");
+
+        let to_ip = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "in_progress", "note": "resuming", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!to_ip.starts_with("ERROR"), "{to_ip}");
+        let (_, row) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let stored = row.metadata["task"]["subagent_prompt_injection"]
+            .as_str()
+            .unwrap_or("");
+        assert!(stored.contains("public rule"), "{stored}");
+        assert!(!stored.contains("secret rule"), "{stored}");
+        assert!(!stored.contains("sec-rule"), "{stored}");
     }
 
     #[tokio::test]
@@ -43222,6 +43814,50 @@ exit 0
             .await
             .expect("seed M1 rule");
 
+        // M2: a normative rule no context list carries, so it stays eligible
+        // as a bridge target. Its orthogonal vector keeps it out of the top-5
+        // retrieved rows the zero query vector returns.
+        let m2_id = "mem-rule-m2".to_string();
+        store
+            .upsert(
+                "probe",
+                &m2_id,
+                vec![1.0f32, 0.0, 0.0, 0.0],
+                MemoryPayload {
+                    content: "quarterly metric rollup is archived".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: "src/data.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: json!({"domain": "data", "source": "owner 2026-11-07"}),
+                },
+            )
+            .await
+            .expect("seed M2 rule");
+        // Filler rows at distance 0 fill the top-5, so M2 (distance 1) is not
+        // retrieved and cannot appear in any context list.
+        for i in 1..=2 {
+            let id = format!("zz-filler-{i}");
+            store
+                .upsert(
+                    "probe",
+                    &id,
+                    vec![0.0f32; 4],
+                    MemoryPayload {
+                        content: format!("filler row {i}"),
+                        user_id: "owner".to_string(),
+                        memory_type: "code_ast".to_string(),
+                        agent_name: None,
+                        location: format!("src/filler_{i}.rs"),
+                        location_lines: String::new(),
+                        metadata: json!({}),
+                    },
+                )
+                .await
+                .expect("seed filler");
+        }
+
         // File B: plugins/core/index.ts (frontend domain), structural anchor.
         let file_b_id = "mem-file-b".to_string();
         store
@@ -43274,6 +43910,8 @@ exit 0
         for (rel, a, b) in [
             ("DEPENDS_ON", "mem-file-b", "mem-via"),
             ("RELATES_TO", "mem-via", "mem-rule-m1"),
+            // 2-hop path to a target no context list carries.
+            ("RELATES_TO", "mem-via", "mem-rule-m2"),
         ] {
             ladybug
                 .with_conn(move |conn| {
@@ -43356,8 +43994,13 @@ exit 0
         let bridge = cb.first().expect("at least one bridge");
         assert_eq!(
             bridge.get("id").and_then(|v| v.as_str()),
-            Some("mem-rule-m1"),
-            "bridge target must be M1: {bridge:?}"
+            Some("mem-rule-m2"),
+            "bridge target must be the rule no list carries: {bridge:?}"
+        );
+        assert!(
+            cb.iter()
+                .all(|b| b.get("id").and_then(|v| v.as_str()) != Some("mem-rule-m1")),
+            "an id already emitted in a context list is never a bridge target: {cb:?}"
         );
         assert!(
             bridge
@@ -43374,6 +44017,10 @@ exit 0
         assert!(
             prompt.contains("mem-rule-m1"),
             "prompt references M1: {prompt}"
+        );
+        assert!(
+            prompt.contains("mem-rule-m2"),
+            "prompt references the bridge target M2: {prompt}"
         );
 
         // Over the size target the code rows go, then the bridges, then the
@@ -43488,6 +44135,7 @@ exit 0
                     evidence: None,
                 }],
                 Vec::new(),
+                "admin",
             );
             assert_eq!(
                 eligible
@@ -45603,6 +46251,84 @@ exit 0
         }
     }
 
+    #[tokio::test]
+    async fn restricted_rule_does_not_leak_into_task_context_hits() {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init probe");
+        store
+            .upsert(
+                "OnceNs",
+                "public-fact",
+                vec![0.5f32; 4],
+                MemoryPayload {
+                    content: "public fact".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .expect("seed fact");
+        store
+            .upsert(
+                "OnceNs",
+                "secret-rule",
+                vec![0.5f32; 4],
+                MemoryPayload {
+                    content: "secret rule content".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"pinned": true, "visible_to": ["alice"]}),
+                },
+            )
+            .await
+            .expect("seed restricted rule");
+        let payload = MemoryPayload {
+            content: "secret rule task".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (ctx, prompt) = build_task_graph_context_with_delivery_for_principal(
+            &store,
+            "OnceNs",
+            "task-1",
+            &[0.5f32; 4],
+            &payload,
+            None,
+            "bob",
+        )
+        .await;
+        for list in [
+            "golden_rules",
+            "items",
+            "normative_memories",
+            "structural_anchors",
+        ] {
+            let ids: Vec<String> = ctx[list]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            assert!(
+                !ids.iter().any(|id| id == "secret-rule"),
+                "{list} leaked restricted rule: {ctx}"
+            );
+        }
+        assert!(!prompt.contains("secret-rule"), "{prompt}");
+        assert!(!prompt.contains("secret rule content"), "{prompt}");
+    }
+
     // Rules over 3,500 chars on their own: every rule still arrives whole, and
     // the fact row stays.
     #[tokio::test]
@@ -45665,8 +46391,15 @@ exit 0
                 "golden rule {id} was cut or dropped"
             );
         }
-        let items = ctx["items"].as_array().unwrap();
-        assert!(items.iter().any(|row| row["id"] == "other-1"), "{ctx}");
+        let rows: Vec<&Value> = CONTEXT_MEMORY_LISTS
+            .iter()
+            .filter_map(|list| ctx[*list].as_array())
+            .flatten()
+            .collect();
+        assert!(
+            rows.iter().any(|row| row["id"] == "other-1"),
+            "the fact row is kept: {ctx}"
+        );
         assert!(prompt.contains("a fact that stays"), "{prompt}");
     }
 
@@ -45716,7 +46449,14 @@ exit 0
             ("row-3", "doc_section"),
             ("row-4", "rule"),
         ] {
-            seed_once(&store, id, kind, &format!("text of {id}"), json!({})).await;
+            // A project rule is delivered as a Golden Rule (pinned); search
+            // hits skip every rule row so a restricted rule cannot leak there.
+            let meta = if kind == "rule" {
+                json!({"pinned": true})
+            } else {
+                json!({})
+            };
+            seed_once(&store, id, kind, &format!("text of {id}"), meta).await;
         }
         let task = MemoryPayload {
             content: "once fixture work".to_string(),
@@ -45736,13 +46476,25 @@ exit 0
                 seed_once(&store, "golden", "rule", &"g".repeat(len), pinned).await;
                 let (ctx, prompt) =
                     build_task_graph_context(&store, "OnceNs", "task-1", &[0.5f32; 4], &task).await;
-                let items = ctx["items"].as_array().unwrap();
-                assert_eq!(items.len(), 4, "{ctx}");
-                let ranked: Vec<String> = items
+                // A row lands in exactly one of the memory lists (#743 dedupe):
+                // gather them all before judging presence or rank.
+                let rows: Vec<Value> = CONTEXT_MEMORY_LISTS
+                    .iter()
+                    .flat_map(|list| ctx[*list].as_array().cloned().unwrap_or_default())
+                    .collect();
+                for id in ["row-1", "row-2", "row-3", "row-4"] {
+                    assert_eq!(
+                        rows.iter().filter(|row| row["id"] == id).count(),
+                        1,
+                        "{id} appears exactly once across the context lists: {ctx}"
+                    );
+                }
+                let ranked: Vec<String> = rows
                     .iter()
                     .filter(|row| row["memory_type"] != "fact" && row["memory_type"] != "rule")
                     .map(|row| row["id"].as_str().unwrap().to_string())
                     .collect();
+                assert_eq!(ranked.len(), 2, "code and doc rows: {ctx}");
                 assert!(prompt.contains(&"g".repeat(len)), "{prompt}");
                 for id in ["row-2", "row-4"] {
                     assert!(prompt.contains(&format!("text of {id}")), "{prompt}");
