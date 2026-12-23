@@ -293,6 +293,26 @@ def _module_gate(module, items, tokens):
     return tuple(gate)
 
 
+def _item_tokens_only(tokens):
+    """*tokens* without attributes and macro bodies, which declare no module."""
+    kept, index = [], 0
+    while index < len(tokens):
+        bracket = _attribute_start(tokens, index)
+        if bracket is not None:
+            index = SPLIT.match_delim(tokens, bracket)
+            continue
+        if tokens[index].text == "!":
+            index += 1
+            if index < len(tokens) and tokens[index].kind == "ident":
+                index += 1  # the name in `macro_rules! name`
+            if index < len(tokens) and tokens[index].text in ("(", "[", "{"):
+                index = SPLIT.match_delim(tokens, index)
+            continue
+        kept.append(tokens[index])
+        index += 1
+    return kept
+
+
 def _inline_mods(root, items, item_tokens):
     """Keys of `mod` items written `mod x { .. }`, which load no file."""
     caches, inline = {}, set()
@@ -301,7 +321,9 @@ def _inline_mods(root, items, item_tokens):
             continue
         rel = item["file"]
         if rel not in caches:
-            caches[rel] = SPLIT.tokenize((Path(root) / rel).read_text(encoding="utf-8"))
+            caches[rel] = _item_tokens_only(
+                SPLIT.tokenize((Path(root) / rel).read_text(encoding="utf-8"))
+            )
         tokens = caches[rel]
         leaf = _bare(key.rsplit("::", 1)[-1])
         line = item_tokens[key][-1].line  # the declared name

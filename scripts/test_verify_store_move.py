@@ -565,6 +565,22 @@ class GateTest(GateCase):
         )
         self.assertFails((code, output), "not reachable", "fn:store::ladybug::keep::kept")
 
+    def test_macro_body_on_the_declaration_line_is_not_an_inline_mod(self):
+        unrelated = "macro_rules! unrelated { () => { mod child {} }; } "
+        base = self.make_root("base", INLINE_BASE + "\n" + unrelated + "\n")
+        head = self.make_root(
+            "head",
+            INLINE_HEAD.replace("mod child { }", unrelated + "mod child;"),
+            {"child.rs": "pub fn alpha_one() -> u32 {\n    1\n}\n"},
+        )
+        code, output = self.gate(
+            base,
+            head,
+            {MOVED: MOVED_TO},
+            {"additions": self.additions(base, head, moves=(MOVED_TO,)), "changes": []},
+        )
+        self.assertEqual(code, 0, output)
+
     def test_raw_identifier_cfg_gate_fails(self):
         def raw(text):
             return text.replace("cfg(test)", "r#cfg(test)")
