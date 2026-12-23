@@ -2207,6 +2207,18 @@ fn qualifies_as_global_golden_rule(payload: &MemoryPayload) -> bool {
         || is_rule_prefixed_content(&payload.content)
 }
 
+/// Whether a row of `namespace` is a Golden Rule: in `"global"` the test
+/// above, in a project a pinned row. Golden Rules reach a task reply whole,
+/// through the rules list, so a search hit or a bridge never quotes one, even
+/// when the rule read failed or held it back for size.
+fn is_golden_rule_row(namespace: &str, payload: &MemoryPayload) -> bool {
+    if namespace == "global" {
+        qualifies_as_global_golden_rule(payload)
+    } else {
+        is_pinned_memory(&payload.metadata)
+    }
+}
+
 fn is_active_golden_candidate(r: &SearchResult) -> bool {
     is_active_golden_payload(&r.payload)
 }
@@ -6845,6 +6857,7 @@ async fn build_task_graph_context_with_rules(
             || r.payload.memory_type == "task"
             || (qualifies_as_global_golden_rule(&r.payload)
                 && !row_is_visible(rules.visibility, &r.payload))
+            || is_golden_rule_row(namespace, &r.payload)
             || crate::registry::is_registry_row(&r.payload.metadata)
             || crate::handlers::archive_memory::is_archived(&r.payload)
         {
@@ -7699,7 +7712,9 @@ async fn synthesize_conceptual_bridges(
                     Ok(Some((_, payload))) if row_is_visible(visibility, &payload) => payload,
                     _ => continue,
                 };
-                if !is_normative_memory(&target.memory_type) {
+                if !is_normative_memory(&target.memory_type)
+                    || is_golden_rule_row(namespace, &target)
+                {
                     continue;
                 }
                 let target_metadata = target.metadata.clone();
@@ -44497,6 +44512,22 @@ exit 0
             "m2 is held back for size: {ctx}"
         );
         assert!(bridge_ids(&ctx).is_empty(), "{ctx}");
+
+        // Nor when the rules were not read at all (the read failed, or the
+        // row was pinned after it): the target is checked itself.
+        let (ctx, _) = context_with_hit("mem-file-b", || {
+            build_task_graph_context_reusing_rules(
+                &store,
+                "probe",
+                "task-1",
+                &[0.0f32; 4],
+                &task,
+                "alice",
+                &[],
+            )
+        })
+        .await;
+        assert!(bridge_ids(&ctx).is_empty(), "{ctx}");
     }
 
     #[test]
@@ -46831,6 +46862,66 @@ exit 0
             );
         }
         assert!(!prompt.contains("secret pinned fact content"), "{prompt}");
+    }
+
+    /// A Golden Rule reaches a reply whole through the rules list, never cut
+    /// to a hit snippet: when the rule read found nothing (it failed), a
+    /// readable pinned row is still no search hit.
+    #[tokio::test]
+    async fn a_pinned_row_is_no_hit_when_the_rules_were_not_read() {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init probe");
+        for (id, content, metadata) in [
+            (
+                "pinned-fact",
+                "a pinned fact read whole or not at all",
+                json!({ "pinned": true }),
+            ),
+            ("public-plain", "a pinned fact plain", json!({})),
+        ] {
+            store
+                .upsert(
+                    "OnceNs",
+                    id,
+                    vec![0.5f32; 4],
+                    MemoryPayload {
+                        content: content.to_string(),
+                        user_id: "owner".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata,
+                    },
+                )
+                .await
+                .expect("seed");
+        }
+        let payload = MemoryPayload {
+            content: "a pinned fact task".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (ctx, _) = context_with_hit("public-plain", || {
+            build_task_graph_context_reusing_rules(
+                &store,
+                "OnceNs",
+                "task-1",
+                &[0.5f32; 4],
+                &payload,
+                "bob",
+                &[],
+            )
+        })
+        .await;
+        assert!(
+            !context_hit_ids(&ctx).iter().any(|id| id == "pinned-fact"),
+            "{ctx}"
+        );
     }
 
     // The saved copy holds no restricted Golden Rule of any kind: a pinned
