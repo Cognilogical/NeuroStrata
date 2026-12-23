@@ -1674,7 +1674,13 @@ def load_move_map(path_arg: str | None) -> dict[str, str]:
     if not path.is_file():
         raise VerifierError(f"missing move-map: {path}")
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_strict_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except VerifierError as exc:
+        raise VerifierError(f"malformed move-map JSON in {path}: {exc}") from exc
     except UnicodeDecodeError as exc:
         raise VerifierError(
             f"malformed move-map JSON in {path}: invalid UTF-8: {exc}"
@@ -1746,6 +1752,7 @@ def load_approved_delta(path_arg: str) -> dict:
         "changes",
         "upstream",
         "moved_changes",
+        "glob_additions",
     }
     unknown = sorted(set(doc) - allowed)
     if unknown:
@@ -1855,7 +1862,44 @@ def load_approved_delta(path_arg: str) -> dict:
         "changes": changes,
         "upstream": upstream,
         "moved_changes": moved_changes,
+        "glob_additions": _parse_glob_additions(
+            doc.get("glob_additions"), additions
+        ),
     }
+
+
+def _parse_glob_additions(
+    raw: object, additions: dict[str, str]
+) -> frozenset[str]:
+    """Parse the optional `glob_additions` allowance list.
+
+    A glob import binds names this verifier cannot enumerate, so an added glob
+    fails closed unless the delta names it here. Each allowed key must also be a
+    declared addition, so its exact text stays hash-pinned.
+    """
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, list):
+        raise VerifierError(
+            "malformed approved-delta: glob_additions must be a list"
+        )
+    allowed: set[str] = set()
+    for idx, key in enumerate(raw):
+        if not isinstance(key, str) or not key:
+            raise VerifierError(
+                f"malformed approved-delta glob_additions {idx}: invalid key"
+            )
+        if key in allowed:
+            raise VerifierError(
+                f"duplicate approved-delta glob addition key: {key}"
+            )
+        if key not in additions:
+            raise VerifierError(
+                f"malformed approved-delta glob addition: {key} is not an "
+                "approved addition"
+            )
+        allowed.add(key)
+    return frozenset(allowed)
 
 
 _MOVED_CHANGE_FIELDS = {"from", "to", "from_hash", "to_hash"}
@@ -2097,6 +2141,82 @@ def _item_enclosing_module(item: dict) -> str:
 
 _MACRO_BEARING_KINDS_BASE = frozenset({"macro_call", "macro_rules", "mod"})
 _DATA_TYPE_KINDS = frozenset({"struct", "enum", "union"})
+_BENIGN_ITEM_ATTRS = frozenset({"derive", "cfg", "cfg_attr", "doc"})
+
+
+def _leading_attributes_are_benign(item_tokens: list[Token]) -> bool:
+    """True when every leading attribute on an item is derive/cfg/cfg_attr/doc.
+
+    A derive generates impls without introducing a lexical name, and cfg,
+    cfg_attr and doc do not expand to sibling items, so an item carrying only
+    those is not a macro boundary in a moved scope. Any other attribute may emit
+    items for later siblings, and an unreadable or unparsable token stream, both
+    fail closed.
+    """
+    if not item_tokens:
+        return False
+    k = 0
+    n = len(item_tokens)
+    while k < n:
+        if item_tokens[k].kind == "doc":
+            k += 1
+            continue
+        if (
+            item_tokens[k].text == "#"
+            and k + 1 < n
+            and item_tokens[k + 1].text == "["
+        ):
+            try:
+                close = match_delim(item_tokens, k + 1)
+            except VerifierError:
+                return False
+            if not _attr_is_benign(item_tokens[k + 2 : close - 1]):
+                return False
+            k = close
+            continue
+        break
+    return True
+
+
+def _attr_is_benign(meta: list[Token]) -> bool:
+    parsed = _parse_attr_path(meta)
+    if parsed is None:
+        return False
+    leading_colons, segments, _ = parsed
+    if leading_colons or len(segments) != 1:
+        return False
+    name = segments[0]
+    if name not in _BENIGN_ITEM_ATTRS:
+        return False
+    if name == "cfg_attr":
+        return _cfg_attr_payload_is_benign(meta)
+    return True
+
+
+def _cfg_attr_payload_is_benign(meta: list[Token]) -> bool:
+    """A cfg_attr payload carries the same expansion risk as a plain attribute."""
+    parsed = _parse_attr_path(meta)
+    if parsed is None:
+        return False
+    _, segments, rest_idx = parsed
+    rest = meta[rest_idx:]
+    if segments != ["cfg_attr"] or not rest or rest[0].text != "(":
+        return False
+    try:
+        if match_delim(rest, 0) != len(rest):
+            return False
+    except VerifierError:
+        return False
+    split = _split_meta_commas(rest[1:-1])
+    if split is None:
+        return False
+    parts, _ = split
+    if len(parts) < 2:
+        return False
+    for part in parts[1:]:
+        if not part or not _attr_is_benign(part):
+            return False
+    return True
 
 
 def _mod_module_path(item: dict) -> str:
@@ -2128,6 +2248,8 @@ def _scope_ignorable_current(item: dict, inner_boundaries: set[str]) -> bool:
     a `#![macro_use]` inner attribute inside the child file all keep it out of
     the ignore set. A plain `mod child;` stays ignorable even when the child
     holds macro producers: textual scope never descends into a child module.
+    The same rule covers an inner attribute and an `extern` block, whose own
+    macro-boundary inner attributes reach their siblings.
     """
     kind = item["kind"]
     if kind in ("macro_call", "macro_rules"):
@@ -2136,6 +2258,8 @@ def _scope_ignorable_current(item: dict, inner_boundaries: set[str]) -> bool:
         if item.get("macro_boundary", False):
             return False
         return _mod_module_path(item) not in inner_boundaries
+    if kind in ("inner_attr", "extern"):
+        return not item.get("macro_boundary", False)
     return True
 
 
@@ -2826,7 +2950,10 @@ def _fail_closed_use_metadata(is_pub: bool = False) -> dict:
     }
 
 
-def _parse_use_item_metadata(item_tokens: list[Token]) -> dict:
+def _parse_use_item_metadata(
+    item_tokens: list[Token],
+    bindings_out: dict[str, tuple[bool, tuple[str, ...]]] | None = None,
+) -> dict:
     if not item_tokens:
         return _fail_closed_use_metadata()
     i = 0
@@ -2937,9 +3064,15 @@ def _parse_use_item_metadata(item_tokens: list[Token]) -> dict:
             if alias == "_":
                 meta["has_underscore_alias"] = True
             else:
-                meta["bound_names"].add(_normalized_ident_text(alias))
+                bound = _normalized_ident_text(alias)
+                meta["bound_names"].add(bound)
+                if bindings_out is not None:
+                    bindings_out[bound] = (leading, tuple(effective))
         else:
-            meta["bound_names"].add(_normalized_ident_text(effective[-1]))
+            bound = _normalized_ident_text(effective[-1])
+            meta["bound_names"].add(bound)
+            if bindings_out is not None:
+                bindings_out[bound] = (leading, tuple(effective))
         return True
 
     def parse_tree(
@@ -3059,6 +3192,34 @@ def _item_ident_names(item_tokens: list[Token]) -> set[str]:
     }
 
 
+def _use_depends_on_module_context(tokens: list[Token]) -> bool:
+    """True when the import's target depends on the module it is declared in."""
+    meta = _parse_use_item_metadata(tokens)
+    if not meta["valid"]:
+        return True
+    return bool(meta["root_segments"] or meta["uses_super"] or meta["uses_self"])
+
+
+def _relocated_import_is_unreferenced(
+    use_item: dict,
+    moved_tokens: list[Token],
+    tokens_by_key: dict[str, list[Token]],
+) -> bool:
+    """True when `use_item` cannot affect code whose tokens are `moved_tokens`.
+
+    An import the destination module already had does not change scope on its
+    own, but it does reach the moved item. A glob or an unparsable import binds
+    unknown names, and any bound name the moved item mentions is a real change,
+    so both fail closed.
+    """
+    if not moved_tokens:
+        return False
+    meta = _parse_use_item_metadata(tokens_by_key.get(use_item["key"], []))
+    if not meta["valid"] or meta["is_glob"] or meta["has_underscore_alias"]:
+        return False
+    return not (meta["bound_names"] & _item_ident_names(moved_tokens))
+
+
 def _verify_inherited_macro_scope(
     base_items: list[dict],
     current_items: list[dict],
@@ -3094,6 +3255,25 @@ def _verify_inherited_macro_scope(
     current_by_key = {c["key"]: c for c in current_items}
     base_to_current_key = {b["key"]: c["key"] for b, c in matched_pairs}
     current_to_base: dict[str, dict] = {c["key"]: b for b, c in matched_pairs}
+    current_module_to_base: dict[str, str] = {}
+    for base_mod_item in base_items:
+        if base_mod_item["kind"] != "mod":
+            continue
+        mapped_mod_key = base_to_current_key.get(base_mod_item["key"])
+        if mapped_mod_key is None or not mapped_mod_key.startswith("mod:"):
+            continue
+        current_module_to_base[mapped_mod_key[len("mod:") :]] = _mod_module_path(
+            base_mod_item
+        )
+
+    def entry_tokens(entry: dict) -> list[Token]:
+        tokens = tokens_by_key.get(entry["key"])
+        if tokens is not None:
+            return tokens
+        mapped = base_to_current_key.get(entry["key"])
+        if mapped is None:
+            return []
+        return tokens_by_key.get(mapped, [])
 
     def keeps_macro_scope(entry: dict) -> bool:
         """True when moving `entry` away genuinely removes a macro boundary.
@@ -3107,14 +3287,17 @@ def _verify_inherited_macro_scope(
         A macro call and a `#[derive]` on a data type are different: a macro
         call only expands in place, and a derive generates impls without adding
         a lexical name, so the declared move is the approval and their program
-        text stays hash-checked at the destination.
+        text stays hash-checked at the destination. A data type is excused only
+        while every leading attribute on it is derive/cfg/cfg_attr/doc: any
+        other attribute may emit siblings exactly like the same attribute on a
+        fn, and a data type whose attributes cannot be read fails closed.
         """
         if entry["kind"] in ("macro_rules", "inner_attr"):
             return True
         if entry["kind"] == "mod":
             return bool(entry.get("macro_boundary"))
         if entry["kind"] in _DATA_TYPE_KINDS:
-            return False
+            return not _leading_attributes_are_benign(entry_tokens(entry))
         return bool(entry.get("macro_boundary"))
 
     def moved_away(key: str) -> bool:
@@ -3142,7 +3325,11 @@ def _verify_inherited_macro_scope(
             current_entry
         ):
             return False
-        return not keeps_macro_scope(base_entry)
+        # The destination entry is the one that now sits in this scope, so its
+        # own attributes decide whether the arrival is excused.
+        return not (
+            keeps_macro_scope(base_entry) or keeps_macro_scope(current_entry)
+        )
 
     for base_item, current_item in matched_pairs:
         base_scope = _inherited_macro_scope(
@@ -3219,13 +3406,44 @@ def _verify_inherited_macro_scope(
                     for u in current_by_module.get(anc, [])
                     if u["kind"] == "use" and u["key"] not in ignored_current_keys
                 )
-                if base_use_set != current_use_set:
+                base_scope_keys = set(base_use_set)
+                current_scope_keys = set(current_use_set)
+                # Imports the destination module already had are not drift: they
+                # were in the base tree too, in that same module. They still
+                # reach the moved code now, so any binding the moved item names,
+                # and any glob, is a real change.
+                dest_base_module = current_module_to_base.get(current_module)
+                drift: list[str] = []
+                for other_key in sorted(current_scope_keys - base_scope_keys):
+                    base_use_item = current_to_base.get(other_key)
+                    if (
+                        base_use_item is not None
+                        and base_use_item["kind"] == "use"
+                        and dest_base_module is not None
+                        and _item_enclosing_module(base_use_item)
+                        == dest_base_module
+                        and _relocated_import_is_unreferenced(
+                            base_use_item,
+                            tokens_by_key.get(current_item["key"], []),
+                            tokens_by_key,
+                        )
+                    ):
+                        continue
+                    drift.append(other_key)
+                if base_scope_keys - current_scope_keys or drift:
                     failures.append(
                         f"changed: inherited macro scope for {base_item['key']} "
                         f"(moved to {current_item['key']}; module use bindings differ: "
                         f"base={base_use_set}, current={current_use_set})"
                     )
-                elif base_uses and base_child_mods != current_child_mods:
+                elif base_uses and any(
+                    _use_depends_on_module_context(
+                        tokens_by_key.get(
+                            base_to_current_key.get(u["key"], u["key"]), []
+                        )
+                    )
+                    for u in base_uses
+                ) and base_child_mods != current_child_mods:
                     failures.append(
                         f"changed: inherited macro scope for {base_item['key']} "
                         f"(moved to {current_item['key']}; module use binding module "
@@ -3464,8 +3682,133 @@ def _verify_inherited_macro_scope(
                 )
 
 
-def _use_binding_text(tokens: list[Token]) -> str:
-    return " ".join(tok.text for tok in tokens)
+_NAME_BINDING_KINDS = frozenset(
+    {
+        "fn",
+        "struct",
+        "enum",
+        "union",
+        "trait",
+        "type",
+        "const",
+        "static",
+        "mod",
+        "macro_rules",
+    }
+)
+
+
+def _item_bound_name(item: dict) -> str | None:
+    """The single name `item` introduces into its enclosing module, if any."""
+    if item["kind"] not in _NAME_BINDING_KINDS:
+        return None
+    return _leaf_name(item["key"])
+
+
+def _module_binding_index(
+    items: list[dict], tokens_by_key: dict[str, list[Token]]
+) -> dict[str, dict[str, tuple[str, str]]]:
+    """Map module -> bound name -> (kind, item key) for every declared binding."""
+    index: dict[str, dict[str, tuple[str, str]]] = {}
+    for item in items:
+        module = _item_enclosing_module(item)
+        bindings = index.setdefault(module, {})
+        if item["kind"] == "use":
+            meta = _parse_use_item_metadata(tokens_by_key.get(item["key"], []))
+            if not meta["valid"]:
+                continue
+            for name in meta["bound_names"]:
+                bindings[name] = ("use", item["key"])
+            continue
+        name = _item_bound_name(item)
+        if name is not None:
+            bindings[name] = (item["kind"], item["key"])
+    return index
+
+
+def _path_to_target(
+    module: str, leading: bool, segs: tuple[str, ...]
+) -> tuple[str, tuple[str, ...]] | None:
+    """Resolve an import path to a canonical target, or None when it is unknown.
+
+    A root-level path (`::std::fmt`) and a bare first segment both name an
+    external crate, so they carry the same target wherever they are written. A
+    `crate`, `self` or `super` path is anchored to an absolute module list, so
+    the same spelling in two modules resolves to different targets.
+    """
+    if not segs:
+        return None
+    if leading:
+        return ("root", tuple(segs))
+    first = segs[0]
+    if first == "crate":
+        return ("abs", tuple(segs[1:]))
+    if first == "self":
+        return ("abs", _module_parts(module) + tuple(segs[1:]))
+    if first == "super":
+        up = 0
+        while up < len(segs) and segs[up] == "super":
+            up += 1
+        current = module
+        for _ in range(up):
+            if not current:
+                return None
+            current = _parent_module(current)
+        return ("abs", _module_parts(current) + tuple(segs[up:]))
+    return ("root", tuple(segs))
+
+
+def _module_parts(module: str) -> tuple[str, ...]:
+    return tuple(module.split("::")) if module else ()
+
+
+def _follow_binding_target(
+    target: tuple[str, tuple[str, ...]] | None,
+    index: dict[str, dict[str, tuple[str, str]]],
+    tokens_by_key: dict[str, list[Token]],
+    depth: int = 0,
+) -> tuple[str, tuple[str, ...]] | None:
+    """Follow a target that names another `use` binding, so both sides compare.
+
+    `use super::Budget;` in a child names the parent's binding `Budget`; when
+    the parent binds it with `use crate::support::Budget;` the two imports name
+    the same item and neither shadows the other.
+    """
+    if target is None or depth > 4:
+        return None
+    kind, parts = target
+    if kind != "abs" or not parts:
+        return target
+    module = "::".join(parts[:-1])
+    name = parts[-1]
+    bound = index.get(module, {}).get(name)
+    if bound is None or bound[0] != "use":
+        return target
+    paths: dict[str, tuple[bool, tuple[str, ...]]] = {}
+    meta = _parse_use_item_metadata(tokens_by_key.get(bound[1], []), paths)
+    if not meta["valid"] or meta["is_glob"]:
+        return None
+    entry = paths.get(name)
+    if entry is None:
+        return None
+    return _follow_binding_target(
+        _path_to_target(module, entry[0], entry[1]),
+        index,
+        tokens_by_key,
+        depth + 1,
+    )
+
+
+def _import_binding_targets(
+    module: str, tokens: list[Token]
+) -> dict[str, tuple[str, tuple[str, ...]] | None]:
+    """Resolve every name an import binds to its canonical target."""
+    paths: dict[str, tuple[bool, tuple[str, ...]]] = {}
+    meta = _parse_use_item_metadata(tokens, paths)
+    return {
+        name: _path_to_target(module, leading, segs)
+        for name, (leading, segs) in paths.items()
+    }
 
 
 def _verify_added_use_shadowing(
@@ -3473,17 +3816,34 @@ def _verify_added_use_shadowing(
     added_keys: set[str],
     tokens_by_key: dict[str, list[Token]],
     failures: list[str],
+    allowed_globs: frozenset[str] | set[str] = frozenset(),
 ) -> None:
     """An approved import inside a child may not shadow an inherited binding.
 
     Ordinary names in relocated code resolve through the destination module's
-    scope, where a child `use` shadows the same name bound further up. Adding an
-    import that rebinds an inherited name to a different path therefore changes
-    what the moved code means even though nothing was renamed (#923).
+    scope, so a child `use` rebinds a name inherited from any ancestor item, not
+    only from an ancestor `use`. Adding an import that rebinds an inherited name
+    therefore changes what the moved code means even when nothing was renamed
+    (#923). A glob import binds names that cannot be enumerated, so it fails
+    closed unless the approved delta names it in `glob_additions`, which pins
+    its exact text as an addition. A rebinding is only a shadow when it
+    resolves to a different target:
+    `use super::Budget;` under a `use crate::support::Budget;` parent names the
+    same item, while the same text written in another module does not.
     """
     current_by_module: dict[str, list[dict]] = {}
     for item in current_items:
         current_by_module.setdefault(_item_enclosing_module(item), []).append(item)
+    index = _module_binding_index(current_items, tokens_by_key)
+
+    def resolved_targets(
+        module: str, tokens: list[Token]
+    ) -> dict[str, tuple | None]:
+        return {
+            name: _follow_binding_target(target, index, tokens_by_key)
+            for name, target in _import_binding_targets(module, tokens).items()
+        }
+
     for key in sorted(added_keys):
         item = next((entry for entry in current_items if entry["key"] == key), None)
         if item is None or item["kind"] != "use":
@@ -3492,28 +3852,57 @@ def _verify_added_use_shadowing(
         own_tokens = tokens_by_key.get(key, [])
         meta = _parse_use_item_metadata(own_tokens)
         if not meta["valid"]:
+            failures.append(
+                f"changed: added import {key} in {module} cannot be parsed, so it "
+                "cannot be proven not to shadow an inherited binding"
+            )
             continue
-        own_text = _use_binding_text(own_tokens)
+        if meta["is_glob"]:
+            if key in allowed_globs:
+                continue
+            failures.append(
+                f"changed: added glob import {key} in {module} binds names that "
+                "cannot be enumerated, so it cannot be proven not to shadow an "
+                "inherited binding; allow it explicitly with glob_additions"
+            )
+            continue
+        targets = resolved_targets(module, own_tokens)
         for ancestor in _module_ancestors(module)[1:]:
             for other in current_by_module.get(ancestor, []):
-                if other["kind"] != "use":
+                other_time = tokens_by_key.get(other["key"], [])
+                if other["kind"] == "use":
+                    other_meta = _parse_use_item_metadata(other_time)
+                    if not other_meta["valid"] or other_meta["is_glob"]:
+                        failures.append(
+                            f"changed: added import {key} in {module} cannot be proven "
+                            f"not to shadow the inherited import {other['key']}"
+                        )
+                        continue
+                    shared = sorted(meta["bound_names"] & other_meta["bound_names"])
+                    other_targets = resolved_targets(ancestor, other_time)
+                    shadowed = [
+                        name
+                        for name in shared
+                        if targets.get(name) is None
+                        or targets.get(name) != other_targets.get(name)
+                    ]
+                    if shadowed:
+                        failures.append(
+                            f"changed: added import {key} in {module} shadows "
+                            f"inherited binding {', '.join(shadowed)} from "
+                            f"{other['key']}"
+                        )
                     continue
-                other_tokens = tokens_by_key.get(other["key"], [])
-                if _use_binding_text(other_tokens) == own_text:
+                name = _item_bound_name(other)
+                if name is None or name not in meta["bound_names"]:
                     continue
-                other_meta = _parse_use_item_metadata(other_tokens)
-                if not other_meta["valid"] or other_meta["is_glob"]:
-                    failures.append(
-                        f"changed: added import {key} in {module} cannot be proven "
-                        f"not to shadow the inherited import {other['key']}"
-                    )
+                item_target = ("abs", _module_parts(ancestor) + (name,))
+                if targets.get(name) == item_target:
                     continue
-                shadowed = sorted(meta["bound_names"] & other_meta["bound_names"])
-                if shadowed:
-                    failures.append(
-                        f"changed: added import {key} in {module} shadows inherited "
-                        f"binding {', '.join(shadowed)} from {other['key']}"
-                    )
+                failures.append(
+                    f"changed: added import {key} in {module} shadows inherited "
+                    f"item {name} from {other['key']}"
+                )
 
 
 def verify_tree(
@@ -3725,6 +4114,20 @@ def verify_tree(
                     f"unmatched approved-delta moved change: {source} "
                     f"(target {target} not found in current tree)"
                 )
+            elif current_moved["kind"] != base_item["kind"]:
+                failures.append(
+                    f"invalid approved-delta moved change: {source} is a "
+                    f"{base_item['kind']} but target {target} is a "
+                    f"{current_moved['kind']}; a move preserves the item kind"
+                )
+            elif _is_macro_producer(current_moved) and not _is_macro_producer(
+                base_item
+            ):
+                failures.append(
+                    f"invalid approved-delta moved change: target {target} is a "
+                    f"macro producer but {source} was not; a move cannot launder "
+                    "a macro into the destination"
+                )
             elif current_moved["hash"] != to_hash:
                 failures.append(
                     f"approved-delta moved change target hash mismatch: {source} "
@@ -3924,6 +4327,7 @@ def verify_tree(
         set(valid_additions),
         current_tokens_by_key,
         failures,
+        frozenset(approved_delta["glob_additions"]) if approved_delta else frozenset(),
     )
 
     for base_item, current_item in matched_pairs:

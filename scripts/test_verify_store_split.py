@@ -1170,6 +1170,596 @@ fn second<'a>(x: &'a str) -> &'a str { x }
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("inherited macro scope", result.stdout + result.stderr)
 
+    def verify_patched_tree(
+        self,
+        base_files: dict[str, str],
+        current_files: dict[str, str],
+        move_map: dict[str, str] | None = None,
+        moved_changes: tuple[tuple[str, str], ...] = (),
+        glob_additions: tuple[str, ...] = (),
+        tag: str = "patch",
+    ) -> subprocess.CompletedProcess:
+        """Verify fixture trees, approving every new key but declared move targets."""
+        for rel, text in base_files.items():
+            write(self.root, rel, text)
+        base = self.root / f"{tag}-base.json"
+        result = inventory(self.root, base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for rel, text in current_files.items():
+            write(self.root, rel, text)
+        current = self.root / f"{tag}-current.json"
+        result = inventory(self.root, current)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        current_keys = keys(current)
+        base_keys = keys(base)
+        targets = set((move_map or {}).values()) | {to for _, to in moved_changes}
+        additions = [
+            key
+            for key in sorted(current_keys)
+            if key not in base_keys and key not in targets
+        ]
+        hashes = item_hashes(current)
+        base_hashes = item_hashes(base)
+        delta_doc: dict = {
+            "schema_version": 1,
+            "additions": [{"key": key, "hash": hashes[key]} for key in additions],
+            "changes": [],
+        }
+        if glob_additions:
+            delta_doc["glob_additions"] = list(glob_additions)
+        if moved_changes:
+            delta_doc["moved_changes"] = [
+                {
+                    "from": source,
+                    "to": target,
+                    "from_hash": base_hashes[source],
+                    "to_hash": hashes[target],
+                }
+                for source, target in moved_changes
+            ]
+        delta = self.root / f"{tag}-delta.json"
+        write_delta(delta, delta_doc)
+        extra: list[str] = []
+        if move_map is not None:
+            move_map_path = self.root / f"{tag}-move-map.json"
+            move_map_path.write_text(
+                json.dumps({"renames": move_map}), encoding="utf-8"
+            )
+            extra += ["--move-map", str(move_map_path)]
+        extra += ["--approved-delta", str(delta)]
+        return verify(base, self.root, *extra)
+
+    # M2-V P1-1: an approved child import may not rebind a name the destination
+    # module inherits from an ancestor. The destination's inherited surface is
+    # every ancestor item, not only ancestor `use` declarations, and an added
+    # glob import cannot be proven safe at all.
+
+    def test_added_child_import_shadowing_an_inherited_item_fails(self) -> None:
+        base_files = {
+            "src/store/ladybug.rs": (
+                "use crate::support::Budget;\n"
+                "\n"
+                "pub struct Ledger {\n"
+                "    pub id: u64,\n"
+                "}\n"
+                "\n"
+                "fn moved() -> u8 { 1 }\n"
+                "\n"
+                "fn later() {}\n"
+            )
+        }
+        current_files = {
+            "src/store/ladybug.rs": (
+                "use crate::support::Budget;\n"
+                "\n"
+                "mod child;\n"
+                "\n"
+                "pub struct Ledger {\n"
+                "    pub id: u64,\n"
+                "}\n"
+                "\n"
+                "fn later() {}\n"
+            ),
+            "src/store/ladybug/child.rs": (
+                "use crate::other::Ledger;\n"
+                "\n"
+                "fn moved() -> u8 { 1 }\n"
+            ),
+        }
+        result = self.verify_patched_tree(
+            base_files,
+            current_files,
+            move_map={"fn:store::ladybug::moved": "fn:store::ladybug::child::moved"},
+            tag="p11-item",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("shadow", (result.stdout + result.stderr).lower())
+        self.assertIn("Ledger", result.stdout + result.stderr)
+
+    def test_added_child_glob_import_fails_closed(self) -> None:
+        base_files = {
+            "src/store/ladybug.rs": (
+                "use crate::support::Budget;\n"
+                "\n"
+                "fn moved() -> u8 { 1 }\n"
+                "\n"
+                "fn later() {}\n"
+            )
+        }
+        current_files = {
+            "src/store/ladybug.rs": (
+                "use crate::support::Budget;\n"
+                "\n"
+                "mod child;\n"
+                "\n"
+                "fn later() {}\n"
+            ),
+            "src/store/ladybug/child.rs": (
+                "use crate::other::*;\n"
+                "\n"
+                "fn moved() -> u8 { 1 }\n"
+            ),
+        }
+        result = self.verify_patched_tree(
+            base_files,
+            current_files,
+            move_map={"fn:store::ladybug::moved": "fn:store::ladybug::child::moved"},
+            tag="p11-glob",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("glob", (result.stdout + result.stderr).lower())
+
+    # M2-V P2-1: a data type is excused from keeping its origin's macro scope
+    # only when its own leading attributes are derive/cfg/cfg_attr/doc. Any other
+    # attribute may emit sibling items, so a moved data type carrying one stays
+    # strict exactly like the same attribute on a fn.
+
+    P21_SINK = (
+        "#[emit]\n"
+        "pub struct Sink {\n"
+        "    pub id: u8,\n"
+        "}\n"
+    )
+
+    def test_moved_data_type_with_an_opaque_attribute_keeps_macro_scope(self) -> None:
+        cases = [
+            (
+                "sink-leaves-the-origin-scope",
+                {
+                    "src/store/ladybug.rs": (
+                        "mod child;\n\n" + self.P21_SINK + "\nfn keep() {}\n"
+                    ),
+                    "src/store/ladybug/child.rs": "fn leaf() {}\n",
+                },
+                {
+                    "src/store/ladybug.rs": "mod child;\n\nfn keep() {}\n",
+                    "src/store/ladybug/child.rs": (
+                        self.P21_SINK + "\nfn leaf() {}\n"
+                    ),
+                },
+                {"struct:store::ladybug::Sink": "struct:store::ladybug::child::Sink"},
+            ),
+            (
+                "sink-enters-the-destination-scope",
+                {
+                    "src/store/ladybug.rs": "mod child;\n\nfn keep() {}\n",
+                    "src/store/ladybug/child.rs": (
+                        self.P21_SINK + "\nfn leaf() {}\n"
+                    ),
+                },
+                {
+                    "src/store/ladybug.rs": (
+                        "mod child;\n\n" + self.P21_SINK + "\nfn keep() {}\n"
+                    ),
+                    "src/store/ladybug/child.rs": "fn leaf() {}\n",
+                },
+                {"struct:store::ladybug::child::Sink": "struct:store::ladybug::Sink"},
+            ),
+        ]
+        for label, base_files, current_files, move_map in cases:
+            with self.subTest(case=label):
+                result = self.verify_patched_tree(
+                    base_files,
+                    current_files,
+                    move_map=move_map,
+                    tag=f"p21-{label}",
+                )
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+    def test_moved_derive_data_type_still_passes(self) -> None:
+        # The derive case stays green: a derive generates impls without adding a
+        # lexical name, so the declared move is still the approval.
+        derive_sink = (
+            "#[derive(Debug)]\n"
+            "pub struct Sink {\n"
+            "    pub id: u8,\n"
+            "}\n"
+        )
+        result = self.verify_patched_tree(
+            {
+                "src/store/ladybug.rs": (
+                    "mod child;\n\n" + derive_sink + "\nfn keep() {}\n"
+                ),
+                "src/store/ladybug/child.rs": "fn leaf() {}\n",
+            },
+            {
+                "src/store/ladybug.rs": "mod child;\n\nfn keep() {}\n",
+                "src/store/ladybug/child.rs": derive_sink + "\nfn leaf() {}\n",
+            },
+            move_map={"struct:store::ladybug::Sink": "struct:store::ladybug::child::Sink"},
+            tag="p21-derive",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    # M2-V P2-2: `moved_changes` may only relocate an item whose kind is
+    # preserved, and a target that is a macro producer must have been one already.
+
+    P22_BASE = {
+        "src/store/ladybug.rs": (
+            "pub struct A {\n"
+            "    pub id: u8,\n"
+            "}\n"
+            "\n"
+            "fn keep() {}\n"
+        )
+    }
+
+    def test_moved_changes_rejects_kind_laundering(self) -> None:
+        result = self.verify_patched_tree(
+            self.P22_BASE,
+            {
+                "src/store/ladybug.rs": "mod child;\n\nfn keep() {}\n",
+                "src/store/ladybug/child.rs": (
+                    "macro_rules! smuggled {\n"
+                    "    () => { 1 };\n"
+                    "}\n"
+                ),
+            },
+            moved_changes=(
+                (
+                    "struct:store::ladybug::A",
+                    "macro_rules:store::ladybug::child::smuggled",
+                ),
+            ),
+            tag="p22-kind",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("preserves the item kind", result.stdout + result.stderr)
+
+    def test_moved_changes_rejects_a_macro_producer_target(self) -> None:
+        result = self.verify_patched_tree(
+            self.P22_BASE,
+            {
+                "src/store/ladybug.rs": "mod child;\n\nfn keep() {}\n",
+                "src/store/ladybug/child.rs": (
+                    "#[emit]\n"
+                    "pub struct A {\n"
+                    "    pub id: u8,\n"
+                    "}\n"
+                ),
+            },
+            moved_changes=(("struct:store::ladybug::A", "struct:store::ladybug::child::A"),),
+            tag="p22-producer",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("macro producer", result.stdout + result.stderr)
+
+    def test_moved_changes_allows_a_same_kind_relocation(self) -> None:
+        # Reflowed at the destination, so the declaration needs moved_changes.
+        result = self.verify_patched_tree(
+            self.P22_BASE,
+            {
+                "src/store/ladybug.rs": "mod child;\n\nfn keep() {}\n",
+                "src/store/ladybug/child.rs": "pub struct A { pub id: u8 }\n",
+            },
+            moved_changes=(("struct:store::ladybug::A", "struct:store::ladybug::child::A"),),
+            tag="p22-same-kind",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    # M2-V P2-3: moving into a child file that already exists must work. The
+    # destination's own imports were already there, so they are not drift; they
+    # stay subject to the shadow check because they now reach the moved code.
+
+    P23_MOVED = (
+        "pub struct Moved {\n"
+        "    pub kind: Kind,\n"
+        "}\n"
+    )
+    P23_BASE = {
+        "src/store/ladybug.rs": (
+            "use crate::support::Budget;\n"
+            "\n"
+            "mod child;\n"
+            "\n" + P23_MOVED + "\nfn keep() {}\n"
+        )
+    }
+    P23_CURRENT_ROOT = (
+        "use crate::support::Budget;\n"
+        "\n"
+        "mod child;\n"
+        "\n"
+        "fn keep() {}\n"
+    )
+
+    def test_move_into_an_existing_child_file_passes(self) -> None:
+        result = self.verify_patched_tree(
+            {
+                **self.P23_BASE,
+                "src/store/ladybug/child.rs": "use std::fmt;\n",
+            },
+            {
+                "src/store/ladybug.rs": self.P23_CURRENT_ROOT,
+                "src/store/ladybug/child.rs": "use std::fmt;\n\n" + self.P23_MOVED,
+            },
+            move_map={"struct:store::ladybug::Moved": "struct:store::ladybug::child::Moved"},
+            tag="p23-existing",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_move_into_an_existing_child_file_with_a_reaching_import_fails(self) -> None:
+        # The child already imports Kind, and the moved struct names it: the
+        # binding now reaches code that never saw it.
+        result = self.verify_patched_tree(
+            {
+                **self.P23_BASE,
+                "src/store/ladybug/child.rs": (
+                    "use std::fmt;\n"
+                    "\n"
+                    "use crate::support::Kind;\n"
+                ),
+            },
+            {
+                "src/store/ladybug.rs": self.P23_CURRENT_ROOT,
+                "src/store/ladybug/child.rs": (
+                    "use std::fmt;\n"
+                    "\n"
+                    "use crate::support::Kind;\n"
+                    "\n" + self.P23_MOVED
+                ),
+            },
+            move_map={"struct:store::ladybug::Moved": "struct:store::ladybug::child::Moved"},
+            tag="p23-reaching",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("module use bindings differ", result.stdout + result.stderr)
+
+    # M2-V P2-4: a child import that resolves to the binding it would shadow is
+    # not shadowing. Only a different target changes what the moved code means,
+    # and the same spelling in a different module is a different target.
+
+    P24_BASE = {
+        "src/store/ladybug.rs": (
+            "use crate::support::Budget;\n"
+            "\n"
+            "pub struct Moved {\n"
+            "    pub id: u64,\n"
+            "}\n"
+            "\n"
+            "fn keep() {}\n"
+        )
+    }
+
+    def test_child_import_resolving_to_the_inherited_binding_passes(self) -> None:
+        result = self.verify_patched_tree(
+            self.P24_BASE,
+            {
+                "src/store/ladybug.rs": (
+                    "use crate::support::Budget;\n"
+                    "\n"
+                    "mod child;\n"
+                    "\n"
+                    "fn keep() {}\n"
+                ),
+                "src/store/ladybug/child.rs": (
+                    "use super::Budget;\n"
+                    "\n"
+                    "pub struct Moved {\n"
+                    "    pub id: u64,\n"
+                    "}\n"
+                ),
+            },
+            move_map={"struct:store::ladybug::Moved": "struct:store::ladybug::child::Moved"},
+            tag="p24-same-target",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_child_import_resolving_to_a_different_target_fails(self) -> None:
+        result = self.verify_patched_tree(
+            self.P24_BASE,
+            {
+                "src/store/ladybug.rs": (
+                    "use crate::support::Budget;\n"
+                    "\n"
+                    "mod child;\n"
+                    "\n"
+                    "fn keep() {}\n"
+                ),
+                "src/store/ladybug/child.rs": (
+                    "use super::other::Budget;\n"
+                    "\n"
+                    "pub struct Moved {\n"
+                    "    pub id: u64,\n"
+                    "}\n"
+                ),
+            },
+            move_map={"struct:store::ladybug::Moved": "struct:store::ladybug::child::Moved"},
+            tag="p24-other-target",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("shadow", (result.stdout + result.stderr).lower())
+
+    def test_identical_self_relative_import_text_still_shadows(self) -> None:
+        # Same program text, different module: `self::inner::Value` names a
+        # different module in the child, so the equality shortcut must not skip it.
+        result = self.verify_patched_tree(
+            {
+                "src/store/ladybug.rs": (
+                    "use self::inner::Value;\n"
+                    "\n"
+                    "pub struct Moved {\n"
+                    "    pub id: u64,\n"
+                    "}\n"
+                    "\n"
+                    "fn keep() {}\n"
+                )
+            },
+            {
+                "src/store/ladybug.rs": (
+                    "use self::inner::Value;\n"
+                    "\n"
+                    "mod child;\n"
+                    "\n"
+                    "fn keep() {}\n"
+                ),
+                "src/store/ladybug/child.rs": (
+                    "use self::inner::Value;\n"
+                    "\n"
+                    "pub struct Moved {\n"
+                    "    pub id: u64,\n"
+                    "}\n"
+                ),
+            },
+            move_map={"struct:store::ladybug::Moved": "struct:store::ladybug::child::Moved"},
+            tag="p24-self-relative",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("shadow", (result.stdout + result.stderr).lower())
+
+    # M2-V P3: small fail-open holes in the shared helpers.
+
+    def test_added_glob_import_honors_an_explicit_delta_allowance(self) -> None:
+        base_files = {
+            "src/store/ladybug.rs": (
+                "use crate::support::Budget;\n"
+                "\n"
+                "fn moved() -> u8 { 1 }\n"
+                "\n"
+                "fn later() {}\n"
+            )
+        }
+        current_files = {
+            "src/store/ladybug.rs": (
+                "use crate::support::Budget;\n"
+                "\n"
+                "mod child;\n"
+                "\n"
+                "fn later() {}\n"
+            ),
+            "src/store/ladybug/child.rs": (
+                "use crate::other::*;\n"
+                "\n"
+                "fn moved() -> u8 { 1 }\n"
+            ),
+        }
+        move_map = {"fn:store::ladybug::moved": "fn:store::ladybug::child::moved"}
+        allowed = self.verify_patched_tree(
+            base_files,
+            current_files,
+            move_map=move_map,
+            glob_additions=("use:store::ladybug::child::import#1",),
+            tag="p11-glob-allow",
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+
+        # The allowance names a key that is not a declared addition, so it is not
+        # pinned to any hash and the delta is rejected.
+        unpinned = self.verify_patched_tree(
+            base_files,
+            current_files,
+            move_map=move_map,
+            glob_additions=(
+                "use:store::ladybug::child::import#1",
+                "use:store::ladybug::nope",
+            ),
+            tag="p11-glob-unpinned",
+        )
+        self.assertNotEqual(unpinned.returncode, 0, unpinned.stdout + unpinned.stderr)
+        self.assertIn(
+            "not an approved addition", unpinned.stdout + unpinned.stderr
+        )
+
+    def test_scope_ignorable_current_respects_macro_boundary(self) -> None:
+        namespace = load_verifier_namespace()
+        ignorable = namespace["_scope_ignorable_current"]
+        cases = [
+            (
+                "extern-boundary",
+                {
+                    "kind": "extern",
+                    "key": "extern:store::ladybug::foreign#1",
+                    "macro_boundary": True,
+                },
+                False,
+            ),
+            (
+                "extern-plain",
+                {
+                    "kind": "extern",
+                    "key": "extern:store::ladybug::foreign#1",
+                    "macro_boundary": False,
+                },
+                True,
+            ),
+            (
+                "inner-attr-boundary",
+                {
+                    "kind": "inner_attr",
+                    "key": "inner_attr:store::ladybug::a0123456789ab",
+                    "macro_boundary": True,
+                },
+                False,
+            ),
+            (
+                "inner-attr-plain",
+                {
+                    "kind": "inner_attr",
+                    "key": "inner_attr:store::ladybug::a0123456789ab",
+                    "macro_boundary": False,
+                },
+                True,
+            ),
+        ]
+        for label, item, expected in cases:
+            with self.subTest(case=label):
+                self.assertEqual(ignorable(item, set()), expected, label)
+
+    def test_load_move_map_uses_the_strict_json_loader(self) -> None:
+        namespace = load_verifier_namespace()
+        loader = namespace["load_move_map"]
+        verifier_error = namespace["VerifierError"]
+        duplicate = self.root / "dup-move-map.json"
+        duplicate.write_text(
+            '{"renames": {"fn:store::ladybug::a": "fn:store::ladybug::b", '
+            '"fn:store::ladybug::a": "fn:store::ladybug::c"}}',
+            encoding="utf-8",
+        )
+        with self.assertRaises(verifier_error) as ctx:
+            loader(str(duplicate))
+        self.assertIn("duplicate", str(ctx.exception).lower())
+
+        constant = self.root / "constant-move-map.json"
+        constant.write_text(
+            '{"renames": {"fn:store::ladybug::a": "fn:store::ladybug::b"}, '
+            '"extra": NaN}',
+            encoding="utf-8",
+        )
+        with self.assertRaises(verifier_error) as ctx:
+            loader(str(constant))
+        self.assertIn("constant", str(ctx.exception).lower())
+
+        valid = self.root / "valid-move-map.json"
+        valid.write_text(
+            '{"renames": {"fn:store::ladybug::a": "fn:store::ladybug::b"}}',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            loader(str(valid)), {"fn:store::ladybug::a": "fn:store::ladybug::b"}
+        )
+
     def test_moved_changes_authorizes_a_declared_rename_and_hash_change(self) -> None:
         # A moved item that also reflows (rustfmt) changes hash, so the move map
         # alone cannot authorize it: `moved_changes` declares rename plus hashes.
