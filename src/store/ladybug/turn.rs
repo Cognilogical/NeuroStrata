@@ -5,7 +5,7 @@ use std::sync::Arc;
 /// "mcp:neurostrata_search_memory", "http:/validate" or
 /// "subscriber:guard_event_log", and the namespace it works in, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct StoreCaller {
+pub(crate) struct StoreCaller {
     pub(super) label: String,
     pub(super) namespace: Option<String>,
 }

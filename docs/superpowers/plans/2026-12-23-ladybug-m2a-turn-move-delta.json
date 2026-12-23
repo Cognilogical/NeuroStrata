@@ -136,8 +136,8 @@
       "from_key": "struct:store::ladybug::StoreCaller",
       "to_key": "struct:store::ladybug::turn::StoreCaller",
       "from_hash": "71ad60841b1c4a2c33a8e5b0c6701657dd408d505db34a3223ef859ea89d2643",
-      "to_hash": "56fa945e30d9791e417c6fcf607de1adb8e53540ce65264b99adb572eddcc7e7",
-      "reason": "visibility only: pub(super) so the store root and its sibling test modules can reach the item"
+      "to_hash": "1515729584290f258f0941d3a1e1b55725e080e782e98296776b1bb1346bf588",
+      "reason": "pub(super) on the label and namespace fields so sibling test modules can construct and read them; the struct stays pub(crate)"
     },
     {
       "from_key": "struct:store::ladybug::StoreTurn",

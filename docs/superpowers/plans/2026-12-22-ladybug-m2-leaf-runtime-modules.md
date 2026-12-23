@@ -41,7 +41,9 @@ from `6abfec6c`; refresh them in Task 0.
 - **D5 production moves are proven by a small conservation gate** (owner decision,
   2026-12-23). The `verify-store-split.py` rework is dropped: after three rounds it still
   rejected a correct move of the real `StoreCaller` group on scope heuristics, with every
-  item hash conserved. M0 and M1 gates stay as they are.
+  item hash conserved. M0 gates stay as they are. The pinned M1 approved-delta CI step is
+  retired in M2a (owner decision, 2026-12-23): it compared against the pre-M1 tree, so every
+  production move failed it.
 - **D6 M2 means all three slices** (#877, #878, #879).
 - **D7 break the limits/WAL cycle with a shared leaf.** `limits.rs` calls
   `try_wal_pair_sizes` (about line 4437) while `wal_recovery.rs` calls `with_store_limits_at`,
