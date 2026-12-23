@@ -1958,7 +1958,7 @@ mod tests {
             if self.rollback_fails {
                 return Err(std::io::Error::other("simulated rollback failure"));
             }
-            self.file.set_len(len)
+            crate::util::truncate_open_file(&self.file, len)
         }
     }
 
