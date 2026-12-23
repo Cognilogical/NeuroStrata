@@ -3,15 +3,19 @@
   "issue": 876,
   "milestone": "M1",
   "base_commit": "5922473425f300f459eb86adda3898b9f5a525c9",
-  "description": "M1 exact-hash approved changes: items whose token hash changed only because rustfmt reflowed them (trailing commas, redundant closure braces) after the move to a child file removed one indent level. One change is deliberate, not a reflow: turn_holder_tests::every_spawned_task_names_its_store_caller now skips files declared `#[cfg(test)] mod name;`, because those files are test code as a whole. The additions are that guard's helper and its test, plus three from the Windows test fixes: the strict torn-commit WAL test `torn_commit_checksum_tail_is_refused_under_the_strict_default`, the config helper `is_not_found` and its test `only_a_missing_config_file_means_defaults`. Nothing is dropped; the base is the merged M0 head. Beyond the M1 reflow and guard entries, the remaining entries are the Windows test fixes: `configured_store_limits` reads the config once, where a missing file means defaults and any other failure refuses, `is_lock_contention` delegates to `util::is_lock_contention`, `torn_tail_side` matches WAL paths with either separator, `check_module_path_components` skips a Windows drive prefix, `a_failed_size_measurement_is_an_error_not_zero` no longer depends on a Linux-only error, and store tests that clear NEUROSTRATA_MODEL hold the model setting lock.",
+  "description": "M1 exact-hash approved changes: items whose token hash changed only because rustfmt reflowed them (trailing commas, redundant closure braces) after the move to a child file removed one indent level. One change is deliberate, not a reflow: turn_holder_tests::every_spawned_task_names_its_store_caller now skips files declared `#[cfg(test)] mod name;`, because those files are test code as a whole. The additions are that guard's helper and its test, plus four from the Windows test fixes: the strict torn-commit WAL test `torn_commit_checksum_tail_is_refused_under_the_strict_default`, the config decision `store_limits_from`, its helper `is_not_found` and their test `only_a_missing_config_file_means_defaults`. Nothing is dropped; the base is the merged M0 head. Beyond the M1 reflow and guard entries, the remaining entries are the Windows test fixes: `configured_store_limits` reads the config once through `store_limits_from`, where a missing file means defaults and any other failure refuses, `is_lock_contention` delegates to `util::is_lock_contention`, `torn_tail_side` matches WAL paths with either separator, `check_module_path_components` skips a Windows drive prefix, `a_failed_size_measurement_is_an_error_not_zero` no longer depends on a Linux-only error, and store tests that clear NEUROSTRATA_MODEL hold the model setting lock.",
   "additions": [
     {
       "key": "fn:store::ladybug::is_not_found",
       "hash": "20c8ad5b3a7207e595bd3b48367a8a80f9b33ec40807b5946c16e56fcc26b1e1"
     },
     {
+      "key": "fn:store::ladybug::store_limits_from",
+      "hash": "cb3a60478879bb6c51059bcb0f5cfc6c1ea5be0e3957f5f6c15fa8aaa61e4570"
+    },
+    {
       "key": "fn:store::ladybug::store_limits_tests::only_a_missing_config_file_means_defaults",
-      "hash": "2d4101c690293b79945992783bf276b8d5cd8fdf9fc7880855722cbcb74270d9"
+      "hash": "c353e718bb24d47e375247ac191c9688c40f82dc6386207c783e6e4911900b97"
     },
     {
       "key": "fn:store::ladybug::turn_holder_tests::cfg_test_child_modules",
@@ -35,7 +39,7 @@
     {
       "key": "fn:store::ladybug::configured_store_limits",
       "base_hash": "c3e8f327e48181fdbb88372e767dbd06609cd511dd648e72539bbf69ff147a70",
-      "head_hash": "8752f4e9e70eff28f05e0dbdb8149e896da43ab9934a6393a4abdcf80abc6f31"
+      "head_hash": "46404eb3fc56094ce7cc79eaaece26230184e0b0ba3cfd4b73de089e317e063e"
     },
     {
       "key": "fn:store::ladybug::is_lock_contention",
