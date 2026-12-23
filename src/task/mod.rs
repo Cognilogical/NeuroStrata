@@ -3429,11 +3429,17 @@ pub(crate) async fn task_payload_without_retired_entries(
         }
     };
     let now = chrono::Utc::now().timestamp();
-    let is_live = |row: &MemoryPayload| is_live_memory(row, now);
+    // The saved block is read by every session start, so an entry quoting a
+    // row that is now restricted is dropped as well: a block saved before
+    // the hit loop checked every Golden Rule may still hold one.
+    let is_live = |row: &MemoryPayload| {
+        is_live_memory(row, now) && !crate::rebac::is_restricted(&row.metadata)
+    };
     // An id is dropped only when no row found for it passes; the same id can
     // exist once in the task's namespace and once in `global`. Golden entries
     // are held to the test that picked them and must be public for shared
-    // session files. Other entries use the retirement checks search applies.
+    // session files. Other entries use the retirement checks search applies,
+    // and must be public too.
     fn retired_by(
         rows: &[(String, MemoryPayload)],
         passes: impl Fn(&MemoryPayload) -> bool,
@@ -16864,6 +16870,58 @@ mod tests {
             perms.set_mode(0o755);
             std::fs::set_permissions(path, perms).unwrap();
         }
+    }
+
+    /// The saved block is public: an entry whose row is restricted now is
+    /// dropped too, such as a restricted pinned fact saved as a hit before the
+    /// hit loop checked every Golden Rule. Public entries stay.
+    #[tokio::test]
+    async fn task_block_drops_entries_whose_row_is_restricted() {
+        use crate::guard::testkit::MockStore;
+
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let fact = |metadata: Value| MemoryPayload {
+            content: "fact".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        for (id, metadata) in [
+            ("fact-public", json!({})),
+            (
+                "fact-secret",
+                json!({ "pinned": true, "visible_to": ["alice"] }),
+            ),
+        ] {
+            store
+                .upsert("probe", id, vec![0.1; 4], fact(metadata))
+                .await
+                .unwrap();
+        }
+        let block = [
+            TASK_BLOCK_ENTRIES_HEADER,
+            "  - [fact] `fact-public` (memory): Anyone may read this.",
+            "  - [fact] `fact-secret` (memory): Only alice may read this.",
+            "- Mandatory Graph-First Lookup Rule: ...",
+        ]
+        .join("\n");
+        let mut task = fact(json!({ "task": { "status": "in_progress" } }));
+        task.memory_type = "task".to_string();
+        task.metadata["task"]["subagent_prompt_injection"] = json!(block);
+
+        let current = task_payload_without_retired_entries(&store, "probe", &task).await;
+        assert_eq!(
+            current.metadata["task"]["subagent_prompt_injection"],
+            json!([
+                TASK_BLOCK_ENTRIES_HEADER,
+                "  - [fact] `fact-public` (memory): Anyone may read this.",
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n"))
+        );
     }
 
     /// The session-start task block drops whole entries whose rule was retired
@@ -46392,6 +46450,92 @@ exit 0
             );
         }
         assert!(!prompt.contains("secret pinned fact content"), "{prompt}");
+    }
+
+    // The saved copy holds no restricted Golden Rule of any kind: a pinned
+    // fact in a project, a `RULE:`, `RULE (` or `Project Rule:` fact in
+    // `global`. Public rows of the same kinds still come back as hits.
+    #[tokio::test]
+    async fn public_task_context_holds_back_every_restricted_golden_rule_kind() {
+        let store = temp_store().await;
+        let row = |content: &str, metadata: Value| MemoryPayload {
+            content: content.to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        let secret = json!({ "visible_to": ["alice"] });
+        let cases: [(&str, &str, &str, Value); 5] = [
+            (
+                "OnceNs",
+                "secret-pinned",
+                "secret pinned fact",
+                json!({ "pinned": true, "visible_to": ["alice"] }),
+            ),
+            (
+                "global",
+                "secret-rule-colon",
+                "RULE: secret colon fact",
+                secret.clone(),
+            ),
+            (
+                "global",
+                "secret-rule-paren",
+                "RULE (x): secret paren fact",
+                secret.clone(),
+            ),
+            (
+                "global",
+                "secret-project-rule",
+                "Project Rule: secret project fact",
+                secret,
+            ),
+            (
+                "global",
+                "public-rule-colon",
+                "RULE: public colon fact",
+                json!({}),
+            ),
+        ];
+        for (ns, id, content, metadata) in cases.iter().cloned() {
+            store.init(ns).await.expect("init");
+            store
+                .upsert(ns, id, vec![0.5f32; 4], row(content, metadata))
+                .await
+                .expect("seed");
+        }
+        let task = MemoryPayload {
+            memory_type: "task".to_string(),
+            ..row("secret fact task", json!({}))
+        };
+        for ns in ["OnceNs", "global"] {
+            let (ctx, prompt) =
+                build_task_graph_context_public(&store, ns, "task-1", &[0.5f32; 4], &task).await;
+            let ids: Vec<String> = ["golden_rules", "items", "normative_memories"]
+                .iter()
+                .flat_map(|list| ctx[*list].as_array().cloned().unwrap_or_default())
+                .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            for (case_ns, id, content, _) in &cases {
+                if !id.starts_with("secret") {
+                    continue;
+                }
+                assert!(!ids.iter().any(|i| i == id), "{ns}: {id} leaked: {ctx}");
+                assert!(
+                    !prompt.contains(content),
+                    "{ns}: {case_ns}/{id} text leaked: {prompt}"
+                );
+            }
+            if ns == "global" {
+                assert!(
+                    ids.iter().any(|i| i == "public-rule-colon"),
+                    "a public RULE: fact still comes back: {ctx}"
+                );
+            }
+        }
     }
 
     // Rules over 3,500 chars on their own: every rule still arrives whole, and
