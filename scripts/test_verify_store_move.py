@@ -574,6 +574,18 @@ class GateTest(GateCase):
         )
         self.assertFails((code, output), "orphan module", "child")
 
+    def test_punctuation_jointness_is_not_visibility(self):
+        main = "pub fn pick() -> u32 {\n    choose!(>>)\n}\n"
+        base = self.make_root("base", main)
+        head = self.make_root("head", main.replace("(>>)", "(> >)"))
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {"additions": [], "changes": self.changes(base, head, {}, "claimed visibility-only")},
+        )
+        self.assertFails((code, output), "differ", "visibility")
+
     # -- rule 8: added `mod` must carry no attributes ----------------------
     def test_cfg_test_mod_destination_fails(self):
         base = self.make_root("base", BASE_MAIN)

@@ -169,7 +169,9 @@ def _attribute_start(tokens, index):
 
 
 def strip_visibility(tokens):
-    """Token texts with every declaration-position `pub`/`pub(..)` removed.
+    """(text, joint) of every token, with each declaration-position `pub`/`pub(..)` removed.
+
+    Jointness is kept: `>>` and `> >` are different macro arguments.
 
     Attributes, macro invocations and `macro_rules!` bodies are copied out
     verbatim: inside them
@@ -182,18 +184,18 @@ def strip_visibility(tokens):
         bracket = _attribute_start(tokens, index)
         if bracket is not None:
             close = SPLIT.match_delim(tokens, bracket)
-            texts.extend(token.text for token in tokens[index:close])
+            texts.extend((token.text, token.joint) for token in tokens[index:close])
             index = close
             continue
         if text == "!":
-            texts.append(text)
+            texts.append((text, tokens[index].joint))
             index += 1
             if index < len(tokens) and tokens[index].kind == "ident":
-                texts.append(tokens[index].text)
+                texts.append((tokens[index].text, tokens[index].joint))
                 index += 1
             if index < len(tokens) and tokens[index].text in ("(", "[", "{"):
                 close = SPLIT.match_delim(tokens, index)
-                texts.extend(token.text for token in tokens[index:close])
+                texts.extend((token.text, token.joint) for token in tokens[index:close])
                 index = close
             continue
         if text == "pub":
@@ -201,7 +203,7 @@ def strip_visibility(tokens):
             if index < len(tokens) and tokens[index].text == "(":
                 index = SPLIT.match_delim(tokens, index)
             continue
-        texts.append(text)
+        texts.append((text, tokens[index].joint))
         index += 1
     return texts
 
