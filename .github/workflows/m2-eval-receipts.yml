@@ -20,12 +20,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - slice: eval-fix
+          - slice: M2a
+            suite: store-write-turn
+            ref: 398a59378afbd10ed53cb27a076d0497c17a0b96
+          - slice: M2a
             suite: store-open-migration
-            ref: 95a2190db083d85ddb593aa88a8846b77acc1ec5
-          - slice: eval-fix
+            ref: 398a59378afbd10ed53cb27a076d0497c17a0b96
+          - slice: M2b
+            suite: store-size-cap
+            ref: 4ac832b44002951375b9b22cd5ff9a70408b232d
+          - slice: M2b
             suite: checkpoint-latch
-            ref: 95a2190db083d85ddb593aa88a8846b77acc1ec5
+            ref: 4ac832b44002951375b9b22cd5ff9a70408b232d
+          - slice: M2c
+            suite: wal-zero-record
+            ref: 48d10a93e5ded1eb6dde79c8c20838341465b626
+          - slice: M2c
+            suite: recovery-provenance
+            ref: 48d10a93e5ded1eb6dde79c8c20838341465b626
+          - slice: M2c
+            suite: backup-no-open
+            ref: 48d10a93e5ded1eb6dde79c8c20838341465b626
     steps:
       - name: Checkout the slice head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
