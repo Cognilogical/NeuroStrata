@@ -785,6 +785,22 @@ jobs:
         shell: bash
         run: python3 scripts/verify-store-split.py layout --root .
 
+      # M2 conservation gate. It is opt-in by marker: a PR that adds or
+      # modifies docs/superpowers/plans/*-move-map.json (with its sibling
+      # *-move-delta.json) is verified against the merge base with that map and
+      # delta; every other PR, including one that edits src/store/ladybug*,
+      # prints "no store slice in this change" and passes. The gate is not
+      # pinned to a standing base, so each M2 slice retargets the base through
+      # its own marker and supplies its own map and delta. Because the marker
+      # is the gate's only trigger, reviewers must require it on a slice PR.
+      - name: Store move conservation gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I scripts/test_verify_store_move.py
+          # In a stacked PR `github.base_ref` is the stack's base, not the parent branch.
+          python3 -I scripts/verify-store-move.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
+
   # The staged-quality gate is a local pre-commit path. These tests keep the
   # gate honest, and a shell-only run exercises it server-side so `--no-verify`
   # cannot bypass shell syntax/lint checks.
