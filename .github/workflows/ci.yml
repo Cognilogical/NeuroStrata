@@ -779,7 +779,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I scripts/test_verify_store_move.py
-          python3 -I scripts/verify-store-move.py ci --base-ref "origin/${{ github.base_ref || 'main' }}"
+          # In a stacked PR `github.base_ref` is the stack's base, not the parent branch.
+          python3 -I scripts/verify-store-move.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
 
   # The staged-quality gate is a local pre-commit path. These tests keep the
   # gate honest, and a shell-only run exercises it server-side so `--no-verify`
