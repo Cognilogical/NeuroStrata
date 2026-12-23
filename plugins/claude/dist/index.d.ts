@@ -1228,7 +1228,7 @@ export type PromptInjectionState = 'not_requested' | 'available' | 'missing' | '
  * promptInjectionState tells a caller that asked for the block whether it is
  * safe to launch a subagent.
  */
-export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId: string | null, withPromptInjection: boolean): Promise<{
+export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId: string | null, withPromptInjection: boolean, sessionId?: string | null): Promise<{
     taskId: string | null;
     sessionId: string | null;
     promptInjection: string | null;
@@ -1253,14 +1253,14 @@ export type SubagentPromptInjectionResult = {
     ok: false;
     reason: string;
 };
-export declare function resolveSubagentPromptInjection(namespace: string, preferredTaskId?: string | null): Promise<SubagentPromptInjectionResult>;
+export declare function resolveSubagentPromptInjection(namespace: string, preferredTaskId?: string | null, sessionId?: string | null): Promise<SubagentPromptInjectionResult>;
 /**
  * Inject the Golden Rules into every prompt target or refuse the launch. Used
  * by every subagent launch path (core hooks and the harness shims), so a
  * daemon error, a malformed listing or a missing block can never degrade into
  * "allow with the generic header".
  */
-export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null): Promise<{
+export declare function guardSubagentPromptInjection(targets: Record<string, unknown>[], namespace: string, taskId?: string | null, sessionId?: string | null): Promise<{
     ok: boolean;
     reason?: string;
 }>;

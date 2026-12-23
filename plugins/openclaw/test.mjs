@@ -54,7 +54,6 @@ function startSubagentDaemon({ taskListMode = 'error' } = {}) {
                   tasks: [
                     {
                       id: 'task-oc1',
-                      session_id: 'ses-oc1',
                       status: 'in_progress',
                       subagent_prompt_injection: '### OpenClaw daemon injection'
                     }
@@ -1036,8 +1035,7 @@ test('working-set onTurnEnd delivers a session file as the daemon writes it: who
         status: 'in_progress',
         golden_rules: [
           ...rules,
-          `(Golden Rules not shown: ${id(8)}, ${id(9)})`,
-          '(+2 more Golden Rules: call neurostrata_get_snapshot)'
+          `(+2 more Golden Rules: ids ${id(8)}, ${id(9)}; call neurostrata_get_snapshot)`
         ]
       })
     )
@@ -1061,7 +1059,7 @@ test('working-set onTurnEnd delivers a session file as the daemon writes it: who
       )
     for (const frame of frames) {
       if (!frame.includes('[NeuroStrata Golden Rules')) continue
-      assert.ok(!frame.includes('| (Golden Rules not shown'), frame)
+      assert.ok(!frame.includes('| (+2 more'), frame)
       assert.ok(!frame.includes('| (+2 more'), frame)
       assert.ok(
         frame.includes(`${id(8)},${id(9)}`),

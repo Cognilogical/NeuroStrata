@@ -18,6 +18,14 @@ pub struct SetupReport {
 
 /// Entry point. Dispatches on platform.
 pub fn run_setup(repo_path: &Path) -> Result<SetupReport> {
+    let addr = crate::daemon_addr::current_result()?;
+    run_setup_with_addr(repo_path, &addr)
+}
+
+fn run_setup_with_addr(
+    repo_path: &Path,
+    addr: &crate::daemon_addr::DaemonAddr,
+) -> Result<SetupReport> {
     let bin_path = std::env::current_exe().context("cannot determine current_exe")?;
     // systemd ExecStart and launchd ProgramArguments require absolute paths;
     // a relative repo_path (e.g. `./`) would otherwise leak into the units.
@@ -35,20 +43,41 @@ pub fn run_setup(repo_path: &Path) -> Result<SetupReport> {
         );
     }
 
+    // A flag or environment override is not inherited by a system service, so
+    // record it on the service entry; a config-file or default address is
+    // resolved by the daemon itself.
+    let addr_flag = if matches!(
+        addr.source(),
+        crate::daemon_addr::DaemonAddrSource::Config
+            | crate::daemon_addr::DaemonAddrSource::Default
+    ) {
+        None
+    } else {
+        Some(addr.addr().to_string())
+    };
+    println!("Daemon address: {}", addr.status_description());
+
     #[cfg(target_os = "linux")]
     {
-        run_setup_linux(&bin_path, &script_path)
+        run_setup_linux(&bin_path, &script_path, addr, addr_flag.as_deref())
     }
     #[cfg(target_os = "macos")]
     {
-        run_setup_macos(&bin_path, &script_path)
+        run_setup_macos(&bin_path, &script_path, addr, addr_flag.as_deref())
     }
     #[cfg(target_os = "windows")]
     {
-        run_setup_windows(&bin_path, &script_path, repo_path)
+        run_setup_windows(
+            &bin_path,
+            &script_path,
+            repo_path,
+            addr,
+            addr_flag.as_deref(),
+        )
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
+        let _ = (addr, addr_flag);
         anyhow::bail!("unsupported platform; manual setup required")
     }
 }
@@ -56,7 +85,12 @@ pub fn run_setup(repo_path: &Path) -> Result<SetupReport> {
 // ═══ Linux (systemd, user-level) ═══════════════════════════════════════════
 
 #[cfg(target_os = "linux")]
-fn run_setup_linux(bin: &Path, script: &Path) -> Result<SetupReport> {
+fn run_setup_linux(
+    bin: &Path,
+    script: &Path,
+    addr: &crate::daemon_addr::DaemonAddr,
+    addr_flag: Option<&str>,
+) -> Result<SetupReport> {
     let unit_dir = unit_dir_linux()?;
     fs::create_dir_all(&unit_dir).with_context(|| format!("create {}", unit_dir.display()))?;
 
@@ -64,7 +98,7 @@ fn run_setup_linux(bin: &Path, script: &Path) -> Result<SetupReport> {
     let backup_service = unit_dir.join("neurostrata-backup.service");
     let backup_timer = unit_dir.join("neurostrata-backup.timer");
 
-    fs::write(&daemon_unit, daemon_unit_template(bin))
+    fs::write(&daemon_unit, daemon_unit_template_for(bin, addr_flag))
         .with_context(|| format!("write {}", daemon_unit.display()))?;
     fs::write(&backup_service, backup_service_template(script))
         .with_context(|| format!("write {}", backup_service.display()))?;
@@ -79,7 +113,7 @@ fn run_setup_linux(bin: &Path, script: &Path) -> Result<SetupReport> {
     run_systemctl(&["daemon-reload"])?;
     run_systemctl(&["enable", "--now", "neurostrata.service"])?;
 
-    let verified = wait_for_healthy_linux(30).unwrap_or_else(|e| {
+    let verified = wait_for_healthy_linux(30, addr).unwrap_or_else(|e| {
         eprintln!("verify: {}", e);
         false
     });
@@ -133,9 +167,11 @@ fn run_systemctl(args: &[&str]) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn wait_for_healthy_linux(timeout_secs: u64) -> Result<bool> {
-    let port = std::env::var("NEUROSTRATA_DAEMON_PORT").unwrap_or_else(|_| "34343".to_string());
-    let url = format!("http://127.0.0.1:{}/health", port);
+fn wait_for_healthy_linux(
+    timeout_secs: u64,
+    addr: &crate::daemon_addr::DaemonAddr,
+) -> Result<bool> {
+    let url = addr.health_url();
     for _ in 0..timeout_secs {
         if let Ok(status) = std::process::Command::new("curl")
             .args(["-s", "-f", &url])
@@ -150,7 +186,15 @@ fn wait_for_healthy_linux(timeout_secs: u64) -> Result<bool> {
     anyhow::bail!("daemon did not become healthy within {}s", timeout_secs)
 }
 
+#[cfg(test)]
 fn daemon_unit_template(bin: &Path) -> String {
+    daemon_unit_template_for(bin, None)
+}
+
+fn daemon_unit_template_for(bin: &Path, addr_flag: Option<&str>) -> String {
+    let addr_arg = addr_flag
+        .map(|addr| format!(" --addr {addr}"))
+        .unwrap_or_default();
     format!(
         "[Unit]\n\
          Description=NeuroStrata MCP daemon\n\
@@ -158,7 +202,7 @@ fn daemon_unit_template(bin: &Path) -> String {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={} daemon\n\
+         ExecStart={} daemon{}\n\
          Restart=on-failure\n\
          RestartSec=5\n\
          Nice=10\n\
@@ -168,7 +212,8 @@ fn daemon_unit_template(bin: &Path) -> String {
          \n\
          [Install]\n\
          WantedBy=default.target\n",
-        bin.display()
+        bin.display(),
+        addr_arg
     )
 }
 
@@ -205,7 +250,12 @@ fn backup_timer_template() -> String {
 // ═══ macOS (launchd agent + timer) ═══════════════════════════════════════
 
 #[cfg(target_os = "macos")]
-fn run_setup_macos(bin: &Path, script: &Path) -> Result<SetupReport> {
+fn run_setup_macos(
+    bin: &Path,
+    script: &Path,
+    addr: &crate::daemon_addr::DaemonAddr,
+    addr_flag: Option<&str>,
+) -> Result<SetupReport> {
     use std::fs;
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME not set"))?;
     let launchd_dir = PathBuf::from(home).join("Library").join("LaunchAgents");
@@ -215,7 +265,7 @@ fn run_setup_macos(bin: &Path, script: &Path) -> Result<SetupReport> {
     let daemon_plist = launchd_dir.join("dev.neurostrata.daemon.plist");
     let backup_plist = launchd_dir.join("dev.neurostrata.backup.plist");
 
-    fs::write(&daemon_plist, macos_daemon_plist(bin))
+    fs::write(&daemon_plist, macos_daemon_plist_for(bin, addr_flag))
         .with_context(|| format!("write {}", daemon_plist.display()))?;
     fs::write(&backup_plist, macos_backup_plist(script))
         .with_context(|| format!("write {}", backup_plist.display()))?;
@@ -243,7 +293,7 @@ fn run_setup_macos(bin: &Path, script: &Path) -> Result<SetupReport> {
     }
 
     // Verify via health endpoint
-    let verified = wait_for_healthy_macos(30).unwrap_or_else(|e| {
+    let verified = wait_for_healthy_macos(30, addr).unwrap_or_else(|e| {
         eprintln!("verify: {}", e);
         false
     });
@@ -278,8 +328,16 @@ fn run_setup_macos(bin: &Path, script: &Path) -> Result<SetupReport> {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 fn macos_daemon_plist(bin: &Path) -> String {
+    macos_daemon_plist_for(bin, None)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_daemon_plist_for(bin: &Path, addr_flag: Option<&str>) -> String {
+    let addr_args = addr_flag
+        .map(|addr| format!("\n    <string>--addr</string>\n    <string>{addr}</string>"))
+        .unwrap_or_default();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -287,7 +345,7 @@ fn macos_daemon_plist(bin: &Path) -> String {
   <key>Label</key><string>dev.neurostrata.daemon</string>
   <key>ProgramArguments</key><array>
     <string>{}</string>
-    <string>daemon</string>
+    <string>daemon</string>{}
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -301,7 +359,8 @@ fn macos_daemon_plist(bin: &Path) -> String {
   <key>ThrottleInterval</key><integer>5</integer>
 </dict></plist>
 "#,
-        bin.display()
+        bin.display(),
+        addr_args
     )
 }
 
@@ -333,9 +392,11 @@ fn macos_backup_plist(script: &Path) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn wait_for_healthy_macos(timeout_secs: u64) -> Result<bool> {
-    let port = std::env::var("NEUROSTRATA_DAEMON_PORT").unwrap_or_else(|_| "34343".to_string());
-    let url = format!("http://127.0.0.1:{}/health", port);
+fn wait_for_healthy_macos(
+    timeout_secs: u64,
+    addr: &crate::daemon_addr::DaemonAddr,
+) -> Result<bool> {
+    let url = addr.health_url();
     for _ in 0..timeout_secs {
         if let Ok(status) = std::process::Command::new("curl")
             .args(["-s", "-f", &url])
@@ -353,7 +414,13 @@ fn wait_for_healthy_macos(timeout_secs: u64) -> Result<bool> {
 // ═══ Windows (NSSM + Task Scheduler) ═══════════════════════════════════════
 
 #[cfg(target_os = "windows")]
-fn run_setup_windows(bin: &Path, script: &Path, repo: &Path) -> Result<SetupReport> {
+fn run_setup_windows(
+    bin: &Path,
+    script: &Path,
+    repo: &Path,
+    addr: &crate::daemon_addr::DaemonAddr,
+    addr_flag: Option<&str>,
+) -> Result<SetupReport> {
     println!("Windows setup: installing NeuroStrata daemon via NSSM + Task Scheduler.");
 
     // Try NSSM first (recommended); fall back to SC (more work).
@@ -362,13 +429,18 @@ fn run_setup_windows(bin: &Path, script: &Path, repo: &Path) -> Result<SetupRepo
 
     // Register daemon service
     let service_name = "NeuroStrata";
+    let mut install_args = vec![
+        "install".to_string(),
+        service_name.to_string(),
+        format!("{}", bin.display()),
+        "daemon".to_string(),
+    ];
+    if let Some(addr) = addr_flag {
+        install_args.push("--addr".to_string());
+        install_args.push(addr.to_string());
+    }
     let install = std::process::Command::new(&nssm_exe)
-        .args([
-            "install",
-            service_name,
-            &format!("{}", bin.display()),
-            "daemon",
-        ])
+        .args(&install_args)
         .status()
         .with_context(|| format!("nssm install {}", service_name))?;
     if !install.success() {
@@ -463,7 +535,7 @@ fn run_setup_windows(bin: &Path, script: &Path, repo: &Path) -> Result<SetupRepo
     }
 
     // Verify
-    let verified = wait_for_healthy_windows(30).unwrap_or_else(|e| {
+    let verified = wait_for_healthy_windows(30, addr).unwrap_or_else(|e| {
         eprintln!("verify: {}", e);
         false
     });
@@ -513,9 +585,11 @@ fn find_nssm() -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn wait_for_healthy_windows(timeout_secs: u64) -> Result<bool> {
-    let port = std::env::var("NEUROSTRATA_DAEMON_PORT").unwrap_or_else(|_| "34343".to_string());
-    let url = format!("http://127.0.0.1:{}/health", port);
+fn wait_for_healthy_windows(
+    timeout_secs: u64,
+    addr: &crate::daemon_addr::DaemonAddr,
+) -> Result<bool> {
+    let url = addr.health_url();
     for _ in 0..timeout_secs {
         if let Ok(status) = std::process::Command::new("curl")
             .args(["-s", "-f", &url])
@@ -551,5 +625,42 @@ mod tests {
     fn macos_plist_names_the_profile_knob() {
         let plist = macos_daemon_plist(Path::new("/usr/local/bin/neurostrata-mcp"));
         assert!(plist.contains("NEUROSTRATA_PROFILE"), "{plist}");
+    }
+
+    #[test]
+    fn daemon_unit_template_records_an_explicit_addr_override() {
+        let unit = daemon_unit_template_for(
+            Path::new("/usr/local/bin/neurostrata-mcp"),
+            Some("127.0.0.2:34444"),
+        );
+        assert!(
+            unit.contains("ExecStart=/usr/local/bin/neurostrata-mcp daemon --addr 127.0.0.2:34444"),
+            "{unit}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn health_check_probes_the_resolved_alternate_address() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind alternate loopback port");
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let resolved = crate::daemon_addr::resolve_from(Some(&addr), None, None, None).unwrap();
+        assert!(
+            wait_for_healthy_linux(2, &resolved).expect("health check runs"),
+            "the resolved alternate address must be probed"
+        );
+        server.join().expect("stub server joins");
     }
 }
