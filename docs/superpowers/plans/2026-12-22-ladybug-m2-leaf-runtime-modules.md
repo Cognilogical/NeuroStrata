@@ -90,7 +90,7 @@ additions list. Known uncovered classes are listed in the verifier docs after ro
 **M2-V exit criteria.** All verifier suites green; the historical M0 to M1 verify test
 against `6abfec6c` still passes; a live `6abfec6c`-to-`.` gate in CI exercises the approved
 delta path with an empty move map and an empty delta; its retarget rule per slice is
-documented where the next author looks; round-2 scratch cases re-run with every remaining
+documented where the next author looks; round-2 scratch cases re-run with each residual
 false pass named and justified; issue #923 is closed by the shadow and path rules.
 
 **Open question (cheap experiment, time-boxed).** One panel seat argued a hash-bijection
@@ -279,7 +279,7 @@ person who writes the checks; the check writer does not see it until the checks 
 | Code panel C1         | 27 reproduced false passes                                                                                                                                                                 | verifier contract and bounded round 2                                   |
 | Code panel C2 and C3  | Oversized functions, duplicated parser, undocumented schema, five weak fixtures, live gate skips the delta path                                                                            | verifier round 2 phases 2 and 3                                         |
 
-## Next steps
+## Sequencing after M2-V
 
 M2-V round 2 (running) and its re-review. Then Task 0 for M2a with the visibility table
 confirmed, the red evals, the extraction tool, and the M2a move. M2b and M2c are re-planned
