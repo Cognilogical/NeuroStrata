@@ -719,6 +719,37 @@ def _archive(root, revision, dest):
     return dest
 
 
+def _key_module(key):
+    """The module a destination key names, from its `kind:module::tail` form."""
+    rest = key.partition(":")[2]
+    return rest.rpartition("::")[0] or rest
+
+
+def _retained_markers(root):
+    """Move-map markers present at HEAD, read from the tree and not the worktree."""
+    listing = _git(root, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines()
+    return sorted(path for path in listing if MARKER.match(path))
+
+
+def _reland_failures(root, head_dir, added):
+    """The re-land rule: a retained marker already names a file this change adds."""
+    named = {}
+    for marker in _retained_markers(root):
+        for target in load_move_map(head_dir / marker).values():
+            named.setdefault(_key_module(target), marker)
+    failures = []
+    for path in sorted(added):
+        module = "::".join(SPLIT.module_path_for_file(head_dir, head_dir / path))
+        marker = named.get(module)
+        if marker is not None:
+            failures.append(
+                f"re-land: {path} is a destination file of the retained move-map marker "
+                f"{marker}, and this change adds or modifies no marker; a re-land needs "
+                "new map, delta and visibility filenames"
+            )
+    return failures
+
+
 def run_ci(base_ref, root):
     root = Path(root).resolve()
     merge_base = _git(root, "merge-base", base_ref, "HEAD").stdout.strip()
@@ -730,6 +761,23 @@ def run_ci(base_ref, root):
     if deleted:
         raise MoveError(f"move-map marker was deleted: {deleted[0]}")
     if not markers:
+        added = [
+            path
+            for status, path in statuses
+            if status == "A"
+            and path.startswith(SPLIT.LAYOUT_CHILD_DIR_REL + "/")
+            and path.endswith(".rs")
+        ]
+        if not added:
+            print("no store slice in this change")
+            return 0
+        with tempfile.TemporaryDirectory(prefix="store-move-ci-") as tmp:
+            head_dir = _archive(root, "HEAD", Path(tmp) / "head")
+            failures = _reland_failures(root, head_dir, added)
+        if failures:
+            for failure in failures:
+                print(f"FAIL: {failure}", file=sys.stderr)
+            return 1
         print("no store slice in this change")
         return 0
     if len(markers) > 1:
