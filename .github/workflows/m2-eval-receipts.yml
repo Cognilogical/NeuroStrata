@@ -1,0 +1,76 @@
+name: M2 eval receipts
+
+# One-off evidence run for M2 acceptance row S10. Each suite runs at the head
+# of the slice that it covers. This branch is not meant to be merged.
+
+on:
+  push:
+    branches: [m2/s10-eval-receipts]
+
+permissions:
+  contents: read
+
+jobs:
+  eval:
+    name: ${{ matrix.slice }} ${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    env:
+      LBUG_VERSION: '0.23.1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {
+              slice: M2a,
+              suite: store-write-turn,
+              ref: 7b2095cc135a59abf046a0915f172a2debab04ed
+            }
+          - {
+              slice: M2a,
+              suite: store-open-migration,
+              ref: 7b2095cc135a59abf046a0915f172a2debab04ed
+            }
+          - {
+              slice: M2b,
+              suite: store-size-cap,
+              ref: fe2a4d3bfae2f5ddcfe3d898943acf8cc2fa9aa3
+            }
+          - {
+              slice: M2b,
+              suite: checkpoint-latch,
+              ref: fe2a4d3bfae2f5ddcfe3d898943acf8cc2fa9aa3
+            }
+          - {
+              slice: M2c,
+              suite: wal-zero-record,
+              ref: d092499f2d65e7295307313ae20818c6f831602c
+            }
+          - {
+              slice: M2c,
+              suite: recovery-provenance,
+              ref: d092499f2d65e7295307313ae20818c6f831602c
+            }
+          - {
+              slice: M2c,
+              suite: backup-no-open,
+              ref: d092499f2d65e7295307313ae20818c6f831602c
+            }
+    steps:
+      - name: Checkout the slice head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run the eval suite
+        shell: bash
+        run: bash scripts/remediation-eval.sh "${{ matrix.suite }}" --json "$RUNNER_TEMP/receipt.json"
+
+      - name: Upload the receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: receipt-${{ matrix.slice }}-${{ matrix.suite }}
+          path: ${{ runner.temp }}/receipt.json
+          if-no-files-found: error
