@@ -3458,6 +3458,13 @@ pub(crate) async fn task_payload_without_retired_entries(
     let retired_golden = retired_by(&rows, |row| {
         is_active_golden_payload(row) && !crate::rebac::is_restricted(&row.metadata)
     });
+    // A line does not say which namespace its row came from, so a public
+    // row with the same id elsewhere must not keep a restricted one's text.
+    let restricted: HashSet<&str> = rows
+        .iter()
+        .filter(|(_, row)| crate::rebac::is_restricted(&row.metadata))
+        .map(|(id, _)| id.as_str())
+        .collect();
     let kept: Vec<&TaskBlockPart> = parts
         .iter()
         .filter(|p| {
@@ -3466,7 +3473,9 @@ pub(crate) async fn task_payload_without_retired_entries(
             } else {
                 &retired
             };
-            !p.ids.iter().any(|id| gone.contains(id))
+            !p.ids
+                .iter()
+                .any(|id| gone.contains(id) || restricted.contains(id))
         })
         .collect();
     if kept.len() == parts.len() {
@@ -16895,16 +16904,24 @@ mod tests {
                 "fact-secret",
                 json!({ "pinned": true, "visible_to": ["alice"] }),
             ),
+            ("fact-twin", json!({ "visible_to": ["alice"] })),
         ] {
             store
                 .upsert("probe", id, vec![0.1; 4], fact(metadata))
                 .await
                 .unwrap();
         }
+        // A public row with the same id in `global` does not keep the
+        // restricted project row's line.
+        store
+            .upsert("global", "fact-twin", vec![0.1; 4], fact(json!({})))
+            .await
+            .unwrap();
         let block = [
             TASK_BLOCK_ENTRIES_HEADER,
             "  - [fact] `fact-public` (memory): Anyone may read this.",
             "  - [fact] `fact-secret` (memory): Only alice may read this.",
+            "  - [fact] `fact-twin` (memory): Only alice may read this one either.",
             "- Mandatory Graph-First Lookup Rule: ...",
         ]
         .join("\n");
@@ -46500,6 +46517,20 @@ exit 0
                 json!({}),
             ),
         ];
+        // A public plain fact per namespace proves the search ran and its
+        // hits reached the reply, so the checks below are not vacuous.
+        for ns in ["OnceNs", "global"] {
+            store.init(ns).await.expect("init");
+            store
+                .upsert(
+                    ns,
+                    &format!("public-plain-{ns}"),
+                    vec![0.5f32; 4],
+                    row("secret fact plain", json!({})),
+                )
+                .await
+                .expect("seed public fact");
+        }
         for (ns, id, content, metadata) in cases.iter().cloned() {
             store.init(ns).await.expect("init");
             store
@@ -46529,6 +46560,15 @@ exit 0
                     "{ns}: {case_ns}/{id} text leaked: {prompt}"
                 );
             }
+            let hit_ids: Vec<&str> = ["items", "normative_memories"]
+                .iter()
+                .flat_map(|list| ctx[*list].as_array().into_iter().flatten())
+                .filter_map(|r| r.get("id").and_then(Value::as_str))
+                .collect();
+            assert!(
+                hit_ids.contains(&format!("public-plain-{ns}").as_str()),
+                "{ns}: the search returned no hits, so nothing was checked: {ctx}"
+            );
             if ns == "global" {
                 assert!(
                     ids.iter().any(|i| i == "public-rule-colon"),
