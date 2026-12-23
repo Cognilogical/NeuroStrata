@@ -4348,8 +4348,19 @@ function wsKeepDeliveredMark(
 }
 function wsMergeDeliveredMarks(
   next: WorkingSetState,
-  held: WorkingSetState
+  held: WorkingSetState,
+  options?: { keepHeldGolden?: boolean }
 ): WorkingSetState {
+  // The Golden Rule mark has one writer, persistInjectionMarks, on delivery.
+  // An ordinary state write carries the mark it loaded, which may be older
+  // than the one another hook delivered since: keep the file's mark and MAC,
+  // or the rule window rewinds.
+  if (options?.keepHeldGolden)
+    next = {
+      ...next,
+      golden_injected_fingerprint: held.golden_injected_fingerprint,
+      golden_injected_mac: held.golden_injected_mac
+    }
   const golden = wsKeepDeliveredMark(
     next.golden_injected_fingerprint,
     held.golden_injected_fingerprint
@@ -5387,7 +5398,7 @@ export async function persistWorkingSet(
         )
         if (held === null) return undefined
         wsSetChildWorkingSet(parent, scope.sessionId, {
-          ...wsMergeDeliveredMarks(state, held),
+          ...wsMergeDeliveredMarks(state, held, { keepHeldGolden: true }),
           tool_output_stubs: held.tool_output_stubs,
           tool_output_digests: held.tool_output_digests
         })
@@ -5401,7 +5412,7 @@ export async function persistWorkingSet(
       const held = wsWritableWorkingSet(sessionPath, scope, parent.working_set)
       if (held === null) return undefined
       parent.working_set = {
-        ...wsMergeDeliveredMarks(state, held),
+        ...wsMergeDeliveredMarks(state, held, { keepHeldGolden: true }),
         tool_output_stubs: held.tool_output_stubs,
         tool_output_digests: held.tool_output_digests
       }
@@ -6548,31 +6559,52 @@ export function renderWorkingSetFrame(
     // the epoch (rules 62b965e6, 8911b8e3): each delivered window is followed
     // by one that starts a rule later, so after one delivery per rule every
     // rule has led a window and been sent whole. Then the window rests on
-    // the last one and the mark stops changing.
+    // the last one and the mark stops changing. The mark is tagged at every
+    // start, the head included: a full frame of the same rules has the
+    // untagged mark, and sharing it would count the rules this window only
+    // named as sent.
     const partialMark = (at: number): string =>
-      (at > 0 ? `[window] start=${at}\n` : '') + wholeGolden.join('')
+      `[partial] start=${at}\n` + wholeGolden.join('')
     const start = wsNextRuleWindow(
       state.golden_injected_fingerprint,
       golden.length,
-      partialMark,
-      false
+      partialMark
     )
     const rotate = <T>(items: T[]): T[] => [
       ...items.slice(start),
       ...items.slice(0, start)
     ]
-    const fitted = taskHeaders.every(
+    const namespace = asString(activeSession.namespace) ?? state.namespace
+    const rotatedRules = rotate(
+      golden.map((node) => ({ id: node.id, summary: node.summary }))
+    )
+    const rotatedLines = rotate(wholeGolden)
+    let fitted = taskHeaders.every(
       ({ line }) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES
     )
-      ? wsFitWholeGoldenRules(
-          rotate(
-            golden.map((node) => ({ id: node.id, summary: node.summary }))
-          ),
-          rotate(wholeGolden),
-          asString(activeSession.namespace) ?? state.namespace,
-          fitsFrame
-        )
+      ? wsFitWholeGoldenRules(rotatedRules, rotatedLines, namespace, fitsFrame)
       : null
+    // The window's lead fits alone but not beside the line naming the rest:
+    // waiting would defer it on every window, so it goes out whole, then
+    // whatever line naming the rest still fits. The rest lead later windows.
+    if (
+      fitted !== null &&
+      fitted.startsWith(WS_RULES_NOT_SHOWN_TAG) &&
+      fitsFrame(rotatedLines[0])
+    ) {
+      const lead = rotatedLines[0]
+      const rest = golden.length - 1
+      const named = wsRulesNotShownLine(rotatedRules.slice(1), rest, namespace)
+      const capped = `${WS_RULES_NOT_SHOWN_TAG} count=${rest} | ids:... | expand:neurostrata_get_snapshot\n`
+      fitted =
+        rest === 0
+          ? lead
+          : fitsFrame(lead + named)
+            ? lead + named
+            : fitsFrame(lead + capped)
+              ? lead + capped
+              : lead
+    }
     if (fitted !== null && fitsFrame(fitted)) {
       goldenBranch = 'partial'
       goldenLines.push(fitted)
@@ -6601,7 +6633,7 @@ export function renderWorkingSetFrame(
       // Mark ALL rules (not only the shown window) so an out-of-window edit
       // changes the fingerprint and the frame is re-sent (F0459), and include
       // the window start so rotation still advances one window per delivery
-      // (F0461) instead of latching the first window as sent forever.
+      // (F0461) until every rule has led one, then rests on the last.
       const manifestMark = (at: number): string =>
         manifest +
         `[window] start=${at} count=${golden.length}\n` +
@@ -6609,8 +6641,7 @@ export function renderWorkingSetFrame(
       const start = wsNextRuleWindow(
         state.golden_injected_fingerprint,
         golden.length,
-        manifestMark,
-        true
+        manifestMark
       )
       goldenMarkLines.push(manifestMark(start))
       const rotated = [...golden.slice(start), ...golden.slice(0, start)]
@@ -6706,6 +6737,8 @@ function* wsRuleView(
   for (let i = start; i < rules.length; i++) yield rules[i]
 }
 
+const WS_RULES_NOT_SHOWN_TAG = '[NeuroStrata Golden Rules Not Shown]'
+
 function wsRulesNotShownLine(
   rules: Iterable<WsGoldenRuleRef>,
   count: number,
@@ -6748,7 +6781,7 @@ function wsRulesNotShownLine(
       : memoryIds > 0
         ? memoryTool
         : 'neurostrata_get_snapshot'
-  return `[NeuroStrata Golden Rules Not Shown] count=${count} | ids:${ids.join(',')} | expand:${tool}\n`
+  return `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${ids.join(',')} | expand:${tool}\n`
 }
 
 /** Where the next window of overflowing Golden Rules starts: one rule after
@@ -6758,18 +6791,19 @@ function wsRulesNotShownLine(
  *  delivered windows only, so a call or turn that delivers nothing never
  *  skips one, and no lifetime counter can latch it. A mark that matches no
  *  window (nothing sent yet this epoch, or a rule added, removed or edited
- *  since) starts again at the list head. `wrap` keeps rotating; otherwise
- *  the window rests on the last one once every rule has led one.
+ *  since) starts again at the list head. Once every rule has led a window
+ *  the window rests on the last one, so the mark stops changing and the
+ *  rules are not sent again until a rule changes or the session restarts
+ *  (#934).
  */
 function wsNextRuleWindow(
   sent: string,
   count: number,
-  markOf: (at: number) => string,
-  wrap: boolean
+  markOf: (at: number) => string
 ): number {
   for (let at = 0; at < count; at++) {
     if (wsSha(markOf(at)) !== sent) continue
-    return wrap ? (at + 1) % count : Math.min(at + 1, count - 1)
+    return Math.min(at + 1, count - 1)
   }
   return 0
 }
@@ -7475,12 +7509,17 @@ async function wsExpansion(
     if (!id || !kind || !NODE_KINDS.has(kind) || kind === 'recall_text')
       return null
     const summary = asString(value.summary) ?? asString(value.content) ?? id
-    // A rule too big for the state file is refused, never cut.
+    // A rule too big for the state file is refused, never cut, and the
+    // refusal is said out loud: no frame names a rule that never entered it.
     if (
       kind === 'golden_rule' &&
       Buffer.byteLength(summary) > WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES
-    )
+    ) {
+      console.error(
+        `[NeuroStrata] warning: Golden Rule ${wsEscapeFrameToken(id).slice(0, 200)} is over ${WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES} bytes and was left out of the working set; neurostrata_get_snapshot shows it whole.`
+      )
       return null
+    }
     const collection =
       IMMORTAL_KINDS.has(kind) || PINNED_KINDS.has(kind) ? 'roots' : 'young_gen'
     const expand_tool =
@@ -8157,6 +8196,30 @@ async function workingSetInjectionInner(
     state
   )
   return fullText
+}
+
+/**
+ * Record that an adapter delivered a turn-boundary frame (Hermes, OpenClaw
+ * `onTurnEnd`): its Golden Rule mark is what moves the window of rules that
+ * do not fit, so without it every turn would show the same window.
+ */
+export async function recordWorkingSetFrameDelivered(
+  scope: WorkingSetScope,
+  goldenFingerprint: string | undefined
+): Promise<void> {
+  const active = wsScope(scope)
+  if (
+    active === null ||
+    typeof goldenFingerprint !== 'string' ||
+    !HEX64.test(goldenFingerprint)
+  )
+    return
+  await persistInjectionMarks(
+    active,
+    goldenFingerprint,
+    null,
+    wsBlankState(active)
+  )
 }
 
 /**

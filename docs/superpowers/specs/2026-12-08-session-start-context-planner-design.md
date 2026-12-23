@@ -108,7 +108,8 @@ manifest (`count`, `ids_sha256`, expand hint) and then a window of the rules
 themselves. The window starts one rule after the window last delivered, read
 from the stored rules mark (`golden_injected_fingerprint`), so only a delivery
 moves it: a call or turn that delivers nothing never skips a window, and every
-rule is delivered within `count` deliveries. A mark that names no window of the
+rule is delivered within `count` deliveries; then the window rests on the last
+one, so the rules stop being resent. A mark that names no window of the
 current rules (nothing sent yet, or a rule changed) starts again at the list
 head. The manifest keeps the set identifiable while the window drains it.
 

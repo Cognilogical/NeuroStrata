@@ -926,6 +926,12 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: Worki
     subagent?: boolean;
 }): Promise<string>;
 /**
+ * Record that an adapter delivered a turn-boundary frame (Hermes, OpenClaw
+ * `onTurnEnd`): its Golden Rule mark is what moves the window of rules that
+ * do not fit, so without it every turn would show the same window.
+ */
+export declare function recordWorkingSetFrameDelivered(scope: WorkingSetScope, goldenFingerprint: string | undefined): Promise<void>;
+/**
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */

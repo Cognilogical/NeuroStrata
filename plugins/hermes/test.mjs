@@ -1181,6 +1181,49 @@ test('working-set GC keeps host registration and marks file/tool touches', async
   }
 })
 
+test('working-set onTurnEnd rotates overflowing Golden Rules until each was shown whole', async () => {
+  const root = markerTempDir('ns-hermes-ws-rotate-')
+  try {
+    writeGcMarker(root, 'gc-hermes')
+    const rules = Array.from(
+      { length: 5 },
+      (_, i) => `rule ${i} ` + `${i}`.repeat(1000) + ` end of rule ${i}.`
+    )
+    writeFileSync(
+      gcJoin(root, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({
+        namespace: 'gc-hermes',
+        session_id: 'ses-hermes-gc',
+        task_id: 'task-hermes-gc',
+        status: 'in_progress',
+        golden_rules: rules
+      })
+    )
+    const { mod, hooks } = await registerHermesGc(root)
+    const frames = []
+    for (let i = 0; i < rules.length + 1; i++) {
+      const turn = {
+        role: 'assistant',
+        content: 'host text',
+        turnId: `turn-rotate-${i}`,
+        sessionId: 'ses-hermes-gc'
+      }
+      await hooks.onTurnEnd(turn)
+      frames.push(turn.content)
+    }
+    // Each delivered frame moves the window one rule on, so every rule
+    // reaches the agent whole, never cut (rule 7760cf16).
+    for (const rule of rules)
+      assert.ok(
+        frames.some((frame) => frame.includes(rule)),
+        `a rule was never shown whole: ${rule.slice(0, 12)}`
+      )
+    mod.resetState()
+  } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
+
 test('working-set GC onTurnEnd upserts mutable content', async () => {
   const root = markerTempDir('ns-hermes-ws-turn-')
   try {

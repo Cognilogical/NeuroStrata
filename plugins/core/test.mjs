@@ -12582,7 +12582,8 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       frames.push(frame)
       sent = frame.goldenFingerprint
     }
-    // The window after the last one wraps to the list head.
+    // Once every rule has led a window, the window rests on the last one:
+    // the rules mark stops changing, so the hooks stop resending (#934).
     assert.equal(
       renderWorkingSetFrame(
         wsState(scope, {
@@ -12591,7 +12592,7 @@ describe('working-set GC cycles, sweep, and rendering', () => {
         }),
         {}
       ).goldenFingerprint,
-      frames[0].goldenFingerprint
+      frames[rules.length - 1].goldenFingerprint
     )
     for (const frame of frames) {
       assert.ok(frame.text.includes('[NeuroStrata Golden Rule Manifest]'))
@@ -12605,6 +12606,57 @@ describe('working-set GC cycles, sweep, and rendering', () => {
         `rule ${i} arrives whole on call ${i}`
       )
     assert.notEqual(frames[0].fingerprint, frames[1].fingerprint)
+  })
+
+  it('a partial window at the list head never shares its mark with a full frame of the same rules', () => {
+    const scope = wsScope(REPO_ROOT)
+    const rules = Array.from({ length: 3 }, (_, i) =>
+      wsNode(`rule:collide-${i}`, 'golden_rule', {
+        summary: `${i}`.repeat(1200)
+      })
+    )
+    // A long handoff leaves room for only some rules: the partial branch.
+    const partial = renderWorkingSetFrame(wsState(scope, { roots: rules }), {
+      handoff_note: 'h'.repeat(600)
+    })
+    assert.equal(partial.goldenBranch, 'partial')
+    // The handoff is cleared: every rule fits, the full branch runs. Its
+    // mark must differ, or the rules the partial frame only named would
+    // count as sent and never arrive whole.
+    const full = renderWorkingSetFrame(
+      wsState(scope, {
+        roots: rules,
+        golden_injected_fingerprint: partial.goldenFingerprint
+      }),
+      {}
+    )
+    assert.equal(full.goldenBranch, 'full')
+    assert.notEqual(full.goldenFingerprint, partial.goldenFingerprint)
+  })
+
+  it('a rule that fits the frame alone but not beside the Not Shown line still arrives whole', () => {
+    const scope = wsScope(REPO_ROOT)
+    const rules = Array.from({ length: 2 }, (_, i) =>
+      wsNode(`rule:${i}`, 'golden_rule', { summary: `${i}`.repeat(3820) })
+    )
+    const frames = []
+    let sent = '0'.repeat(64)
+    for (let call = 0; call < rules.length + 1; call++) {
+      const frame = renderWorkingSetFrame(
+        wsState(scope, { roots: rules, golden_injected_fingerprint: sent }),
+        {}
+      )
+      assert.ok(Buffer.byteLength(frame.text) <= 4096)
+      frames.push(frame)
+      sent = frame.goldenFingerprint
+    }
+    for (const rule of rules)
+      assert.ok(
+        frames.some((frame) =>
+          frame.text.includes(`  - ${rule.id} | ${rule.summary}\n`)
+        ),
+        `${rule.id} never arrives whole`
+      )
   })
 
   it('F0459: manifest-branch fingerprint changes when an out-of-window rule is edited', () => {
@@ -12726,6 +12778,31 @@ describe('working-set GC cycles, sweep, and rendering', () => {
         0,
         'tool cycles must not advance the TTL turn'
       )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('an ordinary state write never rewinds the Golden Rule mark another hook delivered', async () => {
+    const root = canonicalTempDir('ns-core-ws-stale-mark-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      await persistInjectionMarks(scope, 'a'.repeat(64), null, wsState(scope))
+      // This hook read the state while the file held window A...
+      const stale = await loadWorkingSet(scope)
+      assert.equal(stale.golden_injected_fingerprint, 'a'.repeat(64))
+      // ...another hook then delivered window B...
+      await persistInjectionMarks(scope, 'b'.repeat(64), null, wsState(scope))
+      // ...and this hook's late write of its other fields must keep B.
+      await persistWorkingSet(scope, stale)
+      const after = await loadWorkingSet(scope)
+      assert.equal(after.golden_injected_fingerprint, 'b'.repeat(64))
+      const held = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      ).working_set
+      assert.equal(held.golden_injected_mac, after.golden_injected_mac)
+      assert.notEqual(held.golden_injected_mac, stale.golden_injected_mac)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
