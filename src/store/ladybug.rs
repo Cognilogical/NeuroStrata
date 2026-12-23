@@ -3142,22 +3142,30 @@ fn resolve_store_limits(
 /// panics instead of silently falling back to defaults.
 fn configured_store_limits() -> (Option<u64>, Option<u64>) {
     match crate::config::Config::default_path() {
-        // Only a file that is surely missing means defaults; a path that cannot be
-        // checked goes on to the load below, which refuses it.
-        Ok(path) if matches!(path.try_exists(), Ok(false)) => (None, None),
-        Ok(path) => {
-            let config = crate::config::Config::load_from(&path).unwrap_or_else(|e| {
-                panic!(
-                    "could not read {} for store limits, refusing to open without the configured                      cap: {e}. Fix the config, or remove it to use the built-in defaults.",
-                    path.display()
-                )
-            });
-            (config.store.buffer_pool_bytes, config.store.max_db_bytes)
-        }
+        // One read decides: a file that is not there means defaults, and any
+        // other failure refuses. A separate exists check could see a file that
+        // is gone by the time it is read.
+        Ok(path) => match crate::config::Config::load_from(&path) {
+            Ok(config) => (config.store.buffer_pool_bytes, config.store.max_db_bytes),
+            Err(e) if is_not_found(&e) => (None, None),
+            Err(e) => panic!(
+                "could not read {} for store limits, refusing to open without the configured                      cap: {e}. Fix the config, or remove it to use the built-in defaults.",
+                path.display()
+            ),
+        },
         Err(e) => panic!(
             "could not determine the config path for store limits, refusing to open uncapped: {e}"
         ),
     }
+}
+
+/// Whether a config load failed only because the file does not exist.
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// Resolve the limits from config plus environment, recording the pool in use

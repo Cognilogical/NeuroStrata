@@ -173,3 +173,16 @@ fn with_limits_on_installs_the_backstop_and_pool_in_the_engine_config() {
         "the engine must receive the resolved pool: {shown}"
     );
 }
+
+/// Only a config file that is not there means defaults. Any other read
+/// failure, here a folder where the file should be, must still refuse.
+#[test]
+fn only_a_missing_config_file_means_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = crate::config::Config::load_from(&dir.path().join("config.json"))
+        .expect_err("no file there");
+    assert!(is_not_found(&missing), "{missing:#}");
+
+    let folder = crate::config::Config::load_from(dir.path()).expect_err("a folder, not a file");
+    assert!(!is_not_found(&folder), "{folder:#}");
+}
