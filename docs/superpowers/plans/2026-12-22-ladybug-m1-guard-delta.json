@@ -3,7 +3,7 @@
   "issue": 876,
   "milestone": "M1",
   "base_commit": "5922473425f300f459eb86adda3898b9f5a525c9",
-  "description": "M1 exact-hash approved changes: items whose token hash changed only because rustfmt reflowed them (trailing commas, redundant closure braces) after the move to a child file removed one indent level. One change is deliberate, not a reflow: turn_holder_tests::every_spawned_task_names_its_store_caller now skips files declared `#[cfg(test)] mod name;`, because those files are test code as a whole. The additions are that guard's helper and its test, plus six from the Windows test fixes: the strict torn-commit WAL test `torn_commit_checksum_tail_is_refused_under_the_strict_default`, the config decision `store_limits_from`, its helper `is_not_found`, their test `only_a_missing_config_file_means_defaults` with its helper `refusal`, and `LEGACY_ENV_LOCK`, moved to module scope so that test and `the_legacy_env_lookup_itself_rejects_a_set_megabyte_value` share it. Nothing is dropped; the base is the merged M0 head. Beyond the M1 reflow and guard entries, the remaining entries are the Windows test fixes: `configured_store_limits` reads the config once through `store_limits_from`, where a missing file means defaults and any other failure refuses, `is_lock_contention` delegates to `util::is_lock_contention`, `torn_tail_side` matches WAL paths with either separator, `check_module_path_components` skips a Windows drive prefix, `a_failed_size_measurement_is_an_error_not_zero` no longer depends on a Linux-only error, and store tests that clear NEUROSTRATA_MODEL hold the model setting lock.",
+  "description": "M1 exact-hash approved changes: items whose token hash changed only because rustfmt reflowed them (trailing commas, redundant closure braces) after the move to a child file removed one indent level. One change is deliberate, not a reflow: turn_holder_tests::every_spawned_task_names_its_store_caller now skips files declared `#[cfg(test)] mod name;`, because those files are test code as a whole. The additions are that guard's helper and its test, plus five from the Windows test fixes: the strict torn-commit WAL test `torn_commit_checksum_tail_is_refused_under_the_strict_default`, the config decision `store_limits_from`, its helper `is_not_found`, their test `only_a_missing_config_file_means_defaults` with its helper `refusal`. `the_legacy_env_lookup_itself_rejects_a_set_megabyte_value` now sets the legacy variable only in child copies of the test binary. Nothing is dropped; the base is the merged M0 head. Beyond the M1 reflow and guard entries, the remaining entries are the Windows test fixes: `configured_store_limits` reads the config once through `store_limits_from`, where a missing file means defaults and any other failure refuses, `is_lock_contention` delegates to `util::is_lock_contention`, `torn_tail_side` matches WAL paths with either separator, `check_module_path_components` skips a Windows drive prefix, `a_failed_size_measurement_is_an_error_not_zero` no longer depends on a Linux-only error, and store tests that clear NEUROSTRATA_MODEL hold the model setting lock.",
   "additions": [
     {
       "key": "fn:store::ladybug::is_not_found",
@@ -15,7 +15,7 @@
     },
     {
       "key": "fn:store::ladybug::store_limits_tests::only_a_missing_config_file_means_defaults",
-      "hash": "c64e61373462686a491d3143b6afd7032bec0893552621f867949497e2f3c418"
+      "hash": "30e90d5a287185c18956eef491c9f70c0ef44622dd0d279a3542c61e14c33d5f"
     },
     {
       "key": "fn:store::ladybug::store_limits_tests::refusal",
@@ -32,10 +32,6 @@
     {
       "key": "fn:store::ladybug::wal_zero_record::torn_commit_checksum_tail_is_refused_under_the_strict_default",
       "hash": "5971fca38c28ddba0a82c4d3c8fa0802655e55ba56bdaa280949fea3fd427ff0"
-    },
-    {
-      "key": "static:store::ladybug::store_limits_tests::LEGACY_ENV_LOCK",
-      "hash": "81a7ce231f50b1ac17e33b25a685b683847c6dbf1481fc4a9e02a3982f536943"
     }
   ],
   "changes": [
@@ -67,7 +63,7 @@
     {
       "key": "fn:store::ladybug::store_limits_tests::the_legacy_env_lookup_itself_rejects_a_set_megabyte_value",
       "base_hash": "2c075d598352283bd4b3be18e2e300514e66a2fe6c499ff5c268d833ce6159be",
-      "head_hash": "18f3bc34a42fd8bd566e676e4dda9e8b82276ef257b17f31db79dd4d75d971f1"
+      "head_hash": "7a7af27f6b39c09ccff898a53cbb90a64f57f6cef9d6fb6f8a868e5ef6c25674"
     },
     {
       "key": "fn:store::ladybug::store_migration::a_modern_publication_records_no_alias_of_its_own",
