@@ -666,7 +666,17 @@ async fn replace_session(
     if moved.is_empty() && elsewhere.is_empty() {
         return;
     }
-    let golden = super::collect_golden_rules(store, namespace, None).await;
+    let golden = match super::try_collect_golden_rules_public(store, namespace).await {
+        Ok(g) => g,
+        Err(err) => {
+            tracing::warn!(
+                operation = "handover_sweep",
+                error = %err,
+                "could not read Golden Rules; leaving session files unchanged"
+            );
+            return;
+        }
+    };
     // Another folder's session file may still map `old` to a claim that
     // moved: a refresh there drops that stale entry. It adds none for `new`,
     // whose session file is the start folder's. A folder with no session

@@ -54,7 +54,6 @@ function startSubagentDaemon({ taskListMode = 'error' } = {}) {
                   tasks: [
                     {
                       id: 'task-oc1',
-                      session_id: 'ses-oc1',
                       status: 'in_progress',
                       subagent_prompt_injection: '### OpenClaw daemon injection'
                     }

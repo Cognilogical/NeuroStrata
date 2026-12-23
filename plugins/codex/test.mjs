@@ -986,6 +986,7 @@ test('working-set GC failures and unknown events return neutral success', () => 
       'PostToolUse',
       'SessionStart',
       'UserPromptSubmit',
+      'SubagentStart',
       'UnknownEvent'
     ]) {
       assert.deepEqual(
@@ -1066,6 +1067,29 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
     }
   } finally {
     rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('SubagentStart reaches the launch context instead of a no-op', () => {
+  const root = canonicalTempDir('ns-codex-subagent-start-')
+  try {
+    writeCodexWorkingSetParent(root)
+    const { reply } = runCodexReply(
+      {
+        hook_event_name: 'SubagentStart',
+        session_id: 'ses-codex-gc',
+        cwd: root
+      },
+      root
+    )
+    // The daemon is unreachable: the fail-closed advisory still proves the
+    // event reached the plugin handler rather than the no-op reply.
+    assert.match(
+      reply.hookSpecificOutput?.additionalContext ?? '',
+      /task context unavailable for subagent/
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })
 
