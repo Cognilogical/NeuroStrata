@@ -43805,21 +43805,8 @@ exit 0
         );
         assert_eq!(parsed["suggested_rules"][0]["memory_type"], json!("rule"));
 
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    /// Task setup quotes a matching Golden Rule whole in `similar_existing`
-    /// and `conflicts`; other rows keep the 160-character preview.
-    #[tokio::test]
-    // The process-global test lock must stay held across the whole async test.
-    #[allow(clippy::await_holding_lock)]
-    async fn setup_quotes_a_matching_golden_rule_whole() {
-        let _env_guard = crate::daemon::project_root_env_test_lock();
-        let root = std::env::temp_dir().join(format!("ns-setup-whole-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
-        std::fs::write(root.join("package.json"), "{}").unwrap();
-
-        let store = store_with_namespace("webproj").await;
+        // A matching Golden Rule is quoted whole in `similar_existing` and
+        // `conflicts`; other rows keep the 160-character preview.
         let long_rule = format!(
             "Install from the lockfile {} and never skip the package scripts before pushing.",
             "and keep the scripts green ".repeat(10)
