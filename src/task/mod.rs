@@ -6949,7 +6949,11 @@ async fn build_task_graph_context_with_rules(
 
     // Synthesise up to MAX_CONCEPTUAL_BRIDGES cross-domain 2-hop bridges from the
     // retrieved seed memories to normative targets in a disjoint domain.
-    let mut excluded_ids: HashSet<String> = HashSet::new();
+    // Every Golden Rule is kept out, including ones left out of this reply
+    // for size: a bridge would quote a rule cut to a snippet, and rules
+    // always arrive whole.
+    let mut excluded_ids: HashSet<String> =
+        rules.golden_rules.iter().map(|r| r.id.clone()).collect();
     for row in golden_json
         .iter()
         .chain(held_golden_json.iter())
@@ -7689,12 +7693,16 @@ async fn synthesize_conceptual_bridges(
                 // governs, location) is available for token extraction. A
                 // bridge quotes the target's text, so a target whose row cannot
                 // be read, or that the caller may not read, is left out.
-                let target_metadata = match ladybug.get(namespace, target_id).await {
-                    Ok(Some((_, payload))) if row_is_visible(visibility, &payload) => {
-                        payload.metadata
-                    }
+                // The bridge quotes this same read, so the text is the one
+                // that passed the check.
+                let target = match ladybug.get(namespace, target_id).await {
+                    Ok(Some((_, payload))) if row_is_visible(visibility, &payload) => payload,
                     _ => continue,
                 };
+                if !is_normative_memory(&target.memory_type) {
+                    continue;
+                }
+                let target_metadata = target.metadata.clone();
                 let via_ok = match via_visible.get(via_id) {
                     Some(ok) => *ok,
                     None => {
@@ -7734,8 +7742,11 @@ async fn synthesize_conceptual_bridges(
                 let why_connected = format!("{} -> {} -> {}", seed_id, via_id, target_id);
                 bridges.push(json!({
                     "id": target_node.id,
-                    "memory_type": target_node.memory_type,
-                    "content": target_node.snippet,
+                    "memory_type": target.memory_type,
+                    "content": crate::graph_read::related::snippet_of(
+                        &target.content,
+                        crate::graph_read::related::SNIPPET_CHARS,
+                    ),
                     "why_connected": why_connected,
                 }));
             }
@@ -44449,6 +44460,43 @@ exit 0
             !bob_prompt.lines().any(|l| l.contains("-> mem-via ->")),
             "{bob_prompt}"
         );
+
+        // A Golden Rule left out of this reply for size is not quoted as a
+        // bridge snippet either: rules arrive whole or not at all.
+        let store = graph(
+            json!({"domain": "frontend"}),
+            json!({"domain": "data", "source": "owner", "pinned": true}),
+        )
+        .await;
+        store
+            .upsert(
+                "probe",
+                "golden-big",
+                vec![1.0f32, 0.0, 0.0, 0.0],
+                MemoryPayload {
+                    content: "g".repeat(7000),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"pinned": true, "source": "owner"}),
+                },
+            )
+            .await
+            .expect("seed oversized rule");
+        let (ctx, _) = caller(store.clone(), "alice").await;
+        let shown: Vec<&str> = ctx["golden_rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.get("id").and_then(Value::as_str))
+            .collect();
+        assert!(
+            !shown.contains(&"mem-rule-m2"),
+            "m2 is held back for size: {ctx}"
+        );
+        assert!(bridge_ids(&ctx).is_empty(), "{ctx}");
     }
 
     #[test]
