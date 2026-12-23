@@ -544,6 +544,28 @@ class GateTest(GateCase):
         code, output = self.gate(base, head, {}, {"additions": [], "changes": []})
         self.assertFails((code, output), "inline", "mod:store::ladybug::keep")
 
+    def test_file_module_beneath_an_inline_ancestor_is_loaded(self):
+        main = "mod outer {\n    mod keep;\n}\n\npub fn stays() -> u32 {\n    1\n}\n"
+        kept = "pub fn kept() -> u32 {\n    2\n}\n"
+        base = self.make_root("base", main, {"outer/keep.rs": kept})
+        head = self.make_root("head", main, {"outer/keep.rs": "use super::*;\n\n" + kept})
+        code, output = self.gate(
+            base, head, {}, {"additions": self.additions(base, head), "changes": []}
+        )
+        self.assertEqual(code, 0, output)
+
+    def test_declaration_left_outside_an_inline_ancestor_fails(self):
+        main = "mod outer {\n    mod keep;\n}\n\npub fn stays() -> u32 {\n    1\n}\n"
+        kept = "pub fn kept() -> u32 {\n    2\n}\n"
+        base = self.make_root("base", main, {"outer/keep.rs": kept})
+        head = self.make_root(
+            "head",
+            main.replace("\n    mod keep;\n", ""),
+            {"outer.rs": "mod keep;\n", "outer/keep.rs": kept},
+        )
+        code, output = self.gate(base, head, {}, {"additions": [], "changes": []})
+        self.assertFails((code, output), "not reachable", "fn:store::ladybug::outer::keep::kept")
+
     def test_descendant_left_behind_by_a_moved_declaration_fails(self):
         kept = "pub fn kept() -> u32 {\n    2\n}\n"
         stays = "pub fn alpha_one() -> u32 {\n    1\n}\n"
