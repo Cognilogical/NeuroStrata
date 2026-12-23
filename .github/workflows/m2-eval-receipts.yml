@@ -1,7 +1,7 @@
 name: M2 eval receipts
 
-# One-off evidence run for M2 acceptance row S10. Each suite runs at the head
-# of the slice that it covers. This branch is not meant to be merged.
+# One-off evidence run for M2 acceptance rows S9 and S10, at the merged commit
+# (the ref below). This branch is not meant to be merged.
 
 on:
   push:
@@ -22,25 +22,25 @@ jobs:
         include:
           - slice: M2a
             suite: store-write-turn
-            ref: b9ce03e351c21b7d5ef1ca740855a1ae143d6d5c
+            ref: d14f01e27fd69e8d858038fffc75c5ba936ae40c
           - slice: M2a
             suite: store-open-migration
-            ref: b9ce03e351c21b7d5ef1ca740855a1ae143d6d5c
+            ref: d14f01e27fd69e8d858038fffc75c5ba936ae40c
           - slice: M2b
             suite: store-size-cap
-            ref: 128f10f58b08db46f4d6ddd6ce28283e18c03dbf
+            ref: d14f01e27fd69e8d858038fffc75c5ba936ae40c
           - slice: M2b
             suite: checkpoint-latch
-            ref: 128f10f58b08db46f4d6ddd6ce28283e18c03dbf
+            ref: d14f01e27fd69e8d858038fffc75c5ba936ae40c
           - slice: M2c
             suite: wal-zero-record
-            ref: bb3277394b80772affa0658ef18f01473f37d0ec
+            ref: d14f01e27fd69e8d858038fffc75c5ba936ae40c
           - slice: M2c
             suite: recovery-provenance
-            ref: bb3277394b80772affa0658ef18f01473f37d0ec
+            ref: d14f01e27fd69e8d858038fffc75c5ba936ae40c
           - slice: M2c
             suite: backup-no-open
-            ref: bb3277394b80772affa0658ef18f01473f37d0ec
+            ref: d14f01e27fd69e8d858038fffc75c5ba936ae40c
     steps:
       - name: Checkout the slice head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,3 +70,34 @@ jobs:
           name: receipt-${{ matrix.slice }}-${{ matrix.suite }}
           path: ${{ runner.temp }}/receipt.json
           if-no-files-found: error
+
+  single-threaded:
+    name: S9 slice tests, ${{ matrix.threads }}
+    runs-on: ubuntu-latest
+    env:
+      LBUG_VERSION: '0.23.1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - threads: all threads
+            args: ''
+          - threads: one thread
+            args: --test-threads=1
+    steps:
+      - name: Checkout the merged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: d14f01e27fd69e8d858038fffc75c5ba936ae40c
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run the slice tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for filter in store::ladybug::turn_holder_tests store::ladybug::tests::store_busy store::ladybug::store_migration guard::semantic; do
+            cargo test --locked --bin neurostrata-mcp "$filter" -- ${{ matrix.args }} 2>&1 | tee out.log
+            grep -qE '^running [1-9][0-9]* tests?' out.log
+          done
