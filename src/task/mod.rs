@@ -2424,11 +2424,15 @@ pub fn is_rule_prefixed_content(content: &str) -> bool {
 /// arrives whole in a rules section or not at all, never as a cut snippet
 /// (rule 7760cf16), whether or not this caller may read it or collected it.
 pub fn qualifies_as_golden_rule(namespace: &str, payload: &MemoryPayload) -> bool {
-    is_pinned_memory(&payload.metadata)
-        || (namespace == "global"
-            && (payload.memory_type == "rule"
-                || payload.memory_type == "guard_rule"
-                || is_rule_prefixed_content(&payload.content)))
+    // The same activity test the collectors apply, so a row that a search hit,
+    // bridge or strap skips as a Golden Rule is always one the rules section
+    // delivers.
+    is_active_golden_payload(payload)
+        && (is_pinned_memory(&payload.metadata)
+            || (namespace == "global"
+                && (payload.memory_type == "rule"
+                    || payload.memory_type == "guard_rule"
+                    || is_rule_prefixed_content(&payload.content))))
 }
 
 fn is_active_golden_candidate(r: &SearchResult) -> bool {
@@ -2444,12 +2448,9 @@ fn is_active_golden_payload(payload: &MemoryPayload) -> bool {
         || crate::registry::is_registry_row(&payload.metadata)
         || crate::handlers::archive_memory::is_archived(payload)
         || payload.metadata.get("superseded_by").is_some()
-        || payload
-            .metadata
-            .get("valid_to")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            > 0
+        // Retired only once `valid_to` has passed: a rule pinned until a later
+        // date is still a rule today.
+        || crate::store::ladybug::is_retired_at(&payload.metadata, chrono::Utc::now().timestamp())
     {
         return false;
     }
@@ -3712,8 +3713,8 @@ pub(crate) async fn task_payload_without_retired_entries(
     // its rules section. A pinned row counts in any namespace; a global rule,
     // guard rule or rule-prefixed fact counts only if the row is in `global`,
     // so those ids are checked there alone. If that second read fails, those
-    // ids count as rules and their entries go (when the first read fails,
-    // every entry goes, above).
+    // ids count as rules and their entries go, and one line says they could
+    // not be checked (when the first read fails, every entry goes, above).
     let maybe_global: Vec<String> = rows
         .iter()
         .filter(|(_, row)| {
@@ -3721,45 +3722,64 @@ pub(crate) async fn task_payload_without_retired_entries(
         })
         .map(|(id, _)| id.clone())
         .collect();
+    let mut unchecked: HashSet<String> = HashSet::new();
     let global_golden: HashSet<String> = if namespace == "global" || maybe_global.is_empty() {
         maybe_global.into_iter().collect()
     } else {
         match store.get_many(&["global"], &maybe_global).await {
             Ok(found) => found.into_iter().map(|(id, _)| id).collect(),
-            Err(_) => maybe_global.into_iter().collect(),
+            Err(_) => {
+                unchecked = maybe_global.iter().cloned().collect();
+                maybe_global.into_iter().collect()
+            }
         }
     };
     let now_golden: HashSet<&str> = rows
         .iter()
-        .filter(|(id, row)| is_pinned_memory(&row.metadata) || global_golden.contains(id))
+        .filter(|(id, row)| {
+            (is_pinned_memory(&row.metadata) && is_active_golden_payload(row))
+                || global_golden.contains(id)
+        })
         .map(|(id, _)| id.as_str())
         .collect();
-    let kept: Vec<&TaskBlockPart> = parts
-        .iter()
-        .filter(|p| {
-            if p.is_golden {
-                return !p.ids.iter().any(|id| retired_golden.contains(id));
-            }
+    // Each part kept, or the one line that stands in for the first entry the
+    // failed `global` check dropped.
+    let mut kept: Vec<(TaskBlockSection, bool, Vec<&str>)> = Vec::new();
+    let mut dropped_any = false;
+    let mut noted = false;
+    for p in &parts {
+        let keep = if p.is_golden {
+            !p.ids.iter().any(|id| retired_golden.contains(id))
+        } else {
             !p.ids
                 .iter()
                 .any(|id| retired.contains(id) || (p.is_entry && now_golden.contains(id)))
-        })
-        .collect();
-    if kept.len() == parts.len() {
+        };
+        if keep {
+            kept.push((p.section, p.is_header, p.lines.clone()));
+            continue;
+        }
+        dropped_any = true;
+        if !noted && p.is_entry && p.ids.iter().any(|id| unchecked.contains(*id)) {
+            kept.push((p.section, false, vec![TASK_BLOCK_UNCHECKED_LINE]));
+            noted = true;
+        }
+    }
+    if !dropped_any {
         return payload.clone();
     }
     let mut lines: Vec<&str> = Vec::new();
-    for (i, part) in kept.iter().enumerate() {
+    for (i, (section, is_header, part_lines)) in kept.iter().enumerate() {
         // A memory-entries or bridges header whose entries were all dropped
         // goes too (the renderer writes the bridges header only above
         // bridges).
         let entries_left = kept
             .get(i + 1)
-            .is_some_and(|next| next.section == part.section && next.is_entry);
-        if part.is_header && part.section != TaskBlockSection::Other && !entries_left {
+            .is_some_and(|(next, next_header, _)| next == section && !next_header);
+        if *is_header && *section != TaskBlockSection::Other && !entries_left {
             continue;
         }
-        lines.extend(part.lines.iter().copied());
+        lines.extend(part_lines.iter().copied());
     }
     let mut current = payload.clone();
     task_obj_mut(&mut current).insert(
@@ -17440,7 +17460,8 @@ mod tests {
             "a row that became a rule leaves the entries and the bridges"
         );
 
-        // The `global` check fails: the ids it would decide count as rules.
+        // The `global` check fails: the ids it would decide count as rules,
+        // and one line says they could not be checked.
         mock.set_get_many_fails_for(Some(&["global"]));
         let current = task_payload_without_retired_entries(&store, "probe", &task).await;
         assert_eq!(
@@ -17448,11 +17469,12 @@ mod tests {
             json!([
                 "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
                 TASK_BLOCK_ENTRIES_HEADER,
+                TASK_BLOCK_UNCHECKED_LINE,
                 "  - [fact] `fact-plain` (memory): The script lives in tools.",
                 "- Mandatory Graph-First Lookup Rule: ...",
             ]
             .join("\n")),
-            "a failed global check never keeps a preview it could not clear"
+            "a failed global check keeps no preview it could not clear, and says so"
         );
 
         // The first read fails: no entry or bridge can be checked, so all go.
@@ -17469,6 +17491,45 @@ mod tests {
             .join("\n")),
             "a failed first read keeps no cached preview"
         );
+    }
+
+    /// A rule pinned until a later date is still a rule today: the collector
+    /// delivers it and `qualifies_as_golden_rule` counts it, so a search hit
+    /// that skips it as a rule never leaves it delivered nowhere. Once its
+    /// `valid_to` has passed it is neither.
+    #[tokio::test]
+    async fn a_rule_pinned_until_a_later_date_is_delivered_as_a_rule() {
+        use crate::guard::testkit::MockStore;
+
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let now = chrono::Utc::now().timestamp();
+        let pinned = |content: &str, valid_to: i64| MemoryPayload {
+            content: content.to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "pinned": true, "valid_to": valid_to }),
+        };
+        let future = pinned("Freeze deploys until the audit ends.", now + 86_400);
+        let past = pinned("Freeze deploys until last week.", now - 60);
+        assert!(qualifies_as_golden_rule("probe", &future));
+        assert!(!qualifies_as_golden_rule("probe", &past));
+        store
+            .upsert("probe", "fact-future", vec![0.1; 4], future)
+            .await
+            .unwrap();
+        store
+            .upsert("probe", "fact-past", vec![0.1; 4], past)
+            .await
+            .unwrap();
+        let ids: Vec<String> = collect_golden_rules(&store, "probe", None)
+            .await
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids, vec!["fact-future".to_string()]);
     }
 
     // hook hash marker tests (Task 1)
