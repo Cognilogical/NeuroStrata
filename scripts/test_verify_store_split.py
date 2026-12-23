@@ -37,7 +37,7 @@ M1_GUARD_DELTA_PATH = (
     / "docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json"
 )
 EXPECTED_M1_GUARD_DELTA_SHA256 = (
-    "5e0d306bf444e75c0edc1b461b2e8af6cd0eded1d6747d0ffa2a0a7aa3136db2"
+    "f13ca35afff0c593ccdc2de5b78ece20b262e11dc2f733a1e04c38568de23d8d"
 )
 EXPECTED_M0_UPSTREAM_ADDITIONS = 37
 EXPECTED_M0_UPSTREAM_CHANGES = 34
