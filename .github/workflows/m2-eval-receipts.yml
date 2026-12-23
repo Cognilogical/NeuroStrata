@@ -22,25 +22,25 @@ jobs:
         include:
           - slice: M2a
             suite: store-write-turn
-            ref: 398a59378afbd10ed53cb27a076d0497c17a0b96
+            ref: e70bad48e408653ad6aabae9faad27f7b8fde515
           - slice: M2a
             suite: store-open-migration
-            ref: 398a59378afbd10ed53cb27a076d0497c17a0b96
+            ref: e70bad48e408653ad6aabae9faad27f7b8fde515
           - slice: M2b
             suite: store-size-cap
-            ref: 4ac832b44002951375b9b22cd5ff9a70408b232d
+            ref: b1300331832efd96fe74acc3807ff3eddf529cf7
           - slice: M2b
             suite: checkpoint-latch
-            ref: 4ac832b44002951375b9b22cd5ff9a70408b232d
+            ref: b1300331832efd96fe74acc3807ff3eddf529cf7
           - slice: M2c
             suite: wal-zero-record
-            ref: 48d10a93e5ded1eb6dde79c8c20838341465b626
+            ref: b356cd5c9b1f9d52bdf168c8fdafc7bc75b25b2e
           - slice: M2c
             suite: recovery-provenance
-            ref: 48d10a93e5ded1eb6dde79c8c20838341465b626
+            ref: b356cd5c9b1f9d52bdf168c8fdafc7bc75b25b2e
           - slice: M2c
             suite: backup-no-open
-            ref: 48d10a93e5ded1eb6dde79c8c20838341465b626
+            ref: b356cd5c9b1f9d52bdf168c8fdafc7bc75b25b2e
     steps:
       - name: Checkout the slice head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
