@@ -27758,8 +27758,12 @@ mod tests {
         assert_eq!(registry_of(&store, "probe").await, None);
     }
 
+    /// Stored scalar metadata decodes to the fail-closed damaged-metadata
+    /// sentinel, which carries an access list no caller principal is admitted
+    /// by. Supersede therefore refuses with the exact missing-row sentence
+    /// (never revealing that the row exists) and leaves the row active.
     #[tokio::test]
-    async fn non_object_metadata_on_supersede_is_rejected() {
+    async fn damaged_metadata_on_supersede_fails_closed() {
         let (store, old_id) = store_with_one_rule("probe").await;
         let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
 
@@ -27776,10 +27780,21 @@ mod tests {
             quiet_bus(),
         )
         .await;
-        assert!(reply.contains("legacy-shaped"), "got {}", reply);
+        assert_eq!(
+            reply,
+            format!("No memory with id {} in namespace probe.", old_id),
+            "damaged metadata must fail closed with the missing-row sentence"
+        );
+        assert!(!reply.contains("Successfully"), "got {}", reply);
+        assert!(!reply.contains("supersed"), "got {}", reply);
 
         // Original still active — no silent no-op with no lineage stamps.
         let (_, still) = store.get("probe", &old_id).await.unwrap().unwrap();
+        assert!(
+            crate::rebac::is_damaged_metadata(&still.metadata),
+            "scalar metadata must decode to the fail-closed sentinel: {:?}",
+            still.metadata
+        );
         assert!(
             still.metadata.get("valid_to").is_none(),
             "must not be retired"
