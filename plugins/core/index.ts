@@ -12094,9 +12094,10 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       // the agent (a timeout, a hook killed before its reply was written) is
       // never confirmed, so the next touch sends the memories again: a
       // duplicate rather than a gap. The confirm runs in this same hook, so no state
-      // has to outlive the hook process. OpenCode confirms in delivered() below,
-      // when the block is queued for execute.after: a call cancelled between
-      // the two hooks loses that recall until the next epoch.
+      // has to outlive the hook process. An in-process host (OpenCode, and
+      // the beforeToolExec/beforeToolCall/beforeCommand hooks) confirms in
+      // delivered() below, when the block is queued for the after-hook: a call
+      // cancelled between the two hooks loses that recall until the next epoch.
       pending: true,
       sessionId: prefetchSessionId,
       ...(agentId ? { agentId } : {})
