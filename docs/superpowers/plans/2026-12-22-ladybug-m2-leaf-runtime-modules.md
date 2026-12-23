@@ -126,20 +126,20 @@ must stay above it (M1 S3 already enforces the order). Mutation checks: a second
 
 ## Specs per slice (each names its command; none may be vague)
 
-| ID | Spec | Command |
-|---|---|---|
-| S1 | Test names and ignored state identical to base | `cargo test --locked --bin neurostrata-mcp -- --list` and `-- --list --ignored`, both revisions, through the M1 S1 check |
-| S2 | Verifier passes with the slice's move map and approved delta; zero dropped or unexpected items | `verify-store-split.py verify --base <manifest> --move-map <map> --approved-delta <delta> --root .` |
-| S3 | Exactly the slice's `mod x;` lines, each a direct child file; no `mod.rs`, no `include!` | slice-specific layout check (new; M1's `check_s3` requires `#[cfg(test)]`) |
-| S4 | Root shrinks by the moved lines within a stated tolerance, with an upper bound as well as a lower one | layout report; numbers recorded in Task 0 |
-| S5 | Non-test and test builds, `fmt` (twice, then `git diff --exit-code`), `clippy` with a base-versus-head warning diff | `cargo build/clippy --locked --bin neurostrata-mcp`, `cargo fmt --all` |
-| S6 | Source guards still see the code and still fail on mutants; the spawn-scan guard reads the new file as production | guard suites plus mutation proofs written per slice (extend the M1 set) |
-| S7 | Every pre-existing crate path still resolves, including `#[cfg(test)]` items kept under `#[cfg(test)]`; no visibility widens beyond the consumer map | compile-only probe listing each path, plus a script that diffs item and field visibility against the map (to be written; the manifest does not record visibility) |
-| S8 | Diagnostics unchanged: `Display` text of `StoreBusy`, `StoreCaller::full`, holder descriptions, limit and budget warnings, recovery error strings | existing tests plus a script hashing the string literals of moved items |
-| S9 | Slice tests pass at full thread count and `--test-threads=1` | named filters per slice, for example `store::ladybug::turn_holder_tests`, `guard::semantic` |
-| S10 | `scripts/remediation-eval.sh` suites touching the slice pass with receipts (`store-write-turn` for M2a) | the script |
-| S11 | No module cycle: `turn.rs`, `limits.rs`, `checkpoint.rs` and `wal_recovery.rs` import from the root only for items not yet extracted, and never the reverse beyond re-exports | import-graph script |
-| S12 | Open-PR inventory for `src/store/ladybug.rs` taken at admission, with rollback order recorded | `gh pr list` snapshot in the PR |
+| ID  | Spec                                                                                                                                                                          | Command                                                                                                                                                           |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| S1  | Test names and ignored state identical to base                                                                                                                                | `cargo test --locked --bin neurostrata-mcp -- --list` and `-- --list --ignored`, both revisions, through the M1 S1 check                                          |
+| S2  | Verifier passes with the slice's move map and approved delta; zero dropped or unexpected items                                                                                | `verify-store-split.py verify --base <manifest> --move-map <map> --approved-delta <delta> --root .`                                                               |
+| S3  | Exactly the slice's `mod x;` lines, each a direct child file; no `mod.rs`, no `include!`                                                                                      | slice-specific layout check (new; M1's `check_s3` requires `#[cfg(test)]`)                                                                                        |
+| S4  | Root shrinks by the moved lines within a stated tolerance, with an upper bound as well as a lower one                                                                         | layout report; numbers recorded in Task 0                                                                                                                         |
+| S5  | Non-test and test builds, `fmt` (twice, then `git diff --exit-code`), `clippy` with a base-versus-head warning diff                                                           | `cargo build/clippy --locked --bin neurostrata-mcp`, `cargo fmt --all`                                                                                            |
+| S6  | Source guards still see the code and still fail on mutants; the spawn-scan guard reads the new file as production                                                             | guard suites plus mutation proofs written per slice (extend the M1 set)                                                                                           |
+| S7  | Every pre-existing crate path still resolves, including `#[cfg(test)]` items kept under `#[cfg(test)]`; no visibility widens beyond the consumer map                          | compile-only probe listing each path, plus a script that diffs item and field visibility against the map (to be written; the manifest does not record visibility) |
+| S8  | Diagnostics unchanged: `Display` text of `StoreBusy`, `StoreCaller::full`, holder descriptions, limit and budget warnings, recovery error strings                             | existing tests plus a script hashing the string literals of moved items                                                                                           |
+| S9  | Slice tests pass at full thread count and `--test-threads=1`                                                                                                                  | named filters per slice, for example `store::ladybug::turn_holder_tests`, `guard::semantic`                                                                       |
+| S10 | `scripts/remediation-eval.sh` suites touching the slice pass with receipts (`store-write-turn` for M2a)                                                                       | the script                                                                                                                                                        |
+| S11 | No module cycle: `turn.rs`, `limits.rs`, `checkpoint.rs` and `wal_recovery.rs` import from the root only for items not yet extracted, and never the reverse beyond re-exports | import-graph script                                                                                                                                               |
+| S12 | Open-PR inventory for `src/store/ladybug.rs` taken at admission, with rollback order recorded                                                                                 | `gh pr list` snapshot in the PR                                                                                                                                   |
 
 The M1 `check_s6` (production-tree hash) cannot pass when production files change.
 M2 replaces it with S2 plus per-slice mutation proofs.
@@ -214,16 +214,16 @@ state comes from the visibility-diff script, not from a compile error.
 
 ## Verification findings and disposition (v1 reject)
 
-| # | Finding | Disposition |
-|---|---|---|
-| 1 | Verifier cannot verify root-to-child production moves | Accepted; new slice M2-V |
-| 2 | 14 in-span items missing; wrong line or visibility for `BUSY_RETRY_WINDOW`, `with_window`, `HolderSlot` span | Accepted; table rebuilt in Task 0 |
-| 3 | D1 creates a cycle and used wrong counts | Accepted; D1 reversed |
-| 4 | D3 blamed the wrong consumers; sibling tests need field access | Accepted; D3 rewritten |
-| 5 | S2 and S4-S9 vague or non-failing; S7 cannot fail on base | Accepted; specs rewritten with commands; S7 red from visibility diff |
-| 6 | Missing `remediation-eval` suite, cycle check, open-PR inventory, `#[track_caller]` note | Accepted; S10-S12 added |
-| 7 | CI M1 gate and its test break; #923 misdescribed | Accepted; M2-V updates both |
-| 8 | Minor risks and milestone label | Accepted; D6 and risks 5 |
+| #   | Finding                                                                                                      | Disposition                                                          |
+| --- | ------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| 1   | Verifier cannot verify root-to-child production moves                                                        | Accepted; new slice M2-V                                             |
+| 2   | 14 in-span items missing; wrong line or visibility for `BUSY_RETRY_WINDOW`, `with_window`, `HolderSlot` span | Accepted; table rebuilt in Task 0                                    |
+| 3   | D1 creates a cycle and used wrong counts                                                                     | Accepted; D1 reversed                                                |
+| 4   | D3 blamed the wrong consumers; sibling tests need field access                                               | Accepted; D3 rewritten                                               |
+| 5   | S2 and S4-S9 vague or non-failing; S7 cannot fail on base                                                    | Accepted; specs rewritten with commands; S7 red from visibility diff |
+| 6   | Missing `remediation-eval` suite, cycle check, open-PR inventory, `#[track_caller]` note                     | Accepted; S10-S12 added                                              |
+| 7   | CI M1 gate and its test break; #923 misdescribed                                                             | Accepted; M2-V updates both                                          |
+| 8   | Minor risks and milestone label                                                                              | Accepted; D6 and risks 5                                             |
 
 Finding 1 has since been reproduced by an independent spike (see M2-V); the verifier
 line numbers in this plan come from that spike and the verification report.
@@ -235,16 +235,16 @@ correction in the table above. Line numbers are from `6abfec6c`.
 
 **Minimum visibility once the items live in `turn.rs`** (everything not listed stays private):
 
-| Item | Needs | Forced by |
-|---|---|---|
-| `StoreCaller.label`, `.namespace` | `pub(super)` fields | `turn_holder_tests.rs:18-21` builds the literal |
-| `TurnHolder`, fields `since` and `seen`, `describe_full` | `pub(super)` | `turn_holder_tests.rs:35,125,158,368,376,454,495` |
-| `HolderSlot`, `TurnSlot` | `pub(super)` | root fields at 2094 and 2423; init at 2904 and 7151; `store_migration.rs:5592-5594` |
-| `HolderMark`, `HolderMark::claim` | `pub(super)` | root 8674 and 8909; tests |
-| `StoreTurn`, `StoreTurn::new` | `pub(super)` | root 8673, 8840, 8843, 8898, 8908; tests |
-| `LONG_TURN_WARN`, `warn_if_still_held`, `wait_for_turn`, `annotate_store_busy` | `pub(super)` | root 8665, 8900, 8922; tests |
-| `StoreBusy` fields (`operation`, `budget`, `dispatched`, `held_by`) | `pub(super)` | sibling-test struct literals (`turn_holder_tests.rs:25-31`, `tests.rs:27217-27250,27568-27572`), plus `bounded` if it stays in the root |
-| `BusyRetry` fields | private | no external access |
+| Item                                                                                                                   | Needs                             | Forced by                                                                                                                                                  |
+| ---------------------------------------------------------------------------------------------------------------------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `StoreCaller.label`, `.namespace`                                                                                      | `pub(super)` fields               | `turn_holder_tests.rs:18-21` builds the literal                                                                                                            |
+| `TurnHolder`, fields `since` and `seen`, `describe_full`                                                               | `pub(super)`                      | `turn_holder_tests.rs:35,125,158,368,376,454,495`                                                                                                          |
+| `HolderSlot`, `TurnSlot`                                                                                               | `pub(super)`                      | root fields at 2094 and 2423; init at 2904 and 7151; `store_migration.rs:5592-5594`                                                                        |
+| `HolderMark`, `HolderMark::claim`                                                                                      | `pub(super)`                      | root 8674 and 8909; tests                                                                                                                                  |
+| `StoreTurn`, `StoreTurn::new`                                                                                          | `pub(super)`                      | root 8673, 8840, 8843, 8898, 8908; tests                                                                                                                   |
+| `LONG_TURN_WARN`, `warn_if_still_held`, `wait_for_turn`, `annotate_store_busy`                                         | `pub(super)`                      | root 8665, 8900, 8922; tests                                                                                                                               |
+| `StoreBusy` fields (`operation`, `budget`, `dispatched`, `held_by`)                                                    | `pub(super)`                      | sibling-test struct literals (`turn_holder_tests.rs:25-31`, `tests.rs:27217-27250,27568-27572`), plus `bounded` if it stays in the root                    |
+| `BusyRetry` fields                                                                                                     | private                           | no external access                                                                                                                                         |
 | `name_holders`, `STORE_CALLER`, `read_holder`, `warn_if_long_turn`, `MAX_TAG_CHARS`, `one_line*`, `BUSY_WARN_INTERVAL` | private, unless a test needs them | `MAX_TAG_CHARS` is read at `turn_holder_tests.rs:360`, `BUSY_WARN_INTERVAL` at `:296`, `read_holder` at `:35` and others, so those three need `pub(super)` |
 
 **Root re-exports** (crate paths must keep resolving): `pub(crate) use` for
