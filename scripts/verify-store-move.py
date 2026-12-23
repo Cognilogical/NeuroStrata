@@ -153,16 +153,38 @@ def load_base(path):
     return _scan(path)
 
 
+def _bare(text):
+    """An identifier without its raw prefix: `r#cfg` names `cfg`."""
+    return text[2:] if text.startswith("r#") else text
+
+
+def _attribute_start(tokens, index):
+    """Index of the `[` of an attribute starting at *index*, else `None`."""
+    if tokens[index].text != "#":
+        return None
+    bracket = index + 1
+    if bracket < len(tokens) and tokens[bracket].text == "!":
+        bracket += 1
+    return bracket if bracket < len(tokens) and tokens[bracket].text == "[" else None
+
+
 def strip_visibility(tokens):
     """Token texts with every declaration-position `pub`/`pub(..)` removed.
 
-    A macro invocation or `macro_rules!` body is copied out verbatim: inside it
+    Attributes, macro invocations and `macro_rules!` bodies are copied out
+    verbatim: inside them
     a `pub` token is an argument or a body token, not a visibility modifier, so
     stripping it there would hide a real change.
     """
     texts, index = [], 0
     while index < len(tokens):
         text = tokens[index].text
+        bracket = _attribute_start(tokens, index)
+        if bracket is not None:
+            close = SPLIT.match_delim(tokens, bracket)
+            texts.extend(token.text for token in tokens[index:close])
+            index = close
+            continue
         if text == "!":
             texts.append(text)
             index += 1
@@ -188,22 +210,13 @@ def _attribute_tokens(tokens):
     """The texts of every `#[cfg..]`, `#![cfg..]` and `#[path..]` attribute."""
     texts, index = [], 0
     while index < len(tokens):
-        start = None
-        if tokens[index].text == "#":
-            if index + 1 < len(tokens) and tokens[index + 1].text == "[":
-                start = index + 1
-            elif (
-                index + 2 < len(tokens)
-                and tokens[index + 1].text == "!"
-                and tokens[index + 2].text == "["
-            ):
-                start = index + 2
+        start = _attribute_start(tokens, index)
         if start is None:
             index += 1
             continue
         close = SPLIT.match_delim(tokens, start)
         attribute = [token.text for token in tokens[index:close]]
-        if any(text in GATE_IDENTS for text in attribute):
+        if any(_bare(text) in GATE_IDENTS for text in attribute):
             texts.extend(attribute)
         index = close
     return texts
@@ -253,10 +266,10 @@ def _inline_mods(root, items):
         if rel not in caches:
             caches[rel] = SPLIT.tokenize((Path(root) / rel).read_text(encoding="utf-8"))
         tokens = caches[rel]
-        leaf = key.rsplit("::", 1)[-1]
+        leaf = _bare(key.rsplit("::", 1)[-1])
         if any(
             tokens[index].text == "mod"
-            and tokens[index + 1].text == leaf
+            and _bare(tokens[index + 1].text) == leaf
             and tokens[index + 2].text == "{"
             for index in range(len(tokens) - 2)
         ):

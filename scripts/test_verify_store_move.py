@@ -520,6 +520,60 @@ class GateTest(GateCase):
             "mod:store::ladybug::child",
         )
 
+    def test_raw_identifier_cfg_gate_fails(self):
+        def raw(text):
+            return text.replace("cfg(test)", "r#cfg(test)")
+
+        base = self.make_root("base", raw(GATED_BASE), {"tests.rs": GATED_TESTS})
+        head = self.make_root(
+            "head",
+            raw(GATED_HEAD),
+            {
+                "tests.rs": GATED_TESTS + "\nmod inner;\n",
+                "tests/inner.rs": "use super::*;\n\npub fn moved_fn() -> u32 {\n    7\n}\n",
+            },
+        )
+        moved = "fn:store::ladybug::moved_fn"
+        moved_to = "fn:store::ladybug::tests::inner::moved_fn"
+        renames = {moved: moved_to}
+        code, output = self.gate(
+            base,
+            head,
+            renames,
+            {
+                "additions": self.additions(base, head, moves=(moved_to,)),
+                "changes": self.changes(base, head, renames, "claimed visibility-only"),
+            },
+        )
+        self.assertFails((code, output), "gated module", moved_to)
+
+    def test_pub_inside_an_attribute_is_not_visibility(self):
+        main = "#[mypkg::attr(pub(crate))]\npub fn tagged() -> u32 {\n    1\n}\n"
+        base = self.make_root("base", main)
+        head = self.make_root("head", main.replace("attr(pub(crate))", "attr(pub)"))
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {"additions": [], "changes": self.changes(base, head, {}, "claimed visibility-only")},
+        )
+        self.assertFails((code, output), "differ", "visibility")
+
+    def test_inline_raw_identifier_mod_does_not_declare_a_file(self):
+        base = self.make_root("base", INLINE_BASE)
+        head = self.make_root(
+            "head",
+            INLINE_HEAD.replace("mod child", "mod r#child"),
+            {"child.rs": "pub fn alpha_one() -> u32 {\n    1\n}\n"},
+        )
+        code, output = self.gate(
+            base,
+            head,
+            {MOVED: MOVED_TO},
+            {"additions": self.additions(base, head, moves=(MOVED_TO,)), "changes": []},
+        )
+        self.assertFails((code, output), "orphan module", "child")
+
     # -- rule 8: added `mod` must carry no attributes ----------------------
     def test_cfg_test_mod_destination_fails(self):
         base = self.make_root("base", BASE_MAIN)
