@@ -260,10 +260,11 @@ struct RulingRelated {
     id_only: bool,
 }
 
-/// Whether the nudge quotes a named row whole: every rule, and any row that
-/// counts as a Golden Rule ([`qualifies_as_golden_rule`]: a pinned row, or in
-/// `global` a guard rule or a fact whose text starts with `RULE:`, `RULE (`
-/// or `Project Rule:`). Other facts keep the preview.
+/// Whether the nudge quotes a named row whole. The nudge names only rules
+/// and facts ([`ruling_may_name`]): every rule is quoted whole, and so is a
+/// fact that counts as a Golden Rule ([`qualifies_as_golden_rule`]: a pinned
+/// fact, or in `global` a fact whose text starts with `RULE:`, `RULE (` or
+/// `Project Rule:`). Other facts keep the preview.
 fn ruling_quotes_whole(namespace: &str, payload: &MemoryPayload) -> bool {
     payload.memory_type == "rule" || qualifies_as_golden_rule(namespace, payload)
 }
@@ -3605,9 +3606,11 @@ fn restored_task_context(mut restored: Value, full_rows: bool) -> Value {
 /// keyed read by id: rebuilding the block with `build_task_graph_context` runs
 /// a hybrid search and lists the namespace, which took seconds on a large
 /// store, longer than session start waits. An entry whose row is not found is
-/// kept (it may live in a namespace this read does not ask), and if the rows
-/// cannot be read the cached block keeps its non-golden entries only (golden
-/// entries are dropped because visibility and retirement cannot be verified).
+/// kept (it may live in a namespace this read does not ask). If the rows
+/// cannot be read, every memory entry and bridge goes, Golden Rule or not:
+/// none of them can be checked for retirement, visibility or having become a
+/// rule since, and a cached preview of such a row would be a cut copy of a
+/// rule (rule daae1465). One line says so in place of the first one dropped.
 pub(crate) async fn task_payload_without_retired_entries(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -3640,25 +3643,35 @@ pub(crate) async fn task_payload_without_retired_entries(
     let rows = match store.get_many(&namespaces, &ids).await {
         Ok(rows) => rows,
         Err(_) => {
-            // Fail safe: cannot verify visibility/retirement, so drop golden
-            // rule entries (a known restricted rule must never survive) and keep
-            // only entries that are not golden. One line takes the place of the
-            // first one dropped, so a subagent never takes the block's rules
-            // for the whole list.
-            if !parts.iter().any(|p| p.is_golden) {
+            // Fail safe: no entry can be checked for retirement, visibility or
+            // having become a Golden Rule since the claim, so every memory
+            // entry and bridge goes. One line takes the place of the first one
+            // dropped, so a subagent never takes what is left for the whole
+            // block; a section header left with no entry goes too.
+            if !parts.iter().any(|p| p.is_entry) {
                 return payload.clone();
             }
-            let mut lines: Vec<&str> = Vec::new();
+            let mut items: Vec<(TaskBlockSection, bool, Vec<&str>)> = Vec::new();
             let mut noted = false;
             for part in &parts {
-                if part.is_golden {
+                if part.is_entry {
                     if !noted {
-                        lines.push(TASK_BLOCK_GOLDEN_UNCHECKED_LINE);
+                        items.push((part.section, false, vec![TASK_BLOCK_UNCHECKED_LINE]));
                         noted = true;
                     }
                     continue;
                 }
-                lines.extend(part.lines.iter().copied());
+                items.push((part.section, part.is_header, part.lines.clone()));
+            }
+            let mut lines: Vec<&str> = Vec::new();
+            for (i, (section, is_header, item_lines)) in items.iter().enumerate() {
+                let body_follows = items
+                    .get(i + 1)
+                    .is_some_and(|(next, next_header, _)| next == section && !next_header);
+                if *is_header && *section != TaskBlockSection::Other && !body_follows {
+                    continue;
+                }
+                lines.extend(item_lines.iter().copied());
             }
             let mut current = payload.clone();
             task_obj_mut(&mut current).insert(
@@ -3698,8 +3711,9 @@ pub(crate) async fn task_payload_without_retired_entries(
     // daae1465), so the entry goes; the rule reaches the session whole through
     // its rules section. A pinned row counts in any namespace; a global rule,
     // guard rule or rule-prefixed fact counts only if the row is in `global`,
-    // so those ids are checked there alone. If that read fails they count as
-    // rules, so no cut copy can survive.
+    // so those ids are checked there alone. If that second read fails, those
+    // ids count as rules and their entries go (when the first read fails,
+    // every entry goes, above).
     let maybe_global: Vec<String> = rows
         .iter()
         .filter(|(_, row)| {
@@ -3765,10 +3779,9 @@ enum TaskBlockSection {
     Bridges,
 }
 
-/// Stands in a stored task block for Golden Rule entries a failed read left
-/// unverified and so dropped.
-const TASK_BLOCK_GOLDEN_UNCHECKED_LINE: &str =
-    "  - (Some Golden Rules could not be checked; call neurostrata_get_snapshot)";
+/// Stands in a stored task block for the memory entries and bridges a failed
+/// read left unverified and so dropped.
+const TASK_BLOCK_UNCHECKED_LINE: &str = "  - (The memories saved with this task could not be checked and were left out; for the Golden Rules call neurostrata_get_snapshot)";
 
 /// One piece of a rendered task block: a section header, one entry with any
 /// lines that continue it, or a line of other text.
@@ -17322,15 +17335,7 @@ mod tests {
             "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
             "  - [rule] `rule-gone`: a goal line that looks like an entry",
             TASK_BLOCK_ENTRIES_HEADER,
-            TASK_BLOCK_GOLDEN_UNCHECKED_LINE,
-            "  - [fact] `fact-elsewhere` (src/a.rs): Lives in another namespace.",
-            "  - [fact] `fact-gone` (memory): Expired fact.",
-            "continued expired fact",
-            "  - [fact] `fact-ending` (memory): Expires later, still live.",
-            TASK_BLOCK_BRIDGES_HEADER,
-            "  - fact-live -> src/a.rs -> rule-live",
-            "  - fact-live -> src/a.rs -> rule-gone",
-            "  - fact-gone -> src/b.rs -> rule-live",
+            TASK_BLOCK_UNCHECKED_LINE,
             "### Project Thesis & Domain Expertise",
             "  - [concept:a | b] `rule-gone` (Label): a concept line",
             "- Mandatory Graph-First Lookup Rule: ...",
@@ -17339,20 +17344,23 @@ mod tests {
         assert_eq!(
             unread.metadata["task"]["subagent_prompt_injection"],
             json!(expected_unread),
-            "a read error drops unverifiable Golden Rule entries, says so, and keeps the rest"
+            "a read error drops every unverifiable entry and bridge, says so once, and keeps the other text"
         );
     }
 
-    /// A memory entry the block cached at claim as a cut preview goes when its
-    /// row has counted as a Golden Rule since: a fact pinned after the claim,
-    /// or a global fact edited to start with `RULE:`. Its preview would be a
-    /// cut copy of a rule (rule daae1465). An unpinned rule or rule-prefixed
-    /// fact in the task's own namespace is not a Golden Rule and stays.
+    /// A memory entry or bridge the block cached at claim, by a cut preview,
+    /// goes when its row has counted as a Golden Rule since: a fact pinned
+    /// after the claim, a global rule, or a global fact edited to start with
+    /// `RULE:`. Its preview would be a cut copy of a rule (rule daae1465). An
+    /// unpinned rule-prefixed fact in the task's own namespace is not a Golden
+    /// Rule and stays. When the `global` check fails, the ids it would decide
+    /// count as rules; when the first read fails, every entry and bridge goes.
     #[tokio::test]
     async fn task_block_drops_a_cached_preview_of_a_row_that_became_a_rule() {
         use crate::guard::testkit::MockStore;
 
-        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
         let row = |memory_type: &str, content: &str, metadata: Value| MemoryPayload {
             content: content.to_string(),
             user_id: "kenton".to_string(),
@@ -17378,6 +17386,11 @@ mod tests {
                 row("fact", "RULE: never push without the gate.", json!({})),
             ),
             (
+                "global",
+                "rule-global",
+                row("rule", "Every change gets a test first.", json!({})),
+            ),
+            (
                 "probe",
                 "fact-plain",
                 row("fact", "The script lives in tools.", json!({})),
@@ -17395,8 +17408,12 @@ mod tests {
             TASK_BLOCK_ENTRIES_HEADER,
             "  - [fact] `fact-pinned-later` (memory): Deploys go through the script, ...",
             "  - [fact] `fact-now-global-rule` (memory): RULE: never push ...",
+            "  - [rule] `rule-global` (memory): Every change gets ...",
             "  - [fact] `fact-plain` (memory): The script lives in tools.",
             "  - [fact] `fact-rule-prefixed-here` (memory): RULE: local note.",
+            TASK_BLOCK_BRIDGES_HEADER,
+            "  - fact-plain -> src/a.rs -> fact-pinned-later",
+            "  - fact-plain -> src/a.rs -> fact-rule-prefixed-here",
             "- Mandatory Graph-First Lookup Rule: ...",
         ]
         .join("\n");
@@ -17415,9 +17432,42 @@ mod tests {
                 TASK_BLOCK_ENTRIES_HEADER,
                 "  - [fact] `fact-plain` (memory): The script lives in tools.",
                 "  - [fact] `fact-rule-prefixed-here` (memory): RULE: local note.",
+                TASK_BLOCK_BRIDGES_HEADER,
+                "  - fact-plain -> src/a.rs -> fact-rule-prefixed-here",
                 "- Mandatory Graph-First Lookup Rule: ...",
             ]
-            .join("\n"))
+            .join("\n")),
+            "a row that became a rule leaves the entries and the bridges"
+        );
+
+        // The `global` check fails: the ids it would decide count as rules.
+        mock.set_get_many_fails_for(Some(&["global"]));
+        let current = task_payload_without_retired_entries(&store, "probe", &task).await;
+        assert_eq!(
+            current.metadata["task"]["subagent_prompt_injection"],
+            json!([
+                "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+                TASK_BLOCK_ENTRIES_HEADER,
+                "  - [fact] `fact-plain` (memory): The script lives in tools.",
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n")),
+            "a failed global check never keeps a preview it could not clear"
+        );
+
+        // The first read fails: no entry or bridge can be checked, so all go.
+        mock.set_get_many_fails_for(Some(&["probe", "global"]));
+        let current = task_payload_without_retired_entries(&store, "probe", &task).await;
+        assert_eq!(
+            current.metadata["task"]["subagent_prompt_injection"],
+            json!([
+                "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+                TASK_BLOCK_ENTRIES_HEADER,
+                TASK_BLOCK_UNCHECKED_LINE,
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n")),
+            "a failed first read keeps no cached preview"
         );
     }
 
