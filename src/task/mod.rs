@@ -738,8 +738,7 @@ fn waiting_memories(memories: &[SearchResult], task_id: &str, now: i64) -> Vec<V
             _ => false,
         })
         .filter(|m| {
-            !crate::store::ladybug::is_superseded(&m.payload.metadata)
-                && !crate::store::ladybug::is_retired_at(&m.payload.metadata, now)
+            !crate::store::ladybug::is_retired_at(&m.payload.metadata, now)
                 && !crate::lexical::archived_flag(&m.payload.metadata)
                 // An unresolved mesh variant is disputed, not a decision.
                 && !crate::synaptic_mesh::conflict::is_conflicting(&m.payload)
@@ -2444,9 +2443,9 @@ fn is_active_golden_payload(payload: &MemoryPayload) -> bool {
         || payload.memory_type == "community_summary"
         || crate::registry::is_registry_row(&payload.metadata)
         || crate::handlers::archive_memory::is_archived(payload)
-        || crate::store::ladybug::is_superseded(&payload.metadata)
-        // Retired only once `valid_to` has passed: a rule pinned until a later
-        // date is still a rule today.
+        // The store's retirement reading: retired once `valid_to` has passed
+        // (a rule pinned until a later date is still a rule today), or when
+        // `superseded_by` names a replacement (null or blank does not).
         || crate::store::ladybug::is_retired_at(&payload.metadata, chrono::Utc::now().timestamp())
     {
         return false;
@@ -2478,6 +2477,7 @@ pub async fn collect_golden_rules(
 
 /// Public-only Golden Rules: unrestricted or wildcard ACL only. Restricted
 /// rules are excluded regardless of caller identity.
+#[cfg(test)]
 pub async fn collect_golden_rules_public(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -2825,8 +2825,8 @@ const TASK_BLOCK_BRIDGES_HEADER: &str = "### Cross-Domain Bridges";
 /// The retirement checks search applies to a memory row: not superseded,
 /// not past its `valid_to`, not archived.
 fn is_live_memory(row: &MemoryPayload, now: i64) -> bool {
-    !crate::store::ladybug::is_superseded(&row.metadata)
-        && !crate::store::ladybug::is_retired_at(&row.metadata, now)
+    // `is_retired_at` also reads `superseded_by` the way the store does.
+    !crate::store::ladybug::is_retired_at(&row.metadata, now)
         && !crate::lexical::archived_flag(&row.metadata)
 }
 
