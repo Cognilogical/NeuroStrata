@@ -27801,6 +27801,41 @@ mod tests {
         );
     }
 
+    /// Null/empty stored metadata is the input that reaches the legacy-shaped
+    /// refusal: `parse_metadata_or_warn` keeps JSON `null` as `Value::Null`, so
+    /// `!metadata.is_object()` is true here. A non-null non-object maps to the
+    /// damaged sentinel and is denied earlier instead.
+    #[tokio::test]
+    async fn null_metadata_on_supersede_is_rejected_as_legacy_shaped() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+
+        let mut legacy = payload("old rule");
+        legacy.metadata = serde_json::Value::Null;
+        let v = StubEmbedder.embed("old rule").await.unwrap();
+        store.upsert("probe", &old_id, v, legacy).await.unwrap();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "new rule" }),
+            emb,
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(
+            reply.contains("legacy-shaped metadata (not a JSON object)"),
+            "got {}",
+            reply
+        );
+
+        // Original still active — no silent no-op with no lineage stamps.
+        let (_, still) = store.get("probe", &old_id).await.unwrap().unwrap();
+        assert!(
+            still.metadata.get("valid_to").is_none(),
+            "must not be retired"
+        );
+    }
+
     // ── Task 3b: future valid_to transfers to replacement ──────────────
 
     #[tokio::test]
