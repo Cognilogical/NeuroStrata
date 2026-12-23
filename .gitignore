@@ -63,3 +63,6 @@ kge/
 *.symtab.out
 *.pretty_name_map.json
 *.type_map.json
+
+__pycache__/
+*.pyc

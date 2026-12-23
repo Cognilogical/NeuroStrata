@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "issue": 858,
+  "milestone": "M0: Spec, baseline, and red-first guardrails",
+  "baseline_commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+  "spec": "docs/superpowers/specs/2026-12-20-ladybug-module-split-design.md",
+  "baseline_artifact": "docs/superpowers/plans/2026-12-20-ladybug-module-split-baseline.json",
+  "m0_guard_delta": "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json",
+  "baseline_policy": {
+    "clean_base_baseline": "Retained frozen at 45b91cbd16069b11cb723de87dffb5e02c0c6165 as historical provenance and clean-tree reference; never regenerated from a candidate branch.",
+    "m0_guard_delta": "Exact-hash approved M0 guard additions and changes only; verify without it rejects drift and no entry can authorize a drop.",
+    "first_production_slice": "Capture a fresh item manifest from the merged M0 head before the first production-code move; the clean-base baseline remains provenance only."
+  },
+  "status": "frozen_for_m0_review",
+  "per_shard_timing": {
+    "status": "unavailable_local_environment",
+    "detail": "cargo test --list emits no per-test timing and cargo-nextest is not installed locally; timings are recorded only when available in the execution workflow."
+  },
+  "layout": {
+    "root_max_lines": 500,
+    "module_max_lines": 2000,
+    "exceptions": {
+      "src/store/ladybug/vector_store.rs": 4985
+    },
+    "forbidden": ["include!", "src/store/ladybug/mod.rs"]
+  },
+  "code_acceptance": {
+    "item_manifest_coverage_percent_min": 100,
+    "unapproved_item_hash_deltas_max": 0,
+    "unapproved_visibility_deltas_max": 0,
+    "unapproved_test_path_changes_max": 0,
+    "ignored_test_count_max": 0,
+    "source_guard_mutation_catch_percent_min": 100,
+    "guard_negative_controls_pass_percent_min": 100,
+    "affected_eval_suite_failures_max": 0,
+    "format_diff_lines_max": 0
+  },
+  "refactor_outcome": {
+    "root_file_lines": {
+      "baseline": 77595,
+      "target_max": 500
+    },
+    "largest_file_lines": {
+      "baseline": 77595,
+      "target_max": 2000,
+      "exception": "src/store/ladybug/vector_store.rs"
+    },
+    "item_manifest_coverage_percent": {
+      "target_min": 100
+    },
+    "source_guard_mutation_catch_percent": {
+      "target_min": 100
+    },
+    "reviewability_changed_lines_per_slice": {
+      "baseline": "one 77,595-line file",
+      "target_max": 1500,
+      "measurement": "handwritten metadata and edits after verified mechanical moves; raw diff also reported"
+    },
+    "historical_merge_conflict_replay": {
+      "status": "declared_not_measured_until_after_slices",
+      "window_days": 30
+    },
+    "context_burden": {
+      "status": "unmeasured_no_claim"
+    },
+    "compile_time": {
+      "claim": "no_improvement_claimed",
+      "mode": "report_only"
+    }
+  },
+  "anti_gaming": [
+    "Freeze baseline artifacts and source/item hashes from the clean base commit; never regenerate them from a candidate branch.",
+    "Do not edit thresholds, expected test names, or frozen hashes after measurement or after seeing results.",
+    "Include at least one failing negative control for every structural guard and source guard.",
+    "Scan the module root plus all child module files under the declared allowlist; reject unscanned or unlisted files.",
+    "Reject comment-only, empty, or zero-match results as passing evidence.",
+    "Never use include! or a second src/store/ladybug/mod.rs to split or duplicate the module.",
+    "Treat remediation-eval receipts from a dirty tree as invalid evidence.",
+    "Report the code-acceptance verdict separately from the refactor-outcome metrics.",
+    "Do not replace metrics post hoc or make claims for unmeasured dimensions such as context burden or compile-time improvement."
+  ],
+  "commands": {
+    "baseline_inventory": "mkdir -p \"$TMPDIR/ladybug-module-split-base-45b91cbd\" && git archive 45b91cbd16069b11cb723de87dffb5e02c0c6165 | tar -x -C \"$TMPDIR/ladybug-module-split-base-45b91cbd\" && python3 scripts/verify-store-split.py inventory --root \"$TMPDIR/ladybug-module-split-base-45b91cbd\" --out \"$TMPDIR/ladybug-module-split-baseline-inventory.json\"",
+    "current_inventory": "python3 scripts/verify-store-split.py inventory --root . --out \"$TMPDIR/ladybug-module-split-current-inventory.json\"",
+    "verify": "python3 scripts/verify-store-split.py verify --base \"$TMPDIR/ladybug-module-split-baseline-inventory.json\" --root .",
+    "verify_m0_guard_delta": "python3 scripts/verify-store-split.py verify --base \"$TMPDIR/ladybug-module-split-baseline-inventory.json\" --approved-delta docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json --root .",
+    "layout": "python3 scripts/verify-store-split.py layout --root . --enforce",
+    "format": ["cargo fmt --all", "git diff --exit-code"],
+    "nextest_shard_template": "cargo nextest run --locked --bin neurostrata-mcp --partition hash:<index>/<total>",
+    "remediation_eval_template": "bash scripts/remediation-eval.sh --suite <suite> --receipt <receipt-path>",
+    "affected_eval_suites": [
+      "backup-no-open",
+      "checkpoint-latch",
+      "generation-retention",
+      "hygiene-repair",
+      "ingest-correctness",
+      "ingest-hardening",
+      "lexical-generation",
+      "lexical-visibility",
+      "metadata-owner",
+      "namespace-id-validation",
+      "paths-main-hygiene",
+      "recall-census-boundary",
+      "recovery-provenance",
+      "store-open-migration",
+      "store-size-cap",
+      "store-write-turn",
+      "wal-zero-record"
+    ],
+    "capability_ledger": [
+      "node scripts/check-capability-ledger.mjs validate --root .",
+      "node --test scripts/test-capability-ledger.mjs"
+    ],
+    "guardrail_tests": [
+      "python3 scripts/test_verify_store_split.py",
+      "bash scripts/test-verify-store-split.sh"
+    ]
+  }
+}
