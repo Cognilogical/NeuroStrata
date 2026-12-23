@@ -27,6 +27,7 @@ M0_GUARD_DELTA_ARTIFACT = (
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
 M0_HEAD_COMMIT = "5922473425f300f459eb86adda3898b9f5a525c9"
+M1_HEAD_COMMIT = "6abfec6c7f9f039ea2fb28c8de8c372a994034d8"
 EXPECTED_M0_GUARD_DELTA_ADDITIONS = 146
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
@@ -903,6 +904,520 @@ fn second<'a>(x: &'a str) -> &'a str { x }
         result = verify(base, self.root, "--move-map", str(move_map))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing", (result.stdout + result.stderr).lower())
+
+    # M2-V: a production move from the root into a direct child file. The child
+    # declaration, the re-export and the child's own imports are explicit
+    # approved additions; the moved leaf items are declared in the move map. One
+    # `tokio::task_local!` group stays behind, so when the other group leaves the
+    # surviving sibling's key collapses from `...!::CALLER` to `...!` because the
+    # group size drives the discriminator suffix.
+
+    M2V_ROOT_BASE = (
+        "use std::sync::Arc;\n"
+        "\n"
+        "use crate::support::Budget;\n"
+        "\n"
+        "#[derive(Debug, Clone)]\n"
+        "pub struct SplitConfig {\n"
+        "    pub label: &'static str,\n"
+        "}\n"
+        "\n"
+        "pub const SPLIT_LIMIT: usize = 8;\n"
+        "\n"
+        "tokio::task_local! {\n"
+        "    static READY: bool;\n"
+        "    static PARKED: bool;\n"
+        "}\n"
+        "\n"
+        "tokio::task_local! {\n"
+        "    static CALLER: u64;\n"
+        "}\n"
+        "\n"
+        "fn keep() -> &'static str { \"keep\" }\n"
+    )
+    M2V_ROOT_CURRENT = (
+        "use std::sync::Arc;\n"
+        "\n"
+        "use crate::support::Budget;\n"
+        "\n"
+        "mod split_config;\n"
+        "\n"
+        "pub use split_config::{SPLIT_LIMIT, SplitConfig};\n"
+        "\n"
+        "tokio::task_local! {\n"
+        "    static CALLER: u64;\n"
+        "}\n"
+        "\n"
+        "fn keep() -> &'static str { \"keep\" }\n"
+    )
+    M2V_CHILD = (
+        "use std::fmt;\n"
+        "\n"
+        "use std::sync::Arc;\n"
+        "\n"
+        "#[derive(Debug, Clone)]\n"
+        "pub struct SplitConfig {\n"
+        "    pub label: &'static str,\n"
+        "}\n"
+        "\n"
+        "pub const SPLIT_LIMIT: usize = 8;\n"
+        "\n"
+        "tokio::task_local! {\n"
+        "    static READY: bool;\n"
+        "    static PARKED: bool;\n"
+        "}\n"
+    )
+    M2V_MOVE_MAP = {
+        "struct:store::ladybug::SplitConfig": (
+            "struct:store::ladybug::split_config::SplitConfig"
+        ),
+        "const:store::ladybug::SPLIT_LIMIT": (
+            "const:store::ladybug::split_config::SPLIT_LIMIT"
+        ),
+        "macro_call:store::ladybug::tokio::task_local!::READY,PARKED": (
+            "macro_call:store::ladybug::split_config::tokio::task_local!"
+        ),
+    }
+    M2V_ADDITIONS = (
+        "mod:store::ladybug::split_config",
+        "use:store::ladybug::import#3",
+        "use:store::ladybug::split_config::import#1",
+        "use:store::ladybug::split_config::import#2",
+    )
+
+    def m2v_write_base(self) -> Path:
+        write(self.root, "src/store/ladybug.rs", self.M2V_ROOT_BASE)
+        base = self.root / "m2v-base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        return base
+
+    def m2v_write_current(
+        self, root_source: str | None = None, child_source: str | None = None
+    ) -> Path:
+        write(self.root, "src/store/ladybug.rs", root_source or self.M2V_ROOT_CURRENT)
+        write(
+            self.root,
+            "src/store/ladybug/split_config.rs",
+            self.M2V_CHILD if child_source is None else child_source,
+        )
+        current = self.root / "m2v-current.json"
+        self.assertEqual(inventory(self.root, current).returncode, 0)
+        return current
+
+    def m2v_move_map(self, renames: dict[str, str] | None = None) -> Path:
+        move_map = self.root / "m2v-map.json"
+        move_map.write_text(
+            json.dumps({"renames": self.M2V_MOVE_MAP if renames is None else renames}),
+            encoding="utf-8",
+        )
+        return move_map
+
+    def m2v_delta(self, current: Path, extra_additions: tuple[str, ...] = ()) -> Path:
+        hashes = item_hashes(current)
+        keys = list(self.M2V_ADDITIONS) + list(extra_additions)
+        delta = self.root / "m2v-delta.json"
+        write_delta(
+            delta,
+            {
+                "schema_version": 1,
+                "additions": [{"key": key, "hash": hashes[key]} for key in keys],
+                "changes": [],
+            },
+        )
+        return delta
+
+    def test_m2v_root_to_child_move_of_leaf_items_passes(self) -> None:
+        """A pure move of a const, a derive struct and a task_local! is legal."""
+        base = self.m2v_write_base()
+        current = self.m2v_write_current()
+        # The sibling shift: whose group survives decides the surviving key.
+        self.assertIn("macro_call:store::ladybug::tokio::task_local!", keys(current))
+        self.assertNotIn(
+            "macro_call:store::ladybug::tokio::task_local!::CALLER", keys(current)
+        )
+        delta = self.m2v_delta(current)
+        result = verify(
+            base,
+            self.root,
+            "--move-map",
+            str(self.m2v_move_map()),
+            "--approved-delta",
+            str(delta),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # The child declaration, the re-export and the child imports stay
+        # explicit approved additions: dropping one from the delta is an
+        # unexpected item, never silent acceptance.
+        hashes = item_hashes(current)
+        partial = self.root / "m2v-delta-partial.json"
+        write_delta(
+            partial,
+            {
+                "schema_version": 1,
+                "additions": [
+                    {"key": key, "hash": hashes[key]}
+                    for key in self.M2V_ADDITIONS[1:]
+                ],
+                "changes": [],
+            },
+        )
+        result = verify(
+            base,
+            self.root,
+            "--move-map",
+            str(self.m2v_move_map()),
+            "--approved-delta",
+            str(partial),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("unexpected", (result.stdout + result.stderr).lower())
+        self.assertIn("mod:store::ladybug::split_config", result.stdout + result.stderr)
+
+    def test_m2v_root_to_child_move_conservation_still_fails(self) -> None:
+        base = self.m2v_write_base()
+        cases = [
+            (
+                "dropped-item",
+                None,
+                self.M2V_CHILD.replace("pub const SPLIT_LIMIT: usize = 8;\n\n", ""),
+                "missing",
+            ),
+            (
+                "unmapped-rename",
+                self.M2V_ROOT_CURRENT.replace("fn keep()", "fn kept()"),
+                None,
+                "unexpected",
+            ),
+            (
+                "changed-body",
+                None,
+                self.M2V_CHILD.replace("SPLIT_LIMIT: usize = 8;", "SPLIT_LIMIT: usize = 9;"),
+                "changed",
+            ),
+            (
+                "duplicated-item",
+                self.M2V_ROOT_CURRENT.replace(
+                    "mod split_config;\n",
+                    "mod split_config;\n\npub const SPLIT_LIMIT: usize = 8;\n",
+                ),
+                None,
+                "unexpected",
+            ),
+            (
+                "unapproved-hash-change",
+                None,
+                self.M2V_CHILD.replace(
+                    "pub struct SplitConfig {\n    pub label: &'static str,\n}",
+                    "pub struct SplitConfig { pub label: &'static str }",
+                ),
+                "changed",
+            ),
+        ]
+        for label, root_source, child_source, expected in cases:
+            with self.subTest(case=label):
+                current = self.m2v_write_current(root_source, child_source)
+                result = verify(
+                    base,
+                    self.root,
+                    "--move-map",
+                    str(self.m2v_move_map()),
+                    "--approved-delta",
+                    str(self.m2v_delta(current)),
+                )
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}: {result.stdout}{result.stderr}"
+                )
+                self.assertIn(expected, result.stdout + result.stderr, label)
+
+    def test_m2v_child_use_shadowing_a_root_binding_fails(self) -> None:
+        """#923: an approved child import must not shadow the root binding."""
+        base = self.m2v_write_base()
+        child_source = self.M2V_CHILD.replace(
+            "use std::fmt;\n",
+            "use std::fmt;\n\nuse crate::other::Budget;\n",
+        )
+        self.assertNotEqual(child_source, self.M2V_CHILD)
+        current = self.m2v_write_current(None, child_source)
+        delta = self.m2v_delta(
+            current, ("use:store::ladybug::split_config::import#3",)
+        )
+        result = verify(
+            base,
+            self.root,
+            "--move-map",
+            str(self.m2v_move_map()),
+            "--approved-delta",
+            str(delta),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("shadow", (result.stdout + result.stderr).lower())
+
+    def test_m2v_child_inner_macro_use_still_blocks_the_move(self) -> None:
+        base = self.m2v_write_base()
+        child_source = "#![macro_use]\n" + self.M2V_CHILD
+        current = self.m2v_write_current(None, child_source)
+        inner = sorted(key for key in keys(current) if key.startswith("inner_attr:"))
+        self.assertEqual(len(inner), 1)
+        result = verify(
+            base,
+            self.root,
+            "--move-map",
+            str(self.m2v_move_map()),
+            "--approved-delta",
+            str(self.m2v_delta(current, tuple(inner))),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("inherited macro scope", result.stdout + result.stderr)
+
+    def test_moved_changes_authorizes_a_declared_rename_and_hash_change(self) -> None:
+        # A moved item that also reflows (rustfmt) changes hash, so the move map
+        # alone cannot authorize it: `moved_changes` declares rename plus hashes.
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "pub struct MovedRow {\n    pub id: u64,\n}\n\nfn keep() {}\n",
+        )
+        base = self.root / "moved-base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "mod rows;\n\nfn keep() {}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/rows.rs",
+            "pub struct MovedRow { pub id: u64 }\n",
+        )
+        current = self.root / "moved-current.json"
+        self.assertEqual(inventory(self.root, current).returncode, 0)
+        hashes = item_hashes(current)
+        base_hashes = item_hashes(base)
+        declared = [
+            {
+                "from": "struct:store::ladybug::MovedRow",
+                "to": "struct:store::ladybug::rows::MovedRow",
+                "from_hash": base_hashes["struct:store::ladybug::MovedRow"],
+                "to_hash": hashes["struct:store::ladybug::rows::MovedRow"],
+            }
+        ]
+        self.assertNotEqual(
+            declared[0]["from_hash"], declared[0]["to_hash"]
+        )
+        delta = self.root / "moved-delta.json"
+        write_delta(
+            delta,
+            {
+                "schema_version": 1,
+                "additions": [{"key": "mod:store::ladybug::rows", "hash": hashes["mod:store::ladybug::rows"]}],
+                "changes": [],
+                "moved_changes": declared,
+            },
+        )
+        result = verify(base, self.root, "--approved-delta", str(delta))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # Without the moved_changes entry the reflowed move is an unauthorized
+        # hash change even when the move map declares the rename.
+        move_map = self.root / "moved-map.json"
+        move_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "struct:store::ladybug::MovedRow": "struct:store::ladybug::rows::MovedRow"
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        write_delta(
+            delta,
+            {
+                "schema_version": 1,
+                "additions": [{"key": "mod:store::ladybug::rows", "hash": hashes["mod:store::ladybug::rows"]}],
+                "changes": [],
+            },
+        )
+        result = verify(base, self.root, "--approved-delta", str(delta), "--move-map", str(move_map))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed", (result.stdout + result.stderr).lower())
+
+        # `moved_changes` feeds the macro-sensitive order check: reordering a
+        # moved macro producer past a moved item is still caught.
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "tokio::task_local! {\n    static GATE: u64;\n}\n\nfn widen() -> usize { 4 }\n",
+        )
+        order_base = self.root / "order-base.json"
+        self.assertEqual(inventory(self.root, order_base).returncode, 0)
+        write(self.root, "src/store/ladybug.rs", "mod worker;\n")
+        write(
+            self.root,
+            "src/store/ladybug/worker.rs",
+            "fn widen() -> usize { 4 }\n\n"
+            "tokio::task_local! {\n"
+            "    /// Reflowed on the way out.\n"
+            "    static GATE: u64;\n"
+            "}\n",
+        )
+        order_current = self.root / "order-current.json"
+        self.assertEqual(inventory(self.root, order_current).returncode, 0)
+        order_hashes = item_hashes(order_current)
+        order_base_hashes = item_hashes(order_base)
+        order_delta = self.root / "order-delta.json"
+        write_delta(
+            order_delta,
+            {
+                "schema_version": 1,
+                "additions": [
+                    {
+                        "key": "mod:store::ladybug::worker",
+                        "hash": order_hashes["mod:store::ladybug::worker"],
+                    }
+                ],
+                "changes": [],
+                "moved_changes": [
+                    {
+                        "from": "macro_call:store::ladybug::tokio::task_local!",
+                        "to": "macro_call:store::ladybug::worker::tokio::task_local!",
+                        "from_hash": order_base_hashes[
+                            "macro_call:store::ladybug::tokio::task_local!"
+                        ],
+                        "to_hash": order_hashes[
+                            "macro_call:store::ladybug::worker::tokio::task_local!"
+                        ],
+                    },
+                ],
+            },
+        )
+        order_map = self.root / "order-map.json"
+        order_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "fn:store::ladybug::widen": "fn:store::ladybug::worker::widen"
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = verify(
+            order_base,
+            self.root,
+            "--approved-delta",
+            str(order_delta),
+            "--move-map",
+            str(order_map),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "macro-sensitive declaration order", result.stdout + result.stderr
+        )
+
+    def test_moved_changes_rejects_collisions_and_malformed_pins(self) -> None:
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "use crate::support::Budget;\n"
+            "\n"
+            "pub struct Row {\n"
+            "    pub id: u64,\n"
+            "}\n",
+        )
+        base = self.root / "moved-bad-base.json"
+        self.assertEqual(inventory(self.root, base).returncode, 0)
+        write(self.root, "src/store/ladybug.rs", "mod rows;\n")
+        write(
+            self.root,
+            "src/store/ladybug/rows.rs",
+            "use crate::support::Budget;\n"
+            "\n"
+            "pub struct Row { pub id: u64 }\n",
+        )
+        current = self.root / "moved-bad-current.json"
+        self.assertEqual(inventory(self.root, current).returncode, 0)
+        hashes = item_hashes(current)
+        base_hashes = item_hashes(base)
+        good_entry = {
+            "from": "struct:store::ladybug::Row",
+            "to": "struct:store::ladybug::rows::Row",
+            "from_hash": base_hashes["struct:store::ladybug::Row"],
+            "to_hash": hashes["struct:store::ladybug::rows::Row"],
+        }
+        self.assertNotEqual(good_entry["from_hash"], good_entry["to_hash"])
+
+        def run(doc: dict, base_path: Path | None = None, *extra: str):
+            delta = self.root / "moved-bad.json"
+            write_delta(
+                delta, {"schema_version": 1, "additions": [], "changes": [], **doc}
+            )
+            return verify(
+                base_path or base, self.root, "--approved-delta", str(delta), *extra
+            )
+
+        # A moved_changes rename may not collide with an explicit --move-map entry.
+        colliding_map = self.root / "moved-bad-map.json"
+        colliding_map.write_text(
+            json.dumps(
+                {
+                    "renames": {
+                        "struct:store::ladybug::Row": "struct:store::ladybug::rows::Row"
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = run(
+            {"moved_changes": [good_entry]}, None, "--move-map", str(colliding_map)
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("move-map", (result.stdout + result.stderr).lower())
+
+        # Ordered kinds keep requiring a move map.
+        ordered = {
+            "from": "use:store::ladybug::import#1",
+            "to": "use:store::ladybug::rows::import#1",
+            "from_hash": base_hashes["use:store::ladybug::import#1"],
+            "to_hash": hashes["use:store::ladybug::rows::import#1"],
+        }
+        result = run({"moved_changes": [ordered]})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ordered", (result.stdout + result.stderr).lower())
+
+        # A declared hash that does not match the current tree is rejected.
+        wrong = dict(good_entry)
+        wrong["to_hash"] = "0" * 64
+        result = run({"moved_changes": [wrong]})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("hash", (result.stdout + result.stderr).lower())
+
+        # An entry whose target is absent is unused, not silently ignored.
+        absent = dict(good_entry)
+        absent["to"] = "struct:store::ladybug::rows::Missing"
+        result = run({"moved_changes": [absent]})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unmatched", (result.stdout + result.stderr).lower())
+
+        # A rename without a hash change belongs in the move map.
+        stale = dict(good_entry)
+        stale["to_hash"] = stale["from_hash"]
+        result = run({"moved_changes": [stale]})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stale", (result.stdout + result.stderr).lower())
+
+        # The legacy-manifest guard stays: no explicit macro_boundary, no move.
+        legacy_doc = json.loads(base.read_text(encoding="utf-8"))
+        for entry in legacy_doc["items"]:
+            entry.pop("macro_boundary", None)
+        legacy_base = self.root / "moved-legacy-base.json"
+        legacy_base.write_text(json.dumps(legacy_doc), encoding="utf-8")
+        result = run({"moved_changes": [good_entry]}, legacy_base)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "requires explicit macro_boundary", result.stdout + result.stderr
+        )
 
     def test_inventory_disambiguates_repeated_macro_calls_and_relocates(self) -> None:
         write(
@@ -6092,6 +6607,11 @@ pub(crate) type Alias<T> = Vec<T>;
             EXPECTED_M1_GUARD_DELTA_SHA256,
             "the M1 delta changed; review it, then update the pin",
         )
+        # M1 moved items with the move map and reflowed hashes only. A
+        # `moved_changes` section would grant rename authority the frozen M1
+        # gate never carried, so its absence is part of the pin.
+        delta = load_strict_json(M1_GUARD_DELTA_PATH)
+        self.assertNotIn("moved_changes", delta)
 
     def test_verify_clean_base_with_m0_guard_delta_passes_at_m0_head_tree(self) -> None:
         skip_if_shallow_clone_missing_commit(
@@ -8590,7 +9110,32 @@ class BaselineArtifactTests(unittest.TestCase):
             "docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json",
             scripts_job,
         )
-        self.assertIn("5922473425f300f459eb86adda3898b9f5a525c9", scripts_job)
+        self.assertIn(M0_HEAD_COMMIT, scripts_job)
+
+        # The M1 gate stays pinned to the merged M0 head.
+        m1_gate = re.search(
+            r"(?ms)- name: Store split M1 approved-delta gate.*?(?=\n      - name:|\Z)",
+            scripts_job,
+        )
+        self.assertIsNotNone(m1_gate)
+        self.assertIn(M0_HEAD_COMMIT, m1_gate.group(0))
+        self.assertIn(
+            "docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json",
+            m1_gate.group(0),
+        )
+
+        # The live gate admits the M1 head with an empty move map and an empty
+        # delta, so a Rust change no slice declared fails CI.
+        live_gate = re.search(
+            r"(?ms)- name: Store split live gate.*?(?=\n      - name:|\Z)",
+            scripts_job,
+        )
+        self.assertIsNotNone(live_gate)
+        live_step = live_gate.group(0)
+        self.assertIn(M1_HEAD_COMMIT, live_step)
+        self.assertIn("python3 scripts/verify-store-split.py verify", live_step)
+        self.assertNotIn("--move-map", live_step)
+        self.assertNotIn("--approved-delta", live_step)
 
     def test_source_guard_validation_rejects_comment_only_reference(self) -> None:
         comment_only = (

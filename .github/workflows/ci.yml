@@ -781,6 +781,25 @@ jobs:
             --approved-delta docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json \
             --root .
 
+      # Live gate: the merged M1 head is the admission base for M2. A slice that
+      # changes no Rust passes with an empty move map and an empty delta, so this
+      # step catches Rust drift that no slice declared. Once a slice moves items,
+      # it adds its own gate step and this one is retargeted, never relaxed.
+      - name: Store split live gate against the M1 head
+        shell: bash
+        run: |
+          set -euo pipefail
+          m1_head=6abfec6c7f9f039ea2fb28c8de8c372a994034d8
+          base_dir="$RUNNER_TEMP/ladybug-module-split-m1-head-$m1_head"
+          mkdir -p "$base_dir"
+          git archive "$m1_head" | tar -x -C "$base_dir"
+          python3 scripts/verify-store-split.py inventory \
+            --root "$base_dir" \
+            --out "$RUNNER_TEMP/ladybug-m2-base-inventory.json"
+          python3 scripts/verify-store-split.py verify \
+            --base "$RUNNER_TEMP/ladybug-m2-base-inventory.json" \
+            --root .
+
       - name: Store split layout report
         shell: bash
         run: python3 scripts/verify-store-split.py layout --root .

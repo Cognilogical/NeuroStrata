@@ -1745,6 +1745,7 @@ def load_approved_delta(path_arg: str) -> dict:
         "additions",
         "changes",
         "upstream",
+        "moved_changes",
     }
     unknown = sorted(set(doc) - allowed)
     if unknown:
@@ -1838,7 +1839,84 @@ def load_approved_delta(path_arg: str) -> dict:
             "malformed approved-delta: upstream renames overlap other sections: "
             f"{clash}"
         )
-    return {"additions": additions, "changes": changes, "upstream": upstream}
+    moved_changes = _parse_moved_changes(doc.get("moved_changes"))
+    reserved = rename_keys | set(additions) | set(changes)
+    clash = sorted(
+        (set(moved_changes) | {moved[0] for moved in moved_changes.values()})
+        & reserved
+    )
+    if clash:
+        raise VerifierError(
+            "malformed approved-delta: moved_changes overlap other sections: "
+            f"{clash}"
+        )
+    return {
+        "additions": additions,
+        "changes": changes,
+        "upstream": upstream,
+        "moved_changes": moved_changes,
+    }
+
+
+_MOVED_CHANGE_FIELDS = {"from", "to", "from_hash", "to_hash"}
+
+
+def _parse_moved_changes(raw: object) -> dict[str, tuple[str, str, str]]:
+    """Parse the optional top-level `moved_changes` section.
+
+    A moved-and-edited item needs both a rename and an approved hash change.
+    Before this section existed that pair required an `upstream` commit pin,
+    which a slice that only reflows its own move cannot point at. The section
+    carries the same exact-hash authority without an upstream commit, and still
+    needs the explicit `macro_boundary` flag a legacy base manifest lacks.
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, list):
+        raise VerifierError(
+            "malformed approved-delta: moved_changes must be a list"
+        )
+    moved: dict[str, tuple[str, str, str]] = {}
+    targets: set[str] = set()
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, dict) or set(entry) != _MOVED_CHANGE_FIELDS:
+            raise VerifierError(
+                f"malformed approved-delta moved change {idx}: "
+                "expected from, to, from_hash, to_hash"
+            )
+        source = entry["from"]
+        target = entry["to"]
+        from_hash = entry["from_hash"]
+        to_hash = entry["to_hash"]
+        if not isinstance(source, str) or not source:
+            raise VerifierError(
+                f"malformed approved-delta moved change {idx}: invalid from key"
+            )
+        if not isinstance(target, str) or not target:
+            raise VerifierError(
+                f"malformed approved-delta moved change {idx}: invalid to key"
+            )
+        if source == target:
+            raise VerifierError(
+                f"malformed approved-delta moved change {idx}: "
+                f"from and to are identical for {source}"
+            )
+        if not _is_sha256_hex(from_hash) or not _is_sha256_hex(to_hash):
+            raise VerifierError(
+                "malformed approved-delta moved change "
+                f"{idx}: invalid hash for {source}"
+            )
+        if source in moved:
+            raise VerifierError(
+                f"duplicate approved-delta moved change key: {source}"
+            )
+        if target in targets:
+            raise VerifierError(
+                f"duplicate approved-delta moved change target: {target}"
+            )
+        targets.add(target)
+        moved[source] = (target, from_hash, to_hash)
+    return moved
 
 
 _UPSTREAM_FIELDS = {"commit", "additions", "changes", "renames", "drops"}
@@ -2018,6 +2096,7 @@ def _item_enclosing_module(item: dict) -> str:
 
 
 _MACRO_BEARING_KINDS_BASE = frozenset({"macro_call", "macro_rules", "mod"})
+_DATA_TYPE_KINDS = frozenset({"struct", "enum", "union"})
 
 
 def _mod_module_path(item: dict) -> str:
@@ -2026,13 +2105,29 @@ def _mod_module_path(item: dict) -> str:
     return f"{parent}::{leaf}" if parent else leaf
 
 
-def _scope_ignorable_current(item: dict, macro_bearing: set[str]) -> bool:
+def _inner_macro_boundary_modules(items: list[dict]) -> set[str]:
+    """Modules whose own inner attribute is a macro boundary.
+
+    A child file that opens with `#![macro_use]` puts its macros into the
+    parent's scope at the `mod` declaration, so the declaration counts as a
+    boundary. Containing `macro_rules!` or a macro call does not: those stay
+    inside the child.
+    """
+    modules: set[str] = set()
+    for item in items:
+        if item["kind"] == "inner_attr" and item.get("macro_boundary", False):
+            modules.add(_item_enclosing_module(item))
+    return modules
+
+
+def _scope_ignorable_current(item: dict, inner_boundaries: set[str]) -> bool:
     """True when an approved item cannot change textual macro scope.
 
-    A module is neutral only when neither its own attributes nor its child
-    items make it a macro boundary, so `#[macro_use]`, its raw-identifier
-    spelling, any other attribute macro, and a `#![macro_use]` inner
-    attribute inside the child file all keep it out of the ignore set.
+    A module is neutral unless its own attributes make it a boundary, so
+    `#[macro_use]`, its raw-identifier spelling, any other attribute macro, and
+    a `#![macro_use]` inner attribute inside the child file all keep it out of
+    the ignore set. A plain `mod child;` stays ignorable even when the child
+    holds macro producers: textual scope never descends into a child module.
     """
     kind = item["kind"]
     if kind in ("macro_call", "macro_rules"):
@@ -2040,7 +2135,7 @@ def _scope_ignorable_current(item: dict, macro_bearing: set[str]) -> bool:
     if kind == "mod":
         if item.get("macro_boundary", False):
             return False
-        return _mod_module_path(item) not in macro_bearing
+        return _mod_module_path(item) not in inner_boundaries
     return True
 
 
@@ -2497,7 +2592,7 @@ def _macro_bearing_modules(
 def _inherited_macro_scope(
     item: dict,
     by_module: dict[str, list[dict]],
-    macro_bearing: set[str],
+    inner_boundaries: set[str],
     extra_macro_keys: set[str] | None = None,
 ) -> list[str] | None:
     extra = extra_macro_keys or set()
@@ -2522,7 +2617,7 @@ def _inherited_macro_scope(
         if entry["kind"] == "mod":
             leaf = _leaf_name(entry["key"])
             child_mod = f"{parent_mod}::{leaf}" if parent_mod else leaf
-            return child_mod in macro_bearing
+            return child_mod in inner_boundaries
         return False
 
     scope: list[str] = []
@@ -2989,16 +3084,72 @@ def _verify_inherited_macro_scope(
         for b, c in matched_pairs
         if "macro_boundary" not in b and _is_macro_producer(c)
     }
+    base_inner = _inner_macro_boundary_modules(base_items)
+    current_inner = _inner_macro_boundary_modules(current_items)
+    # Only used to decide whether a missing enclosing declaration is worth
+    # reporting: an orphan file matters only in a tree that holds macros at all.
     base_bearing = _macro_bearing_modules(base_items, legacy_base_macro_keys)
     current_bearing = _macro_bearing_modules(current_items)
+    base_by_key = {b["key"]: b for b in base_items}
+    current_by_key = {c["key"]: c for c in current_items}
     base_to_current_key = {b["key"]: c["key"] for b, c in matched_pairs}
     current_to_base: dict[str, dict] = {c["key"]: b for b, c in matched_pairs}
+
+    def keeps_macro_scope(entry: dict) -> bool:
+        """True when moving `entry` away genuinely removes a macro boundary.
+
+        `macro_rules!` names are lexical, a macro-boundary module attribute
+        reaches the parent, and an inner attribute is tied to its module, so a
+        move never excuses losing those from the origin's scope. An attribute on
+        a `fn`, `static`, `trait`, `impl`, `const` or `type` is a procedural
+        attribute that may emit items for later siblings, so it stays strict.
+
+        A macro call and a `#[derive]` on a data type are different: a macro
+        call only expands in place, and a derive generates impls without adding
+        a lexical name, so the declared move is the approval and their program
+        text stays hash-checked at the destination.
+        """
+        if entry["kind"] in ("macro_rules", "inner_attr"):
+            return True
+        if entry["kind"] == "mod":
+            return bool(entry.get("macro_boundary"))
+        if entry["kind"] in _DATA_TYPE_KINDS:
+            return False
+        return bool(entry.get("macro_boundary"))
+
+    def moved_away(key: str) -> bool:
+        mapped = base_to_current_key.get(key)
+        if mapped is None or mapped == key:
+            return False
+        base_entry = base_by_key.get(key)
+        current_entry = current_by_key.get(mapped)
+        if base_entry is None or current_entry is None:
+            return False
+        if _item_enclosing_module(base_entry) == _item_enclosing_module(
+            current_entry
+        ):
+            return False
+        return not keeps_macro_scope(base_entry)
+
+    def moved_in(key: str) -> bool:
+        base_entry = current_to_base.get(key)
+        if base_entry is None or base_entry["key"] == key:
+            return False
+        current_entry = current_by_key.get(key)
+        if current_entry is None:
+            return False
+        if _item_enclosing_module(base_entry) == _item_enclosing_module(
+            current_entry
+        ):
+            return False
+        return not keeps_macro_scope(base_entry)
+
     for base_item, current_item in matched_pairs:
         base_scope = _inherited_macro_scope(
-            base_item, base_by_module, base_bearing, legacy_base_macro_keys
+            base_item, base_by_module, base_inner, legacy_base_macro_keys
         )
         current_scope = _inherited_macro_scope(
-            current_item, current_by_module, current_bearing
+            current_item, current_by_module, current_inner
         )
         if base_scope is not None and ignored_base_keys:
             base_scope = [k for k in base_scope if k not in ignored_base_keys]
@@ -3021,12 +3172,12 @@ def _verify_inherited_macro_scope(
             base_child_mods = sorted(
                 base_to_current_key.get(m["key"], m["key"])
                 for m in base_by_module.get(base_module, [])
-                if m["kind"] == "mod"
+                if m["kind"] == "mod" and m["key"] not in ignored_base_keys
             )
             current_child_mods = sorted(
                 m["key"]
                 for m in current_by_module.get(current_module, [])
-                if m["kind"] == "mod"
+                if m["kind"] == "mod" and m["key"] not in ignored_current_keys
             )
             base_uses_by_depth = {
                 depth: sorted(
@@ -3051,26 +3202,36 @@ def _verify_inherited_macro_scope(
                 )
             }
             if base_item["kind"] != "use":
-                if base_uses_by_depth != current_uses_by_depth:
+                # Compare the bindings visible to the item as flat sets, not per
+                # ancestry depth: a move into a direct child adds one level of
+                # ancestry without changing which bindings reach the item. The
+                # move map reconciles the base side, and approved additions are
+                # excluded on the current side, so only real drift remains.
+                base_use_set = sorted(
+                    base_to_current_key.get(u["key"], u["key"])
+                    for anc in _module_ancestors(base_module)
+                    for u in base_by_module.get(anc, [])
+                    if u["kind"] == "use" and u["key"] not in ignored_base_keys
+                )
+                current_use_set = sorted(
+                    u["key"]
+                    for anc in _module_ancestors(current_module)
+                    for u in current_by_module.get(anc, [])
+                    if u["kind"] == "use" and u["key"] not in ignored_current_keys
+                )
+                if base_use_set != current_use_set:
                     failures.append(
                         f"changed: inherited macro scope for {base_item['key']} "
                         f"(moved to {current_item['key']}; module use bindings differ: "
-                        f"base={base_uses_by_depth}, current={current_uses_by_depth})"
+                        f"base={base_use_set}, current={current_use_set})"
                     )
-                elif base_uses_by_depth:
-                    if _parent_module(base_module) != _parent_module(current_module):
-                        failures.append(
-                            f"changed: inherited macro scope for {base_item['key']} "
-                            f"(moved to {current_item['key']}; module use bindings changed "
-                            f"parent module: base={base_module}, current={current_module})"
-                        )
-                    elif 0 in base_uses_by_depth and base_child_mods != current_child_mods:
-                        failures.append(
-                            f"changed: inherited macro scope for {base_item['key']} "
-                            f"(moved to {current_item['key']}; module use binding module "
-                            f"context changed: base_mods={base_child_mods}, "
-                            f"current_mods={current_child_mods})"
-                        )
+                elif base_uses and base_child_mods != current_child_mods:
+                    failures.append(
+                        f"changed: inherited macro scope for {base_item['key']} "
+                        f"(moved to {current_item['key']}; module use binding module "
+                        f"context changed: base_mods={base_child_mods}, "
+                        f"current_mods={current_child_mods})"
+                    )
             else:
                 use_meta = _parse_use_item_metadata(
                     tokens_by_key.get(current_item["key"], [])
@@ -3286,7 +3447,10 @@ def _verify_inherited_macro_scope(
                     f"(missing enclosing module declaration for {current_item['key']})"
                 )
             continue
-        base_norm = [base_to_current_key.get(k, k) for k in base_scope]
+        base_norm = [
+            base_to_current_key.get(k, k) for k in base_scope if not moved_away(k)
+        ]
+        current_scope = [k for k in current_scope if not moved_in(k)]
         if base_norm != current_scope:
             if base_item["key"] == current_item["key"]:
                 failures.append(
@@ -3298,6 +3462,58 @@ def _verify_inherited_macro_scope(
                     f"changed: inherited macro scope for {base_item['key']} "
                     f"(moved to {current_item['key']}; base={base_norm}, current={current_scope})"
                 )
+
+
+def _use_binding_text(tokens: list[Token]) -> str:
+    return " ".join(tok.text for tok in tokens)
+
+
+def _verify_added_use_shadowing(
+    current_items: list[dict],
+    added_keys: set[str],
+    tokens_by_key: dict[str, list[Token]],
+    failures: list[str],
+) -> None:
+    """An approved import inside a child may not shadow an inherited binding.
+
+    Ordinary names in relocated code resolve through the destination module's
+    scope, where a child `use` shadows the same name bound further up. Adding an
+    import that rebinds an inherited name to a different path therefore changes
+    what the moved code means even though nothing was renamed (#923).
+    """
+    current_by_module: dict[str, list[dict]] = {}
+    for item in current_items:
+        current_by_module.setdefault(_item_enclosing_module(item), []).append(item)
+    for key in sorted(added_keys):
+        item = next((entry for entry in current_items if entry["key"] == key), None)
+        if item is None or item["kind"] != "use":
+            continue
+        module = _item_enclosing_module(item)
+        own_tokens = tokens_by_key.get(key, [])
+        meta = _parse_use_item_metadata(own_tokens)
+        if not meta["valid"]:
+            continue
+        own_text = _use_binding_text(own_tokens)
+        for ancestor in _module_ancestors(module)[1:]:
+            for other in current_by_module.get(ancestor, []):
+                if other["kind"] != "use":
+                    continue
+                other_tokens = tokens_by_key.get(other["key"], [])
+                if _use_binding_text(other_tokens) == own_text:
+                    continue
+                other_meta = _parse_use_item_metadata(other_tokens)
+                if not other_meta["valid"] or other_meta["is_glob"]:
+                    failures.append(
+                        f"changed: added import {key} in {module} cannot be proven "
+                        f"not to shadow the inherited import {other['key']}"
+                    )
+                    continue
+                shadowed = sorted(meta["bound_names"] & other_meta["bound_names"])
+                if shadowed:
+                    failures.append(
+                        f"changed: added import {key} in {module} shadows inherited "
+                        f"binding {', '.join(shadowed)} from {other['key']}"
+                    )
 
 
 def verify_tree(
@@ -3365,6 +3581,7 @@ def verify_tree(
     ordered_kinds = {"use", "extern"}
     valid_upstream_renames: dict[str, tuple[str, str, str]] = {}
     valid_upstream_drops: dict[str, str] = {}
+    valid_moved_changes: dict[str, tuple[str, str, str]] = {}
     if approved_delta is not None:
         upstream = approved_delta["upstream"]
         for key in sorted(upstream["additions"]):
@@ -3465,8 +3682,59 @@ def verify_tree(
                 )
             else:
                 valid_upstream_drops[key] = expected_hash
+        for source in sorted(approved_delta["moved_changes"]):
+            target, from_hash, to_hash = approved_delta["moved_changes"][source]
+            base_item = base_by_key.get(source)
+            current_moved = current_by_key.get(target)
+            if source in renames:
+                failures.append(
+                    f"invalid approved-delta moved change: {source} collides with a "
+                    "--move-map entry"
+                )
+            elif base_item is None:
+                failures.append(
+                    f"invalid approved-delta moved change: {source} is not in base manifest"
+                )
+            elif "macro_boundary" not in base_item:
+                failures.append(
+                    f"invalid approved-delta moved change: legacy manifest item {source} "
+                    "requires explicit macro_boundary"
+                )
+            elif base_item["kind"] in ordered_kinds:
+                failures.append(
+                    f"invalid approved-delta moved change: {source} is an ordered kind "
+                    "and requires a move-map"
+                )
+            elif from_hash == to_hash:
+                failures.append(
+                    f"stale approved-delta moved change: {source} declares identical "
+                    "from_hash and to_hash; declare a plain rename in the move map"
+                )
+            elif base_item["hash"] != from_hash:
+                failures.append(
+                    f"approved-delta moved change base hash mismatch: {source} "
+                    f"(expected {from_hash}, base has {base_item['hash']})"
+                )
+            elif target in base_by_key:
+                failures.append(
+                    f"invalid approved-delta moved change: target {target} is already "
+                    "in base manifest"
+                )
+            elif current_moved is None:
+                failures.append(
+                    f"unmatched approved-delta moved change: {source} "
+                    f"(target {target} not found in current tree)"
+                )
+            elif current_moved["hash"] != to_hash:
+                failures.append(
+                    f"approved-delta moved change target hash mismatch: {source} "
+                    f"(expected {to_hash} for {target}, got {current_moved['hash']})"
+                )
+            else:
+                valid_moved_changes[source] = (target, from_hash, to_hash)
     used_upstream_renames: set[str] = set()
     used_upstream_drops: set[str] = set()
+    used_moved_changes: set[str] = set()
     used_renames: set[str] = set()
     used_changes: set[str] = set()
     used_additions: set[str] = set()
@@ -3487,6 +3755,9 @@ def verify_tree(
     declared_renames = dict(renames)
     declared_renames.update(
         {source: entry[0] for source, entry in valid_upstream_renames.items()}
+    )
+    declared_renames.update(
+        {source: entry[0] for source, entry in valid_moved_changes.items()}
     )
     _verify_macro_sensitive_order(
         base_items,
@@ -3527,6 +3798,18 @@ def verify_tree(
         base_key = base_item["key"]
         if base_key in valid_upstream_drops:
             used_upstream_drops.add(base_key)
+            continue
+        if base_key in valid_moved_changes:
+            target, _from_hash, _to_hash = valid_moved_changes[base_key]
+            if target not in remaining:
+                failures.append(
+                    f"duplicate: {base_key} (moved-change target {target} already matched)"
+                )
+                continue
+            current_item = remaining.pop(target)
+            claimed.add(target)
+            matched_pairs.append((base_item, current_item))
+            used_moved_changes.add(base_key)
             continue
         if base_key in valid_upstream_renames:
             target, _from_hash, _to_hash = valid_upstream_renames[base_key]
@@ -3611,19 +3894,19 @@ def verify_tree(
         approved_added_keys = set(approved_delta["additions"]) | set(
             upstream_raw["additions"]
         )
-        current_bearing = _macro_bearing_modules(current_items)
+        current_inner = _inner_macro_boundary_modules(current_items)
         for key in sorted(approved_added_keys):
             item = current_by_key.get(key)
             if item is None:
                 continue
-            if _scope_ignorable_current(item, current_bearing):
+            if _scope_ignorable_current(item, current_inner):
                 ignored_current_scope.add(key)
         for rename in upstream_raw["renames"].values():
             target = rename[0]
             item = current_by_key.get(target)
             if item is None:
                 continue
-            if _scope_ignorable_current(item, current_bearing):
+            if _scope_ignorable_current(item, current_inner):
                 ignored_current_scope.add(target)
 
     _verify_inherited_macro_scope(
@@ -3634,6 +3917,13 @@ def verify_tree(
         current_tokens_by_key,
         ignored_base_keys=ignored_base_scope,
         ignored_current_keys=ignored_current_scope,
+    )
+
+    _verify_added_use_shadowing(
+        current_items,
+        set(valid_additions),
+        current_tokens_by_key,
+        failures,
     )
 
     for base_item, current_item in matched_pairs:
@@ -3671,6 +3961,9 @@ def verify_tree(
     for source in sorted(valid_upstream_renames):
         if source not in used_upstream_renames:
             failures.append(f"unused approved-delta upstream rename: {source}")
+    for source in sorted(valid_moved_changes):
+        if source not in used_moved_changes:
+            failures.append(f"unused approved-delta moved change: {source}")
     for key in sorted(valid_upstream_drops):
         if key not in used_upstream_drops:
             failures.append(f"unused approved-delta upstream drop: {key}")
