@@ -1398,6 +1398,114 @@ mod session_start_section_tests {
         }
     }
 
+    /// The number of rules a session-start notice line accounts for, or
+    /// `None` when the line is a rule.
+    fn left_out_count(line: &str) -> Option<usize> {
+        line.strip_prefix("(+")?.split(' ').next()?.parse().ok()
+    }
+
+    /// Every rule is either sent whole or counted by the notice, and the
+    /// section stays inside its budget.
+    fn assert_accounted(golden: &[String], rules: &[SearchResult]) {
+        let total: usize = golden.iter().map(|g| g.len() + 1).sum();
+        assert!(
+            total <= SESSION_START_SECTION_MAX_BYTES,
+            "{total} bytes: {golden:?}"
+        );
+        let mut shown = 0;
+        let mut counted = 0;
+        for line in golden {
+            match left_out_count(line) {
+                Some(n) => counted += n,
+                None => {
+                    let whole = rules
+                        .iter()
+                        .find(|r| line == &format!("[rule] {}: {}", r.id, r.payload.content));
+                    assert!(whole.is_some(), "a rule line was cut: {line}");
+                    shown += 1;
+                }
+            }
+        }
+        assert_eq!(shown + counted, rules.len(), "{golden:?}");
+    }
+
+    // Ported from the closed duplicate branch (task um0e): notice-budget
+    // edge cases #162 did not pin yet.
+
+    #[test]
+    fn pack_never_splits_multibyte_text() {
+        let rules = vec![rule("a", &"é".repeat(1000)), rule("b", &"ü".repeat(1500))];
+        let (lines, left_out) = pack_golden_rules(&rules, 2500, |_, c| c.to_string());
+        assert_eq!(lines, vec!["é".repeat(1000)]);
+        assert_eq!(left_out, vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn session_start_accounts_for_every_rule_in_a_nearly_full_budget() {
+        // 10 lines of 400 bytes leave about 86 free bytes: the 20 rules left
+        // out cannot all be named there, so the notice shortens itself.
+        let rules: Vec<SearchResult> = (0..30)
+            .map(|i| rule(&format!("r{i:02}"), &"x".repeat(388)))
+            .collect();
+        let (_, golden) = session_start_sections(None, &rules);
+        assert_accounted(&golden, &rules);
+    }
+
+    #[test]
+    fn session_start_names_left_out_rules_in_rank_order() {
+        let rules = vec![
+            rule("a", &"x".repeat(3900)),
+            rule("b", &"x".repeat(500)),
+            rule("huge", &"y".repeat(SESSION_START_SECTION_MAX_BYTES + 1)),
+            rule("c", &"x".repeat(500)),
+        ];
+        let (_, golden) = session_start_sections(None, &rules);
+        assert_accounted(&golden, &rules);
+        let notice = golden.last().unwrap();
+        let ids = notice
+            .split_once("ids ")
+            .and_then(|(_, rest)| rest.split_once(';'))
+            .map(|(ids, _)| ids)
+            .expect("the notice names ids");
+        assert_eq!(
+            ids.split(", ").collect::<Vec<_>>(),
+            vec!["b", "huge", "c"],
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn session_start_survives_a_first_rule_that_fills_the_budget_exactly() {
+        let first = "x".repeat(SESSION_START_SECTION_MAX_BYTES - 1 - "[rule] r000: ".len());
+        let mut rules = vec![rule("r000", &first)];
+        rules.extend((1..300).map(|i| rule(&format!("r{i:03}"), "Small rule.")));
+        let (_, golden) = session_start_sections(None, &rules);
+        assert_accounted(&golden, &rules);
+    }
+
+    #[test]
+    fn session_start_sends_rules_that_fill_the_budget_exactly_with_no_notice() {
+        // Four lines of 1023 bytes charge 1024 each: the budget, to the byte.
+        let rules: Vec<SearchResult> = (0..4)
+            .map(|i| rule(&format!("r{i}"), &"x".repeat(1012)))
+            .collect();
+        let (_, golden) = session_start_sections(None, &rules);
+        assert_eq!(golden.len(), 4, "{golden:?}");
+        assert_accounted(&golden, &rules);
+    }
+
+    #[test]
+    fn session_start_keeps_the_notice_inside_the_budget_when_little_room_is_left() {
+        for free in [74, 65, 20, 1] {
+            let first =
+                "x".repeat(SESSION_START_SECTION_MAX_BYTES - free - 1 - "[rule] r0: ".len());
+            let mut rules = vec![rule("r0", &first)];
+            rules.extend((1..10).map(|i| rule(&format!("r{i}"), &"z".repeat(100))));
+            let (_, golden) = session_start_sections(None, &rules);
+            assert_accounted(&golden, &rules);
+        }
+    }
+
     #[test]
     fn get_snapshot_golden_rules_section_sends_every_rule_whole() {
         let rules: Vec<SearchResult> = (0..12)
@@ -16748,7 +16856,14 @@ pub async fn handle_task_setup(
             Ok(vec) => match store.search(&namespace, vec, 3, false, false).await {
                 Ok(hits) => {
                     for hit in hits {
-                        let preview: String = hit.payload.content.chars().take(160).collect();
+                        // A Golden Rule is sent whole, never as a cut
+                        // preview (rule daae1465); other rows keep the cut.
+                        let preview: String = if qualifies_as_golden_rule(&namespace, &hit.payload)
+                        {
+                            hit.payload.content.clone()
+                        } else {
+                            hit.payload.content.chars().take(160).collect()
+                        };
                         similar.push(json!({
                             "id": hit.id,
                             "memory_type": hit.payload.memory_type,
@@ -43689,6 +43804,93 @@ exit 0
             json!("neurostrata-mcp hooks install")
         );
         assert_eq!(parsed["suggested_rules"][0]["memory_type"], json!("rule"));
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Task setup quotes a matching Golden Rule whole in `similar_existing`
+    /// and `conflicts`; other rows keep the 160-character preview.
+    #[tokio::test]
+    // The process-global test lock must stay held across the whole async test.
+    #[allow(clippy::await_holding_lock)]
+    async fn setup_quotes_a_matching_golden_rule_whole() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let root = std::env::temp_dir().join(format!("ns-setup-whole-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+
+        let store = store_with_namespace("webproj").await;
+        let long_rule = format!(
+            "Install from the lockfile {} and never skip the package scripts before pushing.",
+            "and keep the scripts green ".repeat(10)
+        );
+        assert!(long_rule.chars().count() > 160);
+        let long_fact = format!("Package notes {}end of the fact.", "x".repeat(300));
+        for (id, memory_type, content, metadata) in [
+            (
+                "pinned-long",
+                "rule",
+                long_rule.clone(),
+                json!({ "pinned": true }),
+            ),
+            ("plain-long", "fact", long_fact.clone(), json!({})),
+        ] {
+            let vector = StubEmbedder.embed(&content).await.unwrap();
+            store
+                .upsert(
+                    "webproj",
+                    id,
+                    vector,
+                    MemoryPayload {
+                        content,
+                        user_id: "kenton".to_string(),
+                        memory_type: memory_type.to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let reply = handle_task_setup(
+            json!({ "namespace": "webproj", "project_root": root.to_string_lossy() }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let similar: Vec<&Value> = parsed["suggested_rules"]
+            .as_array()
+            .expect("suggested rules")
+            .iter()
+            .flat_map(|r| r["similar_existing"].as_array().into_iter().flatten())
+            .collect();
+        let pinned: Vec<&&Value> = similar
+            .iter()
+            .filter(|h| h["id"] == "pinned-long")
+            .collect();
+        assert!(!pinned.is_empty(), "the pinned rule matched: {similar:?}");
+        assert!(
+            pinned.iter().all(|h| h["content"] == json!(long_rule)),
+            "{pinned:?}"
+        );
+        let conflicts = parsed["conflicts"].as_array().expect("conflicts list");
+        let pinned_conflicts: Vec<&Value> = conflicts
+            .iter()
+            .filter(|c| c["existing_id"] == "pinned-long")
+            .collect();
+        assert!(!pinned_conflicts.is_empty(), "{conflicts:?}");
+        assert!(
+            pinned_conflicts
+                .iter()
+                .all(|c| c["existing"] == json!(long_rule)),
+            "{pinned_conflicts:?}"
+        );
+        for h in similar.iter().filter(|h| h["id"] == "plain-long") {
+            assert_eq!(h["content"].as_str().unwrap().chars().count(), 160, "{h}");
+        }
 
         std::fs::remove_dir_all(&root).ok();
     }
