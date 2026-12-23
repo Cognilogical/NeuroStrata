@@ -2196,6 +2196,17 @@ pub fn is_rule_prefixed_content(content: &str) -> bool {
         || trimmed.starts_with("Project Rule:")
 }
 
+/// Whether a row in `"global"` is a Golden Rule: pinned, a rule or guard
+/// rule, or rule-prefixed content. A project row qualifies only when pinned,
+/// which this also covers, so the task-context hit loop uses it to catch every
+/// row that could be a Golden Rule, whatever its memory type.
+fn qualifies_as_global_golden_rule(payload: &MemoryPayload) -> bool {
+    is_pinned_memory(&payload.metadata)
+        || payload.memory_type == "rule"
+        || payload.memory_type == "guard_rule"
+        || is_rule_prefixed_content(&payload.content)
+}
+
 fn is_active_golden_candidate(r: &SearchResult) -> bool {
     is_active_golden_payload(&r.payload)
 }
@@ -2377,11 +2388,7 @@ fn golden_rules_among(
         if !crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata) {
             continue;
         }
-        let qualifies = is_pinned_memory(&r.payload.metadata)
-            || r.payload.memory_type == "rule"
-            || r.payload.memory_type == "guard_rule"
-            || is_rule_prefixed_content(&r.payload.content);
-        if qualifies && seen_ids.insert(r.id.clone()) {
+        if qualifies_as_global_golden_rule(&r.payload) && seen_ids.insert(r.id.clone()) {
             out.push(r);
         }
     }
@@ -2428,11 +2435,7 @@ fn golden_rules_among_public(
         if !is_active_golden_candidate(&r) || crate::rebac::is_restricted(&r.payload.metadata) {
             continue;
         }
-        let qualifies = is_pinned_memory(&r.payload.metadata)
-            || r.payload.memory_type == "rule"
-            || r.payload.memory_type == "guard_rule"
-            || is_rule_prefixed_content(&r.payload.content);
-        if qualifies && seen_ids.insert(r.id.clone()) {
+        if qualifies_as_global_golden_rule(&r.payload) && seen_ids.insert(r.id.clone()) {
             out.push(r);
         }
     }
@@ -6818,7 +6821,7 @@ async fn build_task_graph_context_with_rules(
         if r.id == task_id
             || seen_ids.contains(&r.id)
             || r.payload.memory_type == "task"
-            || ((r.payload.memory_type == "rule" || r.payload.memory_type == "guard_rule")
+            || (qualifies_as_global_golden_rule(&r.payload)
                 && !rule_hit_is_visible(rules.visibility, &r.payload))
             || crate::registry::is_registry_row(&r.payload.metadata)
             || crate::handlers::archive_memory::is_archived(&r.payload)
@@ -46327,6 +46330,68 @@ exit 0
         }
         assert!(!prompt.contains("secret-rule"), "{prompt}");
         assert!(!prompt.contains("secret rule content"), "{prompt}");
+    }
+
+    // A pinned row is a Golden Rule whatever its memory type, so a restricted
+    // pinned fact is held back from the hits like a restricted rule.
+    #[tokio::test]
+    async fn restricted_pinned_fact_does_not_leak_into_task_context_hits() {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init probe");
+        store
+            .upsert(
+                "OnceNs",
+                "secret-pinned-fact",
+                vec![0.5f32; 4],
+                MemoryPayload {
+                    content: "secret pinned fact content".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"pinned": true, "visible_to": ["alice"]}),
+                },
+            )
+            .await
+            .expect("seed restricted pinned fact");
+        let payload = MemoryPayload {
+            content: "secret pinned fact task".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (ctx, prompt) = build_task_graph_context_with_delivery_for_principal(
+            &store,
+            "OnceNs",
+            "task-1",
+            &[0.5f32; 4],
+            &payload,
+            None,
+            "bob",
+        )
+        .await;
+        for list in [
+            "golden_rules",
+            "items",
+            "normative_memories",
+            "structural_anchors",
+        ] {
+            let ids: Vec<String> = ctx[list]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            assert!(
+                !ids.iter().any(|id| id == "secret-pinned-fact"),
+                "{list} leaked restricted pinned fact: {ctx}"
+            );
+        }
+        assert!(!prompt.contains("secret pinned fact content"), "{prompt}");
     }
 
     // Rules over 3,500 chars on their own: every rule still arrives whole, and
