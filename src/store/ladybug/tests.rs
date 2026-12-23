@@ -927,14 +927,69 @@ fn counting_a_read_leaves_the_rest_of_the_blob_alone() {
 
 #[test]
 fn unusable_metadata_does_not_fail_a_read() {
-    for junk in ["", "not json at all", "[1,2,3]", "null"] {
+    // Valid-empty metadata still starts the count at one.
+    for empty in ["", "   ", "null"] {
         assert_eq!(
-            bump_access_count(junk),
-            json!({"access_count": 1}).to_string(),
-            "junk metadata {:?} should still count the read",
-            junk
+            bump_access_count(empty),
+            json!({"access_count": 1}).to_string()
         );
     }
+    // Damaged/non-object junk is preserved unchanged: a read must not erase
+    // an access list or invent a public-looking blob.
+    for junk in ["not json at all", "[1,2,3]", "\"x\"", "1", "true"] {
+        assert_eq!(bump_access_count(junk), junk.to_string());
+    }
+}
+
+#[test]
+fn non_object_or_damaged_metadata_parses_fail_closed() {
+    assert_eq!(super::parse_metadata_or_warn("", "m"), Value::Null);
+    let null = super::parse_metadata_or_warn("null", "m");
+    assert_eq!(null, Value::Null);
+    assert!(!crate::rebac::is_damaged_metadata(&null));
+    assert!(!crate::rebac::is_restricted(&null));
+    assert!(crate::rebac::can_read_memory("bob", "owner", &null));
+    assert!(crate::rebac::is_damaged_metadata(
+        &super::parse_metadata_or_warn("not json", "m")
+    ));
+    for raw in ["[1,2,3]", "\"x\"", "1", "true"] {
+        let v = super::parse_metadata_or_warn(raw, "m");
+        assert!(crate::rebac::is_damaged_metadata(&v), "{raw} => {v}");
+        assert!(crate::rebac::is_restricted(&v), "{raw} must be restricted");
+        assert!(!crate::rebac::can_read_memory("bob", "owner", &v));
+        assert!(crate::rebac::can_read_memory("admin", "owner", &v));
+    }
+}
+
+#[tokio::test]
+async fn null_metadata_round_trips_as_public_empty_metadata() {
+    let store = retired_test_store().await;
+    store
+        .upsert(
+            "probe",
+            "null-meta",
+            vec![1.0, 0.0, 0.0, 0.0],
+            MemoryPayload {
+                content: "row without metadata".to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "fact".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: Value::Null,
+            },
+        )
+        .await
+        .unwrap();
+    let (_, row) = store.get("probe", "null-meta").await.unwrap().unwrap();
+    assert_eq!(row.metadata, Value::Null);
+    assert!(!crate::rebac::is_damaged_metadata(&row.metadata));
+    assert!(!crate::rebac::is_restricted(&row.metadata));
+    assert!(crate::rebac::can_read_memory(
+        "bob",
+        &row.user_id,
+        &row.metadata
+    ));
 }
 
 async fn retired_test_store() -> LadybugStore {
