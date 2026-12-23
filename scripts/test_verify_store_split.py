@@ -26,15 +26,23 @@ M0_GUARD_DELTA_ARTIFACT = (
     / "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json"
 )
 BASELINE_COMMIT = "45b91cbd16069b11cb723de87dffb5e02c0c6165"
+M0_HEAD_COMMIT = "5922473425f300f459eb86adda3898b9f5a525c9"
 EXPECTED_M0_GUARD_DELTA_ADDITIONS = 146
 EXPECTED_M0_GUARD_DELTA_CHANGES = 3
 EXPECTED_M0_GUARD_DELTA_SHA256 = (
-    "b8f072f9f01e13e8e4ea7f5e718bc6b022d668c800ec3ef70e0b986625d42a22"
+    "3e077757955a8e00ff12f125bd3a97ca97479ffaf5be61cd114137f8e36f6a6c"
 )
-EXPECTED_M0_UPSTREAM_ADDITIONS = 42
-EXPECTED_M0_UPSTREAM_CHANGES = 40
+M1_GUARD_DELTA_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json"
+)
+EXPECTED_M1_GUARD_DELTA_SHA256 = (
+    "5e0d306bf444e75c0edc1b461b2e8af6cd0eded1d6747d0ffa2a0a7aa3136db2"
+)
+EXPECTED_M0_UPSTREAM_ADDITIONS = 37
+EXPECTED_M0_UPSTREAM_CHANGES = 34
 EXPECTED_M0_UPSTREAM_RENAMES = 4
-EXPECTED_M0_UPSTREAM_DROPS = 2
+EXPECTED_M0_UPSTREAM_DROPS = 1
 AUTHORITATIVE_TEST_LIST_COMMAND = (
     "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list"
 )
@@ -6077,7 +6085,15 @@ pub(crate) type Alias<T> = Vec<T>;
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("error:", result.stderr)
 
-    def test_verify_clean_base_with_m0_guard_delta_passes_at_current_tree(self) -> None:
+    def test_m1_guard_delta_is_pinned(self) -> None:
+        """A regenerated M1 delta must not approve itself: its bytes are pinned."""
+        self.assertEqual(
+            hashlib.sha256(M1_GUARD_DELTA_PATH.read_bytes()).hexdigest(),
+            EXPECTED_M1_GUARD_DELTA_SHA256,
+            "the M1 delta changed; review it, then update the pin",
+        )
+
+    def test_verify_clean_base_with_m0_guard_delta_passes_at_m0_head_tree(self) -> None:
         skip_if_shallow_clone_missing_commit(
             self,
             BASELINE_COMMIT,
@@ -6171,15 +6187,25 @@ pub(crate) type Alias<T> = Vec<T>;
                     "utf-8"
                 ),
             )
+            # M1 changes the live tree on purpose, so the M0 delta is proven
+            # against the merged M0 head, the tree it was written for.
+            m0_root = clean_root / "m0-head"
+            write(
+                m0_root,
+                "src/store/ladybug.rs",
+                git_show_bytes(M0_HEAD_COMMIT, "src/store/ladybug.rs").decode(
+                    "utf-8"
+                ),
+            )
             base = clean_root / "base.json"
             self.assertEqual(inventory(clean_root, base).returncode, 0)
             result = verify(
-                base, REPO_ROOT, "--approved-delta", str(delta_path)
+                base, m0_root, "--approved-delta", str(delta_path)
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stderr, "")
 
-            result = verify(base, REPO_ROOT)
+            result = verify(base, m0_root)
             self.assertNotEqual(result.returncode, 0)
             combined = (result.stdout + result.stderr).lower()
             self.assertIn("changed", combined)
@@ -6190,14 +6216,14 @@ pub(crate) type Alias<T> = Vec<T>;
             bad_delta = clean_root / "tampered-delta.json"
             write_delta(bad_delta, tampered)
             result = verify(
-                base, REPO_ROOT, "--approved-delta", str(bad_delta)
+                base, m0_root, "--approved-delta", str(bad_delta)
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("hash", (result.stdout + result.stderr).lower())
 
             mutated_root = clean_root / "mutated-root"
             current_source = (
-                REPO_ROOT / "src/store/ladybug.rs"
+                m0_root / "src/store/ladybug.rs"
             ).read_text(encoding="utf-8")
             write(
                 mutated_root,
@@ -8542,7 +8568,7 @@ class BaselineArtifactTests(unittest.TestCase):
             self.assertNotIn(str(REPO_ROOT), command)
             self.assertFalse(command.startswith("/"))
 
-    def test_ci_workflow_runs_store_split_verifier_and_m0_gate(self) -> None:
+    def test_ci_workflow_runs_store_split_verifier_and_m1_gate(self) -> None:
         workflow = (
             REPO_ROOT / ".github/workflows/ci.yml"
         ).read_text(encoding="utf-8")
@@ -8561,10 +8587,10 @@ class BaselineArtifactTests(unittest.TestCase):
             "python3 scripts/verify-store-split.py layout --root .", scripts_job
         )
         self.assertIn(
-            "docs/superpowers/plans/2026-12-20-ladybug-m0-guard-delta.json",
+            "docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json",
             scripts_job,
         )
-        self.assertIn(BASELINE_COMMIT, scripts_job)
+        self.assertIn("5922473425f300f459eb86adda3898b9f5a525c9", scripts_job)
 
     def test_source_guard_validation_rejects_comment_only_reference(self) -> None:
         comment_only = (
