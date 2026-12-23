@@ -461,9 +461,13 @@ pub(super) static RETENTION_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mute
 #[test]
 fn configured_snapshot_retention_count_honors_small_and_zero_values() {
     let _env_guard = RETENTION_ENV_LOCK.blocking_lock();
+    // The retention lookup falls back to `Config::from_default_path`, which
+    // writes a default config when none exists. A home of its own, with a
+    // config already in it, keeps that from landing in another test's home.
+    let _home_lock = crate::test_support::env_test_lock();
+    let home = crate::rebac::tests::HomeGuard::empty();
+    home.publish_config(r#"{"db_path":"test.db"}"#);
     let previous = std::env::var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT").ok();
-    // Read only: creating a default config here could replace one that a test
-    // holding a temporary home has just written.
     let default_keep = crate::config::Config::load()
         .ok()
         .map(|c| c.storage_hygiene.snapshot_retention_count)
