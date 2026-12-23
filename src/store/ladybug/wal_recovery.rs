@@ -343,7 +343,7 @@ pub(super) struct PreservedPair {
 }
 
 impl PreservedPair {
-    fn get(&self, side: WalSide) -> Option<&std::path::PathBuf> {
+    pub(super) fn get(&self, side: WalSide) -> Option<&std::path::PathBuf> {
         match side {
             WalSide::Active => self.active.as_ref(),
             WalSide::Frozen => self.frozen.as_ref(),
