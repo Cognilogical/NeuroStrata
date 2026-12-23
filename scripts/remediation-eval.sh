@@ -238,7 +238,7 @@ if [ -n "$out" ]; then
       exit 2
     fi
     exec {lock_fd}<>"$lock_file"
-    if flock --help 2>&1 | grep -q -- '-w'; then
+    if grep -q -- '-w' <<<"$(flock --help 2>&1)"; then
       flock -w "$lock_timeout" "$lock_fd" || { echo "timed out acquiring output lock" >&2; exit 2; }
     else
       watchdog=0
@@ -385,8 +385,24 @@ if [ "${EVAL_ALLOW_DIRTY:-0}" != "1" ]; then
   fi
 fi
 
+# Native engine output can land between a test's name and its `ok`, which then
+# arrives on a line of its own. A name still waiting when the next `test ` line
+# starts did not report `ok`, and an ignored or failed result never counts.
+reported_ok() {
+  awk -v head="test $1 ... " '
+    pending && $0 == "ok" { found = 1 }
+    pending && ($0 == "ok" || /^test /) { pending = 0 }
+    (at = index($0, head)) {
+      rest = substr($0, at + length(head))
+      if (rest ~ /^ok/) found = 1
+      else pending = (rest !~ /^(ignored|FAILED)/)
+    }
+    END { exit !found }
+  ' "$log"
+}
+
 for name in "${expected[@]}"; do
-  if ! grep -Fq "test $name ... ok" "$log"; then
+  if ! reported_ok "$name"; then
     echo "expected test did not pass: $name" >&2
     exit 1
   fi
