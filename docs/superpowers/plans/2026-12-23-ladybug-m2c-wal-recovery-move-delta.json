@@ -1,0 +1,206 @@
+{
+  "additions": [
+    {
+      "key": "mod:store::ladybug::wal_recovery",
+      "hash": "e55cffc81a5ad8cfe85239d944a3ae9513645a9eed79bc884f51b80b2760fc46"
+    },
+    {
+      "key": "use:store::ladybug::import#22",
+      "hash": "fdb213de6574aa5be24e01df3b24ae0565b9fa3b918a06ecac2d1d2a4687b3cb"
+    },
+    {
+      "key": "use:store::ladybug::import#23",
+      "hash": "3e98f6429626ee697573574b7b3ee434c90bca935bfa7b7caa4e80c6999fee66"
+    },
+    {
+      "key": "use:store::ladybug::import#24",
+      "hash": "947baef201fa6e9540b4db32029b9c74d3d89a6bfdef94762a1da8da1f88bad3"
+    },
+    {
+      "key": "use:store::ladybug::wal_recovery::import#1",
+      "hash": "05fa1bd4d580be08d59cd8b06d3b6ad9d73572eb1fc0e0ec9e2571b73299bf60"
+    },
+    {
+      "key": "use:store::ladybug::wal_recovery::import#2",
+      "hash": "84c825f0c077be1fa36f75b04d54913d414e2e0a1779c77087dc906731026095"
+    },
+    {
+      "key": "use:store::ladybug::wal_recovery::import#3",
+      "hash": "7f482a941064803ce30e2767c939efce0ba951287cace40df30a6c02202297b5"
+    },
+    {
+      "key": "use:store::ladybug::wal_recovery::import#4",
+      "hash": "fa3f2ad89dcf1f7ab90f6070033ced926cb0a6a0b55ca6b314d3c8e6d4663826"
+    }
+  ],
+  "changes": [
+    {
+      "from_key": "enum:store::ladybug::CleanForeignAction",
+      "to_key": "enum:store::ladybug::wal_recovery::CleanForeignAction",
+      "from_hash": "b17b9cdc4d71e7fcb91c5b7a530c4d02599be18c49a782affc7d239dd4912f43",
+      "to_hash": "b7970d7be1f1e13333a85c53d7c710f93332054d48e2de8f2d0dab73762a8f69",
+      "reason": "visibility only: pub(super) so src/store/ladybug/tests.rs:20459-20500 still matches the clean-foreign action"
+    },
+    {
+      "from_key": "enum:store::ladybug::LenientFailure",
+      "to_key": "enum:store::ladybug::wal_recovery::LenientFailure",
+      "from_hash": "cbac42dea593f379000281b9e4ad8a7f85ea2bafec5f1a8d5bad71a3cbadd665",
+      "to_hash": "cd2de08c9b05a6e2aa1655ef8f49cc037dd534c6e683826a55b451caefb826e2",
+      "reason": "visibility only: pub(super) so src/store/ladybug/tests.rs:20401-20442 still matches the lenient-failure action"
+    },
+    {
+      "from_key": "fn:store::ladybug::clean_foreign_action",
+      "to_key": "fn:store::ladybug::wal_recovery::clean_foreign_action",
+      "from_hash": "e722e10a80dd75d333bb695f323d898750a3166d394914b635ebf87d97e9e309",
+      "to_hash": "e0fb12631f2c8a09f0ef170a54cd15f23e9d1997e93c4365bf09b59a29da049d",
+      "reason": "visibility only: pub(super) so src/store/ladybug/tests.rs:20455-20499 still maps a pair snapshot to the arm decision"
+    },
+    {
+      "from_key": "fn:store::ladybug::lenient_failure_action",
+      "to_key": "fn:store::ladybug::wal_recovery::lenient_failure_action",
+      "from_hash": "bd0bbc6a08326eb20150d3bfd763a309a719802e7b3cd95166ad4f5c137b85af",
+      "to_hash": "bab2e46ff379cd5bbd8e70ad226d14227ebeb70f768fb6b081e8b147ed96c749",
+      "reason": "visibility only: pub(super) so src/store/ladybug/tests.rs:20397-20441 still maps a verdict to the lenient decision"
+    },
+    {
+      "from_key": "fn:store::ladybug::observe_wal_side",
+      "to_key": "fn:store::ladybug::wal_recovery::observe_wal_side",
+      "from_hash": "2371c9657af237b4660bce701acf0b340adca43162f05025a2e6d4862649b258",
+      "to_hash": "46fc1e71ad5f6f3ea66fb8d9143418ac8f364836dd1dc40e904922b7912caabc",
+      "reason": "visibility only: pub(super) so the root's open path still takes the pre-open pair observation (LadybugStore::with_system_config_and_limits)"
+    },
+    {
+      "from_key": "fn:store::ladybug::pair_observation",
+      "to_key": "fn:store::ladybug::wal_recovery::pair_observation",
+      "from_hash": "6f1b860e2c77971976181866dcd591bc630754ad0c69fa75a985386f5f18d442",
+      "to_hash": "3ef3d9be5fdb354486e863d777ed5cd231b0d42ab2ff6139163c5c80be095be9",
+      "reason": "visibility only: pub(super) so src/store/ladybug/tests.rs:20739 still builds the pair observation directly"
+    },
+    {
+      "from_key": "fn:store::ladybug::preflight_wal_headers",
+      "to_key": "fn:store::ladybug::wal_recovery::preflight_wal_headers",
+      "from_hash": "99185c5858c4180196e0d52fbb5506b5042a57c5e7b8345ec2438d6597e687ce",
+      "to_hash": "66b384d264b536735e8d2128157df03378d50f340efbaef0200f618d2236fa63",
+      "reason": "visibility only: pub(super) so the root's open path still calls it (LadybugStore::with_system_config_and_limits)"
+    },
+    {
+      "from_key": "fn:store::ladybug::preserve_wal_pair",
+      "to_key": "fn:store::ladybug::wal_recovery::preserve_wal_pair",
+      "from_hash": "0e2f67baad8ed5983e19c32db5371584deef914dcca6a9a7b7d249a1881309f5",
+      "to_hash": "4b10957881da6f4b77900ae79adcaeae73fb0755c6b33f7448ef79ca92b1da66",
+      "reason": "visibility only: pub(super) so the root's open path still calls it (LadybugStore::with_system_config_and_limits)"
+    },
+    {
+      "from_key": "fn:store::ladybug::quarantine_is_foreign",
+      "to_key": "fn:store::ladybug::wal_recovery::quarantine_is_foreign",
+      "from_hash": "94cf690428194d6f01e0d817f8f3a2ac821c062943500bc0d6f23e49c9930a7d",
+      "to_hash": "09cb20d81dca50807a7b8304b45b0a3e8619609253806f94d2d5641674377dda",
+      "reason": "visibility only: pub(super) so src/store/ladybug/wal_preservation.rs:157-160 still asserts the attribution branch"
+    },
+    {
+      "from_key": "fn:store::ladybug::quarantine_message",
+      "to_key": "fn:store::ladybug::wal_recovery::quarantine_message",
+      "from_hash": "6a057a9026265e2e3414f3e0163963415203687f4555a1cb71ba97ddf8b56f17",
+      "to_hash": "3b0f5215acdf7f459805d8f33c7df4c024ee198242131a411e45968a7e2b0f51",
+      "reason": "visibility only: pub(super) so src/store/ladybug/wal_preservation.rs:214-224 still asserts both message branches"
+    },
+    {
+      "from_key": "fn:store::ladybug::quarantine_wal_side",
+      "to_key": "fn:store::ladybug::wal_recovery::quarantine_wal_side",
+      "from_hash": "3349cfc2c57f98b10cbe24333acb9bd9240dd45c6cf55e744a12c364c45735de",
+      "to_hash": "c7f8306991103bf8b8313b48e0923c0cf4144d2fdae4d87c90b515bb19917b6c",
+      "reason": "visibility only: pub(super) so src/store/ladybug/wal_preservation.rs:173 and :186 still call the quarantine"
+    },
+    {
+      "from_key": "fn:store::ladybug::recover_from_wal_failure",
+      "to_key": "fn:store::ladybug::wal_recovery::recover_from_wal_failure",
+      "from_hash": "8929e4ccdf78b7935ac2d38c32bf51982d9946279509d1260bfc9fff0ae3be53",
+      "to_hash": "1e2502ca15e38f222b62aa0c01863614348f8486b8d726921150e596ae7fad4f",
+      "reason": "visibility only: pub(super) so the root's open path still dispatches to the funnel (LadybugStore::with_system_config_and_limits)"
+    },
+    {
+      "from_key": "fn:store::ladybug::release_handle",
+      "to_key": "fn:store::ladybug::wal_recovery::release_handle",
+      "from_hash": "33e1de190f2f6c45ae2696fa6bae3beeac3ab79d3fafc646b11a5fc8ef3e735d",
+      "to_hash": "0de0229717f26afe0678fa0fda7ca951f7aacda4ad3d67d71f17a0aa5be7f5b4",
+      "reason": "visibility only: pub(super) so src/store/ladybug/tests.rs:20534-20574 still drives the leak discipline"
+    },
+    {
+      "from_key": "fn:store::ladybug::restore_regular_file_no_follow",
+      "to_key": "fn:store::ladybug::wal_recovery::restore_regular_file_no_follow",
+      "from_hash": "20ee6a93a9843ee34596b51ece1b0a4eece7ed2d29bb257f01b11b6d231b81e1",
+      "to_hash": "39ca0b35627c002d92f1c6260c16a78452b50c517f9fa7077062894d2da5fb11",
+      "reason": "visibility only: pub(super) so src/store/ladybug/wal_preservation.rs:142 still calls the hardened restore"
+    },
+    {
+      "from_key": "fn:store::ladybug::run_recovery_arm",
+      "to_key": "fn:store::ladybug::wal_recovery::run_recovery_arm",
+      "from_hash": "61d35905f4f759884a3e7cae2a7ce1192b5bb99f20c8db42d31b84ae62996299",
+      "to_hash": "5223dbb6c3443f069229b32da7b1d9c8edbc7ee3dbf3e5dd9c1926a480a7a5db",
+      "reason": "visibility only: pub(super) so the root's open path still opens through the arm table (LadybugStore::with_system_config_and_limits)"
+    },
+    {
+      "from_key": "fn:store::ladybug::run_recovery_checkpoint_with",
+      "to_key": "fn:store::ladybug::wal_recovery::run_recovery_checkpoint_with",
+      "from_hash": "a8c00ebac163fa33c35f24268ee7adb56f81f70752dac7bdd3c907274ec01e28",
+      "to_hash": "b5b2a7ed865888140bbf7aa0da777e80d59d626332e3b8a1cb3b2c24398493ba",
+      "reason": "visibility only: pub(super) so src/store/ladybug/tests.rs:20616-20709 still injects the CHECKPOINT failure"
+    },
+    {
+      "from_key": "fn:store::ladybug::strict_wal_verification_from",
+      "to_key": "fn:store::ladybug::wal_recovery::strict_wal_verification_from",
+      "from_hash": "5ee7c4ecf741dab43d5cdec6d7d56b662e8dfb2f3b487155f70a1ead5ff729aa",
+      "to_hash": "94e29f23eada45c0d2bd7e9ffe2c65e0841fc7571817e1a3923eb3df55f078d7",
+      "reason": "visibility only: pub(super) so src/store/ladybug/tests.rs:19391-19402 still drives the strict-mode parse"
+    },
+    {
+      "from_key": "fn:store::ladybug::unverified_replay_checksums_for",
+      "to_key": "fn:store::ladybug::wal_recovery::unverified_replay_checksums_for",
+      "from_hash": "3bac1cdb9b434cbc9dd371d8dc097176d18b73df3a1cfd1af83b169b14b77e6f",
+      "to_hash": "cf20d9a448ab4fd06aea8454e3a03bc7190c070ea82f3ee2d85b4881335c9fb7",
+      "reason": "visibility only: pub(super) so src/store/ladybug/tests.rs:20329-20383 still asserts the header-derived checksum flag"
+    },
+    {
+      "from_key": "fn:store::ladybug::wal_refusal",
+      "to_key": "fn:store::ladybug::wal_recovery::wal_refusal",
+      "from_hash": "d8ada750af1c560a05f3c01b42cd8bfe60c7a40f608ab54f3f0dfc7d62b47529",
+      "to_hash": "d31f856cb34d7488d23a9276f5e6f4797eee04db287e8e533cd38d235141bf34",
+      "reason": "visibility only: pub(super) so src/store/ladybug/wal_preservation.rs:95 still builds the refusal through the production function"
+    },
+    {
+      "from_key": "static:store::ladybug::LEAKED_RECOVERY_HANDLES",
+      "to_key": "static:store::ladybug::wal_recovery::LEAKED_RECOVERY_HANDLES",
+      "from_hash": "20e10d151e25bc538e28bf536f28206e9c0ddd7d9a6c3b0001d968d8c53302ed",
+      "to_hash": "52c058362973d9f690265d9045be1069ced1f8004c4d1bca4dc1ea1ced4e3f43",
+      "reason": "visibility only: pub(super) so src/store/ladybug/tests.rs:20533-20713 still reads the leak counter"
+    },
+    {
+      "from_key": "static:store::ladybug::RECOVERY_HANDLE_FLAG_TEST_LOCK",
+      "to_key": "static:store::ladybug::wal_recovery::RECOVERY_HANDLE_FLAG_TEST_LOCK",
+      "from_hash": "76c15d8d1caf564c5a25195ccc5714cf11726c3b0df1ac9b6460bd4cf3eb8595",
+      "to_hash": "f3edc85ffb2883e30ad9d0ea1ad8f1ce901fa48a7834e841f168f1598e5f64ad",
+      "reason": "visibility only: pub(super) so src/store/ladybug/tests.rs:20510-20685 still serializes the tests that read the counter"
+    },
+    {
+      "from_key": "struct:store::ladybug::PairPreserveFailure",
+      "to_key": "struct:store::ladybug::wal_recovery::PairPreserveFailure",
+      "from_hash": "db8e1db202f42d038111b133e592b1abbd96a63fe71205054439373c8782bbdb",
+      "to_hash": "cd1b1f49d1d71cb93e473fcc9560f5e79babcfa7d91c0f91bbfa05b98da223fc",
+      "reason": "visibility only: pub(super) so the widened `preserve_wal_pair` signature does not expose a more private type (private_interfaces); only its Display/Error impls are used outside"
+    },
+    {
+      "from_key": "struct:store::ladybug::PreservedPair",
+      "to_key": "struct:store::ladybug::wal_recovery::PreservedPair",
+      "from_hash": "9a46d44d520c3de54a088572fe1e389e7d4246d88cad3d98ec3f74d845d18339",
+      "to_hash": "ba48193a10c3535de5eddda0065dd5d84717d4edb60c7f14ce8a8f4d456b8114",
+      "reason": "visibility only: pub(super) struct and pub(super) `active`/`frozen` fields so the root reads `preserved.active` and src/store/ladybug/wal_preservation.rs:90 builds the literal"
+    },
+    {
+      "from_key": "struct:store::ladybug::QuarantinedSide",
+      "to_key": "struct:store::ladybug::wal_recovery::QuarantinedSide",
+      "from_hash": "7cd238e4f94da887d4ee48d79c642d45de30280c0e5a74ebef27076826f583b3",
+      "to_hash": "82f6dcae0e001da28c4ff469f5fd95c62e5872f7efaad7f5726b0f83f604ea47",
+      "reason": "visibility only: pub(super) struct and pub(super) `artifact`/`message` fields so src/store/ladybug/wal_preservation.rs:173-196 reads the quarantine result"
+    }
+  ]
+}
