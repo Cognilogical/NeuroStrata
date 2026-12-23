@@ -915,20 +915,29 @@ pub fn session_start_sections(
     if dropped_ids.is_empty() {
         return (handoff, golden);
     }
-    // Set aside the notice's smallest form (count and pointer), sized for the
-    // count actually left out, so a rule that fits beside the real notice is
-    // kept. Setting room aside can only leave more out; when that count needs
-    // another digit, size for it and pack again.
-    let mut sized_for = dropped_ids.len();
-    let (mut golden, dropped_ids) = loop {
-        let reserve = golden_rules_short_notice(sized_for).len() + 1;
-        let (golden, dropped_ids) =
+    // Set aside the notice's smallest form (count and pointer), so a rule that
+    // fits beside the real notice is kept. Its size depends only on how many
+    // digits the count left out has, and that count need not grow as the room
+    // shrinks (a rule too big for the smaller room is skipped, not a stop).
+    // So try each digit width the count can have and keep the packing that
+    // shows the most rules among those whose own notice fits its room.
+    let mut best: Option<(Vec<String>, Vec<String>)> = None;
+    let mut width_count = 1usize;
+    while width_count <= golden_rules.len() {
+        let reserve = golden_rules_short_notice(width_count).len() + 1;
+        let (lines, left_out) =
             pack_golden_rules(golden_rules, budget.saturating_sub(reserve), render);
-        if golden_rules_short_notice(dropped_ids.len()).len() < reserve {
-            break (golden, dropped_ids);
+        let fits = golden_rules_short_notice(left_out.len()).len() < reserve;
+        let more = match &best {
+            Some((shown, _)) => lines.len() > shown.len(),
+            None => true,
+        };
+        if fits && more {
+            best = Some((lines, left_out));
         }
-        sized_for = dropped_ids.len();
-    };
+        width_count = width_count.saturating_mul(10);
+    }
+    let (mut golden, dropped_ids) = best.unwrap_or((golden, dropped_ids));
     let packed: usize = golden.iter().map(|line| line.len() + 1).sum();
     // The ids get every byte the rules left; the newline is charged here.
     let notice = golden_rules_dropped_notice(
@@ -1113,6 +1122,35 @@ mod session_start_section_tests {
         assert_eq!(golden.len(), 10, "{golden:?}");
         assert!(golden[8].starts_with("[rule] r8: "), "{golden:?}");
         assert_eq!(golden[9], golden_rules_short_notice(1));
+        let used: usize = golden.iter().map(|l| l.len() + 1).sum();
+        assert!(used <= SESSION_START_SECTION_MAX_BYTES, "{used}");
+    }
+
+    #[test]
+    fn session_start_keeps_the_most_rules_when_a_narrower_notice_skips_a_rule() {
+        // r0 fits the whole budget alone but not beside any notice, so room
+        // set aside skips it. Ten more rules then fill the room beside the
+        // one-rule notice exactly; room sized for "+10" (the count left out
+        // before any room is set aside) would also drop the last of them.
+        let r1 = golden_rules_short_notice(1).len() + 1;
+        let budget = SESSION_START_SECTION_MAX_BYTES;
+        let prefix = |id: &str| format!("[rule] {id}: ").len();
+        let mut rules = vec![rule("r0", &"x".repeat(budget - r1 - prefix("r0")))];
+        let mut used = 0usize;
+        for i in 1..10 {
+            let id = format!("r{i}");
+            rules.push(rule(&id, &"a".repeat(400 - prefix(&id))));
+            used += 401;
+        }
+        let last_len = budget - r1 - used - 1;
+        rules.push(rule("r10", &"b".repeat(last_len - prefix("r10"))));
+        let (_, golden) = session_start_sections(None, &rules);
+        assert_eq!(golden.len(), 11, "{golden:?}");
+        assert!(golden[9].starts_with("[rule] r10: "), "{golden:?}");
+        assert!(
+            golden[10].starts_with("(+1 more Golden Rules"),
+            "{golden:?}"
+        );
         let used: usize = golden.iter().map(|l| l.len() + 1).sum();
         assert!(used <= SESSION_START_SECTION_MAX_BYTES, "{used}");
     }
@@ -6911,8 +6949,9 @@ async fn build_task_graph_context_with_rules(
             // never as a cut search snippet (also when the rules read failed,
             // the caller may not read it, or it lost content deduplication).
             || qualifies_as_golden_rule(namespace, &r.payload)
-            || ((r.payload.memory_type == "rule" || r.payload.memory_type == "guard_rule")
-                && !rule_hit_is_visible(rules.visibility, &r.payload))
+            // Every hit, not only a rule, is quoted only when the caller may
+            // read it (a stored copy: only when it is unrestricted).
+            || !rule_hit_is_visible(rules.visibility, &r.payload)
             || crate::registry::is_registry_row(&r.payload.metadata)
             || crate::handlers::archive_memory::is_archived(&r.payload)
         {
@@ -7036,8 +7075,14 @@ async fn build_task_graph_context_with_rules(
             excluded_ids.insert(id.to_string());
         }
     }
-    let conceptual_bridges =
-        synthesize_conceptual_bridges(store, namespace, &retrieved_hits, &excluded_ids).await;
+    let conceptual_bridges = synthesize_conceptual_bridges(
+        store,
+        namespace,
+        &retrieved_hits,
+        &excluded_ids,
+        rules.visibility,
+    )
+    .await;
 
     // Context-budgeted (<= 1200 chars) unrestricted Project Thesis & matched SKOS concepts (`neurostrata-f0bn`).
     let (project_thesis, domain_concepts, mut taxonomy_prompt) =
@@ -7675,6 +7720,7 @@ async fn synthesize_conceptual_bridges(
     namespace: &str,
     items: &[Value],
     excluded_ids: &HashSet<String>,
+    visibility: RuleHitVisibility<'_>,
 ) -> Value {
     let mut bridges: Vec<Value> = Vec::new();
     let mut seen_targets: HashSet<String> = HashSet::new();
@@ -7757,12 +7803,25 @@ async fn synthesize_conceptual_bridges(
                 // governs, location) is available for token extraction.
                 // A target that is a Golden Rule, or that cannot be read to
                 // tell, is never shown: a bridge would be a cut copy of it.
+                // Nor is one the caller may not read.
                 let target_metadata = match ladybug.get(namespace, target_id).await {
-                    Ok(Some((_, payload))) if !qualifies_as_golden_rule(namespace, &payload) => {
+                    Ok(Some((_, payload)))
+                        if !qualifies_as_golden_rule(namespace, &payload)
+                            && rule_hit_is_visible(visibility, &payload) =>
+                    {
                         payload.metadata
                     }
                     _ => continue,
                 };
+                // The path names the via row, so a memory row there must be
+                // readable too (a graph node that is no memory row names none).
+                match ladybug.get(namespace, via_id).await {
+                    Ok(Some((_, payload))) if !rule_hit_is_visible(visibility, &payload) => {
+                        continue
+                    }
+                    Err(_) => continue,
+                    _ => {}
+                }
                 let target_location = target_metadata
                     .get("location")
                     .and_then(|v| v.as_str())
@@ -32402,6 +32461,71 @@ exit 0
         assert!(!ctx.to_string().contains("legacy-rule-fact"), "{ctx}");
     }
 
+    /// A restricted row that is no rule is quoted only to a caller who may
+    /// read it, and never in a stored copy.
+    #[tokio::test]
+    async fn a_restricted_fact_arrives_only_to_a_caller_who_may_read_it() {
+        let store = temp_store().await;
+        store.init("MyProj").await.expect("create the schema");
+        let content = format!("the staging key lives in the vault {}", "x".repeat(40));
+        let vector = StubEmbedder.embed(&content).await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                "alice-fact",
+                vector.clone(),
+                MemoryPayload {
+                    content: content.clone(),
+                    user_id: "alice".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "visible_to": ["alice"] }),
+                },
+            )
+            .await
+            .expect("seed the restricted fact");
+        let payload = MemoryPayload {
+            content: content.clone(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let for_caller = |who: &'static str| {
+            let store = store.clone();
+            let vector = vector.clone();
+            let payload = payload.clone();
+            async move {
+                build_task_graph_context_reusing_rules(
+                    &store,
+                    "MyProj",
+                    "task-1",
+                    &vector,
+                    &payload,
+                    who,
+                    (&[], None),
+                )
+                .await
+            }
+        };
+        let (ctx, prompt) = for_caller("kenton").await;
+        assert!(!prompt.contains("alice-fact"), "{prompt}");
+        assert!(!ctx.to_string().contains("alice-fact"), "{ctx}");
+        let (ctx, _) = for_caller("alice").await;
+        assert!(
+            ctx.to_string().contains("alice-fact"),
+            "the owner sees it: {ctx}"
+        );
+        let (ctx, prompt) =
+            build_task_graph_context_public(&store, "MyProj", "task-1", &vector, &payload).await;
+        assert!(!prompt.contains("alice-fact"), "{prompt}");
+        assert!(!ctx.to_string().contains("alice-fact"), "{ctx}");
+    }
+
     /// Two sessions share one folder: the file's handoff is the one of the
     /// task its top level names, whatever the other session does.
     #[tokio::test]
@@ -44077,6 +44201,104 @@ exit 0
             "the archived rule snippet must not appear in the recomputed prompt: {}",
             prompt_after
         );
+    }
+
+    /// A bridge shows its target's snippet and names its via row: neither may
+    /// be a row the caller cannot read, rule or not, pinned or not.
+    #[tokio::test]
+    async fn a_bridge_never_shows_a_row_the_caller_cannot_read() {
+        let store = store_with_namespace("probe").await;
+        let row = |content: &str, owner: &str, memory_type: &str, metadata: Value| MemoryPayload {
+            content: content.to_string(),
+            user_id: owner.to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        for (id, payload) in [
+            (
+                "mem-seed",
+                row(
+                    "harness adapter",
+                    "owner",
+                    "code_ast",
+                    json!({"domain": "frontend"}),
+                ),
+            ),
+            (
+                "mem-via",
+                row(
+                    "adapter entry point",
+                    "owner",
+                    "code_ast",
+                    json!({"domain": "frontend"}),
+                ),
+            ),
+            (
+                "alice-rule",
+                row(
+                    "alice's billing rule",
+                    "alice",
+                    "rule",
+                    json!({"domain": "billing", "visible_to": ["alice"]}),
+                ),
+            ),
+        ] {
+            store
+                .upsert("probe", id, vec![0.0f32; 4], payload)
+                .await
+                .expect("seed row");
+        }
+        let ladybug = VectorStore::as_any(&*store)
+            .downcast_ref::<LadybugStore>()
+            .expect("test store is a LadybugStore");
+        for (rel, a, b) in [
+            ("DEPENDS_ON", "mem-seed", "mem-via"),
+            ("RELATES_TO", "mem-via", "alice-rule"),
+        ] {
+            let q = format!(
+                "MERGE (a:Memory {{id: '{a}'}}), (b:Memory {{id: '{b}'}}) MERGE (a)-[r:{rel} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
+            );
+            ladybug
+                .with_conn(move |conn| {
+                    conn.query(&q)?;
+                    Ok(())
+                })
+                .await
+                .expect("seed edge");
+        }
+        let items = vec![json!({"id": "mem-seed", "metadata": {"domain": "frontend"}})];
+        let none = HashSet::new();
+        let ids = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|b| b.get("id").and_then(Value::as_str).map(String::from))
+                .collect()
+        };
+        let for_alice = synthesize_conceptual_bridges(
+            &store,
+            "probe",
+            &items,
+            &none,
+            RuleHitVisibility::Principal("alice"),
+        )
+        .await;
+        assert_eq!(
+            ids(&for_alice),
+            vec!["alice-rule"],
+            "the path exists: {for_alice}"
+        );
+        for visibility in [
+            RuleHitVisibility::Principal("kenton"),
+            RuleHitVisibility::Public,
+        ] {
+            let bridges =
+                synthesize_conceptual_bridges(&store, "probe", &items, &none, visibility).await;
+            assert!(ids(&bridges).is_empty(), "{bridges}");
+        }
     }
 
     /// Wave 3 / Task 3.1: `build_task_graph_context` partitions retrieved items into
