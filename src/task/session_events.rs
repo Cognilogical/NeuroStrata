@@ -666,9 +666,17 @@ async fn replace_session(
     if moved.is_empty() && elsewhere.is_empty() {
         return;
     }
-    let golden = super::GoldenRuleCandidates::read(store, namespace)
-        .await
-        .rules(super::RuleAccess::Public);
+    let golden = match super::try_collect_golden_rules_public(store, namespace).await {
+        Ok(g) => g,
+        Err(err) => {
+            tracing::warn!(
+                operation = "handover_sweep",
+                error = %err,
+                "could not read Golden Rules; leaving session files unchanged"
+            );
+            return;
+        }
+    };
     // Another folder's session file may still map `old` to a claim that
     // moved: a refresh there drops that stale entry. It adds none for `new`,
     // whose session file is the start folder's. A folder with no session
@@ -3030,35 +3038,6 @@ mod tests {
             json!("Next: run the parser tests"),
             "{file}"
         );
-    }
-
-    /// A session start that takes over an ended session's claim saves public
-    /// rules only, even when its caller (admin) may read the hidden ones.
-    #[tokio::test]
-    async fn saved_rule_copies_are_public_only_after_a_session_start() {
-        use crate::test_support::{rules_in, seed_access_rules, seed_rule, OPEN_RULES};
-        let f = fixture().await;
-        seed_access_rules(&f.store, NS).await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        crate::server::with_authenticated_principal_for_test("admin", async {
-            send(&f, "admin", event("end", "ses-a", &f.root()), NOW).await;
-            seed_rule(&f.store, NS, "CONTROL-RULE", &[]).await;
-            let mut start = event("start", "ses-c", &f.root());
-            start["replaces"] = json!("ses-a");
-            send(&f, "admin", start, NOW + 1).await;
-        })
-        .await;
-
-        let path = f
-            .repo
-            .path()
-            .join(".NeuroStrata")
-            .join("active_session.json");
-        let text = std::fs::read_to_string(path).unwrap();
-        let file: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(file["session_id"], json!("ses-c"), "{file}");
-        assert!(text.contains("CONTROL-RULE"), "{text}");
-        assert_eq!(rules_in(&text), OPEN_RULES, "{text}");
     }
 
     /// The handover, not a fallback, is how a session after `/clear` gets

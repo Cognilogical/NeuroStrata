@@ -127,6 +127,9 @@ pub fn resolve_principal(
 
 /// §5.6 / metadata helper — extract visible_to array as Vec<String>.
 pub fn extract_visible_to(metadata: &Value) -> Vec<String> {
+    if is_damaged_metadata(metadata) {
+        return vec![DAMAGED_METADATA_PRINCIPAL.to_string()];
+    }
     let Some(v) = metadata.get("visible_to") else {
         return Vec::new(); // absent => unrestricted
     };
@@ -162,6 +165,9 @@ pub fn extract_visible_to(metadata: &Value) -> Vec<String> {
 /// default to role "viewer"; {principal, role} objects carry their role
 /// (unknown/missing roles coerce to "viewer").
 pub fn extract_acl_with_roles(metadata: &Value) -> Vec<(String, String)> {
+    if is_damaged_metadata(metadata) {
+        return vec![(DAMAGED_METADATA_PRINCIPAL.to_string(), "viewer".to_string())];
+    }
     let Some(v) = metadata.get("visible_to") else {
         return Vec::new(); // absent => unrestricted
     };
@@ -357,21 +363,35 @@ pub fn can_execute_action_on_row(
     )
 }
 
+/// Marker key placed on a synthetic metadata object when the stored JSON was
+/// damaged/non-empty but unparseable. This must never be treated as public.
+pub const DAMAGED_METADATA_SENTINEL_KEY: &str = "__ns_damaged_metadata__";
+/// Principal token used in the synthetic ACL for damaged metadata.
+pub const DAMAGED_METADATA_PRINCIPAL: &str = "__damaged_metadata__";
+
+/// A metadata value that fails closed for non-admin visibility checks.
+pub fn damaged_metadata_sentinel() -> Value {
+    serde_json::json!({
+        DAMAGED_METADATA_SENTINEL_KEY: true,
+        "visible_to": [DAMAGED_METADATA_PRINCIPAL]
+    })
+}
+
+/// True when `metadata` is the synthetic fail-closed sentinel for damaged JSON.
+pub fn is_damaged_metadata(metadata: &Value) -> bool {
+    metadata
+        .get(DAMAGED_METADATA_SENTINEL_KEY)
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 /// §5.6 — restricted when visible_to non-empty and lacks wildcard.
 pub fn is_restricted(metadata: &Value) -> bool {
+    if is_damaged_metadata(metadata) {
+        return true;
+    }
     let acl = extract_visible_to(metadata);
     !acl.is_empty() && !acl.iter().any(|e| e == "*")
-}
-
-/// Whether `principal` may be shown this rule.
-pub fn may_read_rule(principal: &str, user_id: &str, metadata: &Value) -> bool {
-    can_read_memory(principal, user_id, metadata)
-}
-
-/// Whether a copy of this rule may be saved where any caller can read it. Not
-/// "may anonymous read it": anonymous can own a restricted rule.
-pub fn is_public_rule(metadata: &Value) -> bool {
-    !is_restricted(metadata)
 }
 
 /// §5.6 — publish allowed when unrestricted, wildcard, or peer intersection.
@@ -404,6 +424,24 @@ pub(crate) mod tests {
     fn allowed_stranger_restricted() {
         assert!(!allowed("bob", "alice", "viewer", &["alice".into()]));
         assert!(!allowed("bob", "alice", "editor", &["alice".into()]));
+    }
+
+    #[test]
+    fn damaged_metadata_is_fail_closed_but_admin_and_owner_pass() {
+        let damaged = damaged_metadata_sentinel();
+        assert!(is_damaged_metadata(&damaged));
+        assert!(is_restricted(&damaged));
+        assert_eq!(
+            extract_visible_to(&damaged),
+            vec![DAMAGED_METADATA_PRINCIPAL.to_string()]
+        );
+        assert_eq!(
+            extract_acl_with_roles(&damaged),
+            vec![(DAMAGED_METADATA_PRINCIPAL.to_string(), "viewer".to_string())]
+        );
+        assert!(!can_read_memory("stranger", "alice", &damaged));
+        assert!(can_read_memory("admin", "alice", &damaged));
+        assert!(can_read_memory("alice", "alice", &damaged));
     }
 
     #[test]
@@ -999,37 +1037,5 @@ pub(crate) mod tests {
         ));
         assert!(can_execute_action_on_row("alice", "alice", "owner", &meta));
         assert!(can_execute_action_on_row("admin", "alice", "owner", &meta));
-    }
-
-    #[test]
-    fn rule_access_predicates() {
-        let restricted = serde_json::json!({"visible_to": ["bob"]});
-        for (principal, may_read) in [
-            ("alice", true),
-            ("bob", true),
-            ("admin", true),
-            ("mallory", false),
-            ("anonymous", false),
-        ] {
-            assert_eq!(
-                may_read_rule(principal, "alice", &restricted),
-                may_read,
-                "{principal}"
-            );
-        }
-        assert!(!is_public_rule(&restricted));
-        // A list of the wrong type is not public and opens to no stranger.
-        let wrong_type = serde_json::json!({"visible_to": "bob"});
-        assert!(!is_public_rule(&wrong_type));
-        assert!(!may_read_rule("mallory", "alice", &wrong_type));
-        for public in [
-            serde_json::json!({}),
-            Value::Null,
-            serde_json::json!({"visible_to": []}),
-            serde_json::json!({"visible_to": ["*"]}),
-            serde_json::json!({"visible_to": [{"principal": "*"}]}),
-        ] {
-            assert!(is_public_rule(&public), "{public}");
-        }
     }
 }

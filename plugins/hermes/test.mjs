@@ -249,7 +249,6 @@ function createMockDaemonServer(port = 0, { taskListMode = 'error' } = {}) {
                           tasks: [
                             {
                               id: 'task-h1',
-                              session_id: 'ses-h1',
                               status: 'in_progress',
                               subagent_prompt_injection:
                                 '### Hermes daemon injection'

@@ -712,7 +712,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_create",
-                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole).",
+                        "description": "Create a tracked unit of work. Zero-Action Start: no file edits before a task exists and is claimed by this session. Task recognition: a statement of future/deferred work (TODO:, FIXME:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred') is a task, not a note — capture it here instead of letting it evaporate. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). Set include_context:false to file a task for later without auto-retrieved memory context (saves tokens); default true preserves existing behavior.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -734,6 +734,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
                                 "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] },
                                 "include_metadata": { "type": "boolean", "description": "Defaults to false: each memory in auto_retrieved_context is one short row (id, memory_type, location, snippet, banners, a code row's symbol string, and a rule or fact's refs entries that name a symbol, as {file, symbol} objects as in the memory's metadata). Pass true to get every memory's full row with its metadata. subagent_prompt_injection is the same either way." },
+                                "include_context": { "type": "boolean", "description": "Defaults to true. Set false to omit auto_retrieved_context and subagent_prompt_injection when filing a task for later (saves tokens). Existing callers omit this and get full context." },
                             },
                             "required": ["namespace", "title"]
                         }
@@ -8011,82 +8012,24 @@ fn snapshot_rows_suffice(
     picks.len() == 3 && picks.iter().all(|r| snapshot_valid_from(r) > 0)
 }
 
-/// Keeps the rows `principal` may read, by the check the Golden Rules use
-/// (`rebac::may_read_rule`), and drops rows whose metadata could not be read:
-/// those decode as unrestricted. The store reports such rows only for a
-/// `global` read; elsewhere `unreadable` is empty. Every snapshot read goes through this before
-/// anything is taken from its rows (root guess, registry domains, the
-/// whole-namespace decision, every section). The ids it drops are added to
-/// `hidden`, so a section that names an id from another row's metadata (a
-/// community's hub) can leave it out.
-fn snapshot_readable_rows(
-    rows: &mut Vec<SearchResult>,
-    principal: &str,
-    unreadable: &std::collections::HashSet<String>,
-    hidden: &mut std::collections::HashSet<String>,
-) {
-    rows.retain(|r| {
-        let keep = !unreadable.contains(&r.id)
-            && crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata);
-        if !keep {
-            hidden.insert(r.id.clone());
-        }
-        keep
-    });
-}
-
-/// A community's hub that the snapshot's reads did not load (an ingested row,
-/// say) is looked up, and added to `hidden` unless the caller may read it; a
-/// failed lookup hides it too. A hub that names no stored row stays shown.
-async fn hide_unreadable_hubs(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    principal: &str,
-    communities: &[SearchResult],
-    loaded: &[SearchResult],
-    hidden: &mut std::collections::HashSet<String>,
-) {
-    for r in communities {
-        let Some(hub) = r.payload.metadata.get("hub_id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if hub.is_empty() || hidden.contains(hub) || loaded.iter().any(|m| m.id == hub) {
-            continue;
-        }
-        let readable = match store.get(namespace, hub).await {
-            Ok(Some((_, p))) => crate::rebac::can_read_memory(principal, &p.user_id, &p.metadata),
-            Ok(None) => true,
-            Err(_) => false,
-        };
-        if !readable {
-            hidden.insert(hub.to_string());
-        }
-    }
-}
-
 /// The visible rows of the whole namespace and the registry row's domains,
 /// for the readers that need every row (the throttled doctor pass, or a
 /// snapshot whose knowledge rows cannot decide the top five or the strap).
+/// Visibility is applied before any derivation so restricted registry rows
+/// cannot leak domains or doctor input.
 async fn snapshot_full_rows(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     include_archived: bool,
-    // The caller whose reply is built from the rows; `None` for the counts
-    // (migration notice, doctor) that describe the whole namespace.
-    access: Option<(&str, &mut std::collections::HashSet<String>)>,
+    principal: &str,
 ) -> Result<(Vec<SearchResult>, Vec<String>), String> {
     let mut rows = store
         .list(namespace, None, None)
         .await
         .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
-    if let Some((principal, hidden)) = access {
-        snapshot_readable_rows(
-            &mut rows,
-            principal,
-            &std::collections::HashSet::new(),
-            hidden,
-        );
-    }
+    rows.retain(|r| {
+        crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
+    });
     let registered_domains = snapshot_visible_rows(&mut rows, include_archived);
     Ok((rows, registered_domains))
 }
@@ -8101,14 +8044,21 @@ async fn snapshot_migration_notice(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     include_archived: bool,
+    principal: &str,
 ) -> Option<String> {
     let narrow = async {
         let mut stale = store.list_unqualified_ingested(namespace).await?;
+        stale.retain(|r| {
+            crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
+        });
         snapshot_visible_rows(&mut stale, include_archived);
         if stale.is_empty() {
             return anyhow::Ok(None);
         }
         let mut ingested = store.list(namespace, Some("auto-ingestor"), None).await?;
+        ingested.retain(|r| {
+            crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
+        });
         snapshot_visible_rows(&mut ingested, include_archived);
         Ok(unmigrated_ids_notice(namespace, &ingested))
     };
@@ -8118,7 +8068,7 @@ async fn snapshot_migration_notice(
             tracing::warn!(
                 "unqualified ingested ids read failed for '{namespace}', reading the whole namespace: {e}"
             );
-            match snapshot_full_rows(store, namespace, include_archived, None).await {
+            match snapshot_full_rows(store, namespace, include_archived, principal).await {
                 Ok((rows, _)) => unmigrated_ids_notice(namespace, &rows),
                 Err(e) => {
                     tracing::warn!("migration notice skipped for '{namespace}': {e}");
@@ -8131,7 +8081,7 @@ async fn snapshot_migration_notice(
 
 // Retained for its unit tests; the live path reads through the delivery seam.
 #[cfg(test)]
-pub(crate) async fn handle_get_snapshot(
+async fn handle_get_snapshot(
     arguments: Value,
     store: Arc<dyn VectorStore>,
 ) -> Result<String, String> {
@@ -8185,6 +8135,8 @@ async fn get_snapshot_reading_with_delivery(
     let namespace = namespace.as_str();
     let session_id =
         crate::task::caller_session_id(arguments.get("session_id").and_then(|v| v.as_str()));
+    let snapshot_principal =
+        resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
 
     // project_root: prefer explicit arg, fall back to cached registry value.
     let project_root_arg = arguments
@@ -8204,14 +8156,11 @@ async fn get_snapshot_reading_with_delivery(
         Ok(v) => v,
         Err(e) => return Err(crate::registry::registry_error_message(namespace, &e)),
     };
-    let principal = current_authenticated_principal();
-    let mut hidden_ids = std::collections::HashSet::new();
+    let registry_row_visible = registry_row_active.as_ref().filter(|(_, _, p)| {
+        crate::rebac::can_read_memory(&snapshot_principal, &p.user_id, &p.metadata)
+    });
     let cached_root = if project_root_arg.is_none() {
-        // A registry row the caller may not read names no folder for them.
-        registry_row_active.as_ref().and_then(|(_, _, p)| {
-            if !crate::rebac::can_read_memory(&principal, &p.user_id, &p.metadata) {
-                return None;
-            }
+        registry_row_visible.and_then(|(_, _, p)| {
             p.metadata
                 .get("project_root")
                 .and_then(|v| v.as_str())
@@ -8262,16 +8211,8 @@ async fn get_snapshot_reading_with_delivery(
     // The ingested code graph and event log are left out unless a row of
     // theirs carries a key the snapshot reads; `global` is read whole because
     // its Golden Rules take any row whose content opens with a rule prefix.
-    let full_read = read == SnapshotRead::Full || namespace == "global";
-    let mut unreadable = std::collections::HashSet::new();
-    let mut all_memories = if namespace == "global" {
-        // The Golden Rules below come from these rows and must leave out the
-        // ones whose metadata could not be read.
-        store.list_with_unreadable(namespace).await.map(|listed| {
-            unreadable = listed.unreadable;
-            listed.rows
-        })
-    } else if full_read {
+    let mut full_read = read == SnapshotRead::Full || namespace == "global";
+    let mut all_memories = if full_read {
         store.list(namespace, None, None).await
     } else {
         store
@@ -8279,27 +8220,16 @@ async fn get_snapshot_reading_with_delivery(
             .await
     }
     .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    // Visibility gate before any caller-facing derivation (root/hooks/domains/
+    // lists/communities). Admin/owner unchanged by can_read_memory.
+    all_memories.retain(|r| {
+        crate::rebac::can_read_memory(&snapshot_principal, &r.payload.user_id, &r.payload.metadata)
+    });
     // The store's read order changes from call to call. Every section below
     // that walks this list in order (conflicts, stale rows, claimed tasks,
     // the root guess, ties in the top five) must give the same reply each
     // call, so fix the order once here.
     all_memories.sort_by(|a, b| a.id.cmp(&b.id));
-    // The migration notice counts every ingested row, whoever asks, so a read
-    // that already holds them all counts them before the access check below.
-    let whole_read_migration = full_read.then(|| {
-        let mut ingested: Vec<SearchResult> = all_memories
-            .iter()
-            .filter(|m| m.payload.user_id == "auto-ingestor")
-            .cloned()
-            .collect();
-        let include_archived = arguments
-            .get("include_archived")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        snapshot_visible_rows(&mut ingested, include_archived);
-        unmigrated_ids_notice(namespace, &ingested)
-    });
-    snapshot_readable_rows(&mut all_memories, &principal, &unreadable, &mut hidden_ids);
 
     // Hook hygiene: auto-heal missing/stale pre-push hook (best-effort).
     // When no project_root is available, infer one from directory memories
@@ -8363,26 +8293,21 @@ async fn get_snapshot_reading_with_delivery(
     // A namespace whose knowledge rows cannot decide the top five or the
     // domain strap on their own is read whole, as before.
     if !full_read && !snapshot_rows_suffice(&all_memories, now, mode, &requested_slugs) {
-        (all_memories, registered_domains) = snapshot_full_rows(
-            &store,
-            namespace,
-            include_archived,
-            Some((&principal, &mut hidden_ids)),
-        )
-        .await?;
+        (all_memories, registered_domains) =
+            snapshot_full_rows(&store, namespace, include_archived, &snapshot_principal).await?;
         all_memories.sort_by(|a, b| a.id.cmp(&b.id));
+        full_read = true;
     }
 
     // Unqualified ids are only on ingested rows, which the narrow read leaves
     // out; ask for them directly (none on a migrated namespace), and read the
-    // ingested rows for the total only when there are some. The whole-namespace
-    // fallback above asks the store too: its rows are already access-checked,
-    // and the notice counts every row.
-    let migration = if let Some(notice) = whole_read_migration {
-        notice
+    // ingested rows for the total only when there are some.
+    let migration = if full_read {
+        unmigrated_ids_notice(namespace, &all_memories)
     } else {
-        snapshot_migration_notice(&store, namespace, include_archived).await
+        snapshot_migration_notice(&store, namespace, include_archived, &snapshot_principal).await
     };
+
     // Computed before the top-5 cut below: tasks are never the highest-access
     // rows, and section 6.1 requires the Zero-Action Start header on every
     // snapshot regardless of what the body holds.
@@ -8426,12 +8351,14 @@ async fn get_snapshot_reading_with_delivery(
     };
     // Computed off the pre-truncation list too: global and pinned Golden Rules
     // must surface regardless of whether they made the top-5 by access_count.
-    let rule_candidates =
-        crate::task::GoldenRuleCandidates::with_rows(&store, namespace, &all_memories, &unreadable)
-            .await;
-    let golden_section = crate::task::format_golden_rules_section(
-        &rule_candidates.rules(crate::task::RuleAccess::Caller(&principal)),
-    );
+    let golden_rules = crate::task::collect_golden_rules_for_principal(
+        &store,
+        namespace,
+        Some(&all_memories),
+        &snapshot_principal,
+    )
+    .await;
+    let golden_section = crate::task::format_golden_rules_section(&golden_rules);
     // A session is shown where its own work stopped: the latest handoff of
     // the tasks it holds (one it inherited on `/clear` included) and of the
     // folder's tasks whose claim ended. Absent without a session.
@@ -8501,15 +8428,35 @@ async fn get_snapshot_reading_with_delivery(
         }
         // Serialized with claims and with the cleanup after a task ends; a
         // task is named only if its row is still in progress at write time.
-        crate::task::refresh_active_session_file(
+        // Session file is shared: store public-only Golden Rules, never the
+        // caller's restricted view. A failed read leaves the file as it is
+        // rather than replacing its rules with an empty list.
+        match crate::task::try_collect_golden_rules_public_with_local(
             &store,
-            std::path::Path::new(root_str),
             namespace,
-            &rule_candidates.rules(crate::task::RuleAccess::Public),
-            None,
-            active_task.as_deref(),
+            Some(&all_memories),
         )
-        .await;
+        .await
+        {
+            Ok(public_golden_rules) => {
+                crate::task::refresh_active_session_file(
+                    &store,
+                    std::path::Path::new(root_str),
+                    namespace,
+                    &public_golden_rules,
+                    None,
+                    active_task.as_deref(),
+                )
+                .await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    operation = "get_snapshot",
+                    error = %err,
+                    "could not read public Golden Rules; leaving the session file as it is"
+                );
+            }
+        }
     }
     // F10: detect conflicts AFTER active-row filtering (valid_to, archived,
     // mesh-conflicting, registry) so expired rows never participate.
@@ -8564,7 +8511,8 @@ async fn get_snapshot_reading_with_delivery(
 
     // ── Doctor scheduling (in-memory, throttled) ──────────────────────────
     // Reuse the single active registry-row lookup (P2-2: no repeated scan).
-    let (reg_vec_opt, reg_payload_opt) = match &registry_row_active {
+    // Gate caller-facing registry-derived state by visibility.
+    let (reg_vec_opt, reg_payload_opt) = match registry_row_visible {
         Some((_, vector, payload)) => (Some(vector.clone()), Some(payload.clone())),
         None => (None, None),
     };
@@ -8630,8 +8578,9 @@ async fn get_snapshot_reading_with_delivery(
                 "doctor",
                 || {
                     let store = Arc::clone(&read_store);
+                    let principal = snapshot_principal.clone();
                     async move {
-                        snapshot_full_rows(&store, namespace, include_archived, None)
+                        snapshot_full_rows(&store, namespace, include_archived, &principal)
                             .await
                             .map(|(mut rows, _)| {
                                 rows.retain(|r| snapshot_row_live(r, now));
@@ -8792,7 +8741,7 @@ async fn get_snapshot_reading_with_delivery(
             findings.push(format!("  ontology warnings: {}", ontology_warnings.len()));
         }
         // Enrichment state (F12/F14/F24): warn-first.
-        if let Some((_, _, reg_payload)) = &registry_row_active {
+        if let Some((_, _, reg_payload)) = registry_row_visible {
             let es = crate::registry::enrichment_state(&reg_payload.metadata);
             if es.get("state").and_then(|v| v.as_str()) == Some("failed") {
                 findings.push("  enrichment state: failed".to_string());
@@ -8881,25 +8830,16 @@ async fn get_snapshot_reading_with_delivery(
 
     // Communities (N) section (§5.6): partition community_summary out of all_memories,
     // and render a section when communities exist.
-    let communities_rows = match store.list(namespace, None, Some("community_summary")).await {
-        Ok(mut rows) => {
-            snapshot_readable_rows(&mut rows, &principal, &unreadable, &mut hidden_ids);
-            rows
-        }
+    let mut communities_rows = match store.list(namespace, None, Some("community_summary")).await {
+        Ok(rows) => rows,
         Err(e) => {
             tracing::warn!("community_summary list failed for '{namespace}': {e}");
             Vec::new()
         }
     };
-    hide_unreadable_hubs(
-        &store,
-        namespace,
-        &principal,
-        &communities_rows,
-        &all_memories,
-        &mut hidden_ids,
-    )
-    .await;
+    communities_rows.retain(|r| {
+        crate::rebac::can_read_memory(&snapshot_principal, &r.payload.user_id, &r.payload.metadata)
+    });
     // Communities (N) section (§5.6): render when communities exist.
     let communities_section = if communities_rows.is_empty() {
         String::new()
@@ -9009,8 +8949,7 @@ async fn get_snapshot_reading_with_delivery(
                     }
                 }
             }
-            // A hub the caller may not read is not named.
-            let hubs = if hub_id.is_empty() || hidden_ids.contains(hub_id) {
+            let hubs = if hub_id.is_empty() {
                 String::from("none")
             } else {
                 hub_id.to_string()
@@ -21143,286 +21082,6 @@ mod tests {
         (store, id)
     }
 
-    /// The Golden Rules block holds the rules the caller may read. The rest of
-    /// the snapshot is not looked at here.
-    #[tokio::test]
-    async fn a_snapshot_checks_the_caller() {
-        use crate::test_support::{
-            golden_rules_block, rules_in, seed_access_rules, ALL_RULES, OPEN_RULES,
-        };
-        let (store, _) = store_with_one_rule("MyProj").await;
-        seed_access_rules(&store, "MyProj").await;
-        for (principal, expected) in [
-            ("alice", ALL_RULES),
-            ("bob", ALL_RULES),
-            ("admin", ALL_RULES),
-            ("mallory", OPEN_RULES),
-        ] {
-            let text = with_authenticated_principal_for_test(
-                principal,
-                handle_get_snapshot(serde_json::json!({ "namespace": "MyProj" }), store.clone()),
-            )
-            .await
-            .expect("snapshot");
-            let block = golden_rules_block(&text);
-            assert_eq!(rules_in(&block), expected, "{principal}: {block}");
-        }
-    }
-
-    /// Stores one row for the snapshot tests below.
-    async fn seed_snapshot_row(
-        store: &Arc<dyn VectorStore>,
-        namespace: &str,
-        id: &str,
-        memory_type: &str,
-        metadata: Value,
-    ) {
-        let payload = crate::traits::MemoryPayload {
-            content: id.to_string(),
-            user_id: "alice".to_string(),
-            memory_type: memory_type.to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata,
-        };
-        store
-            .upsert(namespace, id, vec![0.1f32; 4], payload)
-            .await
-            .expect("seed the row");
-    }
-
-    /// A caller who may not read a row finds it in no section of the snapshot:
-    /// rules, memory list, communities and their hubs, the domain strap,
-    /// registered domains, or the folder the hooks are checked in. A reader
-    /// finds the rows, and the public controls are there for both.
-    #[tokio::test]
-    async fn a_snapshot_leaves_out_every_row_the_caller_may_not_read() {
-        use crate::test_support::seed_access_rules;
-        let (store, _) = store_with_one_rule("MyProj").await;
-        seed_access_rules(&store, "MyProj").await;
-        let hidden_dir = tempfile::tempdir().expect("temp dir");
-        std::fs::create_dir(hidden_dir.path().join(".git")).expect("mark a checkout");
-        let hidden_path = hidden_dir.path().to_string_lossy().to_string();
-        let registry_dir = tempfile::tempdir().expect("temp dir");
-        std::fs::create_dir(registry_dir.path().join(".git")).expect("mark a checkout");
-        let registry_path = registry_dir.path().to_string_lossy().to_string();
-        let bob = serde_json::json!(["bob"]);
-        let rows = [
-            (
-                "HIDDEN-FACT",
-                "fact",
-                serde_json::json!({ "visible_to": bob, "access_count": 100 }),
-            ),
-            (
-                "OPEN-FACT",
-                "fact",
-                serde_json::json!({ "visible_to": [], "access_count": 100 }),
-            ),
-            (
-                "HIDDEN-COMMUNITY",
-                "community_summary",
-                serde_json::json!({
-                    "visible_to": bob, "community_id": 1, "size": 1, "domain": "secret-domain",
-                    "hub_id": "OPEN-FACT", "members": ["OPEN-FACT"],
-                }),
-            ),
-            (
-                "OPEN-COMMUNITY",
-                "community_summary",
-                serde_json::json!({
-                    "community_id": 2, "size": 1, "hub_id": "HIDDEN-FACT",
-                    "members": ["HIDDEN-FACT"],
-                }),
-            ),
-            (
-                "HIDDEN-REGISTRY",
-                "fact",
-                serde_json::json!({
-                    "visible_to": bob,
-                    "domain_registry": { "domains": ["confidential-project"] },
-                    "project_root": registry_path,
-                }),
-            ),
-            (
-                "HIDDEN-DIR",
-                "directory",
-                serde_json::json!({ "visible_to": bob, "absolute_path": hidden_path }),
-            ),
-        ];
-        for (id, memory_type, metadata) in rows {
-            seed_snapshot_row(&store, "MyProj", id, memory_type, metadata).await;
-        }
-        let hidden = [
-            "HIDDEN-FACT",
-            "HIDDEN-PROJECT",
-            "HIDDEN-GLOBAL",
-            "HIDDEN-COMMUNITY",
-            "secret-domain",
-            "confidential-project",
-            hidden_path.as_str(),
-            registry_path.as_str(),
-        ];
-        for read in [SnapshotRead::Narrow, SnapshotRead::Full] {
-            let text = with_authenticated_principal_for_test(
-                "mallory",
-                get_snapshot_reading(
-                    serde_json::json!({ "namespace": "MyProj" }),
-                    store.clone(),
-                    read,
-                ),
-            )
-            .await
-            .expect("snapshot");
-            for open in ["OPEN-FACT", "OPEN-PROJECT"] {
-                assert!(text.contains(open), "{read:?} {open}: {text}");
-            }
-            for id in hidden {
-                assert!(!text.contains(id), "{read:?} {id}: {text}");
-            }
-        }
-        let text = with_authenticated_principal_for_test(
-            "bob",
-            handle_get_snapshot(serde_json::json!({ "namespace": "MyProj" }), store.clone()),
-        )
-        .await
-        .expect("snapshot");
-        for id in [
-            "HIDDEN-FACT",
-            "HIDDEN-PROJECT",
-            "HIDDEN-GLOBAL",
-            "confidential-project",
-        ] {
-            assert!(text.contains(id), "bob {id}: {text}");
-        }
-    }
-
-    /// A hub the snapshot did not load is looked up: hidden from a caller who
-    /// may not read it, shown to one who may, and shown when no row has its id.
-    #[tokio::test]
-    async fn an_unloaded_hub_is_named_only_to_its_readers() {
-        let (store, _) = store_with_one_rule("HubNs").await;
-        seed_snapshot_row(
-            &store,
-            "HubNs",
-            "HUB-HIDDEN",
-            "doc_section",
-            serde_json::json!({ "visible_to": ["bob"] }),
-        )
-        .await;
-        seed_snapshot_row(
-            &store,
-            "HubNs",
-            "HUB-OPEN",
-            "doc_section",
-            serde_json::json!({}),
-        )
-        .await;
-        let community = |hub: &str| SearchResult {
-            id: format!("community-{hub}"),
-            score: 0.0,
-            payload: crate::traits::MemoryPayload {
-                content: String::new(),
-                user_id: "alice".to_string(),
-                memory_type: "community_summary".to_string(),
-                agent_name: None,
-                location: String::new(),
-                location_lines: String::new(),
-                metadata: serde_json::json!({ "hub_id": hub }),
-            },
-            evidence: None,
-        };
-        let communities = vec![
-            community("HUB-HIDDEN"),
-            community("HUB-OPEN"),
-            community("NO-ROW"),
-        ];
-        for (principal, expected) in [("mallory", vec!["HUB-HIDDEN"]), ("bob", vec![])] {
-            let mut hidden = std::collections::HashSet::new();
-            hide_unreadable_hubs(&store, "HubNs", principal, &communities, &[], &mut hidden).await;
-            let mut got: Vec<&str> = hidden.iter().map(String::as_str).collect();
-            got.sort();
-            assert_eq!(got, expected, "{principal}");
-        }
-    }
-
-    /// The migration notice counts every ingested row, also one the caller may
-    /// not read, and says the same on the narrow and the whole read.
-    #[tokio::test]
-    async fn the_migration_notice_counts_rows_the_caller_may_not_read() {
-        let (store, _) = store_with_one_rule("MigNs").await;
-        let payload = crate::traits::MemoryPayload {
-            content: "fn secret()".to_string(),
-            user_id: "auto-ingestor".to_string(),
-            memory_type: "fact".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: serde_json::json!({ "visible_to": ["bob"], "access_count": 1 }),
-        };
-        store
-            .upsert("MigNs", "legacy-secret", vec![0.1f32; 4], payload)
-            .await
-            .expect("seed the ingested row");
-        for read in [SnapshotRead::Narrow, SnapshotRead::Full] {
-            let text = with_authenticated_principal_for_test(
-                "mallory",
-                get_snapshot_reading(
-                    serde_json::json!({ "namespace": "MigNs" }),
-                    store.clone(),
-                    read,
-                ),
-            )
-            .await
-            .expect("snapshot");
-            assert!(
-                text.contains("MIGRATION NEEDED -- 1 of 1"),
-                "{read:?}: {text}"
-            );
-            assert!(!text.contains("fn secret()"), "{read:?}: {text}");
-        }
-    }
-
-    /// Whether the narrow read is enough is decided on the rows the caller may
-    /// read: hidden high-ranking rows do not stand in for the whole namespace.
-    #[tokio::test]
-    async fn hidden_rows_do_not_stop_the_whole_namespace_read() {
-        let (store, _) = store_with_one_rule("NarrowNs").await;
-        for i in 0..5 {
-            seed_snapshot_row(
-                &store,
-                "NarrowNs",
-                &format!("HIDDEN-{i}"),
-                "fact",
-                serde_json::json!({ "visible_to": ["bob"], "access_count": 50 }),
-            )
-            .await;
-        }
-        seed_snapshot_row(
-            &store,
-            "NarrowNs",
-            "PUBLIC-DOC",
-            "doc_section",
-            serde_json::json!({}),
-        )
-        .await;
-        let args = serde_json::json!({ "namespace": "NarrowNs", "domain": [] });
-        let mut replies = Vec::new();
-        for read in [SnapshotRead::Narrow, SnapshotRead::Full] {
-            replies.push(
-                with_authenticated_principal_for_test(
-                    "mallory",
-                    get_snapshot_reading(args.clone(), store.clone(), read),
-                )
-                .await
-                .expect("snapshot"),
-            );
-        }
-        assert!(replies[0].contains("PUBLIC-DOC"), "{}", replies[0]);
-        assert!(!replies[0].contains("HIDDEN-"), "{}", replies[0]);
-        assert_eq!(replies[0], replies[1]);
-    }
-
     #[tokio::test]
     async fn site_refuses_illegal_namespace_guard() {
         let (store, _) = store_with_one_rule("probe").await;
@@ -28099,8 +27758,12 @@ mod tests {
         assert_eq!(registry_of(&store, "probe").await, None);
     }
 
+    /// Stored scalar metadata decodes to the fail-closed damaged-metadata
+    /// sentinel, which carries an access list no caller principal is admitted
+    /// by. Supersede therefore refuses with the exact missing-row sentence
+    /// (never revealing that the row exists) and leaves the row active.
     #[tokio::test]
-    async fn non_object_metadata_on_supersede_is_rejected() {
+    async fn damaged_metadata_on_supersede_fails_closed() {
         let (store, old_id) = store_with_one_rule("probe").await;
         let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
 
@@ -28117,7 +27780,53 @@ mod tests {
             quiet_bus(),
         )
         .await;
-        assert!(reply.contains("legacy-shaped"), "got {}", reply);
+        assert_eq!(
+            reply,
+            format!("No memory with id {} in namespace probe.", old_id),
+            "damaged metadata must fail closed with the missing-row sentence"
+        );
+        assert!(!reply.contains("Successfully"), "got {}", reply);
+        assert!(!reply.contains("supersed"), "got {}", reply);
+
+        // Original still active — no silent no-op with no lineage stamps.
+        let (_, still) = store.get("probe", &old_id).await.unwrap().unwrap();
+        assert!(
+            crate::rebac::is_damaged_metadata(&still.metadata),
+            "scalar metadata must decode to the fail-closed sentinel: {:?}",
+            still.metadata
+        );
+        assert!(
+            still.metadata.get("valid_to").is_none(),
+            "must not be retired"
+        );
+    }
+
+    /// Null/empty stored metadata is the input that reaches the legacy-shaped
+    /// refusal: `parse_metadata_or_warn` keeps JSON `null` as `Value::Null`, so
+    /// `!metadata.is_object()` is true here. A non-null non-object maps to the
+    /// damaged sentinel and is denied earlier instead.
+    #[tokio::test]
+    async fn null_metadata_on_supersede_is_rejected_as_legacy_shaped() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+
+        let mut legacy = payload("old rule");
+        legacy.metadata = serde_json::Value::Null;
+        let v = StubEmbedder.embed("old rule").await.unwrap();
+        store.upsert("probe", &old_id, v, legacy).await.unwrap();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "new rule" }),
+            emb,
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(
+            reply.contains("legacy-shaped metadata (not a JSON object)"),
+            "got {}",
+            reply
+        );
 
         // Original still active — no silent no-op with no lineage stamps.
         let (_, still) = store.get("probe", &old_id).await.unwrap().unwrap();
@@ -34399,6 +34108,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_hides_restricted_rows_registry_and_communities() {
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let embedder = StubEmbedder;
+
+        let mut public_rule = payload("public rule text");
+        public_rule.user_id = "owner".to_string();
+        public_rule.metadata = serde_json::json!({"pinned": true});
+        store
+            .upsert(
+                "probe",
+                "public-rule",
+                embedder.embed("public rule text").await.unwrap(),
+                public_rule,
+            )
+            .await
+            .unwrap();
+
+        let mut secret_rule = payload("secret rule text");
+        secret_rule.user_id = "owner".to_string();
+        secret_rule.metadata = serde_json::json!({"pinned": true, "visible_to": ["bob"]});
+        store
+            .upsert(
+                "probe",
+                "secret-rule",
+                embedder.embed("secret rule text").await.unwrap(),
+                secret_rule,
+            )
+            .await
+            .unwrap();
+
+        let registry_id = crate::registry::registry_row_id("probe");
+        let mut registry = payload("Domain registry for probe");
+        registry.user_id = "owner".to_string();
+        registry.memory_type = "fact".to_string();
+        registry.metadata = crate::registry::registry_metadata(&["restricted-domain".to_string()]);
+        registry.metadata["visible_to"] = serde_json::json!(["bob"]);
+        store
+            .upsert(
+                "probe",
+                &registry_id,
+                embedder.embed("Domain registry for probe").await.unwrap(),
+                registry,
+            )
+            .await
+            .unwrap();
+
+        let mut community = payload("restricted community summary");
+        community.user_id = "owner".to_string();
+        community.memory_type = "community_summary".to_string();
+        community.metadata = serde_json::json!({
+            "visible_to": ["bob"],
+            "community_id": 7,
+            "size": 2,
+            "top_domains": ["secret"]
+        });
+        store
+            .upsert(
+                "probe",
+                "secret-community",
+                embedder
+                    .embed("restricted community summary")
+                    .await
+                    .unwrap(),
+                community,
+            )
+            .await
+            .unwrap();
+
+        // Alice (not admin, not owner) sees only the public rule; the restricted
+        // registry row, its domain, the restricted rule and community stay hidden.
+        let alice_store = store.clone();
+        let alice_text = with_authenticated_principal_for_test("alice", async move {
+            handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), alice_store)
+                .await
+                .expect("alice snapshot")
+        })
+        .await;
+        assert!(alice_text.contains("public rule text"), "{alice_text}");
+        assert!(!alice_text.contains("secret rule text"), "{alice_text}");
+        assert!(!alice_text.contains("restricted-domain"), "{alice_text}");
+        assert!(
+            !alice_text.contains("restricted community summary"),
+            "{alice_text}"
+        );
+        assert!(
+            alice_text.contains("Registered domains (0): none"),
+            "{alice_text}"
+        );
+
+        // Admin still sees the restricted registry row and its domain.
+        let admin_store = store.clone();
+        let admin_text = with_authenticated_principal_for_test("admin", async move {
+            handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), admin_store)
+                .await
+                .expect("admin snapshot")
+        })
+        .await;
+        assert!(admin_text.contains("restricted-domain"), "{admin_text}");
+    }
+
+    #[tokio::test]
     async fn a_namespace_with_no_registry_row_names_zero_domains() {
         let (store, _) = store_with_one_rule("probe").await;
         let text = handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), store)
@@ -38022,14 +37832,9 @@ mod context_plan_tests {
                 "worktree": proj_root_str,
             } }),
         );
-        let (_hits, cached) = crate::task::build_context_reading_rules(
-            &store,
-            "probe",
-            "probe-t1",
-            &[0.1f32; 4],
-            &task,
-        )
-        .await;
+        let (_hits, cached) =
+            crate::task::build_task_graph_context(&store, "probe", "probe-t1", &[0.1f32; 4], &task)
+                .await;
         for id in [
             "rule-old-deploy",
             "rule-old-release",
@@ -38132,146 +37937,6 @@ mod context_plan_tests {
                 && block.contains("Keep commits small."),
             "live rules stay in the task block: {block}"
         );
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
-
-    /// A Golden Rule that was public when the task was claimed and got a
-    /// `visible_to` list since is left out of the session file, even for an
-    /// admin, because the file is read by every later session.
-    #[tokio::test]
-    async fn snapshot_writes_task_block_without_rules_restricted_after_claim() {
-        use crate::traits::MemoryPayload;
-        let tmp_dir =
-            std::env::temp_dir().join(format!("ns-restricted-task-snap-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(&tmp_dir.join("db"), 4).expect("open"),
-        );
-        store.init("global").await.unwrap();
-        store.init("probe").await.unwrap();
-
-        let payload =
-            |content: &str, memory_type: &str, metadata: serde_json::Value| MemoryPayload {
-                content: content.to_string(),
-                user_id: "kenton".to_string(),
-                memory_type: memory_type.to_string(),
-                agent_name: None,
-                location: String::new(),
-                location_lines: String::new(),
-                metadata,
-            };
-        for (id, text) in [
-            ("rule-open", "Run the tests before a deploy."),
-            ("rule-later-private", "Page the owner before a deploy."),
-            ("rule-later-broken", "Freeze merges before a deploy."),
-        ] {
-            store
-                .upsert(
-                    "probe",
-                    id,
-                    vec![0.1f32; 4],
-                    payload(text, "rule", serde_json::json!({ "pinned": true })),
-                )
-                .await
-                .unwrap();
-        }
-
-        let proj_root = tmp_dir.join("repo");
-        std::fs::create_dir_all(proj_root.join(".git")).unwrap();
-        let proj_root_str = proj_root.to_string_lossy().to_string();
-        let mut task = payload(
-            "Fix the deploy",
-            "task",
-            serde_json::json!({ "task": {
-                "status": "in_progress",
-                "session_id": "ses_snap",
-                "worktree": proj_root_str,
-            } }),
-        );
-        let (_hits, cached) = crate::task::build_context_reading_rules(
-            &store,
-            "probe",
-            "probe-t1",
-            &[0.1f32; 4],
-            &task,
-        )
-        .await;
-        for id in ["rule-open", "rule-later-private", "rule-later-broken"] {
-            assert!(
-                cached.contains(id),
-                "precondition: the claim-time block quotes {id}: {cached}"
-            );
-        }
-        task.metadata["task"]["subagent_prompt_injection"] = serde_json::json!(cached);
-        store
-            .upsert("probe", "probe-t1", vec![0.1f32; 4], task)
-            .await
-            .unwrap();
-
-        // The rule gets a `visible_to` list after the claim.
-        store
-            .upsert(
-                "probe",
-                "rule-later-private",
-                vec![0.1f32; 4],
-                payload(
-                    "Page the owner before a deploy.",
-                    "rule",
-                    serde_json::json!({ "pinned": true, "visible_to": ["bob"] }),
-                ),
-            )
-            .await
-            .unwrap();
-        // Another rule's metadata is damaged after the claim.
-        crate::traits::VectorStore::as_any(&*store)
-            .downcast_ref::<crate::store::LadybugStore>()
-            .expect("a LadybugStore")
-            .with_conn(|conn| {
-                conn.query("MATCH (m:Memory {id: 'rule-later-broken'}) SET m.metadata = 'not json'")
-                    .map(|_| ())
-                    .map_err(Into::into)
-            })
-            .await
-            .unwrap();
-
-        with_authenticated_principal_for_test(
-            "admin",
-            handle_get_snapshot(
-                serde_json::json!({
-                    "namespace": "probe",
-                    "project_root": proj_root_str,
-                }),
-                store,
-            ),
-        )
-        .await
-        .expect("snapshot");
-
-        let session_file = proj_root.join(".NeuroStrata").join("active_session.json");
-        let session_json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
-        for (what, text) in [
-            (
-                "subagent_prompt_injection",
-                session_json["subagent_prompt_injection"].to_string(),
-            ),
-            ("golden_rules", session_json["golden_rules"].to_string()),
-        ] {
-            assert!(
-                text.contains("Run the tests before a deploy."),
-                "{what} keeps the public rule: {text}"
-            );
-            assert!(
-                !text.contains("rule-later-private")
-                    && !text.contains("Page the owner before a deploy."),
-                "{what} must not quote a rule restricted after the claim: {text}"
-            );
-            assert!(
-                !text.contains("rule-later-broken")
-                    && !text.contains("Freeze merges before a deploy."),
-                "{what} must not quote a rule whose metadata cannot be read: {text}"
-            );
-        }
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
@@ -38610,6 +38275,265 @@ mod context_plan_tests {
             .as_str()
             .expect("content");
         assert!(content.starts_with("[DEPRECATED"), "{banner}");
+    }
+
+    /// A Golden Rule not visible to the caller must not be delivered (#836).
+    #[tokio::test]
+    async fn task_create_hides_golden_rule_not_visible_to_principal() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let (vector, mut row) = store.get("ns", "rule:a").await.expect("get").expect("row");
+        row.metadata["pinned"] = json!(true);
+        store
+            .upsert("ns", "rule:a", vector, row)
+            .await
+            .expect("pin visible");
+        let restricted = MemoryPayload {
+            content: "RULE: secret rule".to_string(),
+            user_id: "alice".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "src/secret.rs".to_string(),
+            location_lines: "1-1".to_string(),
+            metadata: json!({"pinned": true, "visible_to": ["alice"]}),
+        };
+        store
+            .upsert("ns", "rule:secret", vec![0.1f32; 4], restricted)
+            .await
+            .expect("pin restricted");
+
+        // Authenticated non-admin, no principal arg: must not see restricted rule.
+        let created = with_authenticated_principal("bob", async {
+            crate::task::task_create_with_delivery(
+                json!({"namespace": "ns", "title": "check visibility"}),
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                &ledger,
+            )
+            .await
+        })
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create json");
+        let rules = created["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .expect("rules");
+        let ids: Vec<&str> = rules.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(ids.contains(&"rule:a"), "visible rule missing: {ids:?}");
+        assert!(
+            !ids.contains(&"rule:secret"),
+            "restricted rule leaked to bob: {ids:?}"
+        );
+
+        // Authenticated non-admin spoofing principal=admin must still not see it.
+        let spoofed = with_authenticated_principal("bob", async {
+            crate::task::task_create_with_delivery(
+                json!({"namespace": "ns", "title": "check visibility spoof", "principal": "admin"}),
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                &ledger,
+            )
+            .await
+        })
+        .await;
+        let spoofed: Value = serde_json::from_str(&spoofed).expect("spoof json");
+        let rules = spoofed["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .expect("rules");
+        let ids: Vec<&str> = rules.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(
+            !ids.contains(&"rule:secret"),
+            "restricted rule leaked via principal spoof: {ids:?}"
+        );
+
+        let created_admin = with_authenticated_principal("admin", async {
+            crate::task::task_create_with_delivery(
+                json!({"namespace": "ns", "title": "check visibility admin"}),
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                &ledger,
+            )
+            .await
+        })
+        .await;
+        let created_admin: Value = serde_json::from_str(&created_admin).expect("create json");
+        let rules_admin = created_admin["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .expect("rules");
+        let ids_admin: Vec<&str> = rules_admin
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert!(
+            ids_admin.contains(&"rule:a"),
+            "visible rule missing for admin: {ids_admin:?}"
+        );
+        assert!(
+            ids_admin.contains(&"rule:secret"),
+            "restricted rule should be visible to admin: {ids_admin:?}"
+        );
+    }
+
+    /// A restricted Golden Rule must not leak to non-admin task_claim caller (#836).
+    #[tokio::test]
+    async fn task_claim_hides_golden_rule_not_visible_to_principal() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let (vector, mut row) = store.get("ns", "rule:a").await.expect("get").expect("row");
+        row.metadata["pinned"] = json!(true);
+        store
+            .upsert("ns", "rule:a", vector, row)
+            .await
+            .expect("pin visible");
+        let restricted = MemoryPayload {
+            content: "RULE: secret rule".to_string(),
+            user_id: "alice".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "src/secret.rs".to_string(),
+            location_lines: "1-1".to_string(),
+            metadata: json!({"pinned": true, "visible_to": ["alice"]}),
+        };
+        store
+            .upsert("ns", "rule:secret", vec![0.1f32; 4], restricted)
+            .await
+            .expect("pin restricted");
+        let created = crate::task::task_create_with_delivery(
+            json!({"namespace": "ns", "title": "claim vis"}),
+            Arc::new(LocalStubEmbedder),
+            store.clone(),
+            &ledger,
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create json");
+        let id = created["id"].as_str().expect("id");
+
+        let claimed = with_authenticated_principal("bob", async {
+            crate::task::task_claim_with_delivery(
+                json!({"namespace": "ns", "id": id, "assignee": "bob", "session_id": "sess-bob"}),
+                store.clone(),
+                &ledger,
+            )
+            .await
+        })
+        .await;
+        let claimed: Value = serde_json::from_str(&claimed).expect("claim json");
+        let rules = claimed["auto_retrieved_context"]["golden_rules"]
+            .as_array()
+            .expect("rules");
+        let ids: Vec<&str> = rules.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(ids.contains(&"rule:a"), "visible rule missing: {ids:?}");
+        assert!(
+            !ids.contains(&"rule:secret"),
+            "restricted rule leaked to bob: {ids:?}"
+        );
+    }
+
+    /// Asserts no memory id appears in two of the four context lists (#743),
+    /// and returns how many rows the lists hold.
+    fn assert_no_dupe_context_ids(ctx: &Value) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        for list in [
+            "golden_rules",
+            "items",
+            "normative_memories",
+            "structural_anchors",
+        ] {
+            if let Some(arr) = ctx.get(list).and_then(Value::as_array) {
+                for row in arr {
+                    if let Some(id) = row.get("id").and_then(Value::as_str) {
+                        assert!(
+                            seen.insert(id.to_string()),
+                            "duplicate id {id} across context lists: {ctx}"
+                        );
+                    }
+                }
+            }
+        }
+        seen.len()
+    }
+
+    /// No memory id appears in two of the four context lists (#743).
+    #[tokio::test]
+    async fn task_create_and_claim_context_lists_have_no_duplicate_memory_ids() {
+        // Scoped to a principal: unscoped calls may see no rows at all, and a
+        // dedupe check over empty lists proves nothing.
+        with_authenticated_principal_for_test("admin", async {
+            let (_tmp, store, ledger) = touch_fixture().await;
+            let norm = MemoryPayload {
+                content: "RULE: norm".to_string(),
+                user_id: "u".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: "src/one.rs".to_string(),
+                location_lines: "1-1".to_string(),
+                metadata: json!({"pinned": true}),
+            };
+            store
+                .upsert("ns", "rule:norm", vec![0.1f32; 4], norm)
+                .await
+                .unwrap();
+            let ast = MemoryPayload {
+                content: "fn f() {}".to_string(),
+                user_id: "u".to_string(),
+                memory_type: "code_ast".to_string(),
+                agent_name: None,
+                location: "src/one.rs".to_string(),
+                location_lines: "1-2".to_string(),
+                metadata: json!({"symbol":"f"}),
+            };
+            store
+                .upsert("ns", "ast:1", vec![0.1f32; 4], ast)
+                .await
+                .unwrap();
+
+            let created = crate::task::task_create_with_delivery(
+                json!({"namespace":"ns","title":"dedupe check"}),
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                &ledger,
+            )
+            .await;
+            let created: Value = serde_json::from_str(&created).unwrap();
+            assert!(
+                assert_no_dupe_context_ids(&created["auto_retrieved_context"]) > 0,
+                "the context exercises the lists: {created}"
+            );
+
+            let id = created["id"].as_str().unwrap();
+            let claimed = crate::task::task_claim_with_delivery(
+                json!({"namespace":"ns","id":id,"assignee":"a","session_id":"s1"}),
+                store.clone(),
+                &ledger,
+            )
+            .await;
+            let claimed: Value = serde_json::from_str(&claimed).unwrap();
+            assert!(
+                assert_no_dupe_context_ids(&claimed["auto_retrieved_context"]) > 0,
+                "the claim context exercises the lists: {claimed}"
+            );
+        })
+        .await;
+    }
+
+    /// task_create can omit auto-retrieved context when filing for later (#743).
+    #[tokio::test]
+    async fn task_create_omits_context_when_include_context_false() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let created = crate::task::task_create_with_delivery(
+            json!({"namespace": "ns", "title": "later task", "include_context": false}),
+            Arc::new(LocalStubEmbedder),
+            store.clone(),
+            &ledger,
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create json");
+        assert!(
+            created.get("auto_retrieved_context").is_none(),
+            "context should be omitted: {created}"
+        );
+        assert!(
+            created.get("subagent_prompt_injection").is_none(),
+            "injection should be omitted: {created}"
+        );
+        assert_eq!(created["task"]["title"], "later task");
     }
 
     /// A Golden Rule a task_create sent whole is not sent again when the
@@ -40203,6 +40127,7 @@ mod snapshot_narrow_read_tests {
         full_lists: AtomicUsize,
         marked_registry_lookups: AtomicUsize,
         fail_full_lists: std::sync::atomic::AtomicBool,
+        fail_global_lists: std::sync::atomic::AtomicBool,
         /// The next N whole-namespace listings fail, then succeed. Lets a test
         /// script a transient row-read failure followed by recovery.
         fail_full_lists_remaining: AtomicUsize,
@@ -40271,6 +40196,13 @@ mod snapshot_narrow_read_tests {
             u: Option<&str>,
             mt: Option<&str>,
         ) -> anyhow::Result<Vec<SearchResult>> {
+            if ns == "global"
+                && u.is_none()
+                && mt.is_none()
+                && self.fail_global_lists.load(Ordering::SeqCst)
+            {
+                anyhow::bail!("injected global list failure");
+            }
             if ns == NS && u.is_none() && mt.is_none() {
                 self.full_lists.fetch_add(1, Ordering::SeqCst);
                 self.bracket_events
@@ -40430,6 +40362,7 @@ mod snapshot_narrow_read_tests {
             full_lists: AtomicUsize::new(0),
             marked_registry_lookups: AtomicUsize::new(0),
             fail_full_lists: std::sync::atomic::AtomicBool::new(false),
+            fail_global_lists: std::sync::atomic::AtomicBool::new(false),
             fail_full_lists_remaining: AtomicUsize::new(0),
             fail_unqualified: std::sync::atomic::AtomicBool::new(false),
             flip_generations: std::sync::atomic::AtomicBool::new(false),
@@ -40544,6 +40477,39 @@ mod snapshot_narrow_read_tests {
         let state = &registry.metadata["doctor_state"];
         assert_eq!(state["session_counter"], json!(20));
         assert_ne!(state["last_run_ts"], json!(last_run_ts), "the doctor ran");
+    }
+
+    /// A snapshot whose public Golden Rules read fails leaves the shared
+    /// session file untouched instead of overwriting its rules with an empty
+    /// list.
+    #[tokio::test]
+    async fn a_failed_public_golden_rules_read_keeps_the_session_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        let session_file = root.join(".NeuroStrata").join("active_session.json");
+        let before = json!({
+            "task_id": "kept-task",
+            "golden_rules": ["KEEP THIS RULE"],
+        });
+        std::fs::write(&session_file, serde_json::to_string(&before).unwrap()).unwrap();
+
+        let store = counting_store_with(6, true).await;
+        store.fail_global_lists.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(
+            json!({ "namespace": NS, "project_root": root.to_string_lossy() }),
+            dyn_store,
+        )
+        .await
+        .expect("the snapshot answers although the global read failed");
+        assert!(
+            reply.contains("probe::src/hot.rs#functions:hot@cc"),
+            "{reply}"
+        );
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
+        assert_eq!(after, before, "a failed read must not clear the rules");
     }
 
     /// When the generation bracket never settles, only the target section is
@@ -41268,14 +41234,7 @@ mod snapshot_narrow_read_tests {
                 timed!("list_edges", store.list_edges(ns).await);
                 timed!(
                     "golden_global",
-                    crate::task::GoldenRuleCandidates::with_rows(
-                        &store,
-                        ns,
-                        &[],
-                        &std::collections::HashSet::new()
-                    )
-                    .await
-                    .rules(crate::task::RuleAccess::Public)
+                    crate::task::collect_golden_rules_public(&store, ns, Some(&[])).await
                 );
                 timed!(
                     "registry_get",

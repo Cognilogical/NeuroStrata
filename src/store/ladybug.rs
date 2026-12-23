@@ -17,9 +17,8 @@ use crate::store::ontology_catalog::{
 };
 use crate::traits::{
     DomainMatchMode, DomainSearchOutcome, DomainSearchRequest, GraphMatchKind, GraphRead,
-    LexicalSearchRequest, ListedRows, MemoriesForFileRequest, MemoryHit, MemoryPayload,
-    OntologyStore, RelatedRequest, RelocateOutcome, SearchResult, TaskStore, TaskSummaryRow,
-    VectorStore,
+    LexicalSearchRequest, MemoriesForFileRequest, MemoryHit, MemoryPayload, OntologyStore,
+    RelatedRequest, RelocateOutcome, SearchResult, TaskStore, TaskSummaryRow, VectorStore,
 };
 
 /// Seam over lbug's `QueryResult` item type: 0.22.3 yields `Vec<Value>`
@@ -47,16 +46,25 @@ where
     }
 }
 
-/// Parse metadata JSON string with error handling and logging
+/// Parse metadata JSON string with error handling and logging.
+///
+/// Damaged non-empty metadata fails closed for visibility: it becomes a
+/// synthetic restricted sentinel so callers never treat it as public.
+/// Non-empty JSON that parses to a non-null non-object is also fail-closed;
+/// JSON `null` is valid empty metadata and stays `Value::Null` (public).
 fn parse_metadata_or_warn(raw: &str, context: &str) -> Value {
     if raw.trim().is_empty() {
         return Value::Null;
     }
-    match serde_json::from_str(raw) {
-        Ok(v) => v,
+    match serde_json::from_str::<Value>(raw) {
+        Ok(v) if v.is_object() || v.is_null() => v,
+        Ok(_) => {
+            tracing::warn!("{} JSON is not an object; failing closed", context);
+            crate::rebac::damaged_metadata_sentinel()
+        }
         Err(e) => {
             tracing::warn!("failed to parse {} JSON: {}", context, e);
-            Value::Null
+            crate::rebac::damaged_metadata_sentinel()
         }
     }
 }
@@ -555,15 +563,7 @@ async fn search_inner_with_prefilter(
                             continue;
                         }
                         let metadata_str = format!("{}", row[7]);
-                        let metadata: Value = match serde_json::from_str(&metadata_str) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                if !metadata_str.trim().is_empty() {
-                                    tracing::warn!("corrupt metadata JSON in store row: {e}");
-                                }
-                                Value::Null
-                            }
-                        };
+                        let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
                         out.insert(
                             id,
                             MemoryPayload {
@@ -9512,13 +9512,6 @@ fn plan_hygiene_row(
 ) {
     let (id, mtype, loc) = (&row.id, &row.mtype, &row.loc);
     let safe = escape_ladybug_string(namespace);
-    // A repair starts from an empty object here, which would erase an access
-    // list inside the damaged text and make the row public. A task is still
-    // rebuilt: it is never a Golden Rule, and without its fields it cannot be
-    // used.
-    if metadata_is_unreadable(&row.meta_str) && mtype != "task" {
-        return;
-    }
     let mut meta: Value = serde_json::from_str(&row.meta_str).unwrap_or(serde_json::json!({}));
     if !meta.is_object() {
         meta = serde_json::json!({});
@@ -10726,8 +10719,7 @@ fn bare_ids_with_a_newer_active_twin(
             let row = row.row_result()?;
             let id = format!("{}", row[0]);
             let memory_type = format!("{}", row[1]);
-            let metadata: Value =
-                serde_json::from_str(&format!("{}", row[2])).unwrap_or(Value::Null);
+            let metadata: Value = parse_metadata_or_warn(&format!("{}", row[2]), "metadata");
             if is_active_scoped_row(
                 &id,
                 namespace,
@@ -12599,30 +12591,19 @@ impl LadybugStore {
         self.list_rows_where(namespace, conditions).await
     }
 
+    /// The body of `list_rows`: the rows of `namespace` that match every one
+    /// of `conditions` (Cypher predicates over `m`, values already escaped),
+    /// through the same generation and dedup rules as `list`. One scan with a
+    /// filter returns rows in the same relative order as the unfiltered scan.
     async fn list_rows_where(
         &self,
         namespace: &str,
         conditions: Vec<String>,
     ) -> Result<Vec<SearchResult>> {
-        Ok(self
-            .list_rows_where_reporting(namespace, conditions)
-            .await?
-            .rows)
-    }
-
-    /// The body of `list_rows`: the rows of `namespace` that match every one
-    /// of `conditions` (Cypher predicates over `m`, values already escaped),
-    /// through the same generation and dedup rules as `list`. One scan with a
-    /// filter returns rows in the same relative order as the unfiltered scan.
-    async fn list_rows_where_reporting(
-        &self,
-        namespace: &str,
-        conditions: Vec<String>,
-    ) -> Result<ListedRows> {
         let namespace = namespace.to_string();
         // `_quarantine` is reachable only through the explicit recovery path.
         if namespace == QUARANTINE_NAMESPACE {
-            return Ok(ListedRows::default());
+            return Ok(Vec::new());
         }
         self.with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
@@ -12644,7 +12625,6 @@ impl LadybugStore {
 
             let result = conn.query(&query)?;
             let mut results = Vec::new();
-            let mut unreadable_ids: HashSet<String> = HashSet::new();
 
             for row in result {
                 let row = row.row_result()?;
@@ -12657,7 +12637,7 @@ impl LadybugStore {
                 let location_lines: String = format!("{}", row[6]);
                 let metadata_str: String = format!("{}", row[7]);
 
-                let (metadata_val, metadata_unreadable) = decode_metadata(&metadata_str);
+                let metadata_val: Value = parse_metadata_or_warn(&metadata_str, "metadata");
 
                 // Wave 2.1 row filter: same generation-scoped reachability the
                 // search path applies, so diagnostics never see superseded rows.
@@ -12671,9 +12651,6 @@ impl LadybugStore {
                     max_code_gen,
                 ).is_none() {
                     continue;
-                }
-                if metadata_unreadable {
-                    unreadable_ids.insert(id.clone());
                 }
 
                 let sr = SearchResult {
@@ -12745,16 +12722,7 @@ impl LadybugStore {
                 }
             }
 
-            // Only ids of rows that were kept: a dropped duplicate must not
-            // leave its id behind.
-            if !unreadable_ids.is_empty() {
-                let kept: HashSet<&str> = results.iter().map(|r| r.id.as_str()).collect();
-                unreadable_ids.retain(|id| kept.contains(id.as_str()));
-            }
-            Ok(ListedRows {
-                rows: results,
-                unreadable: unreadable_ids,
-            })
+            Ok(results)
         })
         .await
     }
@@ -19807,15 +19775,7 @@ impl LadybugStore {
                 let location: String = format!("{}", row[5]);
                 let location_lines: String = format!("{}", row[6]);
                 let metadata_str: String = format!("{}", row[7]);
-                let metadata_val: Value = match serde_json::from_str(&metadata_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !metadata_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
+                let metadata_val: Value = parse_metadata_or_warn(&metadata_str, "metadata");
                 return Ok(Some((
                     vec,
                     MemoryPayload {
@@ -24640,15 +24600,7 @@ impl VectorStore for LadybugStore {
                 let metadata_str: String = format!("{}", row[3]);
                 // The same warning `list` gives for a row whose metadata does not
                 // parse; the row is then read as having none.
-                let metadata: Value = match serde_json::from_str(&metadata_str) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !metadata_str.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                };
+                let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
                 if !active.reaches(&id, &namespace, &memory_type, &metadata) {
                     continue;
                 }
@@ -24666,10 +24618,6 @@ impl VectorStore for LadybugStore {
         memory_type: Option<&str>,
     ) -> Result<Vec<SearchResult>> {
         self.list_rows(namespace, user_id, memory_type, None).await
-    }
-
-    async fn list_with_unreadable(&self, namespace: &str) -> Result<ListedRows> {
-        self.list_rows_where_reporting(namespace, Vec::new()).await
     }
 
     async fn list_pinned(&self, namespace: &str) -> Result<Vec<SearchResult>> {
@@ -24852,15 +24800,6 @@ impl VectorStore for LadybugStore {
         namespaces: &[&str],
         ids: &[String],
     ) -> Result<Vec<(String, MemoryPayload)>> {
-        let (rows, _) = self.get_many_with_unreadable(namespaces, ids).await?;
-        Ok(rows)
-    }
-
-    async fn get_many_with_unreadable(
-        &self,
-        namespaces: &[&str],
-        ids: &[String],
-    ) -> Result<(Vec<(String, MemoryPayload)>, HashSet<String>)> {
         // The reserved `__neurostrata_migration_quarantine_408_b76e9591`
         // namespace is not bulk-readable by ordinary callers.
         let namespaces: Vec<&str> = namespaces
@@ -24869,7 +24808,7 @@ impl VectorStore for LadybugStore {
             .filter(|namespace| *namespace != QUARANTINE_NAMESPACE)
             .collect();
         if namespaces.is_empty() || ids.is_empty() {
-            return Ok((Vec::new(), HashSet::new()));
+            return Ok(Vec::new());
         }
         let quoted = |items: Vec<&str>| {
             items
@@ -24908,15 +24847,12 @@ impl VectorStore for LadybugStore {
         );
         self.with_conn(move |conn| {
             let mut out = Vec::new();
-            let mut unreadable = HashSet::new();
             for row in conn.query(&query)? {
                 let row = row.row_result()?;
-                let (metadata, metadata_unreadable) = decode_metadata(&format!("{}", row[7]));
+                let metadata_str = format!("{}", row[7]);
+                let metadata = parse_metadata_or_warn(&metadata_str, "metadata");
                 let stored_id = format!("{}", row[0]);
                 let returned_id = requested_for.get(&stored_id).cloned().unwrap_or(stored_id);
-                if metadata_unreadable {
-                    unreadable.insert(returned_id.clone());
-                }
                 out.push((
                     returned_id,
                     MemoryPayload {
@@ -24930,7 +24866,7 @@ impl VectorStore for LadybugStore {
                     },
                 ));
             }
-            Ok((out, unreadable))
+            Ok(out)
         })
         .await
     }
@@ -25229,14 +25165,11 @@ impl VectorStore for LadybugStore {
                 None => return Ok(()),
             };
 
-            let Some(bumped) = bump_access_count(&current) else {
-                return Ok(());
-            };
             let write = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' SET m.metadata = '{}'",
                 safe_ns,
                 safe_id,
-                escape_ladybug_string(&bumped)
+                escape_ladybug_string(&bump_access_count(&current))
             );
             conn.query(&write)?;
             Ok(())
@@ -25427,15 +25360,7 @@ fn edge_hits_from_rows(
         let content = format!("{}", row[2]);
         let memory_type = format!("{}", row[3]);
         let metadata_str = format!("{}", row[4]);
-        let metadata: Value = match serde_json::from_str(&metadata_str) {
-            Ok(v) => v,
-            Err(e) => {
-                if !metadata_str.trim().is_empty() {
-                    tracing::warn!("corrupt metadata JSON in store row: {e}");
-                }
-                Value::Null
-            }
-        };
+        let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
 
         // The hit's own fan-out rides along with the hit: the query joins the
         // hit with every `GOVERNS`/`RELATES_TO` target it reaches, so the
@@ -25829,15 +25754,7 @@ fn read_metadata_fallback_rows(
             continue;
         }
         let metadata_str = format!("{}", row[3]);
-        let metadata: Value = match serde_json::from_str(&metadata_str) {
-            Ok(v) => v,
-            Err(e) => {
-                if !metadata_str.trim().is_empty() {
-                    tracing::warn!("corrupt metadata JSON in store row: {e}");
-                }
-                Value::Null
-            }
-        };
+        let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
         if is_archived(&metadata) || is_mesh_conflicting(&metadata) {
             continue;
         }
@@ -27106,17 +27023,7 @@ impl LadybugStore {
             let active_gens = active_generations_of(conn, &namespace);
             let now = chrono::Utc::now().timestamp();
 
-            let parse_meta = |raw: &str| -> Value {
-                match serde_json::from_str(raw) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if !raw.trim().is_empty() {
-                            tracing::warn!("corrupt metadata JSON in store row: {e}");
-                        }
-                        Value::Null
-                    }
-                }
-            };
+            let parse_meta = |raw: &str| -> Value { parse_metadata_or_warn(raw, "metadata") };
 
             let visible = |id: &str, metadata: &Value| -> bool {
                 is_active_id(id, &active_gens)
@@ -27361,15 +27268,7 @@ fn fetch_related_subgraph(
         let memory_type = format!("{}", row[1]);
         let content = format!("{}", row[2]);
         let metadata_str = format!("{}", row[3]);
-        let metadata: Value = match serde_json::from_str(&metadata_str) {
-            Ok(v) => v,
-            Err(e) => {
-                if !metadata_str.trim().is_empty() {
-                    tracing::warn!("corrupt metadata JSON in store row: {e}");
-                }
-                Value::Null
-            }
-        };
+        let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
         seed_id = Some(id.clone());
         nodes.insert(
             id.clone(),
@@ -27393,15 +27292,7 @@ fn fetch_related_subgraph(
             let memory_type = format!("{}", row[1]);
             let content = format!("{}", row[2]);
             let metadata_str = format!("{}", row[3]);
-            let metadata: Value = match serde_json::from_str(&metadata_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    if !metadata_str.trim().is_empty() {
-                        tracing::warn!("corrupt metadata JSON in store row: {e}");
-                    }
-                    Value::Null
-                }
-            };
+            let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
             let prefer = match (
                 candidate.as_ref().map(|c| c.1.as_str()),
                 memory_type.as_str(),
@@ -27850,7 +27741,17 @@ impl LadybugStore {
         if raw.trim().is_empty() {
             return Value::Null;
         }
-        serde_json::from_str(&raw).unwrap_or(Value::Null)
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => {
+                tracing::warn!("metadata JSON is not an object; failing closed");
+                crate::rebac::damaged_metadata_sentinel()
+            }
+            Err(e) => {
+                tracing::warn!("failed to parse metadata JSON: {}", e);
+                crate::rebac::damaged_metadata_sentinel()
+            }
+        }
     }
 
     /// Compact AST neighborhood for the file at `path`: its symbol nodes, the
@@ -29470,40 +29371,23 @@ async fn bounded<T>(
     }
 }
 
-/// True when stored metadata is text that is neither blank nor an object or
-/// `null`: a damaged blob that may hold an access list nobody can read.
-fn metadata_is_unreadable(raw: &str) -> bool {
-    decode_metadata(raw).1
-}
-
-/// Stored metadata as a value, and whether it is unreadable. Text that is not
-/// JSON becomes `Null`.
-fn decode_metadata(raw: &str) -> (Value, bool) {
-    if raw.trim().is_empty() {
-        return (Value::Null, false);
-    }
-    match serde_json::from_str::<Value>(raw) {
-        Ok(value) => {
-            let unreadable = !value.is_object() && !value.is_null();
-            (value, unreadable)
+/// Adds one to `access_count` and leaves the rest of the blob alone. Empty
+/// metadata (raw empty/whitespace or JSON `null`) counts as a fresh object.
+/// Damaged/unparseable or non-null non-object metadata is preserved unchanged
+/// so a read never erases an access list or other metadata; reading must never
+/// error.
+fn bump_access_count(metadata: &str) -> String {
+    let mut value: Value = if metadata.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str(metadata) {
+            Ok(Value::Null) => serde_json::json!({}),
+            Ok(v) => v,
+            Err(_) => return metadata.to_string(),
         }
-        Err(e) => {
-            tracing::warn!("corrupt metadata JSON in store row: {e}");
-            (Value::Null, true)
-        }
-    }
-}
-
-/// Adds one to `access_count` and leaves the rest of the blob alone. Empty or
-/// `null` metadata starts a fresh object at 1. Unreadable metadata returns
-/// `None`: replacing it would erase an access list that may be inside.
-fn bump_access_count(metadata: &str) -> Option<String> {
-    let (mut value, unreadable) = decode_metadata(metadata);
-    if unreadable {
-        return None;
-    }
+    };
     if !value.is_object() {
-        value = serde_json::json!({});
+        return metadata.to_string();
     }
     if let Some(obj) = value.as_object_mut() {
         let count = obj
@@ -29515,7 +29399,7 @@ fn bump_access_count(metadata: &str) -> Option<String> {
             serde_json::json!(count.saturating_add(1)),
         );
     }
-    Some(value.to_string())
+    value.to_string()
 }
 
 #[cfg(test)]

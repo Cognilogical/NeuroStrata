@@ -2,7 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -189,13 +189,6 @@ impl GenerationRow {
                 .to_string(),
         }
     }
-}
-
-/// A namespace listing plus the ids whose stored metadata is unreadable.
-#[derive(Debug, Default)]
-pub struct ListedRows {
-    pub rows: Vec<SearchResult>,
-    pub unreadable: HashSet<String>,
 }
 
 /// Represents a search result from the vector database
@@ -948,18 +941,6 @@ pub trait VectorStore: Send + Sync + AsAny {
         memory_type: Option<&str>,
     ) -> Result<Vec<SearchResult>>;
 
-    /// Every row of `namespace`, plus the ids whose stored metadata is text
-    /// that cannot be read as an object. In `rows` such metadata is `Null`,
-    /// the same as no metadata, or the JSON value that is not an object, so
-    /// only the set tells a caller not to treat the row as public. Stores that
-    /// decode nothing report an empty set.
-    async fn list_with_unreadable(&self, namespace: &str) -> Result<ListedRows> {
-        Ok(ListedRows {
-            rows: self.list(namespace, None, None).await?,
-            unreadable: HashSet::new(),
-        })
-    }
-
     /// What ingest needs to know about each row of one generation, without the
     /// row's content or full metadata.
     ///
@@ -1120,16 +1101,6 @@ pub trait VectorStore: Send + Sync + AsAny {
             }
         }
         Ok(out)
-    }
-
-    /// [`Self::get_many`], plus the ids whose stored metadata is unreadable;
-    /// see [`Self::list_with_unreadable`].
-    async fn get_many_with_unreadable(
-        &self,
-        namespaces: &[&str],
-        ids: &[String],
-    ) -> Result<(Vec<(String, MemoryPayload)>, HashSet<String>)> {
-        Ok((self.get_many(namespaces, ids).await?, HashSet::new()))
     }
 
     /// Moves a memory to another namespace by changing that one field, so its

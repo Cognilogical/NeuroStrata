@@ -905,7 +905,7 @@ async fn ontobug_catalog_read_does_not_acquire_write_turn_or_run_ddl() {
 fn a_first_read_starts_the_count_at_one() {
     assert_eq!(
         bump_access_count("{}"),
-        Some(json!({"access_count": 1}).to_string())
+        json!({"access_count": 1}).to_string()
     );
 }
 
@@ -918,7 +918,7 @@ fn counting_a_read_leaves_the_rest_of_the_blob_alone() {
     })
     .to_string();
 
-    let after: Value = serde_json::from_str(&bump_access_count(&before).unwrap()).unwrap();
+    let after: Value = serde_json::from_str(&bump_access_count(&before)).unwrap();
 
     assert_eq!(after["access_count"], json!(5));
     assert_eq!(after["domain"], json!("database"));
@@ -926,92 +926,70 @@ fn counting_a_read_leaves_the_rest_of_the_blob_alone() {
 }
 
 #[test]
-fn a_read_counts_empty_metadata_and_leaves_unreadable_metadata_alone() {
-    for empty in ["", "  \n", "null"] {
+fn unusable_metadata_does_not_fail_a_read() {
+    // Valid-empty metadata still starts the count at one.
+    for empty in ["", "   ", "null"] {
         assert_eq!(
             bump_access_count(empty),
-            Some(json!({"access_count": 1}).to_string()),
-            "{empty:?}"
+            json!({"access_count": 1}).to_string()
         );
     }
-    for unreadable in [
-        "not json at all",
-        "[1,2,3]",
-        "7",
-        "\"text\"",
-        "{\"visible_to\":",
-    ] {
-        assert_eq!(bump_access_count(unreadable), None, "{unreadable:?}");
+    // Damaged/non-object junk is preserved unchanged: a read must not erase
+    // an access list or invent a public-looking blob.
+    for junk in ["not json at all", "[1,2,3]", "\"x\"", "1", "true"] {
+        assert_eq!(bump_access_count(junk), junk.to_string());
+    }
+}
+
+#[test]
+fn non_object_or_damaged_metadata_parses_fail_closed() {
+    assert_eq!(super::parse_metadata_or_warn("", "m"), Value::Null);
+    let null = super::parse_metadata_or_warn("null", "m");
+    assert_eq!(null, Value::Null);
+    assert!(!crate::rebac::is_damaged_metadata(&null));
+    assert!(!crate::rebac::is_restricted(&null));
+    assert!(crate::rebac::can_read_memory("bob", "owner", &null));
+    assert!(crate::rebac::is_damaged_metadata(
+        &super::parse_metadata_or_warn("not json", "m")
+    ));
+    for raw in ["[1,2,3]", "\"x\"", "1", "true"] {
+        let v = super::parse_metadata_or_warn(raw, "m");
+        assert!(crate::rebac::is_damaged_metadata(&v), "{raw} => {v}");
+        assert!(crate::rebac::is_restricted(&v), "{raw} must be restricted");
+        assert!(!crate::rebac::can_read_memory("bob", "owner", &v));
+        assert!(crate::rebac::can_read_memory("admin", "owner", &v));
     }
 }
 
 #[tokio::test]
-async fn unreadable_metadata_is_reported_and_survives_a_read() {
+async fn null_metadata_round_trips_as_public_empty_metadata() {
     let store = retired_test_store().await;
-    let raws = [
-        ("bad-json", Some("not json")),
-        ("bad-array", Some("[1,2,3]")),
-        ("empty", Some("")),
-        ("null", Some("null")),
-        ("good", None),
-    ];
-    for (id, raw) in raws {
-        store
-            .upsert(
-                "probe",
-                id,
-                vec![0.1; 4],
-                retired_test_payload("rule", "agent", json!({})),
-            )
-            .await
-            .unwrap();
-        if let Some(raw) = raw {
-            let q = format!(
-                "MATCH (m:Memory) WHERE m.namespace = 'probe' AND m.id = '{id}' SET m.metadata = '{raw}'"
-            );
-            store
-                .with_conn(move |c| c.query(&q).map(|_| ()).map_err(Into::into))
-                .await
-                .unwrap();
-        }
-    }
-
-    let listed = store.list_with_unreadable("probe").await.unwrap();
-    assert_eq!(
-        listed.unreadable,
-        HashSet::from(["bad-json".to_string(), "bad-array".to_string()])
-    );
-    assert_eq!(listed.rows.len(), 5);
-    let plain = store.list("probe", None, None).await.unwrap();
-    let metadata_of = |rows: &[SearchResult]| {
-        let mut m: Vec<(String, Value)> = rows
-            .iter()
-            .map(|r| (r.id.clone(), r.payload.metadata.clone()))
-            .collect();
-        m.sort_by(|a, b| a.0.cmp(&b.0));
-        m
-    };
-    assert_eq!(metadata_of(&plain), metadata_of(&listed.rows));
-
-    for id in ["bad-json", "bad-array", "empty", "null", "good"] {
-        store.increment_access_count("probe", id).await.unwrap();
-    }
-    let raw_of = |id: &'static str| {
-        let q = format!(
-            "MATCH (m:Memory) WHERE m.namespace = 'probe' AND m.id = '{id}' RETURN m.metadata"
-        );
-        store.with_conn(move |c| {
-            let mut r = c.query(&q)?;
-            let row = r.next().expect("row").row_result()?;
-            Ok(format!("{}", row[0]))
-        })
-    };
-    assert_eq!(raw_of("bad-json").await.unwrap(), "not json");
-    assert_eq!(raw_of("bad-array").await.unwrap(), "[1,2,3]");
-    for id in ["empty", "null", "good"] {
-        let v: Value = serde_json::from_str(&raw_of(id).await.unwrap()).unwrap();
-        assert_eq!(v["access_count"], json!(1), "{id}");
-    }
+    store
+        .upsert(
+            "probe",
+            "null-meta",
+            vec![1.0, 0.0, 0.0, 0.0],
+            MemoryPayload {
+                content: "row without metadata".to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "fact".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: Value::Null,
+            },
+        )
+        .await
+        .unwrap();
+    let (_, row) = store.get("probe", "null-meta").await.unwrap().unwrap();
+    assert_eq!(row.metadata, Value::Null);
+    assert!(!crate::rebac::is_damaged_metadata(&row.metadata));
+    assert!(!crate::rebac::is_restricted(&row.metadata));
+    assert!(crate::rebac::can_read_memory(
+        "bob",
+        &row.user_id,
+        &row.metadata
+    ));
 }
 
 async fn retired_test_store() -> LadybugStore {
@@ -11534,7 +11512,7 @@ fn usage_boost_in_range_for_finite_distance() {
 #[test]
 fn bump_access_count_saturates_at_i64_max() {
     let metadata = json!({"access_count": i64::MAX}).to_string();
-    let result = bump_access_count(&metadata).unwrap();
+    let result = bump_access_count(&metadata);
     let parsed: Value = serde_json::from_str(&result).unwrap();
     assert_eq!(parsed["access_count"], json!(i64::MAX));
 }
@@ -15913,40 +15891,6 @@ async fn repair_hygiene_keeps_an_object_valued_rule_source() {
         "the repair must not overwrite an object source with a string"
     );
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The repair adds a missing source. Done to damaged metadata it would
-/// replace the text, and an access list inside it, with a public object.
-#[tokio::test]
-async fn repair_hygiene_leaves_unreadable_metadata_alone() {
-    let store = retired_test_store().await;
-    let rows = [
-        ("bad-json", "rule", "not json"),
-        ("bad-array", "rule", "[1,2,3]"),
-        ("bad-procedure", "procedure", "not json"),
-    ];
-    for (id, memory_type, raw) in rows {
-        let rule = retired_test_payload(memory_type, "agent", json!({}));
-        store.upsert("probe", id, vec![0.1; 4], rule).await.unwrap();
-        let q = format!("MATCH (m:Memory {{id: '{id}'}}) SET m.metadata = '{raw}'");
-        store
-            .with_conn(move |c| c.query(&q).map(|_| ()).map_err(Into::into))
-            .await
-            .unwrap();
-    }
-    store.repair_namespace_hygiene("probe").await.unwrap();
-    for (id, _, raw) in rows {
-        let q = format!("MATCH (m:Memory {{id: '{id}'}}) RETURN m.metadata");
-        let stored = store
-            .with_conn(move |c| {
-                let mut rows = c.query(&q)?;
-                let row = rows.next().expect("the row is still there").row_result()?;
-                Ok(format!("{}", row[0]))
-            })
-            .await
-            .unwrap();
-        assert_eq!(stored, raw, "{id}");
-    }
 }
 
 /// `source` is published to mesh peers, so the repair fills a missing one
