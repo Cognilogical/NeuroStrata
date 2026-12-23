@@ -727,6 +727,21 @@ class GateTest(GateCase):
         )
         self.assertFails((code, output), "differ", "visibility")
 
+    def test_const_expression_in_generics_does_not_widen_the_signature(self):
+        body = 'let _ = 2 > 1;\n    let x = %s;\n    format!("{x:?}")\n}\n'
+        signature = "fn pick<T: Trait<{ 1 < 2 }>>() -> String {\n    "
+        main = signature + body % "(1,)"
+        head_src = "pub(super) " + signature + body % "(1)"
+        base = self.make_root("base", main)
+        head = self.make_root("head", head_src)
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {"additions": [], "changes": self.changes(base, head, {}, "claimed visibility-only")},
+        )
+        self.assertFails((code, output), "differ", "visibility")
+
     # -- rule 8: added `mod` must carry no attributes ----------------------
     def test_cfg_test_mod_destination_fails(self):
         base = self.make_root("base", BASE_MAIN)
