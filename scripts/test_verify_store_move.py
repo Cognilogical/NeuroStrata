@@ -544,6 +544,27 @@ class GateTest(GateCase):
         code, output = self.gate(base, head, {}, {"additions": [], "changes": []})
         self.assertFails((code, output), "inline", "mod:store::ladybug::keep")
 
+    def test_descendant_left_behind_by_a_moved_declaration_fails(self):
+        kept = "pub fn kept() -> u32 {\n    2\n}\n"
+        stays = "pub fn alpha_one() -> u32 {\n    1\n}\n"
+        base = self.make_root("base", "mod keep;\n\n" + stays, {"keep.rs": kept})
+        head = self.make_root(
+            "head",
+            "mod child;\n",
+            {"child.rs": "mod keep;\n\n" + stays, "keep.rs": kept, "child/keep.rs": ""},
+        )
+        renames = {
+            MOVED: MOVED_TO,
+            "mod:store::ladybug::keep": "mod:store::ladybug::child::keep",
+        }
+        code, output = self.gate(
+            base,
+            head,
+            renames,
+            {"additions": self.additions(base, head, moves=tuple(renames.values())), "changes": []},
+        )
+        self.assertFails((code, output), "not reachable", "fn:store::ladybug::keep::kept")
+
     def test_raw_identifier_cfg_gate_fails(self):
         def raw(text):
             return text.replace("cfg(test)", "r#cfg(test)")

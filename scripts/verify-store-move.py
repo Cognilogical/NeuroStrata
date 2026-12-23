@@ -316,6 +316,25 @@ def _inline_mods(root, items, item_tokens):
     return inline
 
 
+def _unreachable(items, inline):
+    """{key: why} for items whose `mod` chain from the store root does not load them."""
+    lost = {}
+    for key, item in items.items():
+        node = item["module"]
+        while node.startswith(STORE_MODULE + "::"):
+            parent, _, leaf = node.rpartition("::")
+            link = f"mod:{parent}::{leaf}"
+            declaration = items.get(link)
+            if declaration is None:
+                lost[key] = f"nothing declares '{link}'"
+                break
+            if link in inline and declaration["file"] != item["file"]:
+                lost[key] = f"'{link}' is an inline module, so {item['file']} is not loaded"
+                break
+            node = parent
+    return lost
+
+
 def _declaration_failures(dest, current, base_keys, tokens, inline):
     """Rules 7 and 8: the receiving module is declared by `mod x;`, unattributed."""
     failures, chain = [], dest
@@ -436,11 +455,12 @@ def verify(base_path, root, renames, additions, changes):
         if ("changes", key) not in used:
             failures.append(f"unused change: {key} (not a base item)")
     inline = _inline_mods(root, current, current_tokens)
-    # A conserved `mod x;` turned `mod x { }` hashes the same and unloads its file.
-    was_inline = _inline_mods(base_path, base, base_tokens)
-    for key in sorted(set(base) - was_inline):
-        if renames.get(key, key) in inline:
-            failures.append(f"{key} loaded a file at base and is now an inline module")
+    # A conserved item hashes the same whether or not anything still loads it.
+    old_keys = {new: old for old, new in renames.items()}
+    was_lost = _unreachable(base, _inline_mods(base_path, base, base_tokens))
+    for key, why in sorted(_unreachable(current, inline).items()):
+        if old_keys.get(key, key) not in was_lost:
+            failures.append(f"{key} is not reachable: {why}")
     for dest in sorted(destinations):
         failures.extend(
             _declaration_failures(dest, current, set(base), current_tokens, inline)
