@@ -8966,8 +8966,10 @@ function giveBackOverflowRecovery(
 
 /** Consumes `key`'s eviction record once its wildcard was accepted, so the
  *  recovery wildcard is sent once per eviction. */
-function forgetGiveBackEvicted(key: string): void {
-  evictedGiveBackKeys.delete(key)
+function forgetGiveBackEvicted(key: string, seenAt: number | undefined): void {
+  // An eviction recorded while the wildcard was in flight is newer than the
+  // one it covered, and stays for the next touch.
+  if (evictedGiveBackKeys.get(key) === seenAt) evictedGiveBackKeys.delete(key)
 }
 
 /** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
@@ -9008,6 +9010,7 @@ async function giveBackRequests(
   requests: string[]
 ): Promise<void> {
   if (!mcpClient || requests.length === 0 || !session.session_id) return
+  const evictedAt = evictedGiveBackKeys.get(giveBackKey(namespace, session))
   try {
     await mcpClient.callTool('neurostrata_context_plan', {
       namespace,
@@ -9017,7 +9020,7 @@ async function giveBackRequests(
       forget_request: requests
     })
     if (requests.includes(FORGET_ALL_MARKER))
-      forgetGiveBackEvicted(giveBackKey(namespace, session))
+      forgetGiveBackEvicted(giveBackKey(namespace, session), evictedAt)
   } catch {
     appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests, {
       collapseOnOverflow: FORGET_ALL_MARKER,
@@ -9521,6 +9524,7 @@ export async function prefetchMemoriesForFiles(
   const overflowRecovery = Boolean(
     sessionId && giveBackOverflowRecovery(retryKey)
   )
+  const evictedAt = evictedGiveBackKeys.get(retryKey)
   const retry = overflowRecovery ? [FORGET_ALL_MARKER] : queuedRetry
   const settled = sessionId ? (settledPending.get(retryKey) ?? []) : []
   const pending = Boolean(sessionId && opts?.pending)
@@ -9551,7 +9555,8 @@ export async function prefetchMemoriesForFiles(
           ? sent.filter((r) => r !== FORGET_ALL_MARKER)
           : sent
       )
-      if (retry.includes(FORGET_ALL_MARKER)) forgetGiveBackEvicted(retryKey)
+      if (retry.includes(FORGET_ALL_MARKER))
+        forgetGiveBackEvicted(retryKey, evictedAt)
     }
     if (settled.length > 0) dropSent(settledPending, retryKey, settled)
     // Adopt the daemon's epoch: the next touch compares against it, not

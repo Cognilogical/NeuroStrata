@@ -7212,8 +7212,11 @@ function giveBackOverflowRecovery(key, now = Date.now()) {
 }
 /** Consumes `key`'s eviction record once its wildcard was accepted, so the
  *  recovery wildcard is sent once per eviction. */
-function forgetGiveBackEvicted(key) {
-    evictedGiveBackKeys.delete(key);
+function forgetGiveBackEvicted(key, seenAt) {
+    // An eviction recorded while the wildcard was in flight is newer than the
+    // one it covered, and stays for the next touch.
+    if (evictedGiveBackKeys.get(key) === seenAt)
+        evictedGiveBackKeys.delete(key);
 }
 /** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
 export const __giveBackTest = {
@@ -7246,6 +7249,7 @@ function dropSent(map, key, sent) {
 async function giveBackRequests(namespace, session, requests) {
     if (!mcpClient || requests.length === 0 || !session.session_id)
         return;
+    const evictedAt = evictedGiveBackKeys.get(giveBackKey(namespace, session));
     try {
         await mcpClient.callTool('neurostrata_context_plan', {
             namespace,
@@ -7255,7 +7259,7 @@ async function giveBackRequests(namespace, session, requests) {
             forget_request: requests
         });
         if (requests.includes(FORGET_ALL_MARKER))
-            forgetGiveBackEvicted(giveBackKey(namespace, session));
+            forgetGiveBackEvicted(giveBackKey(namespace, session), evictedAt);
     }
     catch {
         appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests, {
@@ -7657,6 +7661,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     const queuedBefore = sessionId ? failedGiveBacks.get(retryKey) : undefined;
     const queuedRetry = [...(queuedBefore ?? [])];
     const overflowRecovery = Boolean(sessionId && giveBackOverflowRecovery(retryKey));
+    const evictedAt = evictedGiveBackKeys.get(retryKey);
     const retry = overflowRecovery ? [FORGET_ALL_MARKER] : queuedRetry;
     const settled = sessionId ? (settledPending.get(retryKey) ?? []) : [];
     const pending = Boolean(sessionId && opts?.pending);
@@ -7680,7 +7685,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
                 ? sent.filter((r) => r !== FORGET_ALL_MARKER)
                 : sent);
             if (retry.includes(FORGET_ALL_MARKER))
-                forgetGiveBackEvicted(retryKey);
+                forgetGiveBackEvicted(retryKey, evictedAt);
         }
         if (settled.length > 0)
             dropSent(settledPending, retryKey, settled);

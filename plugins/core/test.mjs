@@ -3666,6 +3666,36 @@ describe('file touch through context_plan', () => {
     })
   }
 
+  it('keeps an eviction recorded while its wildcard recovery was in flight', async () => {
+    __giveBackTest.failed().clear()
+    __giveBackTest.resetEvicted()
+    const session = { session_id: 's-re-evicted' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    const first = Date.now()
+    __giveBackTest.noteEvicted(key, first)
+    const { server, calls } = await scriptedDaemon((args) => {
+      // The session's queue is evicted again before the reply arrives.
+      if (args.forget_request) __giveBackTest.noteEvicted(key, first + 5)
+      return { files: (args.files ?? []).map((path) => ({ path })) }
+    })
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/re.ts'], {
+        sessionId: session.session_id
+      })
+      assert.deepEqual(calls[0].forget_request, ['*'])
+      assert.equal(
+        __giveBackTest.evicted().get(key),
+        first + 5,
+        'the newer eviction still sends a wildcard on the next touch'
+      )
+    } finally {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetEvicted()
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('sends a wildcard recovery once for a session evicted by the failed give-back key bound', async () => {
     __giveBackTest.failed().clear()
     __giveBackTest.resetEvicted()
