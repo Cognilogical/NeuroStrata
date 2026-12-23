@@ -28,8 +28,8 @@ same slice.
 - Render `[NeuroStrata Handoff]` before the Golden Rules in the plugin frame
   and, on OpenCode, in the tier-2 delta frame, never in the tier-0 prefix.
 
-**GREEN:** `cargo test --bin neurostrata-mcp session_start_section_tests`,
-`first_sentence`, and `claim_writes_active_session` pass; core tests for the
+**GREEN:** `cargo test --bin neurostrata-mcp session_start_section_tests`
+and `claim_writes_active_session` pass; core tests for the
 handoff line pass.
 
 ## 2. One injection per epoch on every harness (item 8)

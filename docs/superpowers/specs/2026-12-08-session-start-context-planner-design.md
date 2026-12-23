@@ -56,7 +56,11 @@ never cut. `pack_golden_rules` keeps whole rules in list order while their
 rendered lines fit and stops at the first rule that does not fit but could fit
 the budget alone (only a rule too big to ever fit is skipped). When a rule is
 left out, `session_start_sections` packs again with room set aside for the
-notice's short form, then writes one notice line,
+notice that names every rule left out, and repeats while that set grows: a
+rule is kept only if it fits beside that notice (rule 9028ffc9). Once the full
+id list no longer fits the budget, rules come first: the room drops to the
+notice's short form and the rules are packed once more. It then writes one
+notice line,
 `(+N more Golden Rules: ids a, b; call neurostrata_get_snapshot)`, that lists
 the ids of the rules left out while they fit the bytes the rules left (`, ...`
 marks the rest; with no room for an id it is
@@ -149,8 +153,12 @@ calls keep the full timeout and retry the daemon normally.
 ## 5. Verification
 
 - Rust: `task::session_start_section_tests` (byte budget, character boundary,
-  first-sentence packing, shared budget, dropped-rule notice), the
-  `first_sentence` tests, and the active-session persistence test.
+  whole-rule packing in list order, shared budget, dropped-rule notice:
+  `session_start_keeps_a_rule_only_beside_the_notice_naming_the_rest`,
+  `session_start_stops_at_a_rule_that_fits_only_alone`,
+  `session_start_names_every_left_out_id_beside_the_rules`,
+  `session_start_keeps_the_rules_when_the_id_list_stops_fitting`), and the
+  active-session persistence test.
 - Node: core working-set rendering tests (manifest rotation, handoff
   ordering), the session-context epoch test, and the OpenCode runner
   `SessionStart` injection test.
