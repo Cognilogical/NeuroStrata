@@ -11347,6 +11347,9 @@ function patchMarkerPath(line: string): string | null {
   )
     return null
   const secondStart = skipPatchSpaces(line, i)
+  // No separator between the two words (`*** UpdateFile:`) is malformed:
+  // the second token must start strictly after the first one ends.
+  if (secondStart === i) return null
   i = secondStart
   while (i < line.length && !isPatchSpace(line[i]) && line[i] !== ':') i++
   const second = line.slice(secondStart, i)
@@ -11411,7 +11414,7 @@ function isDiffSimilarityLine(line: string): boolean {
   return /^(?:similarity|dissimilarity) index (?:100|[1-9]?\d)%$/.test(line)
 }
 function isDiffNameStatusLine(line: string): boolean {
-  return /^(?:(?:rename|copy) (?:from|to) \S.+)$/.test(line)
+  return /^(?:(?:rename|copy) (?:from|to) \S.*)$/.test(line)
 }
 function hasPatchStructure(lines: string[]): boolean {
   return lines.some(
