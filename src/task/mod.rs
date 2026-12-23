@@ -2586,6 +2586,7 @@ async fn task_decisions(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
+    principal: &str,
 ) -> Result<Vec<Value>, String> {
     // The id as it appears inside the stored metadata JSON text.
     let encoded = serde_json::to_string(task_id).map_err(|e| e.to_string())?;
@@ -2607,6 +2608,8 @@ async fn task_decisions(
                 || names_task(r.payload.metadata.get("extracted_from"))
         })
         .filter(|r| is_live_memory(&r.payload, now))
+        // Quoted whole in the reply, so held to the caller's read access.
+        .filter(|r| row_is_visible(RowVisibility::Principal(principal), &r.payload))
         // An unresolved mesh variant is disputed, not a decision; search
         // leaves it out too.
         .filter(|r| !crate::synaptic_mesh::conflict::is_conflicting(&r.payload))
@@ -2620,13 +2623,15 @@ async fn task_decisions(
 
 /// Puts `task_decisions` on a claim or get reply: always present, `[]` when
 /// nothing is tied to the task; a failed read adds `task_decisions_error`.
+/// Only rows `principal` may read are listed.
 async fn add_task_decisions(
     reply: &mut Value,
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
+    principal: &str,
 ) {
-    let decisions = task_decisions(store, namespace, task_id).await;
+    let decisions = task_decisions(store, namespace, task_id, principal).await;
     if let Some(obj) = reply.as_object_mut() {
         match decisions {
             Ok(list) => {
@@ -6645,7 +6650,7 @@ pub async fn build_task_graph_context_with_delivery_for_principal(
         delivered_scope,
         TaskContextRules {
             golden_rules: &golden_rules,
-            visibility: RuleHitVisibility::Principal(principal),
+            visibility: RowVisibility::Principal(principal),
         },
     )
     .await
@@ -6670,7 +6675,7 @@ pub async fn build_task_graph_context_public(
         None,
         TaskContextRules {
             golden_rules: &golden_rules,
-            visibility: RuleHitVisibility::Public,
+            visibility: RowVisibility::Public,
         },
     )
     .await
@@ -6698,36 +6703,38 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
         None,
         TaskContextRules {
             golden_rules,
-            visibility: RuleHitVisibility::Principal(principal),
+            visibility: RowVisibility::Principal(principal),
         },
     )
     .await
 }
 
-/// Visibility a rule hit must satisfy before the task-context block quotes it:
-/// caller-facing blocks check the caller's read access, while saved/shared
-/// copies admit only unrestricted rules (`admin` bypasses `can_read_memory`,
-/// so it must not be used to decide what a stored copy may contain).
+/// Visibility a row must satisfy before a task reply or its saved copy quotes
+/// it: Golden Rule hits, conceptual bridges and `task_decisions` all pass this
+/// one check. Caller-facing replies check the caller's read access, while
+/// saved/shared copies admit only unrestricted rows (`admin` bypasses
+/// `can_read_memory`, so it must not be used to decide what a stored copy may
+/// contain).
 #[derive(Clone, Copy)]
-enum RuleHitVisibility<'a> {
+enum RowVisibility<'a> {
     Principal(&'a str),
     Public,
 }
 
-fn rule_hit_is_visible(visibility: RuleHitVisibility<'_>, payload: &MemoryPayload) -> bool {
+fn row_is_visible(visibility: RowVisibility<'_>, payload: &MemoryPayload) -> bool {
     match visibility {
-        RuleHitVisibility::Principal(principal) => {
+        RowVisibility::Principal(principal) => {
             crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
         }
-        RuleHitVisibility::Public => !crate::rebac::is_restricted(&payload.metadata),
+        RowVisibility::Public => !crate::rebac::is_restricted(&payload.metadata),
     }
 }
 
-/// Golden rules already read for this block plus the visibility a rule hit
-/// must satisfy before the block quotes it.
+/// Golden rules already read for this block plus the visibility a row must
+/// satisfy before the block quotes it.
 struct TaskContextRules<'a> {
     golden_rules: &'a [SearchResult],
-    visibility: RuleHitVisibility<'a>,
+    visibility: RowVisibility<'a>,
 }
 
 async fn build_task_graph_context_with_rules(
@@ -6837,7 +6844,7 @@ async fn build_task_graph_context_with_rules(
             || seen_ids.contains(&r.id)
             || r.payload.memory_type == "task"
             || (qualifies_as_global_golden_rule(&r.payload)
-                && !rule_hit_is_visible(rules.visibility, &r.payload))
+                && !row_is_visible(rules.visibility, &r.payload))
             || crate::registry::is_registry_row(&r.payload.metadata)
             || crate::handlers::archive_memory::is_archived(&r.payload)
         {
@@ -6954,8 +6961,14 @@ async fn build_task_graph_context_with_rules(
             excluded_ids.insert(id.to_string());
         }
     }
-    let conceptual_bridges =
-        synthesize_conceptual_bridges(store, namespace, &retrieved_hits, &excluded_ids).await;
+    let conceptual_bridges = synthesize_conceptual_bridges(
+        store,
+        namespace,
+        &retrieved_hits,
+        &excluded_ids,
+        rules.visibility,
+    )
+    .await;
 
     // Context-budgeted (<= 1200 chars) unrestricted Project Thesis & matched SKOS concepts (`neurostrata-f0bn`).
     let (project_thesis, domain_concepts, mut taxonomy_prompt) =
@@ -7590,9 +7603,13 @@ async fn synthesize_conceptual_bridges(
     namespace: &str,
     items: &[Value],
     excluded_ids: &HashSet<String>,
+    visibility: RowVisibility<'_>,
 ) -> Value {
     let mut bridges: Vec<Value> = Vec::new();
     let mut seen_targets: HashSet<String> = HashSet::new();
+    // Whether each via node may appear in a bridge path: a node with no memory
+    // row (a file or symbol) may; a row the caller may not read may not.
+    let mut via_visible: HashMap<String, bool> = HashMap::new();
     // `related` lives on `GraphRead`, which only `LadybugStore` implements among
     // the `VectorStore` implementors; other store types yield no bridges.
     let Some(ladybug) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() else {
@@ -7669,13 +7686,30 @@ async fn synthesize_conceptual_bridges(
                     continue;
                 }
                 // Fetch the target row so its full metadata (domain, tags,
-                // governs, location) is available for token extraction.
-                let target_metadata =
-                    if let Ok(Some((_, payload))) = ladybug.get(namespace, target_id).await {
+                // governs, location) is available for token extraction. A
+                // bridge quotes the target's text, so a target whose row cannot
+                // be read, or that the caller may not read, is left out.
+                let target_metadata = match ladybug.get(namespace, target_id).await {
+                    Ok(Some((_, payload))) if row_is_visible(visibility, &payload) => {
                         payload.metadata
-                    } else {
-                        Value::Null
-                    };
+                    }
+                    _ => continue,
+                };
+                let via_ok = match via_visible.get(via_id) {
+                    Some(ok) => *ok,
+                    None => {
+                        let ok = match ladybug.get(namespace, via_id).await {
+                            Ok(Some((_, payload))) => row_is_visible(visibility, &payload),
+                            Ok(None) => true,
+                            Err(_) => false,
+                        };
+                        via_visible.insert(via_id.to_string(), ok);
+                        ok
+                    }
+                };
+                if !via_ok {
+                    continue;
+                }
                 let target_location = target_metadata
                     .get("location")
                     .and_then(|v| v.as_str())
@@ -10071,7 +10105,7 @@ pub async fn task_claim_with_delivery(
             // newly tied ruling is not in the context ledger, so it is
             // still sent. A read: other claims need not wait for it.
             drop(_claim_guard);
-            add_task_decisions(&mut body, &store, &namespace, &id).await;
+            add_task_decisions(&mut body, &store, &namespace, &id, &principal).await;
             add_related_rulings(&mut body, &store, &namespace, &id).await;
             // The same once-per-context rule as task_get: a ruling already
             // sent in this context is omitted and named, not resent, and the
@@ -10232,7 +10266,7 @@ pub async fn task_claim_with_delivery(
         "subagent_prompt_injection": subagent_prompt,
     });
     drop(_claim_guard);
-    add_task_decisions(&mut reply, &store, &namespace, &id).await;
+    add_task_decisions(&mut reply, &store, &namespace, &id, &principal).await;
     add_related_rulings(&mut reply, &store, &namespace, &id).await;
     if let Some(hint) = hint_root
         .as_deref()
@@ -11251,6 +11285,8 @@ pub async fn task_get_with_delivery(
     if let Err(e) = crate::domain::validate_id(&id) {
         return e.to_string();
     }
+    let principal =
+        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
     // Open the reply BEFORE the first store read: a clear or compact during
     // resolve_namespace must end this epoch, not be captured as the new one.
     // A scope folds case, so the raw name finds it.
@@ -11299,7 +11335,7 @@ pub async fn task_get_with_delivery(
     label_history_row(&mut summary, &payload, retired);
     let lease = claim::view_of(payload.metadata.get("task"), chrono::Utc::now().timestamp());
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
-    add_task_decisions(&mut reply, &store, &namespace, &id).await;
+    add_task_decisions(&mut reply, &store, &namespace, &id, &principal).await;
     add_related_rulings(&mut reply, &store, &namespace, &id).await;
     // Recheck after awaits: a clear/compact during them must not record into a stale epoch.
     let stale_epoch = reply_scope
@@ -28196,6 +28232,58 @@ exit 0
         assert_eq!(decision_ids(&repeat), ["d1", "d2"], "{repeat}");
     }
 
+    /// A tied memory is quoted whole, so get, claim and a repeat claim list
+    /// only the ones the caller may read (#959).
+    #[tokio::test]
+    async fn task_decisions_list_only_rows_the_caller_may_read() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        put_tied_memory(
+            &store,
+            "d-public",
+            "rule",
+            "anyone may read",
+            json!({ "waits_on": [id] }),
+        )
+        .await;
+        put_tied_memory(
+            &store,
+            "d-secret",
+            "fact",
+            "only alice may read",
+            json!({ "extracted_from": [id], "visible_to": ["alice"] }),
+        )
+        .await;
+        let get = |principal: &'static str| {
+            let store = store.clone();
+            let id = id.clone();
+            async move {
+                let reply = crate::server::with_authenticated_principal_for_test(
+                    principal,
+                    handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store),
+                )
+                .await;
+                serde_json::from_str::<Value>(&reply).unwrap()
+            }
+        };
+        let bob = get("bob").await;
+        assert_eq!(decision_ids(&bob), ["d-public"], "{bob}");
+        assert!(!bob.to_string().contains("only alice may read"), "{bob}");
+        let alice = get("alice").await;
+        assert_eq!(decision_ids(&alice), ["d-public", "d-secret"], "{alice}");
+
+        let args = json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" });
+        for round in ["claim", "repeat claim"] {
+            let reply = crate::server::with_authenticated_principal_for_test(
+                "bob",
+                handle_task_claim(args.clone(), store.clone()),
+            )
+            .await;
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(decision_ids(&reply), ["d-public"], "{round}: {reply}");
+        }
+    }
+
     #[tokio::test]
     async fn task_with_no_tied_memories_lists_none() {
         let store = store_with_namespace("MyProj").await;
@@ -44188,6 +44276,181 @@ exit 0
         assert!(!ctx["project_thesis"].is_null(), "{ctx}");
     }
 
+    /// A bridge quotes its target's text and names its via node, so both pass
+    /// the same visibility check as the hits: the caller's read access in a
+    /// reply, unrestricted only in the saved copy (#958).
+    #[tokio::test]
+    async fn conceptual_bridges_leave_out_rows_the_caller_may_not_read() {
+        // The graph of `task_graph_context_partitions_normative_structural_and_conceptual_bridges`:
+        // file-b -> via -> m2, with m2 the only bridge target.
+        async fn graph(via_meta: Value, target_meta: Value) -> Arc<dyn VectorStore> {
+            let store = store_with_namespace("probe").await;
+            let row = |content: &str, kind: &str, location: &str, metadata: Value| MemoryPayload {
+                content: content.to_string(),
+                user_id: "owner".to_string(),
+                memory_type: kind.to_string(),
+                agent_name: None,
+                location: location.to_string(),
+                location_lines: String::new(),
+                metadata,
+            };
+            let rows = [
+                (
+                    "mem-rule-m1",
+                    vec![0.0f32; 4],
+                    row(
+                        "Daemon caller path check required on ingest",
+                        "rule",
+                        "src/server.rs",
+                        json!({"domain": "backend", "governs": ["src/server.rs"], "source": "owner"}),
+                    ),
+                ),
+                (
+                    "mem-rule-m2",
+                    vec![1.0f32, 0.0, 0.0, 0.0],
+                    row(
+                        "quarterly metric rollup is archived",
+                        "rule",
+                        "src/data.rs",
+                        target_meta,
+                    ),
+                ),
+                (
+                    "zz-filler-1",
+                    vec![0.0f32; 4],
+                    row("filler row 1", "code_ast", "src/filler_1.rs", json!({})),
+                ),
+                (
+                    "zz-filler-2",
+                    vec![0.0f32; 4],
+                    row("filler row 2", "code_ast", "src/filler_2.rs", json!({})),
+                ),
+                (
+                    "mem-file-b",
+                    vec![0.0f32; 4],
+                    row(
+                        "bundled harness adapter",
+                        "code_ast",
+                        "plugins/core/index.ts",
+                        json!({"domain": "frontend"}),
+                    ),
+                ),
+                (
+                    "mem-via",
+                    vec![0.0f32; 4],
+                    row(
+                        "adapter entry point",
+                        "code_ast",
+                        "plugins/core/index.ts#fn:main",
+                        via_meta,
+                    ),
+                ),
+            ];
+            for (id, vector, payload) in rows {
+                store
+                    .upsert("probe", id, vector, payload)
+                    .await
+                    .expect("seed");
+            }
+            let ladybug = VectorStore::as_any(&*store)
+                .downcast_ref::<LadybugStore>()
+                .expect("test store is a LadybugStore");
+            for (rel, a, b) in [
+                ("DEPENDS_ON", "mem-file-b", "mem-via"),
+                ("RELATES_TO", "mem-via", "mem-rule-m1"),
+                ("RELATES_TO", "mem-via", "mem-rule-m2"),
+            ] {
+                let q = format!(
+                    "MERGE (a:Memory {{id: '{a}'}}), (b:Memory {{id: '{b}'}}) MERGE (a)-[r:{rel} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
+                );
+                ladybug
+                    .with_conn(move |conn| {
+                        conn.query(&q)?;
+                        Ok(())
+                    })
+                    .await
+                    .expect("seed bridge edge");
+            }
+            store
+        }
+        let task = MemoryPayload {
+            content: "review the harness adapter and its governing rule".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let bridge_ids = |ctx: &Value| -> Vec<String> {
+            ctx["conceptual_bridges"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|b| b.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        };
+        let secret = json!({"domain": "data", "source": "owner", "visible_to": ["alice"]});
+        let public = json!({"domain": "data", "source": "owner"});
+        // mem-file-b is a hit in every run; requiring it means the search ran.
+        let caller = |store: Arc<dyn VectorStore>, principal: &'static str| {
+            let task = task.clone();
+            async move {
+                context_with_hit("mem-file-b", || {
+                    build_task_graph_context_with_delivery_for_principal(
+                        &store,
+                        "probe",
+                        "task-1",
+                        &[0.0f32; 4],
+                        &task,
+                        None,
+                        principal,
+                    )
+                })
+                .await
+            }
+        };
+
+        // A restricted target.
+        let store = graph(json!({"domain": "frontend"}), secret.clone()).await;
+        let (alice, _) = caller(store.clone(), "alice").await;
+        assert_eq!(
+            bridge_ids(&alice),
+            ["mem-rule-m2"],
+            "the reader gets the bridge: {alice}"
+        );
+        let (bob, bob_prompt) = caller(store.clone(), "bob").await;
+        assert!(bridge_ids(&bob).is_empty(), "{bob}");
+        assert!(
+            !bob.to_string().contains("quarterly metric rollup"),
+            "{bob}"
+        );
+        assert!(!bob_prompt.contains("mem-rule-m2"), "{bob_prompt}");
+        let (saved, saved_prompt) = context_with_hit("mem-file-b", || {
+            build_task_graph_context_public(&store, "probe", "task-1", &[0.0f32; 4], &task)
+        })
+        .await;
+        assert!(bridge_ids(&saved).is_empty(), "{saved}");
+        assert!(!saved_prompt.contains("mem-rule-m2"), "{saved_prompt}");
+
+        // A public target reached through a restricted via node.
+        let store = graph(
+            json!({"domain": "frontend", "visible_to": ["alice"]}),
+            public,
+        )
+        .await;
+        let (alice, _) = caller(store.clone(), "alice").await;
+        assert_eq!(bridge_ids(&alice), ["mem-rule-m2"], "{alice}");
+        let (bob, bob_prompt) = caller(store.clone(), "bob").await;
+        assert!(bridge_ids(&bob).is_empty(), "{bob}");
+        // The via node is a plain search hit too; that hit is not this check's
+        // (the hit loop holds back Golden Rules only). No bridge line names it.
+        assert!(
+            !bob_prompt.lines().any(|l| l.contains("-> mem-via ->")),
+            "{bob_prompt}"
+        );
+    }
+
     #[test]
     fn legacy_global_rule_prefixes_keep_facts_eligible() {
         for (id, content) in [
@@ -46407,6 +46670,39 @@ exit 0
         assert!(!prompt.contains("secret rule content"), "{prompt}");
     }
 
+    /// Ids of every row a task-context reply lists as a search hit.
+    fn context_hit_ids(ctx: &Value) -> Vec<String> {
+        ["items", "normative_memories", "structural_anchors"]
+            .iter()
+            .flat_map(|list| ctx[*list].as_array().cloned().unwrap_or_default())
+            .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    }
+
+    /// Builds a task context until its search returns `control`, at most five
+    /// times: under a full parallel test run the store can be too busy to
+    /// answer the search, which then yields no hits and would make every
+    /// "left out" check pass vacuously.
+    async fn context_with_hit<F, Fut>(control: &str, build: F) -> (Value, String)
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = (Value, String)>,
+    {
+        let mut out = build().await;
+        for _ in 1..5 {
+            if context_hit_ids(&out.0).iter().any(|id| id == control) {
+                break;
+            }
+            out = build().await;
+        }
+        assert!(
+            context_hit_ids(&out.0).iter().any(|id| id == control),
+            "the search never returned {control}, so nothing was checked: {}",
+            out.0
+        );
+        out
+    }
+
     // A pinned row is a Golden Rule whatever its memory type, so a restricted
     // pinned fact is held back from the hits like a restricted rule.
     #[tokio::test]
@@ -46457,15 +46753,17 @@ exit 0
             location_lines: String::new(),
             metadata: json!({}),
         };
-        let (ctx, prompt) = build_task_graph_context_with_delivery_for_principal(
-            &store,
-            "OnceNs",
-            "task-1",
-            &[0.5f32; 4],
-            &payload,
-            None,
-            "bob",
-        )
+        let (ctx, prompt) = context_with_hit("public-plain", || {
+            build_task_graph_context_with_delivery_for_principal(
+                &store,
+                "OnceNs",
+                "task-1",
+                &[0.5f32; 4],
+                &payload,
+                None,
+                "bob",
+            )
+        })
         .await;
         for list in [
             "golden_rules",
@@ -46485,15 +46783,6 @@ exit 0
             );
         }
         assert!(!prompt.contains("secret pinned fact content"), "{prompt}");
-        let hit_ids: Vec<&str> = ["items", "normative_memories"]
-            .iter()
-            .flat_map(|list| ctx[*list].as_array().into_iter().flatten())
-            .filter_map(|r| r.get("id").and_then(Value::as_str))
-            .collect();
-        assert!(
-            hit_ids.contains(&"public-plain"),
-            "the search returned no hits, so nothing was checked: {ctx}"
-        );
     }
 
     // The saved copy holds no restricted Golden Rule of any kind: a pinned
@@ -46570,8 +46859,11 @@ exit 0
             ..row("secret fact task", json!({}))
         };
         for ns in ["OnceNs", "global"] {
-            let (ctx, prompt) =
-                build_task_graph_context_public(&store, ns, "task-1", &[0.5f32; 4], &task).await;
+            let control = format!("public-plain-{ns}");
+            let (ctx, prompt) = context_with_hit(&control, || {
+                build_task_graph_context_public(&store, ns, "task-1", &[0.5f32; 4], &task)
+            })
+            .await;
             let ids: Vec<String> = ["golden_rules", "items", "normative_memories"]
                 .iter()
                 .flat_map(|list| ctx[*list].as_array().cloned().unwrap_or_default())
@@ -46587,15 +46879,6 @@ exit 0
                     "{ns}: {case_ns}/{id} text leaked: {prompt}"
                 );
             }
-            let hit_ids: Vec<&str> = ["items", "normative_memories"]
-                .iter()
-                .flat_map(|list| ctx[*list].as_array().into_iter().flatten())
-                .filter_map(|r| r.get("id").and_then(Value::as_str))
-                .collect();
-            assert!(
-                hit_ids.contains(&format!("public-plain-{ns}").as_str()),
-                "{ns}: the search returned no hits, so nothing was checked: {ctx}"
-            );
             if ns == "global" {
                 assert!(
                     ids.iter().any(|i| i == "public-rule-colon"),
