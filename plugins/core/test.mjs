@@ -1655,6 +1655,60 @@ describe('resolveActiveTaskFromDaemon', () => {
     }
   })
 
+  it('the pre-edit hook leaves task resolution to the guard when the event names a session', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'sess-d1',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo build' }
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      assert.equal(counters.taskList, 0)
+      assert.equal(counters.guardValidate, 1)
+      assert.equal(counters.guardArgs[0].session_id, 'sess-d1')
+      assert.equal(counters.guardArgs[0].active_task_id, null)
+
+      // The guard reads "unknown" as no session, so the hook still names the
+      // task it finds.
+      resetModuleState()
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'unknown',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo build' }
+      })
+      assert.equal(counters.taskList, 1)
+      assert.equal(counters.guardArgs[1].active_task_id, 'task-d1')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('OpenCode execute.before: an edit lists tasks without the block; a later subagent call still gets it', async () => {
     const { server, url, counters } = await createMockDaemonServer()
     try {
