@@ -2391,6 +2391,11 @@ const sharedChecks = {
   'parent-claim'(s, a, p) {
     answered(s, s.at.claim, 'the claim', p, CLAIMED)
     judge(s, s.claimed?.live, 'the parent did not hold the claim')
+    judge(
+      s,
+      s.claimed.holder === s.id || s.claimed.holder === sessionToken(s.id),
+      "the claim is not held by the parent's own session"
+    )
     judge(s, s.parentWentOn, 'the parent did not go on after its subagent')
     judge(
       s,
