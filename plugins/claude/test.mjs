@@ -17,6 +17,10 @@ import {
   under,
   writeMarker
 } from '../../tests/fixtures/root-marker-layout.mjs'
+import {
+  assertLeanPreToolUse,
+  runHookAgainstRecordingDaemon
+} from '../../tests/fixtures/hook-runner-daemon.mjs'
 import plugin, {
   detectTaskIntentsLocal,
   parseGuardValidate,
@@ -1830,4 +1834,20 @@ test('cli-hook truncation cuts on grapheme clusters (F0229)', () => {
   const keptMarks = marked.slice(0, -marker.length)
   assert.equal(keptMarks, base)
   assert.ok(!/[\u0300-\u036f]/.test(keptMarks), 'lone combining mark kept')
+})
+
+test('a PreToolUse through the runner, in the Claude Code spelling, skips the task listing and the capability probe', async () => {
+  // One process per event: the guard resolves the session's task itself.
+  const run = await runHookAgainstRecordingDaemon({
+    runner: RUNNER,
+    event: (root) => ({
+      hook_event_name: 'PreToolUse',
+      session_id: 'ses-claude-lean',
+      cwd: root,
+      tool_name: 'Bash',
+      tool_input: { command: 'cargo build' }
+    }),
+    env: (root) => ({ CLAUDE_PROJECT_DIR: root })
+  })
+  assertLeanPreToolUse(assert, run, 'ses-claude-lean')
 })

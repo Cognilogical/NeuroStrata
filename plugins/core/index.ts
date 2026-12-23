@@ -3065,9 +3065,15 @@ export class NeuroStrataMCPClient {
     return advisory
   }
 
+  /** Sends the reports still queued for the watched folder, if any.
+   *  False when one is still queued afterwards (the daemon is away). */
+  async flushWatchedSessionEvents(): Promise<boolean> {
+    if (this.pendingRoot === null) return true
+    return this.flushSessionEvents(this.pendingRoot)
+  }
+
   async callTool(name: string, args: unknown): Promise<string> {
-    if (this.pendingRoot !== null)
-      await this.flushSessionEvents(this.pendingRoot)
+    await this.flushWatchedSessionEvents()
     const id = ++this.requestId
     const response = await this.post(buildToolCallRequest(id, name, args))
     // Compute the tool text once: it is the same payload the error path
@@ -3125,8 +3131,7 @@ export class NeuroStrataMCPClient {
    * of the old epoch.
    */
   async recallEpochUnsure(): Promise<boolean> {
-    if (this.pendingRoot !== null)
-      await this.flushSessionEvents(this.pendingRoot)
+    await this.flushWatchedSessionEvents()
     return this.pendingRoot !== null || this.reportsInFlight > 0
   }
 
@@ -12158,6 +12163,13 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
 
 let initializeResolveGuard = false
 
+/** Whether this process handles one hook event and exits (a CLI hook
+ *  runner passes `perEventProcess: true`). Its in-memory task and Breath
+ *  state then starts empty on every event. */
+function perEventProcess(): boolean {
+  return pluginCtx?.perEventProcess === true
+}
+
 export async function initialize(ctx: any): Promise<void> {
   pluginCtx = ctx
   const projectRoot = resolveProjectRoot(ctx)
@@ -12265,7 +12277,16 @@ export async function initialize(ctx: any): Promise<void> {
   // A CLI hook runner starts one process per hook event, and only the log
   // line below reads the probe's result, so it skips the tools/list round
   // trip. Long-lived hosts keep it.
-  if (ctx?.perEventProcess !== true) await negotiateCapabilities()
+  if (perEventProcess()) {
+    console.error('[NeuroStrata] plugin initialized', {
+      namespace: config.namespace,
+      endpoint: config.endpoint,
+      authenticated: status.authenticated,
+      capabilityProbe: 'skipped (one process per hook event)'
+    })
+    return
+  }
+  await negotiateCapabilities()
 
   console.error('[NeuroStrata] plugin initialized', {
     namespace: config.namespace,
@@ -12522,16 +12543,27 @@ export async function handleHookEvent(
         eventSessionId ??
         activeSessionId ??
         undefined
-      // With a session the guard resolves the session's task itself. This
-      // listing runs without a session, so it can only name a task no session
-      // holds, and the guard takes that one only when its own resolver picks
-      // it: the listing adds a daemon call, never a different task. "unknown"
-      // is no session to the guard.
+      // In a process that handles one event, the guard resolves the event's
+      // session's task itself, and the Breath count starts at zero whichever
+      // task keys it, so the listing would only add a daemon call. "unknown"
+      // is no session to the guard. A long-lived host keeps the listing: it
+      // recovers the session's task after a completion, and the Breath count
+      // is keyed by that task.
       const guardResolvesTask =
+        perEventProcess() &&
         session_id !== undefined &&
         session_id.trim() !== '' &&
         session_id.trim() !== 'unknown'
-      if (!activeTaskId && !guardResolvesTask) {
+      if (!activeTaskId && guardResolvesTask) {
+        // The listing's call sent a queued handover before the guard's call
+        // retried it; keep that first attempt so one failed send does not
+        // leave the guard reading the replaced session's claim.
+        try {
+          await mcpClient?.flushWatchedSessionEvents()
+        } catch {
+          // fail-soft: the guard's call tries again
+        }
+      } else if (!activeTaskId) {
         try {
           await resolveActiveTaskFromDaemon(config.namespace, null, false)
         } catch {
