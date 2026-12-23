@@ -278,6 +278,7 @@ function createMockDaemonServer({
   const counters = {
     memoriesForFile: 0,
     memoriesForFileLookups: 0,
+    toolsList: 0,
     taskList: 0,
     guardValidate: 0,
     taskCandidates: 0,
@@ -313,6 +314,7 @@ function createMockDaemonServer({
           const params = payload.params ?? {}
           const name = params.name ?? params.arguments?.name
           if (method === 'tools/list') {
+            counters.toolsList++
             respond({
               tools: [
                 { name: 'neurostrata_guard_validate' },
@@ -674,6 +676,52 @@ describe('startup capability negotiation timeout', () => {
       server.closeAllConnections?.()
       server.close()
     }
+  })
+})
+
+describe('per-event hook processes skip the capability probe', () => {
+  const methodsSeenBy = async (extraCtx) => {
+    const methods = []
+    const server = http.createServer(async (req, res) => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      const call = JSON.parse(body)
+      methods.push(call.method)
+      res.setHeader('Content-Type', 'application/json')
+      res.end(
+        JSON.stringify({ jsonrpc: '2.0', id: call.id, result: { tools: [] } })
+      )
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'ns-per-event-probe',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok'
+        },
+        hooks: {},
+        ...extraCtx
+      })
+      return { methods, state: adapterStatus().state }
+    } finally {
+      resetModuleState()
+      server.closeAllConnections?.()
+      server.close()
+    }
+  }
+
+  it('a long-lived host still sends tools/list at initialize', async () => {
+    const { methods, state } = await methodsSeenBy({})
+    assert.deepEqual(methods, ['tools/list'])
+    assert.equal(state, 'degraded')
+  })
+
+  it('perEventProcess: true sends nothing at initialize', async () => {
+    const { methods, state } = await methodsSeenBy({ perEventProcess: true })
+    assert.deepEqual(methods, [])
+    assert.equal(state, 'uninitialized')
   })
 })
 
@@ -8169,6 +8217,11 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
           'DiskNs',
           `${harness}: the namespace from neurostrata-plugin.json must survive`
         )
+        assert.equal(
+          counters.toolsList,
+          0,
+          `${harness}: a per-event hook process must not send tools/list`
+        )
       }
     } finally {
       server.close()
@@ -10892,6 +10945,10 @@ describe('installer CLI hook runner contract', () => {
               /guard_validate/.test(String(c.params?.name))
           ),
           `neurostrata_guard_validate must have been called for ${adapter}`
+        )
+        assert.ok(
+          !calls.some((c) => c.method === 'tools/list'),
+          `the installed runner must not send tools/list for ${adapter}`
         )
       } finally {
         server.close()

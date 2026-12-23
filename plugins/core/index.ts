@@ -12262,7 +12262,10 @@ export async function initialize(ctx: any): Promise<void> {
     await ctx.hooks.onTurnEnd(onTurnEnd)
   }
 
-  await negotiateCapabilities()
+  // A CLI hook runner starts one process per hook event, and only the log
+  // line below reads the probe's result, so it skips the tools/list round
+  // trip. Long-lived hosts keep it.
+  if (ctx?.perEventProcess !== true) await negotiateCapabilities()
 
   console.error('[NeuroStrata] plugin initialized', {
     namespace: config.namespace,

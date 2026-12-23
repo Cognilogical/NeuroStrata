@@ -96,7 +96,7 @@ attaches it automatically:
 
 | state | meaning |
 |---|---|
-| `uninitialized` | `initialize()` has not run |
+| `uninitialized` | `initialize()` has not run, or ran in a per-event CLI hook process (`perEventProcess: true`), which skips the `tools/list` probe |
 | `ready` | the core answered `tools/list` and exposes every tool this shim needs |
 | `degraded` | the core is reachable but does not expose a tool this shim needs (`missingTools`) |
 | `unavailable` | the core could not be reached, or the guard could not answer |
