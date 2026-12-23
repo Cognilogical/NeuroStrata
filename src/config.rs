@@ -177,6 +177,11 @@ pub struct Config {
     #[serde(default)]
     pub db_path: PathBuf,
 
+    /// Optional loopback `host:port` for the daemon. Resolved by
+    /// `daemon_addr::resolve`; non-loopback values are refused there.
+    #[serde(default)]
+    pub daemon_addr: Option<String>,
+
     #[serde(default)]
     pub deduplication: DeduplicationConfig,
 
@@ -272,6 +277,7 @@ impl Config {
                     .join("data")
                     .join("db")
                     .join("ladybug.db"),
+                daemon_addr: None,
                 deduplication: DeduplicationConfig::default(),
                 project_contexts: HashMap::new(),
                 allowed_external_dirs: Vec::new(),
@@ -1016,6 +1022,7 @@ mod tests {
         let config_path = root.join("config.json");
         let config = Config {
             db_path: PathBuf::from("test.db"),
+            daemon_addr: None,
             deduplication: DeduplicationConfig::default(),
             project_contexts: HashMap::new(),
             allowed_external_dirs: Vec::new(),
@@ -1041,6 +1048,17 @@ mod tests {
 
     fn write_config(root: &Path) -> PathBuf {
         write_config_with(root, r#"{"db_path":"test.db"}"#)
+    }
+
+    #[test]
+    fn daemon_addr_is_optional_and_round_trips_through_config_json() {
+        let absent: Config = serde_json::from_str(r#"{"db_path":"test.db"}"#).unwrap();
+        assert_eq!(absent.daemon_addr, None);
+
+        let configured: Config =
+            serde_json::from_str(r#"{"db_path":"test.db","daemon_addr":"127.0.0.2:34444"}"#)
+                .unwrap();
+        assert_eq!(configured.daemon_addr.as_deref(), Some("127.0.0.2:34444"));
     }
 
     fn write_config_with(root: &Path, contents: &str) -> PathBuf {

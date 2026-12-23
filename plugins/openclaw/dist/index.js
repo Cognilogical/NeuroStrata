@@ -2348,6 +2348,14 @@ export function sessionEventAuthBinding(endpoint, token) {
         .update(`${endpoint}\n${token ?? ''}`, 'utf8')
         .digest('hex');
 }
+/** Whether a queued report belongs to this client: one bound to its own
+ *  endpoint/token, or a legacy unbound report when the client has no token.
+ *  A caller with no binding owns only unbound reports. */
+function sessionEventOwned(e, binding, tokenless) {
+    if (binding === undefined)
+        return !e.auth;
+    return e.auth === binding || (tokenless && !e.auth);
+}
 /** Whether `a` and `b` are the two halves of one handover: an end of the
  *  session a queued start replaces (#672 PR #631 P3-20). */
 function pendingPairPartner(a, b) {
@@ -2369,11 +2377,14 @@ function expendablePendingEvent(e, list) {
 }
 /** The pending reports still worth sending, oldest first: a report queued
  *  again after a failure must not go out after one queued meanwhile.
- *  Entries dated beyond the future skew are not live (P3-18). Past
- *  SESSION_EVENT_PENDING_MAX the oldest expendable report goes first; when
- *  every report is one half of a pair, the oldest pair goes wholesale —
- *  never one half of a pair while the other stays (P2-4). */
-function livePendingEvents(raw, now) {
+ *  Entries dated beyond the future skew are not live (P3-18). Past the cap
+ *  the oldest expendable report the caller owns goes first; reports bound
+ *  to another endpoint or token are never evicted and do not count toward
+ *  the cap; when every owned report is one half of a pair, the oldest pair
+ *  goes wholesale — never one half of a pair while the other stays (P2-4).
+ *  `excludeId` removes one report before the cap is applied, so dropping an
+ *  over-cap report cannot evict another. */
+function livePendingEvents(raw, now, cap = SESSION_EVENT_PENDING_MAX, excludeId, owned = () => true, protectedId) {
     if (!Array.isArray(raw))
         return [];
     const live = raw
@@ -2383,25 +2394,41 @@ function livePendingEvents(raw, now) {
         typeof e.body === 'object' &&
         e.body !== null)
         .map((e, i) => typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` })
-        .filter((e) => e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
+        .filter((e) => e.id !== excludeId &&
+        e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
         now - e.at <= SESSION_EVENT_PENDING_TTL_MS)
         .sort((a, b) => a.at - b.at);
-    while (live.length > SESSION_EVENT_PENDING_MAX) {
+    while (live.filter(owned).length > cap) {
         // The newest entry is never the expendable one dropped here: a pair's
         // first half is an orphan only until its second half is queued next,
-        // and dropping it now would lose the pair being built.
-        const i = live.findIndex((e, k) => k < live.length - 1 && expendablePendingEvent(e, live));
+        // and dropping it now would lose the pair being built. The just-queued
+        // entry is protected by identity as well, so a future-dated entry that
+        // sorts after it cannot make it the eviction victim. The cap counts
+        // only reports the caller owns: reports bound to another endpoint or
+        // token are never evicted by it and never crowd out its own queue.
+        const protectedAt = (e, k) => k === live.length - 1 || e.id === protectedId;
+        const i = live.findIndex((e, k) => !protectedAt(e, k) && owned(e) && expendablePendingEvent(e, live));
         if (i >= 0) {
             live.splice(i, 1);
             continue;
         }
-        const partner = live.findIndex((e, k) => k > 0 && pendingPairPartner(live[0], e));
-        if (partner > 0) {
-            live.splice(partner, 1);
-            live.splice(0, 1);
-            continue;
+        let droppedPair = false;
+        for (let first = 0; first < live.length - 1 && !droppedPair; first++) {
+            if (!owned(live[first]) || protectedAt(live[first], first))
+                continue;
+            const partner = live.findIndex((e, k) => k !== first &&
+                !protectedAt(e, k) &&
+                owned(e) &&
+                pendingPairPartner(live[first], e));
+            if (partner >= 0) {
+                live.splice(Math.max(first, partner), 1);
+                live.splice(Math.min(first, partner), 1);
+                droppedPair = true;
+            }
         }
-        live.pop();
+        if (droppedPair)
+            continue;
+        break;
     }
     return live;
 }
@@ -2411,9 +2438,11 @@ function sessionStatePath(projectRoot) {
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
  * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out.
+ * it again when the report goes out. Returns the queued entry, or null
+ * when it could not be saved.
  */
-export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth) {
+function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth, cap = SESSION_EVENT_PENDING_MAX, tokenless = false) {
+    const owned = (e) => sessionEventOwned(e, auth, tokenless);
     const { excerpt: _notKept, ...stored } = body;
     // The event time is stamped at queueing (P2-5): a report flushed much
     // later still carries when it happened, so the daemon's handover grace
@@ -2425,7 +2454,7 @@ export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), tr
         entry.transcript_path = transcriptPath;
     if (auth)
         entry.auth = auth;
-    return mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
+    const saved = mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
         const state = current ?? {};
         return {
             ...state,
@@ -2434,26 +2463,37 @@ export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), tr
                     ? state.pending_events
                     : []),
                 entry
-            ], now)
+            ], now, cap, undefined, owned, entry.id)
         };
     });
+    return saved ? entry : null;
+}
+/**
+ * Keeps a report for a retry in `active_session.json` (#467's lock). Its
+ * excerpt is not written: `transcriptPath` is, and the excerpt is read from
+ * it again when the report goes out.
+ */
+export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth, tokenless = false) {
+    return (enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, SESSION_EVENT_PENDING_MAX, tokenless) !== null);
 }
 /** The live pending reports, oldest first; the file keeps them until the
  *  daemon takes each one, so a runner killed mid-send loses none. */
-function readPendingSessionEvents(projectRoot, now) {
+function readPendingSessionEvents(projectRoot, now, cap = SESSION_EVENT_PENDING_MAX, owned) {
     let pending = [];
     mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
-        pending = livePendingEvents(current?.pending_events, now);
+        pending = livePendingEvents(current?.pending_events, now, cap, undefined, owned);
         return undefined;
     });
     return pending;
 }
-/** Removes the report the daemon took (or will never take) from the file. */
-function dropPendingSessionEvent(projectRoot, id, now) {
+/** Removes the report the daemon took (or will never take) from the file.
+ *  A drop never trims live reports over the cap, so it never evicts another
+ *  report bound to the same or a different endpoint or token. */
+function dropPendingSessionEvent(projectRoot, id, now, owned) {
     mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
         if (current === null || !('pending_events' in current))
             return undefined;
-        const rest = livePendingEvents(current.pending_events, now).filter((e) => e.id !== id);
+        const rest = livePendingEvents(current.pending_events, now, Number.POSITIVE_INFINITY, id, owned);
         if (rest.length > 0)
             return { ...current, pending_events: rest };
         const { pending_events: _done, ...state } = current;
@@ -2617,10 +2657,17 @@ export class NeuroStrataMCPClient {
     }
     /**
      * Sends a lifecycle report after any earlier ones still pending for
-     * `projectRoot`, keeping order. A report the daemon did not answer is
-     * kept for a retry before this session's next NeuroStrata call. When an
-     * earlier report finds the daemon still away, this one is queued without
-     * a second request, so a hook waits for one timeout at most.
+     * `projectRoot`, keeping order. The report is persisted before it is
+     * posted so a hook killed mid-request leaves it in `pending_events` for
+     * the next start to flush. Once the daemon answers, the exact queued
+     * entry is removed (including a non-retriable answer such as 404 from an
+     * older daemon); only a retriable failure keeps it queued. When the
+     * queue is at its cap, earlier reports go out first so persisting this
+     * one cannot evict a report the daemon can take now. A queue still full
+     * of reports bound to another endpoint or token lets this one sit over
+     * the cap rather than evicting them. When an earlier report
+     * finds the daemon still away, this one stays queued without a second
+     * request, so a hook waits for one timeout at most.
      */
     async sendSessionEvent(rawBody, projectRoot, transcriptPath) {
         // Every report carries its event time, direct or queued: the daemon
@@ -2629,17 +2676,51 @@ export class NeuroStrataMCPClient {
         const body = rawBody.occurred_at
             ? rawBody
             : { ...rawBody, occurred_at: new Date().toISOString() };
-        const keep = () => {
-            if (queuePendingSessionEvent(projectRoot, body, Date.now(), transcriptPath, sessionEventAuthBinding(this.endpoint, this.token)))
+        const now = Date.now();
+        const auth = sessionEventAuthBinding(this.endpoint, this.token);
+        // At the cap, deliver the older queued reports before persisting this
+        // one: enqueueing first would evict a report the daemon can now take.
+        // Reports bound to another endpoint or token are skipped by the flush
+        // and still fill the queue; when the cap is still full after the flush,
+        // this one report is persisted over the cap instead of evicting a
+        // live report the active token cannot send. It is still saved before
+        // posting, so a killed runner loses nothing.
+        let entry = null;
+        const pendingAtCap = readPendingSessionEvents(projectRoot, now).length >=
+            SESSION_EVENT_PENDING_MAX;
+        if (pendingAtCap) {
+            if (!(await this.flushSessionEvents(projectRoot))) {
+                const queued = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, SESSION_EVENT_PENDING_MAX, !this.token);
+                if (queued)
+                    this.pendingRoot = projectRoot;
+                return { ok: false, status: 0 };
+            }
+        }
+        const stillAtCap = pendingAtCap &&
+            readPendingSessionEvents(projectRoot, now).length >=
+                SESSION_EVENT_PENDING_MAX;
+        // Persist before posting: a runner killed mid-request must not lose
+        // the report (issue #767 / neurostrata-a6q2).
+        entry = enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, stillAtCap ? SESSION_EVENT_PENDING_MAX + 1 : SESSION_EVENT_PENDING_MAX, !this.token);
+        if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
+            if (entry)
                 this.pendingRoot = projectRoot;
-        };
-        if (!(await this.flushSessionEvents(projectRoot))) {
-            keep();
             return { ok: false, status: 0 };
         }
         const result = await this.postSessionEvent(body);
-        if (!result.ok && sessionEventRetriable(result.status))
-            keep();
+        if (entry) {
+            if (result.ok || !sessionEventRetriable(result.status)) {
+                dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) => sessionEventOwned(e, auth, !this.token));
+            }
+            else {
+                this.pendingRoot = projectRoot;
+            }
+        }
+        else if (!result.ok && sessionEventRetriable(result.status)) {
+            // Best effort: persist failed before the post, so try once more.
+            if (queuePendingSessionEvent(projectRoot, body, Date.now(), transcriptPath, auth, !this.token))
+                this.pendingRoot = projectRoot;
+        }
         return result;
     }
     /**
@@ -2648,26 +2729,32 @@ export class NeuroStrataMCPClient {
      * is away; that report and the later ones stay. Two runners may send the
      * same report: the daemon applies a replay as a no-op (an end finds the
      * claim already ended, a start finds it already moved).
+     *
+     * `excludeId` skips one entry that the caller is already sending, so the
+     * same report is not posted twice in one call while still letting earlier
+     * pending reports go first.
      */
-    async flushSessionEvents(projectRoot) {
+    async flushSessionEvents(projectRoot, excludeId) {
         const now = Date.now();
-        const pending = readPendingSessionEvents(projectRoot, now);
+        const binding = sessionEventAuthBinding(this.endpoint, this.token);
+        const owned = (e) => sessionEventOwned(e, binding, !this.token);
+        const pending = readPendingSessionEvents(projectRoot, now, Number.POSITIVE_INFINITY, owned);
         this.pendingRoot = null;
         // Only reports queued under this client's authority go out with its
         // token (P2-11): a planted or missing-auth entry is never delivered by a
         // tokened client. Legacy no-auth entries are accepted only for no-token
         // clients (cannot bypass a real token binding).
-        const binding = sessionEventAuthBinding(this.endpoint, this.token);
         for (const e of pending) {
-            const legacyNoToken = !this.token && !e.auth;
-            if (!legacyNoToken && e.auth !== binding)
+            if (excludeId && e.id === excludeId)
+                continue;
+            if (!sessionEventOwned(e, binding, !this.token))
                 continue;
             const result = await this.postSessionEvent(pendingBody(e));
             if (!result.ok && sessionEventRetriable(result.status)) {
                 this.pendingRoot = projectRoot;
                 return false;
             }
-            dropPendingSessionEvent(projectRoot, e.id, now);
+            dropPendingSessionEvent(projectRoot, e.id, now, owned);
             rememberStartHandoffs(e.body, result);
         }
         return true;
@@ -7985,16 +8072,24 @@ export async function resolveActiveTaskFromDaemon(namespace, preferredTaskId,
 // read the block. Nothing is cached then, so a later subagent call asks again.
 // Required, not defaulted: every caller states whether it wants the block,
 // so the type checker, not a textual count, enumerates them.
-withPromptInjection) {
+withPromptInjection, 
+// The caller's session, when the event names one. Task selection is scoped
+// to it: a task owned by another session is never handed to this caller.
+sessionId) {
     // Only an explicit false is the lean listing. A caller that omits the flag
     // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
     // keeps the old default: the block is required, so a daemon that cannot
     // supply it fails the launch closed.
     const requiresBlock = withPromptInjection !== false;
+    // The event's session is the identity selection matches on. A task cached
+    // for another session must not win it.
+    const session = sessionId ?? activeSessionId;
+    if (sessionId)
+        activeSessionId = sessionId;
     if (!mcpClient) {
         return {
             taskId: activeTaskId,
-            sessionId: activeSessionId,
+            sessionId: session,
             promptInjection: null,
             promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
         };
@@ -8017,7 +8112,7 @@ withPromptInjection) {
         catch {
             return {
                 taskId: activeTaskId,
-                sessionId: activeSessionId,
+                sessionId: session,
                 promptInjection: null,
                 promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
             };
@@ -8030,15 +8125,20 @@ withPromptInjection) {
         if (tasks === null) {
             return {
                 taskId: activeTaskId,
-                sessionId: activeSessionId,
+                sessionId: session,
                 promptInjection: null,
                 promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
             };
         }
+        // The caller-visible Golden Rules, whole and without a task id or goal.
+        // The daemon returns them beside the task rows so a session with no task
+        // of its own still starts its subagent with the rules.
+        const goldenRules = asString(body.golden_rules_prompt) ?? null;
         const projectRoot = effectiveProjectRoot(config);
         let target = null;
-        let targetRank = -1;
+        let targetRank = 0;
         let firstInProgress = null;
+        let firstTask = null;
         for (const item of tasks) {
             if (typeof item !== 'object' || item === null)
                 continue;
@@ -8047,80 +8147,85 @@ withPromptInjection) {
             if (recId) {
                 cacheInjection(recId, asString(rec.subagent_prompt_injection) ?? null);
             }
-            if (asString(rec.status) !== 'in_progress')
-                continue;
-            if (!firstInProgress)
-                firstInProgress = rec;
             const claim = asRecord(rec.claim);
             const recSession = asString(rec.session_id) ?? asString(claim.session_id) ?? null;
             const recSessionToken = asString(rec.session_token) ?? asString(claim.session_token) ?? null;
             const recWorktree = asString(rec.worktree) ?? asString(claim.worktree) ?? null;
-            const sameSession = sessionMatches(recSession, recSessionToken, activeSessionId);
-            // Strict specificity: an explicit preference wins, then the current
-            // session+worktree, then session, then worktree, then any in_progress.
-            // A task owned by another session must never hijack this session.
-            let rank = 1;
+            const sameSession = sessionMatches(recSession, recSessionToken, session);
+            const hasSessionOwner = recSession !== null || recSessionToken !== null;
+            // With a known session, another session's task is never this caller's,
+            // not even as an explicit preference: it would hand this agent (or one
+            // subagent) a sibling's task. Without one, a task that names a session
+            // is another session's too: only an explicit preference may name it,
+            // never a fallback.
+            if (hasSessionOwner &&
+                !sameSession &&
+                (session !== null || recId !== preferredTaskId)) {
+                continue;
+            }
+            if (!session && !hasSessionOwner) {
+                if (!firstTask)
+                    firstTask = rec;
+                if (asString(rec.status) === 'in_progress' && !firstInProgress)
+                    firstInProgress = rec;
+            }
+            if (asString(rec.status) !== 'in_progress')
+                continue;
+            // Strict specificity. With a session: its own preferred task, then its
+            // worktree task, then any of its tasks. An unowned task is taken only as
+            // the explicit preference (persisted claim state), never as a guess.
+            // Without one: an explicit preference, then the worktree match.
+            let rank = 0;
             if (preferredTaskId && recId === preferredTaskId)
-                rank = 5;
-            else if (activeSessionId &&
+                rank = session && !sameSession ? 2 : 5;
+            else if (session &&
                 sameSession &&
                 recWorktree &&
                 recWorktree === projectRoot)
                 rank = 4;
-            else if (activeSessionId && sameSession)
+            else if (session && sameSession)
                 rank = 3;
-            else if (recWorktree && recWorktree === projectRoot)
+            else if (!session && recWorktree && recWorktree === projectRoot)
                 rank = 2;
             if (rank > targetRank) {
                 target = rec;
                 targetRank = rank;
             }
         }
-        if (!target)
+        // Without a known session, the first in-progress (then first) task without
+        // a session id is the only context available. A task that names a session
+        // belongs to that session: injecting it would hand this agent the wrong
+        // task.
+        if (!target && !session)
             target = firstInProgress;
-        if (!target &&
-            tasks.length > 0 &&
-            typeof tasks[0] === 'object' &&
-            tasks[0] !== null) {
-            target = tasks[0];
-        }
+        if (!target && !session)
+            target = firstTask;
         if (target) {
             const taskId = asString(target.id);
             const claim = asRecord(target.claim);
-            const sessionId = asString(target.session_id) ?? asString(claim.session_id) ?? null;
-            const sessionToken = asString(target.session_token) ?? asString(claim.session_token) ?? null;
+            const targetSession = asString(target.session_id) ?? asString(claim.session_id) ?? null;
             const promptInjection = asString(target.subagent_prompt_injection) ?? null;
             if (taskId) {
-                if (!preferredTaskId || taskId === preferredTaskId) {
-                    activeTaskId = taskId;
-                    // Never store an opaque token as the active session id; keep the real
-                    // session id for MCP calls. Adopt a raw id only when present
-                    // (non-redacted); preferredTaskId may intentionally switch sessions.
-                    if (sessionId &&
-                        (!activeSessionId ||
-                            sessionId === activeSessionId ||
-                            preferredTaskId)) {
-                        activeSessionId = sessionId;
-                    }
-                    // When server redacts session_id (null) but provides a matching
-                    // session_token, keep existing activeSessionId unchanged.
+                activeTaskId = taskId;
+                // Never store an opaque token as the active session id; keep the real
+                // session id for MCP calls. Adopt a raw id only when present
+                // (non-redacted).
+                if (targetSession &&
+                    (!activeSessionId || targetSession === activeSessionId)) {
+                    activeSessionId = targetSession;
                 }
+                // When server redacts session_id (null) but provides a matching
+                // session_token, keep existing activeSessionId unchanged.
                 cacheInjection(taskId, promptInjection);
             }
-            if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
-                cacheInjection(preferredTaskId, promptInjection);
-            }
-            const effectiveInjection = preferredTaskId
-                ? (cachedTaskInjection.get(preferredTaskId) ?? promptInjection)
-                : promptInjection;
             return {
-                taskId: preferredTaskId ?? taskId ?? null,
-                sessionId: sessionId ?? activeSessionId,
-                promptInjection: effectiveInjection,
+                taskId: taskId ?? null,
+                sessionId: targetSession ?? activeSessionId,
+                promptInjection,
                 // A whitespace-only block is not available: the launch guard
                 // requires a non-empty trimmed block, so the state must agree.
                 promptInjectionState: requiresBlock
-                    ? effectiveInjection?.trim()
+                    ? promptInjection?.trim()
                         ? 'available'
                         : 'missing'
                     : 'not_requested'
@@ -8129,9 +8234,20 @@ withPromptInjection) {
         if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
             cacheInjection(preferredTaskId, null);
         }
+        // No task belongs to this session. The daemon's Golden Rules are still
+        // mandatory context: return them with no task id so the launch is allowed.
+        if (requiresBlock && goldenRules && goldenRules.trim()) {
+            activeTaskId = null;
+            return {
+                taskId: null,
+                sessionId: session,
+                promptInjection: goldenRules,
+                promptInjectionState: 'available'
+            };
+        }
         return {
             taskId: activeTaskId,
-            sessionId: activeSessionId,
+            sessionId: session,
             promptInjection: null,
             promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
         };
@@ -8140,7 +8256,7 @@ withPromptInjection) {
         // fail-soft: daemon unreachable or "Unknown tool"
         return {
             taskId: activeTaskId,
-            sessionId: activeSessionId,
+            sessionId: session,
             promptInjection: null,
             promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
         };
@@ -8201,8 +8317,8 @@ export async function enrichAndInjectSubagentPrompt(target, namespace, taskId) {
     };
     return injectSubagentPrompt(target, namespace, effectiveTaskId, await collectSubagentExtraContext(target.prompt, namespace, injection), headerOptions);
 }
-export async function resolveSubagentPromptInjection(namespace, preferredTaskId) {
-    const resolved = await resolveActiveTaskFromDaemon(namespace, preferredTaskId ?? null, true);
+export async function resolveSubagentPromptInjection(namespace, preferredTaskId, sessionId) {
+    const resolved = await resolveActiveTaskFromDaemon(namespace, preferredTaskId ?? null, true, sessionId);
     if (resolved.promptInjection && resolved.promptInjection.trim()) {
         return {
             ok: true,
@@ -8261,7 +8377,7 @@ function collectSubagentPromptTargets(value) {
  * daemon error, a malformed listing or a missing block can never degrade into
  * "allow with the generic header".
  */
-export async function guardSubagentPromptInjection(targets, namespace, taskId) {
+export async function guardSubagentPromptInjection(targets, namespace, taskId, sessionId) {
     const promptTargets = targets.filter((target) => typeof target.prompt === 'string');
     if (promptTargets.length === 0) {
         return {
@@ -8272,7 +8388,7 @@ export async function guardSubagentPromptInjection(targets, namespace, taskId) {
     const unmarked = promptTargets.filter((target) => !target.prompt.includes(SUBAGENT_CONTEXT_MARKER));
     // Validate the Golden Rules on every launch, even when every prompt is
     // already marked: a spoofed or carried-over marker must not skip the daemon.
-    const resolved = await resolveSubagentPromptInjection(namespace, taskId);
+    const resolved = await resolveSubagentPromptInjection(namespace, taskId, sessionId);
     if (!resolved.ok)
         return resolved;
     // A marker alone proves nothing: the current block itself must be in the
@@ -9589,7 +9705,7 @@ const executeBeforeHandler = async (input) => {
     }
     // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
     if (isSubagentTool(toolName)) {
-        const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, activeTaskId);
+        const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, activeTaskId, hostSessionId ?? activeSessionId);
         if (!injection.ok) {
             throw new Error(`Subagent launch blocked: ${injection.reason}`);
         }
@@ -9880,6 +9996,29 @@ export async function handleHookEvent(event) {
     if (eventSessionId &&
         sessionParentLookupNeeded(eventSessionId, effectiveProjectRoot(config)))
         await resolveSessionParent(eventSessionId, effectiveProjectRoot(config));
+    if (hookEventName === 'SubagentStart') {
+        // A CLI runner starts a fresh process per hook event, so module state is
+        // empty here. The event's session is the reliable identity: adopt it (and
+        // drop a task cached for another session) before resolving, or the
+        // resolver can fall back to the first in-progress task of another session.
+        if (eventSessionId && eventSessionId !== activeSessionId) {
+            activeSessionId = eventSessionId;
+            activeTaskId = null;
+        }
+        // Persisted session state covers the stateless runner too: the daemon's
+        // per-session map names this session's task without a prior hook process.
+        const persistedTaskId = readActiveTaskId(effectiveProjectRoot(config), eventSessionId ?? activeSessionId);
+        const resolved = await resolveSubagentPromptInjection(config.namespace, persistedTaskId ?? activeTaskId, eventSessionId ?? activeSessionId);
+        const agentContext = resolved.ok
+            ? resolved.injection
+            : `NeuroStrata: task context unavailable for subagent (${resolved.reason ?? 'unknown reason'}). Refresh task context before relying on this subagent.`;
+        return {
+            hookSpecificOutput: {
+                hookEventName: 'SubagentStart',
+                additionalContext: agentContext
+            }
+        };
+    }
     if (hookEventName === 'PreToolUse') {
         // The agent's own NeuroStrata call goes straight to the daemon, so a
         // pending lifecycle report (a handover first of all) is sent before it.
@@ -9932,7 +10071,7 @@ export async function handleHookEvent(event) {
         // error, a malformed listing or a missing block never becomes an allow
         // with the generic header.
         if (isSubagentTool(toolNameRaw)) {
-            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, activeTaskId);
+            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, activeTaskId, eventSessionId ?? activeSessionId);
             if (!injection.ok) {
                 return {
                     hookSpecificOutput: {
@@ -10843,7 +10982,7 @@ function createOpenClawShim() {
                 if (Object.keys(nested).length > 0)
                     targets.push(nested);
             }
-            const injection = await guardSubagentPromptInjection(targets, config.namespace, activeTaskId);
+            const injection = await guardSubagentPromptInjection(targets, config.namespace, activeTaskId, hostSession ?? activeSessionId);
             if (!injection.ok) {
                 return {
                     hookSpecificOutput: {

@@ -63,7 +63,7 @@
         },
         {
           "kind": "rust_fn",
-          "file": "src/store/ladybug.rs",
+          "file": "src/store/ladybug",
           "symbol": "ontology_catalog_project"
         }
       ],
@@ -137,6 +137,42 @@
         "docs/features-api/subsystems/kinetic-actions.md",
         "docs/features-api/mcp-and-http-api.md"
       ]
+    },
+    {
+      "id": "session-end-report-queue",
+      "claim": "A lifecycle session report is persisted before it is sent and removed once the daemon answers; a full queue drains before a new report is persisted, and reports bound to another endpoint or token are neither flushed nor evicted by the active client.",
+      "entrypoints": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/core/index.ts",
+          "symbol": "handleHookEvent"
+        }
+      ],
+      "write_path": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/core/index.ts",
+          "symbol": "enqueuePendingSessionEvent"
+        }
+      ],
+      "read_path": [
+        {
+          "kind": "ts_fn",
+          "file": "plugins/core/index.ts",
+          "symbol": "livePendingEvents"
+        }
+      ],
+      "witness": {
+        "runner": "node-test",
+        "target": "plugins/core",
+        "test": "a full queue of reports bound to another token is not evicted by a new report (neurostrata-a6q2)"
+      },
+      "persistence": null,
+      "mutation": {
+        "patch": "tests/capability-mutations/session-end-report-queue.patch",
+        "expected_failure": "reports the active token cannot flush stay queued"
+      },
+      "docs": ["docs/extend/harness-plugins.md"]
     },
     {
       "id": "harness-plugin-session-stamp",
