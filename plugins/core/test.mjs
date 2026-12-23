@@ -19360,6 +19360,42 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  it('a report sent under an id another binding queued leaves that report queued', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      queuePendingSessionEvent(
+        root,
+        { ...report('end', 'ses-a'), event_id: 'evt-1' },
+        Date.now() - 1000,
+        undefined,
+        sessionEventAuthBinding(d.endpoint, 'token-a')
+      )
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-b',
+        timeoutMs: 5000
+      })
+      const result = await client.sendSessionEvent(
+        { ...report('end', 'ses-b'), event_id: 'evt-1' },
+        root
+      )
+      assert.deepEqual(result, { ok: true, status: 200 })
+      assert.deepEqual(
+        d.reports.map((r) => r.session_id),
+        ['ses-b']
+      )
+      assert.deepEqual(
+        pendingOf(root).map((e) => [e.id, e.body.session_id]),
+        [['evt-1', 'ses-a']],
+        "B's queueing and drop under the same id keep A's unsent report"
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('a drop after a non-retriable answer does not prune foreign-bound reports (neurostrata-a6q2)', async () => {
     const d = await daemon(404)
     const root = folder()

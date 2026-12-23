@@ -2855,7 +2855,9 @@ function pendingEventExpired(
  *  the cap; when every owned report is one half of a pair, the oldest pair
  *  goes wholesale — never one half of a pair while the other stays (P2-4).
  *  `excludeId` removes one report before the cap is applied, so dropping an
- *  over-cap report cannot evict another. */
+ *  over-cap report cannot evict another. It removes only an entry the
+ *  caller owns: an id is caller-supplied, so another binding's report under
+ *  the same id stays. */
 function livePendingEvents(
   raw: unknown,
   now: number,
@@ -2880,7 +2882,7 @@ function livePendingEvents(
   const live = valid
     .filter(
       (e) =>
-        e.id !== excludeId &&
+        !(e.id === excludeId && owned(e)) &&
         e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
         !pendingEventExpired(e, now)
     )
