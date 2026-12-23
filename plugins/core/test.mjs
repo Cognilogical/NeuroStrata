@@ -20630,6 +20630,9 @@ describe('Golden Rule delivery invariants', () => {
       assert.ok(!lean.text.includes('rule 0 '), lean.text)
       assert.ok(lean.text.includes('file:src/lean.rs'), lean.text)
       assert.equal(lean.goldenFingerprint, full.goldenFingerprint)
+      // The lean render keeps the full frame's identity (#670), also when
+      // the omitted rules' room lets it carry lines the full frame cannot.
+      assert.equal(lean.fingerprint, full.fingerprint)
       assert.equal(lean.usedBytes, Buffer.byteLength(lean.text))
     }
   })

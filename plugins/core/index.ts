@@ -6539,15 +6539,20 @@ export function renderWorkingSetFrame(
   )
     assemble = (rules: string): string =>
       `${WORKING_SET_FRAME_OPEN}\n${handoff}${rules}${workingHeading}${close}`
-  const fullText = assemble(golden)
-  const text = options?.omitGoldenRules ? assemble('') : fullText
+  const text = options?.omitGoldenRules ? assemble('') : assemble(golden)
   return {
     text,
     usedBytes: Buffer.byteLength(text),
     // A lean render keeps the full frame's fingerprint (#670): the frame's
     // identity does not change because its delivered rules are left out.
+    // The lean frame's working lines may use the rules' room, so the full
+    // frame is rendered on its own rather than rebuilt from those lines.
     // The injection gate records wsSha of the lean text it actually sends.
-    fingerprint: wsSha(fullText),
+    fingerprint: options?.omitGoldenRules
+      ? renderWorkingSetFrame(state, activeSession, {
+          rulesSent: options.rulesSent
+        }).fingerprint
+      : wsSha(text),
     goldenFingerprint: window.fingerprint,
     goldenBranch: window.branch
   }
