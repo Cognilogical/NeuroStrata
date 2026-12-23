@@ -20,18 +20,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - slice: M2a
+          - slice: eval-fix
             suite: store-open-migration
-            ref: 7b2095cc135a59abf046a0915f172a2debab04ed
-          - slice: main
-            suite: store-open-migration
-            ref: 02f53ca55b53e4c7751d0f992f9013a215a51800
-          - slice: M2b
+            ref: 95a2190db083d85ddb593aa88a8846b77acc1ec5
+          - slice: eval-fix
             suite: checkpoint-latch
-            ref: fe2a4d3bfae2f5ddcfe3d898943acf8cc2fa9aa3
-          - slice: main
-            suite: checkpoint-latch
-            ref: 02f53ca55b53e4c7751d0f992f9013a215a51800
+            ref: 95a2190db083d85ddb593aa88a8846b77acc1ec5
     steps:
       - name: Checkout the slice head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
