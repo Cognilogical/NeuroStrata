@@ -68,13 +68,22 @@ only to parse and hash items. `verify-store-split.py` is not changed.
 4. Items move only into modules that held no items at base.
 5. Every map and delta entry is used.
 
+6. Every module that receives moved items is declared by a `mod` chain from
+   `store::ladybug`, so no item lands in a file outside the build.
+7. A newly added destination `mod` carries no attributes.
+
+**CI.** `verify-store-move.py ci` gates a change only when it adds or modifies a
+`docs/superpowers/plans/*-move-map.json` (with its `*-move-delta.json`), comparing against
+the merge base. A change without a marker passes. The gate is opt-in, so reviewers require
+the marker on every slice PR. It replaces a pinned standing gate, which would have failed
+any unrelated edit to the store.
+
 **It does not prove** name, trait-method or macro resolution. Those are carried by `rustc`,
 clippy, the tests (S9), the visibility diff (S7) and the review of the listed additions.
 Two reviewers read every added `use` and every listed change.
 
-**Exit criteria:** its tests pass, including a move of the real `StoreCaller` group and one
-failing mutant per rule; a live `6abfec6c`-to-`.` CI gate runs with an empty map and delta
-and is retargeted by each slice.
+**Exit criteria:** its tests pass, including a move of the real `StoreCaller` group, one
+failing mutant per rule, and the `ci` cases with and without a marker.
 
 ## Slice scope
 
@@ -231,8 +240,7 @@ person who writes the checks; the check writer does not see it until the checks 
    keep exactly one definition.
 5. **CI.** Required checks on `main`: `build (ubuntu-latest)`, `test (ubuntu)`, `gate-receipt`.
    Also run by the PR: `staged-production`, `staged-quality`, `staged-quality-bash32`, `fmt`,
-   the scripts job and the live move gate. The live gate is retargeted per slice, in the
-   same PR that moves items.
+   the scripts job and the move gate, which each slice PR arms with its marker.
 6. **Review size.** M2a moves a few hundred lines; M2b and M2c are larger. Split a slice if
    its diff is not reviewable.
 7. **Flake.** `test (ubuntu, shard 2)` AC5 latency flaked once on `main`; do not attribute it
