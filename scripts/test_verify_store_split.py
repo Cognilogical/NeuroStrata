@@ -959,9 +959,9 @@ tokio::task_local! {
             "use:store::ladybug::import#1",
             "trait:store::ladybug::RowResult",
             "trait:store::ladybug::HygieneView",
-            "type:store::ladybug::HolderSlot",
-            "macro_call:store::ladybug::tokio::task_local!::SEARCH_PAUSE,TURN_WAIT",
-            "macro_call:store::ladybug::tokio::task_local!::STORE_CALLER",
+            "type:store::ladybug::turn::HolderSlot",
+            "macro_call:store::ladybug::tokio::task_local!",
+            "macro_call:store::ladybug::turn::tokio::task_local!",
             "macro_call:store::ladybug::thread_local!::LAST_RECOVERY_ARM",
             "macro_call:store::ladybug::thread_local!::LEXICAL_PUBLISH_AFTER_HYDRATION",
         ):
