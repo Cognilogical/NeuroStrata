@@ -27710,6 +27710,11 @@ fn check_module_path_components(path: &std::path::Path) -> Result<(), String> {
     let mut anchor_cur = std::path::PathBuf::new();
     for component in anchor.components() {
         anchor_cur.push(component.as_os_str());
+        // A Windows drive prefix such as `\\?\C:` is not a file; the check
+        // starts at the root that follows it.
+        if matches!(component, std::path::Component::Prefix(_)) {
+            continue;
+        }
         let meta = std::fs::symlink_metadata(&anchor_cur).map_err(|e| {
             format!(
                 "module path anchor component {} is unreadable: {e}",

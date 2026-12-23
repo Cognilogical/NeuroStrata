@@ -3317,6 +3317,14 @@ fn compute_cap_lock_deadline(timeout: std::time::Duration) -> std::time::Instant
         .unwrap_or_else(|| now + MAX_CAP_LOCK_WAIT)
 }
 
+/// Whether a lock error is contention (someone else holds the lock) rather
+/// than a real I/O failure. A permission error, a vanished directory or a full
+/// disk must surface as itself: reporting it as "busy" sends the caller to
+/// retry a condition retrying cannot fix. The rule is shared in `util`.
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    crate::util::is_lock_contention(error)
+}
+
 /// Acquire the cross-process cap lock before `deadline`. Uses a try-lock loop
 /// so a bounded caller cannot leak a stuck blocking thread when the lock is
 /// held by another process/handle (#515). The deadline is anchored by the
@@ -3348,7 +3356,7 @@ fn acquire_cap_lock_exclusive(
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
-            Err(e) if crate::util::is_lock_contention(&e) => {
+            Err(e) if is_lock_contention(&e) => {
                 // Retrying after the deadline would turn a bounded wait into
                 // an unbounded one; a zero budget therefore fails on the
                 // first contended try.
