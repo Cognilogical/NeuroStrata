@@ -2364,6 +2364,12 @@ const sharedChecks = {
   'worktree-compact'(s, a, p) {
     answered(s, s.at.claim, 'the claim for the first worktree', p, CLAIMED)
     judge(s, s.claimed?.live, 'the session did not hold the claim')
+    judge(s, s.id, 'the session id is unknown')
+    judge(
+      s,
+      s.claimed.holder === s.id || s.claimed.holder === sessionToken(s.id),
+      "the claim is not held by the session's own id"
+    )
     judge(s, s.compacted, 'no new handoff note within 30s of the compaction')
     const note = s.compacted.handoffs.at(-1)
     judge(
@@ -2471,6 +2477,13 @@ const sharedChecks = {
     const size = (i) => s.model.work[i].body.messages.length
     judge(s, size(after) < size(after - 1), 'OpenCode did not compact')
     judge(s, s.compacted, 'no new handoff note within 30s of the compaction')
+    const note = s.compacted.handoffs.at(-1)
+    judge(
+      s,
+      note.reason !== a.endReason,
+      `the note is an end note ("${note.reason}"), not a compaction note`
+    )
+    judge(s, s.compacted.live, 'the claim is no longer live')
   },
   'auto-session': clean
 }
