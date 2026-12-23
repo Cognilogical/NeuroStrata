@@ -13,10 +13,9 @@ are relied on.
 
 M2 is the first milestone that moves **production** code. Module paths change, so the
 mechanical verifier needs an approved move map, and several items need a named visibility
-change. Spec first, evals first, then the move. Planning and orchestration run on Sonnet;
-subtasks run on free models (DeepSeek Flash 1214 or 1017, SubQ Savant); reviews run on a
-different free model than the builder; plan verification runs on the Neon orchestrator
-model when the provider honours it (a run on 2026-12-22 was served by a Flash worker).
+change. Spec first, evals first, then the move. Planning and orchestration are separate from the
+subtasks; a reviewer never reviews its own build, and plan verification is independent of
+the planner.
 
 ## Base, branches, order
 
@@ -226,7 +225,7 @@ person who writes the checks; the check writer does not see it until the checks 
    and tested before it is used.
 3. `cargo fmt --all` twice, `clippy`, governed tests for the filters in S9.
 4. Regenerate the move map and approved delta from two inventories; review; pin by SHA-256.
-5. Two independent reviews on free models different from the builder, then Codex; fix to no
+5. Two independent reviews by reviewers other than the builder, then the PR bots; fix to no
    P1 or P2.
 
 ## Risks
