@@ -1414,14 +1414,22 @@ mod session_start_section_tests {
         );
         let mut shown = 0;
         let mut counted = 0;
+        // Each shown rule appears once, in rank order: its index in `rules`
+        // only goes up, so a repeated or reordered line fails here.
+        let mut last_index: Option<usize> = None;
         for line in golden {
             match left_out_count(line) {
                 Some(n) => counted += n,
                 None => {
-                    let whole = rules
+                    let index = rules
                         .iter()
-                        .find(|r| line == &format!("[rule] {}: {}", r.id, r.payload.content));
-                    assert!(whole.is_some(), "a rule line was cut: {line}");
+                        .position(|r| line == &format!("[rule] {}: {}", r.id, r.payload.content));
+                    let index = index.unwrap_or_else(|| panic!("a rule line was cut: {line}"));
+                    assert!(
+                        last_index.is_none_or(|last| index > last),
+                        "a rule is repeated or out of rank order: {golden:?}"
+                    );
+                    last_index = Some(index);
                     shown += 1;
                 }
             }
