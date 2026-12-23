@@ -9,8 +9,8 @@ current item is claimed twice; (5) a moved item lands in a module that held no
 items at base; (6) every move-map, addition and change entry is used; (7) every
 receiving module is declared by a `mod` chain from `store::ladybug`, and each
 link is a `mod x;` that loads a file rather than an inline `mod x { }`; (8) a
-newly added destination `mod` carries no attributes and no visibility; (9) a moved item keeps the
-module gate (`#[cfg(..)]`, `#![cfg(..)]`) it had at base; (10) no `mod.rs` sits
+newly added destination `mod` carries no attributes and no visibility; (9) a
+moved item keeps the module gate (`#[cfg(..)]`, `#![cfg(..)]`) it had at base; (10) no `mod.rs` sits
 under `src/store/ladybug/`; (11) every `pub` group in declaration position is
 the base list with the `--visibility` file applied, exactly.
 
@@ -322,7 +322,8 @@ def strip_visibility(tokens):
     Attributes, macro invocations and `macro_rules!` bodies are copied out
     verbatim: inside them
     a `pub` token is an argument or a body token, not a visibility modifier, so
-    stripping it there would hide a real change.
+    stripping it there would hide a real change. The one comma that rustfmt
+    adds to a wrapped signature or to a wrapped `use` group is dropped as well.
     """
     return _strip_and_record(tokens)[0]
 
@@ -691,7 +692,7 @@ def _declaration_failures(dest, current, base_keys, tokens, inline):
     return failures
 
 
-def verify(base_path, root, renames, additions, changes, visibility=None):
+def verify(base_path, root, renames, additions, changes, visibility):
     base_items, base_tokens = load_base(base_path)
     current_items, current_tokens = _scan(root)
     base = {item["key"]: item for item in base_items}
@@ -794,10 +795,9 @@ def verify(base_path, root, renames, additions, changes, visibility=None):
         failures.extend(
             _declaration_failures(dest, current, set(base), current_tokens, inline)
         )
-    if visibility is not None:
-        failures.extend(
-            _visibility_failures(visibility, base_tokens, current_tokens, claimed)
-        )
+    failures.extend(
+        _visibility_failures(visibility, base_tokens, current_tokens, claimed)
+    )
 
     if failures:
         for failure in failures:

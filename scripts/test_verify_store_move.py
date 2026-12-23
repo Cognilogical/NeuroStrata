@@ -1554,6 +1554,17 @@ class CiModeTest(GateCase):
         code, output = self.gate_ci()
         self.assertFails((code, output), "mod.rs", "src/store/ladybug/child/mod.rs")
 
+    def test_nested_mod_rs_is_rejected_before_the_marker_is_read(self):
+        self.stage_move(child="pub fn alpha_one() -> u32 {\n    1\n}\n")
+        nested = self.repo / "src" / "store" / "ladybug" / "child" / "mod.rs"
+        nested.parent.mkdir(parents=True, exist_ok=True)
+        nested.write_text(CHILD, encoding="utf-8")
+        (self.repo / "src" / "store" / "ladybug" / "child.rs").unlink()
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "use a nested module root"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails((code, output), "mod.rs", "src/store/ladybug/child/mod.rs")
+
     def test_marker_with_changed_body_fails(self):
         self.stage_move(child=CHILD.replace("    1", "    11"))
         code, output = self.gate_ci()
