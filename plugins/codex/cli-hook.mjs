@@ -23,7 +23,8 @@ const NO_DECISION_EVENTS = {
   sessionstart: 'SessionStart',
   sessionend: 'SessionEnd',
   precompact: 'PreCompact',
-  posttooluse: 'PostToolUse'
+  posttooluse: 'PostToolUse',
+  subagentstart: 'SubagentStart'
 }
 // The working-set bundle marks itself with this constant; a stand-in bundle
 // without it still gets the #425 route through the plugin's own handlers.
@@ -320,7 +321,10 @@ async function main() {
     SessionEnd: typeof mod.writeSessionHandoff === 'function' || hasWorkingSet,
     PreCompact: typeof mod.writeSessionHandoff === 'function' || hasWorkingSet,
     PostToolUse:
-      typeof mod.handlePostToolUseEvent === 'function' || hasWorkingSet
+      typeof mod.handlePostToolUseEvent === 'function' || hasWorkingSet,
+    SubagentStart:
+      typeof plugin?.handleHookEvent === 'function' ||
+      typeof plugin?.handleClaudeHookEvent === 'function'
   }[noDecisionEvent]
   if (noDecisionEvent && !handled) {
     await writeStdout('{}')
@@ -380,6 +384,10 @@ async function main() {
         true
       )
     }
+  } else if (name === 'SubagentStart') {
+    // additionalContext is the launch's Golden Rules; the spawn prompt is
+    // not readable from this hook.
+    out = await handler(event)
   } else {
     out = noOpReply(name)
   }

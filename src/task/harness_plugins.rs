@@ -153,7 +153,8 @@ const NO_DECISION_EVENTS = {
   sessionstart: "SessionStart",
   sessionend: "SessionEnd",
   precompact: "PreCompact",
-  posttooluse: "PostToolUse"
+  posttooluse: "PostToolUse",
+  subagentstart: "SubagentStart"
 };
 // The working-set bundle marks itself with this constant; a stand-in bundle
 // without it keeps the #425 route through the plugin's own handlers.
@@ -194,7 +195,8 @@ async function main() {
     SessionStart: HARNESS === "claude" || typeof mod.handleSessionStartEvent === "function" || hasWorkingSet,
     SessionEnd: typeof mod.writeSessionHandoff === "function" || hasWorkingSet,
     PreCompact: typeof mod.writeSessionHandoff === "function" || hasWorkingSet,
-    PostToolUse: typeof mod.handlePostToolUseEvent === "function" || hasWorkingSet
+    PostToolUse: typeof mod.handlePostToolUseEvent === "function" || hasWorkingSet,
+    SubagentStart: typeof plugin?.handleHookEvent === "function" || typeof plugin?.handleClaudeHookEvent === "function"
   }[noDecisionEvent];
   if (noDecisionEvent && !handled) {
     await writeStdout("{}");
@@ -257,7 +259,7 @@ async function main() {
     await mod.hookReplyWritten?.();
     return;
   }
-  if (["PreToolUse", "Stop", "SubagentStop"].includes(name)) {
+  if (["PreToolUse", "Stop", "SubagentStop", "SubagentStart"].includes(name)) {
     if (typeof handler === "function") {
       const reply = await handler(event);
       // SubagentStop is shaped like Stop: no wake-up context fields.
@@ -348,10 +350,19 @@ const SUBAGENT_RULE_MARKER: &str = "subagent_prompt_injection";
 const SUBAGENT_GRAPH_FIRST_RULE_SNIPPET: &str = "\n- **NEUROSTRATA GRAPH-FIRST & SUBAGENT CONTEXT RULE:** Honor the `### NeuroStrata Task & Graph Context` (`subagent_prompt_injection`) block in your prompt — every `[rule]` entry is a binding architectural constraint. Before editing any file, check whether its path and governing memory IDs (`mem-...`) are already listed under `### NeuroStrata Task & Graph Context` in your prompt. For any file you touch that is NOT listed in that block, call `neurostrata_memories_for_file` first (or `neurostrata_related` / `neurostrata_search_memory` with `mode`: `hybrid` (default) + `include_references`: true / `neurostrata_sparql_query`). Never leave `TODO`, `FIXME`, `stub`, or `phase-2` deferrals.\n";
 
 /// Claude Code tools the installed PreToolUse hook runs for. NotebookEdit
-/// writes files too, so it goes through the guard like Write and Edit.
-const CLAUDE_PRE_TOOL_USE_MATCHER: &str = "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Task";
+/// writes files too, so it goes through the guard like Write and Edit. Task is
+/// not here: a subagent launch gets the Golden Rules from SubagentStart, and
+/// running both would inject them twice.
+const CLAUDE_PRE_TOOL_USE_MATCHER: &str = "Read|Write|Edit|MultiEdit|NotebookEdit|Bash";
 /// The matcher older installers wrote, before NotebookEdit was guarded.
-const LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER: &str = "Read|Write|Edit|MultiEdit|Bash|Task";
+const LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER: &str = "Read|Write|Edit|MultiEdit|Bash";
+/// PreToolUse matchers an earlier installer wrote that also ran for Task.
+/// SubagentStart now delivers a subagent launch's context, so these are
+/// narrowed back to the file tools on the next install.
+const TASK_MATCHING_CLAUDE_PRE_TOOL_USE_MATCHERS: [&str; 2] = [
+    "Read|Write|Edit|MultiEdit|Bash|Task",
+    "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|Task",
+];
 /// Claude Code's default hook timeout is ~1.5s, which can kill a SessionEnd
 /// report mid-request. 10s covers Node startup plus the local daemon's own
 /// 1500ms session-event timeout with room for slow CI (neurostrata-a6q2 / #767).
@@ -653,8 +664,8 @@ fn repair_installer_hook_command(
 }
 
 /// The Claude tools whose PreToolUse runs the runner for file recall and the
-/// guard.
-const CLAUDE_FILE_TOOLS_MATCHER: &str = "Read|Write|Edit|MultiEdit|Bash|Task";
+/// guard. Task launches are handled by SubagentStart, not here.
+const CLAUDE_FILE_TOOLS_MATCHER: &str = "Read|Write|Edit|MultiEdit|Bash";
 
 /// The NeuroStrata MCP tools whose PreToolUse runs the runner so it can pass
 /// the session's project folder as `worktree` (task_claim, get_snapshot) and
@@ -805,7 +816,13 @@ fn ensure_claude_hook(
 
 /// The order Claude hook events are read in for an older install's
 /// namespace; other events follow in the settings' order.
-const CLAUDE_HOOK_EVENT_ORDER: [&str; 4] = ["SessionStart", "PreToolUse", "PostToolUse", "Stop"];
+const CLAUDE_HOOK_EVENT_ORDER: [&str; 5] = [
+    "SessionStart",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+    "SubagentStart",
+];
 
 /// Calls `f` on every hook of `hooks` (a Claude settings `hooks` object),
 /// event by event in [`CLAUDE_HOOK_EVENT_ORDER`].
@@ -1176,8 +1193,9 @@ fn config_toml_wires_runner(
 /// leaves the file alone with a warning (#368 F6).
 /// SessionStart injects the session file; UserPromptSubmit and PostToolUse
 /// carry the working-set prompt/result projection; SessionEnd and PreCompact
-/// write the handoff note.
-const CODEX_HOOK_EVENTS: [(&str, Option<&str>); 8] = [
+/// write the handoff note; SubagentStart injects the launch's Golden Rules
+/// (the spawn prompt itself is not readable).
+const CODEX_HOOK_EVENTS: [(&str, Option<&str>); 9] = [
     ("SessionStart", None),
     ("PreToolUse", Some(CODEX_PRE_TOOL_USE_MATCHER)),
     ("PreToolUse", Some(SESSION_SCOPE_MATCHER)),
@@ -1186,6 +1204,7 @@ const CODEX_HOOK_EVENTS: [(&str, Option<&str>); 8] = [
     ("Stop", None),
     ("SessionEnd", None),
     ("PreCompact", None),
+    ("SubagentStart", None),
 ];
 
 /// Which of the installer's Codex entries for `event` an entry with
@@ -1468,12 +1487,16 @@ const COPILOT_HOOKS_REL: &str = ".github/hooks/neurostrata.json";
 /// sessionEnd and preCompact let it write the handoff note. postToolUse lets
 /// it deliver the session-start text a slow start missed and left-out rules:
 /// its `additionalContext` is appended to the tool result, while a preToolUse
-/// reply carries no text on an allowed call. preToolUse and postToolUse are
-/// wired only for a bundle that handles them ([`copilot_hook_events`]).
-const COPILOT_HOOK_EVENTS: [&str; 5] = [
+/// reply carries no text on an allowed call. subagentStart is the launch's
+/// Golden Rules route: its reply is a top-level `additionalContext`. It has
+/// no agent id, and the general-purpose agent may not fire it.
+/// preToolUse and postToolUse are wired only for a bundle that handles them
+/// ([`copilot_hook_events`]).
+const COPILOT_HOOK_EVENTS: [&str; 6] = [
     "sessionStart",
     "preToolUse",
     "postToolUse",
+    "subagentStart",
     "sessionEnd",
     "preCompact",
 ];
@@ -3296,6 +3319,17 @@ fn wire_harness_config(
                                     &runs,
                                     None,
                                 );
+                                // SubagentStart injects the active task's Golden Rules
+                                // and subagent context into Claude Code subagents.
+                                ensure_claude_hook(
+                                    h_obj,
+                                    "SubagentStart",
+                                    None,
+                                    |_| true,
+                                    &cmd,
+                                    &runs,
+                                    None,
+                                );
                                 // SessionEnd and PreCompact let the runner write the
                                 // handoff note before the session ends or its
                                 // context is compacted. SessionEnd gets an explicit
@@ -3321,9 +3355,10 @@ fn wire_harness_config(
                                 );
                             }
                             // An older installer wrote a matcher without
-                            // NotebookEdit, so notebook edits skipped the
-                            // guard. Widen only our own entry, and only when
-                            // it still has that exact matcher.
+                            // NotebookEdit (widened here) or with Task (narrowed
+                            // here: SubagentStart delivers a launch's context).
+                            // Rewrite only our own entry, and only when it still
+                            // has one of those exact matchers.
                             if let Some(entries) =
                                 h_obj.get_mut("PreToolUse").and_then(|v| v.as_array_mut())
                             {
@@ -3336,10 +3371,12 @@ fn wire_harness_config(
                                             })
                                         })
                                         .unwrap_or(false);
-                                    if ours
-                                        && entry["matcher"].as_str()
-                                            == Some(LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER)
-                                    {
+                                    let superseded = entry["matcher"].as_str().is_some_and(|m| {
+                                        m == LEGACY_CLAUDE_PRE_TOOL_USE_MATCHER
+                                            || TASK_MATCHING_CLAUDE_PRE_TOOL_USE_MATCHERS
+                                                .contains(&m)
+                                    });
+                                    if ours && superseded {
                                         entry["matcher"] = json!(CLAUDE_PRE_TOOL_USE_MATCHER);
                                     }
                                 }
@@ -5005,7 +5042,7 @@ mod tests {
             .expect("cli_hook_runner");
         let want = format!("node \"{abs_runner}\"");
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), 8, "{commands:?}");
         assert!(
             commands.iter().all(|c| *c == want),
             "missing runner not repaired: {commands:?}"
@@ -5037,7 +5074,7 @@ mod tests {
             json!({"id": "neurostrata-claude", "namespace": "example-project"})
         );
         let commands = hook_commands(&tmp.path().join(".claude/settings.local.json"));
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), 8, "{commands:?}");
         let want = format!("node \"{abs_runner}\"");
         assert!(commands.iter().all(|c| *c == want), "{commands:?}");
         assert_eq!(
@@ -5086,7 +5123,7 @@ mod tests {
         assert_eq!(claude_config(&dir)["namespace"], "example-project");
         let want = format!("node \"{abs_runner}\"");
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), 8, "{commands:?}");
         assert!(commands.iter().all(|c| *c == want), "{commands:?}");
     }
 
@@ -5138,7 +5175,7 @@ mod tests {
             .as_str()
             .unwrap();
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), 8, "{commands:?}");
         assert!(
             commands
                 .iter()
@@ -5174,7 +5211,7 @@ mod tests {
             .as_str()
             .unwrap();
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), 8, "{commands:?}");
         assert!(
             commands
                 .iter()
@@ -5504,7 +5541,7 @@ mod tests {
         );
         let want = format!("node \"{abs_runner}\"");
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), 8, "{commands:?}");
         assert!(
             commands.iter().all(|c| *c == want),
             "own verbatim runner not repaired: {commands:?}"
@@ -5551,7 +5588,7 @@ mod tests {
         );
         let want = format!("node \"{abs_runner}\"");
         let commands = hook_commands(&cfg);
-        assert_eq!(commands.len(), 7, "{commands:?}");
+        assert_eq!(commands.len(), 8, "{commands:?}");
         assert!(
             commands.iter().all(|c| *c == want),
             "own runner in other case not repaired: {commands:?}"
@@ -8034,7 +8071,8 @@ export default {};
                     "PreToolUse",
                     "SessionEnd",
                     "SessionStart",
-                    "Stop"
+                    "Stop",
+                    "SubagentStart"
                 ]
                 .into_iter()
                 .map(str::to_string)
@@ -8088,6 +8126,7 @@ export default {};
                     "SessionEnd",
                     "SessionStart",
                     "Stop",
+                    "SubagentStart",
                     "UserPromptSubmit",
                 ]
                 .into_iter()
@@ -8098,7 +8137,13 @@ export default {};
                 doc["hooks"]["PreToolUse"][0]["matcher"],
                 json!(CODEX_PRE_TOOL_USE_MATCHER)
             );
-            for event in ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"] {
+            for event in [
+                "SessionStart",
+                "UserPromptSubmit",
+                "PostToolUse",
+                "Stop",
+                "SubagentStart",
+            ] {
                 let entries = doc["hooks"][event].as_array().unwrap();
                 assert_eq!(entries.len(), 1, "{event}");
                 assert!(entries[0].get("matcher").is_none(), "{event}");
@@ -8205,13 +8250,13 @@ export default {};
             // exports; sessionStart/sessionEnd/preCompact are always wired.
             assert_eq!(
                 event_keys(&doc),
-                ["preCompact", "sessionEnd", "sessionStart"]
+                ["preCompact", "sessionEnd", "sessionStart", "subagentStart"]
                     .into_iter()
                     .map(str::to_string)
                     .collect()
             );
             assert_eq!(doc["hooks"]["sessionStart"][0], foreign);
-            for event in ["preCompact", "sessionEnd", "sessionStart"] {
+            for event in ["preCompact", "sessionEnd", "sessionStart", "subagentStart"] {
                 let entries = doc["hooks"][event].as_array().unwrap();
                 let owned = entries
                     .iter()

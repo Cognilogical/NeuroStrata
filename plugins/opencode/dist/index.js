@@ -8138,16 +8138,24 @@ export async function resolveActiveTaskFromDaemon(namespace, preferredTaskId,
 // read the block. Nothing is cached then, so a later subagent call asks again.
 // Required, not defaulted: every caller states whether it wants the block,
 // so the type checker, not a textual count, enumerates them.
-withPromptInjection) {
+withPromptInjection, 
+// The caller's session, when the event names one. Task selection is scoped
+// to it: a task owned by another session is never handed to this caller.
+sessionId) {
     // Only an explicit false is the lean listing. A caller that omits the flag
     // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
     // keeps the old default: the block is required, so a daemon that cannot
     // supply it fails the launch closed.
     const requiresBlock = withPromptInjection !== false;
+    // The event's session is the identity selection matches on. A task cached
+    // for another session must not win it.
+    const session = sessionId ?? activeSessionId;
+    if (sessionId)
+        activeSessionId = sessionId;
     if (!mcpClient) {
         return {
             taskId: activeTaskId,
-            sessionId: activeSessionId,
+            sessionId: session,
             promptInjection: null,
             promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
         };
@@ -8170,7 +8178,7 @@ withPromptInjection) {
         catch {
             return {
                 taskId: activeTaskId,
-                sessionId: activeSessionId,
+                sessionId: session,
                 promptInjection: null,
                 promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
             };
@@ -8183,15 +8191,20 @@ withPromptInjection) {
         if (tasks === null) {
             return {
                 taskId: activeTaskId,
-                sessionId: activeSessionId,
+                sessionId: session,
                 promptInjection: null,
                 promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
             };
         }
+        // The caller-visible Golden Rules, whole and without a task id or goal.
+        // The daemon returns them beside the task rows so a session with no task
+        // of its own still starts its subagent with the rules.
+        const goldenRules = asString(body.golden_rules_prompt) ?? null;
         const projectRoot = effectiveProjectRoot(config);
         let target = null;
-        let targetRank = -1;
+        let targetRank = 0;
         let firstInProgress = null;
+        let firstTask = null;
         for (const item of tasks) {
             if (typeof item !== 'object' || item === null)
                 continue;
@@ -8200,80 +8213,85 @@ withPromptInjection) {
             if (recId) {
                 cacheInjection(recId, asString(rec.subagent_prompt_injection) ?? null);
             }
-            if (asString(rec.status) !== 'in_progress')
-                continue;
-            if (!firstInProgress)
-                firstInProgress = rec;
             const claim = asRecord(rec.claim);
             const recSession = asString(rec.session_id) ?? asString(claim.session_id) ?? null;
             const recSessionToken = asString(rec.session_token) ?? asString(claim.session_token) ?? null;
             const recWorktree = asString(rec.worktree) ?? asString(claim.worktree) ?? null;
-            const sameSession = sessionMatches(recSession, recSessionToken, activeSessionId);
-            // Strict specificity: an explicit preference wins, then the current
-            // session+worktree, then session, then worktree, then any in_progress.
-            // A task owned by another session must never hijack this session.
-            let rank = 1;
+            const sameSession = sessionMatches(recSession, recSessionToken, session);
+            const hasSessionOwner = recSession !== null || recSessionToken !== null;
+            // With a known session, another session's task is never this caller's,
+            // not even as an explicit preference: it would hand this agent (or one
+            // subagent) a sibling's task. Without one, a task that names a session
+            // is another session's too: only an explicit preference may name it,
+            // never a fallback.
+            if (hasSessionOwner &&
+                !sameSession &&
+                (session !== null || recId !== preferredTaskId)) {
+                continue;
+            }
+            if (!session && !hasSessionOwner) {
+                if (!firstTask)
+                    firstTask = rec;
+                if (asString(rec.status) === 'in_progress' && !firstInProgress)
+                    firstInProgress = rec;
+            }
+            if (asString(rec.status) !== 'in_progress')
+                continue;
+            // Strict specificity. With a session: its own preferred task, then its
+            // worktree task, then any of its tasks. An unowned task is taken only as
+            // the explicit preference (persisted claim state), never as a guess.
+            // Without one: an explicit preference, then the worktree match.
+            let rank = 0;
             if (preferredTaskId && recId === preferredTaskId)
-                rank = 5;
-            else if (activeSessionId &&
+                rank = session && !sameSession ? 2 : 5;
+            else if (session &&
                 sameSession &&
                 recWorktree &&
                 recWorktree === projectRoot)
                 rank = 4;
-            else if (activeSessionId && sameSession)
+            else if (session && sameSession)
                 rank = 3;
-            else if (recWorktree && recWorktree === projectRoot)
+            else if (!session && recWorktree && recWorktree === projectRoot)
                 rank = 2;
             if (rank > targetRank) {
                 target = rec;
                 targetRank = rank;
             }
         }
-        if (!target)
+        // Without a known session, the first in-progress (then first) task without
+        // a session id is the only context available. A task that names a session
+        // belongs to that session: injecting it would hand this agent the wrong
+        // task.
+        if (!target && !session)
             target = firstInProgress;
-        if (!target &&
-            tasks.length > 0 &&
-            typeof tasks[0] === 'object' &&
-            tasks[0] !== null) {
-            target = tasks[0];
-        }
+        if (!target && !session)
+            target = firstTask;
         if (target) {
             const taskId = asString(target.id);
             const claim = asRecord(target.claim);
-            const sessionId = asString(target.session_id) ?? asString(claim.session_id) ?? null;
-            const sessionToken = asString(target.session_token) ?? asString(claim.session_token) ?? null;
+            const targetSession = asString(target.session_id) ?? asString(claim.session_id) ?? null;
             const promptInjection = asString(target.subagent_prompt_injection) ?? null;
             if (taskId) {
-                if (!preferredTaskId || taskId === preferredTaskId) {
-                    activeTaskId = taskId;
-                    // Never store an opaque token as the active session id; keep the real
-                    // session id for MCP calls. Adopt a raw id only when present
-                    // (non-redacted); preferredTaskId may intentionally switch sessions.
-                    if (sessionId &&
-                        (!activeSessionId ||
-                            sessionId === activeSessionId ||
-                            preferredTaskId)) {
-                        activeSessionId = sessionId;
-                    }
-                    // When server redacts session_id (null) but provides a matching
-                    // session_token, keep existing activeSessionId unchanged.
+                activeTaskId = taskId;
+                // Never store an opaque token as the active session id; keep the real
+                // session id for MCP calls. Adopt a raw id only when present
+                // (non-redacted).
+                if (targetSession &&
+                    (!activeSessionId || targetSession === activeSessionId)) {
+                    activeSessionId = targetSession;
                 }
+                // When server redacts session_id (null) but provides a matching
+                // session_token, keep existing activeSessionId unchanged.
                 cacheInjection(taskId, promptInjection);
             }
-            if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
-                cacheInjection(preferredTaskId, promptInjection);
-            }
-            const effectiveInjection = preferredTaskId
-                ? (cachedTaskInjection.get(preferredTaskId) ?? promptInjection)
-                : promptInjection;
             return {
-                taskId: preferredTaskId ?? taskId ?? null,
-                sessionId: sessionId ?? activeSessionId,
-                promptInjection: effectiveInjection,
+                taskId: taskId ?? null,
+                sessionId: targetSession ?? activeSessionId,
+                promptInjection,
                 // A whitespace-only block is not available: the launch guard
                 // requires a non-empty trimmed block, so the state must agree.
                 promptInjectionState: requiresBlock
-                    ? effectiveInjection?.trim()
+                    ? promptInjection?.trim()
                         ? 'available'
                         : 'missing'
                     : 'not_requested'
@@ -8282,9 +8300,20 @@ withPromptInjection) {
         if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
             cacheInjection(preferredTaskId, null);
         }
+        // No task belongs to this session. The daemon's Golden Rules are still
+        // mandatory context: return them with no task id so the launch is allowed.
+        if (requiresBlock && goldenRules && goldenRules.trim()) {
+            activeTaskId = null;
+            return {
+                taskId: null,
+                sessionId: session,
+                promptInjection: goldenRules,
+                promptInjectionState: 'available'
+            };
+        }
         return {
             taskId: activeTaskId,
-            sessionId: activeSessionId,
+            sessionId: session,
             promptInjection: null,
             promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
         };
@@ -8293,7 +8322,7 @@ withPromptInjection) {
         // fail-soft: daemon unreachable or "Unknown tool"
         return {
             taskId: activeTaskId,
-            sessionId: activeSessionId,
+            sessionId: session,
             promptInjection: null,
             promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
         };
@@ -8354,8 +8383,8 @@ export async function enrichAndInjectSubagentPrompt(target, namespace, taskId) {
     };
     return injectSubagentPrompt(target, namespace, effectiveTaskId, await collectSubagentExtraContext(target.prompt, namespace, injection), headerOptions);
 }
-export async function resolveSubagentPromptInjection(namespace, preferredTaskId) {
-    const resolved = await resolveActiveTaskFromDaemon(namespace, preferredTaskId ?? null, true);
+export async function resolveSubagentPromptInjection(namespace, preferredTaskId, sessionId) {
+    const resolved = await resolveActiveTaskFromDaemon(namespace, preferredTaskId ?? null, true, sessionId);
     if (resolved.promptInjection && resolved.promptInjection.trim()) {
         return {
             ok: true,
@@ -8414,7 +8443,7 @@ function collectSubagentPromptTargets(value) {
  * daemon error, a malformed listing or a missing block can never degrade into
  * "allow with the generic header".
  */
-export async function guardSubagentPromptInjection(targets, namespace, taskId) {
+export async function guardSubagentPromptInjection(targets, namespace, taskId, sessionId) {
     const promptTargets = targets.filter((target) => typeof target.prompt === 'string');
     if (promptTargets.length === 0) {
         return {
@@ -8425,7 +8454,7 @@ export async function guardSubagentPromptInjection(targets, namespace, taskId) {
     const unmarked = promptTargets.filter((target) => !target.prompt.includes(SUBAGENT_CONTEXT_MARKER));
     // Validate the Golden Rules on every launch, even when every prompt is
     // already marked: a spoofed or carried-over marker must not skip the daemon.
-    const resolved = await resolveSubagentPromptInjection(namespace, taskId);
+    const resolved = await resolveSubagentPromptInjection(namespace, taskId, sessionId);
     if (!resolved.ok)
         return resolved;
     // A marker alone proves nothing: the current block itself must be in the
@@ -9745,7 +9774,7 @@ const executeBeforeHandler = async (input) => {
     }
     // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
     if (isSubagentTool(toolName)) {
-        const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, activeTaskId);
+        const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(input), config.namespace, activeTaskId, hostSessionId ?? activeSessionId);
         if (!injection.ok) {
             throw new Error(`Subagent launch blocked: ${injection.reason}`);
         }
@@ -10041,6 +10070,29 @@ export async function handleHookEvent(event) {
     if (eventSessionId &&
         sessionParentLookupNeeded(eventSessionId, effectiveProjectRoot(config)))
         await resolveSessionParent(eventSessionId, effectiveProjectRoot(config));
+    if (hookEventName === 'SubagentStart') {
+        // A CLI runner starts a fresh process per hook event, so module state is
+        // empty here. The event's session is the reliable identity: adopt it (and
+        // drop a task cached for another session) before resolving, or the
+        // resolver can fall back to the first in-progress task of another session.
+        if (eventSessionId && eventSessionId !== activeSessionId) {
+            activeSessionId = eventSessionId;
+            activeTaskId = null;
+        }
+        // Persisted session state covers the stateless runner too: the daemon's
+        // per-session map names this session's task without a prior hook process.
+        const persistedTaskId = readActiveTaskId(effectiveProjectRoot(config), eventSessionId ?? activeSessionId);
+        const resolved = await resolveSubagentPromptInjection(config.namespace, persistedTaskId ?? activeTaskId, eventSessionId ?? activeSessionId);
+        const agentContext = resolved.ok
+            ? resolved.injection
+            : `NeuroStrata: task context unavailable for subagent (${resolved.reason ?? 'unknown reason'}). Refresh task context before relying on this subagent.`;
+        return {
+            hookSpecificOutput: {
+                hookEventName: 'SubagentStart',
+                additionalContext: agentContext
+            }
+        };
+    }
     if (hookEventName === 'PreToolUse') {
         // The agent's own NeuroStrata call goes straight to the daemon, so a
         // pending lifecycle report (a handover first of all) is sent before it.
@@ -10093,7 +10145,7 @@ export async function handleHookEvent(event) {
         // error, a malformed listing or a missing block never becomes an allow
         // with the generic header.
         if (isSubagentTool(toolNameRaw)) {
-            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, activeTaskId);
+            const injection = await guardSubagentPromptInjection(collectSubagentPromptTargets(toolInput), config.namespace, activeTaskId, eventSessionId ?? activeSessionId);
             if (!injection.ok) {
                 return {
                     hookSpecificOutput: {
