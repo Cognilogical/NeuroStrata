@@ -11,6 +11,7 @@ mod connectors;
 mod context;
 mod crash;
 mod daemon;
+mod daemon_addr;
 mod diagnostic;
 mod did;
 mod digital_twin;
@@ -84,6 +85,10 @@ use store::LadybugStore;
 #[command(name = "neurostrata-mcp")]
 #[command(about = "🧠 NeuroStrata — MCP Server & CLI Engine", version)]
 struct Cli {
+    /// Loopback host:port for the daemon and the clients that talk to it.
+    #[arg(long, global = true, value_name = "HOST:PORT")]
+    addr: Option<String>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -2211,11 +2216,14 @@ fn gate_verify_daemon(info: Option<&serde_json::Value>, own: (u64, u64)) -> Resu
     match skew_verdict(info, own) {
         Skew::InSync(_) => Ok(()),
         Skew::Stale(detail) => Err(format!(
-            "refusing to trust the daemon on 127.0.0.1:34343: this binary's build \
+            "refusing to trust the daemon on {}: this binary's build \
              fingerprint is {:016x}/{}, and the answering process is a different \
              build ({}) -- it may be a stale daemon or another process squatting \
              on the port",
-            own.0, own.1, detail
+            resolved_daemon_addr().addr(),
+            own.0,
+            own.1,
+            detail
         )),
     }
 }
@@ -2227,7 +2235,7 @@ fn gate_verify_daemon(info: Option<&serde_json::Value>, own: (u64, u64)) -> Resu
 const DAEMON_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 async fn fetch_daemon_info() -> Option<serde_json::Value> {
-    fetch_daemon_info_from("http://127.0.0.1:34343/info").await
+    fetch_daemon_info_from(&resolved_daemon_addr().url("/info")).await
 }
 
 async fn fetch_daemon_info_from(url: &str) -> Option<serde_json::Value> {
@@ -2379,7 +2387,7 @@ fn dispatch_project_context(
 
 async fn probe_daemon() -> DaemonProbe {
     match daemon_http_client()
-        .get("http://127.0.0.1:34343/health")
+        .get(resolved_daemon_addr().health_url())
         .timeout(std::time::Duration::from_millis(500))
         .send()
         .await
@@ -2930,10 +2938,10 @@ async fn open_cli_read_store(probe: DaemonProbe) -> Result<CliReadStore, String>
         Err(e) => return Err(format!("the store lock could not be taken: {e}")),
     };
     if probe == DaemonProbe::Silent {
-        return Err(
-            "nothing answered on 127.0.0.1:34343 within 500ms, so a daemon may be busy; not opening the store"
-                .to_string(),
-        );
+        return Err(format!(
+            "nothing answered on {} within 500ms, so a daemon may be busy; not opening the store",
+            resolved_daemon_addr().addr()
+        ));
     }
     // Opening a store with a write-ahead log left behind replays it, which
     // writes; only a store closed cleanly is opened here.
@@ -2968,7 +2976,7 @@ async fn cli_read_op(
     timeout: std::time::Duration,
 ) -> Result<serde_json::Value, String> {
     let res = daemon_http_client()
-        .post("http://127.0.0.1:34343/cli/read")
+        .post(resolved_daemon_addr().url("/cli/read"))
         .json(&body)
         .timeout(timeout)
         .send()
@@ -3050,7 +3058,7 @@ impl crate::root_marker::RootRegistry for DaemonRootRegistry {
 
     async fn set_root(&self, namespace: &str, root: &std::path::Path) -> Result<(), String> {
         let res = daemon_http_client()
-            .post("http://127.0.0.1:34343/cli/root")
+            .post(resolved_daemon_addr().url("/cli/root"))
             .json(&serde_json::json!({
                 "op": "cache_root",
                 "namespace": namespace,
@@ -3136,10 +3144,10 @@ async fn open_cli_root_registry(
         }
     };
     if probe == DaemonProbe::Silent {
-        return Err(
-            "nothing answered on 127.0.0.1:34343 within 500ms, so a daemon may be busy; not opening the store"
-                .to_string(),
-        );
+        return Err(format!(
+            "nothing answered on {} within 500ms, so a daemon may be busy; not opening the store",
+            resolved_daemon_addr().addr()
+        ));
     }
     let embedder = embed::build_embedder().ok();
     if embedder.is_none() && !store_path_present(&config.db_path) {
@@ -3841,7 +3849,7 @@ impl ReadSource {
             ReadSource::Direct(s) => s.list_namespaces().await,
             ReadSource::Daemon => {
                 let res = daemon_http_client()
-                    .post("http://127.0.0.1:34343/cli/read")
+                    .post(resolved_daemon_addr().url("/cli/read"))
                     .json(&serde_json::json!({ "op": "namespaces" }))
                     .send()
                     .await?;
@@ -3895,7 +3903,7 @@ impl ReadSource {
 /// rows and by those that also pin the live generation set.
 async fn daemon_list_reply(namespace: &str) -> anyhow::Result<serde_json::Value> {
     let res = daemon_http_client()
-        .post("http://127.0.0.1:34343/cli/read")
+        .post(resolved_daemon_addr().url("/cli/read"))
         .json(&serde_json::json!({ "op": "list", "namespace": namespace }))
         .send()
         .await?;
@@ -6712,6 +6720,42 @@ mod tests {
     }
 
     #[test]
+    fn global_addr_flag_parses_before_and_after_subcommand() {
+        let before =
+            Cli::try_parse_from(["neurostrata-mcp", "--addr", "127.0.0.2:34444", "daemon"])
+                .expect("global flag before the subcommand parses");
+        assert_eq!(before.addr.as_deref(), Some("127.0.0.2:34444"));
+        assert!(matches!(before.command, Some(Commands::Daemon { .. })));
+
+        let after = Cli::try_parse_from(["neurostrata-mcp", "status", "--addr", "127.0.0.3:35555"])
+            .expect("global flag after the subcommand parses");
+        assert_eq!(after.addr.as_deref(), Some("127.0.0.3:35555"));
+        assert!(matches!(after.command, Some(Commands::Status)));
+
+        let default = Cli::try_parse_from(["neurostrata-mcp", "status"])
+            .expect("status parses without --addr");
+        assert_eq!(default.addr, None);
+
+        let passthrough = Cli::try_parse_from([
+            "neurostrata-mcp",
+            "run",
+            "my-plugin",
+            "--",
+            "--addr",
+            "127.0.0.9:1",
+        ])
+        .expect("run still accepts arbitrary trailing arguments");
+        assert_eq!(passthrough.addr, None);
+        match passthrough.command {
+            Some(Commands::Run { program, args }) => {
+                assert_eq!(program, "my-plugin");
+                assert_eq!(args, vec!["--addr".to_string(), "127.0.0.9:1".to_string()]);
+            }
+            other => panic!("expected Run, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn a_mistyped_subcommand_is_an_error_not_an_execution() {
         let parsed = Cli::try_parse_from(["neurostrata-mcp", "lsit"]);
         assert!(
@@ -8588,7 +8632,7 @@ mod tests {
     async fn bus_metrics_without_a_daemon_exits_nonzero_and_prints_no_json() {
         let mut out: Vec<u8> = Vec::new();
         let mut err: Vec<u8> = Vec::new();
-        let code = run_bus_metrics(false, DAEMON_ADDR, &mut out, &mut err)
+        let code = run_bus_metrics(false, crate::daemon_addr::DEFAULT_ADDR, &mut out, &mut err)
             .await
             .unwrap();
 
@@ -8603,7 +8647,8 @@ mod tests {
         );
         let said = String::from_utf8(err).expect("stderr is UTF-8");
         assert!(
-            said.contains(DAEMON_ADDR) && said.contains("cannot read bus metrics"),
+            said.contains(crate::daemon_addr::DEFAULT_ADDR)
+                && said.contains("cannot read bus metrics"),
             "the refusal must name the address it could not reach: {said}"
         );
     }
@@ -10668,9 +10713,11 @@ mod tests {
     }
 }
 
-/// Where every CLI HTTP call goes. A constant because `bus-metrics` names it
-/// in a refusal an operator has to be able to copy.
-const DAEMON_ADDR: &str = "127.0.0.1:34343";
+/// The daemon address for every CLI HTTP call: the process-wide resolver
+/// decision, or the built-in default for direct unit-test helpers.
+fn resolved_daemon_addr() -> crate::daemon_addr::DaemonAddr {
+    crate::daemon_addr::current_or_default()
+}
 
 /// The auth headers every CLI HTTP call carries: the daemon bearer, and
 /// -- for the destructive-class commands -- the operator token (DR-5).
@@ -13130,7 +13177,6 @@ async fn archive_from_cli(
 }
 
 async fn run() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
     let cli = Cli::parse();
 
     // This config-only command must not probe, start, or stop a daemon, and it
@@ -13207,6 +13253,10 @@ async fn run() -> anyhow::Result<()> {
         }
         return Ok(());
     }
+
+    // One resolver decision for the whole process: the daemon entry, CLI
+    // client paths, MCP proxy, and setup health checks all read this.
+    crate::daemon_addr::install(cli.addr.as_deref())?;
 
     // `root show` and `root audit` are read-only: they ask an answering daemon
     // or open a free store, never start a daemon and never write (so they run
@@ -13307,7 +13357,7 @@ async fn run() -> anyhow::Result<()> {
         eprintln!("crash breadcrumbs are off ({}): {}", dir.display(), e);
     }
 
-    // Check if the daemon is already running on port 34343
+    // Check if the daemon is already running at the resolved address
     let probe = probe_daemon().await;
 
     // Only a daemon that answered gets to hold the database lock as far as the
@@ -13316,7 +13366,7 @@ async fn run() -> anyhow::Result<()> {
     let daemon_running = probe == DaemonProbe::Responsive;
 
     // If no arguments, start standard MCP stdio mode
-    if args.len() == 1 {
+    if cli.command.is_none() {
         if daemon_running {
             eprintln!("Daemon is already running. Starting MCP proxy...");
             server::start_mcp_proxy(server::DaemonOrigin::AlreadyRunning).await?;
@@ -13338,11 +13388,12 @@ async fn run() -> anyhow::Result<()> {
                     "NeuroStrata daemon is starting (lock held); waiting for it to answer..."
                 );
                 let client = daemon_http_client();
+                let health_url = resolved_daemon_addr().health_url();
                 let mut released = false;
                 for _ in 0..1200 {
                     // up to 2 minutes
                     if client
-                        .get("http://127.0.0.1:34343/health")
+                        .get(&health_url)
                         .timeout(std::time::Duration::from_millis(500))
                         .send()
                         .await
@@ -13372,9 +13423,12 @@ async fn run() -> anyhow::Result<()> {
             // Spawn the daemon as a detached process
             let exe = std::env::current_exe()
                 .unwrap_or_else(|_| std::path::PathBuf::from("neurostrata-mcp"));
+            let resolved_addr = resolved_daemon_addr();
             let mut daemon = std::process::Command::new(exe);
             daemon
                 .arg("daemon")
+                .arg("--addr")
+                .arg(resolved_addr.addr())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
@@ -13395,10 +13449,11 @@ async fn run() -> anyhow::Result<()> {
             // untimed send here could spend the whole "20 seconds max" inside
             // one call.
             let client = daemon_http_client();
+            let health_url = resolved_addr.health_url();
             for _ in 0..200 {
                 // 20 seconds max
                 if client
-                    .get("http://127.0.0.1:34343/health")
+                    .get(&health_url)
                     .timeout(std::time::Duration::from_millis(500))
                     .send()
                     .await
@@ -13631,6 +13686,7 @@ async fn run() -> anyhow::Result<()> {
             Commands::Shutdown => {
                 let config = Config::from_default_path()?;
                 let db_path = config.db_path.clone();
+                let daemon_addr = resolved_daemon_addr();
                 let held = daemon_holds_lock(&db_path);
                 // Read now, while the daemon being stopped still holds the
                 // lock: a daemon that starts after it rewrites the lock file.
@@ -13643,14 +13699,20 @@ async fn run() -> anyhow::Result<()> {
 
                 match probe {
                     DaemonProbe::Absent if !held => {
-                        println!("No daemon is running on 127.0.0.1:34343.");
+                        println!(
+                            "No daemon is running on {}.",
+                            daemon_addr.status_description()
+                        );
                         return Ok(());
                     }
                     DaemonProbe::Absent => {
                         eprintln!("A daemon has stopped listening but still holds the database, so it is finishing its final checkpoint. Waiting for it to exit.");
                     }
                     DaemonProbe::Silent => {
-                        eprintln!("Nothing answered on 127.0.0.1:34343 within 500ms. Either no daemon is running, or one is busy in the database and cannot answer yet -- those look identical from here. Sending a stop request and waiting; if a daemon is there, this can take a couple of minutes. Do not kill it.");
+                        eprintln!(
+                            "Nothing answered on {} within 500ms. Either no daemon is running, or one is busy in the database and cannot answer yet -- those look identical from here. Sending a stop request and waiting; if a daemon is there, this can take a couple of minutes. Do not kill it.",
+                            daemon_addr.status_description()
+                        );
                     }
                     DaemonProbe::Responsive => {}
                 }
@@ -13662,7 +13724,7 @@ async fn run() -> anyhow::Result<()> {
                 // failure: the request is queued, so fall through to the wait.
                 if probe != DaemonProbe::Absent {
                     match client
-                        .post("http://127.0.0.1:34343/shutdown")
+                        .post(daemon_addr.url("/shutdown"))
                         .timeout(std::time::Duration::from_secs(10))
                         .send()
                         .await
@@ -13677,7 +13739,10 @@ async fn run() -> anyhow::Result<()> {
                         }
                         Err(e) => {
                             if e.is_connect() && !daemon_holds_lock(&db_path) {
-                                println!("Nothing is listening on 127.0.0.1:34343 now -- either a daemon stopped as this ran, or there was never one to stop.");
+                                println!(
+                                    "Nothing is listening on {} now -- either a daemon stopped as this ran, or there was never one to stop.",
+                                    daemon_addr.status_description()
+                                );
                                 return Ok(());
                             }
                             eprintln!("The stop request has not been acknowledged yet: {}. Waiting for the daemon to go anyway.", e);
@@ -13726,7 +13791,7 @@ async fn run() -> anyhow::Result<()> {
                         }
                         std::process::exit(1);
                     } else if let Err(e) = client
-                        .get("http://127.0.0.1:34343/health")
+                        .get(daemon_addr.health_url())
                         .timeout(std::time::Duration::from_millis(500))
                         .send()
                         .await
@@ -13805,7 +13870,7 @@ async fn run() -> anyhow::Result<()> {
                 // database was touched, so this never opens the store.
                 let exit = run_bus_metrics(
                     daemon_running,
-                    DAEMON_ADDR,
+                    resolved_daemon_addr().addr(),
                     &mut std::io::stdout(),
                     &mut std::io::stderr(),
                 )
@@ -13817,6 +13882,7 @@ async fn run() -> anyhow::Result<()> {
             }
             Commands::Status => {
                 let config = Config::from_default_path()?;
+                let daemon_addr = resolved_daemon_addr();
                 let probe = probe_daemon().await;
                 let held = daemon_holds_lock(&config.db_path);
                 let size = std::fs::metadata(&config.db_path).map(|m| m.len()).ok();
@@ -13827,7 +13893,10 @@ async fn run() -> anyhow::Result<()> {
                 }
                 match probe {
                     DaemonProbe::Responsive => {
-                        println!("daemon: listening on 127.0.0.1:34343, answering");
+                        println!(
+                            "daemon: listening on {}, answering",
+                            daemon_addr.status_description()
+                        );
                         println!("lock: {}", if held { "held" } else { "free" });
                         // Runtime skew (round 3): the answering daemon may be
                         // running an OLDER build than the binary on disk -- the
@@ -13853,12 +13922,18 @@ async fn run() -> anyhow::Result<()> {
                         }
                     }
                     _ if held => {
-                        println!("daemon: NOT answering, but the store lock is held");
+                        println!(
+                            "daemon: NOT answering at {}, but the store lock is held",
+                            daemon_addr.status_description()
+                        );
                         println!("status: busy -- a daemon is still finishing. Do NOT start another; wait, or run neurostrata-mcp shutdown");
                         std::process::exit(2);
                     }
                     _ => {
-                        println!("daemon: not running");
+                        println!(
+                            "daemon: not running at {}",
+                            daemon_addr.status_description()
+                        );
                         println!("lock: free");
                         println!(
                             "status: down -- safe to start exactly one: neurostrata-mcp daemon"
@@ -13874,7 +13949,7 @@ async fn run() -> anyhow::Result<()> {
                 if daemon_running && !no_open {
                     // /backup is destructive-class: bearer + operator (DR-5).
                     let res = daemon_operator_client()
-                        .post("http://127.0.0.1:34343/backup")
+                        .post(resolved_daemon_addr().url("/backup"))
                         .json(&serde_json::json!({ "dir": dir }))
                         .send()
                         .await?;
@@ -14044,7 +14119,7 @@ async fn run() -> anyhow::Result<()> {
                             Ok(()) => {
                                 request_task_gate(
                                     &daemon_http_client(),
-                                    DAEMON_ADDR,
+                                    resolved_daemon_addr().addr(),
                                     &namespace,
                                     strict,
                                     &scope,
@@ -14061,7 +14136,10 @@ async fn run() -> anyhow::Result<()> {
                                 if store_lock.is_none() {
                                     Err(DAEMON_BUSY_MESSAGE.to_string())
                                 } else if probe == DaemonProbe::Silent {
-                                    Err("nothing answered on 127.0.0.1:34343 within 500ms, so a daemon may be busy in the database; not opening it".to_string())
+                                    Err(format!(
+                                        "nothing answered on {} within 500ms, so a daemon may be busy in the database; not opening it",
+                                        resolved_daemon_addr().addr()
+                                    ))
                                 } else {
                                     let line = crate::task::hook_hygiene_from_cli(&cwd);
                                     if !line.is_empty() {
@@ -14156,7 +14234,7 @@ async fn run() -> anyhow::Result<()> {
                 TaskCommands::Validate { namespace } => {
                     let fetched = if probe == DaemonProbe::Responsive {
                         match daemon_http_client()
-                            .post("http://127.0.0.1:34343/mcp")
+                            .post(resolved_daemon_addr().url("/mcp"))
                             .json(&serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "id": 1,
@@ -14250,7 +14328,7 @@ async fn run() -> anyhow::Result<()> {
                 } => {
                     let summary_json: serde_json::Value = if daemon_running {
                         let res = daemon_http_client()
-                            .post("http://127.0.0.1:34343/tasks/import")
+                            .post(resolved_daemon_addr().url("/tasks/import"))
                             .json(&serde_json::json!({ "namespace": namespace, "from_beads": from_beads }))
                             .send()
                             .await?;
@@ -14623,7 +14701,7 @@ async fn run() -> anyhow::Result<()> {
                             anchor_root.as_deref(),
                             source_id.as_deref(),
                         );
-                        let mut url = reqwest::Url::parse("http://127.0.0.1:34343/graph")?;
+                        let mut url = reqwest::Url::parse(&resolved_daemon_addr().url("/graph"))?;
                         {
                             let mut query = url.query_pairs_mut();
                             query
@@ -14666,6 +14744,7 @@ async fn run() -> anyhow::Result<()> {
                     // says "changing nothing", and the recovery moment is
                     // exactly when the daemon is up and least safe to stop.
                     let read = ReadSource::Daemon;
+                    let daemon_addr = resolved_daemon_addr();
                     match &other {
                         Commands::Doctor { namespace } => {
                             run_doctor(&read, namespace.as_deref()).await?;
@@ -14681,7 +14760,7 @@ async fn run() -> anyhow::Result<()> {
                         }
                         Commands::Delete { namespace, id } => {
                             let res = daemon_operator_client()
-                                .post(format!("http://{DAEMON_ADDR}/delete"))
+                                .post(daemon_addr.url("/delete"))
                                 .json(&serde_json::json!({ "namespace": namespace, "id": id }))
                                 .send()
                                 .await
@@ -14697,7 +14776,7 @@ async fn run() -> anyhow::Result<()> {
                         }
                         Commands::Archive { namespace, id } => {
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/memory/archive"))
+                                .post(daemon_addr.url("/memory/archive"))
                                 .json(&serde_json::json!({ "namespace": namespace, "id": id }))
                                 .send()
                                 .await
@@ -14719,7 +14798,7 @@ async fn run() -> anyhow::Result<()> {
                             location,
                         } => {
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/edit"))
+                                .post(daemon_addr.url("/edit"))
                                 .json(&serde_json::json!({
                                     "old_namespace": namespace,
                                     "id": id,
@@ -14755,7 +14834,7 @@ async fn run() -> anyhow::Result<()> {
                             let new_metadata: serde_json::Value = serde_json::from_str(metadata)
                                 .map_err(|e| anyhow::anyhow!("Invalid JSON metadata: {}", e))?;
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/set-metadata"))
+                                .post(daemon_addr.url("/set-metadata"))
                                 .json(&serde_json::json!({
                                     "namespace": namespace,
                                     "id": id,
@@ -14787,7 +14866,7 @@ async fn run() -> anyhow::Result<()> {
                         Commands::Action { action } => {
                             let req_body = action_command_to_json(action)?;
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/action"))
+                                .post(daemon_addr.url("/action"))
                                 .json(&req_body)
                                 .send()
                                 .await
@@ -14804,7 +14883,7 @@ async fn run() -> anyhow::Result<()> {
                         Commands::Scenario { scenario } => {
                             let req_body = scenario_command_to_json(scenario)?;
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/scenario"))
+                                .post(daemon_addr.url("/scenario"))
                                 .json(&req_body)
                                 .send()
                                 .await
@@ -14841,7 +14920,7 @@ async fn run() -> anyhow::Result<()> {
                                 req_body["principal"] = serde_json::json!(p);
                             }
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/object-view"))
+                                .post(daemon_addr.url("/object-view"))
                                 .json(&req_body)
                                 .send()
                                 .await
@@ -14882,7 +14961,7 @@ async fn run() -> anyhow::Result<()> {
                                 req_body["principal"] = serde_json::json!(p);
                             }
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/locate"))
+                                .post(daemon_addr.url("/locate"))
                                 .json(&req_body)
                                 .send()
                                 .await
@@ -14932,7 +15011,7 @@ async fn run() -> anyhow::Result<()> {
                                 req_body["principal"] = serde_json::json!(p);
                             }
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/diff-tour"))
+                                .post(daemon_addr.url("/diff-tour"))
                                 .json(&req_body)
                                 .send()
                                 .await
@@ -14991,7 +15070,7 @@ async fn run() -> anyhow::Result<()> {
                                 req_body["principal"] = serde_json::json!(v);
                             }
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/insights"))
+                                .post(daemon_addr.url("/insights"))
                                 .json(&req_body)
                                 .send()
                                 .await
@@ -15008,7 +15087,7 @@ async fn run() -> anyhow::Result<()> {
                         Commands::Taxonomy { taxonomy } => {
                             let req_body = taxonomy_command_to_json(taxonomy)?;
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/taxonomy"))
+                                .post(daemon_addr.url("/taxonomy"))
                                 .json(&req_body)
                                 .send()
                                 .await
@@ -15025,7 +15104,7 @@ async fn run() -> anyhow::Result<()> {
                         Commands::OntologyCatalog { catalog } => {
                             let req_body = ontology_catalog_command_to_json(catalog);
                             let res = daemon_http_client()
-                                .post(format!("http://{DAEMON_ADDR}/ontology-catalog"))
+                                .post(daemon_addr.url("/ontology-catalog"))
                                 .json(&req_body)
                                 .send()
                                 .await

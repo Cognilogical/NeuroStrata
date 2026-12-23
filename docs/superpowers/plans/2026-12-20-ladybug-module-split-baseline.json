@@ -1,0 +1,162 @@
+{
+  "schema_version": 1,
+  "issue": 858,
+  "milestone": "M0: Spec, baseline, and red-first guardrails",
+  "commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+  "source_file": "src/store/ladybug.rs",
+  "source": {
+    "lines": 77595,
+    "bytes": 3232918,
+    "sha256": "c34b81c8161b7975c736980e976e45391c437d50ae2f3ed0447af39b19a552ef"
+  },
+  "static_counts": {
+    "test_declarations": 811,
+    "test_attr": 160,
+    "tokio_test_attr": 651,
+    "cfg_test_occurrences": 134,
+    "mod_tests": {
+      "start_line": 29825,
+      "end_line": 56828,
+      "lines": 27004,
+      "test_declarations": 505
+    },
+    "track_caller": 8,
+    "location_caller": 24,
+    "use_super_star": 12,
+    "impl_ladybug_store_blocks": 12,
+    "commits_30d": 70,
+    "eval_registry": {
+      "suites_total": 32,
+      "suites_referencing_ladybug": 17,
+      "unique_ladybug_paths": 172,
+      "tests_refs": 139,
+      "tests_refs_total": 160,
+      "tests_refs_unique_total": 159,
+      "tests_refs_non_migration_unique": 138,
+      "store_migration_refs": 21,
+      "duplicate_test_names": {
+        "store::ladybug::tests::lexical_owner_parity": 2
+      },
+      "tests_refs_rule": "Counts entries in every suite's tests array whose name starts with store::ladybug::; duplicates across suites are retained. tests_refs is the duplicate-inclusive non-store_migration count (139). tests_refs_total (160) includes store_migration_refs (21). tests_refs_non_migration_unique (138) deduplicates non-migration names; duplicate_test_names lists repeated names."
+    },
+    "vector_store_impl": {
+      "start_line": 20555,
+      "end_line": 25539,
+      "lines": 4985
+    },
+    "search_inner_with_prefilter": {
+      "start_line": 410,
+      "end_line": 1937,
+      "lines": 1528
+    }
+  },
+  "inventory": {
+    "schema_version": 1,
+    "item_count": 1738,
+    "inventory_sha256": "aaca44dc17b9521453bad178427b64276121356e40d0dba1f543a5a69301ba11",
+    "files": ["src/store/ladybug.rs"]
+  },
+  "guards": [
+    {
+      "kind": "source_guard_test",
+      "path": "tests/raw_distance_contract.rs",
+      "source_literal": "src/store/ladybug.rs",
+      "anchors": [
+        {
+          "line": 16,
+          "symbol": "exact_identifier_source_paths_exist"
+        },
+        {
+          "line": 78,
+          "symbol": "ladybug_store_overrides_contract_methods"
+        }
+      ]
+    },
+    {
+      "kind": "source_guard_test",
+      "path": "tests/recall_exact_identifier.rs",
+      "source_literal": "src/store/ladybug.rs",
+      "anchors": [
+        {
+          "line": 125,
+          "symbol": "raw_distance_lane_source_carries_the_semantic_contract"
+        },
+        {
+          "line": 213,
+          "symbol": "exact_match_predicates_match_exactly_and_nothing_else"
+        },
+        {
+          "line": 215,
+          "symbol": "exact_match_predicates_match_exactly_and_nothing_else"
+        }
+      ]
+    },
+    {
+      "kind": "source_guard_test",
+      "path": "tests/vocabulary/v8_decision_test.rs",
+      "source_literal": "src/store/ladybug.rs",
+      "anchors": [
+        {
+          "line": 65,
+          "symbol": "vocabulary_version_and_tool_summaries_are_consistent"
+        }
+      ]
+    },
+    {
+      "kind": "source_anchor",
+      "path": "src/store/ladybug.rs",
+      "line": 50714,
+      "symbol": "include_str!",
+      "anchor": "let src = include_str!(\"ladybug.rs\");"
+    },
+    {
+      "kind": "source_anchor",
+      "path": "src/store/ladybug.rs",
+      "line": 40284,
+      "symbol": "for_testing_uses_small_max_db_size",
+      "anchor": "fn for_testing_uses_small_max_db_size() {"
+    },
+    {
+      "kind": "capability_anchor",
+      "path": "docs/capabilities.json",
+      "line": 66,
+      "symbol": "ontology_catalog_project",
+      "file": "src/store/ladybug.rs",
+      "anchor": {
+        "kind": "rust_fn",
+        "file": "src/store/ladybug.rs",
+        "symbol": "ontology_catalog_project"
+      }
+    }
+  ],
+  "commit_history": {
+    "commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+    "path": "src/store/ladybug.rs",
+    "since": "2026-11-20T18:12:41-05:00",
+    "until": "2026-12-20T18:12:41-05:00",
+    "window_days": 30,
+    "count": 70
+  },
+  "commands": [
+    "mkdir -p \"$TMPDIR/ladybug-module-split-base-45b91cbd\" && git archive 45b91cbd16069b11cb723de87dffb5e02c0c6165 | tar -x -C \"$TMPDIR/ladybug-module-split-base-45b91cbd\" && python3 scripts/verify-store-split.py inventory --root \"$TMPDIR/ladybug-module-split-base-45b91cbd\" --out \"$TMPDIR/ladybug-module-split-baseline-inventory.json\"",
+    "wc -l -c src/store/ladybug.rs",
+    "shasum -a 256 src/store/ladybug.rs",
+    "git rev-list --count --since=2026-11-20T18:12:41-05:00 --until=2026-12-20T18:12:41-05:00 45b91cbd16069b11cb723de87dffb5e02c0c6165 -- src/store/ladybug.rs",
+    "python3 scripts/test_verify_store_split.py BaselineArtifactTests.test_baseline_artifact_matches_clean_tree",
+    "bash scripts/test-verify-store-split.sh"
+  ],
+  "status": "frozen",
+  "authoritative_test_manifests": {
+    "command": "RUSTC_WRAPPER='' cargo test --locked --bin neurostrata-mcp -- --list",
+    "commit": "45b91cbd16069b11cb723de87dffb5e02c0c6165",
+    "exit_code": 0,
+    "test_count": 5174,
+    "manifest_sha256": "c839197963bc8e1bbf4f8ff7659feae520fcdbd5605668d9c09e580dd60a9755",
+    "hash_rule": "Parse stdout lines ending in ': test', strip that suffix, sort names lexicographically, join with '\\n' plus trailing '\\n', and SHA-256 the UTF-8 bytes.",
+    "toolchain": {
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)",
+      "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05) (Homebrew)"
+    },
+    "captured": "2026-12-20"
+  }
+}

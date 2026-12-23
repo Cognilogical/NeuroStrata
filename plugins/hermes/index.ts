@@ -312,7 +312,14 @@ function createHermesShim() {
       if (Object.keys(target).length > 0) targets.push(target)
     }
     if (targets.length === 0) targets.push(asRecord(input))
-    return guardSubagentPromptInjection(targets, config.namespace, activeTaskId)
+    return guardSubagentPromptInjection(
+      targets,
+      config.namespace,
+      activeTaskId,
+      asString(input?.session_id) ??
+        asString(input?.sessionId) ??
+        activeSessionId
+    )
   }
 
   async function hermesInitialize(ctx: HermesPluginContext): Promise<void> {
@@ -639,7 +646,11 @@ function createHermesShim() {
     })
     let injected = false
     if (isSubagentTool(name)) {
-      const injection = await injectSubagent({ tool: name, input: toolInput })
+      const injection = await injectSubagent({
+        tool: name,
+        input: toolInput,
+        session_id: hostSession
+      })
       if (!injection.ok) {
         return {
           hookSpecificOutput: {
