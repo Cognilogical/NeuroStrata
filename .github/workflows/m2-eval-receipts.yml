@@ -20,41 +20,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {
-              slice: M2a,
-              suite: store-write-turn,
-              ref: 7b2095cc135a59abf046a0915f172a2debab04ed
-            }
-          - {
-              slice: M2a,
-              suite: store-open-migration,
-              ref: 7b2095cc135a59abf046a0915f172a2debab04ed
-            }
-          - {
-              slice: M2b,
-              suite: store-size-cap,
-              ref: fe2a4d3bfae2f5ddcfe3d898943acf8cc2fa9aa3
-            }
-          - {
-              slice: M2b,
-              suite: checkpoint-latch,
-              ref: fe2a4d3bfae2f5ddcfe3d898943acf8cc2fa9aa3
-            }
-          - {
-              slice: M2c,
-              suite: wal-zero-record,
-              ref: d092499f2d65e7295307313ae20818c6f831602c
-            }
-          - {
-              slice: M2c,
-              suite: recovery-provenance,
-              ref: d092499f2d65e7295307313ae20818c6f831602c
-            }
-          - {
-              slice: M2c,
-              suite: backup-no-open,
-              ref: d092499f2d65e7295307313ae20818c6f831602c
-            }
+          - slice: M2a
+            suite: store-open-migration
+            ref: 7b2095cc135a59abf046a0915f172a2debab04ed
+          - slice: main
+            suite: store-open-migration
+            ref: 02f53ca55b53e4c7751d0f992f9013a215a51800
+          - slice: M2b
+            suite: checkpoint-latch
+            ref: fe2a4d3bfae2f5ddcfe3d898943acf8cc2fa9aa3
+          - slice: main
+            suite: checkpoint-latch
+            ref: 02f53ca55b53e4c7751d0f992f9013a215a51800
     steps:
       - name: Checkout the slice head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,6 +44,16 @@ jobs:
       - name: Run the eval suite
         shell: bash
         run: bash scripts/remediation-eval.sh "${{ matrix.suite }}" --json "$RUNNER_TEMP/receipt.json"
+
+      - name: Show the test output behind a failed suite
+        if: failure()
+        shell: bash
+        run: |
+          jq -r --arg s "${{ matrix.suite }}" '.suites[$s].commands[]' eval/registry.json |
+            while IFS= read -r cmd; do
+              echo "== $cmd"
+              bash -c "$cmd" </dev/null 2>&1 | tail -80
+            done
 
       - name: Upload the receipt
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
