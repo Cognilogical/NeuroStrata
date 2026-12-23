@@ -29066,8 +29066,9 @@ pub(crate) fn effective_valid_to(metadata: &Value, now: i64) -> Option<i64> {
 }
 
 /// Whether `superseded_by` names a replacement: any value but null or a
-/// blank string.
-fn is_superseded(metadata: &Value) -> bool {
+/// blank string. The one reading of the marker; callers outside the store use
+/// it too, so a null or blank marker never counts as superseded.
+pub(crate) fn is_superseded(metadata: &Value) -> bool {
     match metadata.get("superseded_by") {
         None | Some(Value::Null) => false,
         Some(Value::String(s)) => !s.trim().is_empty(),

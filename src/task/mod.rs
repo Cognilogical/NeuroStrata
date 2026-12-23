@@ -738,10 +738,7 @@ fn waiting_memories(memories: &[SearchResult], task_id: &str, now: i64) -> Vec<V
             _ => false,
         })
         .filter(|m| {
-            m.payload
-                .metadata
-                .get("superseded_by")
-                .is_none_or(Value::is_null)
+            !crate::store::ladybug::is_superseded(&m.payload.metadata)
                 && !crate::store::ladybug::is_retired_at(&m.payload.metadata, now)
                 && !crate::lexical::archived_flag(&m.payload.metadata)
                 // An unresolved mesh variant is disputed, not a decision.
@@ -2447,7 +2444,7 @@ fn is_active_golden_payload(payload: &MemoryPayload) -> bool {
         || payload.memory_type == "community_summary"
         || crate::registry::is_registry_row(&payload.metadata)
         || crate::handlers::archive_memory::is_archived(payload)
-        || payload.metadata.get("superseded_by").is_some()
+        || crate::store::ladybug::is_superseded(&payload.metadata)
         // Retired only once `valid_to` has passed: a rule pinned until a later
         // date is still a rule today.
         || crate::store::ladybug::is_retired_at(&payload.metadata, chrono::Utc::now().timestamp())
@@ -2486,16 +2483,22 @@ pub async fn collect_golden_rules_public(
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
 ) -> Vec<SearchResult> {
-    let global_rows: Vec<SearchResult> = match local_memories {
-        Some(slice) if namespace == "global" => slice.to_vec(),
-        _ => store.list("global", None, None).await.unwrap_or_default(),
-    };
-    let proj_rows: Vec<SearchResult> = match local_memories {
-        _ if namespace == "global" => Vec::new(),
-        Some(slice) => slice.to_vec(),
-        None => store.list_pinned(namespace).await.unwrap_or_default(),
-    };
-    golden_rules_among_public(global_rows, proj_rows)
+    collect_golden_rules_public_noting_failure(store, namespace, local_memories)
+        .await
+        .0
+}
+
+/// [`collect_golden_rules_public`], plus the same line
+/// [`collect_golden_rules_for_principal_noting_failure`] gives for a failed
+/// read, so a stored copy never takes a failed read for "no rules".
+pub async fn collect_golden_rules_public_noting_failure(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+) -> (Vec<SearchResult>, Option<String>) {
+    let (global_rows, proj_rows, note) =
+        read_golden_rule_rows_noting_failure(store, namespace, local_memories).await;
+    (golden_rules_among_public(global_rows, proj_rows), note)
 }
 
 /// Fallible public-only Golden Rules read. `local_memories` lets a caller
@@ -2550,6 +2553,19 @@ pub async fn collect_golden_rules_for_principal_noting_failure(
     local_memories: Option<&[SearchResult]>,
     principal: &str,
 ) -> (Vec<SearchResult>, Option<String>) {
+    let (global_rows, proj_rows, note) =
+        read_golden_rule_rows_noting_failure(store, namespace, local_memories).await;
+    (golden_rules_among(global_rows, proj_rows, principal), note)
+}
+
+/// The rows the Golden Rule collectors choose from: `global`'s rows and the
+/// namespace's pinned rows, with one line naming any read that failed (that
+/// read's rows are empty).
+async fn read_golden_rule_rows_noting_failure(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    local_memories: Option<&[SearchResult]>,
+) -> (Vec<SearchResult>, Vec<SearchResult>, Option<String>) {
     let mut failed: Vec<String> = Vec::new();
     let mut note_failure = |what: String, err: anyhow::Error| {
         let detail: String = err
@@ -2578,14 +2594,13 @@ pub async fn collect_golden_rules_for_principal_noting_failure(
             Err(err) => note_failure(format!("pinned rules of {namespace}"), err),
         },
     };
-    let rules = golden_rules_among(global_rows, proj_rows, principal);
     let note = (!failed.is_empty()).then(|| {
         format!(
             "(Some Golden Rules could not be read ({}); the rules listed here may be incomplete. Call again to read them.)",
             failed.join("; ")
         )
     });
-    (rules, note)
+    (global_rows, proj_rows, note)
 }
 
 /// Numeric-aware id tie-break (e.g. `rule-2` < `rule-10`).
@@ -2810,7 +2825,7 @@ const TASK_BLOCK_BRIDGES_HEADER: &str = "### Cross-Domain Bridges";
 /// The retirement checks search applies to a memory row: not superseded,
 /// not past its `valid_to`, not archived.
 fn is_live_memory(row: &MemoryPayload, now: i64) -> bool {
-    row.metadata.get("superseded_by").is_none_or(Value::is_null)
+    !crate::store::ladybug::is_superseded(&row.metadata)
         && !crate::store::ladybug::is_retired_at(&row.metadata, now)
         && !crate::lexical::archived_flag(&row.metadata)
 }
@@ -6953,7 +6968,8 @@ pub async fn build_task_graph_context_public(
     vector: &[f32],
     payload: &MemoryPayload,
 ) -> (Value, String) {
-    let golden_rules = collect_golden_rules_public(store, namespace, None).await;
+    let (golden_rules, read_failure) =
+        collect_golden_rules_public_noting_failure(store, namespace, None).await;
     build_task_graph_context_with_rules(
         store,
         namespace,
@@ -6964,7 +6980,7 @@ pub async fn build_task_graph_context_public(
         TaskContextRules {
             golden_rules: &golden_rules,
             visibility: RuleHitVisibility::Public,
-            read_failure: None,
+            read_failure: read_failure.as_deref(),
         },
     )
     .await
@@ -32827,6 +32843,61 @@ exit 0
         assert!(prompt.contains("could not be read"), "{prompt}");
         assert!(prompt.contains("global rules"), "{prompt}");
         assert!(!prompt.contains("no Golden Rules configured"), "{prompt}");
+    }
+
+    /// The block saved on the task row (public rules only) says a failed rules
+    /// read instead of showing no rules.
+    #[tokio::test]
+    async fn the_saved_task_block_names_a_failed_rules_read() {
+        let store = store_with_namespace("MyProj").await;
+        let payload = MemoryPayload {
+            content: "Fix the deploy".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let vector = StubEmbedder.embed("Fix the deploy").await.unwrap();
+        let (_, healthy) =
+            build_task_graph_context_public(&store, "MyProj", "t1", &vector, &payload).await;
+        assert!(!healthy.contains("could not be read"), "{healthy}");
+
+        let mut faulty = FaultStore::new(store.clone());
+        faulty.fail_list_namespace = Some("global".to_string());
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        let (_, saved) =
+            build_task_graph_context_public(&faulty, "MyProj", "t1", &vector, &payload).await;
+        assert!(saved.contains("could not be read"), "{saved}");
+        assert!(saved.contains("global rules"), "{saved}");
+    }
+
+    /// `superseded_by` counts only when it names a replacement: null or blank
+    /// is live, as the store reads it, so such a pinned rule is still
+    /// delivered and still skipped as a search snippet.
+    #[test]
+    fn a_null_or_blank_superseded_marker_leaves_a_rule_live() {
+        let pinned = |marker: Value| MemoryPayload {
+            content: "Deploys go through the script.".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "pinned": true, "superseded_by": marker }),
+        };
+        let now = chrono::Utc::now().timestamp();
+        for live in [Value::Null, json!(""), json!("   ")] {
+            let row = pinned(live.clone());
+            assert!(is_active_golden_payload(&row), "{live}");
+            assert!(qualifies_as_golden_rule("MyProj", &row), "{live}");
+            assert!(is_live_memory(&row, now), "{live}");
+        }
+        let replaced = pinned(json!("fact-next"));
+        assert!(!is_active_golden_payload(&replaced));
+        assert!(!qualifies_as_golden_rule("MyProj", &replaced));
+        assert!(!is_live_memory(&replaced, now));
     }
 
     /// A pinned row is a Golden Rule: when the rules read failed, a search
