@@ -30989,6 +30989,16 @@ fn strip_cfg_test_range(
     Ok(())
 }
 
+/// Removes every `#[cfg(test)]`-annotated item (modules, impls, fns,
+/// consts, statics, structs, enums, traits, types, uses, ...) from
+/// comment-stripped Rust code, returning the remaining code and the
+/// fully qualified externally declared test-module paths relative to the
+/// current module file.
+#[allow(dead_code)]
+fn strip_cfg_test_modules_from_code(code: &str) -> Result<(String, Vec<String>), String> {
+    strip_cfg_test_modules_from_code_with_macro_mode(code, true)
+}
+
 fn resolve_test_only_external_modules(
     test_external: Vec<String>,
     prod_external: &[String],
@@ -31014,6 +31024,16 @@ fn resolve_test_only_external_modules(
         resolved.push(test_path);
     }
     Ok(resolved)
+}
+
+#[allow(dead_code)]
+fn strip_cfg_test_modules_from_code_with_macro_mode(
+    code: &str,
+    strip_opaque_macros: bool,
+) -> Result<(String, Vec<String>), String> {
+    let (out, external, _prod_external) =
+        strip_cfg_test_modules_from_code_with_macro_mode_and_prod(code, strip_opaque_macros)?;
+    Ok((out, external))
 }
 
 fn strip_cfg_test_modules_from_code_with_macro_mode_and_prod(

@@ -1299,11 +1299,14 @@ pub(crate) mod git_test_support {
     ///   `git-grandchild.pid` next to the pid file), which is how the
     ///   timeout test proves the kill reaches the whole tree.
     /// - `.termtrap-git` simulates a git process holding a lock file: it
-    ///   creates `$target/.git/index.lock`, traps SIGTERM to remove it and
-    ///   exit, and sleeps. Proves timeout sends SIGTERM before the forced
-    ///   kill (#489): a TERM-killed shim runs its handler and removes the
+    ///   creates `$target/.git/index.lock`, traps SIGTERM to remove it (after
+    ///   a short 20ms delay, like a real git finishing its current syscall)
+    ///   and exit, and sleeps. Proves timeout sends SIGTERM before the forced
+    ///   kill (#489) and that the 100ms grace period outlasts a realistic
+    ///   short cleanup: a TERM-killed shim runs its handler and removes the
     ///   lock, while an immediate SIGKILL would skip the handler and leave
-    ///   the lock behind.
+    ///   the lock behind. The delay stays well inside the grace so cleanup
+    ///   is deterministic instead of racing the forced kill.
     pub(crate) struct GitShim {
         dir: PathBuf,
     }
@@ -1360,7 +1363,7 @@ pub(crate) mod git_test_support {
                  if [ -f \"$target/.termtrap-git\" ]; then\n\
                  \tmkdir -p \"$target/.git\"\n\
                  \tprintf 'locked\\n' > \"$target/.git/index.lock\"\n\
-                 \ttrap 'rm -f \"$target/.git/index.lock\"; exit 0' TERM\n\
+                 \ttrap 'sleep 0.02; rm -f \"$target/.git/index.lock\"; exit 0' TERM\n\
                  \tprintf '%s\\n' \"$$\" > '{pid}'\n\
                  \tsleep 60 &\n\
                  \twait\n\
