@@ -1958,7 +1958,7 @@ mod tests {
             if self.rollback_fails {
                 return Err(std::io::Error::other("simulated rollback failure"));
             }
-            crate::util::truncate_open_file(&self.file, len)
+            AppendTarget::truncate_to(&self.file, len)
         }
     }
 
