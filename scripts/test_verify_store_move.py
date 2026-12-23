@@ -5,6 +5,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -52,6 +53,88 @@ pub fn alpha_one() -> u32 {
 MOVED = "fn:store::ladybug::alpha_one"
 MOVED_TO = "fn:store::ladybug::child::alpha_one"
 
+BASE_COMMIT = "6abfec6c"
+
+# The three M2a spans of the real tree at `BASE_COMMIT`, as (first, last) item
+# keys. Each span is cut from `ladybug.rs` by the lines its items occupy.
+SPANS = (
+    ("struct:store::ladybug::StoreCaller", "fn:store::ladybug::annotate_store_busy"),
+    ("const:store::ladybug::READ_TURN_BUDGET", "const:store::ladybug::READ_TURN_BUDGET"),
+    ("struct:store::ladybug::StoreBusy", "fn:store::ladybug::bounded"),
+)
+
+GATED_TESTS = """\
+pub fn helper() -> u32 {
+    1
+}
+"""
+
+# `mod tests` is gated at base, so anything below it is compiled out of
+# production builds even though the item text is unchanged.
+GATED_BASE = """\
+pub struct Alpha {
+    pub count: u32,
+}
+
+#[cfg(test)]
+mod tests;
+
+pub fn moved_fn() -> u32 {
+    7
+}
+"""
+
+GATED_HEAD = """\
+pub struct Alpha {
+    pub count: u32,
+}
+
+#[cfg(test)]
+mod tests;
+"""
+
+MACRO_BASE = """\
+pub const FIRST: u8 = m!(pub (1));
+
+pub const SECOND: &str = stringify!(pub);
+"""
+
+MACRO_HEAD = """\
+pub const FIRST: u8 = m!();
+
+pub const SECOND: &str = stringify!();
+"""
+
+GATED_FILE_MAIN = """\
+pub struct Alpha {
+    pub count: u32,
+}
+
+mod extra;
+
+pub fn alpha_one() -> u32 {
+    1
+}
+"""
+
+INLINE_BASE = """\
+pub struct Alpha {
+    pub count: u32,
+}
+
+pub fn alpha_one() -> u32 {
+    1
+}
+"""
+
+INLINE_HEAD = """\
+pub struct Alpha {
+    pub count: u32,
+}
+
+mod child { }
+"""
+
 
 def load_split_module():
     spec = importlib.util.spec_from_file_location("verify_store_split", SPLIT_SCRIPT)
@@ -84,11 +167,42 @@ def git(args, cwd, check=True):
     )
 
 
-class GateTest(unittest.TestCase):
+class GateCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="store-move-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
+    def gate(self, base, head, renames, delta, base_path=None):
+        map_path = self.tmp / "move-map.json"
+        map_path.write_text(
+            renames if isinstance(renames, str) else json.dumps({"renames": renames}),
+            encoding="utf-8",
+        )
+        delta_path = self.tmp / "move-delta.json"
+        delta_path.write_text(
+            delta if isinstance(delta, str) else json.dumps(delta), encoding="utf-8"
+        )
+        return run(
+            [
+                "--base",
+                str(base_path or base),
+                "--root",
+                str(head),
+                "--move-map",
+                str(map_path),
+                "--delta",
+                str(delta_path),
+            ]
+        )
+
+    def assertFails(self, result, *needles):
+        code, output = result
+        self.assertNotEqual(code, 0, f"gate passed unexpectedly:\n{output}")
+        for needle in needles:
+            self.assertIn(needle, output)
+
+
+class GateTest(GateCase):
     # -- fixtures ---------------------------------------------------------
     def make_root(self, name, main, children=None):
         root = self.tmp / name
@@ -130,35 +244,22 @@ class GateTest(unittest.TestCase):
         ]
         return entries + list(inject)
 
-    def gate(self, base, head, renames, delta, base_as="manifest"):
-        map_path = self.tmp / "move-map.json"
-        map_path.write_text(
-            renames if isinstance(renames, str) else json.dumps({"renames": renames}),
-            encoding="utf-8",
-        )
-        delta_path = self.tmp / "move-delta.json"
-        delta_path.write_text(
-            delta if isinstance(delta, str) else json.dumps(delta), encoding="utf-8"
-        )
-        base_arg = str(self.manifest(base)) if base_as == "manifest" else str(base)
-        return run(
-            [
-                "--base",
-                base_arg,
-                "--root",
-                str(head),
-                "--move-map",
-                str(map_path),
-                "--delta",
-                str(delta_path),
-            ]
-        )
-
-    def assertFails(self, result, *needles):
-        code, output = result
-        self.assertNotEqual(code, 0, f"gate passed unexpectedly:\n{output}")
-        for needle in needles:
-            self.assertIn(needle, output)
+    def changes(self, base, head, renames, reason):
+        base_items, head_items = self.inventory(base), self.inventory(head)
+        entries = []
+        for key, item in sorted(base_items.items()):
+            target = renames.get(key, key)
+            if target in head_items and head_items[target]["hash"] != item["hash"]:
+                entries.append(
+                    {
+                        "from_key": key,
+                        "to_key": target,
+                        "from_hash": item["hash"],
+                        "to_hash": head_items[target]["hash"],
+                        "reason": reason,
+                    }
+                )
+        return entries
 
     def green(self):
         base = self.make_root("base", BASE_MAIN)
@@ -270,9 +371,74 @@ class GateTest(unittest.TestCase):
             head,
             {MOVED: MOVED_TO},
             {"additions": self.additions(base, head, moves=(MOVED_TO,)), "changes": [change]},
-            base_as="root",
         )
         self.assertFails((code, output), "differ", "visibility", MOVED_TO)
+
+    def test_macro_argument_pub_is_not_visibility(self):
+        base = self.make_root("base", MACRO_BASE)
+        head = self.make_root("head", MACRO_HEAD)
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": self.changes(base, head, {}, "claimed visibility-only"),
+            },
+        )
+        self.assertFails((code, output), "differ", "visibility")
+
+    def test_cfg_gated_destination_module_fails(self):
+        base = self.make_root("base", GATED_BASE, {"tests.rs": GATED_TESTS})
+        head = self.make_root(
+            "head",
+            GATED_HEAD,
+            {
+                "tests.rs": GATED_TESTS + "\nmod inner;\n",
+                "tests/inner.rs": (
+                    "use super::*;\n\npub fn moved_fn() -> u32 {\n    7\n}\n"
+                ),
+            },
+        )
+        moved = "fn:store::ladybug::moved_fn"
+        moved_to = "fn:store::ladybug::tests::inner::moved_fn"
+        renames = {moved: moved_to}
+        code, output = self.gate(
+            base,
+            head,
+            renames,
+            {
+                "additions": self.additions(base, head, moves=(moved_to,)),
+                "changes": self.changes(base, head, renames, "claimed visibility-only"),
+            },
+        )
+        self.assertFails((code, output), "gated module", moved_to)
+
+    def test_cfg_gated_ancestor_file_fails(self):
+        head_main = GATED_FILE_MAIN.replace(
+            "\npub fn alpha_one() -> u32 {\n    1\n}\n", ""
+        )
+        base = self.make_root("base", GATED_FILE_MAIN, {"extra.rs": "#![cfg(test)]\n"})
+        head = self.make_root(
+            "head",
+            head_main,
+            {
+                "extra.rs": "#![cfg(test)]\n\nmod inner;\n",
+                "extra/inner.rs": "pub fn alpha_one() -> u32 {\n    1\n}\n",
+            },
+        )
+        moved_to = "fn:store::ladybug::extra::inner::alpha_one"
+        renames = {MOVED: moved_to}
+        code, output = self.gate(
+            base,
+            head,
+            renames,
+            {
+                "additions": self.additions(base, head, moves=(moved_to,)),
+                "changes": self.changes(base, head, renames, "claimed visibility-only"),
+            },
+        )
+        self.assertFails((code, output), "gated module", moved_to)
 
     def test_visibility_only_change_passes(self):
         head_main = BASE_MAIN.replace("    pub count: u32,", "    pub(crate) count: u32,")
@@ -287,7 +453,7 @@ class GateTest(unittest.TestCase):
             "reason": "field visibility narrowed to pub(crate)",
         }
         code, output = self.gate(
-            base, head, {}, {"additions": [], "changes": [change]}, base_as="root"
+            base, head, {}, {"additions": [], "changes": [change]}
         )
         self.assertEqual(code, 0, output)
         self.assertIn("change: struct:store::ladybug::Alpha", output)
@@ -322,6 +488,25 @@ class GateTest(unittest.TestCase):
                 "pub(crate) use child::alpha_one;\n", ""
             ),
             {"child.rs": CHILD},
+        )
+        code, output = self.gate(
+            base,
+            head,
+            {MOVED: MOVED_TO},
+            {"additions": self.additions(base, head, moves=(MOVED_TO,)), "changes": []},
+        )
+        self.assertFails(
+            (code, output),
+            "orphan module",
+            "mod:store::ladybug::child",
+        )
+
+    def test_inline_mod_does_not_declare_a_file(self):
+        base = self.make_root("base", INLINE_BASE)
+        head = self.make_root(
+            "head",
+            INLINE_HEAD,
+            {"child.rs": "pub fn alpha_one() -> u32 {\n    1\n}\n"},
         )
         code, output = self.gate(
             base,
@@ -392,150 +577,179 @@ class GateTest(unittest.TestCase):
         )
         self.assertFails((code, output), "duplicate JSON key")
 
-
-class RealTreeTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="store-move-real-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-
-    def copy_tree(self, name):
-        root = self.tmp / name
-        (root / "src" / "store").mkdir(parents=True)
-        shutil.copy2(
-            REPO_ROOT / "src" / "store" / "ladybug.rs",
-            root / "src" / "store" / "ladybug.rs",
-        )
-        shutil.copytree(
-            REPO_ROOT / "src" / "store" / "ladybug", root / "src" / "store" / "ladybug"
-        )
-        return root
-
-    def test_real_store_caller_move_is_conserved(self):
-        base = self.copy_tree("base")
-        head = self.copy_tree("head")
-        items, _ = SPLIT._scan_root_with_tokens(str(base))
-        root_items = sorted(
-            (item for item in items if item["module"] == "store::ladybug"),
-            key=lambda item: item["line"],
-        )
-        start = next(
-            item["line"]
-            for item in root_items
-            if item["key"] == "struct:store::ladybug::StoreCaller"
-        )
-        after = next(
-            item["line"]
-            for item in root_items
-            if item["line"] > start and item["key"].endswith("::LONG_TURN_WARN")
-        )
-        group = [
-            item
-            for item in root_items
-            if start <= item["line"] < after
+    def test_duplicate_delta_entries_fail(self):
+        base, head, renames, additions = self.green()
+        head_items = self.inventory(head)
+        repeated = [
+            {"key": "mod:store::ladybug::child", "hash": head_items["mod:store::ladybug::child"]["hash"]}
         ]
-        self.assertGreaterEqual(len(group), 8)
+        code, output = self.gate(
+            base, head, renames, {"additions": additions + repeated, "changes": []}
+        )
+        self.assertFails((code, output), "duplicate delta addition")
 
-        lines = (base / "src" / "store" / "ladybug.rs").read_text(
+        base = self.make_root("base-narrowed", BASE_MAIN)
+        head = self.make_root(
+            "head-narrowed",
+            BASE_MAIN.replace("    pub count: u32,", "    pub(crate) count: u32,"),
+        )
+        change = self.changes(base, head, {}, "narrowed")[0]
+        code, output = self.gate(
+            base, head, {}, {"additions": [], "changes": [change, change]}
+        )
+        self.assertFails((code, output), "duplicate delta change")
+
+    def test_manifest_base_is_rejected(self):
+        base, head, renames, additions = self.green()
+        code, output = self.gate(
+            base,
+            head,
+            renames,
+            {"additions": additions, "changes": []},
+            base_path=self.manifest(base),
+        )
+        self.assertFails((code, output), "--base must be a source root")
+
+
+class RealTreeTest(GateCase):
+    """Moves the three M2a spans of the real tree, cut at the base commit.
+
+    The base tree is `git archive BASE_COMMIT`, not the working tree, so the
+    test keeps a real base after the M2a move lands.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.base = self.archive_base()
+        self.items, self.tokens = SPLIT._scan_root_with_tokens(str(self.base))
+        self.base_items = {item["key"]: item for item in self.items}
+
+    def archive_base(self):
+        archive = self.tmp / "base.tar"
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(REPO_ROOT),
+                "archive",
+                "--format=tar",
+                f"--output={archive}",
+                BASE_COMMIT,
+                "src/store/ladybug.rs",
+                "src/store/ladybug",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        base = self.tmp / "base"
+        base.mkdir()
+        with tarfile.open(archive) as tar:
+            tar.extractall(base, filter="data")
+        return base
+
+    def span_of(self, first, last):
+        return (
+            self.base_items[first]["line"],
+            max(token.line for token in self.tokens[last]),
+        )
+
+    def build_head(self):
+        spans = [self.span_of(*keys) for keys in SPANS]
+        self.assertEqual(spans, sorted(spans), spans)
+        head = self.tmp / "head"
+        shutil.copytree(self.base, head)
+        lines = (self.base / "src" / "store" / "ladybug.rs").read_text(
             encoding="utf-8"
         ).splitlines(keepends=True)
-        cut = lines[start - 1 : after - 1]
-        while cut and not cut[-1].strip():
-            cut.pop()
-        (head / "src" / "store" / "ladybug" / "caller.rs").write_text(
-            "use super::*;\n\n" + "".join(cut), encoding="utf-8"
+        chunks = []
+        for start, end in spans:
+            chunk = lines[start - 1 : end]
+            while chunk and not chunk[-1].strip():
+                chunk.pop()
+            chunks.append("".join(chunk).rstrip("\n"))
+        kept = list(lines)
+        for start, end in reversed(spans):
+            del kept[start - 1 : end]
+        (head / "src" / "store" / "ladybug" / "turn.rs").write_text(
+            "use super::*;\n\n" + "\n\n".join(chunks) + "\n", encoding="utf-8"
         )
-        tail = (
-            "mod caller;\n"
-            "\n"
-            "pub(crate) use caller::{\n"
-            "    StoreCaller, as_current_caller, current_store_caller, in_background, with_store_caller,\n"
-            "};\n"
-        )
+        cut = spans[0][0] - 1
         (head / "src" / "store" / "ladybug.rs").write_text(
-            "".join(lines[: start - 1]) + tail + "".join(lines[start - 1 + len(cut) :]),
+            "".join(kept[:cut])
+            + "mod turn;\n\npub(crate) use turn::*;\n"
+            + "".join(kept[cut:]),
             encoding="utf-8",
         )
+        return head, spans
 
-        base_items = {item["key"]: item for item in items}
+    def test_real_m2a_spans_move_is_conserved(self):
+        head, spans = self.build_head()
+        moved = [
+            item
+            for item in self.items
+            if item["module"] == "store::ladybug"
+            and any(start <= item["line"] <= end for start, end in spans)
+        ]
+        self.assertEqual(len(moved), 43)
+        moved_kinds = {item["key"]: item["kind"] for item in moved}
+        self.assertIn("impl", moved_kinds.values())
+        self.assertIn("macro_call", moved_kinds.values())
+
         head_items, _ = SPLIT._scan_root_with_tokens(str(head))
         head_by_key = {item["key"]: item for item in head_items}
         by_hash = {}
         for key, item in head_by_key.items():
             by_hash.setdefault(item["hash"], []).append(key)
+
+        # A moved item keeps its kind, its tail and its hash; only its module
+        # changes. Macro calls whose sibling left the root take a new
+        # discriminator, so they are matched by hash instead.
         renames = {}
-        for item in group:
-            matches = [
-                key
-                for key in by_hash.get(item["hash"], [])
-                if key != item["key"] and key.startswith(("fn:", "struct:", "impl:", "const:", "macro_call:"))
+        for key, item in self.base_items.items():
+            if key in head_by_key:
+                continue
+            candidates = [
+                other
+                for other in by_hash.get(item["hash"], [])
+                if other not in self.base_items
             ]
             self.assertEqual(
-                len(matches), 1, f"ambiguous move target for {item['key']}: {matches}"
+                len(candidates), 1, f"ambiguous move target for {key}: {candidates}"
             )
-            renames[item["key"]] = matches[0]
-        # The root's other `tokio::task_local!` loses its sibling, so its key
-        # gains no discriminator suffix; the move-map carries that rename and
-        # the gate proves the hash is untouched.
-        sibling = [
-            item
-            for item in base_items.values()
-            if item["kind"] == "macro_call"
-            and item["module"] == "store::ladybug"
-            and item["line"] < start
-        ]
-        self.assertEqual(len(sibling), 1, sibling)
-        matches = [
-            key
-            for key, item in head_by_key.items()
-            if item["module"] == "store::ladybug"
-            and item["kind"] == "macro_call"
-            and item["hash"] == sibling[0]["hash"]
-        ]
-        self.assertEqual(len(matches), 1, matches)
-        renames[sibling[0]["key"]] = matches[0]
+            renames[key] = candidates[0]
+        for item in moved:
+            target = renames.get(item["key"])
+            self.assertIsNotNone(target, item["key"])
+            self.assertEqual(head_by_key[target]["kind"], item["kind"])
 
         additions = [
             {"key": key, "hash": item["hash"]}
             for key, item in sorted(head_by_key.items())
-            if key not in base_items and key not in set(renames.values())
+            if key not in self.base_items and key not in set(renames.values())
         ]
         self.assertEqual(
             sorted(
                 (head_by_key[entry["key"]]["kind"], head_by_key[entry["key"]]["module"])
                 for entry in additions
             ),
-            [("mod", "store::ladybug"), ("use", "store::ladybug"), ("use", "store::ladybug::caller")],
+            [
+                ("mod", "store::ladybug"),
+                ("use", "store::ladybug"),
+                ("use", "store::ladybug::turn"),
+            ],
         )
 
-        manifest = self.tmp / "base-manifest.json"
-        SPLIT.write_manifest(list(base_items.values()), str(manifest))
-        map_path = self.tmp / "move-map.json"
-        map_path.write_text(json.dumps({"renames": renames}), encoding="utf-8")
-        delta_path = self.tmp / "move-delta.json"
-        delta_path.write_text(
-            json.dumps({"additions": additions, "changes": []}), encoding="utf-8"
-        )
-        code, output = run(
-            [
-                "--base",
-                str(manifest),
-                "--root",
-                str(head),
-                "--move-map",
-                str(map_path),
-                "--delta",
-                str(delta_path),
-            ]
+        code, output = self.gate(
+            self.base, head, renames, {"additions": additions, "changes": []}
         )
         self.assertEqual(code, 0, output)
-        self.assertIn("added: mod:store::ladybug::caller", output)
+        self.assertIn("added: mod:store::ladybug::turn", output)
         self.assertIn(f"{len(renames)} moved", output)
 
 
-class CiModeTest(unittest.TestCase):
+class CiModeTest(GateCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="store-move-ci-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        super().setUp()
         self.repo = self.tmp / "repo"
         (self.repo / "src" / "store").mkdir(parents=True)
         (self.repo / "docs" / "superpowers" / "plans").mkdir(parents=True)
@@ -546,7 +760,15 @@ class CiModeTest(unittest.TestCase):
         git(["add", "-A"], self.repo)
         git(["commit", "-m", "base"], self.repo)
 
-    def commit_slice(self, main, children, marker=None, delta=None):
+    def write_tree(self, name, main, children):
+        root = self.tmp / name
+        (root / "src" / "store" / "ladybug").mkdir(parents=True)
+        (root / "src" / "store" / "ladybug.rs").write_text(main, encoding="utf-8")
+        for rel, text in children.items():
+            (root / "src" / "store" / "ladybug" / rel).write_text(text, encoding="utf-8")
+        return root
+
+    def commit_slice(self, main, children, marker=None, delta=None, move_map=None):
         git(["checkout", "-b", "slice"], self.repo)
         (self.repo / "src" / "store" / "ladybug.rs").write_text(main, encoding="utf-8")
         for rel, text in children.items():
@@ -554,14 +776,42 @@ class CiModeTest(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
         if marker is not None:
-            (self.repo / "docs" / "superpowers" / "plans" / marker).write_text(
-                json.dumps({"renames": {}}), encoding="utf-8"
+            plans = self.repo / "docs" / "superpowers" / "plans"
+            (plans / marker).write_text(
+                json.dumps({"renames": move_map if move_map is not None else {}}),
+                encoding="utf-8",
             )
-            (self.repo / "docs" / "superpowers" / "plans" / delta[0]).write_text(
-                json.dumps(delta[1]), encoding="utf-8"
-            )
+            (plans / delta[0]).write_text(json.dumps(delta[1]), encoding="utf-8")
         git(["add", "-A"], self.repo)
         git(["commit", "-m", "slice"], self.repo)
+
+    def stage_move(
+        self,
+        child=CHILD,
+        marker="2026-12-22-ladybug-test-move-map.json",
+        delta_name="2026-12-22-ladybug-test-move-delta.json",
+    ):
+        base = self.write_tree("moved-base", BASE_MAIN, {})
+        head = self.write_tree("moved-head", HEAD_MAIN, {"child.rs": child})
+        base_by_key = {
+            item["key"]: item
+            for item in SPLIT._scan_root_with_tokens(str(base))[0]
+        }
+        additions = [
+            {"key": item["key"], "hash": item["hash"]}
+            for item in sorted(
+                SPLIT._scan_root_with_tokens(str(head))[0],
+                key=lambda item: item["key"],
+            )
+            if item["key"] not in base_by_key and item["key"] != MOVED_TO
+        ]
+        self.commit_slice(
+            HEAD_MAIN,
+            {"child.rs": child},
+            marker=marker,
+            delta=(delta_name, {"additions": additions, "changes": []}),
+            move_map={MOVED: MOVED_TO},
+        )
 
     def gate_ci(self):
         return run(
@@ -575,61 +825,53 @@ class CiModeTest(unittest.TestCase):
         self.assertIn("no store slice in this change", output)
 
     def test_marker_with_correct_move_passes(self):
-        base = self.tmp / "base-root"
-        (base / "src" / "store").mkdir(parents=True)
-        (base / "src" / "store" / "ladybug.rs").write_text(BASE_MAIN, encoding="utf-8")
-        head = self.tmp / "head-root"
-        (head / "src" / "store" / "ladybug").mkdir(parents=True)
-        (head / "src" / "store" / "ladybug.rs").write_text(HEAD_MAIN, encoding="utf-8")
-        (head / "src" / "store" / "ladybug" / "child.rs").write_text(
-            CHILD, encoding="utf-8"
-        )
-        base_items, _ = SPLIT._scan_root_with_tokens(str(base))
-        head_items, _ = SPLIT._scan_root_with_tokens(str(head))
-        base_by_key = {item["key"]: item for item in base_items}
-        additions = [
-            {"key": item["key"], "hash": item["hash"]}
-            for item in sorted(head_items, key=lambda item: item["key"])
-            if item["key"] not in base_by_key and item["key"] != MOVED_TO
-        ]
-        self.commit_slice(
-            HEAD_MAIN,
-            {"child.rs": CHILD},
-            marker="2026-12-22-ladybug-test-move-map.json",
-            delta=(
-                "2026-12-22-ladybug-test-move-delta.json",
-                {"additions": additions, "changes": []},
-            ),
-        )
-        # The marker's map must name the move; `commit_slice` writes an empty
-        # one, so rewrite it from the two inventories and amend.
-        (self.repo / "docs" / "superpowers" / "plans" / "2026-12-22-ladybug-test-move-map.json").write_text(
-            json.dumps({"renames": {MOVED: MOVED_TO}}), encoding="utf-8"
-        )
-        git(["add", "-A"], self.repo)
-        git(["commit", "--amend", "-m", "slice"], self.repo)
+        self.stage_move()
         code, output = self.gate_ci()
         self.assertEqual(code, 0, output)
         self.assertIn("conserved", output)
 
     def test_marker_with_changed_body_fails(self):
-        self.commit_slice(
-            HEAD_MAIN,
-            {"child.rs": CHILD.replace("    1", "    11")},
-            marker="2026-12-22-ladybug-test-move-map.json",
-            delta=(
-                "2026-12-22-ladybug-test-move-delta.json",
-                {"additions": [], "changes": []},
-            ),
-        )
-        (self.repo / "docs" / "superpowers" / "plans" / "2026-12-22-ladybug-test-move-map.json").write_text(
-            json.dumps({"renames": {MOVED: MOVED_TO}}), encoding="utf-8"
-        )
-        git(["add", "-A"], self.repo)
-        git(["commit", "--amend", "-m", "slice"], self.repo)
+        self.stage_move(child=CHILD.replace("    1", "    11"))
         code, output = self.gate_ci()
         self.assertNotEqual(code, 0, output)
         self.assertIn(MOVED_TO, output)
+
+    def test_marker_with_space_and_non_ascii_name_passes(self):
+        self.stage_move(
+            marker="my sl\u00edce-move-map.json",
+            delta_name="my sl\u00edce-move-delta.json",
+        )
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("conserved", output)
+
+    def test_deleted_marker_fails(self):
+        plans = self.repo / "docs" / "superpowers" / "plans"
+        names = (
+            "2026-12-22-ladybug-test-move-map.json",
+            "2026-12-22-ladybug-test-move-delta.json",
+        )
+        for name in names:
+            (plans / name).write_text(
+                json.dumps({"renames": {}, "additions": [], "changes": []}),
+                encoding="utf-8",
+            )
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "marker"], self.repo)
+        self.stage_move(child=CHILD)
+        for name in names:
+            (plans / name).unlink()
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "slice drops its map"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails((code, output), "marker was deleted", names[0])
+
+    def test_dirty_working_tree_is_ignored(self):
+        self.stage_move()
+        (self.repo / "src" / "store" / "ladybug" / "child.rs").unlink()
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("conserved", output)
 
 
 def run(args, cwd=None):

@@ -3,25 +3,36 @@
 
 A green run proves: (1) every base item appears exactly once, at its mapped key,
 with the same token hash, unless a `changes` entry names both hashes; (2) a
-listed change differs only in visibility tokens; (3) the only new items are
-`mod` and `use` items, each listed with its hash; (4) no current item is claimed
-twice; (5) a moved item lands in a module that held no items at base; (6) every
-move-map, addition and change entry is used; (7) every receiving module is
-declared by a `mod` item in its parent; (8) a newly added destination `mod`
-carries no attributes.
+listed change differs only in visibility tokens, at declaration position; (3)
+the only new items are `mod` and `use` items, each listed with its hash; (4) no
+current item is claimed twice; (5) a moved item lands in a module that held no
+items at base; (6) every move-map, addition and change entry is used; (7) every
+receiving module is declared by a `mod` chain from `store::ladybug`, and each
+link is a `mod x;` that loads a file rather than an inline `mod x { }`; (8) a
+newly added destination `mod` carries no attributes; (9) a moved item keeps the
+module gate (`#[cfg(..)]`, `#![cfg(..)]`) it had at base.
+
+`--base` is a source root: the tree the slice starts from. A manifest is not
+accepted, because a manifest generated from any tree proves nothing about the
+real base.
+
+Only `src/store/ladybug.rs` and `src/store/ladybug/**/*.rs` are examined.
+Anything added outside them is invisible to this gate, and is left to the
+reviewer and the compiler.
 
 `verify-store-split.py` parses and hashes the items; this script never
 re-implements that parser. Name, trait-method and macro resolution stay with
 `rustc`, clippy, the tests and two reviewers who read every listed addition.
 
-    verify-store-move.py --base <manifest|root> --root . \\
+    verify-store-move.py --base <root> --root . \
         --move-map <map.json> --delta <delta.json>
     verify-store-move.py ci --base-ref <ref> [--root .]
 
 `ci` is opt-in by marker: a change that adds or modifies
 `docs/superpowers/plans/*-move-map.json` (with its sibling `*-move-delta.json`)
-verifies HEAD against the merge base with that map and delta. Any other change
-prints `no store slice in this change` and exits 0.
+verifies HEAD, read from `git archive HEAD`, against the merge base with that
+map and delta. A change that deletes a marker fails. Any other change prints
+`no store slice in this change` and exits 0.
 """
 import argparse
 import importlib.util
@@ -36,6 +47,7 @@ from pathlib import Path
 MARKER = re.compile(r"^docs/superpowers/plans/[^/]+-move-map\.json$")
 STORE_MODULE = "store::ladybug"
 ADDED_KINDS = ("mod", "use")
+GATE_IDENTS = frozenset({"cfg", "cfg_attr", "path"})
 CHANGE_FIELDS = {"from_key", "to_key", "from_hash", "to_hash", "reason"}
 
 
@@ -111,6 +123,8 @@ def load_delta(path):
             raise MoveError(f"malformed delta addition {index}: expected key and hash")
         if not isinstance(entry["key"], str) or not entry["key"] or not _is_hash(entry["hash"]):
             raise MoveError(f"malformed delta addition {index}: invalid key or hash")
+        if entry["key"] in additions:
+            raise MoveError(f"duplicate delta addition: {entry['key']}")
         additions[entry["key"]] = entry["hash"]
     for index, entry in enumerate(doc["changes"]):
         if not isinstance(entry, dict) or set(entry) != CHANGE_FIELDS:
@@ -119,6 +133,8 @@ def load_delta(path):
             raise MoveError(f"malformed delta change {index}: empty field")
         if not _is_hash(entry["from_hash"]) or not _is_hash(entry["to_hash"]):
             raise MoveError(f"malformed delta change {index}: invalid hash")
+        if entry["from_key"] in changes:
+            raise MoveError(f"duplicate delta change: {entry['from_key']}")
         changes[entry["from_key"]] = entry
     return additions, changes
 
@@ -131,40 +147,125 @@ def _scan(root):
 
 
 def load_base(path):
-    """Return (items, tokens) for a manifest file or a base source root."""
-    if Path(path).is_dir():
-        return _scan(path)
-    raw = _read_json(path, "base manifest")
-    if not isinstance(raw, dict) or not isinstance(raw.get("items"), list) or not raw["items"]:
-        raise MoveError("malformed base manifest: expected a non-empty 'items' list")
-    items, seen = [], set()
-    for index, item in enumerate(raw["items"]):
-        if not isinstance(item, dict) or not {"kind", "key", "hash"} <= set(item):
-            raise MoveError(f"malformed base manifest item {index}: expected kind, key, hash")
-        if item["key"] in seen:
-            raise MoveError(f"duplicate key in base manifest: {item['key']}")
-        seen.add(item["key"])
-        item.setdefault("module", item["key"].split(":", 1)[-1].rsplit("::", 1)[0])
-        items.append(item)
-    return items, None
+    """Return (items, tokens) for the base source root."""
+    if not Path(path).is_dir():
+        raise MoveError(f"--base must be a source root directory, not a file: {path}")
+    return _scan(path)
 
 
 def strip_visibility(tokens):
-    """Token texts with every `pub`/`pub(..)` group removed."""
+    """Token texts with every declaration-position `pub`/`pub(..)` removed.
+
+    A macro invocation or `macro_rules!` body is copied out verbatim: inside it
+    a `pub` token is an argument or a body token, not a visibility modifier, so
+    stripping it there would hide a real change.
+    """
     texts, index = [], 0
     while index < len(tokens):
-        if tokens[index].text == "pub":
+        text = tokens[index].text
+        if text == "!":
+            texts.append(text)
+            index += 1
+            if index < len(tokens) and tokens[index].kind == "ident":
+                texts.append(tokens[index].text)
+                index += 1
+            if index < len(tokens) and tokens[index].text in ("(", "[", "{"):
+                close = SPLIT.match_delim(tokens, index)
+                texts.extend(token.text for token in tokens[index:close])
+                index = close
+            continue
+        if text == "pub":
             index += 1
             if index < len(tokens) and tokens[index].text == "(":
                 index = SPLIT.match_delim(tokens, index)
             continue
-        texts.append(tokens[index].text)
+        texts.append(text)
         index += 1
     return texts
 
 
-def _declaration_failures(dest, current, base_keys, tokens):
-    """Rules 7 and 8: the receiving module is declared, without attributes."""
+def _attribute_tokens(tokens):
+    """The texts of every `#[cfg..]`, `#![cfg..]` and `#[path..]` attribute."""
+    texts, index = [], 0
+    while index < len(tokens):
+        start = None
+        if tokens[index].text == "#":
+            if index + 1 < len(tokens) and tokens[index + 1].text == "[":
+                start = index + 1
+            elif (
+                index + 2 < len(tokens)
+                and tokens[index + 1].text == "!"
+                and tokens[index + 2].text == "["
+            ):
+                start = index + 2
+        if start is None:
+            index += 1
+            continue
+        close = SPLIT.match_delim(tokens, start)
+        attribute = [token.text for token in tokens[index:close]]
+        if any(text in GATE_IDENTS for text in attribute):
+            texts.extend(attribute)
+        index = close
+    return texts
+
+
+def _inner_gate(items, tokens, module):
+    """The `#![cfg..]` attributes at the top of *module*'s own file."""
+    texts = []
+    for key, item in items.items():
+        if item["kind"] == "inner_attr" and item["module"] == module:
+            texts.extend(_attribute_tokens(tokens[key]))
+    return texts
+
+
+def _module_gate(module, items, tokens):
+    """The tokens that gate *module*: every ancestor file plus every `mod` link.
+
+    `None` when the chain is not declared under `store::ladybug`, which the
+    declaration rules report on their own.
+    """
+    chain, node = [], module
+    while node.startswith(STORE_MODULE + "::"):
+        parent = node.rpartition("::")[0]
+        key = f"mod:{parent}::{node[len(parent) + 2:]}"
+        if key not in tokens:
+            return None
+        chain.append((node, key))
+        node = parent
+    if node != STORE_MODULE:
+        return None
+    chain.append((STORE_MODULE, None))
+    gate = []
+    for name, key in reversed(chain):
+        if key is not None:
+            gate.extend(_attribute_tokens(tokens[key]))
+        gate.extend(_inner_gate(items, tokens, name))
+    return tuple(gate)
+
+
+def _inline_mods(root, items):
+    """Keys of `mod` items written `mod x { .. }`, which load no file."""
+    caches, inline = {}, set()
+    for key, item in items.items():
+        if item["kind"] != "mod":
+            continue
+        rel = item["file"]
+        if rel not in caches:
+            caches[rel] = SPLIT.tokenize((Path(root) / rel).read_text(encoding="utf-8"))
+        tokens = caches[rel]
+        leaf = key.rsplit("::", 1)[-1]
+        if any(
+            tokens[index].text == "mod"
+            and tokens[index + 1].text == leaf
+            and tokens[index + 2].text == "{"
+            for index in range(len(tokens) - 2)
+        ):
+            inline.add(key)
+    return inline
+
+
+def _declaration_failures(dest, current, base_keys, tokens, inline):
+    """Rules 7 and 8: the receiving module is declared by `mod x;`, unattributed."""
     failures, chain = [], dest
     while chain != STORE_MODULE and chain.startswith(STORE_MODULE + "::"):
         parent, _, leaf = chain.rpartition("::")
@@ -172,6 +273,12 @@ def _declaration_failures(dest, current, base_keys, tokens):
         item = current.get(key)
         if item is None or item["kind"] != "mod":
             failures.append(f"orphan module: {dest} is not declared by '{key}' in module {parent}")
+            return failures
+        if key in inline:
+            failures.append(
+                f"orphan module: {dest} is declared by '{key}', an inline module that loads "
+                f"no file; a file destination needs 'mod {leaf};'"
+            )
             return failures
         if key not in base_keys and "#" in [token.text for token in tokens[key]]:
             failures.append(
@@ -218,16 +325,13 @@ def verify(base_path, root, renames, additions, changes):
             used.add(("renames", old_key))
         if change is not None:
             if item["hash"] != change["from_hash"]:
-                failures.append(f"change {old_key}: from_hash does not match the base manifest (base has {item['hash']})")
+                failures.append(f"change {old_key}: from_hash does not match the base tree (base has {item['hash']})")
             elif target["hash"] != change["to_hash"]:
                 failures.append(f"change {new_key}: to_hash does not match the current tree (tree has {target['hash']})")
             elif target["hash"] == item["hash"]:
                 failures.append(f"stale change: {new_key} still has its base hash")
-            elif base_tokens is None or not current_tokens.get(new_key):
-                failures.append(
-                    f"change {new_key}: cannot read the base tokens, so the visibility-only "
-                    "rule is unprovable; pass the base source root as --base"
-                )
+            elif not current_tokens.get(new_key):
+                failures.append(f"change {new_key}: cannot read the current tokens")
             elif strip_visibility(base_tokens[old_key]) != strip_visibility(current_tokens[new_key]):
                 failures.append(
                     f"change {new_key}: base and current items differ beyond visibility tokens"
@@ -242,7 +346,15 @@ def verify(base_path, root, renames, additions, changes):
             if target["module"] in base_modules:
                 failures.append(
                     f"populated module: {new_key} moves into {target['module']}, which held "
-                    "items in the base manifest"
+                    "items in the base tree"
+                )
+            source_gate = _module_gate(item["module"], base, base_tokens)
+            dest_gate = _module_gate(target["module"], current, current_tokens)
+            if source_gate is not None and dest_gate is not None and source_gate != dest_gate:
+                failures.append(
+                    f"gated module: {new_key} moves from {item['module']} into "
+                    f"{target['module']}, gated by {' '.join(dest_gate)}, while the source "
+                    f"module is gated by {' '.join(source_gate) or 'nothing'}"
                 )
 
     for item in current_items:
@@ -253,7 +365,7 @@ def verify(base_path, root, renames, additions, changes):
         if digest is None:
             failures.append(
                 f"unlisted item: {key} (kind {item['kind']}) is absent from the base "
-                "manifest and is not a listed addition"
+                "tree and is not a listed addition"
             )
             continue
         used.add(("additions", key))
@@ -271,8 +383,11 @@ def verify(base_path, root, renames, additions, changes):
     for key in sorted(changes):
         if ("changes", key) not in used:
             failures.append(f"unused change: {key} (not a base item)")
+    inline = _inline_mods(root, current)
     for dest in sorted(destinations):
-        failures.extend(_declaration_failures(dest, current, set(base), current_tokens))
+        failures.extend(
+            _declaration_failures(dest, current, set(base), current_tokens, inline)
+        )
 
     if failures:
         for failure in failures:
@@ -295,36 +410,63 @@ def _git(root, *args):
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True)
 
 
+def _name_status(root, merge_base):
+    """(status, path) for every path that differs, unrenamed and unquoted."""
+    raw = _git(
+        root, "diff", "--name-status", "-z", "--no-renames", merge_base, "HEAD"
+    ).stdout
+    fields = raw.split("\0")
+    return [
+        (fields[index], fields[index + 1])
+        for index in range(0, len(fields) - 1, 2)
+        if fields[index]
+    ]
+
+
+def _archive(root, revision, dest):
+    """Extract *revision* from the object database, never from the working tree."""
+    archive = dest.with_suffix(".tar")
+    _git(root, "archive", "--format=tar", f"--output={archive}", revision)
+    dest.mkdir()
+    with tarfile.open(archive) as tar:
+        tar.extractall(dest, filter="data")
+    return dest
+
+
 def run_ci(base_ref, root):
     root = Path(root).resolve()
     merge_base = _git(root, "merge-base", base_ref, "HEAD").stdout.strip()
     if not merge_base:
         raise MoveError(f"no merge base between {base_ref} and HEAD")
-    changed = _git(root, "diff", "--name-only", merge_base, "HEAD").stdout.split()
-    markers = sorted(path for path in changed if MARKER.match(path) and (root / path).is_file())
+    markers = {
+        path: status
+        for status, path in _name_status(root, merge_base)
+        if MARKER.match(path)
+    }
+    deleted = sorted(path for path, status in markers.items() if status == "D")
+    if deleted:
+        raise MoveError(f"move-map marker was deleted: {deleted[0]}")
     if not markers:
         print("no store slice in this change")
         return 0
     if len(markers) > 1:
-        raise MoveError(f"more than one move-map marker in this change: {markers}")
-    marker = markers[0]
+        raise MoveError(f"more than one move-map marker in this change: {sorted(markers)}")
+    marker = sorted(markers)[0]
     delta_rel = marker[: -len("-move-map.json")] + "-move-delta.json"
-    if not (root / delta_rel).is_file():
-        raise MoveError(f"move-map marker {marker} has no sibling {delta_rel}")
-    with tempfile.TemporaryDirectory(prefix="store-move-base-") as tmp:
-        archive = Path(tmp) / "base.tar"
-        _git(root, "archive", "--format=tar", f"--output={archive}", merge_base)
-        base_dir = Path(tmp) / "base"
-        base_dir.mkdir()
-        with tarfile.open(archive) as tar:
-            tar.extractall(base_dir, filter="data")
-        return verify(base_dir, root, load_move_map(root / marker), *load_delta(root / delta_rel))
+    with tempfile.TemporaryDirectory(prefix="store-move-ci-") as tmp:
+        base_dir = _archive(root, merge_base, Path(tmp) / "base")
+        head_dir = _archive(root, "HEAD", Path(tmp) / "head")
+        if not (head_dir / delta_rel).is_file():
+            raise MoveError(f"move-map marker {marker} has no sibling {delta_rel}")
+        return verify(
+            base_dir, head_dir, load_move_map(head_dir / marker), *load_delta(head_dir / delta_rel)
+        )
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="verify-store-move.py", description=__doc__.splitlines()[0])
     parser.add_argument("mode", nargs="?", choices=["verify", "ci"], default="verify")
-    parser.add_argument("--base", help="base manifest JSON or base source root")
+    parser.add_argument("--base", help="base source root")
     parser.add_argument("--root", default=".", help="tree to verify (default: .)")
     parser.add_argument("--move-map", dest="move_map", help="move-map JSON")
     parser.add_argument("--delta", help="delta JSON")
