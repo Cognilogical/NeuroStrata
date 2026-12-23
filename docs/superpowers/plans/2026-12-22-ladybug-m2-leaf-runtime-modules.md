@@ -39,9 +39,10 @@ from `6abfec6c`; refresh them in Task 0.
   field; they are listed in the visibility table and diffed by S7. `#[cfg(test)]`
   constructors are rejected: a constructor is a code change, not a move.
 - **D4 PR shape:** one PR per slice, M2-V first.
-- **D5 the verifier is extended, not relaxed.** Its contract (below) is narrower than
-  "proves the move is semantically a no-op". Name-resolution failures are left to rustc and
-  the tests.
+- **D5 production moves are proven by a small conservation gate** (owner decision,
+  2026-12-23). The `verify-store-split.py` rework is dropped: after three rounds it still
+  rejected a correct move of the real `StoreCaller` group on scope heuristics, with every
+  item hash conserved. M0 and M1 gates stay as they are.
 - **D6 M2 means all three slices** (#877, #878, #879).
 - **D7 break the limits/WAL cycle with a shared leaf.** `limits.rs` calls
   `try_wal_pair_sizes` (about line 4437) while `wal_recovery.rs` calls `with_store_limits_at`,
@@ -54,50 +55,26 @@ from `6abfec6c`; refresh them in Task 0.
   `turn -> limits` edge (`StoreBusy::for_tests`) and makes `turn.rs` a true leaf. M2b then
   imports it from `turn.rs`, not the reverse.
 
-## M2-V: verifier support for root-to-child production extraction (prerequisite)
+## M2-V: conservation gate for production moves (prerequisite)
 
-`scripts/verify-store-split.py` could not pass a root-to-child production move. A read-only
-spike reproduced it on a scratch copy at `6abfec6c`: a pure move of two constants, with the
-new `mod`, re-export and `use` approved as additions, exited 1 with inherited-macro-scope
-errors; moving a `#[derive]` struct produced 1,250 such errors and a `tokio::task_local!`
-block 1,859. Causes: use bindings compared by depth; a plain `mod child;` counted as a
-macro boundary because its child contains macro producers; `changes` need the same key on
-both sides; one `task_local!` leaving a group renames its sibling's key.
+`scripts/verify-store-move.py`, a small script beside the M0/M1 verifier, which it reuses
+only to parse and hash items. `verify-store-split.py` is not changed.
 
-**State.** The verifier work is on branch `t3/verify-store-split-child-move` (commits
-`622fdbf6`, `4ccb48c6`, and a bounded round 2). It adds flat, move-mapped use comparison,
-mapped-scope macro comparison, a `moved_changes` section, an added-import shadow check,
-`glob_additions`, and a live CI gate. Two panel reviews reported false passes (27
-reproduced fixtures), so round 2 is bounded by the contract below.
+**A green run proves:**
 
-**Verifier contract (what a green run proves).**
+1. Every base item appears exactly once, at its mapped key, with the same token hash.
+2. A changed item is listed with both hashes and differs only in visibility.
+3. The only new items are `mod` and `use` items, each listed with its hash.
+4. Items move only into modules that held no items at base.
+5. Every map and delta entry is used.
 
-1. Every item's token hash is conserved, or its change is an explicit, hash-pinned approved
-   change. No item is dropped, duplicated, or silently renamed.
-2. Macro and textual scope seen by every item is unchanged, compared against the mapped
-   base.
-3. Destination modules are new files. A move into a file that existed at base is rejected.
-4. Every item and `use` added to a child is an explicit, hash-pinned addition a human
-   reviews. Added globs, trait imports and `super::`/`self::` rebinds need a named
-   allowance.
-5. A bounded set of silent-rebinding classes is rejected (child item shadowing a name a moved
-   body uses, `pub(super)` visibility moving with the item, move-map self references).
+**It does not prove** name, trait-method or macro resolution. Those are carried by `rustc`,
+clippy, the tests (S9), the visibility diff (S7) and the review of the listed additions.
+Two reviewers read every added `use` and every listed change.
 
-It does **not** prove name resolution or trait-method resolution is unchanged. Those are
-carried by `rustc`, the test suites (S9), the visibility diff (S7) and the reviewed
-additions list. Known uncovered classes are listed in the verifier docs after round 2.
-
-**M2-V exit criteria.** All verifier suites green; the historical M0 to M1 verify test
-against `6abfec6c` still passes; a live `6abfec6c`-to-`.` gate in CI exercises the approved
-delta path with an empty move map and an empty delta; its retarget rule per slice is
-documented where the next author looks; round-2 scratch cases re-run with each residual
-false pass named and justified; issue #923 is closed by the shadow and path rules.
-
-**Open question (cheap experiment, time-boxed).** One panel seat argued a hash-bijection
-check plus the compiler would be enough and M2-V is over-built. Test it: do the M2a move on a
-scratch copy, record which of the Task 1 mutants rustc, the tests, and a plain bijection each
-catch. If the bijection plus compiler catch every mutant that M2-V's extra checks catch, say
-so and stop growing the verifier. Not a blocker for M2-V round 2.
+**Exit criteria:** its tests pass, including a move of the real `StoreCaller` group and one
+failing mutant per rule; a live `6abfec6c`-to-`.` CI gate runs with an empty map and delta
+and is retargeted by each slice.
 
 ## Slice scope
 
@@ -189,7 +166,7 @@ did anything.
 | ID  | Spec                                                                                                                                                                                                              | Command                                                                                                                                                                                                                                                                                                                                                                                                    | RED on base                                                                                                                                                                  |
 | --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | S1  | Test names and ignored state identical to base                                                                                                                                                                    | `cargo test --locked --bin neurostrata-mcp -- --list` and `-- --list --ignored`, both revisions, through the M1 S1 check                                                                                                                                                                                                                                                                                   | no red state (regression guard)                                                                                                                                              |
-| S2  | Verifier passes with the slice's move map and approved delta; zero dropped or unexpected items                                                                                                                    | `verify-store-split.py verify --base <manifest> --move-map <map> --approved-delta <delta> --root .`                                                                                                                                                                                                                                                                                                        | run the **target** map and delta against the **unmoved** base: it must fail with missing and unexpected items (an empty map exits 0 on the base, so it is not the red state) |
+| S2  | Verifier passes with the slice's move map and approved delta; zero dropped or unexpected items                                                                                                                    | `verify-store-move.py --base <manifest> --move-map <map> --delta <delta> --root .`                                                                                                                                                                                                                                                                                                                         | run the **target** map and delta against the **unmoved** base: it must fail with missing and unexpected items (an empty map exits 0 on the base, so it is not the red state) |
 | S3  | Exactly the slice's `mod x;` lines, each a direct child file; no `mod.rs`, no `include!`                                                                                                                          | slice layout check (new; M1's `check_s3` requires `#[cfg(test)]`)                                                                                                                                                                                                                                                                                                                                          | fails: the file is absent                                                                                                                                                    |
 | S4  | Root shrinks by the moved lines within a stated tolerance, with an upper bound as well as a lower one                                                                                                             | layout report, numbers recorded in Task 0                                                                                                                                                                                                                                                                                                                                                                  | fails: no shrink                                                                                                                                                             |
 | S5  | Builds, format, lint                                                                                                                                                                                              | `cargo build --locked --bin neurostrata-mcp`, the same with `--tests`, `clippy` with a base-versus-head warning-diff script (to be written; name recorded here), `cargo fmt --all` twice then `git diff --exit-code`, `scripts/check-staged-quality.sh --production-only` (the `staged-production` job: `unused_imports` fails on a test-only import), prettier and shellcheck on changed docs and scripts | no red state                                                                                                                                                                 |
@@ -220,10 +197,8 @@ move), the compile and test results, and the reviewed additions list.
    `guard/semantic.rs:9,342,765,834,934`, `server.rs:16038,16049,17737`,
    `guard/validator.rs:139,152`, `guard/testkit.rs:572`).
 4. Record the root line count and the expected shrink so S4 has both bounds.
-5. Re-run the macro-scope numbers the verifier needs: producers removed from root scope
-   (about 1,863 downstream items **(re-measure)**), the macro producers between the two spans
-   (about 49), and where `mod turn;` can sit so that textual `macro_rules!` order (notably
-   `fault_injected!`) is unchanged.
+5. Confirm where each `mod turn;` can sit so that textual `macro_rules!` order (notably
+   `fault_injected!`) is unchanged; rustc enforces it.
 
 ## Task 1: red evals first
 
@@ -247,7 +222,7 @@ person who writes the checks; the check writer does not see it until the checks 
 
 ## Risks
 
-1. **Verifier coverage.** It narrows the risk, it does not remove it (contract above).
+1. **Gate coverage.** The gate proves conservation only; see what it does not prove above.
 2. **Visibility drift.** Every widening is a named row; S7 diffs the exact value.
 3. **Drop and wait order.** `StoreTurn` and `HolderMark` `Drop` and `wait_for_turn` ordering
    are behaviour. Token-hash equality is the proof; `release()` zeroes the token so there is
@@ -256,16 +231,18 @@ person who writes the checks; the check writer does not see it until the checks 
    keep exactly one definition.
 5. **CI.** Required checks on `main`: `build (ubuntu-latest)`, `test (ubuntu)`, `gate-receipt`.
    Also run by the PR: `staged-production`, `staged-quality`, `staged-quality-bash32`, `fmt`,
-   the scripts job and the live verifier gate. The live gate is retargeted per slice, in the
+   the scripts job and the live move gate. The live gate is retargeted per slice, in the
    same PR that moves items.
 6. **Review size.** M2a moves a few hundred lines; M2b and M2c are larger. Split a slice if
    its diff is not reviewable.
 7. **Flake.** `test (ubuntu, shard 2)` AC5 latency flaked once on `main`; do not attribute it
    to M2.
 8. **Process cost.** This plan has grown through four review rounds. If M2a's actual move
-   needs less than the verifier provides, stop building verifier features.
+   needs less than the gate provides, stop building gate features.
 
 ## Disposition of review findings
+
+Rows that mention verifier rounds are superseded by D5 (2026-12-23).
 
 | Source                | Finding                                                                                                                                                                                    | Disposition                                                             |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
@@ -281,6 +258,6 @@ person who writes the checks; the check writer does not see it until the checks 
 
 ## Sequencing after M2-V
 
-M2-V round 2 (running) and its re-review. Then Task 0 for M2a with the visibility table
+The M2-V gate and its review. Then Task 0 for M2a with the visibility table
 confirmed, the red evals, the extraction tool, and the M2a move. M2b and M2c are re-planned
 after M2a lands.
