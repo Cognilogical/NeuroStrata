@@ -201,6 +201,13 @@
       "from_hash": "7cd238e4f94da887d4ee48d79c642d45de30280c0e5a74ebef27076826f583b3",
       "to_hash": "82f6dcae0e001da28c4ff469f5fd95c62e5872f7efaad7f5726b0f83f604ea47",
       "reason": "visibility only: pub(super) struct and pub(super) `artifact`/`message` fields so src/store/ladybug/wal_preservation.rs:173-196 reads the quarantine result"
+    },
+    {
+      "from_key": "impl:store::ladybug::PreservedPair::get",
+      "to_key": "impl:store::ladybug::wal_recovery::PreservedPair::get",
+      "from_hash": "8c044d89df3483e2b65556a29816af7b9663defa59f7ac08ed5831486e24460f",
+      "to_hash": "b23ae9c74316890b0f1d56e4928ce1ad38f0dd97d15c29d762fb5f5f2af26cb1",
+      "reason": "visibility only: pub(super) so the sibling wal_preservation tests still read a preserved copy by side"
     }
   ]
 }
