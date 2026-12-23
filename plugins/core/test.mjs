@@ -2818,7 +2818,7 @@ describe('file touch through context_plan', () => {
         new URL('../../src/task/harness_plugins.rs', import.meta.url)
       ),
       'utf8'
-    )
+    ).replace(/\r\n/g, '\n') // a Windows checkout has CRLF line ends
     const runner = source.slice(
       source.indexOf('const CLI_HOOK_RUNNER_MJS'),
       source.indexOf('"#;', source.indexOf('const CLI_HOOK_RUNNER_MJS'))
