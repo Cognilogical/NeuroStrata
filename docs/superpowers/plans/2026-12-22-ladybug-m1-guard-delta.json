@@ -3,7 +3,7 @@
   "issue": 876,
   "milestone": "M1",
   "base_commit": "5922473425f300f459eb86adda3898b9f5a525c9",
-  "description": "M1 exact-hash approved changes: items whose token hash changed only because rustfmt reflowed them (trailing commas, redundant closure braces) after the move to a child file removed one indent level. One change is deliberate, not a reflow: turn_holder_tests::every_spawned_task_names_its_store_caller now skips files declared `#[cfg(test)] mod name;`, because those files are test code as a whole. The only additions are that guard's helper and its test. Nothing is dropped; the base is the merged M0 head.",
+  "description": "M1 exact-hash approved changes: items whose token hash changed only because rustfmt reflowed them (trailing commas, redundant closure braces) after the move to a child file removed one indent level. One change is deliberate, not a reflow: turn_holder_tests::every_spawned_task_names_its_store_caller now skips files declared `#[cfg(test)] mod name;`, because those files are test code as a whole. The additions are that guard's helper and its test, plus the strict torn-commit WAL test `torn_commit_checksum_tail_is_refused_under_the_strict_default`. Nothing is dropped; the base is the merged M0 head. Beyond the M1 reflow and guard entries, the remaining entries are the Windows test fixes: `configured_store_limits` loads the config path it checked and refuses one it cannot check, `is_lock_contention` delegates to `util::is_lock_contention`, `torn_tail_side` matches WAL paths with either separator, `check_module_path_components` skips a Windows drive prefix, `a_failed_size_measurement_is_an_error_not_zero` no longer depends on a Linux-only error, and store tests that clear NEUROSTRATA_MODEL hold the model setting lock.",
   "additions": [
     {
       "key": "fn:store::ladybug::turn_holder_tests::cfg_test_child_modules",
@@ -12,6 +12,10 @@
     {
       "key": "fn:store::ladybug::turn_holder_tests::cfg_test_child_modules_are_found_and_production_ones_are_not",
       "hash": "19d3af6733a3748d3be5f953c41962061d9e9fff38a1e72fc9eb6241b5ab5720"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::torn_commit_checksum_tail_is_refused_under_the_strict_default",
+      "hash": "5971fca38c28ddba0a82c4d3c8fa0802655e55ba56bdaa280949fea3fd427ff0"
     }
   ],
   "changes": [
@@ -19,6 +23,16 @@
       "key": "fn:store::ladybug::checkpoint_latch_tests::a_clean_close_after_the_re_enable_leaves_no_write_ahead_log",
       "base_hash": "e39e80ece701cb9e36043436161760345350b98c20f1793fa90640ebedff76d1",
       "head_hash": "d59ca92546e72bee6f9bca52ad6d7b1fa4046c349d914dc5ad6f96322200191f"
+    },
+    {
+      "key": "fn:store::ladybug::configured_store_limits",
+      "base_hash": "c3e8f327e48181fdbb88372e767dbd06609cd511dd648e72539bbf69ff147a70",
+      "head_hash": "7abf9529cc712dfb737b525f6e394e8036aee4900bf70b499849d15f8b4ecf7c"
+    },
+    {
+      "key": "fn:store::ladybug::is_lock_contention",
+      "base_hash": "69be2b856a44a8583e5e0b0616bd3063438d28c58558989039cd428968b313a2",
+      "head_hash": "1213130e1e00c77d8a6a17f235f0a36068b9b91a85b7378323a2e23b764380ac"
     },
     {
       "key": "fn:store::ladybug::ontology_projection_tx_tests::drop_projection",
@@ -44,6 +58,11 @@
       "key": "fn:store::ladybug::store_migration::rel_endpoints",
       "base_hash": "f1435b3f863aae8dc3997a7a204b769186f65bd92215b34eb7940a775a84c426",
       "head_hash": "338ac939c345da24c3ff90da130a972c67251c3ca6ebf3db4e6e3a7bad85ba0d"
+    },
+    {
+      "key": "fn:store::ladybug::tests::a_failed_size_measurement_is_an_error_not_zero",
+      "base_hash": "418bf76fbdb5a119c78b94329f7ba13e7e8c62fed9f04ae52f379fc845dc6808",
+      "head_hash": "cb21fd70e0475d89897e00c34e73e3451d00159cba78b91ae17cd6651e456f0c"
     },
     {
       "key": "fn:store::ladybug::tests::a_stale_rollback_cannot_win_after_a_generation_aba",
@@ -113,7 +132,7 @@
     {
       "key": "fn:store::ladybug::tests::check_module_path_components",
       "base_hash": "e1827224629e598dca119e8c40af89f7c07f06018100e8c7dd362621e2e425ed",
-      "head_hash": "4d86b7eca571ff329314336e633e40ae808085534db269b5d23a8474b9bc2c42"
+      "head_hash": "fb8b8f565c52da524b00bc885fb8e6a3688d66de2af2190146d6d792220a0834"
     },
     {
       "key": "fn:store::ladybug::tests::check_wal_recovery_source_contract_with_negative",
@@ -221,6 +240,11 @@
       "head_hash": "f1f218d077d59877922508a40e3a94153cd1201a0b819dd5e47510d7081b7206"
     },
     {
+      "key": "fn:store::ladybug::tests::recovery_provenance_is_persisted_for_a_fresh_path_only_status",
+      "base_hash": "0374b449870bd6db4f07fae58c902f08d0f6a9ba5ead8a7d55f7dffcf04a82b9",
+      "head_hash": "a4e849104525ce9bb7b375757549ad1b28f8c2562512dfc3ac3a493d4041d207"
+    },
+    {
       "key": "fn:store::ladybug::tests::registry_records_serving_descriptor_when_bound",
       "base_hash": "0e169ff7fc3a35e8d50e2d02798e4319ef2f0a8f062516d9bbb8fc5a4a046688",
       "head_hash": "cab7788e7ab8faba8d63a88bc4e6cd680b71e484c1f19239a3ebb98d2fe24b33"
@@ -268,7 +292,12 @@
     {
       "key": "fn:store::ladybug::tests::unverified_wal_recovery_reopens_with_verifying_config_after_checkpoint",
       "base_hash": "7ae00fdcc0b4659a7e8c6f6f0da162dc969fd75bb76fc41da7b6aa2365489913",
-      "head_hash": "38dcc17762ef9d8c380426aa3a05e9411dedd0a4c5c3d52e7a65eb44801282c6"
+      "head_hash": "f53188f7bbdc3d52e4a4c34625c6084e7d9eaeafbde89d82488c0e819c025e85"
+    },
+    {
+      "key": "fn:store::ladybug::tests::verified_reopen_reports_live_state_while_path_only_status_keeps_history",
+      "base_hash": "441e614baa2e6343af09b9fbb8406ef87bd0bdb194f130266690496a0140d615",
+      "head_hash": "98e881bde94ae7a135be79a0e96ec48919c828712cfaf2d184155f7c716a4c3f"
     },
     {
       "key": "fn:store::ladybug::tests::wal_recovery_negative_census_preserves_opaque_macro_tokens",
@@ -284,6 +313,16 @@
       "key": "fn:store::ladybug::tests::walk_ladybug_module_dir",
       "base_hash": "8ae58bce59fca90477d2848e442cab4a53b0ee5c2956e10aaa9d4727437b1817",
       "head_hash": "e0b41f8f5a53a29b509de5573700bd6616d5851661a944efa49eee5774f731b7"
+    },
+    {
+      "key": "fn:store::ladybug::tests::zero_record_wal_replay_on_preexisting_store_refuses_and_preserves_wal",
+      "base_hash": "56491ebd9dd391efc1beb2de8b785b16c485ec65f89ce0e52bd3aa6dada51a39",
+      "head_hash": "0184ef2901d70fb9e266e3b51ea02b094a18ca6a6682eaceb00fa1464d24b555"
+    },
+    {
+      "key": "fn:store::ladybug::torn_tail_side",
+      "base_hash": "2be5571f1697ae47e66ba4b0e9e60708d9d805c8078bd64fb7296fdc0bca40f4",
+      "head_hash": "2c49600da5463f4258f5cf984113079ec06f8c6b5f622db993c910a5f6543cbf"
     },
     {
       "key": "fn:store::ladybug::turn_holder_tests::a_reader_behind_a_held_turn_hears_who_holds_it",
@@ -304,6 +343,101 @@
       "key": "fn:store::ladybug::turn_holder_tests::unlisted_spawns",
       "base_hash": "39cf3bfae4d514f89847b427338be98b783c022fafc50059307c30cd94965a21",
       "head_hash": "92316cc1b03346ca60a5b384f4f6f476d2ab383c8d4520941ab2f0298ac6a5ac"
+    },
+    {
+      "key": "fn:store::ladybug::wal_semantic_loss::a_checksum_mismatch_does_not_mask_a_semantic_early_failure_on_frozen_wal",
+      "base_hash": "44fc9fd0156698804aadd9e584a42859bfb462fc781fcc93eb9a07badda5aa8f",
+      "head_hash": "8ab89d36ca07906f3b1b3da7638b0c16ca07c54863e5d14ed7338f453ca33ab8"
+    },
+    {
+      "key": "fn:store::ladybug::wal_semantic_loss::a_semantic_early_failure_is_a_committed_loss_and_never_a_replay",
+      "base_hash": "e4d20bf16812935bed8f8ef512ac9e57a9c633415c01e6e9776d1c5015ed8b3f",
+      "head_hash": "c96c0be49382ca503bad1a978ef708be04c9d1d67ae0d61e27402f6fcab16b10"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::a_checksummed_flipped_database_id_is_refused_not_quarantined",
+      "base_hash": "22b7432499fd675f8bf9c7851abd3d771111c37581416b651a43cc739ee8ecb6",
+      "head_hash": "cf10a0331fe9641ec2093224fad97c1c19c9542d6f7a93d654ffdeea7a95b0ce"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::a_flipped_database_id_is_quarantined_with_the_bytes_kept",
+      "base_hash": "81be33115da2e054f83b9669ce1aee98717d3f736146bcb84b7c2513fb6def53",
+      "head_hash": "389adabf0e5f422f6ded451aa73ec862fcbdcbb50f86e225737cabcd77e83476"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::a_foreign_frozen_wal_with_an_unknown_active_peer_is_refused_not_quarantined",
+      "base_hash": "cebbf639450dfbbb51341b33ed3c203b1f06a7020f4a854a1635bf935a1d5907",
+      "head_hash": "0715ec9cde6c264032fe0b0edd235581a8ee48f7093999d3a730942e6595fe21"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::checksum_mismatch_arm_refuses_unreadable_records_before_checkpointing",
+      "base_hash": "9bafd66e6fbc0b799e37fa5a8a53511eeffcba4bcaebdbbe39f52573d3aa1957",
+      "head_hash": "6e6ebde760180dde51428ad480ce0af5018ec2ea524c65d633cf0593bec3ca83"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::clean_foreign_wal_is_quarantined_and_the_store_opens",
+      "base_hash": "7007ae9fcfd793f4f7672453c3922cac0647c8636e11ca0362e83313e25c0004",
+      "head_hash": "971a16252b8f6805cd8f821902cebef11c7ad85f66e154da20fc7a944987d5bb"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::delete_only_wal_still_opens",
+      "base_hash": "28a1343ef133850a1772c02e714c8bca2335569d47e79abeefb806c9aaf17130",
+      "head_hash": "561df11e1ab22d403013a4f95567f5b3d18f3e48189fe92985c6b16b3057641d"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::foreign_active_and_frozen_are_both_quarantined",
+      "base_hash": "97ed665765a06870e9d872199f3b7fdda3faa292325034db6f200851de4556fd",
+      "head_hash": "5f2b5d98b03e5f1f4baf86c4a2275936ae37160d521394b96a671198bcdbbeb8"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::frozen_only_zero_record_replay_refuses_and_preserves_the_frozen_wal",
+      "base_hash": "339d73143e8aad394625d62c981343a2916dad2b7d671b84c75040380c16d95f",
+      "head_hash": "9d509bd023c75f2734eb6e79f02d6b39a76499db6b3f712d40a1747cce0cbf37"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::mixed_header_pair_is_refused_and_both_wals_survive",
+      "base_hash": "b8dda99d13c7c4457d8262c1af1ef1293a80531c51670502f4ba118469162412",
+      "head_hash": "066b20a7027dd7cfeecc6cd20fff16efbc02eb01707d093d0e7e642e1a261382"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::no_wal_store_still_opens_verified",
+      "base_hash": "f26cad587babcf97bf8f09ef5d758d1f8171c95ffb73db0aa4437ad1eb30615c",
+      "head_hash": "8a582226df7374fcb3474579f080a29d35ecb1dc58893e4e8b7bd5dccc0f2eab"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::oversized_wal_refuses_after_a_failed_verified_open",
+      "base_hash": "62ea2366899ae59a421da1710371f11a349f932083246935b4e949872220692c",
+      "head_hash": "bfa913484f61ff1b7dfa16284a8f3cb2bd4fb2c9a6e1566abb399f783a675dcf"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::refusal_keeps_the_active_wal_when_it_still_has_bytes",
+      "base_hash": "ac39027f90186f5792d80ea867396b19a1adfb9b8d22a589a14e5de22b63a4a9",
+      "head_hash": "67569a6a906a74cf1a48418b8974d3af83aa35ee6b4cd32e723700fec1cf86dc"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::scanner_reads_a_real_wal_written_by_the_pinned_engine",
+      "base_hash": "8a4fa8f69f3d0dd583049e6448d43d63b5528638804d70364bb3c74da9eb4a16",
+      "head_hash": "62ebe24aa92e15d0366de0fe057465e0f808a3cb9cc47e62865be2c3bcacde2e"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::strict_clean_foreign_wal_is_still_refused",
+      "base_hash": "7453aa9e8d982e3873ef8ad95c80665286f3a23fba738a6d8a629ce51526de48",
+      "head_hash": "f15510e4e99d1fbdfece7402f026c239bd297248baffb35563b15966ba1ba694"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::torn_commit_checksum_tail_opens_instead_of_an_unclassified_error",
+      "base_hash": "8bb40e26a611ce74f803d9fe42dc413eeb91a8cb792d7b04c93a535b26612a81",
+      "head_hash": "a208bb2ecf7832d465eda431b379aed32b7df8cf43f49fba43982d99ee8f10b1"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::torn_only_commit_wal_opens_without_a_data_loss_refusal",
+      "base_hash": "eebd9276b66445655b82ed792877e9a7e828ede416d36833265ab002acc8db5e",
+      "head_hash": "5cc7fd390cce91906b09a7628b2e75c8b6fffd345a6a46682c63b28c9195dfea"
+    },
+    {
+      "key": "fn:store::ladybug::wal_zero_record::valid_wal_opens_verified_with_its_committed_row",
+      "base_hash": "2cd9310695171064780d0bb5803f24b2183373eaff673847823816ee43e2f915",
+      "head_hash": "8fd3bffe76c0ca181bde23689d731518a6fe309a9b1552f951b9c2c220dbe88c"
     }
   ]
 }
