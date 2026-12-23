@@ -959,9 +959,9 @@ tokio::task_local! {
             "use:store::ladybug::import#1",
             "trait:store::ladybug::RowResult",
             "trait:store::ladybug::HygieneView",
-            "type:store::ladybug::HolderSlot",
-            "macro_call:store::ladybug::tokio::task_local!::SEARCH_PAUSE,TURN_WAIT",
-            "macro_call:store::ladybug::tokio::task_local!::STORE_CALLER",
+            "type:store::ladybug::turn::HolderSlot",
+            "macro_call:store::ladybug::tokio::task_local!",
+            "macro_call:store::ladybug::turn::tokio::task_local!",
             "macro_call:store::ladybug::thread_local!::LAST_RECOVERY_ARM",
             "macro_call:store::ladybug::thread_local!::LEXICAL_PUBLISH_AFTER_HYDRATION",
         ):
@@ -8568,7 +8568,7 @@ class BaselineArtifactTests(unittest.TestCase):
             self.assertNotIn(str(REPO_ROOT), command)
             self.assertFalse(command.startswith("/"))
 
-    def test_ci_workflow_runs_store_split_verifier_and_m1_gate(self) -> None:
+    def test_ci_workflow_runs_store_split_verifier_and_move_gate(self) -> None:
         workflow = (
             REPO_ROOT / ".github/workflows/ci.yml"
         ).read_text(encoding="utf-8")
@@ -8580,17 +8580,11 @@ class BaselineArtifactTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", scripts_job)
         self.assertIn("bash scripts/test-verify-store-split.sh", scripts_job)
         self.assertIn(
-            "python3 scripts/verify-store-split.py inventory", scripts_job
-        )
-        self.assertIn("python3 scripts/verify-store-split.py verify", scripts_job)
-        self.assertIn(
             "python3 scripts/verify-store-split.py layout --root .", scripts_job
         )
-        self.assertIn(
-            "docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json",
-            scripts_job,
-        )
-        self.assertIn("5922473425f300f459eb86adda3898b9f5a525c9", scripts_job)
+        # Production moves are proven by the conservation gate. The pinned M1
+        # approved-delta step was retired in M2a: any production move failed it.
+        self.assertIn("python3 -I scripts/verify-store-move.py ci", scripts_job)
 
     def test_source_guard_validation_rejects_comment_only_reference(self) -> None:
         comment_only = (
