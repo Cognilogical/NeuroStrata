@@ -685,8 +685,9 @@ fn ruling_nudge(task_id: &str, note: Option<&str>, related: Option<&[RulingRelat
 
 /// The `waiting_memories` reply field of `task_complete`: live rule and fact
 /// rows whose `metadata.waits_on` names the completed task (one id or a
-/// list), each as `{id, first_sentence}`. Filters the namespace listing the
-/// completion already holds; reads nothing more.
+/// list), each as `{id, content}` with its whole text: a rule is never cut
+/// (rule daae1465). Filters the namespace listing the completion already
+/// holds; reads nothing more.
 fn waiting_memories(memories: &[SearchResult], task_id: &str, now: i64) -> Vec<Value> {
     memories
         .iter()
@@ -706,26 +707,8 @@ fn waiting_memories(memories: &[SearchResult], task_id: &str, now: i64) -> Vec<V
                 // An unresolved mesh variant is disputed, not a decision.
                 && !crate::synaptic_mesh::conflict::is_conflicting(&m.payload)
         })
-        .map(|m| json!({ "id": m.id, "first_sentence": first_sentence(&m.payload.content) }))
+        .map(|m| json!({ "id": m.id, "content": m.payload.content }))
         .collect()
-}
-
-/// The first sentence of a memory: its first line, cut after the first
-/// `.`, `?` or `!` that a space follows, at most 200 characters ("..." marks
-/// a cut).
-fn first_sentence(content: &str) -> String {
-    let line = content.trim().lines().next().unwrap_or("").trim_end();
-    let end = [". ", "? ", "! "]
-        .iter()
-        .filter_map(|sep| line.find(sep).map(|i| i + 1))
-        .min()
-        .unwrap_or(line.len());
-    let sentence = &line[..end];
-    if sentence.chars().count() > 200 {
-        format!("{}...", sentence.chars().take(200).collect::<String>())
-    } else {
-        sentence.to_string()
-    }
 }
 
 /// Byte budget for the session-start memory sections: the handoff note and
@@ -826,6 +809,19 @@ pub fn pack_golden_rules(
     max_bytes: usize,
     render: impl Fn(&SearchResult, &str) -> String,
 ) -> (Vec<String>, Vec<String>) {
+    pack_golden_rules_within(golden_rules, max_bytes, max_bytes, render)
+}
+
+/// [`pack_golden_rules`] into `max_bytes` of room, where "too big to ever
+/// fit" is judged against `alone_bytes`: the whole budget when the room is
+/// what is left beside a notice. A rule that fits the budget alone but not the
+/// room beside the notice stops the walk; it is not skipped (rule 9028ffc9).
+fn pack_golden_rules_within(
+    golden_rules: &[SearchResult],
+    max_bytes: usize,
+    alone_bytes: usize,
+    render: impl Fn(&SearchResult, &str) -> String,
+) -> (Vec<String>, Vec<String>) {
     let mut lines: Vec<String> = Vec::new();
     let mut used = 0usize;
     let mut dropped_ids: Vec<String> = Vec::new();
@@ -841,7 +837,7 @@ pub fn pack_golden_rules(
             continue;
         }
         dropped_ids.push(rule.id.clone());
-        if whole.len() < max_bytes {
+        if whole.len() < alone_bytes {
             dropped_ids.extend(golden_rules[idx + 1..].iter().map(|r| r.id.clone()));
             break;
         }
@@ -886,10 +882,19 @@ fn golden_rules_dropped_notice(dropped_ids: &[String], max_bytes: usize) -> Stri
     with_ids(&format!("{listed}{more}"))
 }
 
-/// The notice without ids: the smallest form, and the room packing sets aside
-/// once a rule is left out.
+/// The notice without ids: the smallest form, used when no id fits.
 fn golden_rules_short_notice(dropped: usize) -> String {
     format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)")
+}
+
+/// The notice naming every id left out: the room session-start packing sets
+/// aside once a rule is left out.
+fn golden_rules_full_notice(dropped_ids: &[String]) -> String {
+    format!(
+        "(+{} more Golden Rules: ids {}; call neurostrata_get_snapshot)",
+        dropped_ids.len(),
+        dropped_ids.join(", ")
+    )
 }
 
 /// The named session-start sections within one byte budget: `handoff_note`
@@ -915,29 +920,26 @@ pub fn session_start_sections(
     if dropped_ids.is_empty() {
         return (handoff, golden);
     }
-    // Set aside the notice's smallest form (count and pointer), so a rule that
-    // fits beside the real notice is kept. Its size depends only on how many
-    // digits the count left out has, and that count need not grow as the room
-    // shrinks (a rule too big for the smaller room is skipped, not a stop).
-    // So try each digit width the count can have and keep the packing that
-    // shows the most rules among those whose own notice fits its room.
-    let mut best: Option<(Vec<String>, Vec<String>)> = None;
-    let mut width_count = 1usize;
-    while width_count <= golden_rules.len() {
-        let reserve = golden_rules_short_notice(width_count).len() + 1;
-        let (lines, left_out) =
-            pack_golden_rules(golden_rules, budget.saturating_sub(reserve), render);
-        let fits = golden_rules_short_notice(left_out.len()).len() < reserve;
-        let more = match &best {
-            Some((shown, _)) => lines.len() > shown.len(),
-            None => true,
-        };
-        if fits && more {
-            best = Some((lines, left_out));
+    // A rule is kept only when it fits beside the notice that names the rules
+    // left out (rule 9028ffc9). Which rules are left out depends on the room
+    // set aside, so set aside the whole notice for the current left-out set
+    // and pack again until that room holds it. The room only grows, so this
+    // ends. When the whole id list could never fit, the room is the notice's
+    // count-and-pointer form and the notice lists the ids that fit.
+    let (mut golden, mut dropped_ids) = (golden, dropped_ids);
+    let mut reserve = 0usize;
+    for _ in 0..=golden_rules.len() {
+        let mut need = golden_rules_full_notice(&dropped_ids).len() + 1;
+        if need >= budget {
+            need = golden_rules_short_notice(golden_rules.len()).len() + 1;
         }
-        width_count = width_count.saturating_mul(10);
+        if need <= reserve || need >= budget {
+            break;
+        }
+        reserve = need;
+        (golden, dropped_ids) =
+            pack_golden_rules_within(golden_rules, budget - reserve, budget, render);
     }
-    let (mut golden, dropped_ids) = best.unwrap_or((golden, dropped_ids));
     let packed: usize = golden.iter().map(|line| line.len() + 1).sum();
     // The ids get every byte the rules left; the newline is charged here.
     let notice = golden_rules_dropped_notice(
@@ -1107,9 +1109,10 @@ mod session_start_section_tests {
     }
 
     #[test]
-    fn session_start_sizes_the_notice_room_for_the_count_left_out() {
-        // Nine rules fill the budget exactly beside the one-rule notice; room
-        // sized for all ten rules' count (one more digit) would drop the ninth.
+    fn session_start_keeps_a_rule_only_beside_the_notice_naming_the_rest() {
+        // r8 fills the budget exactly beside the count-only notice, but not
+        // beside the notice that names r8 and r9; it fits the budget alone,
+        // so the walk stops there and the notice names both (rule 9028ffc9).
         let short = golden_rules_short_notice(1).len();
         let target = SESSION_START_SECTION_MAX_BYTES - short - 1;
         let mut rules: Vec<SearchResult> = (0..8)
@@ -1119,56 +1122,47 @@ mod session_start_section_tests {
         rules.push(rule("r8", &"b".repeat(target - 8 * 412 - 1 - 11)));
         rules.push(rule("r9", &"c".repeat(3000)));
         let (_, golden) = session_start_sections(None, &rules);
-        assert_eq!(golden.len(), 10, "{golden:?}");
-        assert!(golden[8].starts_with("[rule] r8: "), "{golden:?}");
-        assert_eq!(golden[9], golden_rules_short_notice(1));
-        let used: usize = golden.iter().map(|l| l.len() + 1).sum();
-        assert!(used <= SESSION_START_SECTION_MAX_BYTES, "{used}");
-    }
-
-    #[test]
-    fn session_start_keeps_the_most_rules_when_a_narrower_notice_skips_a_rule() {
-        // r0 fits the whole budget alone but not beside any notice, so room
-        // set aside skips it. Ten more rules then fill the room beside the
-        // one-rule notice exactly; room sized for "+10" (the count left out
-        // before any room is set aside) would also drop the last of them.
-        let r1 = golden_rules_short_notice(1).len() + 1;
-        let budget = SESSION_START_SECTION_MAX_BYTES;
-        let prefix = |id: &str| format!("[rule] {id}: ").len();
-        let mut rules = vec![rule("r0", &"x".repeat(budget - r1 - prefix("r0")))];
-        let mut used = 0usize;
-        for i in 1..10 {
-            let id = format!("r{i}");
-            rules.push(rule(&id, &"a".repeat(400 - prefix(&id))));
-            used += 401;
-        }
-        let last_len = budget - r1 - used - 1;
-        rules.push(rule("r10", &"b".repeat(last_len - prefix("r10"))));
-        let (_, golden) = session_start_sections(None, &rules);
-        assert_eq!(golden.len(), 11, "{golden:?}");
-        assert!(golden[9].starts_with("[rule] r10: "), "{golden:?}");
-        assert!(
-            golden[10].starts_with("(+1 more Golden Rules"),
-            "{golden:?}"
+        assert_eq!(golden.len(), 9, "{golden:?}");
+        assert!(golden[7].starts_with("[rule] r7: "), "{golden:?}");
+        assert_eq!(
+            golden[8],
+            golden_rules_full_notice(&["r8".to_string(), "r9".to_string()])
         );
         let used: usize = golden.iter().map(|l| l.len() + 1).sum();
         assert!(used <= SESSION_START_SECTION_MAX_BYTES, "{used}");
     }
 
     #[test]
-    fn session_start_keeps_a_rule_that_fits_beside_the_real_notice() {
-        // The worst-case notice (every id) would not leave room for "b", but
-        // the real notice names one short id: "b" is kept.
+    fn session_start_stops_at_a_rule_that_fits_only_alone() {
+        // r0 fits the whole budget alone but not beside any notice: the walk
+        // stops at it, so no later, smaller rule goes ahead of it, and the
+        // notice names every rule left out.
+        let budget = SESSION_START_SECTION_MAX_BYTES;
+        let prefix = |id: &str| format!("[rule] {id}: ").len();
+        let mut rules = vec![rule("r0", &"x".repeat(budget - 40 - prefix("r0")))];
+        for i in 1..11 {
+            let id = format!("r{i}");
+            rules.push(rule(&id, &"a".repeat(100)));
+        }
+        let ids: Vec<String> = rules.iter().map(|r| r.id.clone()).collect();
+        let (_, golden) = session_start_sections(None, &rules);
+        assert_eq!(golden, vec![golden_rules_full_notice(&ids)]);
+    }
+
+    #[test]
+    fn session_start_names_every_left_out_id_beside_the_rules() {
+        // The notice names all 29 rules left out, and the rule before them is
+        // kept beside it.
         let ids: Vec<String> = (0..30).map(|i| format!("{:036}", i)).collect();
-        let mut rules = vec![rule(&ids[0], &"x".repeat(3000))];
-        rules.push(rule(&ids[1], &"y".repeat(900)));
+        let mut rules = vec![rule(&ids[0], &"y".repeat(900))];
+        rules.push(rule(&ids[1], &"x".repeat(3000)));
         for id in &ids[2..] {
             rules.push(rule(id, &"z".repeat(4000)));
         }
         let (_, golden) = session_start_sections(None, &rules);
-        assert_eq!(golden.len(), 3, "{golden:?}");
-        assert!(golden[1].starts_with(&format!("[rule] {}: y", ids[1])));
-        assert!(golden[2].starts_with("(+28 more Golden Rules: ids "));
+        assert_eq!(golden.len(), 2, "{golden:?}");
+        assert!(golden[0].starts_with(&format!("[rule] {}: y", ids[0])));
+        assert_eq!(golden[1], golden_rules_full_notice(&ids[1..]));
         let used: usize = golden.iter().map(|g| g.len() + 1).sum();
         assert!(used <= SESSION_START_SECTION_MAX_BYTES, "{used}");
     }
@@ -3604,13 +3598,13 @@ enum TaskBlockSection {
     Bridges,
 }
 
-/// One piece of a rendered task block: a section header, one entry with any
-/// lines that continue it, or a line of other text.
 /// Stands in a stored task block for Golden Rule entries a failed read left
 /// unverified and so dropped.
 const TASK_BLOCK_GOLDEN_UNCHECKED_LINE: &str =
     "  - (Some Golden Rules could not be checked; call neurostrata_get_snapshot)";
 
+/// One piece of a rendered task block: a section header, one entry with any
+/// lines that continue it, or a line of other text.
 struct TaskBlockPart<'a> {
     section: TaskBlockSection,
     is_header: bool,
@@ -37744,13 +37738,16 @@ exit 0
             .map(|m| {
                 (
                     m["id"].as_str().unwrap().to_string(),
-                    m["first_sentence"].as_str().unwrap().to_string(),
+                    m["content"].as_str().unwrap().to_string(),
                 )
             })
             .collect();
         listed.sort();
         let mut expected = vec![
-            (rule, "Reply only on #465.".to_string()),
+            (
+                rule,
+                "Reply only on #465. Revisit after the merge.".to_string(),
+            ),
             (fact, "The race is out of scope".to_string()),
         ];
         expected.sort();
@@ -37760,17 +37757,6 @@ exit 0
             .expect("hint when something waits");
         assert!(hint.contains("neurostrata_supersede_memory"), "{hint}");
         assert!(hint.contains("neurostrata_archive_memory"), "{hint}");
-    }
-
-    #[test]
-    fn first_sentence_stops_at_the_first_sentence_end_or_line_end() {
-        assert_eq!(first_sentence("Ship it? Yes. Later"), "Ship it?");
-        assert_eq!(first_sentence("Stop now! Then rest."), "Stop now!");
-        assert_eq!(first_sentence("Use podman. Never docker."), "Use podman.");
-        assert_eq!(first_sentence("one line\nsecond. line"), "one line");
-        assert_eq!(first_sentence("v1.2 ships"), "v1.2 ships");
-        let long = "a".repeat(250);
-        assert_eq!(first_sentence(&long), format!("{}...", "a".repeat(200)));
     }
 
     #[tokio::test]
