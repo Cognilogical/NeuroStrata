@@ -2130,6 +2130,7 @@ async function twoSessions(a) {
   ]
   const plan = async ({ api, newSession, prompt }) => {
     const first = await newSession()
+    s.firstId = first
     await prompt(first, 'Please start.')
     const second = await newSession()
     await prompt(second, 'Hello.')
@@ -2343,10 +2344,18 @@ async function worktreeSession(a) {
     s
   )
   const compactNote = s.compacted?.handoffs.at(-1)?.text
+  // The end note: new since the compaction and written for the end, so a
+  // compaction note that arrives late does not pass for it.
   session.closed = await poll(async () => {
     const t = await readTask(client, HOME, p)
     const latest = t.handoffs.at(-1)
-    return t.ended && latest && latest.text !== compactNote && t
+    return (
+      t.ended &&
+      latest &&
+      latest.text !== compactNote &&
+      latest.reason === a.endReason &&
+      t
+    )
   }, 30_000)
   return session
 }
@@ -2391,6 +2400,7 @@ const sharedChecks = {
   'parent-claim'(s, a, p) {
     answered(s, s.at.claim, 'the claim', p, CLAIMED)
     judge(s, s.claimed?.live, 'the parent did not hold the claim')
+    judge(s, s.id, 'the session id is unknown')
     judge(
       s,
       s.claimed.holder === s.id || s.claimed.holder === sessionToken(s.id),
@@ -2428,6 +2438,11 @@ const sharedChecks = {
   beside(s, a, p) {
     answered(s, s.at.claim, "session A's claim", p, CLAIMED)
     judge(s, s.afterA?.live, 'session A did not hold the claim')
+    judge(
+      s,
+      s.firstId && s.afterA.holder === sessionToken(s.firstId),
+      "the claim is not held by session A's own session"
+    )
     judge(s, s.duringB, 'session B did not run')
     judge(
       s,
