@@ -198,7 +198,11 @@ def _signature_commas(tokens):
                 if tokens[close - 2].text == ",":
                     found.add(close - 2)
                 break
-            if text == "(":
+            if text in ("(", "[", "{"):
+                # A const expression inside `<..>` is always delimited, and its
+                # `<` or `>` compares. Outside them the signature has no list.
+                if angle == 0:
+                    break
                 cursor = SPLIT.match_delim(tokens, cursor)
                 continue
             if text == "<":
