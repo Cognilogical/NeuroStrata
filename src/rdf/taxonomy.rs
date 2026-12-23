@@ -6696,7 +6696,16 @@ mod tests {
             "corrupt row must not mint a canonical successor"
         );
         let (_, corrupt) = store.get(ns, legacy).await.unwrap().expect("corrupt row");
-        assert!(corrupt.metadata.is_null(), "{:?}", corrupt.metadata);
+        assert!(
+            crate::rebac::is_damaged_metadata(&corrupt.metadata),
+            "{:?}",
+            corrupt.metadata
+        );
+        assert!(
+            !crate::rebac::can_read_memory("bob", "owner", &corrupt.metadata),
+            "damaged metadata must fail closed for non-admin principals: {:?}",
+            corrupt.metadata
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

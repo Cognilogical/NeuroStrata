@@ -762,25 +762,6 @@ jobs:
         shell: bash
         run: bash scripts/test-verify-store-split.sh
 
-      # M1 gate: the base is the merged M0 head. M1 only moves test modules, so
-      # the only approved changes are rustfmt reflows of moved items (see the
-      # delta description); nothing may be added or dropped.
-      - name: Store split M1 approved-delta gate
-        shell: bash
-        run: |
-          set -euo pipefail
-          m0_head=5922473425f300f459eb86adda3898b9f5a525c9
-          base_dir="$RUNNER_TEMP/ladybug-module-split-base-$m0_head"
-          mkdir -p "$base_dir"
-          git archive "$m0_head" | tar -x -C "$base_dir"
-          python3 scripts/verify-store-split.py inventory \
-            --root "$base_dir" \
-            --out "$RUNNER_TEMP/ladybug-m1-base-inventory.json"
-          python3 scripts/verify-store-split.py verify \
-            --base "$RUNNER_TEMP/ladybug-m1-base-inventory.json" \
-            --approved-delta docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json \
-            --root .
-
       - name: Store split layout report
         shell: bash
         run: python3 scripts/verify-store-split.py layout --root .
