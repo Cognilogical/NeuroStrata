@@ -174,15 +174,30 @@ fn with_limits_on_installs_the_backstop_and_pool_in_the_engine_config() {
     );
 }
 
-/// Only a config file that is not there means defaults. Any other read
-/// failure, here a folder where the file should be, must still refuse.
+/// Only a config file that is not there means defaults. A config that reads
+/// gives its limits, and any other read failure (bad JSON, a folder where the
+/// file should be) refuses the open.
 #[test]
 fn only_a_missing_config_file_means_defaults() {
     let dir = tempfile::tempdir().unwrap();
-    let missing = crate::config::Config::load_from(&dir.path().join("config.json"))
-        .expect_err("no file there");
-    assert!(is_not_found(&missing), "{missing:#}");
+    let path = dir.path().join("config.json");
+    assert_eq!(store_limits_from(&path), (None, None), "missing file");
 
-    let folder = crate::config::Config::load_from(dir.path()).expect_err("a folder, not a file");
-    assert!(!is_not_found(&folder), "{folder:#}");
+    std::fs::write(
+        &path,
+        r#"{"db_path":"test.db","store":{"buffer_pool_bytes":536870912,"max_db_bytes":1073741824}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        store_limits_from(&path),
+        (Some(512 * MIB), Some(1024 * MIB)),
+        "readable config"
+    );
+
+    std::fs::write(&path, b"{ not json").unwrap();
+    let malformed = std::panic::catch_unwind(|| store_limits_from(&path));
+    assert!(malformed.is_err(), "a malformed config must refuse");
+
+    let folder = std::panic::catch_unwind(|| store_limits_from(dir.path()));
+    assert!(folder.is_err(), "a folder at the config path must refuse");
 }
