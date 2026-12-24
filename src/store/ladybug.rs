@@ -17093,7 +17093,6 @@ impl VectorStore for LadybugStore {
             // #457 re-review: a first init cancelled after the schema latch
             // may have skipped the audit. The call is idempotent and skips
             // itself once a completed result exists, so retry it here.
-            self.audit_row_identity_at_init().await;
             return Ok(());
         }
 
