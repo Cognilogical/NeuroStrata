@@ -8,7 +8,11 @@ namespace NeuroStrata.ShellExemption
     (`has_denied_shell_token`), so `tail -f`, `grep -F` and `ls -d` stay under
     the guard in both models; the read-only heads and redirects are decided
     by `readOnlyCommandVerdict` below, and only that model feeds the
-    `SHELL_READONLY` parity rows. -/
+    `SHELL_READONLY` parity rows. The JSON envelope is not modeled: Rust
+    refuses a payload holding both `command` and `cmd`, and for Codex
+    `exec_command` reads only `cmd` and refuses any key outside
+    `EXEC_COMMAND_EXEMPT_KEYS`; those verdicts are pinned by the shared corpus
+    `tests/fixtures/shell-exemption-verdicts.json` instead. -/
 def evaluateShellExemption (payload : String) : Bool :=
   !(payload.contains "force" ||
     payload.contains "--delete" ||

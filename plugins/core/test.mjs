@@ -10612,19 +10612,27 @@ describe('shell-exemption corpus (#314/#315)', () => {
       )
     )
     for (const c of corpus.cases) {
+      const actionType = c.action_type ?? 'bash'
       assert.equal(
-        f('bash', c.payload),
+        f(actionType, c.payload),
         c.exempt,
-        `corpus case: ${c.name} (${c.payload})`
+        `corpus case: ${c.name} [${actionType}] (${c.payload})`
       )
     }
-    // segment-level parity
+    // Segment parity: a raw single-segment command (no JSON envelope, chain
+    // operator, redirect or substitution) gets the payload's verdict from
+    // the segment classifier alone.
     const seg = mod.isZeroActionExemptShellSegment
+    assert.equal(typeof seg, 'function')
+    let segmentChecked = 0
     for (const c of corpus.cases) {
-      // only single-segment cases (no chain operators) are segment-tested
-      if (/[;&|\n]/.test(c.payload.replace(/&&/g, ''))) continue
-      // strip is handled; compare payload-level verdict for single commands
+      const p = c.payload
+      if (c.action_type !== undefined || p.trim() === '') continue
+      if (p.trimStart().startsWith('{') || /[;&|\n\r<>`]|\$\(/.test(p)) continue
+      assert.equal(seg(p), c.exempt, `segment case: ${c.name} (${p})`)
+      segmentChecked++
     }
+    assert.ok(segmentChecked >= 50, `segment cases checked: ${segmentChecked}`)
   })
 
   it('stays linear on long blank, digit and env-prefix runs', async () => {

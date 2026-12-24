@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 4,515-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 4,519-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -1596,8 +1596,20 @@ fn shell_exemption_review_edge_cases() {
     assert!(!formal_kernel::evaluate_shell_exemption(
         "{\"cmd\":\"git status\",\"cmd\":\"git push --force origin main\"}"
     ));
-    assert!(formal_kernel::evaluate_shell_exemption(
+    // Both fields present: the guard cannot know which one the harness runs.
+    assert!(!formal_kernel::evaluate_shell_exemption(
         "{\"command\":\"\",\"cmd\":\"git status\"}"
+    ));
+    // Codex exec_command runs `cmd`; a `command` decoy or a `shell` binary
+    // is never exempt.
+    assert!(formal_kernel::evaluate_exec_command_exemption(
+        "{\"cmd\":\"ls\",\"workdir\":\"/repo\",\"yield_time_ms\":1000}"
+    ));
+    assert!(!formal_kernel::evaluate_exec_command_exemption(
+        "{\"cmd\":\"rm -rf src\",\"command\":\"ls\"}"
+    ));
+    assert!(!formal_kernel::evaluate_exec_command_exemption(
+        "{\"cmd\":\"ls\",\"shell\":\"/tmp/x\"}"
     ));
     assert!(!formal_kernel::evaluate_shell_exemption(
         "{\"cmd\":\"git status\"} trailing"

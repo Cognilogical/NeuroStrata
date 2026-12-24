@@ -16095,13 +16095,14 @@ async fn build_guard_validator(
 }
 
 pub(crate) fn is_zero_action_exempt_shell_payload(action_type: &str, payload: &str) -> bool {
-    if !matches!(
-        action_type.to_lowercase().as_str(),
-        "bash" | "shell" | "command" | "exec" | "exec_command"
-    ) {
-        return false;
+    match action_type.to_lowercase().as_str() {
+        "bash" | "shell" | "command" | "exec" => {
+            crate::formal_kernel::evaluate_shell_exemption(payload)
+        }
+        // Codex runs `cmd` and honours other fields, such as `shell`.
+        "exec_command" => crate::formal_kernel::evaluate_exec_command_exemption(payload),
+        _ => false,
     }
-    crate::formal_kernel::evaluate_shell_exemption(payload)
 }
 
 /// Validate an action against stored behavioral rules and (optionally) the
@@ -17610,10 +17611,11 @@ mod tests {
             let name = case["name"].as_str().unwrap_or("");
             let payload = case["payload"].as_str().expect("payload");
             let expected = case["exempt"].as_bool().expect("exempt");
-            let got = is_zero_action_exempt_shell_payload("bash", payload);
+            let action_type = case["action_type"].as_str().unwrap_or("bash");
+            let got = is_zero_action_exempt_shell_payload(action_type, payload);
             assert_eq!(
                 got, expected,
-                "corpus case mismatch: {name} payload={payload} got={got} expected={expected}"
+                "corpus case mismatch: {name} action_type={action_type} payload={payload} got={got} expected={expected}"
             );
         }
     }

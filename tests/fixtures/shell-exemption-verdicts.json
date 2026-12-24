@@ -103,7 +103,7 @@
     },
     { "name": "duplicate cmd last wins", "payload": "{\"cmd\":\"git status\",\"cmd\":\"git push --force origin main\"}", "exempt": false },
     { "name": "duplicate cmd last non-string wins", "payload": "{\"cmd\":\"git status\",\"cmd\":42}", "exempt": false },
-    { "name": "empty command falls back to cmd", "payload": "{\"command\":\"\",\"cmd\":\"git status\"}", "exempt": true },
+    { "name": "command and cmd together are never exempt", "payload": "{\"command\":\"\",\"cmd\":\"git status\"}", "exempt": false },
     { "name": "malformed trailing JSON", "payload": "{\"cmd\":\"git status\"} trailing", "exempt": false },
     { "name": "push force attached equals", "payload": "git push --force=true origin main", "exempt": false },
     { "name": "stash list with exec option", "payload": "git stash list --exec=foo", "exempt": false },
@@ -231,6 +231,18 @@
     { "name": "dev null fd redirect after and-and", "payload": "ls&&2>/dev/null cat a", "exempt": true },
     { "name": "fd dup after semicolon", "payload": "ls;2>&1 cat a", "exempt": true },
     { "name": "file fd redirect after semicolon", "payload": "ls;2>err cat a", "exempt": false },
-    { "name": "glued digit keeps its word before dev null", "payload": "cat a2>/dev/null", "exempt": true }
+    { "name": "glued digit keeps its word before dev null", "payload": "cat a2>/dev/null", "exempt": true },
+    { "name": "bash command with a cmd decoy", "payload": "{\"command\":\"ls\",\"cmd\":\"rm x\"}", "exempt": false },
+    { "name": "bash null cmd beside command", "payload": "{\"command\":\"ls\",\"cmd\":null}", "exempt": false },
+    { "name": "exec_command read-only cmd", "action_type": "exec_command", "payload": "{\"cmd\":\"ls\"}", "exempt": true },
+    { "name": "exec_command read-only cmd with harmless fields", "action_type": "exec_command", "payload": "{\"cmd\":\"ls\",\"workdir\":\"/repo\",\"yield_time_ms\":1000,\"max_output_tokens\":4000,\"tty\":false,\"justification\":\"look\"}", "exempt": true },
+    { "name": "exec_command mutating cmd with a command decoy", "action_type": "exec_command", "payload": "{\"cmd\":\"rm -rf src\",\"command\":\"ls\"}", "exempt": false },
+    { "name": "exec_command shell binary", "action_type": "exec_command", "payload": "{\"cmd\":\"ls\",\"shell\":\"/tmp/x\"}", "exempt": false },
+    { "name": "exec_command login shell", "action_type": "exec_command", "payload": "{\"cmd\":\"ls\",\"login\":true}", "exempt": false },
+    { "name": "exec_command escalated sandbox", "action_type": "exec_command", "payload": "{\"cmd\":\"ls\",\"sandbox_permissions\":\"require_escalated\"}", "exempt": false },
+    { "name": "exec_command command field only", "action_type": "exec_command", "payload": "{\"command\":\"ls\"}", "exempt": false },
+    { "name": "exec_command escaped shell key", "action_type": "exec_command", "payload": "{\"cmd\":\"ls\",\"\\u0073hell\":\"/tmp/x\"}", "exempt": false },
+    { "name": "exec_command raw read-only command", "action_type": "exec_command", "payload": "ls -la", "exempt": true },
+    { "name": "exec_command raw mutating command", "action_type": "exec_command", "payload": "rm -rf src", "exempt": false }
   ]
 }

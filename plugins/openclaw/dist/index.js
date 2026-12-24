@@ -6721,7 +6721,12 @@ function isRgDeniedArg(arg) {
     return (RG_DENIED_FLAGS.some((flag) => arg === flag || arg.startsWith(`${flag}=`)) ||
         (arg.startsWith('-') && !arg.startsWith('--') && arg.includes('z')));
 }
-function isZeroActionExemptShellSegment(segment) {
+/**
+ * Verdict for one segment of a shell command (no chain operators), after
+ * `isZeroActionExemptShellPayload` has stripped harmless redirects.
+ * Exported so the verdict corpus can check segment and payload agree.
+ */
+export function isZeroActionExemptShellSegment(segment) {
     const s = trimShellBlanks(segment);
     if (s.replace(/&&/g, '').includes('&'))
         return false;
@@ -6985,13 +6990,31 @@ function stripHarmlessRedirects(command) {
     return out.join('');
 }
 /**
+ * Top-level keys a Codex `exec_command` payload may carry and stay exempt.
+ * None of them changes which program runs or with what privileges; `shell`,
+ * `login`, `sandbox_permissions`, `additional_permissions` and `prefix_rule`
+ * are left out on purpose. Mirrors `EXEC_COMMAND_EXEMPT_KEYS` in
+ * `src/formal_kernel.rs`.
+ */
+export const EXEC_COMMAND_EXEMPT_KEYS = [
+    'cmd',
+    'workdir',
+    'yield_time_ms',
+    'max_output_tokens',
+    'tty',
+    'justification'
+];
+/**
  * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirects
- * other than to `/dev/null` or between fds, and chains containing any
- * mutating segment fail closed.
+ * JSON payloads are unwrapped via `command`/`cmd` (only `cmd` for Codex
+ * `exec_command`, which runs it); a payload holding both fields, an
+ * `exec_command` key outside `EXEC_COMMAND_EXEMPT_KEYS`, substitutions,
+ * redirects other than to `/dev/null` or between fds, and chains containing
+ * any mutating segment fail closed.
  */
 export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
-    if (!['bash', 'shell', 'command', 'exec', 'exec_command'].includes(String(actionType).toLowerCase()))
+    const tool = String(actionType).toLowerCase();
+    if (!['bash', 'shell', 'command', 'exec', 'exec_command'].includes(tool))
         return false;
     let command = payloadOrCommand;
     // Envelope detection skips JSON whitespace (CR included, so a CRLF before
@@ -7010,7 +7033,18 @@ export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
         const pick = (value) => typeof value === 'string' && trimShellBlanks(value) !== ''
             ? value
             : undefined;
-        command = pick(parsed.command) ?? pick(parsed.cmd) ?? '';
+        // A payload naming both fields could show the guard one command while
+        // the harness runs the other, so neither is trusted.
+        if (Object.hasOwn(parsed, 'command') && Object.hasOwn(parsed, 'cmd'))
+            return false;
+        if (tool === 'exec_command') {
+            if (!Object.keys(parsed).every((k) => EXEC_COMMAND_EXEMPT_KEYS.includes(k)))
+                return false;
+            command = pick(parsed.cmd) ?? '';
+        }
+        else {
+            command = pick(parsed.command) ?? pick(parsed.cmd) ?? '';
+        }
     }
     if (command.includes('`') || command.includes('$('))
         return false;
