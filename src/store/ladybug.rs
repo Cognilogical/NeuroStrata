@@ -6024,7 +6024,8 @@ fn is_meaning_top(r: &SearchResult) -> bool {
 /// Two-pool slot reservation (`neurostrata-5xjo` §4.3), backed by the formally
 /// verified `crate::formal_kernel::allocate_hybrid_slots` allocator:
 /// 0. Rows tagged by `mark_meaning_top` (the closest direct matches by
-///    meaning) come first; the quotas below then fill what is left of `limit`.
+///    meaning) come first; a kept normative row counts against quota 1, and
+///    the quotas below fill what is left of `limit`.
 /// 1. Primary Normative Quota (`normative_slot_limit(limit)`) for `DirectMatch`
 ///    normative rows (`rule`, `fact`, `decision`, `procedure`) passing `MAX_NORMATIVE_DISTANCE`.
 /// 2. Graph-Expansion Quota for graph-expanded rows
@@ -6051,6 +6052,16 @@ pub fn reserve_normative_and_expansion_slots(
         deduped.into_iter().partition(is_meaning_top);
     let pinned: Vec<SearchResult> = pinned.into_iter().take(limit).collect();
     let cap = limit - pinned.len();
+    // A kept rule or fact uses one of the normative places, so the page keeps
+    // the same room for code and documents as before, e.g. an exact symbol
+    // found only by the keyword list.
+    let pinned_normative = pinned
+        .iter()
+        .filter(|r| {
+            NORMATIVE_MEMORY_TYPES.contains(&r.payload.memory_type.as_str())
+                && r.score <= MAX_NORMATIVE_DISTANCE
+        })
+        .count();
 
     let mut normative_primaries: Vec<SearchResult> = Vec::new();
     let mut expansions: Vec<SearchResult> = Vec::new();
@@ -6109,9 +6120,12 @@ pub fn reserve_normative_and_expansion_slots(
     );
 
     // Kept rows take their places first: the linked-row quota is honored next,
-    // then the normative quota, each within what is left of `limit`.
+    // then what the kept rows left of the normative quota, each within what is
+    // left of `limit`.
     let exp_take = (alloc.expansion_taken as usize).min(cap);
-    let norm_take = (alloc.normative_taken as usize).min(cap - exp_take);
+    let norm_take = (alloc.normative_taken as usize)
+        .saturating_sub(pinned_normative)
+        .min(cap - exp_take);
 
     let mut norm_iter = normative_primaries.into_iter();
     let mut exp_iter = expansions.into_iter();

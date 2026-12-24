@@ -37136,6 +37136,31 @@ fn reserve_keeps_the_closest_rows_by_meaning_ahead_of_the_quotas() {
     assert_eq!(ids, ["c1", "c2", "r1"]);
 }
 
+/// Kept rules use the normative places, so a code row that rank fusion put
+/// above most rules (an exact symbol found by keywords) keeps its place when
+/// the rows kept by meaning are rules.
+#[test]
+fn kept_rules_use_the_normative_places() {
+    use crate::traits::EvidenceKind::DirectMatch;
+    let mut rows = vec![
+        slot_row("r1", "rule", 0.10, DirectMatch),
+        slot_row("c1", "code_ast", 0.15, DirectMatch),
+        slot_row("r2", "rule", 0.20, DirectMatch),
+        slot_row("r3", "rule", 0.30, DirectMatch),
+        slot_row("r4", "rule", 0.40, DirectMatch),
+        slot_row("r5", "rule", 0.50, DirectMatch),
+        slot_row("r6", "rule", 0.60, DirectMatch),
+    ];
+    let ranks: std::collections::HashMap<String, (usize, f32)> = [("r6", 1), ("r5", 2)]
+        .into_iter()
+        .map(|(id, rank)| (id.to_string(), (rank, 0.0)))
+        .collect();
+    super::mark_meaning_top(&mut rows, &ranks);
+    let mut ids = result_ids(&super::reserve_normative_and_expansion_slots(rows, 5));
+    ids.sort();
+    assert_eq!(ids, ["c1", "r1", "r2", "r5", "r6"]);
+}
+
 /// Only direct matches with a vector rank are tagged, best rank first, one
 /// per logical id, and tagging twice adds nothing.
 #[test]
