@@ -12104,6 +12104,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         scopeCwd
       )
       forgetScopedActiveTask(scopeSession, scopeWorktree)
+      if (inspection.taskClaimed && inspection.id)
+        cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id)
     }
     if (
       inspection.taskClaimed ||
@@ -12650,6 +12652,8 @@ export async function handleHookEvent(
           scopeCwd
         )
         forgetScopedActiveTask(scopeSession, scopeWorktree)
+        if (inspection.taskClaimed && inspection.id)
+          cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id)
       }
       if (
         inspection.taskClaimed ||

@@ -1944,6 +1944,103 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
       resetModuleState()
     }
   })
+
+  it('Code Mode claim preserves the claimed task in the scoped cache for the next guard (#965 Code Mode)', async () => {
+    const worktreeExec = canonicalTempDir('ns-code-claim-exec-')
+    const worktreeHook = canonicalTempDir('ns-code-claim-hook-')
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-A-exec',
+          session_id: 'ses-owner',
+          worktree: worktreeExec,
+          status: 'in_progress'
+        },
+        {
+          id: 'task-B-exec',
+          session_id: 'ses-owner',
+          worktree: worktreeExec,
+          status: 'in_progress'
+        },
+        {
+          id: 'task-A-hook',
+          session_id: 'ses-owner',
+          worktree: worktreeHook,
+          status: 'in_progress'
+        },
+        {
+          id: 'task-B-hook',
+          session_id: 'ses-owner',
+          worktree: worktreeHook,
+          status: 'in_progress'
+        }
+      ]
+    })
+    try {
+      resetClientForTesting()
+      let beforeHandler
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: {
+          hook: async (name, cb) => {
+            if (name === 'execute.before') beforeHandler = cb
+          }
+        },
+        hooks: {}
+      })
+
+      await beforeHandler({
+        tool: 'execute',
+        input: {
+          code: 'neurostrata_task_claim({ id: "task-B-exec", session_id: "ses-owner" })'
+        },
+        session_id: 'ses-owner',
+        worktree: worktreeExec
+      })
+      await beforeHandler({
+        tool: 'bash',
+        input: { command: 'echo exec-after-claim' },
+        session_id: 'ses-owner',
+        worktree: worktreeExec
+      })
+      assert.equal(
+        counters.guardArgs.at(-1).active_task_id,
+        'task-B-exec',
+        'execute.before Code Mode claim keeps task-B as the next mutation task'
+      )
+
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'execute',
+        tool_input: {
+          code: 'neurostrata_task_claim({ id: "task-B-hook", session_id: "ses-owner" })'
+        },
+        session_id: 'ses-owner',
+        cwd: worktreeHook
+      })
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'echo hook-after-claim', worktree: worktreeHook },
+        session_id: 'ses-owner',
+        cwd: worktreeHook
+      })
+      assert.equal(
+        counters.guardArgs.at(-1).active_task_id,
+        'task-B-hook',
+        'handleHookEvent Code Mode claim keeps task-B as the next mutation task'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
 })
 
 // ──────────────────────────────────────────────────────────────────────

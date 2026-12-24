@@ -9814,6 +9814,8 @@ const executeBeforeHandler = async (input) => {
                 effectiveProjectRoot(config);
             const scopeWorktree = mutationWorktreeRoot(asString(args.worktree) ?? asString(input?.worktree), scopeCwd);
             forgetScopedActiveTask(scopeSession, scopeWorktree);
+            if (inspection.taskClaimed && inspection.id)
+                cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id);
         }
         if (inspection.taskClaimed ||
             inspection.taskCompleted ||
@@ -10238,6 +10240,8 @@ export async function handleHookEvent(event) {
                     effectiveProjectRoot(config);
                 const scopeWorktree = mutationWorktreeRoot(asString(toolInput.worktree), scopeCwd);
                 forgetScopedActiveTask(scopeSession, scopeWorktree);
+                if (inspection.taskClaimed && inspection.id)
+                    cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id);
             }
             if (inspection.taskClaimed ||
                 inspection.taskCompleted ||
