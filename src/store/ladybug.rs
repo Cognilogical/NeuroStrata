@@ -29044,6 +29044,9 @@ fn conn_upsert_action_row(
 mod store_migration;
 
 #[cfg(test)]
+mod identity_properties;
+
+#[cfg(test)]
 mod store_identity;
 
 #[cfg(test)]
