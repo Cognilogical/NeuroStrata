@@ -1492,6 +1492,70 @@ test('opencode /new reports a start that replaces nothing', async () => {
   }
 })
 
+test('opencode: the hook reports a compaction once the stream has closed, also while a report is unanswered', async () => {
+  const reports = []
+  const held = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const call = sessionReportCall(body)
+      const reply = call
+        ? sessionReportReply(call.id, { ok: true, did: [], skipped: null })
+        : { jsonrpc: '2.0', id: 1, result: { tools: [] } }
+      const send = () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(reply))
+      }
+      if (call) reports.push(call.report)
+      // The start is left unanswered until the compaction hook has run.
+      if (call?.report?.kind === 'start') held.push(send)
+      else send()
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const root = canonicalTempDir('ns-opencode-closed-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const sessionHooks = new Map()
+    await plugin.setup({
+      directory: root,
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: {
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        subscribe: () =>
+          stream([
+            {
+              type: 'session.created',
+              location: { directory: root },
+              data: { sessionID: 'ses_c', location: { directory: root } }
+            }
+          ])
+      }
+    })
+    await settle(reports, 1)
+    const compacting = sessionHooks.get('compaction')({ sessionID: 'ses_c' })
+    await settle(reports, 2)
+    held.forEach((send) => send())
+    await compacting
+    // The unanswered start is still queued, so the hook sends it again first.
+    const kinds = reports.map((r) => r.kind)
+    assert.equal(kinds.filter((k) => k === 'compact').length, 1)
+    assert.equal(kinds.at(-1), 'compact')
+  } finally {
+    server.closeAllConnections()
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('an opencode session sees the handoffs its start reply names', async () => {
   const note = 'handoff (end, 2026-12-08T10:00:00Z): status in_progress.'
   const server = http.createServer((req, res) => {

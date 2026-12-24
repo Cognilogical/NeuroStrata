@@ -13311,6 +13311,9 @@ export async function watchOpenCodeSessions(
   } catch {
     // The stream is a convenience: without it OpenCode claims age out.
   }
+  // The compaction hook reports from here on, also while the last reports
+  // still go out.
+  openCodeSessionStream = false
   // A caller that awaits the watcher sees every report answered.
   await sending
 }
