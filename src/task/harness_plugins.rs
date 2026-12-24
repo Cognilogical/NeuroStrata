@@ -234,7 +234,8 @@ async function main() {
     // override the one in .NeuroStrata/neurostrata-plugin.json.
     const namespace = process.env.NEUROSTRATA_NAMESPACE;
     const envConfig = namespace ? { namespace } : {};
-    await init({ config: { ...envConfig, ...config }, projectDir });
+    // One process per event: skip the capability probe (see initialize).
+    await init({ config: { ...envConfig, ...config }, perEventProcess: true, projectDir });
   }
   const handler =
     mod.handleHookEvent ??

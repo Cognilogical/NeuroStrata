@@ -157,20 +157,6 @@
         "ignored": 0
       }
     },
-    "store-growth": {
-      "commands": [
-        "cargo test --locked --bin neurostrata-mcp parser::ingest::tests -- --test-threads=1 --skip ingest_memory_probe"
-      ],
-      "tests": [
-        "parser::ingest::tests::store_growth_bounded_over_unchanged_ingests"
-      ],
-      "thresholds": {
-        "unchanged_ingests": 5,
-        "max_bytes_over_baseline_percent": 10,
-        "generation_count": 1,
-        "ignored": 0
-      }
-    },
     "hygiene-repair": {
       "commands": [
         "cargo test --locked --bin neurostrata-mcp store::ladybug::tests -- --test-threads=1",

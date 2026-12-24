@@ -2542,9 +2542,15 @@ export class NeuroStrataMCPClient {
         this.pendingDaemonAdvisory = null;
         return advisory;
     }
+    /** Sends the reports still queued for the watched folder, if any.
+     *  False when one is still queued afterwards (the daemon is away). */
+    async flushWatchedSessionEvents() {
+        if (this.pendingRoot === null)
+            return true;
+        return this.flushSessionEvents(this.pendingRoot);
+    }
     async callTool(name, args) {
-        if (this.pendingRoot !== null)
-            await this.flushSessionEvents(this.pendingRoot);
+        await this.flushWatchedSessionEvents();
         const id = ++this.requestId;
         const response = await this.post(buildToolCallRequest(id, name, args));
         // Compute the tool text once: it is the same payload the error path
@@ -2597,8 +2603,7 @@ export class NeuroStrataMCPClient {
      * of the old epoch.
      */
     async recallEpochUnsure() {
-        if (this.pendingRoot !== null)
-            await this.flushSessionEvents(this.pendingRoot);
+        await this.flushWatchedSessionEvents();
         return this.pendingRoot !== null || this.reportsInFlight > 0;
     }
     /** The daemon's context epoch this process last saw for a session, if
@@ -10013,6 +10018,12 @@ const executeBeforeHandler = async (input) => {
 // Plugin entry point
 // ──────────────────────────────────────────────────────────────────────
 let initializeResolveGuard = false;
+/** Whether this process handles one hook event and exits (a CLI hook
+ *  runner passes `perEventProcess: true`). Its in-memory task and Breath
+ *  state then starts empty on every event. */
+function perEventProcess() {
+    return pluginCtx?.perEventProcess === true;
+}
 export async function initialize(ctx) {
     pluginCtx = ctx;
     const projectRoot = resolveProjectRoot(ctx);
@@ -10093,6 +10104,18 @@ export async function initialize(ctx) {
     }
     if (ctx?.hooks?.onTurnEnd && typeof ctx.hooks.onTurnEnd === 'function') {
         await ctx.hooks.onTurnEnd(onTurnEnd);
+    }
+    // A CLI hook runner starts one process per hook event, and only the log
+    // line below reads the probe's result, so it skips the tools/list round
+    // trip. Long-lived hosts keep it.
+    if (perEventProcess()) {
+        console.error('[NeuroStrata] plugin initialized', {
+            namespace: config.namespace,
+            endpoint: config.endpoint,
+            authenticated: status.authenticated,
+            capabilityProbe: 'skipped (one process per hook event)'
+        });
+        return;
     }
     await negotiateCapabilities();
     console.error('[NeuroStrata] plugin initialized', {
@@ -10291,7 +10314,33 @@ export async function handleHookEvent(event) {
         // Mutating tools: resolve active task from daemon if unset, run guard_validate,
         // deny on reject or on guard-unavailable errors.
         if (isMutatingTool(toolNameRaw)) {
-            if (!activeTaskId) {
+            const callArgs = firstRecord(toolInput);
+            const session_id = asString(callArgs.session_id) ??
+                eventSessionId ??
+                activeSessionId ??
+                undefined;
+            // In a process that handles one event, the guard resolves the event's
+            // session's task itself, and the Breath count starts at zero whichever
+            // task keys it, so the listing would only add a daemon call. "unknown"
+            // is no session to the guard. A long-lived host keeps the listing: it
+            // recovers the session's task after a completion, and the Breath count
+            // is keyed by that task.
+            const guardResolvesTask = perEventProcess() &&
+                session_id !== undefined &&
+                session_id.trim() !== '' &&
+                session_id.trim() !== 'unknown';
+            if (!activeTaskId && guardResolvesTask) {
+                // The listing's call sent a queued handover before the guard's call
+                // retried it; keep that first attempt so one failed send does not
+                // leave the guard reading the replaced session's claim.
+                try {
+                    await mcpClient?.flushWatchedSessionEvents();
+                }
+                catch {
+                    // fail-soft: the guard's call tries again
+                }
+            }
+            else if (!activeTaskId) {
                 try {
                     await resolveActiveTaskFromDaemon(config.namespace, null, false);
                 }
@@ -10299,7 +10348,6 @@ export async function handleHookEvent(event) {
                     // fail-soft
                 }
             }
-            const callArgs = firstRecord(toolInput);
             const payload = JSON.stringify(callArgs);
             // A raw-string tool input (Codex apply_patch) is discarded by
             // firstRecord; forward the text itself so the daemon can scan the
@@ -10315,10 +10363,6 @@ export async function handleHookEvent(event) {
                 asString(event.directory) ??
                 asString(event.worktree) ??
                 projectRoot;
-            const session_id = asString(callArgs.session_id) ??
-                eventSessionId ??
-                activeSessionId ??
-                undefined;
             const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId;
             const targetFilePath = extractFilePaths(toolInput, undefined, toolInputRaw)[0];
             // A touched file resolves against the hook's cwd, as its recall did.
@@ -10336,7 +10380,9 @@ export async function handleHookEvent(event) {
                     const text = await mcpClient.callTool('neurostrata_guard_validate', {
                         namespace: config.namespace,
                         session_id,
-                        active_task_id,
+                        // Omitted, not null, when no task is known: the schema declares
+                        // an optional string.
+                        ...(active_task_id != null ? { active_task_id } : {}),
                         worktree,
                         action_type: toolNameRaw,
                         payload: guardPayload,

@@ -56,6 +56,7 @@ The machine-readable documentation manifest lives at [`docs/manifest.json`](mani
 | `subsystems/self-reinforced-testing.md`                   | Self-reinforced behavioral verification architecture.                                                                                             |
 | `agent-kernel-and-data-connectors.md`                     | Central Agentic Kernel & Principal-Scoped Ports — `AgentKernel`, `MemoryPort`, `ExecutivePort`, `OntologyPort`, `TaskStore`, `OntologyStore`.     |
 | `ops/building.md`                                         | Building from source — toolchain prerequisites and cross-platform build scripts.                                                                  |
+| `ops/smoke-test.md`                                       | Smoke test of the built program — real agent sessions against a scripted model, in a container.                                                   |
 | `ops/security.md`                                         | Security & OWASP mitigations — bearer auth, Caller-Path Authority (`J6`), fail-closed secret rejection.                                           |
 | `ops/upgrading.md`                                        | Zero-touch upgrading — schema migration, git hook self-healing, harness plugin refresh.                                                           |
 
