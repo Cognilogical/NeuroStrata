@@ -142,9 +142,9 @@ def badAfterGt (c : Char) : Bool :=
   !(c == '&' || c == '>' || isBlank c || c == '/')
 
 /-- The input holds a redirect whose target starts right after the `>` and is
-    neither `/dev/null` nor an fd, e.g. `>out.txt`. Spaced and absolute
-    targets (`> out.txt`, `> /tmp/x`) are covered by the concrete theorems
-    `redirectGate_spaced_file_fails` and `redirectGate_absolute_file_fails`. -/
+    neither `/dev/null` nor an fd, e.g. `>out.txt`. It is false for spaced
+    and absolute targets (`> out.txt`, `> /tmp/x`); those are covered by the
+    general `hasUnmatchedGt` below. -/
 def hasBadRedirect : List Char → Bool
   | '>' :: c :: rest => badAfterGt c || hasBadRedirect (c :: rest)
   | _ :: rest => hasBadRedirect rest
@@ -424,8 +424,10 @@ theorem stripGo_keeps_char (ch : Char) (hch : redirectChar ch = false) :
           · exact Or.inl (e ▸ List.mem_cons_self)
           · exact Or.inr m
 
-/-- Fail-closed (a): a redirect to anything but `/dev/null` or an fd survives
-    the strip, so the gate refuses the command. -/
+/-- Fail-closed (a): a redirect whose target is glued to the `>` and is not
+    `/dev/null` or an fd (`>out.txt`) survives the strip, so the gate refuses
+    the command. The general case (any target) is
+    `redirectGate_unmatched_gt_fails`. -/
 theorem redirectGate_bad_redirect_fails (s : List Char)
     (h : hasBadRedirect s = true) : redirectGate s = false := by
   have := stripGo_keeps_gt (s.length + 1) s [] (Or.inr h)
@@ -443,6 +445,148 @@ theorem strip_keeps_non_redirect_char (s : List Char) (ch : Char)
     (hch : redirectChar ch = false) (h : ch ∈ s) :
     ch ∈ stripHarmlessRedirects s :=
   stripGo_keeps_char ch hch _ s [] (Or.inr h)
+
+/-- The input holds a `>` whose following text is not a harmless redirect
+    body (`&N`, or an optional `>`, blanks and `/dev/null` ending a word),
+    with any target: `> out.txt`, `>> out.txt`, `> /tmp/x`, `>out.txt`,
+    `>&x`, `>/dev/nullx`. -/
+def hasUnmatchedGt : List Char → Bool
+  | '>' :: xs => (matchRedirect xs).isNone || hasUnmatchedGt xs
+  | _ :: xs => hasUnmatchedGt xs
+  | [] => false
+
+theorem hasUnmatchedGt_cons_ne (x : Char) (xs : List Char) (hx : x ≠ '>') :
+    hasUnmatchedGt (x :: xs) = hasUnmatchedGt xs := by
+  conv => lhs; unfold hasUnmatchedGt
+  split <;> simp_all
+
+theorem hasUnmatchedGt_append_noGt (l r : List Char) (h : '>' ∉ l) :
+    hasUnmatchedGt (l ++ r) = hasUnmatchedGt r := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih =>
+    have hx : x ≠ '>' := by intro e; exact h (e ▸ List.mem_cons_self)
+    have hxs : '>' ∉ xs := fun m => h (List.mem_cons_of_mem _ m)
+    rw [List.cons_append, hasUnmatchedGt_cons_ne _ _ hx, ih hxs]
+
+theorem mem_of_hasUnmatchedGt (s : List Char) (h : hasUnmatchedGt s = true) :
+    '>' ∈ s := by
+  induction s with
+  | nil => simp [hasUnmatchedGt] at h
+  | cons x xs ih =>
+    by_cases hx : x = '>'
+    · subst hx; exact List.mem_cons_self
+    · rw [hasUnmatchedGt_cons_ne _ _ hx] at h
+      exact List.mem_cons_of_mem _ (ih h)
+
+/-- The second `>` of a dropped `>> /dev/null` is itself a matched redirect. -/
+theorem matchRedirect_of_afterBlank (rest r : List Char)
+    (h : afterNull (rest.dropWhile isBlank) = some r) :
+    matchRedirect rest = some r := by
+  cases rest with
+  | nil => simp [afterNull] at h
+  | cons a t =>
+    by_cases ha : a = '&'
+    · subst ha; simp [List.dropWhile, isBlank, afterNull] at h
+    · by_cases hb : a = '>'
+      · subst hb; simp [List.dropWhile, isBlank, afterNull] at h
+      · have e : matchRedirect (a :: t) = afterNull ((a :: t).dropWhile isBlank) := by
+          unfold matchRedirect
+          split <;> simp_all
+        rw [e, h]
+
+/-- A dropped redirect never hides a later `>` with an unmatched body. -/
+theorem matchRedirect_keeps_unmatched (xs r : List Char)
+    (h : matchRedirect xs = some r) (hb : hasUnmatchedGt xs = true) :
+    hasUnmatchedGt r = true := by
+  have h0 := h
+  unfold matchRedirect at h
+  split at h
+  · rename_i rest
+    split at h
+    · simp at h
+    · split at h
+      · simp at h; subst h
+        have hng : '>' ∉ ('&' :: rest.takeWhile Char.isDigit) := by
+          intro hm
+          rcases List.mem_cons.mp hm with e | m
+          · exact absurd e (by decide)
+          · have := takeWhile_true _ _ _ m
+            exact absurd this (by decide)
+        have hx : ('&' :: rest) = ('&' :: rest.takeWhile Char.isDigit) ++
+            rest.dropWhile Char.isDigit := by
+          simp [List.takeWhile_append_dropWhile]
+        rw [hx, hasUnmatchedGt_append_noGt _ _ hng] at hb
+        exact hb
+      · simp at h
+  · rename_i rest
+    obtain ⟨u, hu, -, -, hng, -⟩ := afterBlank_decomp _ _ h
+    have hm := matchRedirect_of_afterBlank _ _ h
+    simp only [hasUnmatchedGt, hm, Option.isNone_some, Bool.false_or] at hb
+    rw [hu, hasUnmatchedGt_append_noGt _ _ hng] at hb
+    exact hb
+  · obtain ⟨u, hu, -, -, hng, -⟩ := afterBlank_decomp _ _ h
+    rw [hu, hasUnmatchedGt_append_noGt _ _ hng] at hb
+    exact hb
+
+theorem stripGo_keeps_unmatched_gt :
+    ∀ (n : Nat) (s out : List Char), ('>' ∈ out ∨ hasUnmatchedGt s = true) →
+      '>' ∈ stripGo n s out := by
+  intro n
+  induction n with
+  | zero =>
+    intro s out h
+    simp only [stripGo]
+    rcases h with m | hb
+    · exact List.mem_append_left _ (List.mem_reverse.mpr m)
+    · exact List.mem_append_right _ (mem_of_hasUnmatchedGt _ hb)
+  | succ n ih =>
+    intro s out h
+    cases s with
+    | nil =>
+      simp only [stripGo]
+      rcases h with m | hb
+      · exact List.mem_reverse.mpr m
+      · simp [hasUnmatchedGt] at hb
+    | cons c cs =>
+      simp only [stripGo]
+      by_cases hc : c = '>'
+      · subst hc
+        simp only [↓reduceIte]
+        split
+        · rename_i r hr
+          apply ih
+          rcases h with m | hb
+          · exact Or.inl (mem_dropFd _ _ (by decide) m)
+          · simp only [hasUnmatchedGt, hr, Option.isNone_some, Bool.false_or] at hb
+            exact Or.inr (matchRedirect_keeps_unmatched _ _ hr hb)
+        · exact ih _ _ (Or.inl List.mem_cons_self)
+      · simp only [hc, ↓reduceIte]
+        apply ih
+        rcases h with m | hb
+        · exact Or.inl (List.mem_cons_of_mem _ m)
+        · rw [hasUnmatchedGt_cons_ne _ _ hc] at hb; exact Or.inr hb
+
+/-- Fail-closed (b): a `>` with any target other than `/dev/null` or an fd
+    (spaced, glued, absolute, appended) survives the strip, so the gate
+    refuses the command. -/
+theorem redirectGate_unmatched_gt_fails (s : List Char)
+    (h : hasUnmatchedGt s = true) : redirectGate s = false := by
+  have := stripGo_keeps_unmatched_gt (s.length + 1) s [] (Or.inr h)
+  simp [redirectGate, stripHarmlessRedirects, this]
+
+/-- Concrete: spaced, appended and absolute targets have an unmatched `>`,
+    though `hasBadRedirect` misses the spaced ones. -/
+theorem hasUnmatchedGt_examples :
+    hasUnmatchedGt "ls > report.txt".toList = true ∧
+    hasBadRedirect "ls > report.txt".toList = false ∧
+    hasUnmatchedGt "ls >> out.txt".toList = true ∧
+    hasUnmatchedGt "ls > /tmp/x".toList = true ∧
+    hasUnmatchedGt "ls >/tmp/x".toList = true ∧
+    hasUnmatchedGt "ls >&x".toList = true ∧
+    hasUnmatchedGt "ls 2>/dev/null".toList = false ∧
+    hasUnmatchedGt "ls >> /dev/null".toList = false := by
+  native_decide
 
 /-- Concrete: a spaced redirect to a file is refused. -/
 theorem redirectGate_spaced_file_fails :
@@ -713,6 +857,30 @@ def readOnlyCommandVerdict (cmd : String) : Option Bool :=
     else if segs.isEmpty then some false
     else optAll (segs.map segmentVerdict)
 
+/-- Any `>` or `<` left after the harmless-redirect strip, whatever its
+    target, makes the whole-command verdict non-exempt. -/
+theorem readOnlyCommandVerdict_remaining_redirect_nonexempt (cmd : String)
+    (h : '>' ∈ stripHarmlessRedirects cmd.toList ∨
+      '<' ∈ stripHarmlessRedirects cmd.toList) :
+    readOnlyCommandVerdict cmd = some false := by
+  have hg : redirectGate cmd.toList = false := by
+    rcases h with m | m <;> simp [redirectGate, m]
+  simp [readOnlyCommandVerdict, hg]
+
+/-- A `>` whose body is not `/dev/null` or an fd (`ls > report.txt`,
+    `ls >> out.txt`, `ls > /tmp/x`) makes the command non-exempt. -/
+theorem readOnlyCommandVerdict_unmatched_gt_nonexempt (cmd : String)
+    (h : hasUnmatchedGt cmd.toList = true) :
+    readOnlyCommandVerdict cmd = some false :=
+  readOnlyCommandVerdict_remaining_redirect_nonexempt cmd (Or.inl
+    (stripGo_keeps_unmatched_gt _ _ [] (Or.inr h)))
+
+/-- An input redirect `<` anywhere makes the command non-exempt. -/
+theorem readOnlyCommandVerdict_input_redirect_nonexempt (cmd : String)
+    (h : '<' ∈ cmd.toList) : readOnlyCommandVerdict cmd = some false :=
+  readOnlyCommandVerdict_remaining_redirect_nonexempt cmd (Or.inr
+    (strip_keeps_non_redirect_char _ '<' (by decide) h))
+
 /-- Concrete: glued harmless redirects are dropped; a glued input redirect
     or a U+00A0 after `/dev/null` keeps the command under the guard. -/
 theorem redirect_glued_examples :
@@ -735,6 +903,8 @@ def readOnlyParityCases : List (String × String) :=
     ("find_okdir", "find . -okdir rm {} ;"), ("find_delete", "find . -delete"),
     ("find_fls", "find . -fls out"), ("find_fprint", "find . -fprint out"),
     ("find_fprintf", "find . -fprintf out x"), ("find_fprint0", "find . -fprint0 out"),
+    ("find_exec_plain", "find . -exec rm x"), ("find_execdir_plain", "find . -execdir rm x"),
+    ("find_ok_plain", "find . -ok rm x"), ("find_okdir_plain", "find . -okdir rm x"),
     ("devnull", "ls >/dev/null"), ("devnull_sp", "ls > /dev/null"),
     ("devnull_append", "ls >> /dev/null"), ("fd2_devnull", "ls 2>/dev/null"),
     ("fd_dup", "ls 2>&1"), ("fd_dup_bare", "ls >&2"), ("fd_dup_chain", "ls 2>&1 && wc -l a"),

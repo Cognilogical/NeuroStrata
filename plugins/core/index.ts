@@ -8346,6 +8346,20 @@ function trimShellBlanks(text: string): string {
   return text.slice(start, end)
 }
 
+/** RFC 8259 insignificant whitespace: space, tab, LF, CR. Used only to find
+ *  a JSON envelope. Mirrors `src/formal_kernel.rs::is_json_whitespace`. */
+function isJsonWhitespace(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r'
+}
+
+function trimJsonWhitespace(text: string): string {
+  let start = 0
+  let end = text.length
+  while (start < end && isJsonWhitespace(text[start])) start++
+  while (end > start && isJsonWhitespace(text[end - 1])) end--
+  return text.slice(start, end)
+}
+
 /** The only characters a read-only segment may hold besides the blanks that
  *  separate its words; anything the shell could expand or reinterpret into a
  *  hidden flag falls outside it. Mirrors
@@ -8682,7 +8696,9 @@ export function isZeroActionExemptShellPayload(
   )
     return false
   let command = payloadOrCommand
-  const trimmed = trimShellBlanks(payloadOrCommand)
+  // Envelope detection skips JSON whitespace (CR included, so a CRLF before
+  // `{` still unwraps); the command text itself keeps the shell-blank rules.
+  const trimmed = trimJsonWhitespace(payloadOrCommand)
   if (trimmed.startsWith('{')) {
     let parsed: Record<string, unknown>
     try {

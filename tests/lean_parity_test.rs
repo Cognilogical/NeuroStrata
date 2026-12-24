@@ -159,7 +159,7 @@ fn repo_root() -> PathBuf {
 /// executable's output, and its per-section asserts pin each section. So a
 /// drift shows up as a failed assertion, not as a silently wrong capacity;
 /// keep this number in sync when a section is added.
-const CANONICAL_TRUTH_TABLE_LINES: usize = 4515;
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4519;
 
 /// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
@@ -1487,6 +1487,10 @@ fn generate_rust_truth_table() -> Vec<String> {
         ("find_fprint", "find . -fprint out"),
         ("find_fprintf", "find . -fprintf out x"),
         ("find_fprint0", "find . -fprint0 out"),
+        ("find_exec_plain", "find . -exec rm x"),
+        ("find_execdir_plain", "find . -execdir rm x"),
+        ("find_ok_plain", "find . -ok rm x"),
+        ("find_okdir_plain", "find . -okdir rm x"),
         ("devnull", "ls >/dev/null"),
         ("devnull_sp", "ls > /dev/null"),
         ("devnull_append", "ls >> /dev/null"),
@@ -1830,8 +1834,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     // below is the real check. Section-count assertions pin the breakdown.
     assert_eq!(
         rust_lines.len(),
-        4515,
-        "expected 4515 canonical lines; section asserts below are authoritative"
+        4519,
+        "expected 4519 canonical lines; section asserts below are authoritative"
     );
 
     // Section-count verification (authoritative breakdown; matches generation
@@ -2027,8 +2031,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("SHELL_READONLY").unwrap_or(&0),
-        88,
-        "expected 88 SHELL_READONLY rows"
+        92,
+        "expected 92 SHELL_READONLY rows"
     );
     assert_eq!(
         *section_counts

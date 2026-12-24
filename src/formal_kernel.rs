@@ -4946,9 +4946,10 @@ mod kani_proofs {
 /// write flags. Redirects to `/dev/null` and fd duplications (`2>&1`) are
 /// dropped first; any other redirect fails closed. Mirrors `plugins/core/index.ts::isZeroActionExemptShellSegment`.
 pub fn evaluate_shell_exemption(payload: &str) -> bool {
-    let trimmed = payload.trim_matches(is_shell_blank);
     // action_type is checked by the caller; here payload may be JSON or raw.
-    // JSON unwrap.
+    // Envelope detection skips JSON whitespace (CR included, so a CRLF before
+    // `{` still unwraps); the command text itself keeps the shell-blank rules.
+    let trimmed = payload.trim_matches(is_json_whitespace);
     let command = if trimmed.starts_with('{') {
         match parse_json_command_fields(trimmed) {
             Some((command, cmd)) => {
@@ -4985,6 +4986,12 @@ pub fn evaluate_shell_exemption(payload: &str) -> bool {
         return false;
     }
     segments.iter().all(|s| is_exempt_segment(s))
+}
+
+/// RFC 8259 insignificant whitespace: space, tab, LF, CR. Used only to find
+/// a JSON envelope. Mirrors `plugins/core/index.ts::isJsonWhitespace`.
+fn is_json_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 /// The blanks bash splits words on. Unicode whitespace (U+00A0, U+0085,

@@ -17618,6 +17618,37 @@ mod tests {
         }
     }
 
+    /// Same inputs and verdicts as the plugin test "stays linear on long
+    /// blank, digit and env-prefix runs": a quadratic scan takes seconds on
+    /// these, a linear one milliseconds even in a debug build.
+    #[test]
+    fn shell_exemption_stays_linear_on_long_runs() {
+        let cases = [
+            (format!("ls{}a", " ".repeat(200_000)), true),
+            (
+                format!("cat a{}{}", "1".repeat(50_000), ">&1".repeat(50_000)),
+                true,
+            ),
+            (format!("{}ls", "A=1 ".repeat(50_000)), false),
+            (format!("git {}status", "-P ".repeat(50_000)), true),
+        ];
+        for (cmd, expected) in cases {
+            let started = std::time::Instant::now();
+            assert_eq!(
+                is_zero_action_exempt_shell_payload("bash", &cmd),
+                expected,
+                "verdict for a {}-char input",
+                cmd.len()
+            );
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "took {elapsed:?} on a {}-char input",
+                cmd.len()
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn guard_validate_resolves_active_task_by_session_and_worktree() {
         let (store, _) = store_with_one_rule("probe").await;
