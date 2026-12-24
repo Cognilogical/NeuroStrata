@@ -11009,7 +11009,7 @@ impl LadybugStore {
 /// strings are deterministic from `dimensions`.
 fn memory_table_ddl(dimensions: usize) -> (String, [&'static str; 5]) {
     let create_node_table = format!(
-        "CREATE NODE TABLE Memory (id STRING, namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{}], PRIMARY KEY (id))",
+        "CREATE NODE TABLE Memory (id STRING, namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{}], probe_extra STRING, PRIMARY KEY (id))",
         dimensions
     );
     let create_rel_table = "CREATE REL TABLE RELATES_TO (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)";
