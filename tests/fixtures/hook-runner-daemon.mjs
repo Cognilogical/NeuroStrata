@@ -19,11 +19,39 @@ const toolText = (name) => {
   return {}
 }
 
+/** The session report a request body carries, as the plugin posts it: a
+ *  JSON-RPC `tools/call` of `neurostrata_session_report` with the report
+ *  under `arguments.report`. Null for any other request. */
+export function sessionReportCall(text) {
+  try {
+    const rpc = JSON.parse(text)
+    if (
+      rpc?.method === 'tools/call' &&
+      rpc.params?.name === 'neurostrata_session_report'
+    )
+      return { id: rpc.id, report: rpc.params.arguments?.report }
+  } catch {
+    // not JSON: not a report
+  }
+  return null
+}
+
+/** A daemon's answer to a session report: the reply JSON as the tool's one
+ *  text content, in a JSON-RPC success with the request's id. */
+export function sessionReportReply(id, reply) {
+  return {
+    jsonrpc: '2.0',
+    id,
+    result: { content: [{ type: 'text', text: JSON.stringify(reply) }] }
+  }
+}
+
 /**
  * `event(root)` builds the event for a fresh project folder `root`; `env`
  * adds to the runner's environment (`env(root)` when a function). Returns
  * the runner's exit status, stdout and stderr, and every daemon call as
- * `{ method, name, args }` (a lifecycle report has method `session/event`).
+ * `{ method, name, args }` (a lifecycle report is a `tools/call` named
+ * `neurostrata_session_report`, recorded with its nested report as `args`).
  */
 export async function runHookAgainstRecordingDaemon({ runner, event, env }) {
   const calls = []
@@ -38,9 +66,18 @@ export async function runHookAgainstRecordingDaemon({ runner, event, env }) {
       } catch {
         // recorded as sent
       }
-      if (req.url === '/session/event') {
-        calls.push({ method: 'session/event', name: body.kind, args: body })
-        res.end(JSON.stringify({ ok: true, did: [], handoffs: [] }))
+      const report = sessionReportCall(text)
+      if (report) {
+        calls.push({
+          method: 'tools/call',
+          name: 'neurostrata_session_report',
+          args: report.report
+        })
+        res.end(
+          JSON.stringify(
+            sessionReportReply(report.id, { ok: true, did: [], handoffs: [] })
+          )
+        )
         return
       }
       const name = body.params?.name
