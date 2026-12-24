@@ -71,17 +71,15 @@ A faithful model of two pieces of `src/formal_kernel.rs`:
 `is_exempt_segment` (`cd`/`ls`/`cat`/`head`/`tail`/`wc`/`grep`, `rg`, `find`).
 The coarse `evaluateShellExemption` above stays as it was. -/
 
-/-- Rust `char::is_whitespace` (Unicode White_Space), listed exactly. -/
-def rustWs (c : Char) : Bool :=
-  let n := c.toNat
-  (0x09 ≤ n && n ≤ 0x0D) || n == 0x20 || n == 0x85 || n == 0xA0 ||
-  n == 0x1680 || (0x2000 ≤ n && n ≤ 0x200A) || n == 0x2028 || n == 0x2029 ||
-  n == 0x202F || n == 0x205F || n == 0x3000
+/-- Rust `is_shell_blank`: the blanks bash splits words on. Unicode
+    whitespace (U+00A0, U+0085, ...) stays inside a word. -/
+def isShellBlank (c : Char) : Bool := c == ' ' || c == '\t' || c == '\n'
 
-/-- Rust `ends_redirect_word`: end of input, whitespace, `;`, `|` or `&`. -/
+/-- Rust `ends_redirect_word`: end of input, a shell blank, `;`, `|`, `&`,
+    `>` or `<` (so `2>&1>/dev/null` holds two harmless redirects). -/
 def wordEnd : List Char → Bool
   | [] => true
-  | c :: _ => rustWs c || c == ';' || c == '|' || c == '&'
+  | c :: _ => isShellBlank c || c == ';' || c == '|' || c == '&' || c == '>' || c == '<'
 
 /-- `/dev/null` followed by a word end; returns the rest of the input. -/
 def afterNull : List Char → Option (List Char)
@@ -102,10 +100,10 @@ def matchRedirect : List Char → Option (List Char)
   | '>' :: rest => afterNull (rest.dropWhile isBlank)
   | rest => afterNull (rest.dropWhile isBlank)
 
-/-- An fd number stands as its own word: start of output or whitespace. -/
+/-- An fd number stands as its own word: start of output or a shell blank. -/
 def standsAlone : List Char → Bool
   | [] => true
-  | d :: _ => rustWs d
+  | d :: _ => isShellBlank d
 
 /-- On the reversed output: a trailing fd number is removed only when it
     stands as its own word (`ls 2>/dev/null` drops `2`, `a2>/dev/null`
@@ -465,29 +463,18 @@ def splitOn (p : Char → Bool) : List Char → List (List Char)
       | w :: ws => (c :: w) :: ws
       | [] => [[c]]
 
-/-- Rust `split_whitespace` (empty words are harmless to every check). -/
-def wsTokens (s : List Char) : List (List Char) := splitOn rustWs s
-
 def isQuote (c : Char) : Bool := c == '\'' || c == '"'
 
-/-- Rust `is_unsafe_shell_token`: a quote, `{` or `}` anywhere, unless the
-    token is one matching pair of quotes around text with no further quote. -/
-def tokenUnsafe (t : List Char) : Bool :=
-  match t with
-  | q :: rest =>
-    if isQuote q && rest != [] && rest.getLast? == some q then
-      rest.dropLast.any isQuote
-    else t.any (fun c => isQuote c || c == '{' || c == '}')
-  | [] => false
+/-- Rust `is_plain_shell_char`: the only characters a read-only segment may
+    hold besides space and tab. Quotes, globs, `$`, `\`, braces, `~` and all
+    non-ASCII characters fall outside it. -/
+def plainChar (c : Char) : Bool :=
+  c.isAlphanum || c == '.' || c == '_' || c == '-' || c == '/' || c == '=' ||
+  c == ':' || c == ',' || c == '@' || c == '+'
 
-/-- `\` or `$`: an escape or an expansion. -/
-def escOrExpansion (c : Char) : Bool := c == '\\' || c == '$'
-
-/-- Rust `has_unsafe_shell_quoting`: quoting, escapes and expansions can
-    build a flag the read-only checks never see (`-ex''ec`, `-ex\ec`,
-    `${X}-exec`, `-{ex,}ec`). -/
-def unsafeShellQuoting (seg : String) : Bool :=
-  seg.toList.any escOrExpansion || (wsTokens seg.toList).any tokenUnsafe
+/-- Rust `is_plain_shell_segment`: every character is plain, space or tab. -/
+def plainSegment (seg : String) : Bool :=
+  seg.toList.all (fun c => plainChar c || isBlank c)
 
 /-- rg flags that run another program (Rust `RG_DENIED_FLAGS` and
     `is_rg_denied_arg`): `--pre`/`--pre-glob`, `--hostname-bin`,
@@ -502,54 +489,94 @@ def findForbidden (a : String) : Bool :=
   a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir" ||
   a == "-delete" || a == "-fls" || a.startsWith "-fprint"
 
-/-- Verdict of the read-only arms for a segment, its head and its arguments;
-    `none` for any other head, which the pre-existing arms decide (not
-    modelled here). A read-only head is exempt only when the segment also
-    passes the token denylist `evaluateShellExemption` (owner rule: a command
-    holding a delete or force token stays checked). Rust checks the same
-    tokens on the segment (`has_denied_shell_token`); segments hold no `&`,
-    so the denylist's `" & "` and trailing `" &"` checks never fire there.
-    An env-assignment prefix (`envPrefixed`) or unsafe quoting also keeps a
-    read-only head under the guard. -/
+def readOnlyHeads : List String :=
+  ["cd", "ls", "cat", "head", "tail", "wc", "grep", "rg", "find"]
+
+/-- Verdict of the read-only arms for a segment, its head (file name of the
+    first token) and its arguments; `none` for any other head, which the
+    pre-existing arms decide (not modelled here). A read-only head is exempt
+    only when the first token is the bare name (`bare`), there is no
+    env-assignment prefix (`envPrefixed`), every character is plain, and the
+    segment passes the token denylist `evaluateShellExemption` (Rust
+    `has_denied_shell_token`; segments hold no `&`, so its `&` checks never
+    fire there). -/
 def readOnlyVerdict (seg head : String) (args : List String)
-    (envPrefixed : Bool := false) : Option Bool :=
-  let heads := ["cd", "ls", "cat", "head", "tail", "wc", "grep", "rg", "find"]
-  if head ∉ heads then none
+    (envPrefixed : Bool := false) (bare : Bool := true) : Option Bool :=
+  if head ∉ readOnlyHeads then none
   else if envPrefixed then some false
-  else if unsafeShellQuoting seg then some false
+  else if !bare then some false
+  else if !plainSegment seg then some false
   else if !evaluateShellExemption seg then some false
   else if head == "rg" then some (!args.any rgForbidden)
   else if head == "find" then some (!args.any findForbidden)
   else some true
 
-/-- Exempt ⇒ denylist-exempt: the read-only arms never exempt a segment
+/-- (3) Exempt ⇒ denylist-exempt: the read-only arms never exempt a segment
     that the token denylist rejects. -/
 theorem readOnlyVerdict_exempt_passes_denylist (seg head : String)
-    (args : List String) (env : Bool)
-    (h : readOnlyVerdict seg head args env = some true) :
+    (args : List String) (env bare : Bool)
+    (h : readOnlyVerdict seg head args env bare = some true) :
     evaluateShellExemption seg = true := by
   unfold readOnlyVerdict at h
   cases he : evaluateShellExemption seg
-  · cases env <;> cases unsafeShellQuoting seg <;> simp_all
+  · cases env <;> cases bare <;> cases plainSegment seg <;> simp_all
   · rfl
+
+/-- Exempt ⇒ plain: an exempt read-only segment holds only plain characters,
+    spaces and tabs. -/
+theorem readOnlyVerdict_exempt_plain (seg head : String)
+    (args : List String) (env bare : Bool)
+    (h : readOnlyVerdict seg head args env bare = some true) :
+    plainSegment seg = true := by
+  unfold readOnlyVerdict at h
+  cases hp : plainSegment seg
+  · cases env <;> cases bare <;> simp_all
+  · rfl
+
+/-- (1) A read-only-head segment holding any character that is neither plain
+    nor a space or tab (quote, glob, `$`, `\`, `~`, U+00A0, ...) is
+    non-exempt. -/
+theorem readOnly_nonplain_nonexempt (seg head : String) (args : List String)
+    (env bare : Bool) (c : Char) (hh : head ∈ readOnlyHeads)
+    (hc : c ∈ seg.toList) (hp : plainChar c = false) (hb : isBlank c = false) :
+    readOnlyVerdict seg head args env bare = some false := by
+  have hs : plainSegment seg = false := by
+    simp only [plainSegment, List.all_eq_false]
+    exact ⟨c, hc, by simp [hp, hb]⟩
+  cases env <;> cases bare <;> simp [readOnlyVerdict, hh, hs]
+
+/-- (2a) A read-only head with an env-assignment prefix is non-exempt
+    (`LD_PRELOAD=… cat`, `RIPGREP_CONFIG_PATH=… rg`). -/
+theorem readOnly_env_prefixed_nonexempt (seg head : String) (args : List String)
+    (bare : Bool) (hh : head ∈ readOnlyHeads) :
+    readOnlyVerdict seg head args true bare = some false := by
+  simp [readOnlyVerdict, hh]
+
+/-- (2b) A read-only head reached through a path (`./ls`, `/usr/bin/ls`) is
+    non-exempt. -/
+theorem readOnly_path_head_nonexempt (seg head : String) (args : List String)
+    (env : Bool) (hh : head ∈ readOnlyHeads) :
+    readOnlyVerdict seg head args env false = some false := by
+  cases env <;> simp [readOnlyVerdict, hh]
 
 /-- A chain (`&&`, `;`, `|`) is exempt only when every segment is. -/
 def chainVerdict (segs : List Bool) : Bool := segs.all id
 
-/-- (b) Adding read-only heads cannot make a chain with a non-exempt segment
+/-- (4) Adding read-only heads cannot make a chain with a non-exempt segment
     exempt: one `false` segment decides the chain. -/
 theorem chainVerdict_nonexempt_segment (segs : List Bool) (h : false ∈ segs) :
     chainVerdict segs = false := by
   simp only [chainVerdict, List.all_eq_false]
   exact ⟨false, h, by decide⟩
 
-/-- (c) find with any action that runs, deletes or writes is non-exempt. -/
+/-- find with any action that runs, deletes or writes is non-exempt. -/
 theorem find_forbidden_nonexempt (args : List String) (a : String)
     (seg : String) (hm : a ∈ args) (hf : findForbidden a = true) :
     readOnlyVerdict seg "find" args = some false := by
   have : args.any findForbidden = true := List.any_eq_true.mpr ⟨a, hm, hf⟩
   unfold readOnlyVerdict
-  cases unsafeShellQuoting seg <;> cases evaluateShellExemption seg <;> simp [this]
+  cases plainSegment seg <;> cases evaluateShellExemption seg <;>
+    simp [this, readOnlyHeads]
 
 /-- rg with any flag that runs a program (`--pre`, `--pre-glob`,
     `--hostname-bin`, `--search-zip`, `-z` in a bundle) is non-exempt. -/
@@ -558,7 +585,8 @@ theorem rg_forbidden_nonexempt (args : List String) (a : String)
     readOnlyVerdict seg "rg" args = some false := by
   have : args.any rgForbidden = true := List.any_eq_true.mpr ⟨a, hm, hp⟩
   unfold readOnlyVerdict
-  cases unsafeShellQuoting seg <;> cases evaluateShellExemption seg <;> simp [this]
+  cases plainSegment seg <;> cases evaluateShellExemption seg <;>
+    simp [this, readOnlyHeads]
 
 /-- rg with a `--pre` preprocessor is non-exempt. -/
 theorem rg_pre_nonexempt (args : List String) (a : String)
@@ -566,59 +594,16 @@ theorem rg_pre_nonexempt (args : List String) (a : String)
     readOnlyVerdict seg "rg" args = some false :=
   rg_forbidden_nonexempt args a seg hm (by simp [rgForbidden, hp])
 
-/-- A read-only head with an env-assignment prefix is non-exempt
-    (`LD_PRELOAD=… cat`, `RIPGREP_CONFIG_PATH=… rg`). -/
-theorem readOnly_env_prefixed_nonexempt (seg head : String) (args : List String)
-    (hh : head ∈ ["cd", "ls", "cat", "head", "tail", "wc", "grep", "rg", "find"]) :
-    readOnlyVerdict seg head args true = some false := by
-  simp [readOnlyVerdict, hh]
-
-/-- A read-only-head segment holding any `\` or `$` is non-exempt. -/
-theorem readOnly_esc_or_expansion_nonexempt (seg head : String)
-    (args : List String) (env : Bool) (c : Char)
-    (hh : head ∈ ["cd", "ls", "cat", "head", "tail", "wc", "grep", "rg", "find"])
-    (hc : c ∈ seg.toList) (he : escOrExpansion c = true) :
-    readOnlyVerdict seg head args env = some false := by
-  have hu : unsafeShellQuoting seg = true := by
-    simp only [unsafeShellQuoting, Bool.or_eq_true]
-    exact Or.inl (List.any_eq_true.mpr ⟨c, hc, he⟩)
-  cases env <;> simp [readOnlyVerdict, hh, hu]
-
-/-- A read-only-head segment with a token that holds a quote, `{` or `}`
-    outside one whole matching pair of quotes is non-exempt. -/
-theorem readOnly_unsafe_token_nonexempt (seg head : String)
-    (args : List String) (env : Bool) (t : List Char)
-    (hh : head ∈ ["cd", "ls", "cat", "head", "tail", "wc", "grep", "rg", "find"])
-    (ht : t ∈ wsTokens seg.toList) (hu : tokenUnsafe t = true) :
-    readOnlyVerdict seg head args env = some false := by
-  have hq : unsafeShellQuoting seg = true := by
-    simp only [unsafeShellQuoting, Bool.or_eq_true]
-    exact Or.inr (List.any_eq_true.mpr ⟨t, ht, hu⟩)
-  cases env <;> simp [readOnlyVerdict, hh, hq]
-
-/-- Concrete: the reported bypass tokens are unsafe; a whole quoted token
-    with no inner quote is not. -/
-theorem tokenUnsafe_examples :
-    tokenUnsafe "-ex''ec".toList = true ∧ tokenUnsafe "--p''re=./x".toList = true ∧
-    tokenUnsafe "-{ex,}ec".toList = true ∧ tokenUnsafe "'a'\"b\"".toList = true ∧
-    tokenUnsafe "'*.rs'".toList = false ∧ tokenUnsafe "\"x\"".toList = false := by
-  native_decide
-
 /-- The read-only arms add verdicts only for their own heads. -/
 theorem readOnlyVerdict_other_heads (seg head : String) (args : List String)
-    (h : head ∉ ["cd", "ls", "cat", "head", "tail", "wc", "grep", "rg", "find"]) :
-    readOnlyVerdict seg head args = none := by
-  simp only [List.mem_cons, List.mem_nil_iff, or_false, not_or] at h
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
-  simp [readOnlyVerdict, h1, h2, h3, h4, h5, h6, h7, h8, h9]
+    (env bare : Bool) (h : head ∉ readOnlyHeads) :
+    readOnlyVerdict seg head args env bare = none := by
+  simp [readOnlyVerdict, h]
 
 /-! ### Whole-command verdict for read-only commands (parity rows)
 
-Mirrors `evaluate_shell_exemption` for raw (non-JSON) commands whose
-segments contain no quotes, env assignments or paths in the head, i.e. the
-shapes the parity rows use. `none` when a segment head is outside the
-read-only allowlist. -/
-
+Mirrors `evaluate_shell_exemption` for raw (non-JSON) commands. `none` when a
+segment head is outside the read-only allowlist. -/
 
 def isSegSep (c : Char) : Bool := c == ';' || c == '\n' || c == '|' || c == '&'
 
@@ -645,33 +630,83 @@ def isEnvAssign (t : List Char) : Bool :=
    | [] => false) &&
   name.all (fun c => c.isAlphanum || c == '_')
 
+/-- Rust `Path::file_name` on a `/`-separated token: the last component that
+    is not empty or `.`; the token itself when there is none or it is `..`. -/
+def fileName (t : List Char) : List Char :=
+  match ((splitOn (· == '/') t).filter (fun c => c != [] && c != ['.'])).getLast? with
+  | some c => if c == ['.', '.'] then t else c
+  | none => t
+
+/-- A head token holding `/` is never exempt: either its file name differs
+    from it (not bare) or the token itself is no read-only head. -/
+theorem readOnly_slash_head_not_exempt (seg : String) (tok : List Char)
+    (args : List String) (env : Bool) (hs : '/' ∈ tok) :
+    readOnlyVerdict seg (String.ofList (fileName tok)) args env
+      (tok == fileName tok) ≠ some true := by
+  cases hb : (tok == fileName tok)
+  · cases env <;> simp [readOnlyVerdict]
+  · have he : fileName tok = tok := (beq_iff_eq.mp hb).symm
+    have hn : String.ofList tok ∉ readOnlyHeads := by
+      intro hm
+      have hs' : '/' ∈ (String.ofList tok).toList := by simpa using hs
+      simp only [readOnlyHeads, List.mem_cons, List.mem_nil_iff, or_false] at hm
+      rcases hm with e | e | e | e | e | e | e | e | e <;> rw [e] at hs' <;>
+        revert hs' <;> decide
+    rw [he]
+    simp [readOnlyVerdict, hn]
+
 def segmentVerdict (seg : List Char) : Option Bool :=
-  let toks := ((splitOn rustWs seg).filter (· ≠ [])).map stripQuotes
+  let toks := ((splitOn isShellBlank seg).filter (· ≠ [])).map stripQuotes
   let rest := toks.dropWhile isEnvAssign
   match rest with
   | [] => some false
   | h :: args =>
-    readOnlyVerdict (String.ofList seg) (String.ofList h) (args.map String.ofList)
-      (rest.length != toks.length)
+    readOnlyVerdict (String.ofList seg) (String.ofList (fileName h))
+      (args.map String.ofList) (rest.length != toks.length) (h == fileName h)
 
 def optAll : List (Option Bool) → Option Bool
   | [] => some true
   | none :: _ => none
   | some b :: rest => (optAll rest).map (b && ·)
 
+/-- One non-exempt segment keeps the whole command from being exempt. -/
+theorem optAll_some_false (l : List (Option Bool)) (h : some false ∈ l) :
+    optAll l ≠ some true := by
+  induction l with
+  | nil => simp at h
+  | cons x xs ih =>
+    rcases List.mem_cons.mp h with e | m
+    · subst e; cases optAll xs <;> simp [optAll]
+    · cases x with
+      | none => simp [optAll]
+      | some b =>
+        cases ho : optAll xs with
+        | none => simp [optAll, ho]
+        | some v =>
+          have : v ≠ true := fun e => ih m (by rw [ho, e])
+          cases b <;> simp_all [optAll]
+
 def readOnlyCommandVerdict (cmd : String) : Option Bool :=
   let raw := cmd.toList
   if raw.contains '`' || (String.ofList raw).contains "$(" then some false
   else
     let t := stripHarmlessRedirects raw
-    let segs := (splitOn isSegSep t).filter (fun s => s.any (! rustWs ·))
+    let segs := (splitOn isSegSep t).filter (fun s => s.any (! isShellBlank ·))
     if !(redirectGate raw) then some false
     else if hasLoneAmp t then some false
     else if segs.isEmpty then some false
     else optAll (segs.map segmentVerdict)
 
-/-- Parity rows: label, command. Labels avoid `|`; heads carry no path so
-    the model above applies. -/
+/-- Concrete: glued harmless redirects are dropped; a glued input redirect
+    or a U+00A0 after `/dev/null` keeps the command under the guard. -/
+theorem redirect_glued_examples :
+    redirectGate "ls 2>&1>/dev/null".toList = true ∧
+    redirectGate "ls >/dev/null>/dev/null".toList = true ∧
+    redirectGate "ls >/dev/null<f".toList = false ∧
+    redirectGate "cat a >/dev/null\u00A0x".toList = false := by
+  native_decide
+
+/-- Parity rows: label, command. Labels avoid `|`. -/
 def readOnlyParityCases : List (String × String) :=
   [ ("ls", "ls -la"), ("ls_d", "ls -d dir"), ("grep_F", "grep -F x f"),
     ("rg_F", "rg -F x src"), ("cat_force", "cat force.txt"), ("find_depth", "find . -depth"), ("cat", "cat Cargo.toml"), ("head", "head -n 5 a.txt"),
@@ -716,7 +751,19 @@ def readOnlyParityCases : List (String × String) :=
     ("rg_pre_glob_eq", "rg --pre-glob=x y"),
     ("rg_search_zip", "rg --search-zip x"),
     ("rg_z", "rg -z x"),
-    ("rg_nz", "rg -nz x") ]
+    ("rg_nz", "rg -nz x"),
+    ("dot_slash_ls", "./ls -la"),
+    ("abs_path_ls", "/usr/bin/ls -la"),
+    ("find_glob_delete", "find . -?elete"),
+    ("rg_glob_pre", "rg x -?pre=sh"),
+    ("ls_tilde", "ls ~"),
+    ("cat_plain_punct", "cat a,b:c@d+e=f.txt"),
+    ("grep_plain", "grep -rn TODO src"),
+    ("fd_dup_glued_devnull", "ls 2>&1>/dev/null"),
+    ("devnull_twice", "ls 2>/dev/null >/dev/null"),
+    ("devnull_glued_twice", "ls >/dev/null>/dev/null"),
+    ("devnull_glued_input", "ls >/dev/null<f"),
+    ("devnull_nbsp", "cat a >/dev/null\u00A0x") ]
 
 /-- On every parity case, a command the read-only model exempts is also
     exempt under the token denylist `evaluateShellExemption`. -/

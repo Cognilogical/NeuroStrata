@@ -4946,25 +4946,27 @@ mod kani_proofs {
 /// write flags. Redirects to `/dev/null` and fd duplications (`2>&1`) are
 /// dropped first; any other redirect fails closed. Mirrors `plugins/core/index.ts::isZeroActionExemptShellSegment`.
 pub fn evaluate_shell_exemption(payload: &str) -> bool {
-    let trimmed = payload.trim();
+    let trimmed = payload.trim_matches(is_shell_blank);
     // action_type is checked by the caller; here payload may be JSON or raw.
     // JSON unwrap.
     let command = if trimmed.starts_with('{') {
         match parse_json_command_fields(trimmed) {
             Some((command, cmd)) => {
-                let pick = |value: Option<String>| value.filter(|s| !s.trim().is_empty());
+                let pick = |value: Option<String>| {
+                    value.filter(|s| !s.trim_matches(is_shell_blank).is_empty())
+                };
                 pick(command).or_else(|| pick(cmd)).unwrap_or_default()
             }
             None => return false,
         }
     } else {
-        trimmed.to_string()
+        payload.to_string()
     };
     if command.contains('`') || command.contains("$(") {
         return false;
     }
     let stripped = strip_harmless_redirects(&command);
-    let cmd = stripped.trim();
+    let cmd = stripped.trim_matches(is_shell_blank);
     if cmd.is_empty() || cmd.contains('>') || cmd.contains('<') {
         return false;
     }
@@ -4975,7 +4977,7 @@ pub fn evaluate_shell_exemption(payload: &str) -> bool {
     }
     let segments: Vec<String> = cmd
         .split([';', '\n', '|', '&'])
-        .map(str::trim)
+        .map(|s| s.trim_matches(is_shell_blank))
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
@@ -4985,11 +4987,19 @@ pub fn evaluate_shell_exemption(payload: &str) -> bool {
     segments.iter().all(|s| is_exempt_segment(s))
 }
 
-/// A character that ends a redirect target word.
+/// The blanks bash splits words on. Unicode whitespace (U+00A0, U+0085,
+/// U+FEFF) stays inside a word, so it never separates or ends one here.
+/// Mirrors `plugins/core/index.ts::isShellBlank`.
+fn is_shell_blank(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n')
+}
+
+/// A character that ends a redirect target word: a blank or a shell
+/// metacharacter, so `2>&1>/dev/null` holds two harmless redirects.
 fn ends_redirect_word(ch: Option<&char>) -> bool {
     match ch {
         None => true,
-        Some(c) => c.is_whitespace() || matches!(c, ';' | '|' | '&'),
+        Some(c) => is_shell_blank(*c) || matches!(c, ';' | '|' | '&' | '>' | '<'),
     }
 }
 
@@ -5035,7 +5045,7 @@ fn strip_harmless_redirects(command: &str) -> String {
                 let digits = out.iter().rev().take_while(|c| c.is_ascii_digit()).count();
                 if digits > 0 {
                     let before = out.len() - digits;
-                    if before == 0 || out[before - 1].is_whitespace() {
+                    if before == 0 || is_shell_blank(out[before - 1]) {
                         out.truncate(before);
                     }
                 }
@@ -5358,7 +5368,7 @@ fn parse_json_command_fields(json: &str) -> Option<(Option<String>, Option<Strin
 }
 
 fn strip_matching_quotes(tok: &str) -> String {
-    let t = tok.trim();
+    let t = tok.trim_matches(is_shell_blank);
     if t.len() >= 2 {
         let first = t.chars().next().unwrap();
         let last = t.chars().last().unwrap();
@@ -5388,28 +5398,20 @@ fn has_denied_shell_token(segment: &str) -> bool {
     DENIED_SHELL_TOKENS.iter().any(|t| segment.contains(t))
 }
 
-/// A whitespace token the shell could rewrite into another flag: a quote,
-/// `{` or `}` anywhere, unless the token is one matching pair of quotes
-/// around text with no further quote. Mirrors the Lean `tokenUnsafe` and
-/// `plugins/core/index.ts::isUnsafeShellToken`.
-fn is_unsafe_shell_token(tok: &str) -> bool {
-    let chars: Vec<char> = tok.chars().collect();
-    let is_quote = |c: &char| *c == '\'' || *c == '"';
-    if chars.len() >= 2 && is_quote(&chars[0]) && chars[chars.len() - 1] == chars[0] {
-        return chars[1..chars.len() - 1].iter().any(is_quote);
-    }
-    chars.iter().any(|c| is_quote(c) || *c == '{' || *c == '}')
+/// The only characters a read-only segment may hold besides the blanks that
+/// separate its words. Quotes, globs, `$`, `\`, braces, `~` and every other
+/// character the shell could expand or reinterpret into a hidden flag fall
+/// outside it. Mirrors the Lean `plainChar` and
+/// `plugins/core/index.ts::isPlainShellChar`.
+fn is_plain_shell_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '=' | ':' | ',' | '@' | '+')
 }
 
-/// Quoting, escapes and expansions can build a flag the read-only checks
-/// never see (`-ex''ec`, `-ex\ec`, `${X}-exec`, `-{ex,}ec`), so a read-only
-/// head fails closed on any `\` or `$`, and on any token
-/// `is_unsafe_shell_token` flags. Mirrors the Lean `unsafeShellQuoting` and
-/// `plugins/core/index.ts::hasUnsafeShellQuoting`.
-fn has_unsafe_shell_quoting(segment: &str) -> bool {
-    segment.contains('\\')
-        || segment.contains('$')
-        || segment.split_whitespace().any(is_unsafe_shell_token)
+/// Every word of the segment (split on space and tab) is plain text.
+fn is_plain_shell_segment(segment: &str) -> bool {
+    segment
+        .split([' ', '\t'])
+        .all(|tok| tok.chars().all(is_plain_shell_char))
 }
 
 /// rg flags that run another program: `--pre`/`--pre-glob` (preprocessor),
@@ -5427,7 +5429,8 @@ fn is_rg_denied_arg(arg: &str) -> bool {
 
 fn is_exempt_segment(segment: &str) -> bool {
     let mut tokens: Vec<String> = segment
-        .split_whitespace()
+        .split(is_shell_blank)
+        .filter(|t| !t.is_empty())
         .map(strip_matching_quotes)
         .collect();
     // env assignment stripping
@@ -5652,14 +5655,16 @@ fn is_exempt_segment(segment: &str) -> bool {
             .map(|t| t.ends_with("gate-receipt.sh") || t.ends_with("check-include-str-targets.sh"))
             .unwrap_or(false),
         "rustc" => matches!(args.first().map(|s| s.as_str()), Some("--version" | "-V")),
-        // Plainly read-only commands: they print and never write a file. They
-        // still go through the guard when the segment holds a delete or force
-        // token, an env-assignment prefix (`LD_PRELOAD`, `RIPGREP_CONFIG_PATH`
-        // can make them run code) or quoting that could hide a flag, so a
-        // rewritten command cannot slip past the check.
+        // Plainly read-only commands: they print and never write a file. Only
+        // their plainest form is exempt: a bare head (`./ls` may be any
+        // program), no env-assignment prefix (`LD_PRELOAD`,
+        // `RIPGREP_CONFIG_PATH` can make them run code), only plain
+        // characters (quotes, globs and expansions can build a hidden flag)
+        // and no delete or force token. Anything else takes the guard.
         "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "find"
             if env_prefixed
-                || has_unsafe_shell_quoting(segment)
+                || tokens[0] != bin
+                || !is_plain_shell_segment(segment)
                 || has_denied_shell_token(segment) =>
         {
             false

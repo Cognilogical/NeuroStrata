@@ -8299,7 +8299,7 @@ export function isCodeExecTool(name: string): boolean {
  * Only an explicit allowlist passes; anything else is treated as mutating.
  */
 function stripMatchingQuotes(token: string): string {
-  const t = token.trim()
+  const t = trimShellBlanks(token)
   if (t.length >= 2) {
     const first = t[0]
     const last = t[t.length - 1]
@@ -8328,31 +8328,30 @@ function hasDeniedShellToken(segment: string): boolean {
   return DENIED_SHELL_TOKENS.some((token) => segment.includes(token))
 }
 
-/** A whitespace token the shell could rewrite into another flag: a quote,
- *  `{` or `}` anywhere, unless the token is one matching pair of quotes
- *  around text with no further quote. Mirrors
- *  `src/formal_kernel.rs::is_unsafe_shell_token`. */
-function isUnsafeShellToken(token: string): boolean {
-  const chars = Array.from(token)
-  const isQuote = (c: string): boolean => c === "'" || c === '"'
-  if (
-    chars.length >= 2 &&
-    isQuote(chars[0]) &&
-    chars[chars.length - 1] === chars[0]
-  )
-    return chars.slice(1, -1).some(isQuote)
-  return chars.some((c) => isQuote(c) || c === '{' || c === '}')
+/** The blanks bash splits words on. Unicode whitespace (U+00A0, U+0085,
+ *  U+FEFF) stays inside a word, so it never separates or ends one here.
+ *  Mirrors `src/formal_kernel.rs::is_shell_blank`. */
+function isShellBlank(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n'
 }
 
-/** Quoting, escapes and expansions can build a flag the read-only checks
- *  never see, so a read-only head fails closed on any `\` or `$`, and on any
- *  token `isUnsafeShellToken` flags. Mirrors
- *  `src/formal_kernel.rs::has_unsafe_shell_quoting`. */
-function hasUnsafeShellQuoting(segment: string): boolean {
-  return (
-    segment.includes('\\') ||
-    segment.includes('$') ||
-    segment.split(/\s+/).filter(Boolean).some(isUnsafeShellToken)
+function trimShellBlanks(text: string): string {
+  return text.replace(/^[ \t\n]+|[ \t\n]+$/g, '')
+}
+
+/** The only characters a read-only segment may hold besides the blanks that
+ *  separate its words; anything the shell could expand or reinterpret into a
+ *  hidden flag falls outside it. Mirrors
+ *  `src/formal_kernel.rs::is_plain_shell_char`. */
+function isPlainShellChar(ch: string): boolean {
+  return /^[A-Za-z0-9._\-/=:,@+]$/.test(ch)
+}
+
+/** Every word of the segment (split on space and tab) is plain text.
+ *  Mirrors `src/formal_kernel.rs::is_plain_shell_segment`. */
+function isPlainShellSegment(segment: string): boolean {
+  return Array.from(segment).every(
+    (ch) => ch === ' ' || ch === '\t' || isPlainShellChar(ch)
   )
 }
 
@@ -8370,9 +8369,12 @@ function isRgDeniedArg(arg: string): boolean {
 }
 
 function isZeroActionExemptShellSegment(segment: string): boolean {
-  const s = segment.trim()
+  const s = trimShellBlanks(segment)
   if (s.replace(/&&/g, '').includes('&')) return false
-  let tokens = s.split(/\s+/).filter(Boolean).map(stripMatchingQuotes)
+  let tokens = s
+    .split(/[ \t\n]+/)
+    .filter(Boolean)
+    .map(stripMatchingQuotes)
   let envPrefixed = false
   while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
     tokens = tokens.slice(1)
@@ -8542,10 +8544,10 @@ function isZeroActionExemptShellSegment(segment: string): boolean {
 
   if (bin === 'rustc') return args[0] === '--version' || args[0] === '-V'
 
-  // Plainly read-only commands: they print and never write a file. They
-  // still go through the guard when the segment holds a delete or force
-  // token, an env-assignment prefix or quoting that could hide a flag, so a
-  // rewritten command cannot slip past the check.
+  // Plainly read-only commands: they print and never write a file. Only
+  // their plainest form is exempt: a bare head, no env-assignment prefix,
+  // only plain characters and no delete or force token. Anything else takes
+  // the guard.
   const readOnly = [
     'cd',
     'ls',
@@ -8560,8 +8562,9 @@ function isZeroActionExemptShellSegment(segment: string): boolean {
   if (
     readOnly.includes(bin) &&
     (envPrefixed ||
-      hasUnsafeShellQuoting(segment) ||
-      hasDeniedShellToken(segment))
+      tokens[0] !== bin ||
+      !isPlainShellSegment(s) ||
+      hasDeniedShellToken(s))
   )
     return false
   if (['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep'].includes(bin))
@@ -8580,9 +8583,7 @@ function isZeroActionExemptShellSegment(segment: string): boolean {
 }
 
 function endsRedirectWord(ch: string | undefined): boolean {
-  return (
-    ch === undefined || /\s/.test(ch) || ch === ';' || ch === '|' || ch === '&'
-  )
+  return ch === undefined || isShellBlank(ch) || /^[;|&<>]$/.test(ch)
 }
 
 /**
@@ -8618,7 +8619,10 @@ function stripHarmlessRedirects(command: string): string {
         // own word (`ls 2>/dev/null`); `a2>/dev/null` keeps `a2`.
         let before = out.length
         while (before > 0 && /^[0-9]$/.test(out[before - 1])) before--
-        if (before < out.length && (before === 0 || /\s/.test(out[before - 1])))
+        if (
+          before < out.length &&
+          (before === 0 || isShellBlank(out[before - 1]))
+        )
           out.length = before
         i = end
         continue
@@ -8647,7 +8651,7 @@ export function isZeroActionExemptShellPayload(
   )
     return false
   let command = payloadOrCommand
-  const trimmed = payloadOrCommand.trim()
+  const trimmed = trimShellBlanks(payloadOrCommand)
   if (trimmed.startsWith('{')) {
     let parsed: Record<string, unknown>
     try {
@@ -8655,16 +8659,22 @@ export function isZeroActionExemptShellPayload(
     } catch {
       return false
     }
-    command = asString(parsed.command) ?? asString(parsed.cmd) ?? ''
+    // Kept untrimmed: Unicode whitespace stays part of the command, as in
+    // the kernel.
+    const pick = (value: unknown): string | undefined =>
+      typeof value === 'string' && trimShellBlanks(value) !== ''
+        ? value
+        : undefined
+    command = pick(parsed.command) ?? pick(parsed.cmd) ?? ''
   }
   if (command.includes('`') || command.includes('$(')) return false
-  const cmd = stripHarmlessRedirects(command).trim()
+  const cmd = trimShellBlanks(stripHarmlessRedirects(command))
   if (!cmd || cmd.includes('>') || cmd.includes('<')) return false
   // A lone '&' backgrounds the command; splitting on it would hide the operator.
   if (cmd.replace(/&&/g, '').includes('&')) return false
   const segments = cmd
     .split(/[;\n|&]+/)
-    .map((segment) => segment.trim())
+    .map(trimShellBlanks)
     .filter(Boolean)
   return segments.length > 0 && segments.every(isZeroActionExemptShellSegment)
 }
