@@ -40951,11 +40951,7 @@ mod snapshot_narrow_read_tests {
                 }
             ]
         });
-        std::fs::write(
-            ledger_dir.join("session_queries.json"),
-            ledger.to_string(),
-        )
-        .unwrap();
+        std::fs::write(ledger_dir.join("session_queries.json"), ledger.to_string()).unwrap();
         let project_root = std::fs::canonicalize(project_dir.path()).unwrap();
 
         async fn ready_store(project_root: &str) -> Arc<dyn VectorStore> {
