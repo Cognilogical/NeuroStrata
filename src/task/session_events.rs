@@ -3313,10 +3313,11 @@ pub(crate) mod tests {
         assert!(!is_delivered_to(&ledger, "ses-a"));
     }
 
-    /// An end through the report call ends the claim; the reply is the
-    /// route's shape (ok, did, skipped) and the session's set is dropped.
+    /// An end through the report call ends the claim; the reply has the
+    /// report reply's fields (ok, did, skipped) and the session's set is
+    /// dropped.
     #[tokio::test]
-    async fn session_report_end_ends_the_claim_in_the_route_shape() {
+    async fn session_report_end_ends_the_claim_with_the_report_reply() {
         let f = fixture().await;
         let now = chrono::Utc::now().timestamp();
         seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;

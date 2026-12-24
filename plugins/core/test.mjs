@@ -53,33 +53,6 @@ const GIT_BASH = process.platform === 'win32' ? resolveGitBash() : null
 // repo root from this file's location instead of process.cwd().
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
-/** The session report a request body carries, as the plugin posts it: a
- *  JSON-RPC `tools/call` of `neurostrata_session_report` with the report
- *  under `arguments.report`. Null for any other request. */
-function sessionReportCall(text) {
-  try {
-    const rpc = JSON.parse(text)
-    if (
-      rpc?.method === 'tools/call' &&
-      rpc.params?.name === 'neurostrata_session_report'
-    )
-      return { id: rpc.id, report: rpc.params.arguments?.report }
-  } catch {
-    // not JSON: not a report
-  }
-  return null
-}
-
-/** A daemon's answer to a session report: the reply JSON as the tool's one
- *  text content, in a JSON-RPC success with the request's id. */
-function sessionReportReply(id, reply) {
-  return {
-    jsonrpc: '2.0',
-    id,
-    result: { content: [{ type: 'text', text: JSON.stringify(reply) }] }
-  }
-}
-
 function winHookSkip() {
   return process.platform === 'win32' && !GIT_BASH
     ? "Git Bash not found via git --exec-path; hook tests need git's shell"
@@ -163,6 +136,10 @@ import {
   under,
   writeMarker
 } from '../../tests/fixtures/root-marker-layout.mjs'
+import {
+  sessionReportCall,
+  sessionReportReply
+} from '../../tests/fixtures/hook-runner-daemon.mjs'
 import {
   resolveConfig,
   findRootMarker,
@@ -20936,7 +20913,7 @@ describe('session reports go to the daemon as an MCP tool call', () => {
     }
   })
 
-  it('an old-way flush (a route POST) against a router that answers 404 drops the entry (Review Focus 5)', async () => {
+  it('a report posted to the removed /session/event path gets a 404 and is dropped (Review Focus 5)', async () => {
     // A daemon without the route: /session/event is a plain 404. The queued
     // entry is posted to the route path, as an older plugin flushes the
     // shared queue, and the drop rule both plugins share removes it.
