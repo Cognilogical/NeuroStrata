@@ -12241,13 +12241,12 @@ export async function initialize(ctx: any): Promise<void> {
       openCodeSessionStream = true
       // Events name the folder a session runs in; `projectRoot` is the main
       // checkout, so they differ in a linked worktree or a subfolder.
-      void watchOpenCodeSessions(
-        stream,
-        projectRoot,
-        agentDirFromCtx(ctx)
-      ).finally(() => {
-        openCodeSessionStream = false
-      })
+      const sessionDir = asString(ctx?.location?.directory) ?? projectRoot
+      void watchOpenCodeSessions(stream, projectRoot, sessionDir).finally(
+        () => {
+          openCodeSessionStream = false
+        }
+      )
     } catch {
       // No stream: OpenCode claims age out.
     }
