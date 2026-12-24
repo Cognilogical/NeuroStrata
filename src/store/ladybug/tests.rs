@@ -10511,6 +10511,28 @@ async fn row_identity_audit_flags_balanced_writes_and_clears_when_quiet() {
     );
 }
 
+/// #409: a schema-ready re-init retries the row-identity audit when no
+/// completed result is cached (the first-init call is pinned by
+/// `row_identity_audit_flags_balanced_writes_and_clears_when_quiet`).
+#[tokio::test]
+async fn row_identity_audit_reinit_retries_on_the_schema_ready_path() {
+    let store = retired_test_store().await;
+    *store.last_row_identity_audit.lock().unwrap() = None;
+
+    store
+        .init("probe")
+        .await
+        .expect("the schema-ready re-init succeeds");
+
+    let audit = store
+        .last_row_identity_audit()
+        .expect("the schema-ready init retried the row-identity audit");
+    assert!(
+        !audit.concurrent_writes,
+        "a quiet retried audit reports an all-clear"
+    );
+}
+
 /// #587: relink_edges scopes the mention index to the requested source, so
 /// a rule relinked under `src-a` resolves mentions only against `src-a`'s
 /// published symbols — a symbol owned by another source stays out of scope.

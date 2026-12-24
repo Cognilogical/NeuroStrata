@@ -154,7 +154,8 @@ jobs:
         formal,
         capability-ledger,
         staged-production,
-        remediation-evals
+        remediation-evals,
+        scripts
       ]
     runs-on: ubuntu-latest
     steps:
@@ -168,6 +169,7 @@ jobs:
           CAPABILITY_LEDGER: ${{ needs['capability-ledger'].result }}
           STAGED_PRODUCTION: ${{ needs['staged-production'].result }}
           REMEDIATION_EVALS: ${{ needs['remediation-evals'].result }}
+          SCRIPTS: ${{ needs.scripts.result }}
         run: |
           set -euo pipefail
           failed=0
@@ -176,7 +178,8 @@ jobs:
             "formal=$FORMAL" \
             "capability-ledger=$CAPABILITY_LEDGER" \
             "staged-production=$STAGED_PRODUCTION" \
-            "remediation-evals=$REMEDIATION_EVALS"; do
+            "remediation-evals=$REMEDIATION_EVALS" \
+            "scripts=$SCRIPTS"; do
             job="${entry%%=*}"
             result="${entry#*=}"
             if [ "$result" != "success" ]; then
@@ -279,6 +282,27 @@ jobs:
       - name: Test
         shell: bash
         run: cargo nextest run --locked -p neurostrata-mcp --partition slice:${{ matrix.shard }}/4 --test-threads=1
+
+      # Test-identity evidence for each store slice: its receipt diffs these
+      # lists against the parent commit's artifact (M3 plan D7).
+      - name: List test identities
+        if: matrix.shard == 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest list --locked -p neurostrata-mcp > nextest-list.txt
+          cargo nextest list --locked -p neurostrata-mcp --run-ignored ignored-only > nextest-ignored-list.txt
+
+      - name: Upload test lists
+        if: matrix.shard == 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-test-lists
+          path: |
+            nextest-list.txt
+            nextest-ignored-list.txt
+          if-no-files-found: error
+          retention-days: 30
 
       # The wasm crate is path-locked to the same workspace but builds its own
       # dep set (wasm-bindgen, tracing); run its unit tests explicitly so a
@@ -584,6 +608,13 @@ jobs:
         shell: bash
         run: bash scripts/remediation-eval.sh tracked-upgrades
 
+      # Every suite's expected tests must still be listed by its own command and
+      # not ignored. The shards run the tests; this notices one that was renamed,
+      # deleted or ignored.
+      - name: Registry test names
+        shell: bash
+        run: bash scripts/remediation-eval.sh --check-names
+
   # Full binary suite on the other two platforms. The suite stays report-only:
   # a platform regression shows up on the PR without blocking the merge on a
   # runner this project cannot reproduce locally, and the ubuntu test job above
@@ -764,7 +795,7 @@ jobs:
 
       - name: Store split layout report
         shell: bash
-        run: python3 scripts/verify-store-split.py layout --root .
+        run: python3 scripts/verify-store-split.py layout --root . --enforce-cycles
 
       # Store move conservation gate. A PR that adds or modifies
       # docs/superpowers/plans/*-move-map.json (with its siblings
@@ -780,6 +811,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 -I scripts/test_move_store_items.py
           python3 -I scripts/test_verify_store_move.py
           # In a stacked PR `github.base_ref` is the stack's base, not the parent branch.
           python3 -I scripts/verify-store-move.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
