@@ -35,6 +35,23 @@ use crate::store::ladybug::{
     RECOVERY_ARMS,
 };
 
+// The rest of the root paths that were `pub` or `pub(crate)` at 45b91cbd and
+// still resolve at the root today.
+use crate::store::ladybug::{
+    active_generations_by_source_of, bridge_enrichment_counter_for_tests, edge_specs,
+    effective_valid_to, engine_in_flight, engine_stats, escape_ladybug_string, exact_dot_scores,
+    extract_row_updated_at_epoch, has_exact_edge_targets, has_foreign_mesh_origin,
+    is_active_scoped_row, is_retired_at, managed_projection_probe, parse_valid_to_epoch,
+    parse_valid_to_value, reserve_normative_and_expansion_slots,
+    reset_bridge_enrichment_counter_for_tests, revalidate_lexical_snapshot_page, row_source_key,
+    search_lexical_paged, set_bridge_enrichment_test_active, ActiveGenerations, CallerScope,
+    EdgeSpec, HybridDomainSearchRequest, KnownIds, LadybugStore, MultiFormMemoryRetrieval,
+    OntobugCatalogOnConn, OpenProvenance, SearchPage, SearchVisibility, TantivyLexicalRequest,
+    ENGINE_CALLS_FINISHED, ENGINE_CALLS_STARTED, QUARANTINE_NAMESPACE, READ_TURNS_BUSY,
+    READ_TURNS_BUSY_TEST_LOCK, STAGING_TTL_SECS, VAULT_IMPORTER_AGENT, WRITES_ABANDONED,
+    WRITE_COLLISIONS,
+};
+
 // M3 re-exports: section 2 of the identity/migration plan, `pub` after the move.
 use crate::store::ladybug::{
     embedding_identity_refusal_message, needs_primary_key_rebuild, restart_to_apply_message,
@@ -107,4 +124,69 @@ const _: () = {
     let _ = ROW_IDENTITY_AUDIT_BUDGET;
     let _ = ROW_IDENTITY_AUDIT_PAGE_SIZE;
     let _ = ROW_IDENTITY_AUDIT_LOG_SAMPLE;
+};
+
+/// The remaining root paths from 45b91cbd that still exist.
+const _: () = {
+    let _: fn(&serde_json::Value) -> Option<i64> = extract_row_updated_at_epoch;
+    let _: fn(&[f32], &[(String, Vec<f32>)]) -> Vec<(String, f32)> = exact_dot_scores;
+    let _: fn(
+        &lbug::Connection,
+        &str,
+    ) -> (
+        std::collections::HashMap<String, i64>,
+        std::collections::HashSet<i64>,
+        Option<i64>,
+    ) = active_generations_by_source_of;
+    let _: fn(
+        &str,
+        &str,
+        &str,
+        &serde_json::Value,
+        &std::collections::HashMap<String, i64>,
+        &std::collections::HashSet<i64>,
+        Option<i64>,
+    ) -> Option<String> = is_active_scoped_row;
+    let _: for<'a> fn(&'a serde_json::Value) -> Option<&'a str> = row_source_key;
+    let _: fn(Vec<crate::traits::SearchResult>, usize) -> Vec<crate::traits::SearchResult> =
+        reserve_normative_and_expansion_slots;
+    let _: fn(&serde_json::Value) -> Vec<EdgeSpec> = edge_specs;
+    let _: fn(&serde_json::Value) -> bool = has_exact_edge_targets;
+    let _: fn(&str) -> String = escape_ladybug_string;
+    let _: fn(&serde_json::Value) -> bool = has_foreign_mesh_origin;
+    let _: fn(&str, &str) = managed_projection_probe::record;
+    let _ = revalidate_lexical_snapshot_page;
+    let _ = search_lexical_paged;
+    let _: fn(bool) = set_bridge_enrichment_test_active;
+    let _: fn() = reset_bridge_enrichment_counter_for_tests;
+    let _: fn() -> usize = bridge_enrichment_counter_for_tests;
+    let _: fn() -> u64 = engine_in_flight;
+    let _: fn() -> String = engine_stats;
+    let _: fn(&serde_json::Value, i64) -> bool = is_retired_at;
+    let _: fn(&serde_json::Value) -> Option<i64> = parse_valid_to_value;
+    let _: fn(&serde_json::Value) -> Option<i64> = parse_valid_to_epoch;
+    let _: fn(&serde_json::Value, i64) -> Option<i64> = effective_valid_to;
+
+    let _: i64 = STAGING_TTL_SECS;
+    let _: &str = VAULT_IMPORTER_AGENT;
+    let _: &str = QUARANTINE_NAMESPACE;
+    let _: &'static std::sync::atomic::AtomicU64 = &ENGINE_CALLS_STARTED;
+    let _: &'static std::sync::atomic::AtomicU64 = &ENGINE_CALLS_FINISHED;
+    let _: &'static std::sync::atomic::AtomicU64 = &WRITES_ABANDONED;
+    let _: &'static std::sync::atomic::AtomicU64 = &WRITE_COLLISIONS;
+    let _: &'static std::sync::atomic::AtomicU64 = &READ_TURNS_BUSY;
+    let _: &'static tokio::sync::Mutex<()> = &READ_TURNS_BUSY_TEST_LOCK;
+
+    let _ = std::mem::size_of::<SearchVisibility>();
+    let _ = std::mem::size_of::<CallerScope<'static>>();
+    let _ = std::mem::size_of::<SearchPage>();
+    let _ = std::mem::size_of::<OpenProvenance>();
+    let _ = std::mem::size_of::<TantivyLexicalRequest<'static>>();
+    let _ = std::mem::size_of::<HybridDomainSearchRequest<'static>>();
+    let _ = std::mem::size_of::<LadybugStore>();
+    let _ = std::mem::size_of::<ActiveGenerations>();
+    let _ = std::mem::size_of::<KnownIds<'static>>();
+    let _ = std::mem::size_of::<EdgeSpec>();
+    let _ = std::mem::size_of::<MultiFormMemoryRetrieval>();
+    let _ = std::mem::size_of::<OntobugCatalogOnConn>();
 };
