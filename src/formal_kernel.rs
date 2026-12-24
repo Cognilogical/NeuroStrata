@@ -4943,7 +4943,8 @@ mod kani_proofs {
 /// segment of the payload is a provably read-only / verification command.
 /// Handles JSON unwrapping, lone-`&` rejection, quote stripping, short-option
 /// bundling, forced refspecs, destructive push flags, and attached `gh api`
-/// write flags. Mirrors `plugins/core/index.ts::isZeroActionExemptShellSegment`.
+/// write flags. Redirects to `/dev/null` and fd duplications (`2>&1`) are
+/// dropped first; any other redirect fails closed. Mirrors `plugins/core/index.ts::isZeroActionExemptShellSegment`.
 pub fn evaluate_shell_exemption(payload: &str) -> bool {
     let trimmed = payload.trim();
     // action_type is checked by the caller; here payload may be JSON or raw.
@@ -4959,13 +4960,12 @@ pub fn evaluate_shell_exemption(payload: &str) -> bool {
     } else {
         trimmed.to_string()
     };
-    let cmd = command.trim();
-    if cmd.is_empty()
-        || cmd.contains('`')
-        || cmd.contains("$(")
-        || cmd.contains('>')
-        || cmd.contains('<')
-    {
+    if command.contains('`') || command.contains("$(") {
+        return false;
+    }
+    let stripped = strip_harmless_redirects(&command);
+    let cmd = stripped.trim();
+    if cmd.is_empty() || cmd.contains('>') || cmd.contains('<') {
         return false;
     }
     // reject lone '&' (background operator) but allow '&&'
@@ -4983,6 +4983,70 @@ pub fn evaluate_shell_exemption(payload: &str) -> bool {
         return false;
     }
     segments.iter().all(|s| is_exempt_segment(s))
+}
+
+/// A character that ends a redirect target word.
+fn ends_redirect_word(ch: Option<&char>) -> bool {
+    match ch {
+        None => true,
+        Some(c) => c.is_whitespace() || matches!(c, ';' | '|' | '&'),
+    }
+}
+
+/// Drops the redirects that cannot write a file: `>` or `>>` to `/dev/null`
+/// (optionally after an fd number, e.g. `2>/dev/null`) and fd duplications
+/// such as `2>&1` or `>&2`. Every other redirect keeps its `>` or `<`, so the
+/// caller still fails closed on it. Mirrors
+/// `plugins/core/index.ts::stripHarmlessRedirects`.
+fn strip_harmless_redirects(command: &str) -> String {
+    const NULL_DEVICE: [char; 9] = ['/', 'd', 'e', 'v', '/', 'n', 'u', 'l', 'l'];
+    let chars: Vec<char> = command.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '>' {
+            let mut end = None;
+            if chars.get(i + 1) == Some(&'&') {
+                let mut k = i + 2;
+                while k < chars.len() && chars[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k > i + 2 && ends_redirect_word(chars.get(k)) {
+                    end = Some(k);
+                }
+            } else {
+                let mut j = i + 1;
+                if chars.get(j) == Some(&'>') {
+                    j += 1;
+                }
+                while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                    j += 1;
+                }
+                if chars.len() >= j + NULL_DEVICE.len()
+                    && chars[j..j + NULL_DEVICE.len()] == NULL_DEVICE
+                    && ends_redirect_word(chars.get(j + NULL_DEVICE.len()))
+                {
+                    end = Some(j + NULL_DEVICE.len());
+                }
+            }
+            if let Some(end) = end {
+                // An fd number is part of the redirect only when it stands as
+                // its own word (`ls 2>/dev/null`); `a2>/dev/null` keeps `a2`.
+                let digits = out.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+                if digits > 0 {
+                    let before = out.len() - digits;
+                    if before == 0 || out[before - 1].is_whitespace() {
+                        out.truncate(before);
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.into_iter().collect()
 }
 
 /// Minimal strict JSON reader for the shell-exemption decision. The kernel is
@@ -5530,6 +5594,17 @@ fn is_exempt_segment(segment: &str) -> bool {
             .map(|t| t.ends_with("gate-receipt.sh") || t.ends_with("check-include-str-targets.sh"))
             .unwrap_or(false),
         "rustc" => matches!(args.first().map(|s| s.as_str()), Some("--version" | "-V")),
+        // Plainly read-only commands: they print and never write a file.
+        "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" => true,
+        // `--pre` runs a preprocessor command on every searched file.
+        "rg" => !args.iter().any(|a| a.starts_with("--pre")),
+        // find's actions that run commands, delete, or write files.
+        "find" => !args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fls"
+            ) || a.starts_with("-fprint")
+        }),
         _ => false,
     }
 }

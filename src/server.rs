@@ -17693,6 +17693,114 @@ mod tests {
         );
     }
 
+    /// Plainly read-only shell commands skip the guard's mutating path: no
+    /// claimed task needed, no Breath gate and no claim renewal. A mutating
+    /// command with the same arguments still takes every one of those paths.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guard_validate_lets_read_only_shell_skip_the_mutating_path() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let vector = StubEmbedder.embed("task").await.unwrap();
+        let call = |command: &str, mutations: u64| {
+            serde_json::json!({
+                "namespace": "probe",
+                "action_type": "bash",
+                "payload": serde_json::json!({ "command": command }).to_string(),
+                "cwd": "/wt/a",
+                "session_id": "ses_A",
+                "worktree": "/wt/a",
+                "mutations_since_note": mutations
+            })
+        };
+        let guard = |args: Value| {
+            let store = store.clone();
+            async move {
+                handle_guard_validate(args, store, Arc::new(StubEmbedder), recording_bus().0).await
+            }
+        };
+        let rejected = |reply: &str| guard_bucket(reply) == "DeterministicReject";
+
+        // A task-enabled namespace with no claimed task.
+        let mut open = payload("task-open");
+        open.memory_type = "task".to_string();
+        open.metadata = serde_json::json!({ "task": { "status": "open" } });
+        store
+            .upsert("probe", "task-open", vector.clone(), open)
+            .await
+            .unwrap();
+        for command in ["ls -la", "cd src && grep -rn x . 2>/dev/null | head"] {
+            let reply = guard(call(command, 0)).await;
+            assert!(!rejected(&reply), "{command} needs no claim: {reply}");
+        }
+        for command in ["rm x", "ls > out.txt"] {
+            let reply = guard(call(command, 0)).await;
+            assert!(
+                reply.contains("Zero-Action Start: no claimed"),
+                "{command} still needs a claim: {reply}"
+            );
+        }
+
+        // A claimed task whose lease is due for renewal, with the Breath
+        // counter at its limit.
+        let stale_seen =
+            (chrono::Utc::now() - chrono::Duration::minutes(10)).format("%Y-%m-%dT%H:%M:%SZ");
+        let claim = crate::task::claim::Claim {
+            holder: crate::task::claim::Holder {
+                session_id: "ses_A".to_string(),
+                agent_id: None,
+            },
+            worktree: Some("/wt/a".to_string()),
+            branch: None,
+            claimed_at: Some(stale_seen.to_string()),
+            last_claimed_at: None,
+            earlier_claims: vec![],
+            seen_at: Some(stale_seen.to_string()),
+            ended: None,
+            revived_at: None,
+            end_event_ids: vec![],
+            history: vec![],
+            legacy: false,
+            corrupt_downgraded: false,
+        };
+        let mut task = serde_json::Map::new();
+        task.insert("status".into(), serde_json::json!("in_progress"));
+        crate::task::claim::write_claim(&mut task, &claim, Some("agent"));
+        let mut claimed = payload("task-A");
+        claimed.memory_type = "task".to_string();
+        claimed.metadata = serde_json::json!({ "task": Value::Object(task) });
+        store
+            .upsert("probe", "task-A", vector, claimed)
+            .await
+            .unwrap();
+        let seen_at = || {
+            let store = store.clone();
+            async move {
+                let (_, row) = store.get("probe", "task-A").await.unwrap().expect("task");
+                crate::task::claim::read_claim(&row.metadata["task"])
+                    .expect("claim")
+                    .seen_at
+            }
+        };
+
+        let reply = guard(call("cat README.md", 5)).await;
+        assert!(!rejected(&reply), "no Breath gate for a read: {reply}");
+        assert_eq!(
+            seen_at().await.as_deref(),
+            Some(stale_seen.to_string().as_str()),
+            "a read-only command does not renew the claim"
+        );
+
+        let reply = guard(call("rm x", 5)).await;
+        assert!(
+            reply.contains("BreathRequired:"),
+            "a mutating command meets the Breath gate: {reply}"
+        );
+        assert_ne!(
+            seen_at().await.as_deref(),
+            Some(stale_seen.to_string().as_str()),
+            "a mutating command renews the claim"
+        );
+    }
+
     /// A store with one rule and one in_progress task for `ses_A` in `/wt/a`,
     /// plus guard arguments for a write from that session.
     async fn guard_store_with_claimed_task() -> (

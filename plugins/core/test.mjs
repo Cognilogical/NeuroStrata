@@ -10448,8 +10448,13 @@ describe('isZeroActionExemptShellPayload (read-only / verification commands)', (
     )
     assert.equal(
       f('bash', 'git status | grep foo'),
+      true,
+      'grep is a plainly read-only command'
+    )
+    assert.equal(
+      f('bash', 'git status | xargs rm'),
       false,
-      'grep is not exempt'
+      'a mutating pipe segment keeps the call mutating'
     )
     assert.equal(f('bash', 'echo $(whoami)'), false)
     assert.equal(f('bash', 'echo `date`'), false)

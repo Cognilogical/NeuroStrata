@@ -942,8 +942,9 @@ export declare function isSubagentEvent(event: any): boolean;
 export declare function isCodeExecTool(name: string): boolean;
 /**
  * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirection
- * and chains containing any mutating segment fail closed.
+ * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirects
+ * other than to `/dev/null` or between fds, and chains containing any
+ * mutating segment fail closed.
  */
 export declare function isZeroActionExemptShellPayload(actionType: string, payloadOrCommand: string): boolean;
 export interface CodeModeInspection {

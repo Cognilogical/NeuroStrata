@@ -6809,12 +6809,73 @@ function isZeroActionExemptShellSegment(segment) {
     }
     if (bin === 'rustc')
         return args[0] === '--version' || args[0] === '-V';
+    // Plainly read-only commands: they print and never write a file.
+    if (['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep'].includes(bin))
+        return true;
+    // `--pre` runs a preprocessor command on every searched file.
+    if (bin === 'rg')
+        return !args.some((arg) => arg.startsWith('--pre'));
+    // find's actions that run commands, delete, or write files.
+    if (bin === 'find')
+        return !args.some((arg) => ['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fls'].includes(arg) || arg.startsWith('-fprint'));
     return false;
+}
+function endsRedirectWord(ch) {
+    return (ch === undefined || /\s/.test(ch) || ch === ';' || ch === '|' || ch === '&');
+}
+/**
+ * Drops the redirects that cannot write a file: `>` or `>>` to `/dev/null`
+ * (optionally after an fd number, e.g. `2>/dev/null`) and fd duplications
+ * such as `2>&1` or `>&2`. Every other redirect keeps its `>` or `<`, so the
+ * caller still fails closed on it. Mirrors
+ * `src/formal_kernel.rs::strip_harmless_redirects`.
+ */
+function stripHarmlessRedirects(command) {
+    const chars = Array.from(command);
+    const out = [];
+    let i = 0;
+    while (i < chars.length) {
+        if (chars[i] === '>') {
+            let end;
+            if (chars[i + 1] === '&') {
+                let k = i + 2;
+                while (k < chars.length && /^[0-9]$/.test(chars[k]))
+                    k++;
+                if (k > i + 2 && endsRedirectWord(chars[k]))
+                    end = k;
+            }
+            else {
+                let j = i + 1;
+                if (chars[j] === '>')
+                    j++;
+                while (chars[j] === ' ' || chars[j] === '\t')
+                    j++;
+                if (chars.slice(j, j + 9).join('') === '/dev/null' &&
+                    endsRedirectWord(chars[j + 9]))
+                    end = j + 9;
+            }
+            if (end !== undefined) {
+                // An fd number is part of the redirect only when it stands as its
+                // own word (`ls 2>/dev/null`); `a2>/dev/null` keeps `a2`.
+                let before = out.length;
+                while (before > 0 && /^[0-9]$/.test(out[before - 1]))
+                    before--;
+                if (before < out.length && (before === 0 || /\s/.test(out[before - 1])))
+                    out.length = before;
+                i = end;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i++;
+    }
+    return out.join('');
 }
 /**
  * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirection
- * and chains containing any mutating segment fail closed.
+ * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirects
+ * other than to `/dev/null` or between fds, and chains containing any
+ * mutating segment fail closed.
  */
 export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
     if (!['bash', 'shell', 'command', 'exec'].includes(String(actionType).toLowerCase()))
@@ -6831,12 +6892,10 @@ export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
         }
         command = asString(parsed.command) ?? asString(parsed.cmd) ?? '';
     }
-    const cmd = command.trim();
-    if (!cmd ||
-        cmd.includes('`') ||
-        cmd.includes('$(') ||
-        cmd.includes('>') ||
-        cmd.includes('<'))
+    if (command.includes('`') || command.includes('$('))
+        return false;
+    const cmd = stripHarmlessRedirects(command).trim();
+    if (!cmd || cmd.includes('>') || cmd.includes('<'))
         return false;
     // A lone '&' backgrounds the command; splitting on it would hide the operator.
     if (cmd.replace(/&&/g, '').includes('&'))
