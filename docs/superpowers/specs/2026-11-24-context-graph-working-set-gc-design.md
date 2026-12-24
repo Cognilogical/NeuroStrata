@@ -1064,12 +1064,9 @@ state (`task_header`, `PinnedRoot`, `YoungGen`, `edges`, `EvictedStub`,
   but does not carry:
   `[NeuroStrata Golden Rules Not Shown] count=<N> | ids:<id>,... | expand:<...>`.
   The `ids:` manifest is capped at `GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512`
-  UTF-8 bytes and ends with `...` when capped. `expand:` names
-  `neurostrata_get_memory (namespace global, else <ns>)` when every listed id
-  is a fetchable memory id (global first, the order the daemon's collector
-  picks a rule when both namespaces hold the id), `neurostrata_get_snapshot` when every listed id is
-  opaque (or the manifest is capped), and both with per-tool counts when the
-  manifest mixes fetchable memory ids and ids only a snapshot explains.
+  UTF-8 bytes and ends with `...` when capped. `expand:` always names
+  `neurostrata_get_snapshot`, which sends every rule whole; an id alone does
+  not say which namespace holds the rule, so the line names no lookup by id.
 
 2. **`renderWorkingSetDeltaFrame(state, activeSession, options)`**:
    - Canonical layout when `omitImmortalRules: true`:
