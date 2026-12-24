@@ -531,6 +531,99 @@ class MoveTest(MoveCase):
         (base / ROOT_REL).write_bytes(b"pub fn moved() {}\r\n")
         self.assertRefused(base, head, config, "CRLF")
 
+    def _refuse_with_artifact(self, index, path, needle, name):
+        base, head, config = self._move_one("pub fn moved() {}\n", name=name)
+        real = self.artifacts
+        paths = list(real(head.name))
+        paths[index] = path(head, paths)
+        self.artifacts = lambda _name: tuple(paths)
+        before = self.text(head, ROOT_REL)
+        try:
+            self.assertRefused(base, head, config, needle)
+        finally:
+            self.artifacts = real
+        self.assertEqual(self.text(head, ROOT_REL), before)
+        return head
+
+    def test_mod_anchor_inside_an_inline_module_is_refused(self):
+        base, head, config = self._move_one(
+            "mod tests {\n    mod helper;\n}\n\npub fn moved() {}\n"
+        )
+        config["mod_anchor"] = "mod:store::ladybug::tests::helper"
+        self.assertRefused(base, head, config, "not a root module declaration")
+
+    def test_artifact_under_a_symlinked_grandparent_is_refused(self):
+        (self.tmp / "outside" / "sub").mkdir(parents=True)
+        (self.tmp / "linked").symlink_to(self.tmp / "outside")
+        self._refuse_with_artifact(
+            0, lambda *_: self.tmp / "linked" / "sub" / "map.json", "symlink", "gp"
+        )
+        self.assertEqual(list((self.tmp / "outside" / "sub").iterdir()), [])
+
+    def test_artifact_path_with_a_parent_step_is_refused(self):
+        self._refuse_with_artifact(
+            0, lambda *_: f"{self.tmp}/gp/../map.json", "'..'", "dots"
+        )
+
+    def test_artifact_that_is_not_json_is_refused(self):
+        self._refuse_with_artifact(
+            0, lambda head, _: head / ROOT_REL, ".json", "collide"
+        )
+
+    def test_artifacts_must_be_three_files(self):
+        self._refuse_with_artifact(
+            0, lambda _, paths: paths[1], "distinct", "same"
+        )
+
+    def test_narrowing_a_commented_visibility_is_refused(self):
+        base, head, config = self._move_one(
+            "pub(/* keep */ crate) fn moved() {}\n", visibility=""
+        )
+        del config["items"][0]["import"]
+        self.assertRefused(base, head, config, "comment inside")
+
+    def test_rustfmt_may_not_rewrite_an_unmoved_item(self):
+        base, head, config = self._move_one(
+            "pub struct Keep{value:u32,other:u32}\n\npub fn moved() {}\n"
+        )
+        before = self.text(head, ROOT_REL)
+        result = self.move(base, head, config, "--rustfmt")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("unmoved item changed", result.stderr)
+        self.assertEqual(self.text(head, ROOT_REL), before)
+
+    def test_inner_attribute_sharing_the_first_items_line_is_refused(self):
+        base, head, config = self._move_one("#![allow(dead_code)] pub fn moved() {}\n")
+        self.assertRefused(base, head, config, "inner attribute")
+
+    def test_root_imports_follow_the_module_declarations(self):
+        base = self.make_root(
+            "order-base",
+            "mod existing;\n\npub fn moved() {}\n",
+            {"src/store/ladybug/existing.rs": "pub fn e() {}\n"},
+        )
+        head = self.copy_root(base, "order-head")
+        _, _, config = self._move_one("", name="order-config")
+        self.assertMoved(base, head, config)
+        root = self.text(head, ROOT_REL)
+        self.assertLess(root.index("mod child;"), root.index("use self::child"), root)
+
+    def test_a_failed_write_leaves_no_new_directories(self):
+        base, head, config = self._move_one("pub fn moved() {}\n")
+        self.artifacts(head.name)[1].mkdir()
+        self.assertNotEqual(self.move(base, head, config).returncode, 0)
+        self.assertFalse((head / "src" / "store" / "ladybug").exists())
+
+    def test_an_encoding_failure_restores_the_tree(self):
+        base, head, config = self._move_one("pub fn moved() {}\n")
+        config["reason"] = "bad\ud800reason"
+        config["items"][0]["visibility"] = "pub(super)"
+        before = self.text(head, ROOT_REL)
+        result = self.move(base, head, config)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.text(head, ROOT_REL), before)
+
     def test_trailing_comment_stays_in_source(self):
         main = (
             "pub fn keep() -> u32 {\n"

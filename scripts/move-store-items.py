@@ -533,13 +533,13 @@ def _visibility_edit(source, tokens, decl_idx, vis_start, vis_end, visibility, s
     if vis_start is not None:
         start = tokens[vis_start].start
         end = tokens[vis_end - 1].end
+        if "//" in source[start:end] or "/*" in source[start:end]:
+            raise MoveError("a comment inside a visibility cannot be rewritten")
         if visibility == "":
             limit = tokens[vis_end].start if vis_end < len(tokens) else span_end
             while end < limit and source[end].isspace():
                 end += 1
             return start, end, ""
-        if "//" in source[start:end] or "/*" in source[start:end]:
-            raise MoveError("a comment inside a visibility cannot be rewritten")
         gap_end = tokens[decl_idx].start if decl_idx < len(tokens) else end
         if "\n" in source[start:gap_end] and not source[end:gap_end].strip():
             return start, gap_end, visibility + " "
@@ -685,15 +685,23 @@ def _before_first_item(base_items, base_tokens):
     That is just above the first item, so it follows the file's inner docs and
     attributes and precedes any `cfg(test)` module.
     """
-    starts = [
-        base_tokens[item["key"]][0].line
-        for item in base_items
-        if item["file"] == STORE_ROOT_REL
-        and item["module"] == STORE_MODULE
-        and item["kind"] != "inner_attr"
-        and base_tokens[item["key"]][0].kind != "doc_inner"
-    ]
-    return min(starts) - 1 if starts else 0
+    starts, inner_end = [], 0
+    for item in base_items:
+        if item["file"] != STORE_ROOT_REL or item["module"] != STORE_MODULE:
+            continue
+        tokens = base_tokens[item["key"]]
+        if item["kind"] == "inner_attr" or tokens[0].kind == "doc_inner":
+            inner_end = max(inner_end, tokens[-1].line)
+        else:
+            starts.append(tokens[0].line)
+    if not starts:
+        return inner_end
+    if min(starts) <= inner_end:
+        raise MoveError(
+            "cannot place a declaration: the first item shares a line with an "
+            "inner attribute or doc"
+        )
+    return min(starts) - 1
 
 
 def _lines(uses):
@@ -911,7 +919,12 @@ def build(base_root, out_root, config, rustfmt=False):
         pad = True
         if config["mod_anchor"]:
             item = by_key.get(config["mod_anchor"])
-            if item is None or item["kind"] != "mod" or item["file"] != STORE_ROOT_REL:
+            if (
+                item is None
+                or item["kind"] != "mod"
+                or item["file"] != STORE_ROOT_REL
+                or item["module"] != STORE_MODULE
+            ):
                 raise MoveError(
                     f"mod_anchor: {config['mod_anchor']} is not a root module declaration"
                 )
@@ -935,7 +948,18 @@ def build(base_root, out_root, config, rustfmt=False):
         anchor = _last_end(
             base_items, base_tokens, STORE_ROOT_REL, STORE_MODULE, ("use",)
         )
-        anchor = anchor or _before_first_item(base_items, base_tokens)
+        anchor = (
+            anchor
+            or _last_end(
+                base_items,
+                base_tokens,
+                STORE_ROOT_REL,
+                STORE_MODULE,
+                ("mod",),
+                production_only=True,
+            )
+            or _before_first_item(base_items, base_tokens)
+        )
         _insert(root, anchor - 1, 1, True, _lines(root_uses))
 
     created = {}
@@ -1001,6 +1025,8 @@ def build(base_root, out_root, config, rustfmt=False):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8", newline="\n")
         if rustfmt:
+            # The scanner refuses `#[path]`, which rustfmt would follow.
+            _scan(stage)
             outputs.update(_rustfmt_staged(stage, outputs))
         after_items, after_tokens = _scan(stage)
         try:
@@ -1118,6 +1144,16 @@ def artifacts(result, after_items, after_tokens, config):
         additions.append({"key": key, "hash": other["hash"]})
     additions.sort(key=lambda entry: entry["key"])
 
+    after_hashes = {other["key"]: other["hash"] for other in after_items}
+    for item in base_items:
+        key = item["key"]
+        if key in moved or item["kind"] in ADDED_KINDS:
+            continue
+        if after_hashes.get(key) != item["hash"]:
+            raise MoveError(
+                f"unmoved item changed: {key} (is the tree rustfmt-clean?)"
+            )
+
     base_context = _context_lookup(base_items, base_tokens)
     after_context = _context_lookup(after_items, after_tokens)
     changes = []
@@ -1186,16 +1222,19 @@ def artifacts(result, after_items, after_tokens, config):
     }
 
 
-def _preflight_artifact(path, out_root):
+def _preflight_artifact(path):
+    """A `.json` file reached through no symlink and no `..`.
+
+    Only a link directly under `/` is followed: that is the machine's own
+    layout (macOS `/var`, `/tmp`), not something a caller can plant.
+    """
+    if ".." in Path(path).parts:
+        raise MoveError(f"artifact path must not contain '..': {path}")
     target = Path(os.path.abspath(path))
-    # The file and its directory, and every directory under --root. Higher up,
-    # a symlink is the machine's own layout (macOS /var), not the artifact's.
-    checked = [target, target.parent]
-    root = Path(os.path.abspath(out_root))
-    if root in target.parents:
-        checked += [parent for parent in target.parents if root in parent.parents]
-    for candidate in checked:
-        if candidate.is_symlink():
+    if target.suffix != ".json":
+        raise MoveError(f"artifact path must end in .json: {path}")
+    for candidate in [target, *target.parents]:
+        if candidate.parent != candidate.parent.parent and candidate.is_symlink():
             raise MoveError(f"refusing to write through a symlink: {candidate}")
 
 
@@ -1211,7 +1250,7 @@ def _write_json(path, doc):
     )
 
 
-def _restore(originals):
+def _restore(originals, missing_dirs):
     for path, data in originals.items():
         try:
             if data is not None:
@@ -1220,13 +1259,21 @@ def _restore(originals):
                 path.unlink()
         except OSError as exc:
             print(f"move-store-items: could not restore {path}: {exc}", file=sys.stderr)
+    for directory in missing_dirs:
+        try:
+            directory.rmdir()
+        except OSError:
+            pass  # never created, or no longer empty
 
 
 def run(base, root, config, map_path, delta_path, visibility_path, rustfmt=False):
     base_root, out_root = Path(base), Path(root)
     document = load_config(config)
-    for path in (map_path, delta_path, visibility_path):
-        _preflight_artifact(path, out_root)
+    artifact_paths = (map_path, delta_path, visibility_path)
+    for path in artifact_paths:
+        _preflight_artifact(path)
+    if len({os.path.abspath(path) for path in artifact_paths}) != 3:
+        raise MoveError("the three artifact paths must be distinct")
     result = build(base_root, out_root, document, rustfmt)
     derived = result["derived"]
     artifacts_ = (
@@ -1242,13 +1289,20 @@ def run(base, root, config, map_path, delta_path, visibility_path, rustfmt=False
     originals = {
         path: path.read_bytes() if path.is_file() else None for path in targets
     }
+    missing_dirs = sorted(
+        {parent for path in targets for parent in path.parents if not parent.exists()},
+        key=lambda parent: len(parent.parts),
+        reverse=True,
+    )
     try:
         for rel, text in sorted(result["outputs"].items()):
             _write_tree_file(out_root, rel, text)
         for path, doc in artifacts_:
             _write_json(path, doc)
-    except (MoveError, OSError) as exc:
-        _restore(originals)
+    except BaseException as exc:
+        _restore(originals, missing_dirs)
+        if not isinstance(exc, Exception):
+            raise
         raise MoveError(f"nothing was moved, a write failed: {exc}") from exc
     return result, derived
 
