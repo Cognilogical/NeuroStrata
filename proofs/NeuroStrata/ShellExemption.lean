@@ -100,14 +100,15 @@ def matchRedirect : List Char → Option (List Char)
   | '>' :: rest => afterNull (rest.dropWhile isBlank)
   | rest => afterNull (rest.dropWhile isBlank)
 
-/-- An fd number stands as its own word: start of output or a shell blank. -/
+/-- Rust `starts_fd_word`: an fd number starts a word at the start of output
+    or after a shell blank or a chain operator (`;`, `|`, `&`), so
+    `ls;2>/dev/null cat a` drops the `2`. -/
 def standsAlone : List Char → Bool
   | [] => true
-  | d :: _ => isShellBlank d
+  | d :: _ => isShellBlank d || d == ';' || d == '|' || d == '&'
 
 /-- On the reversed output: a trailing fd number is removed only when it
-    stands as its own word (`ls 2>/dev/null` drops `2`, `a2>/dev/null`
-    keeps `a2`). -/
+    starts a word (`ls 2>/dev/null` drops `2`, `a2>/dev/null` keeps `a2`). -/
 def dropFd : List Char → List Char
   | [] => []
   | c :: cs =>
@@ -476,12 +477,15 @@ def plainChar (c : Char) : Bool :=
 def plainSegment (seg : String) : Bool :=
   seg.toList.all (fun c => plainChar c || isBlank c)
 
-/-- rg flags that run another program (Rust `RG_DENIED_FLAGS` and
-    `is_rg_denied_arg`): `--pre`/`--pre-glob`, `--hostname-bin`,
-    `--search-zip`, and any short-option token holding `z`. -/
+/-- Rust `RG_DENIED_FLAGS`: rg long flags that run another program. -/
+def rgDeniedLong : List String :=
+  ["--pre", "--pre-glob", "--hostname-bin", "--search-zip"]
+
+/-- Rust `is_rg_denied_arg`: a denied long flag, exactly or as `flag=value`
+    (so `--pretty` stays allowed), or any short-option token holding `z`
+    (`-z` is `--search-zip` and may sit in a bundle such as `-nz`). -/
 def rgForbidden (a : String) : Bool :=
-  a.startsWith "--pre" || a.startsWith "--hostname-bin" ||
-  a.startsWith "--search-zip" ||
+  rgDeniedLong.any (fun f => a == f || a.startsWith (f ++ "=")) ||
   (a.startsWith "-" && !a.startsWith "--" && a.contains 'z')
 
 /-- find actions that run commands, delete, or write files. -/
@@ -588,11 +592,23 @@ theorem rg_forbidden_nonexempt (args : List String) (a : String)
   cases plainSegment seg <;> cases evaluateShellExemption seg <;>
     simp [this, readOnlyHeads]
 
-/-- rg with a `--pre` preprocessor is non-exempt. -/
+/-- rg with a `--pre` preprocessor (`--pre` or `--pre=…`) is non-exempt. -/
 theorem rg_pre_nonexempt (args : List String) (a : String)
-    (seg : String) (hm : a ∈ args) (hp : a.startsWith "--pre" = true) :
+    (seg : String) (hm : a ∈ args)
+    (hp : (a == "--pre" || a.startsWith "--pre=") = true) :
     readOnlyVerdict seg "rg" args = some false :=
-  rg_forbidden_nonexempt args a seg hm (by simp [rgForbidden, hp])
+  rg_forbidden_nonexempt args a seg hm (by
+    simp only [rgForbidden, rgDeniedLong, List.any_cons, Bool.or_eq_true] at hp ⊢
+    exact Or.inl (Or.inl hp))
+
+/-- Concrete: denied rg flags match exactly or with `=value`; an unrelated
+    flag that shares a prefix stays allowed. -/
+theorem rgForbidden_examples :
+    rgForbidden "--pre" = true ∧ rgForbidden "--pre=cat" = true ∧
+    rgForbidden "--pre-glob=x" = true ∧ rgForbidden "--search-zip" = true ∧
+    rgForbidden "--hostname-bin=./x" = true ∧ rgForbidden "-uz" = true ∧
+    rgForbidden "--pretty" = false ∧ rgForbidden "--prefix" = false := by
+  native_decide
 
 /-- The read-only arms add verdicts only for their own heads. -/
 theorem readOnlyVerdict_other_heads (seg head : String) (args : List String)
@@ -763,7 +779,13 @@ def readOnlyParityCases : List (String × String) :=
     ("devnull_twice", "ls 2>/dev/null >/dev/null"),
     ("devnull_glued_twice", "ls >/dev/null>/dev/null"),
     ("devnull_glued_input", "ls >/dev/null<f"),
-    ("devnull_nbsp", "cat a >/dev/null\u00A0x") ]
+    ("devnull_nbsp", "cat a >/dev/null\u00A0x"),
+    ("rg_pretty", "rg --pretty x src"),
+    ("rg_uz", "rg -uz x"),
+    ("semi_fd2_devnull", "ls;2>/dev/null cat a"),
+    ("pipe_fd2_devnull", "ls|2>/dev/null cat a"),
+    ("andand_fd2_devnull", "ls&&2>/dev/null cat a"),
+    ("semi_fd2_file", "ls;2>err cat a") ]
 
 /-- On every parity case, a command the read-only model exempts is also
     exempt under the token denylist `evaluateShellExemption`. -/

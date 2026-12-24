@@ -8335,8 +8335,15 @@ function isShellBlank(ch: string | undefined): boolean {
   return ch === ' ' || ch === '\t' || ch === '\n'
 }
 
+/** Index scan from both ends: an end-anchored blank regex retries from every
+ *  position of a long internal blank run, which is quadratic. Mirrors
+ *  `str::trim_matches(is_shell_blank)` in `src/formal_kernel.rs`. */
 function trimShellBlanks(text: string): string {
-  return text.replace(/^[ \t\n]+|[ \t\n]+$/g, '')
+  let start = 0
+  let end = text.length
+  while (start < end && isShellBlank(text[start])) start++
+  while (end > start && isShellBlank(text[end - 1])) end--
+  return text.slice(start, end)
 }
 
 /** The only characters a read-only segment may hold besides the blanks that
@@ -8355,15 +8362,23 @@ function isPlainShellSegment(segment: string): boolean {
   )
 }
 
-/** rg flags that run another program, matched as prefixes so `=` forms
- *  count. Mirrors `src/formal_kernel.rs::RG_DENIED_FLAGS`. */
-const RG_DENIED_FLAGS = ['--pre', '--hostname-bin', '--search-zip']
+/** rg flags that run another program, matched exactly or as `flag=value` so
+ *  an unrelated flag sharing a prefix (`--pretty`) stays allowed. Mirrors
+ *  `src/formal_kernel.rs::RG_DENIED_FLAGS`. */
+const RG_DENIED_FLAGS = [
+  '--pre',
+  '--pre-glob',
+  '--hostname-bin',
+  '--search-zip'
+]
 
 /** `-z` (`--search-zip`) may sit in a short-flag bundle such as `-nz`.
  *  Mirrors `src/formal_kernel.rs::is_rg_denied_arg`. */
 function isRgDeniedArg(arg: string): boolean {
   return (
-    RG_DENIED_FLAGS.some((flag) => arg.startsWith(flag)) ||
+    RG_DENIED_FLAGS.some(
+      (flag) => arg === flag || arg.startsWith(`${flag}=`)
+    ) ||
     (arg.startsWith('-') && !arg.startsWith('--') && arg.includes('z'))
   )
 }
@@ -8375,11 +8390,15 @@ function isZeroActionExemptShellSegment(segment: string): boolean {
     .split(/[ \t\n]+/)
     .filter(Boolean)
     .map(stripMatchingQuotes)
-  let envPrefixed = false
-  while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
-    tokens = tokens.slice(1)
-    envPrefixed = true
-  }
+  // Counted, then sliced once, so a long prefix stays linear.
+  let envCount = 0
+  while (
+    envCount < tokens.length &&
+    /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[envCount])
+  )
+    envCount++
+  const envPrefixed = envCount > 0
+  tokens = tokens.slice(envCount)
   if (tokens.length === 0) return false
   const bin = tokens[0].replace(/\\/g, '/').split('/').pop() ?? ''
   const args = tokens.slice(1)
@@ -8395,11 +8414,12 @@ function isZeroActionExemptShellSegment(segment: string): boolean {
     )
 
   if (bin === 'git') {
-    let rest = args
-    while (rest.length > 0) {
-      const head = rest[0]
+    // An index, not repeated slicing, so a long option run stays linear.
+    let start = 0
+    while (start < args.length) {
+      const head = args[start]
       if (head === '-C' || head === '--git-dir' || head === '--work-tree') {
-        rest = rest.slice(2)
+        start += 2
       } else if (
         head === '--no-pager' ||
         head === '-P' ||
@@ -8407,11 +8427,12 @@ function isZeroActionExemptShellSegment(segment: string): boolean {
         head.startsWith('--git-dir=') ||
         head.startsWith('--work-tree=')
       ) {
-        rest = rest.slice(1)
+        start += 1
       } else {
         break
       }
     }
+    const rest = args.slice(start)
     const sub = rest[0]
     const subArgs = rest.slice(1)
     // Fail closed on every way to force a push: bundled short flags (-vf,
@@ -8582,6 +8603,12 @@ function isZeroActionExemptShellSegment(segment: string): boolean {
   return false
 }
 
+/** A character after which an fd number starts a new word: a blank or a
+ *  chain operator. Mirrors `src/formal_kernel.rs::starts_fd_word`. */
+function startsFdWord(ch: string): boolean {
+  return isShellBlank(ch) || ch === ';' || ch === '|' || ch === '&'
+}
+
 function endsRedirectWord(ch: string | undefined): boolean {
   return ch === undefined || isShellBlank(ch) || /^[;|&<>]$/.test(ch)
 }
@@ -8596,6 +8623,9 @@ function endsRedirectWord(ch: string | undefined): boolean {
 function stripHarmlessRedirects(command: string): string {
   const chars = Array.from(command)
   const out: string[] = []
+  // Start of the trailing digit run in `out`, kept as we go so many
+  // redirects after a long digit run stay linear.
+  let digitRun = 0
   let i = 0
   while (i < chars.length) {
     if (chars[i] === '>') {
@@ -8615,13 +8645,13 @@ function stripHarmlessRedirects(command: string): string {
           end = j + 9
       }
       if (end !== undefined) {
-        // An fd number is part of the redirect only when it stands as its
-        // own word (`ls 2>/dev/null`); `a2>/dev/null` keeps `a2`.
-        let before = out.length
-        while (before > 0 && /^[0-9]$/.test(out[before - 1])) before--
+        // An fd number is part of the redirect only when it starts a word:
+        // after a blank or a chain operator (`ls 2>/dev/null`,
+        // `ls;2>/dev/null cat a`); `a2>/dev/null` keeps `a2`.
+        const before = digitRun
         if (
           before < out.length &&
-          (before === 0 || isShellBlank(out[before - 1]))
+          (before === 0 || startsFdWord(out[before - 1]))
         )
           out.length = before
         i = end
@@ -8629,6 +8659,7 @@ function stripHarmlessRedirects(command: string): string {
       }
     }
     out.push(chars[i])
+    if (!/^[0-9]$/.test(chars[i])) digitRun = out.length
     i++
   }
   return out.join('')

@@ -10626,6 +10626,24 @@ describe('shell-exemption corpus (#314/#315)', () => {
       // strip is handled; compare payload-level verdict for single commands
     }
   })
+
+  it('stays linear on long blank, digit and env-prefix runs', async () => {
+    const mod = await import('./dist/index.js')
+    const f = mod.isZeroActionExemptShellPayload
+    const cases = [
+      ['ls' + ' '.repeat(200_000) + 'a', true],
+      ['cat a' + '1'.repeat(50_000) + '>&1'.repeat(50_000), true],
+      ['A=1 '.repeat(50_000) + 'ls', false],
+      ['git ' + '-P '.repeat(50_000) + 'status', true]
+    ]
+    for (const [cmd, expected] of cases) {
+      const started = performance.now()
+      assert.equal(f('bash', cmd), expected)
+      const elapsed = performance.now() - started
+      // Quadratic scans took seconds here; linear ones take milliseconds.
+      assert.ok(elapsed < 1000, `took ${elapsed.toFixed(0)} ms`)
+    }
+  })
 })
 
 describe('nb9q FIX1: zero-action shell segments in the mutating guard', () => {

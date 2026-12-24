@@ -5003,6 +5003,13 @@ fn ends_redirect_word(ch: Option<&char>) -> bool {
     }
 }
 
+/// A character after which an fd number starts a new word: a blank or a
+/// chain operator (`;`, `|`, `&`). Mirrors the Lean `standsAlone` and
+/// `plugins/core/index.ts::startsFdWord`.
+fn starts_fd_word(c: char) -> bool {
+    is_shell_blank(c) || matches!(c, ';' | '|' | '&')
+}
+
 /// Drops the redirects that cannot write a file: `>` or `>>` to `/dev/null`
 /// (optionally after an fd number, e.g. `2>/dev/null`) and fd duplications
 /// such as `2>&1` or `>&2`. Every other redirect keeps its `>` or `<`, so the
@@ -5012,6 +5019,9 @@ fn strip_harmless_redirects(command: &str) -> String {
     const NULL_DEVICE: [char; 9] = ['/', 'd', 'e', 'v', '/', 'n', 'u', 'l', 'l'];
     let chars: Vec<char> = command.chars().collect();
     let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    // Start of the trailing digit run in `out`, kept as we go so many
+    // redirects after a long digit run stay linear.
+    let mut digit_run = 0;
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '>' {
@@ -5040,20 +5050,21 @@ fn strip_harmless_redirects(command: &str) -> String {
                 }
             }
             if let Some(end) = end {
-                // An fd number is part of the redirect only when it stands as
-                // its own word (`ls 2>/dev/null`); `a2>/dev/null` keeps `a2`.
-                let digits = out.iter().rev().take_while(|c| c.is_ascii_digit()).count();
-                if digits > 0 {
-                    let before = out.len() - digits;
-                    if before == 0 || is_shell_blank(out[before - 1]) {
-                        out.truncate(before);
-                    }
+                // An fd number is part of the redirect only when it starts a
+                // word: after a blank or a chain operator (`ls 2>/dev/null`,
+                // `ls;2>/dev/null cat a`); `a2>/dev/null` keeps `a2`.
+                let before = digit_run;
+                if before < out.len() && (before == 0 || starts_fd_word(out[before - 1])) {
+                    out.truncate(before);
                 }
                 i = end;
                 continue;
             }
         }
         out.push(chars[i]);
+        if !chars[i].is_ascii_digit() {
+            digit_run = out.len();
+        }
         i += 1;
     }
     out.into_iter().collect()
@@ -5416,14 +5427,18 @@ fn is_plain_shell_segment(segment: &str) -> bool {
 
 /// rg flags that run another program: `--pre`/`--pre-glob` (preprocessor),
 /// `--hostname-bin` (hyperlink host command) and `--search-zip` (runs
-/// decompressors). Matched as prefixes so `=` forms count. Mirrors the Lean
-/// `rgForbidden` and `plugins/core/index.ts::RG_DENIED_FLAGS`.
-const RG_DENIED_FLAGS: [&str; 3] = ["--pre", "--hostname-bin", "--search-zip"];
+/// decompressors). Matched exactly or as `flag=value`, so an unrelated flag
+/// sharing a prefix (`--pretty`) stays allowed; the spaced form `--pre cmd`
+/// matches the bare flag. Mirrors the Lean `rgForbidden` and
+/// `plugins/core/index.ts::RG_DENIED_FLAGS`.
+const RG_DENIED_FLAGS: [&str; 4] = ["--pre", "--pre-glob", "--hostname-bin", "--search-zip"];
 
 /// `-z` (`--search-zip`) may sit in a short-flag bundle such as `-nz`, so any
 /// short-option token holding a `z` fails closed.
 fn is_rg_denied_arg(arg: &str) -> bool {
-    RG_DENIED_FLAGS.iter().any(|f| arg.starts_with(f))
+    RG_DENIED_FLAGS
+        .iter()
+        .any(|f| arg == *f || arg.starts_with(&format!("{f}=")))
         || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('z'))
 }
 
@@ -5433,12 +5448,10 @@ fn is_exempt_segment(segment: &str) -> bool {
         .filter(|t| !t.is_empty())
         .map(strip_matching_quotes)
         .collect();
-    // env assignment stripping
-    let mut env_prefixed = false;
-    while !tokens.is_empty() && is_env_assignment(&tokens[0]) {
-        tokens.remove(0);
-        env_prefixed = true;
-    }
+    // env assignment stripping; drained once so a long prefix stays linear
+    let env_count = tokens.iter().take_while(|t| is_env_assignment(t)).count();
+    let env_prefixed = env_count > 0;
+    tokens.drain(..env_count);
     if tokens.is_empty() {
         return false;
     }
@@ -5465,12 +5478,14 @@ fn is_exempt_segment(segment: &str) -> bool {
     match bin.as_str() {
         "git" => {
             // strip git global options
-            let mut rest: Vec<String> = args.clone();
+            // An index, not front removal, so a long option run stays linear.
+            let mut start = 0;
             loop {
+                let rest = &args[start..];
                 if rest.len() >= 2
                     && (rest[0] == "-C" || rest[0] == "--git-dir" || rest[0] == "--work-tree")
                 {
-                    rest.drain(..2);
+                    start += 2;
                 } else if !rest.is_empty()
                     && (rest[0] == "--no-pager"
                         || rest[0] == "-P"
@@ -5478,11 +5493,12 @@ fn is_exempt_segment(segment: &str) -> bool {
                         || rest[0].starts_with("--git-dir=")
                         || rest[0].starts_with("--work-tree="))
                 {
-                    rest.remove(0);
+                    start += 1;
                 } else {
                     break;
                 }
             }
+            let rest = &args[start..];
             if rest.is_empty() {
                 return false;
             }

@@ -209,6 +209,15 @@
     { "name": "byte order mark after cat file", "payload": "cat a\ufeff", "exempt": false },
     { "name": "json byte order mark after cat file", "payload": "{\"command\":\"cat a\ufeff\"}", "exempt": false },
     { "name": "json next line after dev null", "payload": "{\"cmd\":\"ls >/dev/null\u0085\"}", "exempt": false },
-    { "name": "next line before json payload", "payload": "\u0085{\"cmd\":\"ls\"}", "exempt": false }
+    { "name": "next line before json payload", "payload": "\u0085{\"cmd\":\"ls\"}", "exempt": false },
+    { "name": "rg pretty shares the pre prefix", "payload": "rg --pretty x src", "exempt": true },
+    { "name": "rg search zip attached value", "payload": "rg --search-zip=yes x", "exempt": false },
+    { "name": "rg z in a long short bundle", "payload": "rg -uz x", "exempt": false },
+    { "name": "dev null fd redirect after semicolon", "payload": "ls;2>/dev/null cat a", "exempt": true },
+    { "name": "dev null fd redirect after pipe", "payload": "ls|2>/dev/null cat a", "exempt": true },
+    { "name": "dev null fd redirect after and-and", "payload": "ls&&2>/dev/null cat a", "exempt": true },
+    { "name": "fd dup after semicolon", "payload": "ls;2>&1 cat a", "exempt": true },
+    { "name": "file fd redirect after semicolon", "payload": "ls;2>err cat a", "exempt": false },
+    { "name": "glued digit keeps its word before dev null", "payload": "cat a2>/dev/null", "exempt": true }
   ]
 }

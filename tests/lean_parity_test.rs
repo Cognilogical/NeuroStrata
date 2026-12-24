@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 4,497-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 4,515-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -159,7 +159,7 @@ fn repo_root() -> PathBuf {
 /// executable's output, and its per-section asserts pin each section. So a
 /// drift shows up as a failed assertion, not as a silently wrong capacity;
 /// keep this number in sync when a section is added.
-const CANONICAL_TRUTH_TABLE_LINES: usize = 4509;
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4515;
 
 /// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
@@ -1542,6 +1542,12 @@ fn generate_rust_truth_table() -> Vec<String> {
         ("devnull_glued_twice", "ls >/dev/null>/dev/null"),
         ("devnull_glued_input", "ls >/dev/null<f"),
         ("devnull_nbsp", "cat a >/dev/null\u{a0}x"),
+        ("rg_pretty", "rg --pretty x src"),
+        ("rg_uz", "rg -uz x"),
+        ("semi_fd2_devnull", "ls;2>/dev/null cat a"),
+        ("pipe_fd2_devnull", "ls|2>/dev/null cat a"),
+        ("andand_fd2_devnull", "ls&&2>/dev/null cat a"),
+        ("semi_fd2_file", "ls;2>err cat a"),
     ] {
         lines.push(format!(
             "SHELL_READONLY|{}|{}",
@@ -1824,8 +1830,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     // below is the real check. Section-count assertions pin the breakdown.
     assert_eq!(
         rust_lines.len(),
-        4509,
-        "expected 4509 canonical lines; section asserts below are authoritative"
+        4515,
+        "expected 4515 canonical lines; section asserts below are authoritative"
     );
 
     // Section-count verification (authoritative breakdown; matches generation
@@ -2021,8 +2027,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("SHELL_READONLY").unwrap_or(&0),
-        82,
-        "expected 82 SHELL_READONLY rows"
+        88,
+        "expected 88 SHELL_READONLY rows"
     );
     assert_eq!(
         *section_counts
@@ -2253,6 +2259,12 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "SHELL_READONLY|ls_tilde|false",
         "SHELL_READONLY|fd_dup_glued_devnull|true",
         "SHELL_READONLY|devnull_nbsp|false",
+        "SHELL_READONLY|rg_pretty|true",
+        "SHELL_READONLY|rg_uz|false",
+        "SHELL_READONLY|semi_fd2_devnull|true",
+        "SHELL_READONLY|pipe_fd2_devnull|true",
+        "SHELL_READONLY|andand_fd2_devnull|true",
+        "SHELL_READONLY|semi_fd2_file|false",
     ] {
         assert!(
             rust_lines.iter().any(|l| l == expected),
