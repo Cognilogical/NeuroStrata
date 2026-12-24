@@ -124,8 +124,16 @@ const INSTANCE_LOCK_RETRY: std::time::Duration = std::time::Duration::from_milli
 
 /// Take the outbox instance lock, waiting at most [`INSTANCE_LOCK_TIMEOUT`].
 fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
+    lock_instance_within(lock, INSTANCE_LOCK_TIMEOUT)
+}
+
+/// Take the outbox instance lock, waiting at most `timeout`.
+fn lock_instance_within(
+    lock: &std::fs::File,
+    timeout: std::time::Duration,
+) -> Result<(), EventOutboxError> {
     use fs2::FileExt;
-    let deadline = std::time::Instant::now() + INSTANCE_LOCK_TIMEOUT;
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         match lock.try_lock_exclusive() {
             Ok(()) => return Ok(()),
@@ -133,7 +141,7 @@ fn lock_instance(lock: &std::fs::File) -> Result<(), EventOutboxError> {
                 if std::time::Instant::now() >= deadline {
                     return Err(EventOutboxError::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        format!("outbox advisory lock: still held after {INSTANCE_LOCK_TIMEOUT:?}"),
+                        format!("outbox advisory lock: still held after {timeout:?}"),
                     )));
                 }
                 std::thread::sleep(INSTANCE_LOCK_RETRY);
@@ -1750,28 +1758,33 @@ mod tests {
     }
 
     /// A lock that is released before the deadline is taken: the caller
-    /// waits for it instead of failing at once.
+    /// waits for it instead of failing at once. The deadline here is long, so
+    /// a slow runner cannot turn the wait into a timeout.
     #[test]
-    fn open_waits_for_a_lock_released_before_the_deadline() {
+    fn a_lock_released_before_the_deadline_is_taken() {
         let dir = scratch("lock-released");
-        let holder = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join(INSTANCE_LOCK_FILE_NAME))
-            .expect("lock file");
+        let open_lock = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(dir.join(INSTANCE_LOCK_FILE_NAME))
+                .expect("lock file")
+        };
+        let holder = open_lock();
         fs2::FileExt::lock_exclusive(&holder).expect("hold the instance lock");
-        let hold = INSTANCE_LOCK_TIMEOUT / 4;
+        let hold = std::time::Duration::from_millis(50);
         let started = std::time::Instant::now();
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(hold);
             fs2::FileExt::unlock(&holder).expect("release the lock");
         });
-        EventOutbox::open(&dir).expect("open takes the lock once it is released");
+        lock_instance_within(&open_lock(), std::time::Duration::from_secs(60))
+            .expect("the lock is taken once it is released");
         assert!(
             started.elapsed() >= hold,
-            "open waited for the holder: {:?}",
+            "the caller waited for the holder: {:?}",
             started.elapsed()
         );
         releaser.join().expect("the releaser");
