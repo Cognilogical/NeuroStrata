@@ -1672,6 +1672,11 @@ test('opencode reports a session as ours once an event places it here, and never
       ...(directory ? { location: { directory } } : {}),
       data: { sessionID, reason: 'auto' }
     })
+    const childElsewhere = (sessionID) => ({
+      type: 'session.created',
+      location: { directory: tmpdir() },
+      data: { sessionID, parentID: 'ses_far' }
+    })
     const deleted = (sessionID, directory) => ({
       type: 'session.deleted',
       ...(directory ? { location: { directory } } : {}),
@@ -1698,12 +1703,12 @@ test('opencode reports a session as ours once an event places it here, and never
             compacted('ses_sub', root),
             deleted('ses_sub'),
             deleted('ses_sub2', root),
-            // A subagent that started in another folder and moved here.
-            {
-              type: 'session.created',
-              location: { directory: tmpdir() },
-              data: { sessionID: 'ses_sub3', parentID: 'ses_far' }
-            },
+            // A subagent that started in another folder and moved here, long
+            // after many others started there.
+            childElsewhere('ses_sub3'),
+            ...Array.from({ length: 600 }, (_, i) =>
+              childElsewhere(`ses_far${i}`)
+            ),
             compacted('ses_sub3', root),
             deleted('ses_sub3'),
             compacted('ses_last', root)
