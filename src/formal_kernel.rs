@@ -4943,8 +4943,8 @@ mod kani_proofs {
 /// segment of the payload is a provably read-only / verification command.
 /// Handles JSON unwrapping, lone-`&` rejection, quote stripping, short-option
 /// bundling, forced refspecs, destructive push flags, and attached `gh api`
-/// write flags. Redirects to `/dev/null` and fd duplications (`2>&1`) are
-/// dropped first; any other redirect fails closed. Mirrors `plugins/core/index.ts::isZeroActionExemptShellSegment`.
+/// write flags. Any redirect (`>` or `<`) fails closed. Mirrors
+/// `plugins/core/index.ts::isZeroActionExemptShellSegment`.
 pub fn evaluate_shell_exemption(payload: &str) -> bool {
     // action_type is checked by the caller; here payload may be JSON or raw.
     // Envelope detection skips JSON whitespace (CR included, so a CRLF before
@@ -4969,8 +4969,7 @@ pub fn evaluate_shell_exemption(payload: &str) -> bool {
     if command.contains('`') || command.contains("$(") {
         return false;
     }
-    let stripped = strip_harmless_redirects(&command);
-    let cmd = stripped.trim_matches(is_shell_blank);
+    let cmd = command.trim_matches(is_shell_blank);
     if cmd.is_empty() || cmd.contains('>') || cmd.contains('<') {
         return false;
     }
@@ -5026,82 +5025,6 @@ fn is_odd_whitespace(c: char) -> bool {
                 | '\u{3000}'
                 | '\u{FEFF}'
         )
-}
-
-/// A character that ends a redirect target word: a blank or a shell
-/// metacharacter, so `2>&1>/dev/null` holds two harmless redirects.
-fn ends_redirect_word(ch: Option<&char>) -> bool {
-    match ch {
-        None => true,
-        Some(c) => is_shell_blank(*c) || matches!(c, ';' | '|' | '&' | '>' | '<'),
-    }
-}
-
-/// A character after which an fd number starts a new word: a blank or a
-/// chain operator (`;`, `|`, `&`). Mirrors the Lean `standsAlone` and
-/// `plugins/core/index.ts::startsFdWord`.
-fn starts_fd_word(c: char) -> bool {
-    is_shell_blank(c) || matches!(c, ';' | '|' | '&')
-}
-
-/// Drops the redirects that cannot write a file: `>` or `>>` to `/dev/null`
-/// (optionally after an fd number, e.g. `2>/dev/null`) and fd duplications
-/// such as `2>&1` or `>&2`. Every other redirect keeps its `>` or `<`, so the
-/// caller still fails closed on it. Mirrors
-/// `plugins/core/index.ts::stripHarmlessRedirects`.
-fn strip_harmless_redirects(command: &str) -> String {
-    const NULL_DEVICE: [char; 9] = ['/', 'd', 'e', 'v', '/', 'n', 'u', 'l', 'l'];
-    let chars: Vec<char> = command.chars().collect();
-    let mut out: Vec<char> = Vec::with_capacity(chars.len());
-    // Start of the trailing digit run in `out`, kept as we go so many
-    // redirects after a long digit run stay linear.
-    let mut digit_run = 0;
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '>' {
-            let mut end = None;
-            if chars.get(i + 1) == Some(&'&') {
-                let mut k = i + 2;
-                while k < chars.len() && chars[k].is_ascii_digit() {
-                    k += 1;
-                }
-                if k > i + 2 && ends_redirect_word(chars.get(k)) {
-                    end = Some(k);
-                }
-            } else {
-                let mut j = i + 1;
-                if chars.get(j) == Some(&'>') {
-                    j += 1;
-                }
-                while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
-                    j += 1;
-                }
-                if chars.len() >= j + NULL_DEVICE.len()
-                    && chars[j..j + NULL_DEVICE.len()] == NULL_DEVICE
-                    && ends_redirect_word(chars.get(j + NULL_DEVICE.len()))
-                {
-                    end = Some(j + NULL_DEVICE.len());
-                }
-            }
-            if let Some(end) = end {
-                // An fd number is part of the redirect only when it starts a
-                // word: after a blank or a chain operator (`ls 2>/dev/null`,
-                // `ls;2>/dev/null cat a`); `a2>/dev/null` keeps `a2`.
-                let before = digit_run;
-                if before < out.len() && (before == 0 || starts_fd_word(out[before - 1])) {
-                    out.truncate(before);
-                }
-                i = end;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        if !chars[i].is_ascii_digit() {
-            digit_run = out.len();
-        }
-        i += 1;
-    }
-    out.into_iter().collect()
 }
 
 /// Minimal strict JSON reader for the shell-exemption decision. The kernel is

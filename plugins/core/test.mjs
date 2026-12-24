@@ -10659,12 +10659,11 @@ describe('shell-exemption corpus (#314/#315)', () => {
     }
   })
 
-  it('stays linear on long blank, digit and env-prefix runs', async () => {
+  it('stays linear on long blank and env-prefix runs', async () => {
     const mod = await import('./dist/index.js')
     const f = mod.isZeroActionExemptShellPayload
     const cases = [
       ['ls' + ' '.repeat(200_000) + 'a', true],
-      ['cat a' + '1'.repeat(50_000) + '>&1'.repeat(50_000), true],
       ['A=1 '.repeat(50_000) + 'ls', false],
       ['git ' + '-P '.repeat(50_000) + 'status', true]
     ]

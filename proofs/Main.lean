@@ -449,7 +449,7 @@ def main : IO Unit := do
                 isProtectedSystemOrPinned := isProtected }
             let action := evaluateWorkingSetStrideFold input
             IO.println s!"WORKING_SET_STRIDE_FOLD|{totalMessages}|{messageIndex}|{hotTailCount}|{stride}|{boolToStr isProtected}|{action.asTag}"
-  -- Read-only shell commands and harmless redirects: one row per case.
+  -- Read-only shell commands: one row per case.
   for (label, cmd) in NeuroStrata.ShellExemption.readOnlyParityCases do
     let verdict := match NeuroStrata.ShellExemption.readOnlyCommandVerdict cmd with
       | some b => boolToStr b

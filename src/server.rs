@@ -17601,16 +17601,12 @@ mod tests {
     }
 
     /// Same inputs and verdicts as the plugin test "stays linear on long
-    /// blank, digit and env-prefix runs": a quadratic scan takes seconds on
+    /// blank and env-prefix runs": a quadratic scan takes seconds on
     /// these, a linear one milliseconds even in a debug build.
     #[test]
     fn shell_exemption_stays_linear_on_long_runs() {
         let cases = [
             (format!("ls{}a", " ".repeat(200_000)), true),
-            (
-                format!("cat a{}{}", "1".repeat(50_000), ">&1".repeat(50_000)),
-                true,
-            ),
             (format!("{}ls", "A=1 ".repeat(50_000)), false),
             (format!("git {}status", "-P ".repeat(50_000)), true),
         ];
@@ -17758,11 +17754,11 @@ mod tests {
             .upsert("probe", "task-open", vector.clone(), open)
             .await
             .unwrap();
-        for command in ["ls -la", "cd src && grep -rn x . 2>/dev/null | head"] {
+        for command in ["ls -la", "cd src && grep -rn x . | head"] {
             let reply = guard(call(command, 0)).await;
             assert!(!rejected(&reply), "{command} needs no claim: {reply}");
         }
-        for command in ["rm x", "ls > out.txt"] {
+        for command in ["rm x", "ls > out.txt", "ls 2>/dev/null"] {
             let reply = guard(call(command, 0)).await;
             assert!(
                 reply.contains("Zero-Action Start: no claimed"),

@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 4,510-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 4,493-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -159,7 +159,7 @@ fn repo_root() -> PathBuf {
 /// executable's output, and its per-section asserts pin each section. So a
 /// drift shows up as a failed assertion, not as a silently wrong capacity;
 /// keep this number in sync when a section is added.
-const CANONICAL_TRUTH_TABLE_LINES: usize = 4510;
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4493;
 
 /// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
@@ -1457,7 +1457,7 @@ fn generate_rust_truth_table() -> Vec<String> {
         }
     }
 
-    // SHELL_READONLY: read-only command heads and harmless redirects, one row
+    // SHELL_READONLY: read-only command heads and redirects, one row
     // per case in ShellExemption.lean `readOnlyParityCases` (same order).
     for (label, cmd) in [
         ("ls", "ls -la"),
@@ -1486,21 +1486,11 @@ fn generate_rust_truth_table() -> Vec<String> {
         ("find_execdir_plain", "find . -execdir rm x"),
         ("find_ok_plain", "find . -ok rm x"),
         ("find_okdir_plain", "find . -okdir rm x"),
-        ("devnull", "ls >/dev/null"),
-        ("devnull_sp", "ls > /dev/null"),
-        ("devnull_append", "ls >> /dev/null"),
         ("fd2_devnull", "ls 2>/dev/null"),
         ("fd_dup", "ls 2>&1"),
-        ("fd_dup_bare", "ls >&2"),
-        ("fd_dup_chain", "ls 2>&1 && wc -l a"),
         ("to_file", "ls > out.txt"),
-        ("append_file", "ls >> out.txt"),
         ("fd2_file", "ls 2>err.txt"),
-        ("devnull_suffix", "ls >/dev/nullx"),
-        ("devnull_path", "ls >/dev/null/x"),
-        ("fd_dup_nodigit", "ls >&x"),
         ("input", "cat < a.txt"),
-        ("glued_fd", "ls a2>/dev/null"),
         ("lone_amp", "ls &"),
         ("subst", "ls $(pwd)"),
         ("backtick", "ls `pwd`"),
@@ -1526,14 +1516,7 @@ fn generate_rust_truth_table() -> Vec<String> {
         ("cat_plain_punct", "cat a,b:c@d+e=f.txt"),
         ("grep_plain", "grep -rn TODO src"),
         ("fd_dup_glued_devnull", "ls 2>&1>/dev/null"),
-        ("devnull_twice", "ls 2>/dev/null >/dev/null"),
-        ("devnull_glued_twice", "ls >/dev/null>/dev/null"),
-        ("devnull_glued_input", "ls >/dev/null<f"),
-        ("devnull_nbsp", "cat a >/dev/null\u{a0}x"),
         ("semi_fd2_devnull", "ls;2>/dev/null cat a"),
-        ("pipe_fd2_devnull", "ls|2>/dev/null cat a"),
-        ("andand_fd2_devnull", "ls&&2>/dev/null cat a"),
-        ("semi_fd2_file", "ls;2>err cat a"),
         (
             "git_nbsp_config",
             "git -C x\u{a0}-c\u{a0}core.fsmonitor=calc status",
@@ -1831,8 +1814,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     // below is the real check. Section-count assertions pin the breakdown.
     assert_eq!(
         rust_lines.len(),
-        4510,
-        "expected 4510 canonical lines; section asserts below are authoritative"
+        4493,
+        "expected 4493 canonical lines; section asserts below are authoritative"
     );
 
     // Section-count verification (authoritative breakdown; matches generation
@@ -2028,8 +2011,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("SHELL_READONLY").unwrap_or(&0),
-        83,
-        "expected 83 SHELL_READONLY rows"
+        66,
+        "expected 66 SHELL_READONLY rows"
     );
     assert_eq!(
         *section_counts
@@ -2243,10 +2226,9 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "SHELL_READONLY|tail|false",
         "SHELL_READONLY|grep_F|false",
         "SHELL_READONLY|ls_d|false",
-        "SHELL_READONLY|fd_dup|true",
-        "SHELL_READONLY|fd2_devnull|true",
+        "SHELL_READONLY|fd_dup|false",
+        "SHELL_READONLY|fd2_devnull|false",
         "SHELL_READONLY|to_file|false",
-        "SHELL_READONLY|devnull_suffix|false",
         "SHELL_READONLY|find_delete|false",
         "SHELL_READONLY|chain_find_delete|false",
         "SHELL_READONLY|find_exec_empty_quotes|false",
@@ -2255,12 +2237,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "SHELL_READONLY|find_quoted_name|false",
         "SHELL_READONLY|dot_slash_ls|false",
         "SHELL_READONLY|ls_tilde|false",
-        "SHELL_READONLY|fd_dup_glued_devnull|true",
-        "SHELL_READONLY|devnull_nbsp|false",
-        "SHELL_READONLY|semi_fd2_devnull|true",
-        "SHELL_READONLY|pipe_fd2_devnull|true",
-        "SHELL_READONLY|andand_fd2_devnull|true",
-        "SHELL_READONLY|semi_fd2_file|false",
+        "SHELL_READONLY|fd_dup_glued_devnull|false",
+        "SHELL_READONLY|semi_fd2_devnull|false",
         "SHELL_READONLY|git_nbsp_config|false",
     ] {
         assert!(

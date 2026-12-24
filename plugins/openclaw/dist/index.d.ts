@@ -952,16 +952,15 @@ export declare function isOddWhitespace(ch: string): boolean;
  *  `src/formal_kernel.rs::is_find_denied_arg`. */
 export declare function isFindDeniedArg(arg: string): boolean;
 /**
- * Verdict for one segment of a shell command (no chain operators), after
- * `isZeroActionExemptShellPayload` has stripped harmless redirects.
+ * Verdict for one segment of a shell command (no chain operators or
+ * redirects; `isZeroActionExemptShellPayload` refuses those first).
  * Exported so the verdict corpus can check segment and payload agree.
  */
 export declare function isZeroActionExemptShellSegment(segment: string): boolean;
 /**
  * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirects
- * other than to `/dev/null` or between fds, and chains containing any
- * mutating segment fail closed.
+ * JSON payloads are unwrapped via `command`/`cmd`; substitutions, any
+ * redirect, and chains containing any mutating segment fail closed.
  */
 export declare function isZeroActionExemptShellPayload(actionType: string, payloadOrCommand: string): boolean;
 export interface CodeModeInspection {

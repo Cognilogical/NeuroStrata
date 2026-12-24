@@ -6724,8 +6724,8 @@ export function isFindDeniedArg(arg) {
         arg.startsWith('-fprint'));
 }
 /**
- * Verdict for one segment of a shell command (no chain operators), after
- * `isZeroActionExemptShellPayload` has stripped harmless redirects.
+ * Verdict for one segment of a shell command (no chain operators or
+ * redirects; `isZeroActionExemptShellPayload` refuses those first).
  * Exported so the verdict corpus can check segment and payload agree.
  */
 export function isZeroActionExemptShellSegment(segment) {
@@ -6917,72 +6917,10 @@ export function isZeroActionExemptShellSegment(segment) {
         return !args.some(isFindDeniedArg);
     return false;
 }
-/** A character after which an fd number starts a new word: a blank or a
- *  chain operator. Mirrors `src/formal_kernel.rs::starts_fd_word`. */
-function startsFdWord(ch) {
-    return isShellBlank(ch) || ch === ';' || ch === '|' || ch === '&';
-}
-function endsRedirectWord(ch) {
-    return ch === undefined || isShellBlank(ch) || /^[;|&<>]$/.test(ch);
-}
-/**
- * Drops the redirects that cannot write a file: `>` or `>>` to `/dev/null`
- * (optionally after an fd number, e.g. `2>/dev/null`) and fd duplications
- * such as `2>&1` or `>&2`. Every other redirect keeps its `>` or `<`, so the
- * caller still fails closed on it. Mirrors
- * `src/formal_kernel.rs::strip_harmless_redirects`.
- */
-function stripHarmlessRedirects(command) {
-    const chars = Array.from(command);
-    const out = [];
-    // Start of the trailing digit run in `out`, kept as we go so many
-    // redirects after a long digit run stay linear.
-    let digitRun = 0;
-    let i = 0;
-    while (i < chars.length) {
-        if (chars[i] === '>') {
-            let end;
-            if (chars[i + 1] === '&') {
-                let k = i + 2;
-                while (k < chars.length && /^[0-9]$/.test(chars[k]))
-                    k++;
-                if (k > i + 2 && endsRedirectWord(chars[k]))
-                    end = k;
-            }
-            else {
-                let j = i + 1;
-                if (chars[j] === '>')
-                    j++;
-                while (chars[j] === ' ' || chars[j] === '\t')
-                    j++;
-                if (chars.slice(j, j + 9).join('') === '/dev/null' &&
-                    endsRedirectWord(chars[j + 9]))
-                    end = j + 9;
-            }
-            if (end !== undefined) {
-                // An fd number is part of the redirect only when it starts a word:
-                // after a blank or a chain operator (`ls 2>/dev/null`,
-                // `ls;2>/dev/null cat a`); `a2>/dev/null` keeps `a2`.
-                const before = digitRun;
-                if (before < out.length &&
-                    (before === 0 || startsFdWord(out[before - 1])))
-                    out.length = before;
-                i = end;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        if (!/^[0-9]$/.test(chars[i]))
-            digitRun = out.length;
-        i++;
-    }
-    return out.join('');
-}
 /**
  * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirects
- * other than to `/dev/null` or between fds, and chains containing any
- * mutating segment fail closed.
+ * JSON payloads are unwrapped via `command`/`cmd`; substitutions, any
+ * redirect, and chains containing any mutating segment fail closed.
  */
 export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
     if (!['bash', 'shell', 'command', 'exec'].includes(String(actionType).toLowerCase()))
@@ -7013,7 +6951,7 @@ export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
         return false;
     if (command.includes('`') || command.includes('$('))
         return false;
-    const cmd = trimShellBlanks(stripHarmlessRedirects(command));
+    const cmd = trimShellBlanks(command);
     if (!cmd || cmd.includes('>') || cmd.includes('<'))
         return false;
     // A lone '&' backgrounds the command; splitting on it would hide the operator.
