@@ -37089,3 +37089,48 @@ fn cfg_test_type_position_macro_braces_are_stripped_with_item_body() {
         "negative: expected malformed error, got: {neg_err}"
     );
 }
+
+/// Metadata that does not read as an object (cut off, or valid JSON that is
+/// not an object) reads as restricted. The repair must leave it alone, not
+/// rebuild it from `{}` and so drop the access list it held.
+#[test]
+fn repair_hygiene_leaves_unreadable_metadata_alone() {
+    for meta_str in [r#"{"visible_to":["alice"],"source":"#, "[1,2]", "\"text\""] {
+        let row = HygieneRow {
+            id: "r1".to_string(),
+            mtype: "rule".to_string(),
+            loc: "src/x.rs".to_string(),
+            content: "kept".to_string(),
+            content_empty: true,
+            meta_str: meta_str.to_string(),
+        };
+        let mut writes = Vec::new();
+        plan_hygiene_row(&row, "probe", &PrefetchedView::default(), &mut writes);
+        assert!(
+            writes.is_empty(),
+            "{meta_str}: planned a write over unreadable metadata"
+        );
+    }
+}
+
+/// Empty, blank and JSON `null` metadata read as public empty metadata, so
+/// the repair still fills a rule's missing source there.
+#[test]
+fn repair_hygiene_still_repairs_empty_and_null_metadata() {
+    for meta_str in ["", "  ", "null"] {
+        let row = HygieneRow {
+            id: "r1".to_string(),
+            mtype: "rule".to_string(),
+            loc: "src/x.rs".to_string(),
+            content: "kept".to_string(),
+            content_empty: false,
+            meta_str: meta_str.to_string(),
+        };
+        let mut writes = Vec::new();
+        plan_hygiene_row(&row, "probe", &PrefetchedView::default(), &mut writes);
+        let Some(HygieneWrite::Row { meta_q, .. }) = writes.pop() else {
+            panic!("{meta_str:?}: expected a row write");
+        };
+        assert!(meta_q.contains("src/x.rs"), "{meta_str:?}: {meta_q}");
+    }
+}

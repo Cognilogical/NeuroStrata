@@ -4950,10 +4950,18 @@ fn plan_hygiene_row(
 ) {
     let (id, mtype, loc) = (&row.id, &row.mtype, &row.loc);
     let safe = escape_ladybug_string(namespace);
-    let mut meta: Value = serde_json::from_str(&row.meta_str).unwrap_or(serde_json::json!({}));
-    if !meta.is_object() {
-        meta = serde_json::json!({});
-    }
+    // Metadata that does not read as an object is left alone: rewriting it
+    // from `{}` would erase whatever it held, an access list included, and
+    // make a row that reads as restricted public.
+    let mut meta: Value = if row.meta_str.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_str::<Value>(&row.meta_str) {
+            Ok(Value::Null) => serde_json::json!({}),
+            Ok(v) if v.is_object() => v,
+            _ => return,
+        }
+    };
     let mut shape_changed = false;
     let mut dangling_changed = false;
     // (a) rule source. A usable source is a non-empty string or object
