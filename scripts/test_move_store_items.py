@@ -465,6 +465,72 @@ class MoveTest(MoveCase):
             )
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
+    def _move_one(self, main, key="fn:store::ladybug::moved", name="one", **extra):
+        base = self.make_root(f"{name}-base", main)
+        head = self.copy_root(base, f"{name}-head")
+        item = {"key": key, "file": CHILD, "visibility": "pub(super)", "import": "use"}
+        item.update(extra)
+        return base, head, {"items": [item]}
+
+    def test_shared_line_removal_keeps_a_neighbours_string_bytes(self):
+        base, head, config = self._move_one(
+            'const S: &str = "abc\n    def"; fn moved() -> u32 { 1 }\n'
+        )
+        self.assertMoved(base, head, config)
+        self.assertIn('"abc\n    def";', self.text(head, ROOT_REL))
+
+    def test_an_unwritable_artifact_leaves_the_tree_unchanged(self):
+        base, head, config = self._move_one("pub fn moved() -> u32 { 1 }\n")
+        self.artifacts(head.name)[1].mkdir()
+        before = self.text(head, ROOT_REL)
+        result = self.move(base, head, config)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.text(head, ROOT_REL), before)
+        self.assertFalse((head / CHILD).exists())
+
+    def test_an_artifact_behind_a_symlinked_directory_is_refused(self):
+        base, head, config = self._move_one("pub fn moved() -> u32 { 1 }\n")
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (self.tmp / "linked").symlink_to(outside)
+        before = self.text(head, ROOT_REL)
+        real = self.artifacts
+        self.artifacts = lambda name: (
+            self.tmp / "linked" / "map.json",
+            *real(name)[1:],
+        )
+        self.assertRefused(base, head, config, "symlink")
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.text(head, ROOT_REL), before)
+
+    def test_new_declarations_follow_inner_docs_and_precede_test_modules(self):
+        base, head, config = self._move_one(
+            "//! module docs\n#![allow(dead_code)]\n\n"
+            "#[cfg(test)]\nmod tests {}\n\npub fn moved() -> u32 { 1 }\n"
+        )
+        self.assertMoved(base, head, config)
+        root = self.text(head, ROOT_REL)
+        for emitted in ("mod child;", "use self::child::moved;"):
+            self.assertLess(root.index("#![allow(dead_code)]"), root.index(emitted), root)
+            self.assertLess(root.index(emitted), root.index("mod tests"), root)
+
+    def test_comment_after_a_visibility_survives_the_rewrite(self):
+        base, head, config = self._move_one("pub(crate) // keep me\nfn moved() {}\n")
+        self.assertMoved(base, head, config)
+        self.assertIn("// keep me", self.text(head, CHILD))
+
+    def test_comment_inside_a_visibility_is_refused(self):
+        base, head, config = self._move_one(
+            "pub(\n    // keep me\n    crate\n)\nfn moved() {}\n"
+        )
+        self.assertRefused(base, head, config, "comment inside")
+
+    def test_crlf_source_is_refused(self):
+        base, head, config = self._move_one("pub fn moved() {}\r\n")
+        (base / ROOT_REL).write_bytes(b"pub fn moved() {}\r\n")
+        self.assertRefused(base, head, config, "CRLF")
+
     def test_trailing_comment_stays_in_source(self):
         main = (
             "pub fn keep() -> u32 {\n"

@@ -538,8 +538,10 @@ def _visibility_edit(source, tokens, decl_idx, vis_start, vis_end, visibility, s
             while end < limit and source[end].isspace():
                 end += 1
             return start, end, ""
+        if "//" in source[start:end] or "/*" in source[start:end]:
+            raise MoveError("a comment inside a visibility cannot be rewritten")
         gap_end = tokens[decl_idx].start if decl_idx < len(tokens) else end
-        if "\n" in source[start:gap_end]:
+        if "\n" in source[start:gap_end] and not source[end:gap_end].strip():
             return start, gap_end, visibility + " "
         return start, end, visibility
     if visibility:
@@ -677,6 +679,23 @@ def _last_end(base_items, base_tokens, rel, module, kinds, production_only=False
     return found
 
 
+def _before_first_item(base_items, base_tokens):
+    """Line after which a root declaration goes when nothing anchors it.
+
+    That is just above the first item, so it follows the file's inner docs and
+    attributes and precedes any `cfg(test)` module.
+    """
+    starts = [
+        base_tokens[item["key"]][0].line
+        for item in base_items
+        if item["file"] == STORE_ROOT_REL
+        and item["module"] == STORE_MODULE
+        and item["kind"] != "inner_attr"
+        and base_tokens[item["key"]][0].kind != "doc_inner"
+    ]
+    return min(starts) - 1 if starts else 0
+
+
 def _lines(uses):
     """Import statements in child-name then item-name order, stable per slice."""
     return [line for _, _, line in sorted(uses)]
@@ -684,6 +703,8 @@ def _lines(uses):
 
 def _state(files, base_root, rel):
     if rel not in files:
+        if b"\r\n" in (base_root / rel).read_bytes():
+            raise MoveError(f"{rel}: CRLF line endings are not supported")
         text = _read_text(base_root / rel, rel)
         lines = text.split("\n")
         starts, position = [], 0
@@ -746,9 +767,16 @@ def _remove_intervals(state, intervals):
                 merged.append((start, end))
         text = lines[line_index]
         for start, end in reversed(merged):
-            text = text[:start] + text[end:]
+            head, tail = text[:start], text[end:]
+            # Only whitespace that touched the removed span goes: the rest of
+            # the line can be inside another item's string.
+            if not tail.strip():
+                head, tail = head.rstrip(), ""
+            elif not head.strip():
+                head, tail = "", tail.lstrip()
+            text = head + tail
         if text.strip():
-            lines[line_index] = text.strip()
+            lines[line_index] = text
         else:
             state["keep"][line_index] = False
 
@@ -901,26 +929,14 @@ def build(base_root, out_root, config, rustfmt=False):
             if anchor:
                 pad = False
             else:
-                anchor = _last_end(
-                    base_items,
-                    base_tokens,
-                    STORE_ROOT_REL,
-                    STORE_MODULE,
-                    MOVABLE_KINDS,
-                    production_only=True,
-                )
-        if anchor:
-            _insert(root, anchor - 1, 0, pad, block)
-        else:
-            _insert(root, -1, 0, True, block)
+                anchor = _before_first_item(base_items, base_tokens)
+        _insert(root, anchor - 1, 0, pad, block)
     if root_uses:
         anchor = _last_end(
             base_items, base_tokens, STORE_ROOT_REL, STORE_MODULE, ("use",)
         )
-        if anchor:
-            _insert(root, anchor - 1, 1, True, _lines(root_uses))
-        else:
-            _insert(root, -1, 1, True, _lines(root_uses))
+        anchor = anchor or _before_first_item(base_items, base_tokens)
+        _insert(root, anchor - 1, 1, True, _lines(root_uses))
 
     created = {}
     for rel, leaves in sorted(declarations.items()):
@@ -1170,10 +1186,17 @@ def artifacts(result, after_items, after_tokens, config):
     }
 
 
-def _preflight_artifact(path):
-    target = Path(path)
-    if target.is_symlink():
-        raise MoveError(f"refusing to write through a symlink: {target}")
+def _preflight_artifact(path, out_root):
+    target = Path(os.path.abspath(path))
+    # The file and its directory, and every directory under --root. Higher up,
+    # a symlink is the machine's own layout (macOS /var), not the artifact's.
+    checked = [target, target.parent]
+    root = Path(os.path.abspath(out_root))
+    if root in target.parents:
+        checked += [parent for parent in target.parents if root in parent.parents]
+    for candidate in checked:
+        if candidate.is_symlink():
+            raise MoveError(f"refusing to write through a symlink: {candidate}")
 
 
 def _write_json(path, doc):
@@ -1188,21 +1211,45 @@ def _write_json(path, doc):
     )
 
 
+def _restore(originals):
+    for path, data in originals.items():
+        try:
+            if data is not None:
+                path.write_bytes(data)
+            elif path.is_file():
+                path.unlink()
+        except OSError as exc:
+            print(f"move-store-items: could not restore {path}: {exc}", file=sys.stderr)
+
+
 def run(base, root, config, map_path, delta_path, visibility_path, rustfmt=False):
     base_root, out_root = Path(base), Path(root)
     document = load_config(config)
     for path in (map_path, delta_path, visibility_path):
-        _preflight_artifact(path)
+        _preflight_artifact(path, out_root)
     result = build(base_root, out_root, document, rustfmt)
     derived = result["derived"]
-    for rel, text in sorted(result["outputs"].items()):
-        _write_tree_file(out_root, rel, text)
-    _write_json(map_path, {"renames": derived["renames"]})
-    _write_json(
-        delta_path,
-        {"additions": derived["additions"], "changes": derived["changes"]},
+    artifacts_ = (
+        (map_path, {"renames": derived["renames"]}),
+        (
+            delta_path,
+            {"additions": derived["additions"], "changes": derived["changes"]},
+        ),
+        (visibility_path, derived["visibility"]),
     )
-    _write_json(visibility_path, derived["visibility"])
+    targets = [out_root / rel for rel in result["outputs"]]
+    targets += [Path(path) for path, _ in artifacts_]
+    originals = {
+        path: path.read_bytes() if path.is_file() else None for path in targets
+    }
+    try:
+        for rel, text in sorted(result["outputs"].items()):
+            _write_tree_file(out_root, rel, text)
+        for path, doc in artifacts_:
+            _write_json(path, doc)
+    except (MoveError, OSError) as exc:
+        _restore(originals)
+        raise MoveError(f"nothing was moved, a write failed: {exc}") from exc
     return result, derived
 
 

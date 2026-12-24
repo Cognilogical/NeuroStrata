@@ -88,9 +88,9 @@ The guards recorded in the frozen baseline artifact keep their assertion strengt
 - `tests/raw_distance_contract.rs`: `exact_identifier_source_paths_exist`, `ladybug_store_overrides_contract_methods`.
 - `tests/recall_exact_identifier.rs`: `raw_distance_lane_source_carries_the_semantic_contract`, `exact_match_predicates_match_exactly_and_nothing_else`.
 - `tests/vocabulary/v8_decision_test.rs`: `vocabulary_version_and_tool_summaries_are_consistent`.
-- Source anchors: `include_str!("ladybug.rs")`, `for_testing_uses_small_max_db_size`.
+- Source anchors: `production_ladybug_source_from_tree` and `read_ladybug_module_tree` (which replaced `include_str!("ladybug.rs")`), `for_testing_uses_small_max_db_size`.
 - Capability anchor: `docs/capabilities.json` `ontology_catalog_project` (its anchor is the `src/store/ladybug` directory).
-- Source-guard walkers resolve `mod` declarations from the root into nested directories and reject orphans: the moved test-source walkers (`src/store/ladybug/tests.rs`), `tests/raw_distance_contract.rs`, `tests/recall_exact_identifier.rs`, and the recursive reader `tests/vocabulary/v8_decision_test.rs` (with its deep-nesting fixture). They already recurse into nested production directories; `migration/` is the first nested production directory and `migration.rs` holds no `#[cfg(test)] mod` because the spawn guard treats a test-gated child of a production module other than the root as production code.
+- Source-guard walkers in `src/store/ladybug/tests.rs`, `tests/raw_distance_contract.rs` and `tests/recall_exact_identifier.rs` resolve `mod` declarations from the root into nested directories and reject orphans; `tests/vocabulary/v8_decision_test.rs` (with its deep-nesting fixture) reads every `.rs` file under `ladybug/` without resolving declarations. They already recurse into nested production directories; `migration/` is the first nested production directory and `migration.rs` holds no `#[cfg(test)] mod` because the spawn guard treats a test-gated child of a production module other than the root as production code.
 
 ## Baseline artifacts
 

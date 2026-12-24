@@ -17,7 +17,8 @@
 //! function-pointer coercion, so a changed parameter list, return type or
 //! `async`-ness fails to compile. `async fn` and `impl Future` returns have no
 //! writeable function-pointer type, so those paths are named with a concrete
-//! future type instead of coerced.
+//! future type instead of coerced. `revalidate_lexical_snapshot_page` and
+//! `search_lexical_paged` are pinned for existence only.
 //!
 //! `current_store_caller` is pinned further down, next to its return type.
 

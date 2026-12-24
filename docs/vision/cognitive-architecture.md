@@ -17,7 +17,7 @@ Agents never overwrite history. When an architectural decision changes, the syst
 ### 3. Neural Gain Mechanism (Access-Based Synaptic Weighting)
 
 _Inspired by the Ebbinghaus Forgetting Curve and synaptic plasticity._
-All vector databases rank results by mathematical distance (e.g., L2 or Cosine). NeuroStrata applies a **Neural Gain Filter** on top of this. Every **direct** hit — a row the vector query matched, not a graph-expansion neighbour — has its `access_count` metadata incremented in the background (`src/server.rs:2042-2054`), and that counter only ever rises (`increment_access_count`, `bump_access_count`). During retrieval, the engine computes a final salience score from the raw distance `d`:
+All vector databases rank results by mathematical distance (e.g., L2 or Cosine). NeuroStrata applies a **Neural Gain Filter** on top of this. Every **direct** hit — a row the vector query matched, not a graph-expansion neighbour — has its `access_count` metadata incremented in the background (in `src/server.rs`), and that counter only ever rises (`increment_access_count`, `bump_access_count`). During retrieval, the engine computes a final salience score from the raw distance `d`:
 
 ```
 usage_gain   = 0.05 * ln(1 + access_count)
