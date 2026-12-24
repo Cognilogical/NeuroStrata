@@ -1367,11 +1367,13 @@ describe('inspectCodeModeExecution', () => {
     assert.equal(out.sessionId, 'sess-9')
   })
 
-  it('marks completion on task_complete', () => {
+  it('marks completion on task_complete and keeps its id and session', () => {
     const out = inspectCodeModeExecution(
-      'neurostrata_task_complete({ id: "task-7" })'
+      'neurostrata_task_complete({ id: "task-7", session_id: "sess-9" })'
     )
     assert.equal(out.taskCompleted, true)
+    assert.equal(out.id, 'task-7')
+    assert.equal(out.sessionId, 'sess-9')
   })
 
   it('captures note on task_update', () => {
@@ -2171,6 +2173,96 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
     } finally {
       server.close()
       resetModuleState()
+    }
+  })
+
+  it('Code Mode completion evicts the completed task from every cached scope', async () => {
+    for (const kind of ['before', 'hook']) {
+      const worktree1 = canonicalTempDir(`ns-code-complete-${kind}-1-`)
+      const worktree2 = canonicalTempDir(`ns-code-complete-${kind}-2-`)
+      const returnTask = [
+        { id: 'task-A', session_id: 'ses-owner', status: 'in_progress' },
+        { id: 'task-B', session_id: 'ses-owner', status: 'in_progress' }
+      ]
+      const { server, url, counters } = await createMockDaemonServer({
+        returnTask
+      })
+      try {
+        resetClientForTesting()
+        let beforeHandler
+        await initialize({
+          config: {
+            namespace: 'ns',
+            endpoint: url,
+            bearerToken: 'tok',
+            strictMode: true,
+            requestTimeoutMs: 2000
+          },
+          tool: {
+            hook: async (name, cb) => {
+              if (name === 'execute.before') beforeHandler = cb
+            }
+          },
+          hooks: {}
+        })
+        const edit = async (worktree) => {
+          if (kind === 'before') {
+            await beforeHandler({
+              tool: 'bash',
+              input: { command: 'echo complete-scope' },
+              session_id: 'ses-owner',
+              worktree
+            })
+          } else {
+            await handleHookEvent({
+              hook_event_name: 'PreToolUse',
+              tool_name: 'Bash',
+              tool_input: {
+                command: 'echo complete-scope',
+                worktree
+              },
+              session_id: 'ses-owner',
+              cwd: worktree
+            })
+          }
+        }
+        await edit(worktree1)
+        assert.equal(counters.guardArgs.at(-1).active_task_id, 'task-A')
+        await edit(worktree2)
+        assert.equal(counters.guardArgs.at(-1).active_task_id, 'task-A')
+
+        const code =
+          'neurostrata_task_complete({ id: "task-A", session_id: "ses-owner" })'
+        if (kind === 'before') {
+          await beforeHandler({
+            tool: 'execute',
+            input: { code },
+            session_id: 'ses-owner',
+            worktree: worktree1
+          })
+        } else {
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'execute',
+            tool_input: { code },
+            session_id: 'ses-owner',
+            cwd: worktree1
+          })
+        }
+        returnTask.splice(
+          returnTask.findIndex((t) => t.id === 'task-A'),
+          1
+        )
+        await edit(worktree2)
+        assert.equal(
+          counters.guardArgs.at(-1).active_task_id,
+          'task-B',
+          `${kind}: Code Mode completion evicts task-A from another cached worktree scope`
+        )
+      } finally {
+        server.close()
+        resetModuleState()
+      }
     }
   })
 })
