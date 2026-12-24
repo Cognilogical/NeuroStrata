@@ -33,9 +33,11 @@ const hasWorkingSet = typeof mod.WORKING_SET_FRAME_OPEN === 'string'
 let failedEventName
 let currentEvent = null
 
+// Rejects when the write fails, so a reply that was not written is never
+// confirmed (hookReplyWritten runs only after a successful write).
 const writeStdout = (text) =>
-  new Promise((resolve) => {
-    process.stdout.write(text, () => resolve())
+  new Promise((resolve, reject) => {
+    process.stdout.write(text, (err) => (err ? reject(err) : resolve()))
   })
 
 function asString(value) {
@@ -341,6 +343,8 @@ async function main() {
     perEventProcess: true,
     projectDir
   })
+  // One event per process: confirm file memory only once the reply is out.
+  mod.deferHookReplyConfirmation?.()
   const handler =
     plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
   // A bundle without working-set helpers keeps the plugin's own handling of
@@ -348,6 +352,7 @@ async function main() {
   if (!hasWorkingSet && typeof handler === 'function') {
     const out = await handler(event)
     await writeStdout(JSON.stringify(out))
+    await mod.hookReplyWritten?.()
     return
   }
   const name = eventName(event)
@@ -396,6 +401,7 @@ ${lifecycleText}`
       : lifecycleText
   }
   await writeStdout(JSON.stringify(out))
+  await mod.hookReplyWritten?.()
 }
 main().catch(async (err) => {
   const reason = String(err)
