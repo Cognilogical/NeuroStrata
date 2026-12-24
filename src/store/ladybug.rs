@@ -9665,6 +9665,8 @@ mod wal_probe;
 mod wal_recovery;
 
 #[cfg(test)]
+use self::alias_race_hook::pause_if_armed;
+#[cfg(test)]
 pub(crate) use self::turn::store_busy_error_for_test;
 #[cfg(test)]
 pub(crate) use self::turn::StoreCaller;
@@ -12330,7 +12332,7 @@ impl VectorStore for LadybugStore {
         // `requested_id` reset inside the turn exists to survive. Tests arm
         // this hook to pause exactly there; production builds compile it out.
         #[cfg(test)]
-        alias_race_hook::pause_if_armed(&namespace);
+        pause_if_armed(&namespace);
         // Parse shape warnings from the ORIGINAL payload before the write.
         let mut payload = payload;
         // AC3: canonicalize resolvable (unqualified) edge targets at write time,
@@ -12371,7 +12373,7 @@ impl VectorStore for LadybugStore {
             std::collections::HashMap::new();
         if has_unqualified_edge_target && !exact_edge_targets {
             let ids = self.mention_symbol_ids(&namespace).await?;
-            let known = crate::store::ladybug::KnownIds::new(ids.iter().map(|s| s.as_str()));
+            let known = KnownIds::new(ids.iter().map(|s| s.as_str()));
             for key in [
                 "related_to",
                 "contained_by",
@@ -12591,7 +12593,7 @@ impl VectorStore for LadybugStore {
                 Some(ids) => ids,
                 None => self.mention_symbol_ids(&namespace).await?,
             };
-            let known = crate::store::ladybug::KnownIds::new(ids.iter().map(|s| s.as_str()));
+            let known = KnownIds::new(ids.iter().map(|s| s.as_str()));
             let mut mentions =
                 crate::mention::detect_mentions(&payload.content, &payload.location, &known);
             // Exclude both spellings: a noncanonical row updated in place keeps
