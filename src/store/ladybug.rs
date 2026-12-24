@@ -9704,8 +9704,8 @@ use self::limits::{
 #[cfg(test)]
 use self::limits::{
     engine_config_for, estimate_stub_row_bytes, parse_write_queue_wait_ms, resolve_store_limits,
-    size_cap_backstop, with_limits_on, EDGE_ROW_OVERHEAD_BYTES, ENGINE_MIN_DB_BYTES,
-    MAX_CAP_LOCK_WAIT, MAX_POWER_OF_TWO_U64, MAX_WRITE_BUDGET_SECS,
+    size_cap_backstop, store_limits_from, with_limits_on, EDGE_ROW_OVERHEAD_BYTES,
+    ENGINE_MIN_DB_BYTES, MAX_CAP_LOCK_WAIT, MAX_POWER_OF_TWO_U64, MAX_WRITE_BUDGET_SECS,
 };
 #[cfg(test)]
 pub(crate) use self::limits::{

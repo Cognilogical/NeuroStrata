@@ -127,6 +127,10 @@ impl JsonRpcResponse<Value> {
     }
 }
 
+/// The plugin-only MCP call that carries a session lifecycle report. Served by
+/// `tools/call` but absent from `tools/list`.
+pub(crate) const SESSION_REPORT_TOOL: &str = "neurostrata_session_report";
+
 tokio::task_local! {
     static REQUEST_AUTHENTICATED_PRINCIPAL: String;
 }
@@ -1502,9 +1506,9 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. Without it the call is stateless." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
                                 "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
-                                "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id; inert with stateless." },
+                                "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless." },
                                 "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
-                                "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
+                                "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls whose reply reached the agent; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments." },
                                 "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session, a recovery path when a caller lost a request_id." }
                             },
@@ -1887,8 +1891,13 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     let is_file_touch = name == "neurostrata_context_plan"
                         && arguments.get("trigger").and_then(Value::as_str) == Some("file_touch");
 
-                    crate::synaptic_mesh::attention::global_attention_filter()
-                        .record_mcp_tool_call(name, &arguments);
+                    // A session report is a plugin's lifecycle call, not agent
+                    // work: its top-level arguments never touch the working
+                    // set (the nested report names the session).
+                    if name != SESSION_REPORT_TOOL {
+                        crate::synaptic_mesh::attention::global_attention_filter()
+                            .record_mcp_tool_call(name, &arguments);
+                    }
 
                     // Logs the call if it left the daemon markedly larger
                     // (see procmem). Held until the handler below returns.
@@ -2427,6 +2436,20 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 );
                             }
                         }
+                        // Plugin-only: dispatched here but never listed in
+                        // tools/list, so agents do not see it. The literal (equal to
+                        // SESSION_REPORT_TOOL) lets the release-reference and
+                        // capability checks find the tool from its arm.
+                        "neurostrata_session_report" => {
+                            let reply = crate::task::session_events::handle_report(
+                                arguments.get("report").unwrap_or(&Value::Null),
+                                store.clone(),
+                                &delivered,
+                                &current_authenticated_principal(),
+                            )
+                            .await;
+                            result_text = reply.to_string();
+                        }
                         _ => {
                             result_text = format!("Unknown tool: {}", name);
                         }
@@ -2606,10 +2629,20 @@ async fn _with_watch_inner(call: McpCall) -> Value {
             if let Some(err) = error_response {
                 return err;
             }
+            // A session report takes no mesh notice: its reply must stay
+            // plain JSON for the plugin, and the notice stays for the next
+            // ordinary call.
+            let is_session_report = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                == Some(SESSION_REPORT_TOOL);
             let drained_notices = request
                 .params
                 .as_ref()
                 .and_then(|p| p.get("arguments"))
+                .filter(|_| !is_session_report)
                 .map(|args| {
                     crate::synaptic_mesh::attention::global_attention_filter()
                         .drain_notices_for_mcp_call(args)
@@ -3529,7 +3562,7 @@ async fn file_touch_plan(
             _ => {}
         }
         // A new epoch begins with the session's lifecycle report
-        // (POST /session/event); here the epoch is kept, or a session's
+        // (`neurostrata_session_report`); here the epoch is kept, or a session's
         // first one opened. A call with nothing to look up and nothing to
         // give back records nothing, so it must not open (and LRU-evict)
         // a scope either (F0386).

@@ -49,6 +49,8 @@ fn semantic_loss_wal(header: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn a_semantic_early_failure_is_a_committed_loss_and_never_a_replay() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-semantic-loss-{}-{}",
         std::process::id(),
@@ -152,6 +154,8 @@ async fn a_semantic_early_failure_is_a_committed_loss_and_never_a_replay() {
 
 #[tokio::test]
 async fn a_checksum_mismatch_does_not_mask_a_semantic_early_failure_on_frozen_wal() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-checksum-mismatch-semantic-loss-{}-{}",
         std::process::id(),
