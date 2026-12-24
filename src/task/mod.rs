@@ -8074,7 +8074,7 @@ pub(crate) async fn receipt_ledger_root(
     receipt_ledger_root_for_caller(caller_root, store, namespace, &principal).await
 }
 
-async fn receipt_ledger_root_for_caller(
+pub(crate) async fn receipt_ledger_root_for_caller(
     caller_root: Option<&str>,
     store: &Arc<dyn VectorStore>,
     namespace: &str,
