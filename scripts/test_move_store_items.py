@@ -406,6 +406,302 @@ class MoveTest(MoveCase):
         self.assertIn('let blank = r"one\n\ntwo";', root)
         self.assertIn("    let _ = blank;\n\n\n    5\n", root)
 
+
+    def test_tuple_struct_field_can_be_listed(self):
+        base = self.make_root(
+            "tuple-base", "pub struct Pair(pub u32, u8);\n"
+        )
+        head = self.copy_root(base, "tuple-head")
+        config = {
+            "items": [
+                {
+                    "key": "struct:store::ladybug::Pair",
+                    "file": CHILD,
+                    "visibility": "pub(super)",
+                    "members": {".0": "pub(super)"},
+                    "import": "use",
+                }
+            ]
+        }
+        self.assertMoved(base, head, config)
+        self.assertEqual(
+            self.text(head, CHILD),
+            "pub(super) struct Pair(pub(super) u32, u8);\n",
+        )
+        root = self.text(head, ROOT_REL)
+        self.assertIn("mod child;", root)
+        self.assertIn("use self::child::Pair;", root)
+
+    def test_trailing_comment_stays_in_source(self):
+        main = (
+            "pub fn keep() -> u32 {\n"
+            "    4\n"
+            "}\n"
+            "\n"
+            "pub fn alpha_one() -> u32 { 1 } // trailing note\n"
+        )
+        base = self.make_root("comment-base", main)
+        head = self.copy_root(base, "comment-head")
+        config = {
+            "items": [
+                {
+                    "key": "fn:store::ladybug::alpha_one",
+                    "file": CHILD,
+                    "visibility": "pub(super)",
+                }
+            ]
+        }
+        self.assertMoved(base, head, config)
+        self.assertEqual(
+            self.text(head, CHILD),
+            "pub(super) fn alpha_one() -> u32 { 1 }\n",
+        )
+        root = self.text(head, ROOT_REL)
+        self.assertIn("// trailing note", root)
+        self.assertNotIn("alpha_one", root)
+
+    def test_trailing_comment_after_multiline_item_stays(self):
+        main = (
+            "pub fn keep() -> u32 {\n"
+            "    4\n"
+            "}\n"
+            "\n"
+            "pub fn alpha_one() -> u32 {\n"
+            "    1\n"
+            "} // after item\n"
+        )
+        base = self.make_root("multicomment-base", main)
+        head = self.copy_root(base, "multicomment-head")
+        config = {
+            "items": [
+                {
+                    "key": "fn:store::ladybug::alpha_one",
+                    "file": CHILD,
+                    "visibility": "pub(super)",
+                }
+            ]
+        }
+        self.assertMoved(base, head, config)
+        child = self.text(head, CHILD)
+        self.assertNotIn("after item", child)
+        self.assertIn("pub(super) fn alpha_one() -> u32 {", child)
+        self.assertIn("// after item", self.text(head, ROOT_REL))
+
+    def test_item_sharing_a_line_keeps_its_neighbour(self):
+        main = (
+            "pub fn keep() -> u32 {\n"
+            "    4\n"
+            "}\n"
+            "\n"
+            "pub fn alpha_one() -> u32 { 1 } pub fn alpha_two() -> u32 { 2 }\n"
+        )
+        base = self.make_root("shared-base", main)
+        head = self.copy_root(base, "shared-head")
+        config = {
+            "items": [
+                {
+                    "key": "fn:store::ladybug::alpha_one",
+                    "file": CHILD,
+                    "visibility": "pub(super)",
+                }
+            ]
+        }
+        self.assertMoved(base, head, config)
+        self.assertEqual(
+            self.text(head, CHILD),
+            "pub(super) fn alpha_one() -> u32 { 1 }\n",
+        )
+        root = self.text(head, ROOT_REL)
+        self.assertIn("pub fn alpha_two() -> u32 { 2 }", root)
+        self.assertNotIn("alpha_one", root)
+
+    def test_multiline_item_visibility_is_rewritten(self):
+        main = (
+            "pub(\n"
+            "    crate\n"
+            ")\n"
+            "fn alpha_one() -> u32 {\n"
+            "    1\n"
+            "}\n"
+        )
+        base = self.make_root("multivis-base", main)
+        head = self.copy_root(base, "multivis-head")
+        config = {
+            "items": [
+                {
+                    "key": "fn:store::ladybug::alpha_one",
+                    "file": CHILD,
+                    "visibility": "pub(super)",
+                    "import": "use",
+                }
+            ]
+        }
+        self.assertMoved(base, head, config)
+        self.assertEqual(
+            self.text(head, CHILD),
+            "pub(super) fn alpha_one() -> u32 {\n    1\n}\n",
+        )
+        self.assertIn("use self::child::alpha_one;", self.text(head, ROOT_REL))
+
+    def test_multiline_member_visibility_is_rewritten(self):
+        main = (
+            "pub struct Beta {\n"
+            "    pub(\n"
+            "        super\n"
+            "    )\n"
+            "    value: u32,\n"
+            "}\n"
+        )
+        base = self.make_root("multimember-base", main)
+        head = self.copy_root(base, "multimember-head")
+        config = {
+            "items": [
+                {
+                    "key": "struct:store::ladybug::Beta",
+                    "file": CHILD,
+                    "members": {"value": "pub(crate)"},
+                }
+            ]
+        }
+        self.assertMoved(base, head, config)
+        self.assertEqual(
+            self.text(head, CHILD),
+            "pub struct Beta {\n    pub(crate) value: u32,\n}\n",
+        )
+
+    def test_root_mod_goes_beside_production_mods_not_test_mods(self):
+        main = (
+            "#[cfg(test)]\n"
+            "mod tests;\n"
+            "\n"
+            "mod production;\n"
+            "\n"
+            "#[cfg(test)]\n"
+            "mod later_tests;\n"
+            "\n"
+            "pub fn alpha_two() -> u32 {\n"
+            "    2\n"
+            "}\n"
+        )
+        base = self.make_root("modplace-base", main)
+        head = self.copy_root(base, "modplace-head")
+        config = {
+            "items": [
+                {
+                    "key": "fn:store::ladybug::alpha_two",
+                    "file": CHILD,
+                    "visibility": "pub(super)",
+                }
+            ]
+        }
+        self.assertMoved(base, head, config)
+        root = self.text(head, ROOT_REL)
+        self.assertIn("mod production;\nmod child;\n", root)
+        self.assertLess(root.index("mod child;"), root.index("mod later_tests;"))
+
+    def test_nested_use_group_is_ordered_by_child_then_name(self):
+        main = (
+            "pub fn zeta() -> u32 {\n"
+            "    1\n"
+            "}\n"
+            "\n"
+            "pub fn alpha() -> u32 {\n"
+            "    2\n"
+            "}\n"
+        )
+        base = self.make_root("modorder-base", main)
+        head = self.copy_root(base, "modorder-head")
+        config = {
+            "items": [
+                {
+                    "key": "fn:store::ladybug::zeta",
+                    "file": "src/store/ladybug/migration/a.rs",
+                    "visibility": "pub(in crate::store::ladybug)",
+                    "import": "use",
+                },
+                {
+                    "key": "fn:store::ladybug::alpha",
+                    "file": "src/store/ladybug/migration/b.rs",
+                    "visibility": "pub(in crate::store::ladybug)",
+                    "import": "use",
+                },
+            ]
+        }
+        self.assertMoved(base, head, config)
+        self.assertEqual(
+            self.text(head, "src/store/ladybug/migration.rs"),
+            "mod a;\n"
+            "mod b;\n"
+            "\n"
+            "pub(super) use self::a::zeta;\n"
+            "pub(super) use self::b::alpha;\n",
+        )
+        self.assertIn("use self::migration::alpha;", self.text(head, ROOT_REL))
+        self.assertIn("use self::migration::zeta;", self.text(head, ROOT_REL))
+
+    def test_emitted_imports_pass_the_module_import_rule(self):
+        main = (
+            "pub fn alpha_one() -> u32 {\n"
+            "    1\n"
+            "}\n"
+            "\n"
+            "pub fn alpha_two() -> u32 {\n"
+            "    2\n"
+            "}\n"
+            "\n"
+            "pub fn beta_one() -> u32 {\n"
+            "    3\n"
+            "}\n"
+        )
+        base = self.make_root("imports-base", main)
+        head = self.copy_root(base, "imports-head")
+        config = {
+            "items": [
+                {
+                    "key": "fn:store::ladybug::alpha_one",
+                    "file": "src/store/ladybug/identity.rs",
+                    "visibility": "pub(super)",
+                    "import": "use",
+                },
+                {
+                    "key": "fn:store::ladybug::alpha_two",
+                    "file": "src/store/ladybug/migration/a.rs",
+                    "visibility": "pub(in crate::store::ladybug)",
+                    "import": "use",
+                },
+                {
+                    "key": "fn:store::ladybug::beta_one",
+                    "file": "src/store/ladybug/migration/b.rs",
+                    "visibility": "pub(in crate::store::ladybug)",
+                    "import": "use",
+                },
+            ],
+            "file_imports": {
+                "src/store/ladybug/identity.rs": ["use super::alpha_two;"],
+                "src/store/ladybug/migration/a.rs": [
+                    "use crate::store::ladybug::beta_one;"
+                ],
+            },
+        }
+        self.assertMoved(base, head, config)
+        layout = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(SPLIT_SCRIPT),
+                "layout",
+                "--root",
+                str(head),
+                "--enforce-cycles",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(layout.returncode, 0, layout.stdout + layout.stderr)
+        doc = json.loads(layout.stdout)
+        cycles = [v for v in doc["violations"] if v["rule"] == "module_cycle"]
+        self.assertEqual(cycles, [])
+
     def test_nested_slice_creates_the_module_file(self):
         base, head = self.base_and_head("nested")
         self.assertMoved(base, head, NESTED_CONFIG)
@@ -509,6 +805,154 @@ class RefusalTest(MoveCase):
             "file_imports": {"src/store/ladybug/other.rs": ["use super::Alpha;"]},
         }
         self.assertRefused(base, head, config, "other.rs")
+
+
+    def test_a_refused_run_leaves_the_tree_unchanged(self):
+        base = self.make_root("atomic-base", BASE_MAIN)
+        head = self.copy_root(base, "atomic-head")
+        before = {
+            p.relative_to(head).as_posix(): p.read_bytes()
+            for p in head.rglob("*")
+            if p.is_file()
+        }
+        config = {
+            "items": [
+                {
+                    "key": "struct:store::ladybug::Beta",
+                    "file": CHILD,
+                    "members": {"value": ""},
+                }
+            ]
+        }
+        self.assertRefused(base, head, config, "value")
+        after = {
+            p.relative_to(head).as_posix(): p.read_bytes()
+            for p in head.rglob("*")
+            if p.is_file()
+        }
+        self.assertEqual(after, before)
+
+    def test_a_refused_member_rewrite_leaves_the_tree_unchanged(self):
+        base = self.make_root("atomic-member-base", BASE_MAIN)
+        head = self.copy_root(base, "atomic-member-head")
+        before = {
+            p.relative_to(head).as_posix(): p.read_bytes()
+            for p in head.rglob("*")
+            if p.is_file()
+        }
+        config = {
+            "items": [
+                {
+                    "key": "struct:store::ladybug::Beta",
+                    "file": CHILD,
+                    "members": {"absent": "pub(super)"},
+                }
+            ]
+        }
+        self.assertRefused(base, head, config, "absent")
+        after = {
+            p.relative_to(head).as_posix(): p.read_bytes()
+            for p in head.rglob("*")
+            if p.is_file()
+        }
+        self.assertEqual(after, before)
+
+    def test_context_only_hash_change_is_refused(self):
+        main = (
+            "#[cfg(unix)]\n"
+            "mod existing;\n"
+            "\n"
+            "pub fn keeper() -> u32 {\n"
+            "    5\n"
+            "}\n"
+        )
+        children = {
+            "src/store/ladybug/existing.rs": (
+                "pub fn alpha_one() -> u32 {\n    1\n}\n"
+            )
+        }
+        base = self.make_root("context-base", main, children)
+        head = self.copy_root(base, "context-head")
+        before = {
+            p.relative_to(head).as_posix(): p.read_bytes()
+            for p in head.rglob("*")
+            if p.is_file()
+        }
+        config = {
+            "items": [
+                {
+                    "key": "fn:store::ladybug::existing::alpha_one",
+                    "file": CHILD,
+                }
+            ]
+        }
+        self.assertRefused(base, head, config, "context")
+        after = {
+            p.relative_to(head).as_posix(): p.read_bytes()
+            for p in head.rglob("*")
+            if p.is_file()
+        }
+        self.assertEqual(after, before)
+
+    def test_parent_symlink_cannot_redirect_writes(self):
+        base = self.make_root("symlink-parent-base", BASE_MAIN)
+        head = self.copy_root(base, "symlink-parent-head")
+        outside = self.tmp / "symlink-parent-outside"
+        outside.mkdir()
+        (head / "src" / "store" / "ladybug").symlink_to(
+            outside, target_is_directory=True
+        )
+        before = (head / ROOT_REL).read_bytes()
+        config = {
+            "items": [
+                {
+                    "key": "fn:store::ladybug::alpha_two",
+                    "file": CHILD,
+                    "visibility": "pub(super)",
+                }
+            ]
+        }
+        self.assertRefused(base, head, config, "symlink")
+        self.assertFalse((outside / "child.rs").exists())
+        self.assertEqual((head / ROOT_REL).read_bytes(), before)
+
+    def test_dangling_target_symlink_cannot_redirect_writes(self):
+        base = self.make_root("symlink-target-base", BASE_MAIN)
+        head = self.copy_root(base, "symlink-target-head")
+        child_dir = head / "src" / "store" / "ladybug"
+        child_dir.mkdir(parents=True)
+        outside = self.tmp / "symlink-target-outside.rs"
+        (child_dir / "child.rs").symlink_to(outside)
+        before = (head / ROOT_REL).read_bytes()
+        config = {
+            "items": [
+                {
+                    "key": "fn:store::ladybug::alpha_two",
+                    "file": CHILD,
+                    "visibility": "pub(super)",
+                }
+            ]
+        }
+        self.assertRefused(base, head, config, "symlink")
+        self.assertFalse(outside.exists())
+        self.assertEqual((head / ROOT_REL).read_bytes(), before)
+
+    def test_import_outside_the_module_rule_is_refused(self):
+        base, head = self.base_and_head("badimport")
+        config = {
+            "items": [
+                {
+                    "key": "fn:store::ladybug::alpha_two",
+                    "file": "src/store/ladybug/migration/a.rs",
+                    "visibility": "pub(in crate::store::ladybug)",
+                    "import": "use",
+                }
+            ],
+            "file_imports": {
+                "src/store/ladybug/migration/a.rs": ["use super::Alpha;"]
+            },
+        }
+        self.assertRefused(base, head, config, "import")
 
     def test_a_member_narrowing_that_declares_nothing_is_refused(self):
         base, head = self.base_and_head("narrow")

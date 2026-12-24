@@ -42,34 +42,43 @@ declaration is a bare ``mod <name>;``, with no visibility, attribute or ``///``
 comment, because each of those is hashed into every item the module declares. A
 new file gets no ``//!`` line. Module declarations stay above the ``use`` groups,
 and each slice's imports become one blank-line-separated group appended to the
-file. In the root, ``mod_anchor`` names the existing declaration to insert the
-new one after, so a slice can sit beside the module block instead of at the end
-of the file.
+file. In the root, production module declarations go beside the last production
+module declaration, not beside a ``cfg(test)`` module; ``mod_anchor`` names an
+existing declaration to insert the new one after instead.
 
     move-store-items.py --base <root> --root <root> --config <json> \
         --move-map <map.json> --delta <delta.json> --visibility <visibility.json>
 
 ``--base`` is read and ``--root`` is written. They are the same directory for an
 in-place move, and different for a rehearsal against a copy. Nothing outside the
-two paths named by the config is read or written, and no artifact is written when
-a check fails, so a refused run leaves no half-description of a tree.
+two paths named by the config is read or written, and no artifact or tree file is
+written when a check fails: every result is assembled and scanned in a staging
+copy first, so a refused run leaves the tree unchanged. Writes under ``--root``
+refuse a symlink on any path component.
 
 Refused, because a slice must not guess: an item key absent from the base
 inventory, a key listed twice, a target whose module held items at base, an
 existing target file, a target under ``mod.rs``, an item kind that is not a
 named item, a visibility on an ``impl``, a member that matches no declaration or
-more than one, a visibility that removes nothing, and an unexpected non-``mod``,
-non-``use`` item in the result. Two-level nesting is the supported depth: a
-re-export chain runs root, ``migration.rs``, ``migration/<file>.rs``.
+more than one, a visibility that removes nothing, a hash change not explained by
+visibility tokens alone (including one from changed module context), an
+unexpected non-``mod``, non-``use`` item in the result, a result that breaks the
+module import rule or has an import cycle, and a symlink in the written tree.
+Two-level nesting is the supported depth: a re-export chain runs root,
+``migration.rs``, ``migration/<file>.rs``.
 
 Name, trait-method and macro resolution stay with rustc, clippy, the tests and
 the reviewers; this script moves text and states what the scanner saw.
 """
 import argparse
+import bisect
 import importlib.util
 import json
+import os
 import re
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 STORE_MODULE = "store::ladybug"
@@ -105,6 +114,7 @@ IMPORT_LINE = re.compile(r"^(?:#\[cfg\(test\)\] )?(?:pub(?:\([^()]*\))? )?use .+
 TARGET_FILE = re.compile(r"^src/store/ladybug/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.rs$")
 TOP_KEYS = frozenset({"items", "file_imports", "reason", "mod_anchor"})
 ITEM_KEYS = frozenset({"key", "file", "visibility", "members", "import"})
+MODIFIERS = frozenset({"default", "unsafe", "async", "const", "extern"})
 
 
 class MoveError(Exception):
@@ -285,8 +295,85 @@ def _scan(root):
         raise MoveError(str(exc)) from exc
 
 
-def _declaration(tokens):
-    """(existing visibility or None, index of the first token past it)."""
+def _read_text(path, label):
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise MoveError(f"cannot read {label}: {exc}") from exc
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise MoveError(f"cannot decode {label} as UTF-8: {exc}") from exc
+
+
+def _check_no_symlink(root, rel, label):
+    """lstat every component of *rel* under *root*; return (exists, stat)."""
+    cur = Path(root)
+    parts = rel.split("/")
+    for index, part in enumerate(parts):
+        cur = cur / part
+        shown = "/".join(parts[: index + 1])
+        try:
+            info = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            return False, None
+        except OSError as exc:
+            raise MoveError(f"{label}: cannot inspect {shown}: {exc}") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise MoveError(f"{label}: symlink is not followed: {shown}")
+        if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            return False, None
+    return True, info
+
+
+def _preflight_root(root, label):
+    if Path(root).is_symlink():
+        raise MoveError(f"{label}: symlink is not followed: {root}")
+    if not Path(root).is_dir():
+        raise MoveError(f"{label}: not a directory: {root}")
+
+
+def _write_tree_file(root, rel, text):
+    _preflight_root(root, "write")
+    exists, info = _check_no_symlink(root, rel, "write")
+    if exists and stat.S_ISLNK(info.st_mode):
+        raise MoveError(f"write: symlink is not followed: {rel}")
+    path = Path(root) / rel
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+    except OSError as exc:
+        raise MoveError(f"cannot write {rel}: {exc}") from exc
+
+
+def _copy_tree_for_scan(source_root, stage_root):
+    """Copy the scanner's inputs from *source_root* into a fresh stage tree."""
+    _preflight_root(source_root, "root")
+    exists, info = _check_no_symlink(source_root, STORE_ROOT_REL, "root")
+    if not exists or not stat.S_ISREG(info.st_mode):
+        raise MoveError(f"--root has no {STORE_ROOT_REL}: {source_root}")
+    rels = [STORE_ROOT_REL]
+    child_rel = CHILD_PREFIX.rstrip("/")
+    exists, info = _check_no_symlink(source_root, child_rel, "root")
+    if exists:
+        if not stat.S_ISDIR(info.st_mode):
+            raise MoveError(f"root: module child path is not a directory: {child_rel}")
+        try:
+            children = SPLIT._collect_child_rs_files(
+                Path(source_root), Path(source_root) / child_rel
+            )
+        except SPLIT.VerifierError as exc:
+            raise MoveError(str(exc)) from exc
+        rels.extend(path.relative_to(source_root).as_posix() for path in children)
+    for rel in sorted(set(rels)):
+        text = _read_text(Path(source_root) / rel, rel)
+        target = Path(stage_root) / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _skip_prefix(tokens):
     index = 0
     while index < len(tokens):
         token = tokens[index]
@@ -301,22 +388,35 @@ def _declaration(tokens):
             index = SPLIT.match_delim(tokens, index + 1)
             continue
         break
-    visibility = None
-    if index < len(tokens) and tokens[index].text == "pub":
-        cursor = index + 1
-        if cursor < len(tokens) and tokens[cursor].text == "(":
-            close = SPLIT.match_delim(tokens, cursor)
-            visibility = "pub(" + "".join(t.text for t in tokens[cursor + 1 : close - 1]) + ")"
-            cursor = close
-        else:
-            visibility = "pub"
-        index = cursor
-    return visibility, index
+    return index
+
+
+def _visibility_at(tokens, start):
+    """(first, end) token indexes of a `pub` visibility at or after *start*."""
+    if start < len(tokens) and tokens[start].text == "pub":
+        cursor = start + 1
+        if (
+            cursor < len(tokens)
+            and tokens[cursor].text == "("
+            and GATE._restriction(tokens, cursor)
+        ):
+            return start, SPLIT.match_delim(tokens, cursor)
+        return start, cursor
+    return None, None
+
+
+def _declaration_visibility(tokens):
+    """(declaration token index, visibility start, visibility end)."""
+    index = _skip_prefix(tokens)
+    vis_start, vis_end = _visibility_at(tokens, index)
+    if vis_start is not None:
+        return vis_end, vis_start, vis_end
+    return index, None, None
 
 
 def _body_range(tokens, label):
     """(first, last) token index inside the item's body braces."""
-    _, index = _declaration(tokens)
+    index, _, _ = _declaration_visibility(tokens)
     angle = 0
     while index < len(tokens):
         text = tokens[index].text
@@ -326,10 +426,10 @@ def _body_range(tokens, label):
         if text == "<":
             angle += 1
         elif text == ">":
-            angle -= 1
+            angle = max(angle - 1, 0)
         elif text == "{" and angle <= 0:
             return index + 1, SPLIT.match_delim(tokens, index) - 1
-        elif text == ";":
+        elif text == ";" and angle <= 0:
             break
         index += 1
     raise MoveError(f"{label}: the item has no body to read members from")
@@ -347,98 +447,153 @@ def _statement_level(tokens, start, end):
     return found
 
 
-def _member(tokens, name, label):
-    """(index of the member's declaration, the token the line starts with)."""
-    start, end = _body_range(tokens, label)
-    found = []
+def _tuple_field_starts(tokens, label):
+    index, vis_start, _ = _declaration_visibility(tokens)
+    if vis_start is not None:
+        index = _skip_prefix(tokens)
+        _, vis_end = _visibility_at(tokens, index)
+        index = vis_end
+    if index >= len(tokens) or tokens[index].text != "struct":
+        raise MoveError(f"{label}: the item is not a tuple struct")
+    cursor = index + 1
+    if cursor < len(tokens) and tokens[cursor].kind == "ident":
+        cursor += 1
+    if cursor < len(tokens) and tokens[cursor].text == "<":
+        cursor = GATE._angle_close(tokens, cursor)
+    if cursor >= len(tokens) or tokens[cursor].text != "(":
+        raise MoveError(f"{label}: the item is not a tuple struct")
+    close = SPLIT.match_delim(tokens, cursor)
+    return GATE._field_starts(tokens, cursor + 1, close - 1)
+
+
+def _member(tokens, item, name, label):
+    """(declaration token index, visibility start, visibility end) for a member."""
     if name.startswith("."):
-        try:
-            position = int(name[1:])
-        except ValueError as exc:
-            raise MoveError(f"{label}: tuple field {name!r} is not a position") from exc
-        for index, place in sorted(GATE._tuple_fields(tokens).items()):
-            if place == position and start <= index < end:
-                found.append((index, tokens[index].text))
-    else:
-        for index in _statement_level(tokens, start, end):
-            token = tokens[index]
-            if token.kind != "ident":
-                continue
-            if token.text == name and index + 1 < end and tokens[index + 1].text == ":":
-                found.append((index, name))
-            elif token.text == "fn" and index + 1 < end and tokens[index + 1].text == name:
-                found.append((index, "fn"))
+        if item["kind"] != "struct" or not name[1:].isdigit():
+            raise MoveError(f"{label}: {name} is not a tuple-struct field")
+        position = int(name[1:])
+        starts = _tuple_field_starts(tokens, label)
+        if position >= len(starts):
+            raise MoveError(f"{label}: {name} is not a member of the item")
+        field_start = starts[position]
+        vis_start, vis_end = _visibility_at(tokens, field_start)
+        if vis_start is not None:
+            return vis_end, vis_start, vis_end
+        return field_start, None, None
+
+    start, end = _body_range(tokens, label)
+    statement = _statement_level(tokens, start, end)
+    found = []
+    for position, index in enumerate(statement):
+        token = tokens[index]
+        if token.kind != "ident":
+            continue
+        if (
+            token.text == name
+            and index + 1 < end
+            and tokens[index + 1].text == ":"
+        ):
+            found.append((index, position))
+        elif (
+            token.text == "fn"
+            and index + 1 < end
+            and tokens[index + 1].kind == "ident"
+            and tokens[index + 1].text == name
+        ):
+            found.append((index, position))
     if not found:
         raise MoveError(f"{label}: {name} is not a member of the item")
     if len(found) > 1:
         raise MoveError(
             f"{label}: {name} matches {len(found)} declarations; refusing to guess"
         )
-    return found[0]
+    decl_token, position = found[0]
+    first_decl = decl_token
+    cursor = position - 1
+    while cursor >= 0:
+        token = tokens[statement[cursor]]
+        if token.text in MODIFIERS:
+            first_decl = statement[cursor]
+            cursor -= 1
+            continue
+        if token.kind == "string" and cursor > 0 and tokens[statement[cursor - 1]].text == "extern":
+            first_decl = statement[cursor - 1]
+            cursor -= 2
+            continue
+        break
+    if cursor >= 0 and tokens[statement[cursor]].text == "pub":
+        vis_start, vis_end = _visibility_at(tokens, statement[cursor])
+        return first_decl, vis_start, vis_end
+    return first_decl, None, None
 
 
-def _rewrite(body, rel, expected, visibility, label):
-    """Set the visibility on one line of the span, leaving the rest byte-identical."""
-    if rel < 0 or rel >= len(body):
-        raise MoveError(f"{label}: the declaration sits outside the item span")
-    line = body[rel]
-    indent = len(line) - len(line.lstrip(" "))
-    rest = line[indent:]
-    existing = ""
-    if rest.startswith("pub"):
-        if rest.startswith("pub("):
-            depth, close = 0, None
-            for offset, char in enumerate(rest):
-                if char == "(":
-                    depth += 1
-                elif char == ")":
-                    depth -= 1
-                    if depth == 0:
-                        close = offset + 1
-                        break
-            if close is None:
-                raise MoveError(f"{label}: unbalanced visibility on its declaration line")
-            existing = rest[:close]
-        else:
-            existing = "pub"
-        rest = rest[len(existing):].lstrip(" ")
-    if not rest.startswith(expected):
-        raise MoveError(
-            f"{label}: expected `{expected}` on the declaration line, "
-            f"found {rest[:40]!r}"
-        )
-    if not existing and not visibility:
-        return line
-    prefix = f"{visibility} " if visibility else ""
-    return line[:indent] + prefix + rest
+def _visibility_edit(source, tokens, decl_idx, vis_start, vis_end, visibility, span_end):
+    if vis_start is not None:
+        start = tokens[vis_start].start
+        end = tokens[vis_end - 1].end
+        if visibility == "":
+            limit = tokens[vis_end].start if vis_end < len(tokens) else span_end
+            while end < limit and source[end].isspace():
+                end += 1
+            return start, end, ""
+        gap_end = tokens[decl_idx].start if decl_idx < len(tokens) else end
+        if "\n" in source[start:gap_end]:
+            return start, gap_end, visibility + " "
+        return start, end, visibility
+    if visibility:
+        anchor = tokens[decl_idx].start
+        return anchor, anchor, visibility + " "
+    return None
 
 
-def _emit_item(entry, base_tokens, source_lines):
+def _emit_item(entry, base_tokens, source_texts):
     item = entry["item"]
     tokens = base_tokens[item["key"]]
-    first, last = tokens[0].line, tokens[-1].line
-    source = source_lines[item["file"]]
-    body = list(source[first - 1 : last])
-    while body and not body[-1].strip():
-        body.pop()
-    if not body:
-        raise MoveError(f"{item['key']}: the item span is empty")
-    edits = {}
+    first, last = tokens[0], tokens[-1]
+    if first.start is None or last.end is None:
+        raise MoveError(f"{item['key']}: the scanner gave no source offsets")
+    source = source_texts[item["file"]]
+    edits = []
     if entry["visibility"] is not None and item["kind"] != "impl":
-        _, index = _declaration(tokens)
-        rel = tokens[index].line - first
-        edits[rel] = _rewrite(
-            body, rel, tokens[index].text, entry["visibility"], item["key"]
+        decl_idx, vis_start, vis_end = _declaration_visibility(tokens)
+        edit = _visibility_edit(
+            source,
+            tokens,
+            decl_idx,
+            vis_start,
+            vis_end,
+            entry["visibility"],
+            last.end,
         )
+        if edit is not None:
+            edits.append(edit)
     for name in sorted(entry["members"]):
-        index, expected = _member(tokens, name, item["key"])
-        rel = tokens[index].line - first
-        edits[rel] = _rewrite(
-            body, rel, expected, entry["members"][name], f"{item['key']}:{name}"
+        decl_idx, vis_start, vis_end = _member(tokens, item, name, item["key"])
+        edit = _visibility_edit(
+            source,
+            tokens,
+            decl_idx,
+            vis_start,
+            vis_end,
+            entry["members"][name],
+            last.end,
         )
-    for rel, text in edits.items():
-        body[rel] = text
-    return body
+        if edit is not None:
+            edits.append((edit[0], edit[1], edit[2], name))
+    relative = []
+    for edit in edits:
+        start, end, replacement = edit[:3]
+        if start < first.start or end > last.end or start > end:
+            raise MoveError(f"{item['key']}: a visibility edit sits outside the item span")
+        relative.append((start - first.start, end - first.start, replacement))
+    relative.sort(key=lambda change: (change[0], change[1]))
+    for earlier, later in zip(relative, relative[1:]):
+        if earlier[1] > later[0]:
+            raise MoveError(f"{item['key']}: overlapping visibility edits")
+    snippet = source[first.start:last.end]
+    for start, end, replacement in reversed(relative):
+        snippet = snippet[:start] + replacement + snippet[end:]
+    return snippet.split("\n")
 
 
 def _insert(state, anchor, order, pad, block):
@@ -446,7 +601,7 @@ def _insert(state, anchor, order, pad, block):
 
 
 def _render(state):
-    """The file's lines with deletions dropped and insertions rendered.
+    """The file's lines with cuts applied, deletions dropped and inserts rendered.
 
     A kept line is copied verbatim, blank ones included: only the boundary at an
     insertion is normalised, so a double blank line inside an untouched body or
@@ -508,34 +663,100 @@ def _assemble(blocks):
     return "\n".join(out)
 
 
-def _last_end(base_items, base_tokens, rel, module, kinds):
+def _last_end(base_items, base_tokens, rel, module, kinds, production_only=False):
     """1-based end line of the last item of *kinds* in *rel*, else 0."""
     found = 0
     for item in base_items:
         if item["file"] != rel or item["module"] != module or item["kind"] not in kinds:
+            continue
+        if production_only and SPLIT._is_test_only(base_tokens[item["key"]]):
             continue
         found = max(found, base_tokens[item["key"]][-1].line)
     return found
 
 
 def _lines(uses):
-    """Import statements in name order, so a group reads the same every slice."""
-    return [line for _, line in sorted(uses)]
+    """Import statements in child-name then item-name order, stable per slice."""
+    return [line for _, _, line in sorted(uses)]
 
 
 def _state(files, base_root, rel):
     if rel not in files:
-        try:
-            lines = (base_root / rel).read_text(encoding="utf-8").split("\n")
-        except OSError as exc:
-            raise MoveError(f"cannot read {rel}: {exc}") from exc
-        files[rel] = {"lines": lines, "keep": [True] * len(lines), "inserts": {}}
+        text = _read_text(base_root / rel, rel)
+        lines = text.split("\n")
+        starts, position = [], 0
+        for line in lines:
+            starts.append(position)
+            position += len(line) + 1
+        files[rel] = {
+            "text": text,
+            "lines": lines,
+            "line_starts": starts,
+            "keep": [True] * len(lines),
+            "cuts": {},
+            "inserts": {},
+        }
     return files[rel]
 
 
+def _line_of(state, offset):
+    index = bisect.bisect_right(state["line_starts"], offset) - 1
+    return max(0, min(index, len(state["lines"]) - 1))
+
+
+def _remove_intervals(state, intervals):
+    """Remove item spans; full-line spans also take one blank neighbour line."""
+    lines = state["lines"]
+    for start, end in sorted(intervals):
+        first_idx = _line_of(state, start)
+        last_idx = _line_of(state, max(start, end - 1))
+        first_start = state["line_starts"][first_idx]
+        last_start = state["line_starts"][last_idx]
+        col_start = start - first_start
+        col_end = end - last_start
+        prefix = lines[first_idx][:col_start]
+        suffix = lines[last_idx][col_end:]
+        if prefix.strip() == "" and suffix.strip() == "":
+            for line_index in range(first_idx, last_idx + 1):
+                state["keep"][line_index] = False
+            if last_idx + 1 < len(lines) and lines[last_idx + 1].strip() == "":
+                state["keep"][last_idx + 1] = False
+            elif first_idx > 0 and lines[first_idx - 1].strip() == "":
+                state["keep"][first_idx - 1] = False
+            continue
+        if first_idx == last_idx:
+            state["cuts"].setdefault(first_idx, []).append((col_start, col_end))
+            continue
+        state["cuts"].setdefault(first_idx, []).append(
+            (col_start, len(lines[first_idx]))
+        )
+        for line_index in range(first_idx + 1, last_idx):
+            state["cuts"].setdefault(line_index, []).append((0, len(lines[line_index])))
+        state["cuts"].setdefault(last_idx, []).append((0, col_end))
+    for line_index, cuts in state["cuts"].items():
+        if not state["keep"][line_index]:
+            continue
+        merged = []
+        for start, end in sorted(cuts):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        text = lines[line_index]
+        for start, end in reversed(merged):
+            text = text[:start] + text[end:]
+        if text.strip():
+            lines[line_index] = text.strip()
+        else:
+            state["keep"][line_index] = False
+
+
 def build(base_root, out_root, config):
+    base_root, out_root = Path(base_root), Path(out_root)
+    _preflight_root(base_root, "--base")
     if not (base_root / STORE_ROOT_REL).is_file():
         raise MoveError(f"--base has no {STORE_ROOT_REL}: {base_root}")
+    _preflight_root(out_root, "--root")
     if not (out_root / STORE_ROOT_REL).is_file():
         raise MoveError(f"--root has no {STORE_ROOT_REL}: {out_root}")
     base_items, base_tokens = _scan(base_root)
@@ -570,7 +791,11 @@ def build(base_root, out_root, config):
             raise MoveError(
                 f"populated target module: {module} holds items in the base tree"
             )
-        if (base_root / rel).exists() or (out_root / rel).exists():
+        base_exists, _ = _check_no_symlink(base_root, rel, "--base")
+        out_exists, out_info = _check_no_symlink(out_root, rel, "--root")
+        if base_exists or out_exists:
+            if out_exists and stat.S_ISLNK(out_info.st_mode):
+                raise MoveError(f"target file is a symlink: {rel}")
             raise MoveError(f"target file exists: {rel}")
 
     existing = {STORE_MODULE}
@@ -596,11 +821,11 @@ def build(base_root, out_root, config):
         name = _name(entry["item"])
         parent, _, leaf = entry["module"].rpartition("::")
         if parent == STORE_MODULE:
-            root_uses.append((name, f"{root_vis} self::{leaf}::{name};"))
+            root_uses.append((leaf, name, f"{root_vis} self::{leaf}::{name};"))
         elif parent == STORE_MODULE + "::migration":
-            root_uses.append((name, f"{root_vis} self::migration::{name};"))
+            root_uses.append(("migration", name, f"{root_vis} self::migration::{name};"))
             module_uses.setdefault(_file_for_module(parent), []).append(
-                (name, f"{module_vis} self::{leaf}::{name};")
+                (leaf, name, f"{module_vis} self::{leaf}::{name};")
             )
         else:
             raise MoveError(
@@ -608,27 +833,23 @@ def build(base_root, out_root, config):
                 "re-export chain (root, migration.rs, migration/<file>.rs)"
             )
 
-    files = {}
-    source_lines = {}
+    files, source_texts = {}, {}
+    intervals = {}
     for entry in entries:
         item = entry["item"]
-        if item["file"] not in source_lines:
-            source_lines[item["file"]] = _state(files, base_root, item["file"])["lines"]
         state = _state(files, base_root, item["file"])
-        first, last = base_tokens[item["key"]][0].line, base_tokens[item["key"]][-1].line
-        for index in range(first - 1, last):
-            state["keep"][index] = False
-        if last < len(state["lines"]) and not state["lines"][last].strip():
-            state["keep"][last] = False
-        elif first > 1 and not state["lines"][first - 2].strip():
-            state["keep"][first - 2] = False
+        source_texts[item["file"]] = state["text"]
+        tokens = base_tokens[item["key"]]
+        intervals.setdefault(item["file"], []).append((tokens[0].start, tokens[-1].end))
+    for rel, spans in intervals.items():
+        _remove_intervals(files[rel], spans)
 
     root = _state(files, base_root, STORE_ROOT_REL)
     mod_leaves = declarations.get(STORE_ROOT_REL, [])
     if mod_leaves:
         block = [f"mod {leaf};" for leaf in sorted(mod_leaves)]
-        anchor = _last_end(base_items, base_tokens, STORE_ROOT_REL, STORE_MODULE, ("mod",))
-        pad = False
+        anchor = 0
+        pad = True
         if config["mod_anchor"]:
             item = by_key.get(config["mod_anchor"])
             if item is None or item["kind"] != "mod" or item["file"] != STORE_ROOT_REL:
@@ -636,15 +857,35 @@ def build(base_root, out_root, config):
                     f"mod_anchor: {config['mod_anchor']} is not a root module declaration"
                 )
             anchor = base_tokens[item["key"]][-1].line
+            pad = False
+        else:
+            anchor = _last_end(
+                base_items,
+                base_tokens,
+                STORE_ROOT_REL,
+                STORE_MODULE,
+                ("mod",),
+                production_only=True,
+            )
+            if anchor:
+                pad = False
+            else:
+                anchor = _last_end(
+                    base_items,
+                    base_tokens,
+                    STORE_ROOT_REL,
+                    STORE_MODULE,
+                    MOVABLE_KINDS,
+                    production_only=True,
+                )
         if anchor:
             _insert(root, anchor - 1, 0, pad, block)
         else:
-            anchor = _last_end(
-                base_items, base_tokens, STORE_ROOT_REL, STORE_MODULE, MOVABLE_KINDS
-            )
-            _insert(root, anchor - 1 if anchor else -1, 0, True, block)
+            _insert(root, -1, 0, True, block)
     if root_uses:
-        anchor = _last_end(base_items, base_tokens, STORE_ROOT_REL, STORE_MODULE, ("use",))
+        anchor = _last_end(
+            base_items, base_tokens, STORE_ROOT_REL, STORE_MODULE, ("use",)
+        )
         if anchor:
             _insert(root, anchor - 1, 1, True, _lines(root_uses))
         else:
@@ -656,8 +897,10 @@ def build(base_root, out_root, config):
             continue
         block = [f"mod {leaf};" for leaf in sorted(leaves)]
         uses = _lines(module_uses.get(rel, []))
-        if not (base_root / rel).exists():
-            created[rel] = [block, uses]
+        base_has, _ = _check_no_symlink(base_root, rel, "--base")
+        out_has, _ = _check_no_symlink(out_root, rel, "--root")
+        if not base_has and not out_has:
+            created[rel] = [block] + ([uses] if uses else [])
             continue
         state = _state(files, base_root, rel)
         module = _module_for_file(rel)
@@ -665,44 +908,130 @@ def build(base_root, out_root, config):
         if anchor:
             _insert(state, anchor - 1, 0, False, block)
         else:
-            _insert(state, -1, 0, True, block)
+            first_use = _first_line(base_items, rel, module, "use")
+            if first_use:
+                _insert(state, first_use - 2 if first_use > 1 else -1, 0, True, block)
+            else:
+                _insert(state, len(state["lines"]) - 1, 0, True, block)
         if uses:
-            anchor = _last_end(base_items, base_tokens, rel, module, ("use",))
-            _insert(state, anchor - 1 if anchor else -1, 1, True, uses)
+            _insert(state, len(state["lines"]) - 1, 1, True, uses)
 
+    source_texts.update(
+        {rel: state["text"] for rel, state in files.items() if rel not in source_texts}
+    )
+    outputs = {}
     for rel, state in sorted(files.items()):
-        path = out_root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(_render(state), encoding="utf-8", newline="\n")
+        outputs[rel] = _render(state)
     for rel, blocks in sorted(created.items()):
-        path = out_root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(_assemble(blocks), encoding="utf-8", newline="\n")
+        outputs[rel] = _assemble(blocks)
     for rel, group in sorted(groups.items()):
         blocks = []
         imports = config["imports"].get(rel, [])
         if imports:
             blocks.append(imports)
         for entry in group:
-            blocks.append(_emit_item(entry, base_tokens, source_lines))
-        path = out_root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(_assemble(blocks), encoding="utf-8", newline="\n")
-    return {
+            blocks.append(_emit_item(entry, base_tokens, source_texts))
+        outputs[rel] = _assemble(blocks)
+
+    for rel, text in sorted(outputs.items()):
+        exists, info = _check_no_symlink(out_root, rel, "--root")
+        if exists and not stat.S_ISREG(info.st_mode):
+            raise MoveError(f"target path is not a regular file: {rel}")
+
+    result = {
         "entries": entries,
         "base_items": base_items,
         "base_tokens": base_tokens,
         "by_key": by_key,
-        "files": sorted(set(created) | {rel for rel in files}),
+        "files": sorted(set(created) | set(files) | set(groups)),
         "items": sorted(groups),
+        "outputs": outputs,
     }
+    with tempfile.TemporaryDirectory(prefix="move-store-stage-") as stage:
+        _copy_tree_for_scan(out_root, stage)
+        for rel, text in sorted(outputs.items()):
+            path = Path(stage) / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8", newline="\n")
+        after_items, after_tokens = _scan(stage)
+        try:
+            refusals, edges = SPLIT.find_import_edges(stage)
+            cycles = SPLIT.find_cycles(edges)
+        except SPLIT.VerifierError as exc:
+            raise MoveError(f"module import rule could not run: {exc}") from exc
+        if refusals or cycles:
+            messages = list(refusals) + [
+                f"import cycle between child modules: {', '.join(members)}"
+                for members in cycles
+            ]
+            raise MoveError(
+                "result fails the module import rule: " + "; ".join(messages)
+            )
+        derived = artifacts(
+            result, after_items, after_tokens, config
+        )
+    result["derived"] = derived
+    return result
 
 
-def artifacts(result, out_root, config):
+def _first_line(base_items, rel, module, kind):
+    found = []
+    for item in base_items:
+        if item["file"] == rel and item["module"] == module and item["kind"] == kind:
+            found.append(item["line"])
+    return min(found) if found else 0
+
+
+def _context_lookup(items, tokens_by_key):
+    root = STORE_MODULE
+    module_inner = {}
+    mod_decls = {}
+    for item in items:
+        tokens = tokens_by_key[item["key"]]
+        start = tokens[0].start if tokens and tokens[0].start is not None else 0
+        if item["kind"] == "inner_attr":
+            if SPLIT._is_semantic_inner_attr(tokens):
+                module_inner.setdefault(item["module"], []).append((start, tuple(tokens)))
+        elif item["kind"] == "mod":
+            name = SPLIT._normalized_ident_text(item["key"].rsplit("::", 1)[-1])
+            child = f"{item['module']}::{name}" if item["module"] else name
+            mod_pos = next(
+                (index for index, token in enumerate(tokens) if token.text == "mod"),
+                None,
+            )
+            prefix = tuple(tokens[:mod_pos]) if mod_pos is not None else ()
+            mod_decls.setdefault(child, (start, item["module"], prefix))
+    declared = {}
+
+    def context_at(module, start):
+        if module == root:
+            base = ()
+        else:
+            if module not in declared:
+                info = mod_decls.get(module)
+                if info is None:
+                    declared[module] = ()
+                else:
+                    mod_start, parent, prefix = info
+                    declared[module] = context_at(parent, mod_start) + prefix
+            base = declared[module]
+        extra = []
+        for inner_start, tokens in module_inner.get(module, ()):
+            if inner_start < start:
+                extra.extend(tokens)
+        return base + tuple(extra)
+
+    return context_at
+
+
+def _context_digest(context):
+    return SPLIT.hash_tokens([], (), context)
+
+
+def artifacts(result, after_items, after_tokens, config):
     """Map, delta and visibility, read back from the two inventories."""
     base_items, base_tokens = result["base_items"], result["base_tokens"]
     by_key = result["by_key"]
-    after_items, after_tokens = _scan(out_root)
     base_keys = {item["key"] for item in base_items}
     moved, renames = {}, {}
     for entry in result["entries"]:
@@ -740,6 +1069,8 @@ def artifacts(result, out_root, config):
         additions.append({"key": key, "hash": other["hash"]})
     additions.sort(key=lambda entry: entry["key"])
 
+    base_context = _context_lookup(base_items, base_tokens)
+    after_context = _context_lookup(after_items, after_tokens)
     changes = []
     for old_key in sorted(moved):
         before, target = by_key[old_key], moved[old_key]
@@ -750,6 +1081,23 @@ def artifacts(result, out_root, config):
         ):
             raise MoveError(
                 f"{target['key']}: the move changed more than its visibility tokens"
+            )
+        before_ctx = base_context(
+            before["module"], base_tokens[old_key][0].start
+        )
+        target_ctx = after_context(
+            target["module"], after_tokens[target["key"]][0].start
+        )
+        if _context_digest(before_ctx) != _context_digest(target_ctx):
+            raise MoveError(
+                f"{target['key']}: the move changed module context, not just "
+                "visibility tokens"
+            )
+        if GATE._visibility_records(base_tokens[old_key]) == GATE._visibility_records(
+            after_tokens[target["key"]]
+        ):
+            raise MoveError(
+                f"{target['key']}: the move's hash changed without a visibility change"
             )
         changes.append(
             {
@@ -789,8 +1137,16 @@ def artifacts(result, out_root, config):
     }
 
 
+def _preflight_artifact(path):
+    target = Path(path)
+    if target.is_symlink():
+        raise MoveError(f"refusing to write through a symlink: {target}")
+
+
 def _write_json(path, doc):
     target = Path(path)
+    if target.is_symlink():
+        raise MoveError(f"refusing to write through a symlink: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
         json.dumps(doc, indent=2, ensure_ascii=False) + "\n",
@@ -802,8 +1158,12 @@ def _write_json(path, doc):
 def run(base, root, config, map_path, delta_path, visibility_path):
     base_root, out_root = Path(base), Path(root)
     document = load_config(config)
+    for path in (map_path, delta_path, visibility_path):
+        _preflight_artifact(path)
     result = build(base_root, out_root, document)
-    derived = artifacts(result, out_root, document)
+    derived = result["derived"]
+    for rel, text in sorted(result["outputs"].items()):
+        _write_tree_file(out_root, rel, text)
     _write_json(map_path, {"renames": derived["renames"]})
     _write_json(
         delta_path,

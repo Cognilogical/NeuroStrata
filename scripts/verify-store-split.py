@@ -23,13 +23,23 @@ class VerifierError(Exception):
 
 
 class Token:
-    __slots__ = ("text", "line", "kind", "joint")
+    __slots__ = ("text", "line", "kind", "joint", "start", "end")
 
-    def __init__(self, text: str, line: int, kind: str, joint: bool = False) -> None:
+    def __init__(
+        self,
+        text: str,
+        line: int,
+        kind: str,
+        joint: bool = False,
+        start: int | None = None,
+        end: int | None = None,
+    ) -> None:
         self.text = text
         self.line = line
         self.kind = kind
         self.joint = joint
+        self.start = start
+        self.end = end
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"Token({self.text!r}, {self.line}, {self.kind!r}, joint={self.joint!r})"
@@ -219,7 +229,7 @@ def tokenize(src: str) -> list[Token]:
     spans: list[tuple[int, int]] = []
 
     def emit(text: str, tok_line: int, kind: str, start: int, end: int) -> None:
-        tokens.append(Token(text, tok_line, kind))
+        tokens.append(Token(text, tok_line, kind, start=start, end=end))
         spans.append((start, end))
 
     i = 0
