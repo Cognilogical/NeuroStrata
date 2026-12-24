@@ -37222,3 +37222,27 @@ fn a_kept_rows_twin_keeps_its_place_after_dedupe() {
         result_ids(&page)
     );
 }
+
+/// Kept rules count toward the normative quota's supply as well as its use:
+/// with two kept rules and one other rule, that rule still gets the third
+/// normative place ahead of better-scored code rows.
+#[test]
+fn kept_rules_leave_the_last_normative_place_to_another_rule() {
+    use crate::traits::EvidenceKind::DirectMatch;
+    let mut rows = vec![
+        slot_row("c1", "code_ast", 0.10, DirectMatch),
+        slot_row("c2", "code_ast", 0.20, DirectMatch),
+        slot_row("c3", "code_ast", 0.30, DirectMatch),
+        slot_row("r1", "rule", 0.40, DirectMatch),
+        slot_row("r5", "rule", 0.50, DirectMatch),
+        slot_row("r6", "rule", 0.60, DirectMatch),
+    ];
+    let ranks: std::collections::HashMap<String, (usize, f32)> = [("r6", 1), ("r5", 2)]
+        .into_iter()
+        .map(|(id, rank)| (id.to_string(), (rank, 0.0)))
+        .collect();
+    super::mark_meaning_top(&mut rows, &ranks);
+    let mut ids = result_ids(&super::reserve_normative_and_expansion_slots(rows, 5));
+    ids.sort();
+    assert_eq!(ids, ["c1", "c2", "r1", "r5", "r6"]);
+}

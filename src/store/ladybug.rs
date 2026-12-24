@@ -6131,7 +6131,7 @@ pub fn reserve_normative_and_expansion_slots(
 
     let alloc = crate::formal_kernel::allocate_hybrid_slots(
         limit as u32,
-        normative_primaries.len() as u32,
+        (normative_primaries.len() + pinned_normative) as u32,
         expansions.len() as u32,
         other_primaries.len() as u32,
     );
@@ -6142,6 +6142,7 @@ pub fn reserve_normative_and_expansion_slots(
     let exp_take = (alloc.expansion_taken as usize).min(cap);
     let norm_take = (alloc.normative_taken as usize)
         .saturating_sub(pinned_normative)
+        .min(normative_primaries.len())
         .min(cap - exp_take);
 
     let mut norm_iter = normative_primaries.into_iter();
