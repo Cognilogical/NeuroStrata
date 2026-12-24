@@ -13057,10 +13057,7 @@ export function openCodeSessionReport(
         recordSessionParent(session, parent)
         keepSessionParent(folder, session, parent)
       }
-      if (parent && elsewhere) {
-        openCodeChildrenElsewhere.add(session)
-        boundSessionParentCache(openCodeChildrenElsewhere)
-      }
+      if (parent && elsewhere) openCodeChildrenElsewhere.add(session)
       if (!where || elsewhere || parent) {
         notOurs.add(session)
         openCodeSessionsHere.delete(session)
