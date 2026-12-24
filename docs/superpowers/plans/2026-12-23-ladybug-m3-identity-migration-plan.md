@@ -422,7 +422,7 @@ No local Rust builds: format, compile, lint and test evidence come from CI. Pyth
 
 ## 7. Testing: faults, properties, mutation, fuzzing
 
-Tools, versions and controls follow `2026-12-23-store-test-strength-design.md` and its plan. None of this goes into a move PR, and no production code changes.
+Tools, versions and controls follow `2026-12-23-store-test-strength-design.md` and its plan. None of this goes into a move PR, and no production behaviour changes. One exception to leaving production source alone: the `RenameLog::rollback` call could only be reached by adding a `fault_injected!(RebuildAfterSwap)` switch inside the rebuild swap, which compiles to `false` outside tests.
 
 ### T-identity and T-migration: required faults, before the move
 

@@ -73,7 +73,9 @@ the reviewers; this script moves text and states what the scanner saw.
 """
 import argparse
 import bisect
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -836,6 +838,35 @@ def _rustfmt_staged(stage, outputs):
     return {rel: (Path(stage) / rel).read_text(encoding="utf-8") for rel in outputs}
 
 
+def _require_gate_pass(base_root, stage, derived):
+    """Refuse a result CI would reject, while nothing is written yet."""
+    docs = (
+        ("--move-map", {"renames": derived["renames"]}),
+        (
+            "--delta",
+            {"additions": derived["additions"], "changes": derived["changes"]},
+        ),
+        ("--visibility", derived["visibility"]),
+    )
+    with tempfile.TemporaryDirectory(prefix="move-store-gate-") as folder:
+        argv = ["verify", "--base", str(base_root), "--root", str(stage)]
+        for flag, doc in docs:
+            path = Path(folder) / f"{flag[2:]}.json"
+            try:
+                _write_json(path, doc)
+            except (OSError, UnicodeError) as exc:
+                raise MoveError(f"nothing was moved, a write failed: {exc}") from exc
+            argv += [flag, str(path)]
+        errors = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with contextlib.redirect_stderr(errors):
+                status = GATE.main(argv)
+    if status:
+        raise MoveError(
+            "result fails the conservation gate: " + errors.getvalue().strip()
+        )
+
+
 def build(base_root, out_root, config, rustfmt=False):
     base_root, out_root = Path(base_root), Path(out_root)
     _preflight_root(base_root, "--base")
@@ -1085,6 +1116,7 @@ def build(base_root, out_root, config, rustfmt=False):
         derived = artifacts(
             result, after_items, after_tokens, config
         )
+        _require_gate_pass(base_root, stage, derived)
     result["derived"] = derived
     return result
 
