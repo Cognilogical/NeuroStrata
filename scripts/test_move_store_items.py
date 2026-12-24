@@ -666,6 +666,20 @@ class MoveTest(MoveCase):
         self.assertRefused(base, head, config, "inline module")
         self.assertEqual(self.text(head, ROOT_REL), before)
 
+    def test_declarations_land_after_a_whole_multiline_module(self):
+        inline = "mod helpers {\n    pub fn one() -> u32 {\n        1\n    }\n}\n"
+        base, head, config = self._move_one(inline + "\nfn moved() -> u32 { 1 }\n")
+        self.assertMoved(base, head, config)
+        root = self.text(head, ROOT_REL)
+        self.assertIn(inline, root)
+        self.assertIn("}\nmod child;", root)
+
+    def test_uses_land_after_a_whole_split_use_declaration(self):
+        split = "use std::fmt::Debug\n;\n"
+        base, head, config = self._move_one(split + "\nfn moved() -> u32 { 1 }\n")
+        self.assertMoved(base, head, config)
+        self.assertIn(split, self.text(head, ROOT_REL))
+
     def test_trailing_comment_stays_in_source(self):
         main = (
             "pub fn keep() -> u32 {\n"

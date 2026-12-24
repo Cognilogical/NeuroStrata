@@ -667,7 +667,22 @@ def _assemble(blocks):
     return "\n".join(out)
 
 
-def _last_end(base_items, base_tokens, rel, module, kinds, production_only=False):
+def _module_close(root, item, base_tokens):
+    """(terminator, last line) of a module declaration.
+
+    The scanner's tokens for a module stop at its name, so read on to the ``;``
+    or to the brace that closes its body.
+    """
+    tokens = SPLIT.tokenize((root / item["file"]).read_text(encoding="utf-8"))
+    name_end = base_tokens[item["key"]][-1].end
+    index = next(i for i, token in enumerate(tokens) if token.start >= name_end)
+    opener = tokens[index]
+    if opener.text == "{":
+        return "{", tokens[SPLIT.match_delim(tokens, index) - 1].line
+    return opener.text, opener.line
+
+
+def _last_end(root, base_items, base_tokens, rel, module, kinds, production_only=False):
     """1-based end line of the last item of *kinds* in *rel*, else 0."""
     found = 0
     for item in base_items:
@@ -675,7 +690,10 @@ def _last_end(base_items, base_tokens, rel, module, kinds, production_only=False
             continue
         if production_only and SPLIT._is_test_only(base_tokens[item["key"]]):
             continue
-        found = max(found, base_tokens[item["key"]][-1].line)
+        if item["kind"] == "mod":
+            found = max(found, _module_close(root, item, base_tokens)[1])
+        else:
+            found = max(found, base_tokens[item["key"]][-1].line)
     return found
 
 
@@ -871,10 +889,7 @@ def build(base_root, out_root, config, rustfmt=False):
             continue
         path = item["module"] + "::" + _tail(item)
         existing.add(path)
-        # The item's tokens stop at the name; the source says what follows it.
-        source = (base_root / item["file"]).read_text(encoding="utf-8")
-        rest = source[base_tokens[item["key"]][-1].end :]
-        if not re.match(r"(?:\s|//[^\n]*\n|/\*.*?\*/)*;", rest, re.DOTALL):
+        if _module_close(base_root, item, base_tokens)[0] == "{":
             inline.add(path)
     declarations, planned = {}, set()
     for module in sorted({entry["module"] for entry in entries}):
@@ -943,10 +958,11 @@ def build(base_root, out_root, config, rustfmt=False):
                 raise MoveError(
                     f"mod_anchor: {config['mod_anchor']} is not a root module declaration"
                 )
-            anchor = base_tokens[item["key"]][-1].line
+            anchor = _module_close(base_root, item, base_tokens)[1]
             pad = False
         else:
             anchor = _last_end(
+                base_root,
                 base_items,
                 base_tokens,
                 STORE_ROOT_REL,
@@ -961,11 +977,12 @@ def build(base_root, out_root, config, rustfmt=False):
         _insert(root, anchor - 1, 0, pad, block)
     if root_uses:
         anchor = _last_end(
-            base_items, base_tokens, STORE_ROOT_REL, STORE_MODULE, ("use",)
+            base_root, base_items, base_tokens, STORE_ROOT_REL, STORE_MODULE, ("use",)
         )
         anchor = (
             anchor
             or _last_end(
+                base_root,
                 base_items,
                 base_tokens,
                 STORE_ROOT_REL,
@@ -990,7 +1007,7 @@ def build(base_root, out_root, config, rustfmt=False):
             continue
         state = _state(files, base_root, rel)
         module = _module_for_file(rel)
-        anchor = _last_end(base_items, base_tokens, rel, module, ("mod",))
+        anchor = _last_end(base_root, base_items, base_tokens, rel, module, ("mod",))
         if anchor:
             _insert(state, anchor - 1, 0, False, block)
         else:
