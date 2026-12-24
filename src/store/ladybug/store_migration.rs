@@ -9683,7 +9683,7 @@ async fn a_primary_key_rebuild_preserves_the_schema_rows_and_edge_properties() {
 
     let rows = store
         .with_conn(|conn| {
-            let mut rows = conn.query(
+            let rows = conn.query(
                 "MATCH (m:Memory) RETURN m.id, m.namespace, m.content, m.user_id, \
                  m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata, \
                  m.name ORDER BY m.id",
