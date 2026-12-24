@@ -4414,27 +4414,35 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
         )
 
     def owner(target: tuple, seen: frozenset = frozenset()) -> str | None:
-        if target[: len(_CYCLE_ROOT)] != _CYCLE_ROOT or target in seen:
+        if target[: len(_CYCLE_ROOT)] != _CYCLE_ROOT:
             return None
         current = "::".join(_CYCLE_ROOT)
-        for segment in target[len(_CYCLE_ROOT) :]:
+        for position in range(len(_CYCLE_ROOT), len(target)):
+            segment = target[position]
             child = f"{current}::{segment}"
             if child in modules:
                 current = child
-            elif segment in defines.get(current, ()):
+                continue
+            if segment in defines.get(current, ()):
                 return current
-            elif segment in exports.get(current, {}):
-                return owner(exports[current][segment], seen | {target})
+            if segment in exports.get(current, {}):
+                via = exports[current][segment]
             else:
-                for source in sources.get(current, ()):
-                    if (
-                        segment in defines.get(source, ())
+                via = next(
+                    (
+                        tuple(source.split("::")) + (segment,)
+                        for source in sources.get(current, ())
+                        if f"{source}::{segment}" in modules
+                        or segment in defines.get(source, ())
                         or segment in reexports.get(source, ())
                         or passes_on(source, segment)
-                    ):
-                        via = tuple(source.split("::")) + (segment,)
-                        return owner(via, seen | {target})
+                    ),
+                    None,
+                )
+            # A re-export may name a module, so the rest of the path follows it.
+            if via is None or (current, segment) in seen:
                 return current
+            return owner(via + target[position + 1 :], seen | {(current, segment)})
         return current
 
     for module, source in globs:

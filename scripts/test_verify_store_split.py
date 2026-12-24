@@ -7487,6 +7487,27 @@ class ModuleCycleTests(unittest.TestCase):
         )
         self.assertEqual(len(self.cycles(1)), 1)
 
+    def test_reexported_module_keeps_the_rest_of_the_path(self) -> None:
+        for reexport, path in (
+            ("use self::b as alias;\n", "super::alias::inner::g"),
+            ("use self::b::*;\n", "super::inner::g"),
+        ):
+            with self.subTest(reexport=reexport):
+                self.tree(
+                    "mod a;\nmod b;\n" + reexport,
+                    a=f"pub fn f() {{ {path}() }}\n",
+                    b="pub mod inner;\n",
+                    b__inner="pub fn g() { crate::store::ladybug::a::f() }\n",
+                )
+                self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_self_referring_reexport_terminates(self) -> None:
+        self.tree(
+            "mod a;\nuse self::a::x;\n",
+            a="use super::x::x;\npub fn f() { super::x::y::z() }\n",
+        )
+        self.assertEqual(self.cycles(0), [])
+
     def test_cfg_that_requires_test_is_ignored(self) -> None:
         for predicate in ("all(test, unix)", "any(test)", "any(all(unix, test), test)"):
             with self.subTest(predicate=predicate):
