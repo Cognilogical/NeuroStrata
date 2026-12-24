@@ -995,6 +995,11 @@ async fn a_failed_adoption_is_non_fatal_and_retried() {
         .expect("the retried adoption records the marker");
     assert_eq!(marker.descriptor(), serving("BGESmallENV15"));
     assert_eq!(marker.adopted_from_model.as_deref(), Some("BGESmallENV15"));
+    assert_eq!(
+        store_identity_row_ids(&store).await,
+        vec![STORE_IDENTITY_ID.to_string()],
+        "the adoption path records exactly one marker row"
+    );
 }
 
 /// #409: the `StoreIdentity` table is single-row. The writer's
@@ -1011,7 +1016,22 @@ async fn the_store_identity_marker_writer_is_idempotent_and_single_row() {
     );
 
     let first = marker_for_model("BGESmallENV15");
-    let second = marker_for_model("NomicEmbedTextV15");
+    // Every field differs, so a write keyed on any of them would not match.
+    let second = StoreIdentityMarker {
+        marker_version: STORE_IDENTITY_MARKER_VERSION + 1,
+        provider: "ollama".into(),
+        revision: "other-revision".into(),
+        dims: 8,
+        normalization: "l2".into(),
+        preprocessing: "other-preprocessing".into(),
+        distance_metric: "dot".into(),
+        recorded_at: "2026-12-25T00:00:00Z".into(),
+        adopted_from_provider: Some("fastembed".into()),
+        adopted_from_model: Some("BGESmallENV15".into()),
+        adopted_from_dims: Some(4),
+        adopted_at: Some("2026-12-25T00:00:00Z".into()),
+        ..marker_for_model("NomicEmbedTextV15")
+    };
     store
         .with_conn(move |conn| {
             write_store_identity_marker(conn, &first)?;
@@ -1036,9 +1056,9 @@ async fn the_store_identity_marker_writer_is_idempotent_and_single_row() {
     );
 }
 
-/// #409/#579: a row-identity audit and the first vector upsert share the
-/// store turn; the upsert records one marker while the audit reports the
-/// concurrent write instead of an all-clear.
+/// #409: first vector upserts that race each other, alongside a row-identity
+/// audit, record exactly one marker. The audit's `concurrent_writes` flag is
+/// pinned in `tests.rs`; its timing here is not deterministic.
 #[tokio::test]
 async fn a_concurrent_row_identity_audit_and_first_upsert_keep_one_marker() {
     let fx = fixture("concurrent-audit-upsert");
@@ -1046,12 +1066,13 @@ async fn a_concurrent_row_identity_audit_and_first_upsert_keep_one_marker() {
     store.init("probe").await.expect("init");
     *store.last_row_identity_audit.lock().unwrap() = None;
 
-    let held = std::sync::Arc::clone(&store.write_lock).lock_owned().await;
-    let audit_fut = store.audit_row_identity_at_init();
-    let upsert_fut = store.upsert("probe", "m1", vector(), payload("owner"));
-    drop(held);
-    let ((), upsert_result) = tokio::join!(audit_fut, upsert_fut);
-    upsert_result.expect("the first vector upsert lands");
+    let ((), first, second) = tokio::join!(
+        store.audit_row_identity_at_init(),
+        store.upsert("probe", "m1", vector(), payload("owner")),
+        store.upsert("probe", "m2", vector(), payload("owner")),
+    );
+    first.expect("the first upsert lands");
+    second.expect("the racing upsert lands");
 
     assert_eq!(
         store_identity_row_ids(&store).await,
@@ -1064,11 +1085,8 @@ async fn a_concurrent_row_identity_audit_and_first_upsert_keep_one_marker() {
         .expect("read marker")
         .expect("the first vector records the marker");
     assert_eq!(marker.descriptor(), serving("BGESmallENV15"));
-    let audit = store
-        .last_row_identity_audit()
-        .expect("the concurrent audit recorded its result");
     assert!(
-        audit.concurrent_writes,
-        "the upsert during the audit is reported as a concurrent write"
+        store.last_row_identity_audit().is_some(),
+        "the concurrent audit recorded its result"
     );
 }

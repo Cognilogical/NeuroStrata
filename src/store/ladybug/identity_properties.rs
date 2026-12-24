@@ -3,41 +3,36 @@
 use proptest::prelude::*;
 
 proptest! {
+    // The expected kind follows from how the id was built, not from parsing
+    // it again; the small namespace set makes matches as common as mismatches.
     #[test]
     fn classify_row_identity_matches_the_namespace_rules(
-        id in prop_oneof![
-            any::<String>(),
-            (any::<String>(), 0u64..1000, any::<String>())
-                .prop_map(|(namespace, generation, path)| {
-                    format!("{namespace}::{generation}::{path}")
-                }),
-            (any::<String>(), any::<String>())
-                .prop_map(|(namespace, path)| format!("{namespace}::{path}")),
-        ],
-        namespace in any::<String>(),
-        user_id in prop_oneof![Just("auto-ingestor".to_string()), any::<String>()],
+        namespace in prop::sample::select(vec!["alpha", "beta"]),
+        id_namespace in prop::sample::select(vec!["alpha", "beta"]),
+        shape in 0u8..3,
+        generation in any::<u64>(),
+        path in prop::sample::select(vec!["src/lib.rs", "42", "a:b", ""]),
+        user_id in prop::sample::select(vec!["auto-ingestor", "agent", ""]),
     ) {
-        let expected = if let Some((id_namespace, _, _)) = super::split_scoped_id(&id) {
-            if id_namespace != namespace {
-                Some(super::RowIdentityMismatchKind::ScopedNamespace)
-            } else {
-                None
-            }
-        } else if let Some((prefix, _)) =
-            id.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
-        {
-            if prefix != namespace.as_str() {
-                Some(super::RowIdentityMismatchKind::ForeignQualified)
-            } else {
-                None
-            }
-        } else if user_id == "auto-ingestor" {
-            Some(super::RowIdentityMismatchKind::UnqualifiedIngested)
-        } else {
-            None
+        let (id, expected) = match shape {
+            0 => (
+                format!("{id_namespace}::{generation}::{path}"),
+                (id_namespace != namespace)
+                    .then_some(super::RowIdentityMismatchKind::ScopedNamespace),
+            ),
+            1 => (
+                format!("{id_namespace}::{path}"),
+                (id_namespace != namespace)
+                    .then_some(super::RowIdentityMismatchKind::ForeignQualified),
+            ),
+            _ => (
+                path.to_string(),
+                (user_id == "auto-ingestor")
+                    .then_some(super::RowIdentityMismatchKind::UnqualifiedIngested),
+            ),
         };
         prop_assert_eq!(
-            super::classify_row_identity(id.as_str(), namespace.as_str(), user_id.as_str()),
+            super::classify_row_identity(&id, namespace, user_id),
             expected
         );
     }
@@ -75,26 +70,18 @@ proptest! {
             .expect("the refusal survives the anyhow::Error chain");
         let rendered = err.to_string();
         prop_assert_eq!(message.as_str(), rendered.as_str());
-        for needle in [
-            recorded.provider.as_str(),
-            recorded.model.as_str(),
-            serving.provider.as_str(),
-            serving.model.as_str(),
-        ] {
+        for descriptor in [&recorded, &serving] {
+            let named = format!(
+                "'{}' (provider '{}', {} dims)",
+                descriptor.model, descriptor.provider, descriptor.dims
+            );
             prop_assert!(
-                message.contains(needle),
-                "the refusal message names every descriptor field: {message}"
+                message.contains(&named),
+                "the refusal message names model, provider and dimensions: {message}"
             );
         }
-        let recorded_dims_text = recorded.dims.to_string();
-        let serving_dims_text = serving.dims.to_string();
         prop_assert!(
-            message.contains(recorded_dims_text.as_str()),
-            "the refusal message names the recorded dimensions: {message}"
-        );
-        prop_assert!(
-            message.contains(serving_dims_text.as_str()),
-            "the refusal message names the serving dimensions: {message}"
+            super::embedding_identity_refusal_message(&anyhow::anyhow!("other")).is_none()
         );
     }
 }
