@@ -124,7 +124,7 @@ async fn row_count(store: &LadybugStore) -> i64 {
 async fn store_identity_row_ids(store: &LadybugStore) -> Vec<String> {
     store
         .with_conn(|conn| {
-            let mut rows = conn.query("MATCH (s:StoreIdentity) RETURN s.id ORDER BY s.id")?;
+            let rows = conn.query("MATCH (s:StoreIdentity) RETURN s.id ORDER BY s.id")?;
             let mut ids = Vec::new();
             for row in rows {
                 let row = row.row_result()?;
