@@ -11205,9 +11205,10 @@ mod wal_recovery;
 #[cfg(test)]
 pub(crate) use self::turn::store_busy_error_for_test;
 #[cfg(test)]
+pub(crate) use self::turn::StoreCaller;
+#[cfg(test)]
 use self::turn::{
-    annotate_store_busy, read_holder, StoreCaller, TurnHolder, BUSY_WARN_INTERVAL, LONG_TURN_WARN,
-    MAX_TAG_CHARS,
+    annotate_store_busy, read_holder, TurnHolder, BUSY_WARN_INTERVAL, LONG_TURN_WARN, MAX_TAG_CHARS,
 };
 pub(crate) use self::turn::{
     as_current_caller, current_store_caller, in_background, with_store_caller,
@@ -11217,13 +11218,16 @@ use self::turn::{
 };
 pub use self::turn::{is_store_busy, store_busy_message, BusyRetry};
 #[cfg(test)]
-pub use self::turn::{is_store_busy_pre_dispatch, StoreBusy, BUSY_READ_ATTEMPTS};
+pub use self::turn::{
+    is_store_busy_pre_dispatch, StoreBusy, BUSY_READ_ATTEMPTS, BUSY_RETRY_WINDOW,
+};
 use self::wal_probe::{try_wal_pair_sizes, wal_pair_sizes, WalSide};
 
 use self::checkpoint::{
     guarded_checkpoint, stop_checkpoints_after_pool_failure, CheckpointLatch, CheckpointRun,
 };
 
+pub(crate) use self::limits::StoreLimits;
 use self::limits::{
     acquire_cap_lock_exclusive, cap_lock_path_for, compute_cap_lock_deadline,
     current_store_bytes_at, edge_provenance_entry, estimate_action_write_bytes,
@@ -11232,30 +11236,36 @@ use self::limits::{
     estimate_upsert_write_bytes, explain_engine_error, measure_store_bytes_at,
     migration_write_budget, resolved_store_limits, store_full_error, verifying_config,
     verifying_config_for, with_store_limits_at, would_exceed_cap, write_queue_wait_budget,
-    write_timeout, write_turn_budget, Dirty, MarkDirtyOnDrop, StoreLimits, ROW_OVERHEAD_BYTES,
+    write_timeout, write_turn_budget, Dirty, MarkDirtyOnDrop, ROW_OVERHEAD_BYTES,
 };
 
 #[cfg(test)]
 use self::limits::{
     engine_config_for, estimate_stub_row_bytes, parse_write_queue_wait_ms, resolve_store_limits,
-    size_cap_backstop, store_limits_from, with_limits_on, WriteTimeoutEnvGuard,
-    DEFAULT_BUFFER_POOL_BYTES, EDGE_ROW_OVERHEAD_BYTES, ENGINE_MIN_DB_BYTES, MAX_CAP_LOCK_WAIT,
-    MAX_POWER_OF_TWO_U64, MAX_WRITE_BUDGET_SECS, MIN_BUFFER_POOL_BYTES,
+    size_cap_backstop, store_limits_from, with_limits_on, EDGE_ROW_OVERHEAD_BYTES,
+    ENGINE_MIN_DB_BYTES, MAX_CAP_LOCK_WAIT, MAX_POWER_OF_TWO_U64, MAX_WRITE_BUDGET_SECS,
+};
+#[cfg(test)]
+pub(crate) use self::limits::{
+    WriteTimeoutEnvGuard, DEFAULT_BUFFER_POOL_BYTES, MIN_BUFFER_POOL_BYTES,
 };
 
 pub(crate) use self::wal_recovery::copy_regular_file_create_new_0600;
 #[cfg(test)]
 use self::wal_recovery::{
     clean_foreign_action, lenient_failure_action, pair_observation, quarantine_is_foreign,
-    quarantine_message, quarantine_wal_side, recovery_arm, release_handle,
-    restore_regular_file_no_follow, run_recovery_checkpoint_with, strict_wal_verification_from,
-    unverified_replay_checksums_for, wal_refusal, CleanForeignAction, LenientFailure,
-    PreservedPair, LEAKED_RECOVERY_HANDLES, RECOVERY_ARMS, RECOVERY_HANDLE_FLAG_TEST_LOCK,
+    quarantine_message, quarantine_wal_side, release_handle, restore_regular_file_no_follow,
+    run_recovery_checkpoint_with, strict_wal_verification_from, unverified_replay_checksums_for,
+    wal_refusal, CleanForeignAction, LenientFailure, PreservedPair, LEAKED_RECOVERY_HANDLES,
+    RECOVERY_HANDLE_FLAG_TEST_LOCK,
 };
 use self::wal_recovery::{
     observe_wal_side, preflight_wal_headers, preserve_wal_pair, recover_from_wal_failure,
-    run_recovery_arm, ArmRequest, RecoveryArmId,
+    run_recovery_arm,
 };
+#[cfg(test)]
+pub use self::wal_recovery::{recovery_arm, RecoveryArm, RECOVERY_ARMS};
+pub use self::wal_recovery::{ArmRequest, RecoveryArmId};
 
 /// What the store-open migration did (`#408`).
 ///

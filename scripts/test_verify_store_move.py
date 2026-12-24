@@ -50,6 +50,10 @@ pub fn alpha_one() -> u32 {
 }
 """
 
+# The same root declaration with the moved item back in place: the revert that
+# empties a destination file without dropping `mod child;`.
+REVERT_MAIN = BASE_MAIN + "\nmod child;\n"
+
 MOVED = "fn:store::ladybug::alpha_one"
 MOVED_TO = "fn:store::ladybug::child::alpha_one"
 
@@ -127,6 +131,132 @@ pub fn alpha_one() -> u32 {
 }
 """
 
+NESTED_BASE = """\
+pub struct Alpha {
+    pub count: u32,
+}
+
+pub fn alpha_one() -> u32 {
+    1
+}
+"""
+
+# The first nested slice: the root imports the moved item through `migration`,
+# and `migration.rs` declares its child with a plain `mod` and a re-export.
+NESTED_ROOT = """\
+pub struct Alpha {
+    pub count: u32,
+}
+
+mod migration;
+
+use self::migration::alpha_one;
+"""
+
+NESTED_MIGRATION = """\
+mod a;
+
+pub(super) use self::a::alpha_one;
+"""
+
+NESTED_A = """\
+pub fn alpha_one() -> u32 {
+    1
+}
+"""
+
+SECOND_HEAD = """\
+pub struct Alpha {
+    pub count: u32,
+}
+
+pub fn alpha_one() -> u32 {
+    1
+}
+
+mod other;
+
+use self::other::alpha_two;
+"""
+
+OTHER = """\
+pub fn alpha_two() -> u32 {
+    2
+}
+"""
+
+MOVED_TWO = "fn:store::ladybug::alpha_two"
+MOVED_TWO_TO = "fn:store::ladybug::other::alpha_two"
+
+IMPL_BASE = """\
+pub struct RestartToApplyError {
+    detail: &'static str,
+}
+
+impl std::fmt::Display for RestartToApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.detail)
+    }
+}
+"""
+
+# The trait impl is the only item the destination file holds.
+IMPL_HEAD = """\
+pub struct RestartToApplyError {
+    detail: &'static str,
+}
+
+mod identity;
+"""
+
+IMPL_IN_IDENTITY = """\
+impl std::fmt::Display for super::RestartToApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.detail)
+    }
+}
+"""
+
+NESTED_MOVED = "fn:store::ladybug::alpha_one"
+NESTED_MOVED_TO = "fn:store::ladybug::migration::a::alpha_one"
+
+# The state after the first slice, plus one item the second slice moves.
+NESTED_ROOT_TWO = NESTED_ROOT.replace(
+    "use self::migration::alpha_one;\n",
+    "use self::migration::alpha_one;\n\npub fn alpha_two() -> u32 {\n    2\n}\n",
+)
+
+# The second slice appends `mod b;` and its re-exports; nothing before it moves.
+NESTED_ROOT_THREE = """\
+pub struct Alpha {
+    pub count: u32,
+}
+
+mod migration;
+
+use self::migration::alpha_one;
+
+use self::migration::alpha_two;
+"""
+
+NESTED_MIGRATION_TWO = """\
+mod a;
+mod b;
+
+pub(super) use self::a::alpha_one;
+
+pub(super) use self::b::alpha_two;
+"""
+
+NESTED_B = """\
+pub fn alpha_two() -> u32 {
+    2
+}
+"""
+
+NESTED_MOVED_TWO = "fn:store::ladybug::alpha_two"
+NESTED_MOVED_TWO_TO = "fn:store::ladybug::migration::b::alpha_two"
+
 INLINE_HEAD = """\
 pub struct Alpha {
     pub count: u32,
@@ -172,7 +302,16 @@ class GateCase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="store-move-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def gate(self, base, head, renames, delta, base_path=None):
+    def gate(
+        self,
+        base,
+        head,
+        renames,
+        delta,
+        base_path=None,
+        visibility=None,
+        omit_visibility=False,
+    ):
         map_path = self.tmp / "move-map.json"
         map_path.write_text(
             renames if isinstance(renames, str) else json.dumps({"renames": renames}),
@@ -182,18 +321,26 @@ class GateCase(unittest.TestCase):
         delta_path.write_text(
             delta if isinstance(delta, str) else json.dumps(delta), encoding="utf-8"
         )
-        return run(
-            [
-                "--base",
-                str(base_path or base),
-                "--root",
-                str(head),
-                "--move-map",
-                str(map_path),
-                "--delta",
-                str(delta_path),
-            ]
-        )
+        args = [
+            "--base",
+            str(base_path or base),
+            "--root",
+            str(head),
+            "--move-map",
+            str(map_path),
+            "--delta",
+            str(delta_path),
+        ]
+        if not omit_visibility:
+            visibility_path = self.tmp / "move-visibility.json"
+            visibility_path.write_text(
+                visibility
+                if isinstance(visibility, str)
+                else json.dumps({} if visibility is None else visibility),
+                encoding="utf-8",
+            )
+            args += ["--visibility", str(visibility_path)]
+        return run(args)
 
     def assertFails(self, result, *needles):
         code, output = result
@@ -453,7 +600,11 @@ class GateTest(GateCase):
             "reason": "field visibility narrowed to pub(crate)",
         }
         code, output = self.gate(
-            base, head, {}, {"additions": [], "changes": [change]}
+            base,
+            head,
+            {},
+            {"additions": [], "changes": [change]},
+            visibility={"struct:store::ladybug::Alpha": {"count": "pub(crate)"}},
         )
         self.assertEqual(code, 0, output)
         self.assertIn("change: struct:store::ladybug::Alpha", output)
@@ -682,6 +833,7 @@ class GateTest(GateCase):
             head,
             {},
             {"additions": [], "changes": self.changes(base, head, {}, "widened")},
+            visibility={"fn:store::ladybug::pick": {"pick": "pub(super)"}},
         )
         self.assertEqual(code, 0, output)
 
@@ -698,6 +850,7 @@ class GateTest(GateCase):
             head,
             {},
             {"additions": [], "changes": self.changes(base, head, {}, "widened")},
+            visibility={"fn:store::ladybug::pick": {"pick": "pub(super)"}},
         )
         self.assertEqual(code, 0, output)
 
@@ -831,6 +984,379 @@ class GateTest(GateCase):
             base_path=self.manifest(base),
         )
         self.assertFails((code, output), "--base must be a source root")
+
+    # -- G-1: a nested slice, re-exported through a plain `mod` -------------
+    def nested(self, name, root_main, migration, child):
+        return self.make_root(name, root_main, {"migration.rs": migration, "migration/a.rs": child})
+
+    def test_nested_first_slice_is_conserved(self):
+        base = self.make_root("base", NESTED_BASE)
+        head = self.nested("head", NESTED_ROOT, NESTED_MIGRATION, NESTED_A)
+        code, output = self.gate(
+            base,
+            head,
+            {NESTED_MOVED: NESTED_MOVED_TO},
+            {"additions": self.additions(base, head, moves=(NESTED_MOVED_TO,)), "changes": []},
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("added: mod:store::ladybug::migration", output)
+        self.assertIn("added: mod:store::ladybug::migration::a", output)
+        self.assertIn("added: use:store::ladybug::import#1", output)
+        self.assertIn("added: use:store::ladybug::migration::import#1", output)
+
+    def test_nested_second_slice_appends_a_module(self):
+        base = self.make_root("base", NESTED_ROOT_TWO, {"migration.rs": NESTED_MIGRATION, "migration/a.rs": NESTED_A})
+        head = self.make_root(
+            "head",
+            NESTED_ROOT_THREE,
+            {"migration.rs": NESTED_MIGRATION_TWO, "migration/a.rs": NESTED_A, "migration/b.rs": NESTED_B},
+        )
+        code, output = self.gate(
+            base,
+            head,
+            {NESTED_MOVED_TWO: NESTED_MOVED_TWO_TO},
+            {"additions": self.additions(base, head, moves=(NESTED_MOVED_TWO_TO,)), "changes": []},
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("added: mod:store::ladybug::migration::b", output)
+        self.assertIn("added: use:store::ladybug::migration::import#2", output)
+
+    def test_nested_pub_use_variant_is_conserved(self):
+        root_main = NESTED_ROOT.replace("use self::migration::alpha_one;", "pub use self::migration::alpha_one;")
+        migration = NESTED_MIGRATION.replace("pub(super) use", "pub use")
+        base = self.make_root("base", NESTED_BASE)
+        head = self.nested("head", root_main, migration, NESTED_A)
+        code, output = self.gate(
+            base,
+            head,
+            {NESTED_MOVED: NESTED_MOVED_TO},
+            {"additions": self.additions(base, head, moves=(NESTED_MOVED_TO,)), "changes": []},
+        )
+        self.assertEqual(code, 0, output)
+
+    def test_nested_cfg_test_pub_use_variant_is_conserved(self):
+        root_main = NESTED_ROOT.replace(
+            "use self::migration::alpha_one;", "#[cfg(test)]\npub use self::migration::alpha_one;"
+        )
+        migration = NESTED_MIGRATION.replace(
+            "pub(super) use", "#[cfg(test)]\npub use"
+        )
+        base = self.make_root("base", NESTED_BASE)
+        head = self.nested("head", root_main, migration, NESTED_A)
+        code, output = self.gate(
+            base,
+            head,
+            {NESTED_MOVED: NESTED_MOVED_TO},
+            {"additions": self.additions(base, head, moves=(NESTED_MOVED_TO,)), "changes": []},
+        )
+        self.assertEqual(code, 0, output)
+
+    def test_nested_slice_with_a_visible_mod_declaration_fails(self):
+        migration = NESTED_MIGRATION.replace("mod a;", "pub(super) mod a;")
+        base = self.make_root("base", NESTED_BASE)
+        head = self.nested("head", NESTED_ROOT, migration, NESTED_A)
+        code, output = self.gate(
+            base,
+            head,
+            {NESTED_MOVED: NESTED_MOVED_TO},
+            {"additions": self.additions(base, head, moves=(NESTED_MOVED_TO,)), "changes": []},
+        )
+        self.assertFails(
+            (code, output), "changed item", NESTED_MOVED_TO, "the delta lists no change for it"
+        )
+
+    # -- G-4: an existing `use` item cannot be extended --------------------
+    def test_extending_an_existing_use_item_fails(self):
+        base_main = "use crate::store::ladybug::alpha_one;\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        head_main = "use crate::store::ladybug::{alpha_one, alpha_two};\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        base = self.make_root("base", base_main)
+        head = self.make_root("head", head_main)
+        base_items, head_items = self.inventory(base), self.inventory(head)
+        key = "use:store::ladybug::import#1"
+        code, output = self.gate(base, head, {}, {"additions": [], "changes": []})
+        self.assertFails(
+            (code, output),
+            f"changed item: {key} hashes to {head_items[key]['hash']}, the base item to "
+            f"{base_items[key]['hash']}, and the delta lists no change for it",
+        )
+
+    # -- G-2: no nested `mod.rs` under the store module --------------------
+    def test_nested_mod_rs_destination_fails(self):
+        base = self.make_root("base", BASE_MAIN)
+        head = self.make_root("head", HEAD_MAIN, {"child/mod.rs": CHILD})
+        code, output = self.gate(
+            base,
+            head,
+            {MOVED: MOVED_TO},
+            {"additions": self.additions(base, head, moves=(MOVED_TO,)), "changes": []},
+        )
+        self.assertFails((code, output), "mod.rs", "src/store/ladybug/child/mod.rs")
+
+    # -- G-3: the expected-visibility file ---------------------------------
+    def visible(self, head_main, visibility, base_main=BASE_MAIN):
+        base = self.make_root("base", base_main)
+        head = self.make_root("head", head_main)
+        return self.gate(
+            base,
+            head,
+            {},
+            {"additions": [], "changes": self.changes(base, head, {}, "visibility only")},
+            visibility=visibility,
+        )
+
+    def test_visibility_file_predicts_a_widening(self):
+        code, output = self.visible(
+            BASE_MAIN.replace("pub fn alpha_one", "pub(super) fn alpha_one"),
+            {"fn:store::ladybug::alpha_one": {"alpha_one": "pub(super)"}},
+            base_main=BASE_MAIN.replace("pub fn alpha_one", "fn alpha_one"),
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("change: fn:store::ladybug::alpha_one", output)
+
+    def test_unlisted_widening_fails(self):
+        code, output = self.visible(
+            BASE_MAIN.replace("pub fn alpha_one", "pub(super) fn alpha_one"),
+            {},
+            base_main=BASE_MAIN.replace("pub fn alpha_one", "fn alpha_one"),
+        )
+        self.assertFails((code, output), "visibility", "alpha_one")
+
+    def test_wider_than_the_visibility_file_fails(self):
+        code, output = self.visible(
+            BASE_MAIN,
+            {"fn:store::ladybug::alpha_one": {"alpha_one": "pub(super)"}},
+            base_main=BASE_MAIN.replace("pub fn alpha_one", "fn alpha_one"),
+        )
+        self.assertFails((code, output), "visibility", "alpha_one", "pub(super)")
+
+    def test_unlisted_narrowing_fails(self):
+        code, output = self.visible(
+            BASE_MAIN.replace("pub fn alpha_one", "fn alpha_one"),
+            {},
+        )
+        self.assertFails((code, output), "visibility", "alpha_one")
+
+    def test_unlisted_field_widening_fails(self):
+        code, output = self.visible(
+            BASE_MAIN.replace("    pub count: u32,", "    pub(super) count: u32,"),
+            {},
+            base_main=BASE_MAIN.replace("    pub count: u32,", "    count: u32,"),
+        )
+        self.assertFails((code, output), "visibility", "count")
+
+    def test_listed_field_left_unchanged_fails(self):
+        code, output = self.visible(
+            BASE_MAIN,
+            {"struct:store::ladybug::Alpha": {"count": "pub(super)"}},
+        )
+        self.assertFails((code, output), "visibility", "count", "pub(super)")
+
+    def test_visibility_entry_without_a_declaration_fails(self):
+        code, output = self.visible(
+            BASE_MAIN, {"struct:store::ladybug::Alpha": {"absent": "pub(super)"}}
+        )
+        self.assertFails((code, output), "unused visibility entry", "absent")
+
+    def test_visibility_entry_for_an_unknown_item_fails(self):
+        code, output = self.visible(
+            BASE_MAIN, {"fn:store::ladybug::absent": {"absent": "pub(super)"}}
+        )
+        self.assertFails((code, output), "unused visibility entry", "fn:store::ladybug::absent")
+
+    def test_malformed_visibility_file_fails(self):
+        code, output = self.visible(BASE_MAIN, '{"fn:store::ladybug::alpha_one": "pub"}')
+        self.assertFails((code, output), "malformed visibility")
+
+    # -- R1: a record is pinned to its position, not only to its name ------
+    def pair(self, base_main, head_main, visibility=None):
+        base = self.make_root("base", base_main)
+        head = self.make_root("head", head_main)
+        return self.gate(
+            base,
+            head,
+            {},
+            {"additions": [], "changes": self.changes(base, head, {}, "visibility only")},
+            visibility=visibility,
+        )
+
+    def test_field_visibility_position_is_checked(self):
+        code, output = self.pair(
+            "pub struct Pair(pub u8, u8);\n", "pub struct Pair(u8, pub u8);\n"
+        )
+        self.assertFails((code, output), "visibility", "struct:store::ladybug::Pair")
+
+    def test_field_visibility_position_is_checked_backwards(self):
+        code, output = self.pair(
+            "pub struct Pair(u8, pub u8);\n", "pub struct Pair(pub u8, u8);\n"
+        )
+        self.assertFails((code, output), "visibility", "struct:store::ladybug::Pair")
+
+    def test_array_field_visibility_position_is_checked(self):
+        code, output = self.pair(
+            "pub struct Pair(pub [u8; 1], [u8; 1]);\n",
+            "pub struct Pair([u8; 1], pub [u8; 1]);\n",
+        )
+        self.assertFails((code, output), "visibility", "struct:store::ladybug::Pair")
+
+    def test_named_field_visibility_position_is_checked(self):
+        code, output = self.pair(
+            "pub struct Pair {\n    pub first: [u8; 1],\n    second: [u8; 1],\n}\n",
+            "pub struct Pair {\n    first: [u8; 1],\n    pub second: [u8; 1],\n}\n",
+        )
+        self.assertFails((code, output), "visibility", "struct:store::ladybug::Pair")
+
+    # -- R5: `--visibility` is not optional -------------------------------
+    def test_verify_mode_requires_the_visibility_file(self):
+        base = self.make_root("base", BASE_MAIN)
+        head = self.make_root("head", BASE_MAIN)
+        code, output = self.gate(
+            base, head, {}, {"additions": [], "changes": []}, omit_visibility=True
+        )
+        self.assertFails((code, output), "missing --visibility")
+
+    # -- R6: `pub (u8, u8)` is a visibility on a tuple type ---------------
+    def test_type_change_after_pub_is_not_a_visibility_change(self):
+        code, output = self.pair(
+            "pub struct Pair(pub (u8, u8));\n", "pub struct Pair(pub (u8, u16));\n"
+        )
+        self.assertFails((code, output), "differ", "visibility")
+
+    # -- R3: a rustfmt-wrapped `use` group keeps its meaning --------------
+    def test_rustfmt_wrapped_use_group_passes(self):
+        base_main = "use crate::store::ladybug::{alpha_one};\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        head_main = (
+            "use crate::store::ladybug::{\n    alpha_one,\n};\n\n"
+            "pub fn alpha_one() -> u32 {\n    1\n}\n"
+        )
+        code, output = self.pair(base_main, head_main)
+        self.assertEqual(code, 0, output)
+
+    def test_single_line_use_trailing_comma_still_differs(self):
+        base_main = "use crate::store::ladybug::{alpha_one};\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        head_main = "use crate::store::ladybug::{alpha_one,};\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        code, output = self.pair(base_main, head_main)
+        self.assertFails((code, output), "differ", "visibility")
+
+    # -- F1: the dropped `use` comma is the one inside a wrapped brace -----
+    def test_use_group_comma_needs_the_brace_on_its_own_line(self):
+        base_main = "use crate::store::ladybug::{alpha_one};\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        head_main = "use crate::store::ladybug::{alpha_one,}\n;\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        code, output = self.pair(base_main, head_main)
+        self.assertFails((code, output), "differ", "visibility")
+
+    def test_doc_commented_use_group_wraps_and_passes(self):
+        base_main = "/// the one import\nuse crate::store::ladybug::{alpha_one};\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        head_main = "/// the one import\nuse crate::store::ladybug::{\n    alpha_one,\n};\n\npub fn alpha_one() -> u32 {\n    1\n}\n"
+        code, output = self.pair(base_main, head_main)
+        self.assertEqual(code, 0, output)
+
+    def test_nested_use_groups_wrap_and_pass(self):
+        base_main = (
+            "use crate::store::{ladybug::{alpha_one}, other::alpha_two};\n\n"
+            "pub fn alpha_one() -> u32 {\n    1\n}\n\n"
+            "pub fn alpha_two() -> u32 {\n    2\n}\n"
+        )
+        head_main = (
+            "use crate::store::{\n    ladybug::{\n        alpha_one,\n    },\n"
+            "    other::alpha_two,\n};\n\n"
+            "pub fn alpha_one() -> u32 {\n    1\n}\n\n"
+            "pub fn alpha_two() -> u32 {\n    2\n}\n"
+        )
+        code, output = self.pair(base_main, head_main)
+        self.assertEqual(code, 0, output)
+
+    # -- F2: docs and attributes do not hide a field's position ------------
+    DOC_PAIR_BASE = "pub struct Pair(\n    /// first field\n    u8,\n    /// second field\n    u8,\n);\n"
+    DOC_PAIR_HEAD = (
+        "pub struct Pair(\n    /// first field\n    pub(super) u8,\n"
+        "    /// second field\n    pub(super) u8,\n);\n"
+    )
+
+    def test_doc_commented_fields_cannot_share_one_type_name(self):
+        code, output = self.pair(
+            self.DOC_PAIR_BASE,
+            self.DOC_PAIR_HEAD,
+            {"struct:store::ladybug::Pair": {"u8": "pub(super)"}},
+        )
+        self.assertFails((code, output), "visibility", "Pair")
+
+    def test_doc_commented_fields_are_named_by_position(self):
+        code, output = self.pair(
+            self.DOC_PAIR_BASE,
+            self.DOC_PAIR_HEAD,
+            {"struct:store::ladybug::Pair": {".0": "pub(super)", ".1": "pub(super)"}},
+        )
+        self.assertEqual(code, 0, output)
+
+    def test_attributed_field_is_named_by_position(self):
+        code, output = self.pair(
+            "pub struct Pair(\n    #[allow(dead_code)]\n    u8,\n    u8,\n);\n",
+            "pub struct Pair(\n    #[allow(dead_code)]\n    pub(super) u8,\n    u8,\n);\n",
+            {"struct:store::ladybug::Pair": {".0": "pub(super)"}},
+        )
+        self.assertEqual(code, 0, output)
+
+    # -- N2: an unnamed tuple field has no name of its own -----------------
+    def test_unnamed_tuple_field_is_keyed_by_position(self):
+        code, output = self.pair(
+            "pub struct Audit<'a>(&'a std::sync::atomic::AtomicBool);\n",
+            "pub struct Audit<'a>(pub(super) &'a std::sync::atomic::AtomicBool);\n",
+            {"struct:store::ladybug::Audit": {".0": "pub(super)"}},
+        )
+        self.assertEqual(code, 0, output)
+
+    def test_second_tuple_field_is_keyed_by_its_position(self):
+        code, output = self.pair(
+            "pub struct Pair(u8, u8);\n",
+            "pub struct Pair(u8, pub u8);\n",
+            {"struct:store::ladybug::Pair": {".1": "pub"}},
+        )
+        self.assertEqual(code, 0, output)
+
+    def test_widening_a_method_before_a_public_one_passes(self):
+        base_main = (
+            "pub struct Widget {\n    pub label: u32,\n}\n\n"
+            "impl Widget {\n    fn new() -> Self {\n        Widget { label: 0 }\n    }\n\n"
+            '    pub fn message(&self) -> &\'static str {\n        "message"\n    }\n}\n'
+        )
+        code, output = self.pair(
+            base_main,
+            base_main.replace("    fn new()", "    pub(super) fn new()"),
+            {"impl:store::ladybug::Widget::new,message": {"new": "pub(super)"}},
+        )
+        self.assertEqual(code, 0, output)
+
+    # -- P3: a raw identifier is a name, not a keyword --------------------
+    def test_raw_identifier_names_a_record(self):
+        code, output = self.pair(
+            "fn r#async() -> u32 {\n    1\n}\n",
+            "pub(super) fn r#async() -> u32 {\n    1\n}\n",
+            {"fn:store::ladybug::r#async": {"r#async": "pub(super)"}},
+        )
+        self.assertEqual(code, 0, output)
+
+    # -- N3: a new `mod` carries no visibility ----------------------------
+    def test_visible_mod_declaration_with_a_single_item_fails(self):
+        base = self.make_root("base", BASE_MAIN)
+        head = self.make_root(
+            "head",
+            BASE_MAIN.replace("\npub fn alpha_one() -> u32 {\n    1\n}\n", "")
+            + "\npub(super) mod child;\n",
+            {"child.rs": "pub fn alpha_one() -> u32 {\n    1\n}\n"},
+        )
+        renames = {MOVED: MOVED_TO}
+        code, output = self.gate(
+            base,
+            head,
+            renames,
+            {
+                "additions": self.additions(base, head, moves=(MOVED_TO,)),
+                "changes": self.changes(base, head, renames, "visibility only"),
+            },
+        )
+        self.assertFails(
+            (code, output), "must carry no visibility", "mod:store::ladybug::child"
+        )
 
 
 class RealTreeTest(GateCase):
@@ -984,14 +1510,24 @@ class CiModeTest(GateCase):
 
     def write_tree(self, name, main, children):
         root = self.tmp / name
-        (root / "src" / "store" / "ladybug").mkdir(parents=True)
+        (root / "src" / "store" / "ladybug").mkdir(parents=True, exist_ok=True)
         (root / "src" / "store" / "ladybug.rs").write_text(main, encoding="utf-8")
         for rel, text in children.items():
             (root / "src" / "store" / "ladybug" / rel).write_text(text, encoding="utf-8")
         return root
 
-    def commit_slice(self, main, children, marker=None, delta=None, move_map=None):
-        git(["checkout", "-b", "slice"], self.repo)
+    def commit_slice(
+        self,
+        main,
+        children,
+        marker=None,
+        delta=None,
+        move_map=None,
+        visibility=None,
+        write_visibility=True,
+        branch="slice",
+    ):
+        git(["checkout", "-b", branch], self.repo)
         (self.repo / "src" / "store" / "ladybug.rs").write_text(main, encoding="utf-8")
         for rel, text in children.items():
             path = self.repo / "src" / "store" / "ladybug" / rel
@@ -1004,20 +1540,30 @@ class CiModeTest(GateCase):
                 encoding="utf-8",
             )
             (plans / delta[0]).write_text(json.dumps(delta[1]), encoding="utf-8")
+            if write_visibility:
+                sibling = marker[: -len("-move-map.json")] + "-move-visibility.json"
+                (plans / sibling).write_text(
+                    json.dumps({} if visibility is None else visibility), encoding="utf-8"
+                )
         git(["add", "-A"], self.repo)
         git(["commit", "-m", "slice"], self.repo)
 
-    def stage_move(
+    def move_slice(
         self,
-        child=CHILD,
+        main,
+        children,
+        base_main,
+        renames,
         marker="2026-12-22-ladybug-test-move-map.json",
         delta_name="2026-12-22-ladybug-test-move-delta.json",
+        visibility=None,
+        write_visibility=True,
+        branch="slice",
     ):
-        base = self.write_tree("moved-base", BASE_MAIN, {})
-        head = self.write_tree("moved-head", HEAD_MAIN, {"child.rs": child})
-        base_by_key = {
-            item["key"]: item
-            for item in SPLIT._scan_root_with_tokens(str(base))[0]
+        base = self.write_tree("slice-base", base_main, {})
+        head = self.write_tree("slice-head", main, children)
+        base_items = {
+            item["key"]: item for item in SPLIT._scan_root_with_tokens(str(base))[0]
         }
         additions = [
             {"key": item["key"], "hash": item["hash"]}
@@ -1025,14 +1571,36 @@ class CiModeTest(GateCase):
                 SPLIT._scan_root_with_tokens(str(head))[0],
                 key=lambda item: item["key"],
             )
-            if item["key"] not in base_by_key and item["key"] != MOVED_TO
+            if item["key"] not in base_items and item["key"] not in set(renames.values())
         ]
         self.commit_slice(
-            HEAD_MAIN,
-            {"child.rs": child},
+            main,
+            children,
             marker=marker,
             delta=(delta_name, {"additions": additions, "changes": []}),
-            move_map={MOVED: MOVED_TO},
+            move_map=renames,
+            visibility=visibility,
+            write_visibility=write_visibility,
+            branch=branch,
+        )
+
+    def stage_move(
+        self,
+        child=CHILD,
+        marker="2026-12-22-ladybug-test-move-map.json",
+        delta_name="2026-12-22-ladybug-test-move-delta.json",
+        visibility=None,
+        write_visibility=True,
+    ):
+        self.move_slice(
+            HEAD_MAIN,
+            {"child.rs": child},
+            BASE_MAIN,
+            {MOVED: MOVED_TO},
+            marker=marker,
+            delta_name=delta_name,
+            visibility=visibility,
+            write_visibility=write_visibility,
         )
 
     def gate_ci(self):
@@ -1051,6 +1619,23 @@ class CiModeTest(GateCase):
         code, output = self.gate_ci()
         self.assertEqual(code, 0, output)
         self.assertIn("conserved", output)
+
+    # -- R2: the mod.rs ban does not depend on a marker --------------------
+    def test_nested_mod_rs_without_a_marker_fails(self):
+        self.commit_slice(HEAD_MAIN, {"child/mod.rs": CHILD})
+        code, output = self.gate_ci()
+        self.assertFails((code, output), "mod.rs", "src/store/ladybug/child/mod.rs")
+
+    def test_nested_mod_rs_is_rejected_before_the_marker_is_read(self):
+        self.stage_move(child="pub fn alpha_one() -> u32 {\n    1\n}\n")
+        nested = self.repo / "src" / "store" / "ladybug" / "child" / "mod.rs"
+        nested.parent.mkdir(parents=True, exist_ok=True)
+        nested.write_text(CHILD, encoding="utf-8")
+        (self.repo / "src" / "store" / "ladybug" / "child.rs").unlink()
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "use a nested module root"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails((code, output), "mod.rs", "src/store/ladybug/child/mod.rs")
 
     def test_marker_with_changed_body_fails(self):
         self.stage_move(child=CHILD.replace("    1", "    11"))
@@ -1091,6 +1676,372 @@ class CiModeTest(GateCase):
     def test_dirty_working_tree_is_ignored(self):
         self.stage_move()
         (self.repo / "src" / "store" / "ladybug" / "child.rs").unlink()
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("conserved", output)
+
+    def test_marker_visibility_file_is_checked(self):
+        self.stage_move(
+            visibility={"fn:store::ladybug::child::alpha_one": {"alpha_one": "pub(super)"}}
+        )
+        code, output = self.gate_ci()
+        self.assertFails((code, output), "visibility", "alpha_one")
+
+    def test_marker_without_sibling_visibility_file_fails(self):
+        self.stage_move(write_visibility=False)
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output),
+            "has no sibling",
+            "2026-12-22-ladybug-test-move-visibility.json",
+        )
+
+    # -- P1: a re-land into a retained, still-declared file ----------------
+    def landed_slice(self, **kwargs):
+        """Land the test slice on main and merge it."""
+        self.stage_move(**kwargs)
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "slice"], self.repo)
+
+    def child_file(self, text):
+        path = self.repo / "src" / "store" / "ladybug" / "child.rs"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def test_reland_into_a_retained_declared_file_fails(self):
+        self.landed_slice()
+        git(["checkout", "-b", "emptied"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(
+            REVERT_MAIN, encoding="utf-8"
+        )
+        self.child_file("")
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "empty the destination and keep the declaration"], self.repo)
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "emptied"], self.repo)
+        git(["checkout", "-b", "reland"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(
+            HEAD_MAIN, encoding="utf-8"
+        )
+        self.child_file(CHILD)
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "re-land the source only"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output),
+            "re-land",
+            "src/store/ladybug/child.rs",
+            "2026-12-22-ladybug-test-move-map.json",
+        )
+
+    def test_edit_in_a_retained_module_passes(self):
+        self.landed_slice()
+        git(["checkout", "-b", "edit"], self.repo)
+        self.child_file(CHILD.replace("    1", "    11"))
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "tune the moved body"], self.repo)
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("no store slice in this change", output)
+
+    def test_new_function_in_a_retained_module_passes(self):
+        self.landed_slice()
+        git(["checkout", "-b", "extra"], self.repo)
+        self.child_file(CHILD + "\npub fn extra() -> u32 {\n    3\n}\n")
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "add an unrelated function"], self.repo)
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("no store slice in this change", output)
+
+    # -- F3/F4: git path listings stay unquoted ----------------------------
+    def test_nested_mod_rs_under_a_non_ascii_directory_fails(self):
+        self.commit_slice(HEAD_MAIN, {"caf\u00e9/mod.rs": CHILD})
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output), "mod.rs", "src/store/ladybug/caf\u00e9/mod.rs"
+        )
+
+    def test_reland_over_a_non_ascii_retained_marker_fails(self):
+        self.landed_slice(
+            marker="my sl\u00edce-move-map.json",
+            delta_name="my sl\u00edce-move-delta.json",
+        )
+        git(["checkout", "-b", "revert"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(
+            BASE_MAIN, encoding="utf-8"
+        )
+        (self.repo / "src" / "store" / "ladybug" / "child.rs").unlink()
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "revert the source and keep the markers"], self.repo)
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "revert"], self.repo)
+        git(["checkout", "-b", "reland"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(
+            HEAD_MAIN, encoding="utf-8"
+        )
+        self.child_file(CHILD)
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "re-land the source only"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output), "re-land", "src/store/ladybug/child.rs", "my sl\u00edce-move-map.json"
+        )
+
+    # -- F5: an added empty destination is still a destination -------------
+    def test_reland_with_an_added_empty_destination_fails(self):
+        self.landed_slice()
+        git(["checkout", "-b", "revert"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(
+            BASE_MAIN, encoding="utf-8"
+        )
+        (self.repo / "src" / "store" / "ladybug" / "child.rs").unlink()
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "revert the source and keep the markers"], self.repo)
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "revert"], self.repo)
+        git(["checkout", "-b", "reland"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(
+            HEAD_MAIN, encoding="utf-8"
+        )
+        self.child_file("")
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "re-land with an empty destination"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output), "re-land", "src/store/ladybug/child.rs"
+        )
+
+    # -- P2: a retained marker keeps its siblings --------------------------
+    def test_retained_marker_delta_removed_fails(self):
+        self.landed_slice()
+        git(["checkout", "-b", "drop-delta"], self.repo)
+        (
+            self.repo
+            / "docs"
+            / "superpowers"
+            / "plans"
+            / "2026-12-22-ladybug-test-move-delta.json"
+        ).unlink()
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "drop the delta"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output), "sibling", "2026-12-22-ladybug-test-move-delta.json"
+        )
+
+    def test_retained_marker_visibility_edited_fails(self):
+        self.landed_slice()
+        git(["checkout", "-b", "edit-visibility"], self.repo)
+        (
+            self.repo
+            / "docs"
+            / "superpowers"
+            / "plans"
+            / "2026-12-22-ladybug-test-move-visibility.json"
+        ).write_text('{"fn:store::ladybug::child::alpha_one": {"alpha_one": ""}}\n', encoding="utf-8")
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "widen the recorded visibility"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output), "sibling", "2026-12-22-ladybug-test-move-visibility.json"
+        )
+
+    def test_added_visibility_sibling_for_a_retained_marker_passes(self):
+        self.landed_slice(write_visibility=False)
+        git(["checkout", "-b", "add-visibility"], self.repo)
+        (
+            self.repo
+            / "docs"
+            / "superpowers"
+            / "plans"
+            / "2026-12-22-ladybug-test-move-visibility.json"
+        ).write_text("{}\n", encoding="utf-8")
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "record the visibility for the merged marker"], self.repo)
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("no store slice in this change", output)
+
+    # -- G-8: a re-land over a retained marker ------------------------------
+    def reverted_main(self):
+        """Land the move, then revert the source only and merge the revert."""
+        self.stage_move()
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "slice"], self.repo)
+        git(["checkout", "-b", "revert"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(BASE_MAIN, encoding="utf-8")
+        (self.repo / "src" / "store" / "ladybug" / "child.rs").unlink()
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "revert the source and keep the markers"], self.repo)
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "revert"], self.repo)
+
+    def reland(self):
+        git(["checkout", "-b", "reland"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(HEAD_MAIN, encoding="utf-8")
+        child = self.repo / "src" / "store" / "ladybug" / "child.rs"
+        child.parent.mkdir(parents=True, exist_ok=True)
+        child.write_text(CHILD, encoding="utf-8")
+
+    def test_reland_over_a_retained_marker_fails(self):
+        self.reverted_main()
+        self.reland()
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "re-land the source only"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output),
+            "re-land",
+            "src/store/ladybug/child.rs",
+            "2026-12-22-ladybug-test-move-map.json",
+        )
+
+    def test_cosmetic_marker_edit_is_not_a_new_slice(self):
+        marker = (
+            self.repo
+            / "docs"
+            / "superpowers"
+            / "plans"
+            / "2026-12-22-ladybug-test-move-map.json"
+        )
+        self.stage_move()
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "slice"], self.repo)
+        git(["checkout", "-b", "reindent"], self.repo)
+        renames = json.loads(marker.read_text(encoding="utf-8"))["renames"]
+        marker.write_text(
+            json.dumps({"renames": renames}, indent=2) + "\n", encoding="utf-8"
+        )
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "reindent the marker"], self.repo)
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("no store slice in this change", output)
+
+    def test_reland_is_checked_when_another_marker_is_added(self):
+        self.reverted_main()
+        child = self.repo / "src" / "store" / "ladybug" / "child.rs"
+        child.parent.mkdir(parents=True, exist_ok=True)
+        child.write_text(CHILD, encoding="utf-8")
+        self.move_slice(
+            SECOND_HEAD,
+            {"other.rs": OTHER},
+            BASE_MAIN,
+            {MOVED_TWO: MOVED_TWO_TO},
+            marker="2026-12-22-ladybug-test2-move-map.json",
+            delta_name="2026-12-22-ladybug-test2-move-delta.json",
+            branch="slice2",
+        )
+        code, output = self.gate_ci()
+        self.assertFails(
+            (code, output),
+            "re-land",
+            "src/store/ladybug/child.rs",
+            "2026-12-22-ladybug-test-move-map.json",
+        )
+
+    def identity_file(self):
+        return self.repo / "src" / "store" / "ladybug" / "identity.rs"
+
+    def landed_impl_slice(self):
+        """Land a move whose only item is an `impl` block; return its marker."""
+        plans = self.repo / "docs" / "superpowers" / "plans"
+        base = self.write_tree("impl-base", IMPL_BASE, {})
+        head = self.write_tree("impl-head", IMPL_HEAD, {"identity.rs": IMPL_IN_IDENTITY})
+        base_items = {
+            item["key"]: item for item in SPLIT._scan_root_with_tokens(str(base))[0]
+        }
+        head_items = {
+            item["key"]: item for item in SPLIT._scan_root_with_tokens(str(head))[0]
+        }
+        impl_from = next(key for key in base_items if key.startswith("impl:"))
+        impl_to = next(key for key in head_items if key.startswith("impl:"))
+        # The key embeds `::` in its header, so a module cannot be cut off its end.
+        self.assertFalse(impl_to.rsplit("::", 1)[0].endswith("ladybug::identity"), impl_to)
+        marker = "2026-12-22-ladybug-impl-move-map.json"
+        git(["checkout", "-b", "implslice"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(IMPL_HEAD, encoding="utf-8")
+        identity = self.identity_file()
+        identity.parent.mkdir(parents=True, exist_ok=True)
+        identity.write_text(IMPL_IN_IDENTITY, encoding="utf-8")
+        for kind, doc in (
+            ("map", {"renames": {impl_from: impl_to}}),
+            ("delta", {"additions": [], "changes": []}),
+            ("visibility", {}),
+        ):
+            (plans / f"2026-12-22-ladybug-impl-move-{kind}.json").write_text(
+                json.dumps(doc), encoding="utf-8"
+            )
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "move the display impl"], self.repo)
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "implslice"], self.repo)
+        return marker
+
+    def test_reland_with_an_impl_only_destination_fails(self):
+        marker = self.landed_impl_slice()
+        identity = self.identity_file()
+        git(["checkout", "-b", "implrevert"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(IMPL_BASE, encoding="utf-8")
+        identity.unlink()
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "revert the source and keep the markers"], self.repo)
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "implrevert"], self.repo)
+        git(["checkout", "-b", "implreland"], self.repo)
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(IMPL_HEAD, encoding="utf-8")
+        identity.parent.mkdir(parents=True, exist_ok=True)
+        identity.write_text(IMPL_IN_IDENTITY, encoding="utf-8")
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "re-land the source only"], self.repo)
+        code, output = self.gate_ci()
+        self.assertFails((code, output), "re-land", "src/store/ladybug/identity.rs", marker)
+
+    # -- a destination that returns without its source is not a re-land ------
+    def commit_on_main(self, path, text, message):
+        git(["checkout", "-b", message], self.repo)
+        path.write_text(text, encoding="utf-8")
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", message], self.repo)
+
+    def test_restoring_a_removed_moved_item_passes(self):
+        self.stage_move()
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "slice"], self.repo)
+        child = self.repo / "src" / "store" / "ladybug" / "child.rs"
+        self.commit_on_main(child, "", "remove")
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "remove"], self.repo)
+        self.commit_on_main(child, CHILD, "restore")
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("no store slice in this change", output)
+
+    def test_removing_a_method_added_to_a_moved_impl_passes(self):
+        self.landed_impl_slice()
+        identity = self.identity_file()
+        head, brace, tail = IMPL_IN_IDENTITY.rpartition("}")
+        grown = head + "    fn extra(&self) {}\n" + brace + tail
+        self.commit_on_main(identity, grown, "grow")
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "grow"], self.repo)
+        self.commit_on_main(identity, IMPL_IN_IDENTITY, "shrink")
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("no store slice in this change", output)
+
+    def test_reland_with_new_marker_filenames_passes(self):
+        plans = self.repo / "docs" / "superpowers" / "plans"
+        self.reverted_main()
+        self.reland()
+        for kind in ("map", "delta", "visibility"):
+            old = plans / f"2026-12-22-ladybug-test-move-{kind}.json"
+            (plans / f"2026-12-22-ladybug-test-r2-move-{kind}.json").write_text(
+                old.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "re-land with new marker files"], self.repo)
         code, output = self.gate_ci()
         self.assertEqual(code, 0, output)
         self.assertIn("conserved", output)
