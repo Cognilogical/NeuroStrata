@@ -10,6 +10,8 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { canonicalTempDir, writeMarker } from './root-marker-layout.mjs'
 
+const MCP_PATH = '/mcp'
+
 const toolText = (name) => {
   if (name === 'neurostrata_guard_validate')
     return { verdict: { bucket: 'Pass' }, rule_ids_triggered: [] }
@@ -66,7 +68,11 @@ export async function runHookAgainstRecordingDaemon({ runner, event, env }) {
       } catch {
         // recorded as sent
       }
-      const report = sessionReportCall(text)
+      // Only a POST to the endpoint the runner is configured with counts.
+      const report =
+        req.method === 'POST' && req.url === MCP_PATH
+          ? sessionReportCall(text)
+          : null
       if (report) {
         calls.push({
           method: 'tools/call',
@@ -100,7 +106,7 @@ export async function runHookAgainstRecordingDaemon({ runner, event, env }) {
     writeFileSync(
       join(root, '.NeuroStrata', 'neurostrata-plugin.json'),
       JSON.stringify({
-        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        endpoint: `http://127.0.0.1:${server.address().port}${MCP_PATH}`,
         bearerToken: 'runner-token',
         strictMode: true,
         requestTimeoutMs: 5000
