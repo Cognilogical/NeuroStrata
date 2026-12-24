@@ -7539,16 +7539,19 @@ class ModuleCycleTests(unittest.TestCase):
                 self.assertEqual(len(self.cycles(1)), 1)
 
     def test_alias_name_used_twice_follows_every_target(self) -> None:
+        # The deeper segment matters: each `use` alone only reaches `b` or `c`.
         for body in (
-            "use super::c as facade;\npub fn f() { use super::b as facade; facade::g() }\n",
-            "pub fn f() { use super::b as facade; facade::g() }\n"
+            "use super::c as facade;\n"
+            "pub fn f() { use super::b as facade; facade::d::g() }\n",
+            "pub fn f() { use super::b as facade; facade::d::g() }\n"
             "pub fn h() { use super::c as facade; facade::g() }\n",
         ):
             with self.subTest(body=body):
                 self.tree(
                     "mod a;\nmod b;\nmod c;\n",
                     a=body,
-                    b="pub fn g() { super::a::f() }\n",
+                    b="pub mod d;\n",
+                    b__d="pub fn g() { super::super::a::f() }\n",
                     c="pub fn g() {}\n",
                 )
                 self.assertEqual(len(self.cycles(1)), 1)
