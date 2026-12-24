@@ -23,13 +23,23 @@ class VerifierError(Exception):
 
 
 class Token:
-    __slots__ = ("text", "line", "kind", "joint")
+    __slots__ = ("text", "line", "kind", "joint", "start", "end")
 
-    def __init__(self, text: str, line: int, kind: str, joint: bool = False) -> None:
+    def __init__(
+        self,
+        text: str,
+        line: int,
+        kind: str,
+        joint: bool = False,
+        start: int | None = None,
+        end: int | None = None,
+    ) -> None:
         self.text = text
         self.line = line
         self.kind = kind
         self.joint = joint
+        self.start = start
+        self.end = end
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"Token({self.text!r}, {self.line}, {self.kind!r}, joint={self.joint!r})"
@@ -219,7 +229,7 @@ def tokenize(src: str) -> list[Token]:
     spans: list[tuple[int, int]] = []
 
     def emit(text: str, tok_line: int, kind: str, start: int, end: int) -> None:
-        tokens.append(Token(text, tok_line, kind))
+        tokens.append(Token(text, tok_line, kind, start=start, end=end))
         spans.append((start, end))
 
     i = 0
@@ -3695,6 +3705,7 @@ LAYOUT_RULES = (
     "invalid_module_dir",
     "missing_root",
     "mod_rs",
+    "module_cycle",
     "orphan_file",
     "oversize_module",
     "oversize_root",
@@ -4175,7 +4186,333 @@ def _layout_ancestor_symlink(
     return False
 
 
-def scan_layout(root_arg: str, config: dict, enforce: bool) -> dict:
+# Import cycles between the ladybug child modules. Paths are followed through
+# `use` re-exports to the module that defines the name, so a cycle routed
+# through the root is still a cycle. Test-only modules and items are ignored;
+# the root itself is not a node. Names are resolved lexically, not by rustc.
+_CYCLE_ROOT = ("store", "ladybug")
+
+
+def _cfg_predicate(words: list[str], i: int) -> tuple[bool, int]:
+    """Whether the predicate at *i* can only hold under `test`, and what follows it."""
+    name = words[i] if i < len(words) else ""
+    i += 1
+    if words[i : i + 1] != ["("]:
+        if words[i : i + 1] == ["="]:
+            i += 2
+        return name == "test", i
+    i += 1
+    children = []
+    while i < len(words) and words[i] != ")":
+        child, i = _cfg_predicate(words, i)
+        children.append(child)
+        if words[i : i + 1] == [","]:
+            i += 1
+    if name == "all":
+        return any(children), i + 1
+    if name == "any":
+        return bool(children) and all(children), i + 1
+    return False, i + 1
+
+
+def _is_test_only(tokens: list[Token]) -> bool:
+    i = 0
+    while i < len(tokens):
+        if tokens[i].kind in ("doc", "doc_inner"):
+            i += 1
+            continue
+        if tokens[i].text != "#":
+            return False
+        depth = 0
+        words: list[str] = []
+        i += 1
+        while i < len(tokens):
+            text = tokens[i].text
+            if text == "[":
+                depth += 1
+            elif text == "]":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            else:
+                words.append(text)
+            i += 1
+        if words[:2] == ["cfg", "("] and _cfg_predicate(words, 2)[0]:
+            return True
+    return False
+
+
+def _import_words(tokens: list[Token]) -> list[tuple[str, int]]:
+    """Token texts and lines, without docs, `r#`, or `pub(..)` visibility clauses."""
+    words = [
+        (_normalized_ident_text(t.text), t.line)
+        for t in tokens
+        if t.kind not in ("doc", "doc_inner")
+    ]
+    out, i = [], 0
+    while i < len(words):
+        out.append(words[i])
+        clause = [w for w, _ in words[i + 1 : i + 4]]
+        restriction = clause[:2] == ["(", "in"] or (
+            clause[1:2] in (["crate"], ["self"], ["super"]) and clause[2:] == [")"]
+        )
+        if words[i][0] != "pub" or clause[:1] != ["("] or not restriction:
+            i += 1
+            continue
+        depth, i = 0, i + 1
+        while i < len(words):
+            depth += {"(": 1, ")": -1}.get(words[i][0], 0)
+            i += 1
+            if not depth:
+                break
+    return out
+
+
+def _use_tree(
+    words: list[str], i: int, prefix: tuple
+) -> tuple[list[tuple[tuple, bool]], int]:
+    """(path, renamed) for each leaf of the use tree at *i*, and what follows it."""
+    path = list(prefix)
+    while i < len(words):
+        if words[i] == "{":
+            leaves, i = [], i + 1
+            while i < len(words) and words[i] != "}":
+                more, i = _use_tree(words, i, tuple(path))
+                leaves += more
+                if words[i : i + 1] == [","]:
+                    i += 1
+            return leaves, i + 1
+        if words[i] == "*":
+            return [(tuple(path) + ("*",), False)], i + 1
+        if words[i] != "::":
+            path.append(words[i])
+        i += 1
+        if words[i : i + 1] == ["as"]:
+            return [(tuple(path), True)], i + 2
+        if words[i : i + 1] in ([";"], [","], ["}"]):
+            break
+    return [(tuple(path), False)], i
+
+
+def _reaches_inside(path: tuple, child_bound: set[str]) -> bool:
+    """Whether a `use` leaf could name anything under ladybug."""
+    ladybug = ("crate",) + _CYCLE_ROOT
+    # `$crate`, or a fragment the macro's caller fills in.
+    if "$" in path or path[:1] in (("super",), ("self",)):
+        return True
+    if "store" in path and "ladybug" in path:
+        return True
+    if path[:1] != ("crate",):
+        return False
+    target = path[:-1] if path[-1] in ("*", "self") else path
+    return target in (ladybug[:1], ladybug[:2]) or (
+        path[:2] == ladybug[:2] and path[-1] in child_bound
+    )
+
+
+def find_import_edges(root_arg: str) -> tuple[list[str], dict[str, set[str]]]:
+    """Refused import forms in the store's modules, and the edges the rest give.
+
+    A module reaches another through a module-level `use` that goes through the
+    root. Other routes written under `store/ladybug` are refused, so only
+    explicit `use self::` re-export chains are resolved. This guards imports; it
+    does not see method calls, root wrappers, or code outside that directory.
+    """
+    items, tokens_by_key = _scan_root_with_tokens(root_arg)
+    root = "::".join(_CYCLE_ROOT)
+    modules, test_modules = {root}, set()
+    for item in items:
+        modules.add(item["module"])
+        if item["kind"] == "mod":
+            name = _normalized_ident_text(item["key"].rsplit("::", 1)[-1])
+            full = f"{item['module']}::{name}"
+            modules.add(full)
+            if _is_test_only(tokens_by_key[item["key"]]):
+                test_modules.add(full)
+        elif item["kind"] == "inner_attr":
+            # `#![cfg(test)]`: the `!` is not part of the predicate.
+            attribute = [t for t in tokens_by_key[item["key"]] if t.text != "!"]
+            if _is_test_only(attribute):
+                test_modules.add(item["module"])
+
+    def is_test(module: str) -> bool:
+        return any(module == t or module.startswith(t + "::") for t in test_modules)
+
+    children: dict[str, set[str]] = {module: set() for module in modules}
+    for module in modules - {root}:
+        parent, name = module.rsplit("::", 1)
+        if not is_test(module):
+            children.setdefault(parent, set()).add(name)
+
+    refusals: dict[str, None] = {}
+
+    def refuse(item: dict, line: int, reason: str) -> None:
+        refusals[f"import refused: {item['file']}:{line}: {reason}"] = None
+
+    live = [
+        item
+        for item in items
+        if not is_test(item["module"]) and not _is_test_only(tokens_by_key[item["key"]])
+    ]
+    # binds[module][name]: the child modules that `use self::` takes the name from.
+    binds: dict[str, dict[str, set[str]]] = {}
+    imports: list[tuple[str, str, str]] = []
+    ladybug = ("crate",) + _CYCLE_ROOT
+    # The root's bindings come first: the checks below name what it re-exports.
+    uses = sorted(
+        (item for item in live if item["kind"] == "use"),
+        key=lambda item: (
+            item["module"] != root,
+            "self" not in [t.text for t in tokens_by_key[item["key"]]],
+        ),
+    )
+    for item in uses:
+        module = item["module"]
+        pairs = _import_words(tokens_by_key[item["key"]])
+        words = [word for word, _ in pairs]
+        line = pairs[words.index("use")][1]
+        kids = children.get(module, set())
+        for path, renamed in _use_tree(words, words.index("use") + 1, ())[0]:
+            shown = "::".join(path)
+            head = path[0] if path else ""
+            glob = path[-1:] == ("*",)
+            if head == "self" and len(path) > 1 and path[1] in kids:
+                child = f"{module}::{path[1]}"
+                if renamed or glob:
+                    refuse(item, line, f"glob or as: {shown}")
+                elif len(path) < 3 or path[-1] == "self" or path[2] in children[child]:
+                    refuse(item, line, f"imports a module or goes through one: {shown}")
+                elif len(path) > 3:
+                    refuse(item, line, f"re-export one item name: {shown}")
+                else:
+                    binds.setdefault(module, {}).setdefault(path[2], set()).add(child)
+                    if module != root:
+                        imports.append((module, module, path[2]))
+            elif head in kids:
+                refuse(item, line, f"write self:: before a child module: {shown}")
+            elif module == root:
+                name = path[1] if head == "self" and len(path) > 1 else head
+                if "ladybug" in path:
+                    refuse(item, line, f"write self:: in the root: {shown}")
+                elif name in binds.get(root, {}):
+                    refuse(item, line, f"re-imports a child item: {shown}")
+            elif head == "crate" and path[:3] != ladybug:
+                target = path[:-1] if glob or path[-1] == "self" else path
+                if target in (ladybug[:1], ladybug[:2]):
+                    refuse(item, line, f"imports an ancestor of ladybug: {shown}")
+                elif path[:2] == ladybug[:2] and path[-1] in binds.get(root, {}):
+                    refuse(item, line, f"child item through store: {shown}")
+                elif "store" in path and "ladybug" in path:
+                    refuse(item, line, f"other route to ladybug: {shown}")
+            elif head in ("crate", "super"):
+                if head == "super" and module.count("::") - root.count("::") != 1:
+                    refuse(item, line, f"super below depth one: {shown}")
+                    continue
+                rest = path[1:] if head == "super" else path[3:]
+                if glob or renamed:
+                    refuse(item, line, f"glob or as: {shown}")
+                elif "pub" in words[: words.index("use")]:
+                    # A name passed on this way would be charged to this module.
+                    refuse(item, line, f"re-exports an import: {shown}")
+                elif (
+                    not rest
+                    or rest[0] == "super"
+                    or rest == ("self",)
+                    or f"{root}::{rest[0]}" in modules
+                ):
+                    refuse(item, line, f"imports a module or goes through one: {shown}")
+                else:
+                    imports.append((module, root, rest[0]))
+            elif head == "self":
+                refuse(item, line, f"self:: must name a child module item: {shown}")
+            elif "store" in path and "ladybug" in path:
+                refuse(item, line, f"other route to ladybug: {shown}")
+
+    from_children = set(binds.get(root, {}))
+    for item in live:
+        module = item["module"]
+        in_root = module == root
+        # Root code may name its children, except inside a macro: that expands
+        # wherever a child invokes it.
+        if item["kind"] == "use":
+            continue
+        pairs = _import_words(tokens_by_key[item["key"]])
+        words = [word for word, _ in pairs]
+        if in_root and item["kind"] != "macro_rules":
+            for i, (word, line) in enumerate(pairs):
+                if word in ("macro_use", "macro_export"):
+                    refuse(item, line, word)
+            continue
+        for i, (word, line) in enumerate(pairs):
+            ahead = words[i + 1 : i + 3]
+            qualified = ahead[:1] == ["::"]
+            starts_path = words[i - 1 : i] != ["::"]
+            if qualified and (
+                word in ("super", "self")
+                or (starts_path and word in children.get(module, ()))
+            ):
+                refuse(item, line, f"{word}:: outside a use")
+            elif word == "store" and ahead == ["::", "ladybug"]:
+                refuse(item, line, "ladybug path outside a use")
+            elif word == "store" and qualified and ahead[1:] and ahead[1] in from_children:
+                refuse(item, line, f"child item through store: {ahead[1]}")
+            elif word in ("macro_use", "macro_export"):
+                refuse(item, line, word)
+            elif word == "extern" and ahead[:1] == ["crate"]:
+                refuse(item, line, "extern crate")
+            elif word == "use":
+                # Only a module-level `use` may name another module, so a body's
+                # is read whole: braces can split any path.
+                for path, _ in _use_tree(words, i + 1, ())[0]:
+                    if path and _reaches_inside(path, from_children):
+                        shown = "::".join(path)
+                        refuse(item, line, f"import inside a body: {shown}")
+            elif in_root and word in from_children and words[i - 1] != "::":
+                refuse(item, line, f"root macro names a child item: {word}")
+
+    def owners(module: str, name: str) -> set[str]:
+        # A binding only points at a child module, so this ends.
+        sources = binds.get(module, {}).get(name)
+        if not sources:
+            return {module}
+        return set().union(*(owners(source, name) for source in sources))
+
+    edges: dict[str, set[str]] = {}
+    for module, start, name in imports:
+        for owner in owners(start, name):
+            if module != root and owner not in (root, module) and not is_test(owner):
+                edges.setdefault(module, set()).add(owner)
+    return list(refusals), edges
+
+
+def find_cycles(edges: dict[str, set[str]]) -> list[list[str]]:
+    """Groups of two or more modules that reach each other, as paths under ladybug."""
+
+    def reach(start: str) -> set[str]:
+        seen: set[str] = set()
+        stack = list(edges.get(start, ()))
+        while stack:
+            node = stack.pop()
+            if node not in seen:
+                seen.add(node)
+                stack.extend(edges.get(node, ()))
+        return seen
+
+    reached = {node: reach(node) for node in edges}
+    groups = {
+        frozenset([node] + [o for o in reached[node] if node in reached.get(o, set())])
+        for node in reached
+    }
+    skip = len("::".join(_CYCLE_ROOT)) + 2
+    return sorted(
+        sorted(member[skip:] for member in group) for group in groups if len(group) > 1
+    )
+
+
+def scan_layout(
+    root_arg: str, config: dict, enforce: bool, cycles_decide: bool = False
+) -> dict:
     root = Path(root_arg)
     if not root.exists():
         raise VerifierError(f"missing root directory: {root}")
@@ -4285,6 +4622,24 @@ def scan_layout(root_arg: str, config: dict, enforce: bool) -> dict:
                     f"#[path] attribute at line {line} is forbidden",
                 )
             )
+    if root_path is not None:
+        try:
+            refusals, edges = find_import_edges(root_arg)
+            messages = refusals + [
+                f"import cycle between child modules: {', '.join(members)}"
+                for members in find_cycles(edges)
+            ]
+        except VerifierError as exc:
+            # A tree the scanner cannot parse already has its own violations in
+            # report mode. An enforcing run must not read that as no cycle: when
+            # only cycles decide the exit status, the others do not fail it.
+            messages = []
+            if cycles_decide or (enforce and not violations):
+                messages = [f"the cycle check could not run: {exc}"]
+        for message in messages:
+            violations.append(
+                _layout_violation("module_cycle", LAYOUT_ROOT_REL, message)
+            )
     violations.sort(
         key=lambda item: (item["rule"], item["path"], item["message"])
     )
@@ -4345,9 +4700,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 def cmd_layout(args: argparse.Namespace) -> int:
     config = load_layout_config(args.config)
-    doc = scan_layout(args.root, config, args.enforce)
+    doc = scan_layout(
+        args.root,
+        config,
+        args.enforce or args.enforce_cycles,
+        cycles_decide=args.enforce_cycles,
+    )
     write_layout_report(doc, args.out)
     if args.enforce and doc["violations"]:
+        return 1
+    if args.enforce_cycles and doc["counts"]["by_rule"]["module_cycle"]:
         return 1
     return 0
 
@@ -4381,6 +4743,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--enforce",
         action="store_true",
         help="exit 1 when any layout violation is present",
+    )
+    lay.add_argument(
+        "--enforce-cycles",
+        action="store_true",
+        help="exit 1 only when child modules import each other in a cycle",
     )
     lay.set_defaults(func=cmd_layout)
     return parser

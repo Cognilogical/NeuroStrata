@@ -14864,6 +14864,9 @@ fn rebuild_memory_table_with_id_key(conn: &Connection) -> Result<()> {
         for rel in &relationships {
             renames.apply(conn, &rebuild_rel_table(&rel.table), &rel.table)?;
         }
+        if fault_injected!(RebuildAfterSwap) {
+            anyhow::bail!("injected fault: the rebuild swap fails after its renames");
+        }
         if migration_node_count(conn, "Memory")? != source_rows {
             anyhow::bail!("post-swap node count differs from the legacy source");
         }
@@ -29042,6 +29045,9 @@ fn conn_upsert_action_row(
 /// second open changes nothing.
 #[cfg(test)]
 mod store_migration;
+
+#[cfg(test)]
+mod identity_properties;
 
 #[cfg(test)]
 mod store_identity;

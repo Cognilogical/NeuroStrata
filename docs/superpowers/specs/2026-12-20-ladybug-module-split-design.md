@@ -32,7 +32,7 @@ Source-reading checks and behavior-sensitive attributes are coupled to this layo
 
 ## Target layout
 
-Keep the root file path `src/store/ladybug.rs` so existing module paths remain stable. Child modules are direct children resolved to `src/store/ladybug/<name>.rs`:
+Keep the root file path `src/store/ladybug.rs` so existing module paths remain stable. Child modules are direct children resolved to `src/store/ladybug/<name>.rs`, except `migration`, amended by D2 below (`migration.rs` plus `migration/*.rs`):
 
 | File                                                       | Responsibility                                                                                 |
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -75,6 +75,22 @@ Moving existing top-level `#[cfg(test)] mod name` items into direct child files 
 4. Re-baselined `scripts/remediation-eval.sh` receipts with zero ignored tests.
 
 Source-coupled checks migrate first, in #875, with mutation proofs. They must scan the approved module tree, fail on empty targets, and preserve the original assertion strength.
+
+## Amendments (M3)
+
+- **D2 — `migration.rs` plus `migration/*.rs`.** `migration` is the child module `src/store/ladybug/migration.rs`, and its submodules are `src/store/ladybug/migration/<file>.rs` (no `mod.rs`, matching the root). Inside `migration.rs` every child is declared with a plain `mod <file>;` (no visibility, attribute or doc comment) and re-exported with `use self::<file>::…`; a declaration's visibility or attribute is hashed into every item the child declares through the scanner's declared context, so any change there reads as changed moved items. Files that moved code import another moved item through the ladybug root (`use super::X` in `identity.rs`, `use crate::store::ladybug::X` in `migration/*.rs`), never through a sibling path. This amends the target layout's direct-children rule.
+- **D13 — `#[cfg(test)] pub use` for three existing `pub` items.** The root re-exports `STORE_IDENTITY_ID` and `STORE_IDENTITY_MARKER_VERSION` as `#[cfg(test)] pub use self::identity::…;` and `ColumnInfo` as `#[cfg(test)] pub use self::migration::…;` because only tests consume them and a binary crate warns on an unused production re-export. Those paths therefore resolve at `crate::store::ladybug::X` only in test builds. This is an accepted exception to C1, following the M2a precedent, and the test-build probe names them in the test configuration.
+
+### Source-guard list
+
+The guards recorded in the frozen baseline artifact keep their assertion strength across the module tree:
+
+- `tests/raw_distance_contract.rs`: `exact_identifier_source_paths_exist`, `ladybug_store_overrides_contract_methods`.
+- `tests/recall_exact_identifier.rs`: `raw_distance_lane_source_carries_the_semantic_contract`, `exact_match_predicates_match_exactly_and_nothing_else`.
+- `tests/vocabulary/v8_decision_test.rs`: `vocabulary_version_and_tool_summaries_are_consistent`.
+- Source anchors: `production_ladybug_source_from_tree` and `read_ladybug_module_tree` (which replaced `include_str!("ladybug.rs")`), `for_testing_uses_small_max_db_size`.
+- Capability anchor: `docs/capabilities.json` `ontology_catalog_project` (its anchor is the `src/store/ladybug` directory).
+- Source-guard walkers in `src/store/ladybug/tests.rs`, `tests/raw_distance_contract.rs` and `tests/recall_exact_identifier.rs` resolve `mod` declarations from the root into nested directories and reject orphans; `tests/vocabulary/v8_decision_test.rs` (with its deep-nesting fixture) reads every `.rs` file under `ladybug/` without resolving declarations. They already recurse into nested production directories; `migration/` is the first nested production directory and `migration.rs` holds no `#[cfg(test)] mod` because the spawn guard treats a test-gated child of a production module other than the root as production code.
 
 ## Baseline artifacts
 
