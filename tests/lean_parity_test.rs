@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 4,427-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 4,497-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -159,7 +159,7 @@ fn repo_root() -> PathBuf {
 /// executable's output, and its per-section asserts pin each section. So a
 /// drift shows up as a failed assertion, not as a silently wrong capacity;
 /// keep this number in sync when a section is added.
-const CANONICAL_TRUTH_TABLE_LINES: usize = 4474;
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4497;
 
 /// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
@@ -1507,6 +1507,29 @@ fn generate_rust_truth_table() -> Vec<String> {
         ("backtick", "ls `pwd`"),
         ("chain_find_delete", "ls && find . -delete"),
         ("chain_rg_pre", "cat a; rg --pre x y"),
+        ("find_exec_empty_quotes", r#"find . -ex''ec rm x"#),
+        ("find_exec_backslash", r#"find . -ex\ec rm x"#),
+        ("find_ok_backslash", r#"find . -o\k rm x"#),
+        ("find_exec_expansion", r#"find . ${PWD:0:0}-exec rm x"#),
+        ("find_exec_dollar", r#"find . $X-exec rm x"#),
+        ("find_exec_braces", r#"find . -{ex,}ec rm x"#),
+        ("rg_pre_empty_quotes", r#"rg --p''re=./x.sh y"#),
+        ("rg_pre_backslash", r#"rg --p\re ./x.sh y"#),
+        ("grep_dollar", r#"grep x$ f"#),
+        ("cat_inner_quote", r#"cat 'a'"b"'c'"#),
+        ("grep_quoted_token", r#"grep -rn "TODO" src"#),
+        ("cat_quoted_file", r#"cat 'README.md'"#),
+        ("find_quoted_name", r#"find . -name '*.rs'"#),
+        ("find_quoted_exec", r#"find . '-exec' rm x"#),
+        ("env_rg", r#"RIPGREP_CONFIG_PATH=./cfg rg x"#),
+        ("env_cat", r#"LD_PRELOAD=./x.so cat a"#),
+        ("env_ls", r#"LC_ALL=C ls"#),
+        ("rg_hostname_bin", r#"rg --hostname-bin=./evil x"#),
+        ("rg_hostname_bin_sp", r#"rg --hostname-bin ./evil x"#),
+        ("rg_pre_glob_eq", r#"rg --pre-glob=x y"#),
+        ("rg_search_zip", r#"rg --search-zip x"#),
+        ("rg_z", r#"rg -z x"#),
+        ("rg_nz", r#"rg -nz x"#),
     ] {
         lines.push(format!(
             "SHELL_READONLY|{}|{}",
@@ -1789,8 +1812,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     // below is the real check. Section-count assertions pin the breakdown.
     assert_eq!(
         rust_lines.len(),
-        4474,
-        "expected 4474 canonical lines; section asserts below are authoritative"
+        4497,
+        "expected 4497 canonical lines; section asserts below are authoritative"
     );
 
     // Section-count verification (authoritative breakdown; matches generation
@@ -1986,8 +2009,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("SHELL_READONLY").unwrap_or(&0),
-        47,
-        "expected 47 SHELL_READONLY rows"
+        70,
+        "expected 70 SHELL_READONLY rows"
     );
     assert_eq!(
         *section_counts
@@ -2208,6 +2231,12 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "SHELL_READONLY|find_delete|false",
         "SHELL_READONLY|rg_pre|false",
         "SHELL_READONLY|chain_find_delete|false",
+        "SHELL_READONLY|find_exec_empty_quotes|false",
+        "SHELL_READONLY|find_exec_backslash|false",
+        "SHELL_READONLY|env_cat|false",
+        "SHELL_READONLY|rg_hostname_bin|false",
+        "SHELL_READONLY|rg_nz|false",
+        "SHELL_READONLY|find_quoted_name|true",
     ] {
         assert!(
             rust_lines.iter().any(|l| l == expected),

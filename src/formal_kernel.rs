@@ -5388,14 +5388,53 @@ fn has_denied_shell_token(segment: &str) -> bool {
     DENIED_SHELL_TOKENS.iter().any(|t| segment.contains(t))
 }
 
+/// A whitespace token the shell could rewrite into another flag: a quote,
+/// `{` or `}` anywhere, unless the token is one matching pair of quotes
+/// around text with no further quote. Mirrors the Lean `tokenUnsafe` and
+/// `plugins/core/index.ts::isUnsafeShellToken`.
+fn is_unsafe_shell_token(tok: &str) -> bool {
+    let chars: Vec<char> = tok.chars().collect();
+    let is_quote = |c: &char| *c == '\'' || *c == '"';
+    if chars.len() >= 2 && is_quote(&chars[0]) && chars[chars.len() - 1] == chars[0] {
+        return chars[1..chars.len() - 1].iter().any(is_quote);
+    }
+    chars.iter().any(|c| is_quote(c) || *c == '{' || *c == '}')
+}
+
+/// Quoting, escapes and expansions can build a flag the read-only checks
+/// never see (`-ex''ec`, `-ex\ec`, `${X}-exec`, `-{ex,}ec`), so a read-only
+/// head fails closed on any `\` or `$`, and on any token
+/// `is_unsafe_shell_token` flags. Mirrors the Lean `unsafeShellQuoting` and
+/// `plugins/core/index.ts::hasUnsafeShellQuoting`.
+fn has_unsafe_shell_quoting(segment: &str) -> bool {
+    segment.contains('\\')
+        || segment.contains('$')
+        || segment.split_whitespace().any(is_unsafe_shell_token)
+}
+
+/// rg flags that run another program: `--pre`/`--pre-glob` (preprocessor),
+/// `--hostname-bin` (hyperlink host command) and `--search-zip` (runs
+/// decompressors). Matched as prefixes so `=` forms count. Mirrors the Lean
+/// `rgForbidden` and `plugins/core/index.ts::RG_DENIED_FLAGS`.
+const RG_DENIED_FLAGS: [&str; 3] = ["--pre", "--hostname-bin", "--search-zip"];
+
+/// `-z` (`--search-zip`) may sit in a short-flag bundle such as `-nz`, so any
+/// short-option token holding a `z` fails closed.
+fn is_rg_denied_arg(arg: &str) -> bool {
+    RG_DENIED_FLAGS.iter().any(|f| arg.starts_with(f))
+        || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('z'))
+}
+
 fn is_exempt_segment(segment: &str) -> bool {
     let mut tokens: Vec<String> = segment
         .split_whitespace()
         .map(strip_matching_quotes)
         .collect();
     // env assignment stripping
+    let mut env_prefixed = false;
     while !tokens.is_empty() && is_env_assignment(&tokens[0]) {
         tokens.remove(0);
+        env_prefixed = true;
     }
     if tokens.is_empty() {
         return false;
@@ -5615,20 +5654,25 @@ fn is_exempt_segment(segment: &str) -> bool {
         "rustc" => matches!(args.first().map(|s| s.as_str()), Some("--version" | "-V")),
         // Plainly read-only commands: they print and never write a file. They
         // still go through the guard when the segment holds a delete or force
-        // token, so a rewritten command cannot slip a flag past the check.
-        "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" => !has_denied_shell_token(segment),
-        // `--pre` runs a preprocessor command on every searched file.
-        "rg" => !has_denied_shell_token(segment) && !args.iter().any(|a| a.starts_with("--pre")),
-        // find's actions that run commands, delete, or write files.
-        "find" => {
-            !has_denied_shell_token(segment)
-                && !args.iter().any(|a| {
-                    matches!(
-                        a.as_str(),
-                        "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fls"
-                    ) || a.starts_with("-fprint")
-                })
+        // token, an env-assignment prefix (`LD_PRELOAD`, `RIPGREP_CONFIG_PATH`
+        // can make them run code) or quoting that could hide a flag, so a
+        // rewritten command cannot slip past the check.
+        "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "find"
+            if env_prefixed
+                || has_unsafe_shell_quoting(segment)
+                || has_denied_shell_token(segment) =>
+        {
+            false
         }
+        "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" => true,
+        "rg" => !args.iter().any(|a| is_rg_denied_arg(a)),
+        // find's actions that run commands, delete, or write files.
+        "find" => !args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fls"
+            ) || a.starts_with("-fprint")
+        }),
         _ => false,
     }
 }

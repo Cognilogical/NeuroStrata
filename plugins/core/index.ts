@@ -8328,12 +8328,55 @@ function hasDeniedShellToken(segment: string): boolean {
   return DENIED_SHELL_TOKENS.some((token) => segment.includes(token))
 }
 
+/** A whitespace token the shell could rewrite into another flag: a quote,
+ *  `{` or `}` anywhere, unless the token is one matching pair of quotes
+ *  around text with no further quote. Mirrors
+ *  `src/formal_kernel.rs::is_unsafe_shell_token`. */
+function isUnsafeShellToken(token: string): boolean {
+  const chars = Array.from(token)
+  const isQuote = (c: string): boolean => c === "'" || c === '"'
+  if (
+    chars.length >= 2 &&
+    isQuote(chars[0]) &&
+    chars[chars.length - 1] === chars[0]
+  )
+    return chars.slice(1, -1).some(isQuote)
+  return chars.some((c) => isQuote(c) || c === '{' || c === '}')
+}
+
+/** Quoting, escapes and expansions can build a flag the read-only checks
+ *  never see, so a read-only head fails closed on any `\` or `$`, and on any
+ *  token `isUnsafeShellToken` flags. Mirrors
+ *  `src/formal_kernel.rs::has_unsafe_shell_quoting`. */
+function hasUnsafeShellQuoting(segment: string): boolean {
+  return (
+    segment.includes('\\') ||
+    segment.includes('$') ||
+    segment.split(/\s+/).filter(Boolean).some(isUnsafeShellToken)
+  )
+}
+
+/** rg flags that run another program, matched as prefixes so `=` forms
+ *  count. Mirrors `src/formal_kernel.rs::RG_DENIED_FLAGS`. */
+const RG_DENIED_FLAGS = ['--pre', '--hostname-bin', '--search-zip']
+
+/** `-z` (`--search-zip`) may sit in a short-flag bundle such as `-nz`.
+ *  Mirrors `src/formal_kernel.rs::is_rg_denied_arg`. */
+function isRgDeniedArg(arg: string): boolean {
+  return (
+    RG_DENIED_FLAGS.some((flag) => arg.startsWith(flag)) ||
+    (arg.startsWith('-') && !arg.startsWith('--') && arg.includes('z'))
+  )
+}
+
 function isZeroActionExemptShellSegment(segment: string): boolean {
   const s = segment.trim()
   if (s.replace(/&&/g, '').includes('&')) return false
   let tokens = s.split(/\s+/).filter(Boolean).map(stripMatchingQuotes)
+  let envPrefixed = false
   while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
     tokens = tokens.slice(1)
+    envPrefixed = true
   }
   if (tokens.length === 0) return false
   const bin = tokens[0].replace(/\\/g, '/').split('/').pop() ?? ''
@@ -8501,7 +8544,8 @@ function isZeroActionExemptShellSegment(segment: string): boolean {
 
   // Plainly read-only commands: they print and never write a file. They
   // still go through the guard when the segment holds a delete or force
-  // token, so a rewritten command cannot slip a flag past the check.
+  // token, an env-assignment prefix or quoting that could hide a flag, so a
+  // rewritten command cannot slip past the check.
   const readOnly = [
     'cd',
     'ls',
@@ -8513,11 +8557,16 @@ function isZeroActionExemptShellSegment(segment: string): boolean {
     'rg',
     'find'
   ]
-  if (readOnly.includes(bin) && hasDeniedShellToken(segment)) return false
+  if (
+    readOnly.includes(bin) &&
+    (envPrefixed ||
+      hasUnsafeShellQuoting(segment) ||
+      hasDeniedShellToken(segment))
+  )
+    return false
   if (['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep'].includes(bin))
     return true
-  // `--pre` runs a preprocessor command on every searched file.
-  if (bin === 'rg') return !args.some((arg) => arg.startsWith('--pre'))
+  if (bin === 'rg') return !args.some(isRgDeniedArg)
   // find's actions that run commands, delete, or write files.
   if (bin === 'find')
     return !args.some(
@@ -8592,7 +8641,7 @@ export function isZeroActionExemptShellPayload(
   payloadOrCommand: string
 ): boolean {
   if (
-    !['bash', 'shell', 'command', 'exec'].includes(
+    !['bash', 'shell', 'command', 'exec', 'exec_command'].includes(
       String(actionType).toLowerCase()
     )
   )

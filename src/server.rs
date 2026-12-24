@@ -16097,7 +16097,7 @@ async fn build_guard_validator(
 pub(crate) fn is_zero_action_exempt_shell_payload(action_type: &str, payload: &str) -> bool {
     if !matches!(
         action_type.to_lowercase().as_str(),
-        "bash" | "shell" | "command" | "exec"
+        "bash" | "shell" | "command" | "exec" | "exec_command"
     ) {
         return false;
     }
@@ -17577,6 +17577,24 @@ mod tests {
         assert!(!is_zero_action_exempt_shell_payload(
             "bash",
             r#"{"cmd":42}"#
+        ));
+    }
+
+    /// Codex's shell tool is `exec_command` with a `cmd` field; it shares the
+    /// exemption with `bash`, and a mutating `cmd` still takes the guard.
+    #[test]
+    fn exec_command_shares_the_shell_exemption() {
+        assert!(is_zero_action_exempt_shell_payload(
+            "exec_command",
+            r#"{"cmd":"ls -la"}"#
+        ));
+        assert!(!is_zero_action_exempt_shell_payload(
+            "exec_command",
+            r#"{"cmd":"rm -rf x"}"#
+        ));
+        assert!(!is_zero_action_exempt_shell_payload(
+            "apply_patch",
+            r#"{"cmd":"ls -la"}"#
         ));
     }
 

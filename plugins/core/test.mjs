@@ -10336,9 +10336,12 @@ describe('isZeroActionExemptShellPayload (read-only / verification commands)', (
 
   it('accepts only shell action types and rejects non-shell tools', async () => {
     const f = await exempt()
-    for (const t of ['bash', 'Bash', 'shell', 'command', 'exec']) {
+    for (const t of ['bash', 'Bash', 'shell', 'command', 'exec', 'exec_command']) {
       assert.equal(f(t, 'git status'), true, `${t} allowed`)
     }
+    // Codex's shell tool sends its command under `cmd`.
+    assert.equal(f('exec_command', '{"cmd":"ls -la"}'), true)
+    assert.equal(f('exec_command', '{"cmd":"rm -rf x"}'), false)
     for (const t of ['write', 'read', 'execute', '']) {
       assert.equal(f(t, 'git status'), false, `${t} rejected`)
     }
