@@ -7389,6 +7389,42 @@ class ModuleCycleTests(unittest.TestCase):
         )
         self.assertEqual(self.cycles(0), [])
 
+    def test_cycle_through_glob_imported_module_names_fails(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="use super::*;\npub fn f() { b::g() }\n",
+            b="use super::*;\npub fn g() { a::f() }\n",
+        )
+        self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_local_named_like_a_sibling_is_not_a_reference(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="use super::*;\npub fn f() { let b = 1; drop(b) }\n",
+            b="use super::*;\npub fn g() { a::f() }\n",
+        )
+        self.assertEqual(self.cycles(0), [])
+
+    def test_cfg_that_also_compiles_production_code_is_not_test_only(self) -> None:
+        for predicate in ("any(test, unix)", "any(unix, all(test, windows))"):
+            with self.subTest(predicate=predicate):
+                self.tree(
+                    f"#[cfg({predicate})]\nmod a;\nmod b;\n",
+                    a="pub fn f() { super::b::g() }\n",
+                    b="pub fn g() { super::a::f() }\n",
+                )
+                self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_cfg_that_requires_test_is_ignored(self) -> None:
+        for predicate in ("all(test, unix)", "any(test)", "any(all(unix, test), test)"):
+            with self.subTest(predicate=predicate):
+                self.tree(
+                    f"#[cfg({predicate})]\nmod a;\nmod b;\n",
+                    a="pub fn f() { super::b::g() }\n",
+                    b="pub fn g() { super::a::f() }\n",
+                )
+                self.assertEqual(self.cycles(0), [])
+
 
 class LayoutGuardTests(unittest.TestCase):
     clustered_rules = (

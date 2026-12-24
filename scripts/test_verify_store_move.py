@@ -2120,6 +2120,11 @@ class CiModeTest(GateCase):
         )
         self.assertUnmarked(self.gate_ci(), "macro_call:store::ladybug::child::m!")
 
+    def test_unmarked_move_into_a_partly_test_gated_module_fails(self):
+        main = HEAD_MAIN.replace("mod child;", "#[cfg(any(test, unix))]\nmod child;")
+        self.commit_slice(main, {"child.rs": CHILD})
+        self.assertUnmarked(self.gate_ci(), MOVED, MOVED_TO)
+
     def test_test_file_split_without_a_marker_passes(self):
         main = BASE_MAIN + "\n#[cfg(test)]\nmod tests;\n"
         first = "#[test]\nfn first() {}\n"

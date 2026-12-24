@@ -4184,6 +4184,28 @@ _CYCLE_ROOT = ("store", "ladybug")
 _CYCLE_DEF_KINDS = ("fn", "struct", "enum", "const", "static", "trait", "type")
 
 
+def _cfg_predicate(words: list[str], i: int) -> tuple[bool, int]:
+    """Whether the predicate at *i* can only hold under `test`, and what follows it."""
+    name = words[i] if i < len(words) else ""
+    i += 1
+    if words[i : i + 1] != ["("]:
+        if words[i : i + 1] == ["="]:
+            i += 2
+        return name == "test", i
+    i += 1
+    children = []
+    while i < len(words) and words[i] != ")":
+        child, i = _cfg_predicate(words, i)
+        children.append(child)
+        if words[i : i + 1] == [","]:
+            i += 1
+    if name == "all":
+        return any(children), i + 1
+    if name == "any":
+        return bool(children) and all(children), i + 1
+    return False, i + 1
+
+
 def _is_test_only(tokens: list[Token]) -> bool:
     i = 0
     while i < len(tokens):
@@ -4207,7 +4229,7 @@ def _is_test_only(tokens: list[Token]) -> bool:
             else:
                 words.append(text)
             i += 1
-        if words[:1] == ["cfg"] and "test" in words and "not" not in words:
+        if words[:2] == ["cfg", "("] and _cfg_predicate(words, 2)[0]:
             return True
     return False
 
@@ -4285,6 +4307,8 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
     references: list[tuple[str, tuple]] = []
     globs: list[tuple[str, str]] = []
     bare: dict[str, set[str]] = {}
+    # Paths that start with a name the module does not declare: a glob may bring it.
+    unresolved: dict[str, set[tuple]] = {}
     for item in live:
         module = item["module"]
         texts = [
@@ -4299,6 +4323,7 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
             for path, name in leaves:
                 target = absolute(path, module)
                 if target is None:
+                    unresolved.setdefault(module, set()).add(path)
                     continue
                 if name == "*":
                     globs.append((module, "::".join(target)))
@@ -4328,6 +4353,8 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
             target = absolute(tuple(path), module)
             if target is not None:
                 references.append((module, target))
+            else:
+                unresolved.setdefault(module, set()).add(tuple(path))
 
     def owner(target: tuple, seen: frozenset = frozenset()) -> str | None:
         if target[: len(_CYCLE_ROOT)] != _CYCLE_ROOT or target in seen:
@@ -4349,6 +4376,9 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
         for name in bare.get(module, ()):
             if name in exports.get(source, {}) or name in defines.get(source, ()):
                 references.append((module, tuple(source.split("::")) + (name,)))
+        for path in unresolved.get(module, ()):
+            if path and f"{source}::{path[0]}" in modules:
+                references.append((module, tuple(source.split("::")) + path))
 
     root = "::".join(_CYCLE_ROOT)
     edges: dict[str, set[str]] = {}
