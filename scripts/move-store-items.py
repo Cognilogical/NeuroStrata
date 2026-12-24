@@ -47,7 +47,8 @@ module declaration, not beside a ``cfg(test)`` module; ``mod_anchor`` names an
 existing declaration to insert the new one after instead.
 
     move-store-items.py --base <root> --root <root> --config <json> \
-        --move-map <map.json> --delta <delta.json> --visibility <visibility.json>
+        --move-map <map.json> --delta <delta.json> --visibility <visibility.json> \
+        --rustfmt
 
 ``--base`` is read and ``--root`` is written. They are the same directory for an
 in-place move, and different for a rehearsal against a copy. Nothing outside the
@@ -77,6 +78,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -751,7 +753,36 @@ def _remove_intervals(state, intervals):
             state["keep"][line_index] = False
 
 
-def build(base_root, out_root, config):
+def _rustfmt_staged(stage, outputs):
+    """Format the staged outputs in place and return them as rustfmt left them.
+
+    rustfmt reorders `use` lines and adds trailing commas, both of which change
+    the hashes the artifacts record, so it must run before the stage is scanned.
+    It follows `mod` declarations, so a file outside *outputs* that changes
+    means the tree was not formatted to begin with: refused, not rewritten.
+    """
+    before = {
+        path: path.read_text(encoding="utf-8") for path in Path(stage).rglob("*.rs")
+    }
+    targets = [str(Path(stage) / rel) for rel in sorted(outputs)]
+    try:
+        run_ = subprocess.run(
+            ["rustfmt", "--edition", "2021", *targets], capture_output=True, text=True
+        )
+    except OSError as exc:
+        raise MoveError(f"rustfmt could not run: {exc}") from exc
+    if run_.returncode != 0:
+        raise MoveError(f"rustfmt failed: {run_.stderr.strip()}")
+    written = {Path(stage) / rel for rel in outputs}
+    for path, text in sorted(before.items()):
+        if path not in written and path.read_text(encoding="utf-8") != text:
+            raise MoveError(
+                f"not rustfmt-clean before the move: {path.relative_to(stage)}"
+            )
+    return {rel: (Path(stage) / rel).read_text(encoding="utf-8") for rel in outputs}
+
+
+def build(base_root, out_root, config, rustfmt=False):
     base_root, out_root = Path(base_root), Path(out_root)
     _preflight_root(base_root, "--base")
     if not (base_root / STORE_ROOT_REL).is_file():
@@ -953,6 +984,8 @@ def build(base_root, out_root, config):
             path = Path(stage) / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8", newline="\n")
+        if rustfmt:
+            outputs.update(_rustfmt_staged(stage, outputs))
         after_items, after_tokens = _scan(stage)
         try:
             refusals, edges = SPLIT.find_import_edges(stage)
@@ -1155,12 +1188,12 @@ def _write_json(path, doc):
     )
 
 
-def run(base, root, config, map_path, delta_path, visibility_path):
+def run(base, root, config, map_path, delta_path, visibility_path, rustfmt=False):
     base_root, out_root = Path(base), Path(root)
     document = load_config(config)
     for path in (map_path, delta_path, visibility_path):
         _preflight_artifact(path)
-    result = build(base_root, out_root, document)
+    result = build(base_root, out_root, document, rustfmt)
     derived = result["derived"]
     for rel, text in sorted(result["outputs"].items()):
         _write_tree_file(out_root, rel, text)
@@ -1181,6 +1214,11 @@ def main(argv=None):
     parser.add_argument("--move-map", required=True)
     parser.add_argument("--delta", required=True)
     parser.add_argument("--visibility", required=True)
+    parser.add_argument(
+        "--rustfmt",
+        action="store_true",
+        help="format the result before recording it, as CI requires",
+    )
     args = parser.parse_args(argv)
     try:
         result, derived = run(
@@ -1190,6 +1228,7 @@ def main(argv=None):
             args.move_map,
             args.delta,
             args.visibility,
+            args.rustfmt,
         )
     except MoveError as exc:
         print(f"move-store-items: {exc}", file=sys.stderr)

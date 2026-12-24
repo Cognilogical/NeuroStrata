@@ -189,7 +189,7 @@ class MoveCase(unittest.TestCase):
             base.with_name(f"{name}-artifacts-move-visibility.json"),
         )
 
-    def move(self, base, root, config):
+    def move(self, base, root, config, *extra):
         config_path = self.tmp / f"{root.name}-config.json"
         config_path.write_text(
             config if isinstance(config, str) else json.dumps(config),
@@ -213,6 +213,7 @@ class MoveCase(unittest.TestCase):
                 str(delta_path),
                 "--visibility",
                 str(visibility_path),
+                *extra,
             ],
             capture_output=True,
             text=True,
@@ -431,6 +432,38 @@ class MoveTest(MoveCase):
         root = self.text(head, ROOT_REL)
         self.assertIn("mod child;", root)
         self.assertIn("use self::child::Pair;", root)
+
+    def test_rustfmt_output_is_what_the_artifacts_record(self):
+        main = (
+            "pub struct Alpha;\n"
+            "pub struct Zulu;\n"
+            "\n"
+            "fn a_rather_long_function_name_for_wrapping(first: &Alpha, second: &Zulu) -> u32 {\n"
+            "    let _ = (first, second);\n"
+            "    7\n"
+            "}\n"
+            "\n"
+            "pub fn keep() -> u32 {\n"
+            "    a_rather_long_function_name_for_wrapping(&Alpha, &Zulu)\n"
+            "}\n"
+        )
+        base = self.make_root("fmt-base", main)
+        head = self.copy_root(base, "fmt-head")
+        key = "fn:store::ladybug::a_rather_long_function_name_for_wrapping"
+        config = {
+            "items": [
+                {"key": key, "file": CHILD, "visibility": "pub(super)", "import": "use"}
+            ],
+            "file_imports": {CHILD: ["use super::Zulu;", "use super::Alpha;"]},
+        }
+        self.assertMoved(base, head, config, self.move(base, head, config, "--rustfmt"))
+        for rel in (ROOT_REL, CHILD):
+            check = subprocess.run(
+                ["rustfmt", "--edition", "2021", "--check", str(head / rel)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
     def test_trailing_comment_stays_in_source(self):
         main = (
