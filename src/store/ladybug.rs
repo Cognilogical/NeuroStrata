@@ -14884,7 +14884,6 @@ fn rebuild_memory_table_with_id_key(conn: &Connection) -> Result<()> {
         Ok(())
     })();
     if let Err(error) = swap {
-        renames.rollback(conn);
         return Err(error);
     }
 
