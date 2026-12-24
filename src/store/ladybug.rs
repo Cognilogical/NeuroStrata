@@ -6070,8 +6070,14 @@ pub fn reserve_normative_and_expansion_slots(
     for (i, r) in deduped.iter_mut().enumerate() {
         set_meaning_top(r, keep.contains(&i));
     }
-    let (pinned, deduped): (Vec<SearchResult>, Vec<SearchResult>) =
+    let (mut pinned, deduped): (Vec<SearchResult>, Vec<SearchResult>) =
         deduped.into_iter().partition(is_meaning_top);
+    // Best rank first, so a page shorter than `MEANING_KEPT` keeps rank 1.
+    pinned.sort_by(|a, b| {
+        crate::traits::meaning_rank(&a.evidence)
+            .cmp(&crate::traits::meaning_rank(&b.evidence))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     let pinned: Vec<SearchResult> = pinned.into_iter().take(limit).collect();
     let cap = limit - pinned.len();
     // A kept rule or fact uses one of the normative places, so the page keeps

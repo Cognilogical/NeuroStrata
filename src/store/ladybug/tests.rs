@@ -37264,6 +37264,20 @@ fn put_meaning_kept_first_orders_the_eligible_rows() {
     assert_eq!(result_ids(&rows), ["d", "c", "a", "b", "code"]);
 }
 
+/// A one-row page keeps the row ranked 1st by meaning, even when the row
+/// ranked 2nd has the better blended score.
+#[test]
+fn reserve_with_limit_one_keeps_meaning_rank_one() {
+    use crate::traits::EvidenceKind::DirectMatch;
+    let mut rows = vec![
+        slot_row("second", "rule", 0.10, DirectMatch),
+        slot_row("first", "rule", 0.40, DirectMatch),
+    ];
+    ranked(&mut rows, &[("first", 1), ("second", 2)]);
+    let page = super::reserve_normative_and_expansion_slots(rows, 1);
+    assert_eq!(result_ids(&page), ["first"]);
+}
+
 /// End to end through the store's hybrid search: a rule closest by meaning
 /// with no keyword match keeps its place against rows found by both lists.
 #[tokio::test]

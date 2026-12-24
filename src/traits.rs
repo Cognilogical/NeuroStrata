@@ -254,6 +254,22 @@ pub fn is_ranking_derivation(d: &str) -> bool {
     d == MEANING_TOP_DERIVATION || d.starts_with(MEANING_RANK_PREFIX)
 }
 
+/// A copy of `evidence` without ranking derivations, for replies that
+/// serialize evidence whole.
+pub fn evidence_without_ranking(
+    evidence: &Option<Vec<SearchEvidence>>,
+) -> Option<Vec<SearchEvidence>> {
+    evidence.as_ref().map(|evs| {
+        evs.iter()
+            .map(|e| {
+                let mut e = e.clone();
+                e.derivation.retain(|d| !is_ranking_derivation(d));
+                e
+            })
+            .collect()
+    })
+}
+
 /// The vector rank recorded on a result's DirectMatch, if any.
 pub fn meaning_rank(evidence: &Option<Vec<SearchEvidence>>) -> Option<usize> {
     evidence.as_ref()?.iter().find_map(|e| {
@@ -274,11 +290,18 @@ pub fn put_meaning_kept_first(
     results: &mut Vec<SearchResult>,
     eligible: impl Fn(&SearchResult) -> bool,
 ) {
-    let mut ranked: Vec<(usize, usize)> = results
+    put_best_ranked_first(results, |r| {
+        eligible(r).then(|| meaning_rank(&r.evidence)).flatten()
+    });
+}
+
+/// Moves the `MEANING_KEPT` items with the best `rank` to the front, best
+/// first, keeping the order of the rest; items without a rank stay put.
+pub fn put_best_ranked_first<T>(items: &mut Vec<T>, rank: impl Fn(&T) -> Option<usize>) {
+    let mut ranked: Vec<(usize, usize)> = items
         .iter()
         .enumerate()
-        .filter(|(_, r)| eligible(r))
-        .filter_map(|(i, r)| meaning_rank(&r.evidence).map(|rank| (rank, i)))
+        .filter_map(|(i, r)| rank(r).map(|rank| (rank, i)))
         .collect();
     ranked.sort();
     let front: Vec<usize> = ranked
@@ -289,11 +312,10 @@ pub fn put_meaning_kept_first(
     if front.is_empty() {
         return;
     }
-    let mut slots: Vec<Option<SearchResult>> =
-        std::mem::take(results).into_iter().map(Some).collect();
-    let mut out: Vec<SearchResult> = front.iter().filter_map(|&i| slots[i].take()).collect();
+    let mut slots: Vec<Option<T>> = std::mem::take(items).into_iter().map(Some).collect();
+    let mut out: Vec<T> = front.iter().filter_map(|&i| slots[i].take()).collect();
     out.extend(slots.into_iter().flatten());
-    *results = out;
+    *items = out;
 }
 
 /// Whether slot reservation kept this result for its meaning rank.
