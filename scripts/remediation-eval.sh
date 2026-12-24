@@ -2,6 +2,11 @@
 # Run one registered remediation eval suite and emit JSON evidence.
 # Usage: scripts/remediation-eval.sh <suite> [--json <path>]
 #        scripts/remediation-eval.sh --suite <suite> [--receipt <path>]
+#        scripts/remediation-eval.sh --check-names
+#
+# `--check-names` runs no tests. For every suite it lists what each of the
+# suite's own commands would run, and fails when an expected name is absent or
+# ignored, when a command selects nothing runnable, or a suite expects nothing.
 #
 # `--suite` and `--receipt` are aliases for the positional suite and `--json`
 # output path; `--receipt` names the same JSON evidence file.
@@ -21,8 +26,13 @@ set -euo pipefail
 
 suite=""
 out=""
+check_names=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --check-names)
+      check_names=1
+      shift
+      ;;
     --suite)
       suite=${2:?--suite needs a suite name}
       shift 2
@@ -41,7 +51,7 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
-[ -n "$suite" ] || {
+[ "$check_names" = 1 ] || [ -n "$suite" ] || {
   echo "usage: remediation-eval.sh <suite> [--json <path>] | --suite <suite> [--receipt <path>]" >&2
   exit 2
 }
@@ -138,6 +148,55 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 2' TERM
+
+# Names one registry command would run (second argument empty) or has marked
+# ignored (`--ignored`), from libtest's own listing under the command's filters.
+listed_names() {
+  local cmd=$1 extra=$2 sep=" --" output
+  case " $cmd " in *" -- "*) sep="" ;; esac
+  if ! output=$(cd "$root" && bash -c "$cmd$sep --list $extra"); then
+    echo "listing failed for: $cmd" >&2
+    return 1
+  fi
+  sed -n 's/: test$//p' <<<"$output" | LC_ALL=C sort -u
+}
+
+check_all_names() {
+  local bad=0 name cmd all ignored runnable union
+  while IFS= read -r name; do
+    if [ "$(jq -r --arg s "$name" '.suites[$s].tests | length' "$reg_snapshot")" -eq 0 ]; then
+      echo "$name: suite has no expected tests" >&2
+      bad=1
+    fi
+    union=""
+    while IFS= read -r cmd; do
+      if ! all=$(listed_names "$cmd" "") || ! ignored=$(listed_names "$cmd" --ignored); then
+        bad=1
+        continue
+      fi
+      runnable=$(LC_ALL=C comm -23 <(printf '%s\n' "$all") <(printf '%s\n' "$ignored") | sed '/^$/d')
+      if [ -z "$runnable" ]; then
+        echo "$name: command selects no runnable test: $cmd" >&2
+        bad=1
+      fi
+      union+="$runnable"$'\n'
+    done < <(jq -r --arg s "$name" '.suites[$s].commands[]' "$reg_snapshot")
+    while IFS= read -r cmd; do
+      if ! grep -Fxq -- "$cmd" <<<"$union"; then
+        echo "$name: expected test is absent or ignored: $cmd" >&2
+        bad=1
+      fi
+    done < <(jq -r --arg s "$name" '.suites[$s].tests[]' "$reg_snapshot")
+  done < <(jq -r '.suites | keys[]' "$reg_snapshot")
+  [ "$bad" -eq 0 ] || return 1
+  echo "check-names: every expected test is listed and not ignored"
+}
+
+if [ "$check_names" = 1 ]; then
+  [ -z "$suite$out" ] || { echo "--check-names takes no suite or output path" >&2; exit 2; }
+  check_all_names || exit 1
+  exit 0
+fi
 
 secure_lock_root() {
   local dir=$1 uid owner mode

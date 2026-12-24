@@ -699,11 +699,21 @@ class GateTest(GateCase):
         main = "mod outer {\n    mod keep;\n}\n\npub fn stays() -> u32 {\n    1\n}\n"
         kept = "pub fn kept() -> u32 {\n    2\n}\n"
         base = self.make_root("base", main, {"outer/keep.rs": kept})
-        head = self.make_root("head", main, {"outer/keep.rs": "use super::*;\n\n" + kept})
+        head = self.make_root("head", main, {"outer/keep.rs": "use super::stays;\n\n" + kept})
         code, output = self.gate(
             base, head, {}, {"additions": self.additions(base, head), "changes": []}
         )
         self.assertEqual(code, 0, output)
+
+    def test_added_super_glob_in_a_populated_module_fails(self):
+        main = "mod keep;\n\npub fn stays() -> u32 {\n    1\n}\n"
+        kept = "pub fn kept() -> u32 {\n    2\n}\n"
+        base = self.make_root("base", main, {"keep.rs": kept})
+        head = self.make_root("head", main, {"keep.rs": "use super::*;\n\n" + kept})
+        code, output = self.gate(
+            base, head, {}, {"additions": self.additions(base, head), "changes": []}
+        )
+        self.assertFails((code, output), "added import", "use:store::ladybug::keep::")
 
     def test_declaration_left_outside_an_inline_ancestor_fails(self):
         main = "mod outer {\n    mod keep;\n}\n\npub fn stays() -> u32 {\n    1\n}\n"
@@ -1424,7 +1434,7 @@ class RealTreeTest(GateCase):
         cut = spans[0][0] - 1
         (head / "src" / "store" / "ladybug.rs").write_text(
             "".join(kept[:cut])
-            + "mod turn;\n\npub(crate) use turn::*;\n"
+            + "mod turn;\n\npub(crate) use turn::StoreBusy;\n"
             + "".join(kept[cut:]),
             encoding="utf-8",
         )
@@ -2046,6 +2056,108 @@ class CiModeTest(GateCase):
         self.assertEqual(code, 0, output)
         self.assertIn("conserved", output)
 
+
+    # -- R3: a move with no armed marker -----------------------------------
+    def commit_base(self, main, children, marker=False):
+        store = self.repo / "src" / "store"
+        (store / "ladybug.rs").write_text(main, encoding="utf-8")
+        for rel, text in children.items():
+            path = store / "ladybug" / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        if marker:
+            plans = self.repo / "docs" / "superpowers" / "plans"
+            for kind, doc in (
+                ("map", {"renames": {}}),
+                ("delta", {"additions": [], "changes": []}),
+                ("visibility", {}),
+            ):
+                (plans / f"2026-01-01-old-move-{kind}.json").write_text(
+                    json.dumps(doc), encoding="utf-8"
+                )
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "more base"], self.repo)
+
+    def assertUnmarked(self, result, *keys):
+        self.assertFails(result, "unmarked move", *keys)
+
+    def test_unmarked_move_to_a_new_file_fails(self):
+        self.commit_slice(HEAD_MAIN, {"child.rs": CHILD})
+        self.assertUnmarked(self.gate_ci(), MOVED, MOVED_TO)
+
+    def test_unmarked_move_with_an_edited_body_fails(self):
+        self.commit_slice(HEAD_MAIN, {"child.rs": CHILD.replace("    1", "    11")})
+        self.assertUnmarked(self.gate_ci(), MOVED, MOVED_TO)
+
+    def test_unmarked_move_to_an_existing_file_fails(self):
+        other = "use super::*;\n\npub fn other() -> u32 {\n    9\n}\n"
+        self.commit_base(BASE_MAIN + "\nmod child;\n", {"child.rs": other})
+        self.commit_slice(
+            HEAD_MAIN, {"child.rs": other + "\npub fn alpha_one() -> u32 {\n    1\n}\n"}
+        )
+        self.assertUnmarked(self.gate_ci(), MOVED, MOVED_TO)
+
+    def test_unmarked_move_with_a_cosmetic_marker_edit_fails(self):
+        self.commit_base(BASE_MAIN, {}, marker=True)
+        git(["checkout", "-b", "slice"], self.repo)
+        plans = self.repo / "docs" / "superpowers" / "plans"
+        with (plans / "2026-01-01-old-move-map.json").open("a", encoding="utf-8") as handle:
+            handle.write("\n")
+        (self.repo / "src" / "store" / "ladybug.rs").write_text(HEAD_MAIN, encoding="utf-8")
+        (self.repo / "src" / "store" / "ladybug").mkdir(exist_ok=True)
+        (self.repo / "src" / "store" / "ladybug" / "child.rs").write_text(
+            CHILD, encoding="utf-8"
+        )
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", "move"], self.repo)
+        self.assertUnmarked(self.gate_ci(), MOVED, MOVED_TO)
+
+    def test_unmarked_move_found_by_tokens_when_the_key_changes(self):
+        calls = "m!(A);\n\nm!(B);\n"
+        self.commit_base(BASE_MAIN + "\n" + calls, {})
+        self.commit_slice(
+            BASE_MAIN + "\nm!(A);\n\nmod child;\n", {"child.rs": "m!(B);\n"}
+        )
+        self.assertUnmarked(self.gate_ci(), "macro_call:store::ladybug::child::m!")
+
+    def test_test_file_split_without_a_marker_passes(self):
+        main = BASE_MAIN + "\n#[cfg(test)]\nmod tests;\n"
+        first = "#[test]\nfn first() {}\n"
+        second = "#[test]\nfn second() {}\n"
+        self.commit_base(main, {"tests.rs": first + "\n" + second})
+        self.commit_slice(
+            main, {"tests.rs": "mod more;\n\n" + first, "tests/more.rs": second}
+        )
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+
+    def test_deletion_beside_an_unrelated_new_file_passes(self):
+        self.commit_slice(
+            HEAD_MAIN.replace("pub(crate) use child::alpha_one;\n", ""),
+            {"child.rs": "pub fn unrelated() -> u32 {\n    5\n}\n"},
+        )
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("no store slice in this change", output)
+
+    # -- R4: added imports that can change name resolution -----------------
+    def assertImportRejected(self, main=HEAD_MAIN, child=CHILD):
+        self.move_slice(main, {"child.rs": child}, BASE_MAIN, {MOVED: MOVED_TO})
+        self.assertFails(self.gate_ci(), "added import", "use:store::ladybug::")
+
+    def test_added_glob_import_fails(self):
+        self.assertImportRejected(child="use std::collections::*;\n" + CHILD)
+
+    def test_added_glob_reexport_fails(self):
+        self.assertImportRejected(
+            main=HEAD_MAIN.replace("child::alpha_one", "child::*")
+        )
+
+    def test_added_public_super_glob_fails(self):
+        self.assertImportRejected(child=CHILD.replace("use super::*", "pub use super::*"))
+
+    def test_added_renaming_import_fails(self):
+        self.assertImportRejected(child="use std::fmt::Write as Sink;\n" + CHILD)
 
 def run(args, cwd=None):
     proc = subprocess.run(

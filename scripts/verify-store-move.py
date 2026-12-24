@@ -54,7 +54,15 @@ moved source while the merged marker stays unchanged, so ci fails when an item
 key is a rename target of a retained marker, present at HEAD and absent at the
 merge base while the merge base has its old key again, unless a marker of this
 change names it. A modified marker whose
-`renames` did not change arms nothing. Known limit: adding or removing a method
+`renames` did not change arms nothing.
+
+A change that arms no marker fails when a base item leaves its file and another
+file that is not `cfg(test)` gains it: the same kind with the same key apart from
+the module, or the same tokens apart from visibility. In a slice, an added `use`
+may not be a glob or an `as` rename, apart from a private `use super::*;` in a
+module the slice creates.
+
+Known limit: adding or removing a method
 in an already-moved `impl` changes that block's key, so the re-land rule cannot
 see the block come back. Any other change prints `no store slice in this change`
 and exits 0.
@@ -622,6 +630,94 @@ def _module_gate(module, items, tokens):
     return tuple(gate)
 
 
+def _test_only(item, items, tokens):
+    """Whether `cfg(test)` gates the item, itself or through any enclosing module."""
+    gated = [tokens[item["key"]]]
+    module = item["module"]
+    while module.startswith(STORE_MODULE):
+        gated.extend(
+            tokens[key]
+            for key, other in items.items()
+            if other["kind"] == "inner_attr" and other["module"] == module
+        )
+        parent, _, leaf = module.rpartition("::")
+        link = tokens.get(f"mod:{parent}::{leaf}")
+        if link is not None:
+            gated.append(link)
+        module = parent
+    # The `!` of an inner attribute is not part of its predicate.
+    return any(
+        SPLIT._is_test_only([token for token in part if token.text != "!"])
+        for part in gated
+    )
+
+
+def _key_tail(item):
+    """The item key without its kind and module."""
+    return item["key"][len(f"{item['kind']}:{item['module']}::") :]
+
+
+def _unmarked_moves(base_path, head_path):
+    """Base items that left their file and turned up in another production file.
+
+    For a change that arms no marker. An item key includes its module, so a moved
+    item always gets a new key: a match is the same kind with the same
+    module-stripped key, or the same visibility-stripped tokens. `mod` and `use`
+    items are left out, since a slice may add them anyway.
+    """
+    base_items, base_tokens = load_base(base_path)
+    head_items, head_tokens = _scan(head_path)
+    base = {item["key"]: item for item in base_items}
+    head = {item["key"]: item for item in head_items}
+    base_places = {(item["file"], item["key"]) for item in base_items}
+    head_places = {(item["file"], item["key"]) for item in head_items}
+    gained = [
+        item
+        for item in head_items
+        if item["kind"] not in ADDED_KINDS
+        and (item["file"], item["key"]) not in base_places
+        and not _test_only(item, head, head_tokens)
+    ]
+    by_key, by_tokens = {}, {}
+    for item in gained:
+        by_key.setdefault((item["kind"], _key_tail(item)), []).append(item)
+        stripped = tuple(strip_visibility(head_tokens[item["key"]]))
+        by_tokens.setdefault((item["kind"], stripped), []).append(item)
+    failures = []
+    for old_key, item in sorted(base.items()):
+        if item["kind"] in ADDED_KINDS or (item["file"], old_key) in head_places:
+            continue
+        stripped = tuple(strip_visibility(base_tokens[old_key]))
+        matches = by_key.get((item["kind"], _key_tail(item)), []) + by_tokens.get(
+            (item["kind"], stripped), []
+        )
+        for target in matches:
+            if target["file"] != item["file"]:
+                failures.append(
+                    f"unmarked move: {old_key} left {item['file']} and {target['key']} "
+                    f"appeared in {target['file']}; a move needs a move-map marker"
+                )
+                break
+    return failures
+
+
+def _import_failure(item, tokens, base_modules):
+    """Why an added `use` can change name resolution, or `None`.
+
+    The one glob a slice needs is a private `use super::*;` in a module it
+    creates, which gives the moved code the names it had.
+    """
+    texts = [token.text for token in tokens if token.kind != "doc"]
+    if "*" not in texts and "as" not in texts:
+        return None
+    if "".join(texts) == "usesuper::*;" and item["module"] not in base_modules:
+        return None
+    return (
+        f"added import: {item['key']} is a glob or a rename; only `use super::*;` "
+        "in a module this slice creates may be a glob"
+    )
+
+
 def _item_tokens_only(tokens):
     """*tokens* without attributes and macro bodies, which declare no module."""
     kept, index = [], 0
@@ -804,6 +900,10 @@ def verify(base_path, root, renames, additions, changes, visibility):
             failures.append(f"addition {key}: listed hash does not match the current tree (tree has {item['hash']})")
         elif item["kind"] not in ADDED_KINDS:
             failures.append(f"addition {key} has kind '{item['kind']}'; only 'mod' and 'use' items may be added")
+        elif item["kind"] == "use":
+            failure = _import_failure(item, current_tokens[key], base_modules)
+            if failure:
+                failures.append(failure)
 
     for old_key in sorted(renames):
         if ("renames", old_key) not in used:
@@ -1064,6 +1164,10 @@ def run_ci(base_ref, root):
             path for path in _retained_markers(listing) if path not in new_markers
         ]
         failures = _sibling_failures(siblings, retained)
+        if touched and not new_markers:
+            if base_dir is None:
+                base_dir = _archive(root, merge_base, Path(tmp) / "base")
+            failures.extend(_unmarked_moves(base_dir, head_dir))
         if touched and retained:
             if base_dir is None:
                 base_dir = _archive(root, merge_base, Path(tmp) / "base")

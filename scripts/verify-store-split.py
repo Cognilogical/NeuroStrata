@@ -3695,6 +3695,7 @@ LAYOUT_RULES = (
     "invalid_module_dir",
     "missing_root",
     "mod_rs",
+    "module_cycle",
     "orphan_file",
     "oversize_module",
     "oversize_root",
@@ -4175,6 +4176,210 @@ def _layout_ancestor_symlink(
     return False
 
 
+# Import cycles between the ladybug child modules. Paths are followed through
+# `use` re-exports to the module that defines the name, so a cycle routed
+# through the root is still a cycle. Test-only modules and items are ignored;
+# the root itself is not a node. Names are resolved lexically, not by rustc.
+_CYCLE_ROOT = ("store", "ladybug")
+_CYCLE_DEF_KINDS = ("fn", "struct", "enum", "const", "static", "trait", "type")
+
+
+def _is_test_only(tokens: list[Token]) -> bool:
+    i = 0
+    while i < len(tokens):
+        if tokens[i].kind in ("doc", "doc_inner"):
+            i += 1
+            continue
+        if tokens[i].text != "#":
+            return False
+        depth = 0
+        words: list[str] = []
+        i += 1
+        while i < len(tokens):
+            text = tokens[i].text
+            if text == "[":
+                depth += 1
+            elif text == "]":
+                depth -= 1
+                if depth == 0:
+                    i += 1
+                    break
+            else:
+                words.append(text)
+            i += 1
+        if words[:1] == ["cfg"] and "test" in words and "not" not in words:
+            return True
+    return False
+
+
+def _use_leaves(texts: list[str], i: int, prefix: tuple) -> tuple[list, int]:
+    """Leaves of one use tree as (path, bound name); a glob is bound to `*`."""
+    path = list(prefix)
+    while i < len(texts):
+        text = texts[i]
+        if text == "{":
+            leaves = []
+            i += 1
+            while i < len(texts) and texts[i] != "}":
+                sub, i = _use_leaves(texts, i, tuple(path))
+                leaves.extend(sub)
+                if i < len(texts) and texts[i] == ",":
+                    i += 1
+            return leaves, i + 1
+        if text == "*":
+            return [(tuple(path), "*")], i + 1
+        if text == "::":
+            i += 1
+            continue
+        if text == "self" and path:
+            i += 1
+        else:
+            path.append(text)
+            i += 1
+        if i < len(texts) and texts[i] == "::":
+            continue
+        name = path[-1]
+        if i + 1 < len(texts) and texts[i] == "as":
+            name = texts[i + 1]
+            i += 2
+        return [(tuple(path), name)], i
+    return [], i
+
+
+def find_module_cycles(root_arg: str) -> list[list[str]]:
+    items, tokens_by_key = _scan_root_with_tokens(root_arg)
+    test_modules = set()
+    modules = {"::".join(_CYCLE_ROOT)}
+    for item in items:
+        if item["kind"] == "mod":
+            full = f"{item['module']}::{item['key'].rsplit('::', 1)[-1]}"
+            modules.add(full)
+            if _is_test_only(tokens_by_key[item["key"]]):
+                test_modules.add(full)
+    modules.update(item["module"] for item in items)
+
+    def is_test(module: str) -> bool:
+        return any(module == t or module.startswith(t + "::") for t in test_modules)
+
+    def absolute(path: tuple, module: str) -> tuple | None:
+        parts = tuple(module.split("::"))
+        if path[:1] == ("crate",):
+            return path[1:]
+        if path[:1] == ("self",):
+            return parts + path[1:]
+        if path[:1] == ("super",):
+            while path[:1] == ("super",):
+                parts, path = parts[:-1], path[1:]
+            return parts + path
+        if path and f"{module}::{path[0]}" in modules:
+            return parts + path
+        return None
+
+    live = [
+        item
+        for item in items
+        if not is_test(item["module"]) and not _is_test_only(tokens_by_key[item["key"]])
+    ]
+    defines: dict[str, set[str]] = {}
+    exports: dict[str, dict[str, tuple]] = {}
+    references: list[tuple[str, tuple]] = []
+    globs: list[tuple[str, str]] = []
+    bare: dict[str, set[str]] = {}
+    for item in live:
+        module = item["module"]
+        texts = [
+            t.text
+            for t in tokens_by_key[item["key"]]
+            if t.kind not in ("doc", "doc_inner")
+        ]
+        if item["kind"] == "use":
+            if "use" not in texts:
+                continue
+            leaves, _ = _use_leaves(texts, texts.index("use") + 1, ())
+            for path, name in leaves:
+                target = absolute(path, module)
+                if target is None:
+                    continue
+                if name == "*":
+                    globs.append((module, "::".join(target)))
+                else:
+                    exports.setdefault(module, {})[name] = target
+                    references.append((module, target))
+            continue
+        if item["kind"] in _CYCLE_DEF_KINDS:
+            defines.setdefault(module, set()).add(item["key"].rsplit("::", 1)[-1])
+        for index, text in enumerate(texts):
+            if text[:1].isalpha() or text[:1] == "_":
+                previous = texts[index - 1] if index else ""
+                if previous not in (".", "::"):
+                    bare.setdefault(module, set()).add(text)
+            if text != "::" or index == 0:
+                continue
+            if index >= 2 and texts[index - 2] == "::":
+                continue
+            path = [texts[index - 1]]
+            cursor = index
+            while cursor + 1 < len(texts) and texts[cursor] == "::":
+                segment = texts[cursor + 1]
+                if not (segment[:1].isalpha() or segment[:1] == "_"):
+                    break
+                path.append(segment)
+                cursor += 2
+            target = absolute(tuple(path), module)
+            if target is not None:
+                references.append((module, target))
+
+    def owner(target: tuple, seen: frozenset = frozenset()) -> str | None:
+        if target[: len(_CYCLE_ROOT)] != _CYCLE_ROOT or target in seen:
+            return None
+        current = "::".join(_CYCLE_ROOT)
+        for segment in target[len(_CYCLE_ROOT) :]:
+            child = f"{current}::{segment}"
+            if child in modules:
+                current = child
+            elif segment in defines.get(current, ()):
+                return current
+            elif segment in exports.get(current, {}):
+                return owner(exports[current][segment], seen | {target})
+            else:
+                return current
+        return current
+
+    for module, source in globs:
+        for name in bare.get(module, ()):
+            if name in exports.get(source, {}) or name in defines.get(source, ()):
+                references.append((module, tuple(source.split("::")) + (name,)))
+
+    root = "::".join(_CYCLE_ROOT)
+    edges: dict[str, set[str]] = {}
+    for module, target in references:
+        found = owner(target)
+        if module != root and found not in (None, root, module):
+            if not is_test(found):
+                edges.setdefault(module, set()).add(found)
+
+    def reach(start: str) -> set[str]:
+        seen: set[str] = set()
+        stack = list(edges.get(start, ()))
+        while stack:
+            node = stack.pop()
+            if node not in seen:
+                seen.add(node)
+                stack.extend(edges.get(node, ()))
+        return seen
+
+    reached = {node: reach(node) for node in edges}
+    groups = {
+        frozenset(
+            [node] + [o for o in reached[node] if node in reached.get(o, set())]
+        )
+        for node in reached
+    }
+    return sorted(
+        sorted(m[len(root) + 2 :] for m in group) for group in groups if len(group) > 1
+    )
+
+
 def scan_layout(root_arg: str, config: dict, enforce: bool) -> dict:
     root = Path(root_arg)
     if not root.exists():
@@ -4285,6 +4490,23 @@ def scan_layout(root_arg: str, config: dict, enforce: bool) -> dict:
                     f"#[path] attribute at line {line} is forbidden",
                 )
             )
+    if root_path is not None:
+        try:
+            cycles = find_module_cycles(root_arg)
+        except VerifierError:
+            # A tree the scanner cannot parse already has its own violations in
+            # report mode; with none, an enforcing run must not pass silently.
+            if enforce and not violations:
+                raise
+            cycles = []
+        for members in cycles:
+            violations.append(
+                _layout_violation(
+                    "module_cycle",
+                    LAYOUT_ROOT_REL,
+                    f"import cycle between child modules: {', '.join(members)}",
+                )
+            )
     violations.sort(
         key=lambda item: (item["rule"], item["path"], item["message"])
     )
@@ -4345,9 +4567,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 def cmd_layout(args: argparse.Namespace) -> int:
     config = load_layout_config(args.config)
-    doc = scan_layout(args.root, config, args.enforce)
+    doc = scan_layout(args.root, config, args.enforce or args.enforce_cycles)
     write_layout_report(doc, args.out)
     if args.enforce and doc["violations"]:
+        return 1
+    if args.enforce_cycles and doc["counts"]["by_rule"]["module_cycle"]:
         return 1
     return 0
 
@@ -4381,6 +4605,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--enforce",
         action="store_true",
         help="exit 1 when any layout violation is present",
+    )
+    lay.add_argument(
+        "--enforce-cycles",
+        action="store_true",
+        help="exit 1 only when child modules import each other in a cycle",
     )
     lay.set_defaults(func=cmd_layout)
     return parser

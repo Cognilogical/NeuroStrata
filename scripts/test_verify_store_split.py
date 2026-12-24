@@ -7306,6 +7306,90 @@ fn b() {}
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class ModuleCycleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.config = write_layout_config(
+            self.root, {"root_max_lines": 500, "module_max_lines": 2000}
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def tree(self, root_text: str, **children: str) -> None:
+        write(self.root, "src/store/ladybug.rs", root_text)
+        for name, text in children.items():
+            rel = name.replace("__", "/")
+            write(self.root, f"src/store/ladybug/{rel}.rs", text)
+
+    def cycles(self, expected_rc: int) -> list[str]:
+        result = run_layout(
+            self.root, "--config", str(self.config), "--enforce-cycles"
+        )
+        self.assertEqual(result.returncode, expected_rc, result.stdout + result.stderr)
+        doc = json.loads(result.stdout)
+        return [
+            v["message"] for v in doc["violations"] if v["rule"] == "module_cycle"
+        ]
+
+    def test_direct_cycle_between_two_children_fails(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="use super::b::g;\npub fn f() { g() }\n",
+            b="use super::a::f;\npub fn g() { f() }\n",
+        )
+        messages = self.cycles(1)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("a, b", messages[0])
+
+    def test_cycle_through_root_reexports_fails(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::a::f;\nuse self::b::g;\n",
+            a="use super::{g};\npub(super) fn f() { g() }\n",
+            b="use crate::store::ladybug::f;\npub(super) fn g() { f() }\n",
+        )
+        self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_qualified_path_without_use_counts(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="pub fn f() { super::b::g() }\n",
+            b="pub fn g() { super::a::f() }\n",
+        )
+        self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_nested_children_and_parent_reexports_are_followed(self) -> None:
+        self.tree(
+            "mod identity;\nmod migration;\nuse self::migration::probe;\n"
+            "use self::identity::Marker;\n",
+            identity="use super::probe;\npub(super) struct Marker;\n"
+            "pub(super) fn f() { probe() }\n",
+            migration="mod catalog;\npub(super) use self::catalog::probe;\n",
+            migration__catalog="use crate::store::ladybug::Marker;\n"
+            "pub(super) fn probe() { let _ = Marker; }\n",
+        )
+        messages = self.cycles(1)
+        self.assertIn("identity, migration::catalog", messages[0])
+
+    def test_acyclic_tree_and_root_items_pass(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::b::g;\nfn helper() {}\n",
+            a="use super::{g, helper};\npub fn f() { g(); helper() }\n",
+            b="use super::helper;\npub(super) fn g() { helper() }\n",
+        )
+        self.assertEqual(self.cycles(0), [])
+
+    def test_cfg_test_modules_and_items_are_ignored(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n#[cfg(test)]\nmod t;\n",
+            a="pub fn f() {}\n#[cfg(test)]\nuse super::b::g;\n",
+            b="use super::a::f;\npub fn g() { f() }\n",
+            t="use super::a::f;\n",
+        )
+        self.assertEqual(self.cycles(0), [])
+
+
 class LayoutGuardTests(unittest.TestCase):
     clustered_rules = (
         "empty_root",
@@ -7313,6 +7397,7 @@ class LayoutGuardTests(unittest.TestCase):
         "invalid_module_dir",
         "missing_root",
         "mod_rs",
+        "module_cycle",
         "orphan_file",
         "oversize_module",
         "oversize_root",
