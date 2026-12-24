@@ -16683,7 +16683,7 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     const left = ids.slice(shown.length)
     assert.ok(
       tier0.text.includes(
-        `[NeuroStrata Golden Rules Not Shown] count=${left.length} | ids:${left.join(',')} | expand:neurostrata_get_memory (namespace global, else NeuroStrata)\n`
+        `[NeuroStrata Golden Rules Not Shown] count=${left.length} | ids:${left.join(',')} | expand:neurostrata_get_snapshot\n`
       ),
       tier0.text
     )
@@ -16851,12 +16851,8 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     assert.ok(Buffer.byteLength(ids) <= GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES)
     assert.ok(ids.endsWith('...'))
     assert.ok(!/%[0-9A-F]?$/u.test(ids.slice(0, -3)), 'no partial escape')
-    assert.ok(
-      line.includes(
-        `expand:neurostrata_get_memory (namespace global, else ${namespace})`
-      )
-    )
-    assert.ok(line.includes('neurostrata_get_snapshot for the rest'))
+    assert.ok(line.endsWith(' | expand:neurostrata_get_snapshot'), line)
+    assert.ok(!line.includes(namespace), line)
   })
 
   it('caps the manifest by UTF-8 bytes for non-ASCII rule ids', () => {
@@ -16920,7 +16916,7 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     assert.equal(ids.split('|').length, 1, 'a pipe in an id must be escaped')
   })
 
-  it('names both expand tools when left-out rules mix fetchable and opaque ids', () => {
+  it('points left-out rules with fetchable and opaque ids at neurostrata_get_snapshot', () => {
     const scope = wsScope(REPO_ROOT)
     const memoryId = randomUUID()
     const roots = [
@@ -16937,13 +16933,40 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
       .split('\n')
       .find((entry) => entry.includes('Not Shown'))
     assert.ok(line, tier0.text)
-    assert.ok(
-      line.includes(
-        `neurostrata_get_memory (namespace global, else ${scope.namespace}) for 1`
-      ),
-      line
-    )
-    assert.ok(line.includes('neurostrata_get_snapshot for the rest'), line)
+    assert.ok(line.includes(`ids:rule:opaque,${memoryId}`), line)
+    assert.ok(line.endsWith(' | expand:neurostrata_get_snapshot'), line)
+  })
+
+  // Codex P2 on #162: an id alone does not say which namespace holds the
+  // rule. A project's pinned rule can share its id with an ordinary global
+  // row, and a lookup that tries global first then reads the wrong row. The
+  // pointer names neurostrata_get_snapshot, as the daemon's notice does.
+  it('names no namespace-order lookup for a left-out Golden Rule', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(REPO_ROOT)
+    const shared = randomUUID()
+    const parent = {
+      namespace: 'NeuroStrata',
+      golden_rules: [
+        `[rule] ${randomUUID()}: ${'x'.repeat(5000)}`,
+        `[rule] ${shared}: ${'y'.repeat(5000)}`,
+        `(+1 more Golden Rules: ids ${randomUUID()}; call neurostrata_get_snapshot)`
+      ]
+    }
+    const texts = [
+      core.renderWorkingSetFrame(wsState(scope), parent).text,
+      tier0Window(wsState(scope), parent).text,
+      core.renderWorkingSetCompactionSummary(wsState(scope), parent)
+    ]
+    for (const text of texts) {
+      const line = text.split('\n').find((entry) => entry.includes('Not Shown'))
+      assert.ok(line, text)
+      assert.ok(line.endsWith(' | expand:neurostrata_get_snapshot'), line)
+      assert.ok(!line.includes('neurostrata_get_memory'), line)
+      assert.ok(!/namespace|global|else/u.test(line), line)
+    }
+    // The frame that leaves the shared-id rule out names it.
+    assert.ok(texts[1].includes(shared), texts[1])
   })
 
   it('keeps the handoff when a near-cap tier 0 forces the delta fallback', () => {

@@ -6469,8 +6469,7 @@ export function renderWorkingSetFrame(
   const window = wsDecideRuleWindow({
     ...wsRuleSet(state, activeSession),
     sent: options?.rulesSent ?? '',
-    room: WORKING_SET_MAX_FRAME_BYTES - baseBytes - taskHeaderBytes,
-    namespace: asString(activeSession.namespace) ?? state.namespace
+    room: WORKING_SET_MAX_FRAME_BYTES - baseBytes - taskHeaderBytes
   })
   const workingLines: string[] = [...taskHeaders]
   const candidates: Array<{
@@ -6688,34 +6687,25 @@ function wsEscapeManifestId(value: string): string {
 
 const WS_RULES_NOT_SHOWN_TAG = '[NeuroStrata Golden Rules Not Shown]'
 
-/** How to read a left-out Golden Rule by id, in the order the daemon's
- *  collector picks a rule (`golden_rules_among`: global rows first, then the
- *  project's), so an id both namespaces hold reads as the rule that was
- *  collected. */
-function wsRuleMemoryTool(namespace: string): string {
-  const ns = wsHeaderValue(namespace, 128)
-  return ns === 'global'
-    ? 'neurostrata_get_memory (namespace global)'
-    : `neurostrata_get_memory (namespace global, else ${ns})`
-}
+/** Where a left-out Golden Rule is read: `neurostrata_get_snapshot` sends
+ *  every rule whole, and it is the pointer the daemon's own notice gives. An
+ *  id alone does not say which namespace holds the rule (an id can name a
+ *  pinned project rule and an ordinary global row), so the pointer names no
+ *  by-id lookup. */
+const WS_RULES_EXPAND_TOOL = 'neurostrata_get_snapshot'
 
 /** Names the Golden Rules a frame does not show whole.
  *
  *  `count` may exceed the rules given (rules the session file left out
  *  without an id): the list then ends in `...`. The ids are bounded by
- *  GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES. Each id says whether
- *  `neurostrata_get_memory` can fetch it (a memory id) or only
- *  `neurostrata_get_snapshot` can (an opaque rule id, or an id the cap left
- *  out), and the expand field names every tool that the manifest needs.
+ *  GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES; the expand field names
+ *  `neurostrata_get_snapshot`, which sends them all whole.
  */
 function wsRulesNotShownLine(
   rules: Iterable<WsGoldenRuleRef>,
-  count: number,
-  namespace: string
+  count: number
 ): string {
   const ids: string[] = []
-  let memoryIds = 0
-  let opaqueIds = 0
   let capped = false
   let i = 0
   for (const rule of rules) {
@@ -6733,32 +6723,18 @@ function wsRulesNotShownLine(
       break
     }
     ids.push(token)
-    if (memoryId) memoryIds++
-    else opaqueIds++
     i++
   }
   if (i < count) capped = true
   if (capped) ids.push('...')
-  const memoryTool = wsRuleMemoryTool(namespace)
-  const snapshotNeeded = opaqueIds > 0 || capped
-  // A Golden Rule is in the project's namespace or in global. One rule without
-  // a memory id must not hide that the other ids are still fetchable, so a
-  // mixed manifest names both tools instead of falling back all at once.
-  const tool =
-    memoryIds > 0 && snapshotNeeded
-      ? `${memoryTool} for ${memoryIds}; neurostrata_get_snapshot for the rest`
-      : memoryIds > 0
-        ? memoryTool
-        : 'neurostrata_get_snapshot'
-  return `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${ids.join(',')} | expand:${tool}\n`
+  return `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${ids.join(',')} | expand:${WS_RULES_EXPAND_TOOL}\n`
 }
 
 /** The longest Not Shown line `count` rules can produce: the room a window
  *  keeps so the line naming its rest always fits beside its rules. */
-function wsRulesNotShownReserve(count: number, namespace: string): number {
-  const tool = `${wsRuleMemoryTool(namespace)} for ${count}; neurostrata_get_snapshot for the rest`
+function wsRulesNotShownReserve(count: number): number {
   return Buffer.byteLength(
-    `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${'x'.repeat(GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES)} | expand:${tool}\n`
+    `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${'x'.repeat(GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES)} | expand:${WS_RULES_EXPAND_TOOL}\n`
   )
 }
 
@@ -6802,9 +6778,8 @@ export function wsDecideRuleWindow(input: {
   unnamed: number
   sent: string
   room: number
-  namespace: string
 }): WsRuleWindow {
-  const { rules, unnamed, namespace } = input
+  const { rules, unnamed } = input
   const missing: WsGoldenRuleRef[] = input.unresolved.map((id) => ({
     id,
     summary: '',
@@ -6824,7 +6799,7 @@ export function wsDecideRuleWindow(input: {
   )
   const notice = (rest: WsGoldenRuleRef[]): string =>
     rest.length + unnamed > 0
-      ? wsRulesNotShownLine(rest, rest.length + unnamed, namespace)
+      ? wsRulesNotShownLine(rest, rest.length + unnamed)
       : ''
   // With every rule known whole this is the hash of the rule lines alone,
   // the same mark the OpenCode prefix records for the same rules.
@@ -6844,10 +6819,7 @@ export function wsDecideRuleWindow(input: {
       shown: n
     }
   const lineBytes = lines.map((line) => Buffer.byteLength(line))
-  const reserve = wsRulesNotShownReserve(
-    n + missing.length + unnamed,
-    namespace
-  )
+  const reserve = wsRulesNotShownReserve(n + missing.length + unnamed)
   // How many rules the window at `at` shows: its lead always, then each
   // next rule in list order while it fits beside the reserve. The walk stops
   // at the first rule that does not fit, so a later smaller rule never jumps
@@ -6911,8 +6883,7 @@ export function renderRuleWindowForTesting(
   return wsDecideRuleWindow({
     ...wsRuleSet(state, activeSession),
     sent,
-    room,
-    namespace: asString(activeSession.namespace) ?? state.namespace
+    room
   })
 }
 
@@ -6958,8 +6929,7 @@ export function renderWorkingSetTier0Prefix(
   const window = wsDecideRuleWindow({
     ...ruleSet,
     sent: '',
-    room: Number.POSITIVE_INFINITY,
-    namespace: asString(parent.namespace) ?? state.namespace
+    room: Number.POSITIVE_INFINITY
   })
   const text = open + window.body + close
   return {
@@ -7005,8 +6975,7 @@ export function renderWorkingSetDeltaFrame(
     : wsDecideRuleWindow({
         ...wsRuleSet(state, parent),
         sent: '',
-        room: Number.POSITIVE_INFINITY,
-        namespace: asString(parent.namespace) ?? state.namespace
+        room: Number.POSITIVE_INFINITY
       }).body
   const goldenText = goldenBody === '' ? '' : goldenHeading + goldenBody
   const goldenBytes = Buffer.byteLength(goldenText)
@@ -7086,8 +7055,7 @@ export function renderWorkingSetCompactionSummary(
     ruleLines.push(
       `[Rules] ${wsRulesNotShownLine(
         unresolved.map((id) => ({ id, summary: '', key: id })),
-        unresolved.length + unnamed,
-        asString(parent.namespace) ?? state.namespace
+        unresolved.length + unnamed
       ).trimEnd()}`
     )
   const lines = [

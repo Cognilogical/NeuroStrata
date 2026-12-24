@@ -858,7 +858,6 @@ export declare function wsDecideRuleWindow(input: {
     unnamed: number;
     sent: string;
     room: number;
-    namespace: string;
 }): WsRuleWindow;
 /** Test seam: the window of rules a frame with `room` bytes for them gets. */
 export declare function renderRuleWindowForTesting(state: WorkingSetState, activeSession: Record<string, unknown>, room: number, sent?: string): WsRuleWindow;
