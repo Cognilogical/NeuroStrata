@@ -13063,11 +13063,15 @@ export function openCodeSessionReport(
       const report: SessionEventBody = reason
         ? { ...base, kind: 'compact', reason }
         : { ...base, kind: 'compact' }
+      // An event that names this folder settles an earlier one that named
+      // another, or none.
+      if (where && !elsewhere) notOurs.delete(session)
       // Not ours (a child, another folder, or a location-less event for a
       // session never seen here): only its recall epoch starts over, since
       // its file touches were recorded under its own id.
       if (
         elsewhere ||
+        sessionParents.has(session) ||
         notOurs.has(session) ||
         (!where && !openCodeSessionsHere.has(session))
       ) {
@@ -13077,14 +13081,15 @@ export function openCodeSessionReport(
       openCodeSessionsHere.add(session)
       return report
     }
-    case 'session.deleted':
+    case 'session.deleted': {
+      const notReported = notOurs.delete(session) || sessionParents.has(session)
       endedSessions.add(session)
       boundSessionParentCache(endedSessions)
       resolvedSessionRoots.delete(session)
       unresolvedSessionLookups.delete(session)
       if (!elsewhere && sessionParents.delete(session))
         keepSessionParent(folder, session, null)
-      if (elsewhere || notOurs.delete(session)) {
+      if (elsewhere || notReported) {
         openCodeSessionsHere.delete(session)
         return undefined
       }
@@ -13097,6 +13102,7 @@ export function openCodeSessionReport(
       }
       openCodeSessionsHere.delete(session)
       return { ...base, kind: 'end', reason: 'deleted' }
+    }
     default:
       return undefined
   }

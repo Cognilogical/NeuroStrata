@@ -1600,6 +1600,11 @@ for (const [where, sub] of [
         location: { directory: dir },
         data: { sessionID, reason: 'manual' }
       })
+      const created = (sessionID, dir, parentID) => ({
+        type: 'session.created',
+        location: { directory: dir },
+        data: { sessionID, parentID, location: { directory: dir } }
+      })
       await plugin.setup({
         location: { directory, project: { canonical: root } },
         config: {
@@ -1616,20 +1621,28 @@ for (const [where, sub] of [
               compacted('ses_main', root),
               compacted('ses_x', tmpdir()),
               { type: 'session.deleted', data: { sessionID: 'ses_main' } },
-              { type: 'session.deleted', data: { sessionID: 'ses_w' } }
+              { type: 'session.deleted', data: { sessionID: 'ses_w' } },
+              created('ses_new', directory),
+              created('ses_sub', directory, 'ses_new'),
+              created('ses_main2', root)
             ])
         }
       })
-      await settle(daemon.reports, 4)
+      await settle(daemon.reports, 5)
       assert.deepEqual(
         daemon.reports.map((r) => [r.kind, r.session_id, r.recall_only]),
         [
           ['compact', 'ses_w', undefined],
           ['compact', 'ses_main', true],
           ['compact', 'ses_x', true],
-          ['end', 'ses_w', undefined]
+          ['end', 'ses_w', undefined],
+          ['start', 'ses_new', undefined]
         ]
       )
+      const file = join(root, '.NeuroStrata', 'active_session.json')
+      assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).session_parents, {
+        ses_sub: 'ses_new'
+      })
       // The session file with the claim's proof is in the main checkout.
       assert.ok(daemon.reports.every((r) => r.folder === root))
     } finally {
@@ -1639,6 +1652,70 @@ for (const [where, sub] of [
       if (!sub) rmSync(directory, { recursive: true, force: true })
     }
   })
+
+test('opencode reports a session as ours once an event places it here, and never a known subagent', async () => {
+  const daemon = await lifecycleDaemon()
+  const root = canonicalTempDir('ns-opencode-placed-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  // The parent map an earlier load of the plugin kept: the resumed subagent
+  // sends no session.created.
+  writeFileSync(
+    join(root, '.NeuroStrata', 'active_session.json'),
+    JSON.stringify({ session_parents: { ses_sub: 'ses_top' } })
+  )
+  try {
+    const compacted = (sessionID, directory) => ({
+      type: 'session.compaction.ended',
+      ...(directory ? { location: { directory } } : {}),
+      data: { sessionID, reason: 'auto' }
+    })
+    const deleted = (sessionID) => ({
+      type: 'session.deleted',
+      data: { sessionID }
+    })
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        subscribe: () =>
+          stream([
+            compacted('ses_late'),
+            compacted('ses_late', root),
+            deleted('ses_late'),
+            compacted('ses_moved', tmpdir()),
+            compacted('ses_moved', root),
+            deleted('ses_moved'),
+            compacted('ses_sub', root),
+            deleted('ses_sub'),
+            compacted('ses_last', root)
+          ])
+      }
+    })
+    await settle(daemon.reports, 8)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id, r.recall_only]),
+      [
+        ['compact', 'ses_late', true],
+        ['compact', 'ses_late', undefined],
+        ['end', 'ses_late', undefined],
+        ['compact', 'ses_moved', true],
+        ['compact', 'ses_moved', undefined],
+        ['end', 'ses_moved', undefined],
+        ['compact', 'ses_sub', true],
+        ['compact', 'ses_last', undefined]
+      ]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 // P2-15: a location-less compaction/deletion for a session never seen in
 // this folder is not reported under it (compaction still resets its
