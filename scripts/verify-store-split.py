@@ -4288,7 +4288,8 @@ def _use_tree(
 def _reaches_inside(path: tuple, child_bound: set[str]) -> bool:
     """Whether a `use` leaf could name anything under ladybug."""
     ladybug = ("crate",) + _CYCLE_ROOT
-    if path[:1] in (("super",), ("self",)):
+    # `$crate`, or a fragment the macro's caller fills in.
+    if "$" in path or path[:1] in (("super",), ("self",)):
         return True
     if "store" in path and "ladybug" in path:
         return True

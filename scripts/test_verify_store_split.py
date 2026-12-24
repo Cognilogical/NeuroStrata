@@ -8984,6 +8984,22 @@ class ImportRuleTests(unittest.TestCase):
                     messages,
                 )
 
+    def test_a_body_use_built_by_a_macro_is_refused(self) -> None:
+        for statement in (
+            "use $crate::store as s;",
+            "use $crate::{store as s};",
+            "use $crate as root;",
+            "use crate::$name as s;",
+            "use $path;",
+            "use $($part)*;",
+        ):
+            with self.subTest(statement=statement):
+                self.tree(
+                    "mod a;\n",
+                    a=f"macro_rules! m {{ () => {{ {statement} }}; }}\n",
+                )
+                self.refused("ladybug/a.rs:1", "import inside a body: ")
+
     def test_a_body_use_outside_ladybug_is_left_alone(self) -> None:
         self.tree(
             "mod a;\n",

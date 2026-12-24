@@ -59,7 +59,7 @@ Root file:
 - A `macro_rules!` body may not contain `super::`, `self::`, `store::ladybug`, `<production child>::`, or a name the root binds from a production child.
 - `macro_use` and `macro_export` attributes on any item are refused.
 
-A `use` inside a body may name nothing under `ladybug`, however its braces are written.
+A `use` inside a body may name nothing under `ladybug`, however its braces are written. One built from `$crate` or a macro variable is refused, since its path is not known here.
 
 A `use self::child::` re-export, in any module, names exactly one item (no `Kind::Variant`). A child may not re-export a name it imported through the root (no `pub` on such a `use`).
 
