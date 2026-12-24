@@ -2583,6 +2583,7 @@ async fn task_decisions(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
+    principal: Option<&str>,
 ) -> Result<Vec<Value>, String> {
     // The id as it appears inside the stored metadata JSON text.
     let encoded = serde_json::to_string(task_id).map_err(|e| e.to_string())?;
@@ -2609,10 +2610,11 @@ async fn task_decisions(
         .filter(|r| !crate::synaptic_mesh::conflict::is_conflicting(&r.payload))
         .collect();
     tied.sort_by(|a, b| a.id.cmp(&b.id));
-    // Filter tied rows by the caller's read access, mirroring related_rulings.
-    if let Some(principal) = crate::server::request_principal() {
+    // Filter tied rows by the effective caller principal, mirroring
+    // related_rulings; unscoped callers keep their documented no-filter behavior.
+    if let Some(principal) = principal {
         tied.retain(|r| {
-            crate::rebac::can_read_memory(&principal, &r.payload.user_id, &r.payload.metadata)
+            crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
         });
     }
     Ok(tied
@@ -2628,8 +2630,9 @@ async fn add_task_decisions(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
+    principal: Option<&str>,
 ) {
-    let decisions = task_decisions(store, namespace, task_id).await;
+    let decisions = task_decisions(store, namespace, task_id, principal).await;
     if let Some(obj) = reply.as_object_mut() {
         match decisions {
             Ok(list) => {
@@ -3120,6 +3123,7 @@ async fn related_rulings(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
+    principal: Option<&str>,
 ) -> Result<Vec<Value>, String> {
     let budget = std::time::Duration::from_secs(RELATED_RULINGS_TIMEOUT_SECS);
     // P2-8: bounded await so a stuck store read cannot stall get/claim replies.
@@ -3135,13 +3139,13 @@ async fn related_rulings(
     .map_err(|_| format!("timed out after {budget:?} listing tasks for related_rulings"))?
     .map_err(|e| format!("could not list tasks for related_rulings: {e}"))?;
     // F0294 (#746): do not disclose another task's notes to a caller that
-    // cannot read that task. Same ReBAC read check as direct task access.
-    // Only enforce when a request scope is present; unscoped internal callers
-    // keep existing behavior.
-    let rows: Vec<_> = if let Some(principal) = crate::server::request_principal() {
+    // cannot read that task. Same ReBAC read check as direct task access,
+    // evaluated for the effective caller principal; unscoped internal callers
+    // keep their documented no-filter behavior.
+    let rows: Vec<_> = if let Some(principal) = principal {
         rows.into_iter()
             .filter(|r| {
-                crate::rebac::can_read_memory(&principal, &r.payload.user_id, &r.payload.metadata)
+                crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
             })
             .collect()
     } else {
@@ -3163,8 +3167,9 @@ async fn add_related_rulings(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
+    principal: Option<&str>,
 ) {
-    match related_rulings(store, namespace, task_id).await {
+    match related_rulings(store, namespace, task_id, principal).await {
         Ok(list) => {
             if let Some(obj) = reply.as_object_mut() {
                 obj.insert("related_rulings".to_string(), json!(list));
@@ -9976,6 +9981,11 @@ pub async fn task_claim_with_delivery(
     };
     let principal =
         crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
+    // Decisions and rulings follow the same effective principal; unscoped
+    // internal callers keep their documented no-filter behavior.
+    let reply_principal = crate::server::request_principal()
+        .is_some()
+        .then_some(principal.as_str());
     // A qualified task id names its owner; a foreign prefix must not load or
     // claim a row through this namespace.
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
@@ -10176,8 +10186,8 @@ pub async fn task_claim_with_delivery(
             // newly tied ruling is not in the context ledger, so it is
             // still sent. A read: other claims need not wait for it.
             drop(_claim_guard);
-            add_task_decisions(&mut body, &store, &namespace, &id).await;
-            add_related_rulings(&mut body, &store, &namespace, &id).await;
+            add_task_decisions(&mut body, &store, &namespace, &id, reply_principal).await;
+            add_related_rulings(&mut body, &store, &namespace, &id, reply_principal).await;
             // The same once-per-context rule as task_get: a ruling already
             // sent in this context is omitted and named, not resent, and the
             // repeat claim records what it sent so later replies know. A
@@ -10340,8 +10350,8 @@ pub async fn task_claim_with_delivery(
         "subagent_prompt_injection": subagent_prompt,
     });
     drop(_claim_guard);
-    add_task_decisions(&mut reply, &store, &namespace, &id).await;
-    add_related_rulings(&mut reply, &store, &namespace, &id).await;
+    add_task_decisions(&mut reply, &store, &namespace, &id, reply_principal).await;
+    add_related_rulings(&mut reply, &store, &namespace, &id, reply_principal).await;
     if let Some(hint) = hint_root
         .as_deref()
         .and_then(|root| crate::root_marker::root_hint(&namespace, root))
@@ -11376,6 +11386,13 @@ pub async fn task_get_with_delivery(
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
         return e.to_string();
     }
+    let principal =
+        crate::server::resolve_request_principal(args.get("principal").and_then(Value::as_str));
+    // Decisions and rulings follow the same effective principal; unscoped
+    // internal callers keep their documented no-filter behavior.
+    let reply_principal = crate::server::request_principal()
+        .is_some()
+        .then_some(principal.as_str());
     let include_history = args
         .get("include_history")
         .and_then(|v| v.as_bool())
@@ -11410,8 +11427,8 @@ pub async fn task_get_with_delivery(
     label_history_row(&mut summary, &payload, retired);
     let lease = claim::view_of(payload.metadata.get("task"), chrono::Utc::now().timestamp());
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
-    add_task_decisions(&mut reply, &store, &namespace, &id).await;
-    add_related_rulings(&mut reply, &store, &namespace, &id).await;
+    add_task_decisions(&mut reply, &store, &namespace, &id, reply_principal).await;
+    add_related_rulings(&mut reply, &store, &namespace, &id, reply_principal).await;
     // Recheck after awaits: a clear/compact during them must not record into a stale epoch.
     let stale_epoch = reply_scope
         .as_ref()
@@ -27761,7 +27778,7 @@ exit 0
     #[tokio::test]
     async fn related_rulings_missing_task_is_error() {
         let store = store_with_namespace("MyProj").await;
-        let err = related_rulings(&store, "MyProj", "no-such-task")
+        let err = related_rulings(&store, "MyProj", "no-such-task", None)
             .await
             .expect_err("missing task must error");
         assert!(err.contains("task not found"), "{err}");
@@ -28581,6 +28598,142 @@ exit 0
                 "readable caller {principal} lost the tied rule: {reply}"
             );
         }
+    }
+
+    /// Under authenticated admin delegating to `principal: "bob"`, task
+    /// decisions must follow bob's read access on claim, repeat claim and get.
+    #[tokio::test]
+    async fn task_decisions_follow_delegated_principal_for_claim_repeat_and_get() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        put_tied_memory(
+            &store,
+            "secret-tied",
+            "rule",
+            "SECRET_TIED_CONTENT visible to alice",
+            json!({ "waits_on": [id], "visible_to": ["alice"] }),
+        )
+        .await;
+        put_tied_memory(
+            &store,
+            "public-tied",
+            "fact",
+            "public ruling",
+            json!({ "waits_on": [id] }),
+        )
+        .await;
+        let args = json!({
+            "namespace": "MyProj", "id": id, "assignee": "bob",
+            "session_id": "ses-bob", "principal": "bob"
+        });
+        let (claim, repeat, get) = with_authenticated_principal_for_test("admin", async {
+            let claim: Value =
+                serde_json::from_str(&handle_task_claim(args.clone(), store.clone()).await)
+                    .unwrap();
+            let repeat: Value =
+                serde_json::from_str(&handle_task_claim(args.clone(), store.clone()).await)
+                    .unwrap();
+            let get: Value = serde_json::from_str(
+                &handle_task_get(
+                    json!({ "id": id, "namespace": "MyProj", "principal": "bob" }),
+                    store.clone(),
+                )
+                .await,
+            )
+            .unwrap();
+            (claim, repeat, get)
+        })
+        .await;
+        for (label, reply) in [("claim", &claim), ("repeat", &repeat), ("get", &get)] {
+            assert_eq!(decision_ids(reply), ["public-tied"], "{label}: {reply}");
+            let text = reply.to_string();
+            assert!(
+                !text.contains("SECRET_TIED_CONTENT") && !text.contains("secret-tied"),
+                "{label}: delegated admin->bob received restricted tied decision: {reply}"
+            );
+        }
+    }
+
+    /// Under authenticated admin delegating to `principal: "bob"`, related
+    /// rulings must follow bob's read access on claim, repeat claim and get,
+    /// while a listed reader still receives them.
+    #[tokio::test]
+    async fn related_rulings_follow_delegated_principal_for_claim_repeat_and_get() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let public_source =
+            create_related_task(&store, "public source", json!({ "labels": ["y"] })).await;
+        let secret_source =
+            create_related_task(&store, "secret source", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &public_source, "Owner: decided public ruling", 1).await;
+        add_dated_note(
+            &store,
+            &secret_source,
+            "Owner: decided SECRET_RULING_CONTENT",
+            1,
+        )
+        .await;
+        let (vector, mut payload) = store.get("MyProj", &secret_source).await.unwrap().unwrap();
+        payload.metadata["visible_to"] = json!(["alice"]);
+        store
+            .upsert("MyProj", &secret_source, vector, payload)
+            .await
+            .unwrap();
+        let args = json!({
+            "namespace": "MyProj", "id": reader, "assignee": "bob",
+            "session_id": "ses-bob", "principal": "bob"
+        });
+        let (claim, repeat, get) = with_authenticated_principal_for_test("admin", async {
+            let claim: Value =
+                serde_json::from_str(&handle_task_claim(args.clone(), store.clone()).await)
+                    .unwrap();
+            let repeat: Value =
+                serde_json::from_str(&handle_task_claim(args.clone(), store.clone()).await)
+                    .unwrap();
+            let get: Value = serde_json::from_str(
+                &handle_task_get(
+                    json!({ "id": reader, "namespace": "MyProj", "principal": "bob" }),
+                    store.clone(),
+                )
+                .await,
+            )
+            .unwrap();
+            (claim, repeat, get)
+        })
+        .await;
+        for (label, reply) in [("claim", &claim), ("repeat", &repeat), ("get", &get)] {
+            assert_eq!(
+                ruling_notes(reply),
+                ["Owner: decided public ruling"],
+                "{label}: {reply}"
+            );
+            let text = reply.to_string();
+            assert!(
+                !text.contains("SECRET_RULING_CONTENT") && !text.contains("secret source"),
+                "{label}: delegated admin->bob received a restricted related ruling: {reply}"
+            );
+        }
+        let read: Value = with_authenticated_principal_for_test("alice", async {
+            serde_json::from_str(
+                &handle_task_get(
+                    json!({ "id": reader, "namespace": "MyProj", "principal": "alice" }),
+                    store.clone(),
+                )
+                .await,
+            )
+            .unwrap()
+        })
+        .await;
+        let mut notes = ruling_notes(&read);
+        notes.sort();
+        assert_eq!(
+            notes,
+            [
+                "Owner: decided SECRET_RULING_CONTENT",
+                "Owner: decided public ruling"
+            ],
+            "{read}"
+        );
     }
 
     #[tokio::test]
