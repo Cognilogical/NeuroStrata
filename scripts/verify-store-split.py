@@ -4181,7 +4181,6 @@ def _layout_ancestor_symlink(
 # through the root is still a cycle. Test-only modules and items are ignored;
 # the root itself is not a node. Names are resolved lexically, not by rustc.
 _CYCLE_ROOT = ("store", "ladybug")
-_CYCLE_DEF_KINDS = ("fn", "struct", "enum", "const", "static", "trait", "type")
 
 
 def _cfg_predicate(words: list[str], i: int) -> tuple[bool, int]:
@@ -4234,90 +4233,70 @@ def _is_test_only(tokens: list[Token]) -> bool:
     return False
 
 
-def _without_test_parts(tokens: list[Token]) -> list[Token]:
-    """*tokens* without the members and statements that only `test` compiles."""
-    kept: list[Token] = []
-    i = 0
-    while i < len(tokens):
-        if tokens[i].text != "#" or [t.text for t in tokens[i + 1 : i + 2]] != ["["]:
-            kept.append(tokens[i])
+def _import_words(tokens: list[Token]) -> list[tuple[str, int]]:
+    """Token texts and lines, without docs, `r#`, or `pub(..)` visibility clauses."""
+    words = [
+        (_normalized_ident_text(t.text), t.line)
+        for t in tokens
+        if t.kind not in ("doc", "doc_inner")
+    ]
+    out, i = [], 0
+    while i < len(words):
+        out.append(words[i])
+        if words[i][0] != "pub" or [w for w, _ in words[i + 1 : i + 2]] != ["("]:
             i += 1
             continue
-        end = match_delim(tokens, i + 1)
-        if not _is_test_only(tokens[i:end]):
-            kept.extend(tokens[i:end])
-            i = end
-            continue
-        # Drop what the attribute gates: up to its `;` or `,`, or past its block,
-        # and never past the delimiter that closes the enclosing item.
-        i = end
-        while i < len(tokens):
-            text = tokens[i].text
-            if text == "{":
-                i = match_delim(tokens, i)
-                if [t.text for t in tokens[i : i + 1]] == ["else"]:
-                    continue
-                break
-            if text in ("(", "["):
-                i = match_delim(tokens, i)
-                continue
-            if text in (")", "]", "}"):
-                break
+        depth, i = 0, i + 1
+        while i < len(words):
+            depth += {"(": 1, ")": -1}.get(words[i][0], 0)
             i += 1
-            if text in (";", ","):
+            if not depth:
                 break
-    return kept
+    return out
 
 
-def _use_leaves(texts: list[str], i: int, prefix: tuple) -> tuple[list, int]:
-    """Leaves of one use tree as (path, bound name); a glob is bound to `*`."""
+def _use_tree(
+    words: list[str], i: int, prefix: tuple
+) -> tuple[list[tuple[tuple, bool]], int]:
+    """(path, renamed) for each leaf of the use tree at *i*, and what follows it."""
     path = list(prefix)
-    while i < len(texts):
-        text = texts[i]
-        if text == "{":
-            leaves = []
-            i += 1
-            while i < len(texts) and texts[i] != "}":
-                sub, i = _use_leaves(texts, i, tuple(path))
-                leaves.extend(sub)
-                if i < len(texts) and texts[i] == ",":
+    while i < len(words):
+        if words[i] == "{":
+            leaves, i = [], i + 1
+            while i < len(words) and words[i] != "}":
+                more, i = _use_tree(words, i, tuple(path))
+                leaves += more
+                if words[i : i + 1] == [","]:
                     i += 1
             return leaves, i + 1
-        if text == "*":
-            return [(tuple(path), "*")], i + 1
-        if text == "::":
-            i += 1
-            continue
-        if text == "self" and path:
-            i += 1
-        else:
-            path.append(text)
-            i += 1
-        if i < len(texts) and texts[i] == "::":
-            continue
-        name = path[-1]
-        if i + 1 < len(texts) and texts[i] == "as":
-            name = texts[i + 1]
-            i += 2
-        return [(tuple(path), name)], i
-    return [], i
+        if words[i] == "*":
+            return [(tuple(path) + ("*",), False)], i + 1
+        if words[i] != "::":
+            path.append(words[i])
+        i += 1
+        if words[i : i + 1] == ["as"]:
+            return [(tuple(path), True)], i + 2
+        if words[i : i + 1] in ([";"], [","], ["}"]):
+            break
+    return [(tuple(path), False)], i
 
 
-def find_module_cycles(root_arg: str) -> list[list[str]]:
-    """Import cycles between the store's child modules, read from source tokens.
+def find_import_edges(root_arg: str) -> tuple[list[str], dict[str, set[str]]]:
+    """Refused import forms in the store's modules, and the edges the rest give.
 
-    This is not Rust name resolution, and lexical scopes are not modelled. A
-    generic parameter or local that shares a sibling's name, with a glob in
-    scope, is reported as a reference to the sibling: a cycle too many, which
-    fails the check. A shape it does not know can hide a cycle, so it is a
-    guard for the split and not a proof that the modules are acyclic.
+    A module reaches another through a module-level `use` that goes through the
+    root. Other routes written under `store/ladybug` are refused, so only
+    explicit `use self::` re-export chains are resolved. This guards imports; it
+    does not see method calls, root wrappers, or code outside that directory.
     """
     items, tokens_by_key = _scan_root_with_tokens(root_arg)
-    test_modules = set()
-    modules = {"::".join(_CYCLE_ROOT)}
+    root = "::".join(_CYCLE_ROOT)
+    modules, test_modules = {root}, set()
     for item in items:
+        modules.add(item["module"])
         if item["kind"] == "mod":
-            full = f"{item['module']}::{item['key'].rsplit('::', 1)[-1]}"
+            name = _normalized_ident_text(item["key"].rsplit("::", 1)[-1])
+            full = f"{item['module']}::{name}"
             modules.add(full)
             if _is_test_only(tokens_by_key[item["key"]]):
                 test_modules.add(full)
@@ -4326,222 +4305,134 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
             attribute = [t for t in tokens_by_key[item["key"]] if t.text != "!"]
             if _is_test_only(attribute):
                 test_modules.add(item["module"])
-    modules.update(item["module"] for item in items)
 
     def is_test(module: str) -> bool:
         return any(module == t or module.startswith(t + "::") for t in test_modules)
 
-    def absolute(path: tuple, module: str) -> tuple | None:
-        parts = tuple(module.split("::"))
-        if path[:1] == ("crate",):
-            return path[1:]
-        if path[:1] == ("self",):
-            return parts + path[1:]
-        if path[:1] == ("super",):
-            while path[:1] == ("super",):
-                parts, path = parts[:-1], path[1:]
-            return parts + path
-        if path and f"{module}::{path[0]}" in modules:
-            return parts + path
-        return None
+    children: dict[str, set[str]] = {module: set() for module in modules}
+    for module in modules - {root}:
+        parent, name = module.rsplit("::", 1)
+        if not is_test(module):
+            children.setdefault(parent, set()).add(name)
+
+    refusals: dict[str, None] = {}
+
+    def refuse(item: dict, line: int, reason: str) -> None:
+        refusals[f"import refused: {item['file']}:{line}: {reason}"] = None
 
     live = [
         item
         for item in items
         if not is_test(item["module"]) and not _is_test_only(tokens_by_key[item["key"]])
     ]
-    defines: dict[str, set[str]] = {}
-    references: list[tuple[str, tuple]] = []
-    bare: dict[str, set[str]] = {}
-    # Paths that start with a name the module does not declare: an import may
-    # bring it, by that name or through a glob.
-    unresolved: dict[str, set[tuple]] = {}
-    # Every name a `use` binds: (module, name, path, public, in a body).
-    leaves: list[tuple[str, str, tuple, bool, bool]] = []
+    # binds[module][name]: the child modules that `use self::` takes the name from.
+    binds: dict[str, dict[str, set[str]]] = {}
+    imports: list[tuple[str, str, str]] = []
+    ladybug = ("crate",) + _CYCLE_ROOT
+    # The root's bindings come first: the checks below name what it re-exports.
+    uses = sorted(
+        (item for item in live if item["kind"] == "use"),
+        key=lambda item: item["module"] != root,
+    )
+    for item in uses:
+        module = item["module"]
+        pairs = _import_words(tokens_by_key[item["key"]])
+        words = [word for word, _ in pairs]
+        line = pairs[words.index("use")][1]
+        kids = children.get(module, set())
+        for path, renamed in _use_tree(words, words.index("use") + 1, ())[0]:
+            shown = "::".join(path)
+            head = path[0] if path else ""
+            glob = path[-1:] == ("*",)
+            if head == "self" and len(path) > 1 and path[1] in kids:
+                child = f"{module}::{path[1]}"
+                if renamed or glob:
+                    refuse(item, line, f"glob or as: {shown}")
+                elif len(path) < 3 or path[-1] == "self" or path[2] in children[child]:
+                    refuse(item, line, f"imports a module or goes through one: {shown}")
+                else:
+                    binds.setdefault(module, {}).setdefault(path[2], set()).add(child)
+                    if module != root:
+                        imports.append((module, module, path[2]))
+            elif head in kids:
+                refuse(item, line, f"write self:: before a child module: {shown}")
+            elif module == root:
+                if path[:3] == ladybug and len(path) > 3 and path[3] in kids:
+                    refuse(item, line, f"write self:: in the root: {shown}")
+            elif head == "crate" and path[:3] != ladybug:
+                whole = len(path) <= 3 and (glob or renamed or path[-1] == "self")
+                if path in (ladybug[:1], ladybug[:2]) or whole:
+                    refuse(item, line, f"imports an ancestor of ladybug: {shown}")
+                elif path[:2] == ladybug[:2] and path[-1] in binds.get(root, {}):
+                    refuse(item, line, f"child item through store: {shown}")
+            elif head in ("crate", "super"):
+                if head == "super" and module.count("::") - root.count("::") != 1:
+                    refuse(item, line, f"super below depth one: {shown}")
+                    continue
+                rest = path[1:] if head == "super" else path[3:]
+                if glob or renamed:
+                    refuse(item, line, f"glob or as: {shown}")
+                elif (
+                    not rest
+                    or rest[0] == "super"
+                    or rest[-1] == "self"
+                    or f"{root}::{rest[0]}" in modules
+                ):
+                    refuse(item, line, f"imports a module or goes through one: {shown}")
+                else:
+                    imports.append((module, root, rest[0]))
+            elif head == "self":
+                refuse(item, line, f"self:: must name a child module item: {shown}")
+            elif "store" in path and "ladybug" in path:
+                refuse(item, line, f"other route to ladybug: {shown}")
+
+    from_children = set(binds.get(root, {}))
     for item in live:
         module = item["module"]
-        texts = [
-            t.text
-            for t in _without_test_parts(tokens_by_key[item["key"]])
-            if t.kind not in ("doc", "doc_inner")
-        ]
-        top = item["kind"] == "use"
-        for position, text in enumerate(texts):
-            if text != "use":
-                continue
-            # `pub` or `pub(..)` ends right before the keyword, past attributes.
-            public = top and texts[position - 1 : position] in (["pub"], [")"])
-            for path, name in _use_leaves(texts, position + 1, ())[0]:
-                leaves.append((module, name, path, public, not top))
-        if top:
+        in_root = module == root
+        # Root code may name its children, except inside a macro: that expands
+        # wherever a child invokes it.
+        if item["kind"] == "use" or (in_root and item["kind"] != "macro_rules"):
             continue
-        if item["kind"] in _CYCLE_DEF_KINDS:
-            defines.setdefault(module, set()).add(item["key"].rsplit("::", 1)[-1])
-        for index, text in enumerate(texts):
-            if text[:1].isalpha() or text[:1] == "_":
-                previous = texts[index - 1] if index else ""
-                # A name after `fn`, `struct` and the like is being declared.
-                if previous not in (".", "::", *_CYCLE_DEF_KINDS):
-                    bare.setdefault(module, set()).add(text)
-            if text != "::" or index == 0:
-                continue
-            if index >= 2 and texts[index - 2] == "::":
-                continue
-            path = [texts[index - 1]]
-            cursor = index
-            while cursor + 1 < len(texts) and texts[cursor] == "::":
-                segment = texts[cursor + 1]
-                if not (segment[:1].isalpha() or segment[:1] == "_"):
-                    break
-                path.append(segment)
-                cursor += 2
-            target = absolute(tuple(path), module)
-            if target is not None:
-                references.append((module, target))
-            else:
-                unresolved.setdefault(module, set()).add(tuple(path))
-
-    exports: dict[str, dict[str, tuple]] = {}
-    reexports: dict[str, set[str]] = {}
-    aliases: dict[str, set[tuple[str, tuple]]] = {}
-    globs: set[tuple[str, str]] = set()
-    sources: dict[str, set[str]] = {}
-
-    def passes_on(
-        module: str, name: str, paths: bool, seen: frozenset = frozenset()
-    ) -> bool:
-        """Whether a glob of *module* also carries *name* from a glob it holds.
-
-        A module name counts only when a path is being followed (*paths*): a
-        bare word that matches one is more likely a local.
-        """
-        if module in seen:
-            return False
-        return any(
-            (paths and f"{source}::{name}" in modules)
-            or name in defines.get(source, ())
-            or name in reexports.get(source, ())
-            or passes_on(source, name, paths, seen | {module})
-            for source in sources.get(module, ())
-        )
-
-    def targets(module: str, path: tuple, bound: str) -> set[tuple]:
-        """Every place *path*, in a `use` in *module* binding *bound*, can lead."""
-        direct = absolute(path, module)
-        if direct is not None:
-            return {direct}
-        found = {
-            target + path[1:]
-            for name, target in aliases.get(module, ())
-            # `use x::y as x` must not follow the name it is binding.
-            if path[:1] == (name,) and name != bound
-        }
-        for source in sources.get(module, ()):
-            head = path[0] if path else ""
-            if f"{source}::{head}" in modules or passes_on(source, head, True):
-                found.add(tuple(source.split("::")) + path)
-        return found
-
-    # A `use` may start with what another `use` binds, by name or by glob, so
-    # they are resolved together until nothing changes. A chain has at most one
-    # link per leaf, which also ends a self-referring one. Scopes are not
-    # modelled, so every target a name has in the module is kept: sharing a name
-    # can then only add a cycle, not hide one.
-    for _ in range(len(leaves) + 1):
-        changed = False
-        for module, name, path, public, in_body in leaves:
-            for target in sorted(targets(module, path, name)):
-                if name == "*":
-                    source = "::".join(target)
-                    if source not in sources.setdefault(module, set()):
-                        sources[module].add(source)
-                        globs.add((module, source))
-                        changed = True
-                    continue
-                if (name, target) not in aliases.setdefault(module, set()):
-                    aliases[module].add((name, target))
-                    references.append((module, target))
-                    changed = True
-                if not in_body and name not in exports.setdefault(module, {}):
-                    exports[module][name] = target
-                    changed = True
-                if public and name not in reexports.setdefault(module, set()):
-                    reexports[module].add(name)
-                    changed = True
-        if not changed:
-            break
-
-    for module, _, path, _, _ in leaves:
-        if absolute(path, module) is None:
-            unresolved.setdefault(module, set()).add(path)
-    for module, paths in unresolved.items():
-        references.extend(
-            (module, target + path[1:])
-            for path in paths
-            for name, target in aliases.get(module, ())
-            if path[:1] == (name,)
-        )
-
-    def owner(target: tuple, seen: frozenset = frozenset()) -> str | None:
-        if target[: len(_CYCLE_ROOT)] != _CYCLE_ROOT:
-            return None
-        current = "::".join(_CYCLE_ROOT)
-        for position in range(len(_CYCLE_ROOT), len(target)):
-            segment = target[position]
-            child = f"{current}::{segment}"
-            if child in modules:
-                current = child
-                continue
-            if segment in defines.get(current, ()):
-                return current
-            if segment in exports.get(current, {}):
-                via = exports[current][segment]
-            else:
-                via = next(
-                    (
-                        tuple(source.split("::")) + (segment,)
-                        for source in sorted(sources.get(current, ()))
-                        if f"{source}::{segment}" in modules
-                        or segment in defines.get(source, ())
-                        or segment in reexports.get(source, ())
-                        or passes_on(source, segment, True)
-                    ),
-                    None,
-                )
-            # A re-export may name a module, so the rest of the path follows it.
-            if via is None or (current, segment) in seen:
-                return current
-            return owner(via + target[position + 1 :], seen | {(current, segment)})
-        return current
-
-    for module, source in sorted(globs):
-        # What the module declares or imports by name shadows what a glob brings.
-        local = defines.get(module, set()) | set(exports.get(module, {}))
-        for name in bare.get(module, set()) - local:
-            if (
-                name in exports.get(source, {})
-                or name in defines.get(source, ())
-                or passes_on(source, name, False)
+        pairs = _import_words(tokens_by_key[item["key"]])
+        words = [word for word, _ in pairs]
+        for i, (word, line) in enumerate(pairs):
+            ahead = words[i + 1 : i + 3]
+            qualified = ahead[:1] == ["::"]
+            if qualified and (
+                word in ("super", "self") or word in children.get(module, ())
             ):
-                references.append((module, tuple(source.split("::")) + (name,)))
-        for path in unresolved.get(module, ()):
-            if (
-                path
-                and path[0] not in local
-                and (
-                    f"{source}::{path[0]}" in modules
-                    or passes_on(source, path[0], True)
-                )
-            ):
-                references.append((module, tuple(source.split("::")) + path))
+                refuse(item, line, f"{word}:: outside a use")
+            elif word == "store" and ahead == ["::", "ladybug"]:
+                refuse(item, line, "ladybug path outside a use")
+            elif word == "store" and qualified and ahead[1:] and ahead[1] in from_children:
+                refuse(item, line, f"child item through store: {ahead[1]}")
+            elif word in ("macro_use", "macro_export"):
+                refuse(item, line, word)
+            elif word == "extern" and ahead[:1] == ["crate"]:
+                refuse(item, line, "extern crate")
+            elif word == "use" and ahead[:1] in (["super"], ["self"]):
+                refuse(item, line, f"{ahead[0]}:: outside a use")
+            elif in_root and word in from_children and words[i - 1] != "::":
+                refuse(item, line, f"root macro names a child item: {word}")
 
-    root = "::".join(_CYCLE_ROOT)
+    def owners(module: str, name: str) -> set[str]:
+        # A binding only points at a child module, so this ends.
+        sources = binds.get(module, {}).get(name)
+        if not sources:
+            return {module}
+        return set().union(*(owners(source, name) for source in sources))
+
     edges: dict[str, set[str]] = {}
-    for module, target in references:
-        found = owner(target)
-        if module != root and found not in (None, root, module):
-            if not is_test(found):
-                edges.setdefault(module, set()).add(found)
+    for module, start, name in imports:
+        for owner in owners(start, name):
+            if module != root and owner not in (root, module) and not is_test(owner):
+                edges.setdefault(module, set()).add(owner)
+    return list(refusals), edges
+
+
+def find_cycles(edges: dict[str, set[str]]) -> list[list[str]]:
+    """Groups of two or more modules that reach each other, as paths under ladybug."""
 
     def reach(start: str) -> set[str]:
         seen: set[str] = set()
@@ -4555,13 +4446,12 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
 
     reached = {node: reach(node) for node in edges}
     groups = {
-        frozenset(
-            [node] + [o for o in reached[node] if node in reached.get(o, set())]
-        )
+        frozenset([node] + [o for o in reached[node] if node in reached.get(o, set())])
         for node in reached
     }
+    skip = len("::".join(_CYCLE_ROOT)) + 2
     return sorted(
-        sorted(m[len(root) + 2 :] for m in group) for group in groups if len(group) > 1
+        sorted(member[skip:] for member in group) for group in groups if len(group) > 1
     )
 
 
@@ -4679,27 +4569,21 @@ def scan_layout(
             )
     if root_path is not None:
         try:
-            cycles = find_module_cycles(root_arg)
+            refusals, edges = find_import_edges(root_arg)
+            messages = refusals + [
+                f"import cycle between child modules: {', '.join(members)}"
+                for members in find_cycles(edges)
+            ]
         except VerifierError as exc:
             # A tree the scanner cannot parse already has its own violations in
             # report mode. An enforcing run must not read that as no cycle: when
             # only cycles decide the exit status, the others do not fail it.
-            cycles = []
+            messages = []
             if cycles_decide or (enforce and not violations):
-                violations.append(
-                    _layout_violation(
-                        "module_cycle",
-                        LAYOUT_ROOT_REL,
-                        f"the cycle check could not run: {exc}",
-                    )
-                )
-        for members in cycles:
+                messages = [f"the cycle check could not run: {exc}"]
+        for message in messages:
             violations.append(
-                _layout_violation(
-                    "module_cycle",
-                    LAYOUT_ROOT_REL,
-                    f"import cycle between child modules: {', '.join(members)}",
-                )
+                _layout_violation("module_cycle", LAYOUT_ROOT_REL, message)
             )
     violations.sort(
         key=lambda item: (item["rule"], item["path"], item["message"])

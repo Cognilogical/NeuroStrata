@@ -125,7 +125,7 @@ class ImportRuleTests(unittest.TestCase):
         self.assertIn("a, b", self.cycles(1)[0])
 ```
 
-Allowed rows each get a passing tree, including the lines the move tool writes: `use self::migration::X;` in the root, `pub(super) use self::catalog::X;` in `migration.rs`, `use crate::store::ladybug::X;` in `migration/catalog.rs`. Cycle cases: two children through root re-exports; `identity` ↔ `migration::catalog`; `migration` ↔ `migration::catalog`; a self-referring binding terminates.
+Allowed rows each get a passing tree, including the lines the move tool writes: `use self::migration::X;` in the root, `pub(super) use self::catalog::X;` in `migration.rs`, `use crate::store::ladybug::X;` in `migration/catalog.rs`. Cycle cases: two children through root re-exports; `identity` ↔ `migration::catalog`; `migration` ↔ `migration::catalog`. Bindings point only at child modules, so owner resolution cannot loop.
 
 - [ ] **Step 2: Run** `python3 -m unittest scripts.test_verify_store_split.ImportRuleTests -v`. Expected: refusal tests fail on their assertions. Owner and allowed-form tests may already pass; they are regression tests.
 - [ ] **Step 3: Implement** the two functions and the `scan_layout` call. The scanner gives `::` as one token and keeps `r#`.
