@@ -128,7 +128,9 @@ next window starts after the last rule shown, read from the delivered rules
 mark (`golden_injected_fingerprint`), and only a mark whose MAC checks moves
 it, so a call or turn that delivers nothing never skips a window. Once every
 rule went out, the window rests on the last one and the rules stop being
-resent. A session start (compaction, resume) and a mark that names no window
+resent; Hermes and OpenClaw, which report no compaction or clear, record that
+resting mark as one naming no window (`wrapAtRest`), so their windows start
+over at the list head. A session start (compaction, resume) and a mark that names no window
 of the current rules (nothing sent yet, or a rule changed) start again at the
 list head. Rules the session file names but does not carry, and those it
 counts without naming, stay pointers in the Not Shown line: the plugin keeps
