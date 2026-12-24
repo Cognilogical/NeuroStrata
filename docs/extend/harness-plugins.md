@@ -9,6 +9,7 @@
 - `resolveProjectRoot` — walks up from a working directory to find the project root
 - `discoverProjectNamespace` — the last step of the namespace order below: `.NeuroStrata/session_queries.json`, else the project folder's name
 - `findRootMarker` — finds the project root marker for a folder, mirroring `neurostrata-mcp`'s walk (checked against the shared cases in `tests/fixtures/root-marker-cases.json`)
+- `extractFilePaths` — parses patch markers and unified-diff headers; a marker's two words need a separator (`*** Update File:`, not `*** UpdateFile:`), a `---`/`+++` pair needs a real hunk or strict git metadata anchor, one-character rename/copy paths anchor, and parsing stays linear-time.
 
 `extractDaemonMemoryAdvisory` surfaces the daemon's buffer-pool / OOM guidance from the error channel only when the text carries the advisory marker, so a memory that merely discusses the setting cannot synthesize one; it is shown once per ten-minute window. The guidance names `NEUROSTRATA_BUFFER_POOL_BYTES` (or the daemon's configured `store.buffer_pool_bytes`), the byte-denominated variable that replaced the megabyte form (`#453`).
 

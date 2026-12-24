@@ -1,0 +1,42 @@
+{
+  "additions": [
+    {
+      "key": "mod:store::ladybug::wal_probe",
+      "hash": "e55cffc81a5ad8cfe85239d944a3ae9513645a9eed79bc884f51b80b2760fc46"
+    },
+    {
+      "key": "use:store::ladybug::import#18",
+      "hash": "496ce1a5e98ebbf47d330d925b09536ba5936691c3cba787c386d4f3969657e5"
+    }
+  ],
+  "changes": [
+    {
+      "from_key": "enum:store::ladybug::WalSide",
+      "to_key": "enum:store::ladybug::wal_probe::WalSide",
+      "from_hash": "d4abff915403741d43ab7b02b8460de7da20588d889248cda8ad608daa15cbb7",
+      "to_hash": "5759aceae1eea87a3e29530c921d05fdfcffe8a47f734b72113df321ededbb13",
+      "reason": "visibility only: pub(super) on the enum so the store root and its sibling test modules can name WalSide"
+    },
+    {
+      "from_key": "fn:store::ladybug::try_wal_pair_sizes",
+      "to_key": "fn:store::ladybug::wal_probe::try_wal_pair_sizes",
+      "from_hash": "2ee925b7447ce6464bc0ff57d1b394dfecc4480ddc76f19f61a7f8f709ac25de",
+      "to_hash": "2b34ba06dd88d51dd0e087115a95a5d77e08479fe5635f716b49f14faf419f13",
+      "reason": "visibility only: pub(super) so measure_store_bytes_at in the store root can call it"
+    },
+    {
+      "from_key": "fn:store::ladybug::wal_pair_sizes",
+      "to_key": "fn:store::ladybug::wal_probe::wal_pair_sizes",
+      "from_hash": "02b67ce4fc5e2a6a6ef9e9f679448bc19653c1ca1ca9e9b28924e0e98b781efc",
+      "to_hash": "cde663babfc9b839a9ea8f05ebcb41844ca044cc0e6ea792c9ed192bfc90cb29",
+      "reason": "visibility only: pub(super) so the recovery and refusal paths in the store root can call it"
+    },
+    {
+      "from_key": "impl:store::ladybug::WalSide::path,suffix,artifact_marker",
+      "to_key": "impl:store::ladybug::wal_probe::WalSide::path,suffix,artifact_marker",
+      "from_hash": "a358e9830a3a0124c59f264f9a0959801c889d92532c0c7b97a6bf8d83500d96",
+      "to_hash": "df064b8dc58ff35829872f7d08073e1244a30b64df15a11ae929850cbe2f763a",
+      "reason": "visibility only: pub(super) on path and artifact_marker, both called from the store root; suffix stays private because only path in this module calls it"
+    }
+  ]
+}

@@ -4247,20 +4247,83 @@ describe('extractFilePaths', () => {
       ['a/src/from.ts', 'b/src/to.ts']
     )
   })
-  it('parses adversarial padding in linear time (ReDoS regression)', () => {
-    const n = 200_000
-    for (const text of [
-      '\t'.repeat(n),
-      `*** Move to:${' '.repeat(n)}`,
-      `--- ${' '.repeat(n)}`,
-      `+++ ${' '.repeat(n)}`,
-      `*** Update${' '.repeat(n)}File:`
+  it('anchors a diff on a one-character rename/copy path', () => {
+    // `\S.+` needed two characters, so a path spelled `r` never anchored the
+    // following ---/+++ pair and the file was dropped.
+    for (const anchor of [
+      'rename from r',
+      'rename to r',
+      'copy from c',
+      'copy to c'
     ]) {
-      const started = Date.now()
-      const found = extractFilePaths({ diff: text })
-      const elapsed = Date.now() - started
-      assert.deepEqual(found, [], JSON.stringify(text.slice(0, 14)))
-      assert.ok(elapsed < 2_000, `${text.slice(0, 14)} took ${elapsed}ms`)
+      const diff = [anchor, '--- a/src/x.ts', '+++ b/src/x.ts', '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), ['src/x.ts'], anchor)
+    }
+  })
+  it('rejects malformed patch markers with no separator before the second word', () => {
+    for (const line of [
+      '*** UpdateFile: src/a.ts',
+      '*** Update: src/a.ts',
+      '*** Update',
+      '*** MoveTo: src/a.ts',
+      '*** Move to src/a.ts'
+    ]) {
+      const text = ['*** Begin Patch', line, '*** End Patch'].join('\n')
+      assert.deepEqual(extractFilePaths({ patchText: text }), [], line)
+    }
+  })
+  // ReDoS work meter: counts the characters handed to the regexp engine while
+  // `run` executes and aborts once `budget` is spent. A superlinear scan trips
+  // the budget after a fixed amount of work, so the regression fails on the
+  // work done rather than on the wall-clock speed of the machine. Only
+  // `RegExp.prototype.test` is metered: it is what the parser's per-character
+  // scans and validators call, and leaving `exec` alone keeps `String.split`
+  // on its own (linear) engine path.
+  function measureRegexpWork(budget, run) {
+    const originalTest = RegExp.prototype.test
+    let characters = 0
+    RegExp.prototype.test = function (value) {
+      characters += String(value).length
+      if (characters > budget) {
+        throw new Error(
+          `regexp work budget exceeded: ${characters} > ${budget} characters`
+        )
+      }
+      return originalTest.call(this, value)
+    }
+    try {
+      run()
+    } finally {
+      RegExp.prototype.test = originalTest
+    }
+    return characters
+  }
+
+  it('parses adversarial padding in linear work (ReDoS regression)', () => {
+    const n = 200_000
+    const cases = [
+      // Fast-reject shapes: the padding must not be rescanned.
+      { text: '\t'.repeat(n), minWork: 0 },
+      { text: `+++ ${' '.repeat(n)}`, minWork: 0 },
+      // Shapes that must walk the padding exactly once.
+      { text: `*** Move to:${' '.repeat(n)}`, minWork: n },
+      { text: `--- ${' '.repeat(n)}`, minWork: n },
+      { text: `*** Update${' '.repeat(n)}File:`, minWork: n }
+    ]
+    for (const { text, minWork } of cases) {
+      const label = JSON.stringify(text.slice(0, 14))
+      let found
+      const work = measureRegexpWork(16 * text.length + 4096, () => {
+        found = extractFilePaths({ diff: text })
+      })
+      assert.deepEqual(found, [], label)
+      // A regression that drops the per-character scans for an uncounted
+      // regexp falls under the lower bound; a quadratic rescan never gets here
+      // because it exhausts the budget first.
+      assert.ok(
+        work >= minWork,
+        `${label} handed only ${work} characters to the regexp engine`
+      )
     }
     const padded = `--- ${' '.repeat(n)}src/a.ts\n+++ ${' '.repeat(n)}src/a.ts\n@@ -1 +1 @@`
     assert.deepEqual(extractFilePaths({ diff: padded }), ['src/a.ts'])
