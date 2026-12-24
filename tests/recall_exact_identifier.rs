@@ -3445,7 +3445,6 @@ fn check_raw_distance_semantic_contract(
             return Err(format!("traits.rs must declare the contract name: {name}"));
         }
     }
-    check_exact_content_item(modules)?;
     Ok(())
 }
 
@@ -3482,14 +3481,14 @@ fn raw_distance_lane_source_carries_the_semantic_contract() {
     let traits = std::fs::read_to_string("src/traits.rs").expect("traits.rs readable");
     check_raw_distance_semantic_contract(&sources, &traits)
         .unwrap_or_else(|error| panic!("{error}"));
+    check_exact_content_item(&sources).unwrap_or_else(|error| panic!("{error}"));
 }
 
 fn valid_lane_source() -> &'static str {
     "const EXACT: &str = \"AND m.content = '{}'\";\n\
      const ORDER: &str = \"ORDER BY dist ASC, m.id ASC\";\n\
      const DIST: &str = \"array_distance(m.embedding, {})\";\n\
-     const DECIMAL: &str = \"0.0\";\n\
-     fn find_active_exact_content() { let q = \"AND m.content = '{}'\"; }\n"
+     const DECIMAL: &str = \"0.0\";\n"
 }
 
 fn valid_traits_source() -> &'static str {
@@ -3519,6 +3518,16 @@ fn mutated_raw_distance_contracts_are_rejected() {
     let declaration_only = "trait T { fn find_active_exact_content(); }\n";
     check_exact_content_item(&[("ladybug.rs", declaration_only)])
         .expect_err("a declaration without a body must not satisfy the check");
+
+    // Text the compiler drops must not stand in for the predicate either.
+    for (label, body) in [
+        ("comment", "// AND m.content = '{}'\n let q = \"AND m.content CONTAINS '{}'\";"),
+        ("cfg(test)", "#[cfg(test)] let t = \"AND m.content = '{}'\"; let q = \"AND m.content CONTAINS '{}'\";"),
+    ] {
+        let source = format!("fn find_active_exact_content() {{ {body} }}\n");
+        check_exact_content_item(&[("ladybug.rs", source.as_str())])
+            .expect_err(&format!("a predicate in a {label} must not satisfy the check"));
+    }
 
     let cases: [(&str, &str, &str); 5] = [
         (
