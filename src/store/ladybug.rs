@@ -2896,7 +2896,7 @@ fn write_store_identity_marker(conn: &Connection, marker: &StoreIdentityMarker) 
         None => "NULL".to_string(),
     };
     let query = format!(
-        "MERGE (s:StoreIdentity {{id: '{id}'}})
+        "MERGE (s:StoreIdentity {{id: '{id}', model: '{model}'}})
          ON CREATE SET s.marker_version = {version}, s.provider = '{provider}', \
          s.model = '{model}', s.revision = '{revision}', s.dims = {dims}, \
          s.normalization = '{normalization}', s.preprocessing = '{preprocessing}', \
