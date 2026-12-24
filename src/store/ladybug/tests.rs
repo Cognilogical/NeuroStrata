@@ -26816,6 +26816,46 @@ mod store_busy {
         assert_eq!(kept[0].payload.content, "current");
     }
 
+    /// A legacy row asked for under both its bare and its qualified id comes
+    /// back under each, so a caller checking either spelling finds it; a
+    /// failed alias lookup fails the read instead of leaving the row out.
+    #[tokio::test]
+    async fn get_many_answers_every_spelling_and_fails_on_a_failed_alias_lookup() {
+        let (_dir, store) = searchable_store().await;
+        store
+            .write_with_deadline("seeding", |conn| {
+                conn.query("CREATE (:Memory {id: 'src/a.rs', namespace: 'probe', content: 'legacy', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{\"visible_to\": [\"alice\"]}'})")?;
+                conn.query("CREATE (:LegacyIdAlias {canonical_id: 'probe::src/a.rs', id: 'src/a.rs', namespace: 'probe'})")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store.invalidate_legacy_aliases();
+        let ids = ["src/a.rs", "probe::src/a.rs"].map(String::from);
+        let mut found: Vec<String> = store
+            .get_many(&["probe"], &ids)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, row)| {
+                assert_eq!(row.content, "legacy");
+                assert!(crate::rebac::is_restricted(&row.metadata));
+                id
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found, ["probe::src/a.rs", "src/a.rs"]);
+
+        store.invalidate_legacy_aliases();
+        store
+            .legacy_alias_load_failures
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        store
+            .get_many(&["probe"], &["probe::src/a.rs".to_string()])
+            .await
+            .unwrap_err();
+    }
+
     /// Lexical search reads its hits in batches. Each must come out as `get`
     /// returns it, past the first batch too, and a legacy row under the id it
     /// is known by.

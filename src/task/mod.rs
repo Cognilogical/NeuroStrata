@@ -3393,9 +3393,9 @@ fn restored_task_context(mut restored: Value, full_rows: bool) -> Value {
 /// a hybrid search and lists the namespace, which took seconds on a large
 /// store, longer than session start waits. An entry whose row is not found is
 /// kept (it may live in a namespace this read does not ask), and if the rows
-/// cannot be read the cached block keeps only its goal and instruction text:
-/// every memory entry and bridge line is dropped, since visibility and
-/// retirement cannot be checked.
+/// cannot be read the cached block keeps only its goal, taxonomy and
+/// instruction text: every memory entry and bridge line is dropped, since
+/// visibility and retirement cannot be checked.
 pub(crate) async fn task_payload_without_retired_entries(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -3430,7 +3430,7 @@ pub(crate) async fn task_payload_without_retired_entries(
         Err(_) => {
             // Fail safe: visibility and retirement cannot be checked, so drop
             // every memory entry and bridge line (with their headers) and keep
-            // the goal and instruction text.
+            // the goal, taxonomy and instruction text.
             let kept: Vec<&TaskBlockPart> = parts
                 .iter()
                 .filter(|p| p.section == TaskBlockSection::Other)
@@ -7123,7 +7123,13 @@ async fn build_task_graph_context_with_rules(
     ends.sort();
     ends.dedup();
     if !ends.is_empty() {
-        let hidden: Option<HashSet<String>> = match store.get_many(&[namespace], &ends).await {
+        // A metadata edge may name a `global` row, as a saved block does.
+        let edge_namespaces: Vec<&str> = if namespace == "global" {
+            vec![namespace]
+        } else {
+            vec![namespace, "global"]
+        };
+        let hidden: Option<HashSet<String>> = match store.get_many(&edge_namespaces, &ends).await {
             Ok(rows) => Some(
                 rows.into_iter()
                     .filter(|(_, row)| !row_is_visible(rules.visibility, row))
@@ -47299,7 +47305,7 @@ exit 0
                 vec![0.5f32; 4],
                 row(
                     "edge probe alpha",
-                    json!({ "governs": ["edge-secret", "src/open.rs"] }),
+                    json!({ "governs": ["edge-secret", "edge-global-secret", "src/open.rs"] }),
                 ),
             )
             .await
@@ -47310,6 +47316,16 @@ exit 0
                 "edge-secret",
                 vec![-0.5f32; 4],
                 row("unrelated zzz", json!({ "visible_to": ["alice"] })),
+            )
+            .await
+            .unwrap();
+        store.init("global").await.expect("init global");
+        store
+            .upsert(
+                "global",
+                "edge-global-secret",
+                vec![-0.5f32; 4],
+                row("unrelated yyy", json!({ "visible_to": ["alice"] })),
             )
             .await
             .unwrap();
@@ -47347,6 +47363,10 @@ exit 0
         let (bob, _) = for_principal("bob").await;
         assert!(targets(&bob).iter().any(|t| t == "src/open.rs"), "{bob}");
         assert!(!targets(&bob).iter().any(|t| t == "edge-secret"), "{bob}");
+        assert!(
+            !targets(&bob).iter().any(|t| t == "edge-global-secret"),
+            "{bob}"
+        );
         let (saved, _) = context_with_hit("edge-hit", || {
             build_task_graph_context_public(&store, "OnceNs", "task-1", &[0.5f32; 4], &task)
         })
