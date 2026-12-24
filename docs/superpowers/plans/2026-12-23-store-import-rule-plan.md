@@ -55,9 +55,11 @@ Scope: production modules below `store::ladybug` at any depth, plus two checks o
 
 Root file:
 
-- A production `use` names a child only as `use self::<child>::…`, never a child module itself, with no `as` and no glob. A path through `ladybug` to a child, or an alias of `ladybug`, is refused.
+- A production `use` names a child only as `use self::<child>::Name`, never a child module itself, with no `as` and no glob. No root `use` may mention `ladybug` or start from a name taken from a child.
 - A `macro_rules!` body may not contain `super::`, `self::`, `store::ladybug`, `<production child>::`, or a name the root binds from a production child.
 - `macro_use` and `macro_export` attributes on any item are refused.
+
+A `use self::child::` re-export, in any module, names exactly one item (no `Kind::Variant`).
 
 **Owner.** Start at the root's `use self::` bindings for the name and follow child bindings through every re-export, carrying a set: a name bound twice (different `cfg`) has every owner, at any level. A name the root does not bind is a root item and gives no edge.
 

@@ -4336,7 +4336,10 @@ def find_import_edges(root_arg: str) -> tuple[list[str], dict[str, set[str]]]:
     # The root's bindings come first: the checks below name what it re-exports.
     uses = sorted(
         (item for item in live if item["kind"] == "use"),
-        key=lambda item: item["module"] != root,
+        key=lambda item: (
+            item["module"] != root,
+            "self" not in [t.text for t in tokens_by_key[item["key"]]],
+        ),
     )
     for item in uses:
         module = item["module"]
@@ -4354,6 +4357,8 @@ def find_import_edges(root_arg: str) -> tuple[list[str], dict[str, set[str]]]:
                     refuse(item, line, f"glob or as: {shown}")
                 elif len(path) < 3 or path[-1] == "self" or path[2] in children[child]:
                     refuse(item, line, f"imports a module or goes through one: {shown}")
+                elif len(path) > 3:
+                    refuse(item, line, f"re-export one item name: {shown}")
                 else:
                     binds.setdefault(module, {}).setdefault(path[2], set()).add(child)
                     if module != root:
@@ -4361,16 +4366,19 @@ def find_import_edges(root_arg: str) -> tuple[list[str], dict[str, set[str]]]:
             elif head in kids:
                 refuse(item, line, f"write self:: before a child module: {shown}")
             elif module == root:
+                name = path[1] if head == "self" and len(path) > 1 else head
                 if "ladybug" in path:
-                    after = path[path.index("ladybug") + 1 :]
-                    if not after or after[0] in kids or after in (("*",), ("self",)):
-                        refuse(item, line, f"write self:: in the root: {shown}")
+                    refuse(item, line, f"write self:: in the root: {shown}")
+                elif name in binds.get(root, {}):
+                    refuse(item, line, f"re-imports a child item: {shown}")
             elif head == "crate" and path[:3] != ladybug:
                 target = path[:-1] if glob or path[-1] == "self" else path
                 if target in (ladybug[:1], ladybug[:2]):
                     refuse(item, line, f"imports an ancestor of ladybug: {shown}")
                 elif path[:2] == ladybug[:2] and path[-1] in binds.get(root, {}):
                     refuse(item, line, f"child item through store: {shown}")
+                elif "store" in path and "ladybug" in path:
+                    refuse(item, line, f"other route to ladybug: {shown}")
             elif head in ("crate", "super"):
                 if head == "super" and module.count("::") - root.count("::") != 1:
                     refuse(item, line, f"super below depth one: {shown}")
@@ -4381,7 +4389,7 @@ def find_import_edges(root_arg: str) -> tuple[list[str], dict[str, set[str]]]:
                 elif (
                     not rest
                     or rest[0] == "super"
-                    or rest[-1] == "self"
+                    or rest == ("self",)
                     or f"{root}::{rest[0]}" in modules
                 ):
                     refuse(item, line, f"imports a module or goes through one: {shown}")
@@ -4404,10 +4412,7 @@ def find_import_edges(root_arg: str) -> tuple[list[str], dict[str, set[str]]]:
         words = [word for word, _ in pairs]
         if in_root and item["kind"] != "macro_rules":
             for i, (word, line) in enumerate(pairs):
-                if words[i - 2 : i] == ["#", "["] and word in (
-                    "macro_use",
-                    "macro_export",
-                ):
+                if word in ("macro_use", "macro_export"):
                     refuse(item, line, word)
             continue
         for i, (word, line) in enumerate(pairs):

@@ -8895,6 +8895,53 @@ class ImportRuleTests(unittest.TestCase):
                 )
                 self.accepted()
 
+    def test_root_may_not_bind_a_child_name_by_another_route(self) -> None:
+        head = "mod a;\nuse self::a::Kind;\n"
+        for statement, reason in (
+            ("use crate::store::ladybug::Kind as h;", "write self:: in the root"),
+            ("use crate::store::ladybug::Kind::One;", "write self:: in the root"),
+            ("use super::ladybug::Kind as h;", "write self:: in the root"),
+            ("use super::super::store::ladybug::Kind;", "write self:: in the root"),
+            ("use Kind::One;", "re-imports a child item"),
+            ("use self::Kind::One;", "re-imports a child item"),
+            ("use self::Kind as h;", "re-imports a child item"),
+        ):
+            with self.subTest(statement=statement):
+                self.tree(f"{head}{statement}\n", a="pub enum Kind { One }\n")
+                self.refused("ladybug.rs:3", reason)
+
+    def test_a_re_export_names_one_item(self) -> None:
+        self.tree("mod a;\nuse self::a::Kind::One;\n", a="pub enum Kind { One }\n")
+        self.refused("ladybug.rs:2", "re-export one item name")
+        self.tree(
+            "mod m;\n",
+            m="mod p;\npub(super) use self::p::Kind::One;\n",
+            m__p="pub enum Kind { One }\n",
+        )
+        self.refused("ladybug/m.rs:2", "re-export one item name")
+
+    def test_root_macro_use_behind_any_attribute_form(self) -> None:
+        for root in (
+            "#![macro_use]\nmod a;\n",
+            "#[cfg_attr(all(), macro_use)]\nmod a;\n",
+        ):
+            with self.subTest(root=root):
+                self.tree(root, a="\n")
+                self.refused("ladybug.rs:1", "macro_use")
+
+    def test_another_module_path_holding_store_and_ladybug(self) -> None:
+        self.tree("mod a;\n", a="use crate::rdf::store::ladybug::X;\n")
+        self.refused("ladybug/a.rs:1", "other route to ladybug")
+
+    def test_self_in_braces_on_a_type_is_not_a_module_import(self) -> None:
+        for prefix in ("super", "crate::store::ladybug"):
+            with self.subTest(prefix=prefix):
+                self.tree(
+                    "mod a;\nenum Kind { One }\n",
+                    a=f"use {prefix}::Kind::{{self, One}};\n",
+                )
+                self.accepted()
+
     # --- owners and cycles ---
 
     def test_cycle_through_root_reexports(self) -> None:
