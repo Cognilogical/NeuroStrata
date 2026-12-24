@@ -4662,8 +4662,10 @@ def scan_layout(
 
 
 def _only_layout_path(root: Path, raw: str) -> str:
-    if not raw.startswith("/") and any(
-        part in ("", ".", "..") for part in raw.split("/")
+    # A backslash is a separator on Windows and would slip past the checks below.
+    if "\\" in raw or (
+        not raw.startswith("/")
+        and any(part in ("", ".", "..") for part in raw.split("/"))
     ):
         raise VerifierError(f"invalid --only path: {raw}")
     if not raw.startswith(f"{LAYOUT_CHILD_DIR_REL}/"):

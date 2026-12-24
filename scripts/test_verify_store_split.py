@@ -7913,6 +7913,7 @@ class LayoutGuardTests(unittest.TestCase):
         cases = {
             "outside": (("--only", "src/store/other.rs"), "outside"),
             "dotdot": (("--only", "src/store/ladybug/../ladybug/named.rs"), "invalid"),
+            "backslash": (("--only", "src/store/ladybug/..\\x.rs"), "invalid"),
             "root file": (("--only", "src/store/ladybug.rs"), "outside"),
             "sibling prefix": (("--only", "src/store/ladybug_extra/x.rs"), "outside"),
             "dot": (("--only", "src/store/ladybug/./named.rs"), "invalid"),
