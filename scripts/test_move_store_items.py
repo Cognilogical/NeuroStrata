@@ -635,6 +635,30 @@ class MoveTest(MoveCase):
         self.assertIn("99", self.text(head, ROOT_REL))
         self.assertFalse((head / CHILD).exists())
 
+    def test_a_parent_that_receives_items_still_declares_its_child(self):
+        base = self.make_root(
+            "both-base", "pub fn in_parent() {}\n\npub fn in_child() {}\n"
+        )
+        head = self.copy_root(base, "both-head")
+        config = {
+            "items": [
+                {
+                    "key": "fn:store::ladybug::in_parent",
+                    "file": "src/store/ladybug/migration.rs",
+                    "import": "use",
+                },
+                {
+                    "key": "fn:store::ladybug::in_child",
+                    "file": "src/store/ladybug/migration/a.rs",
+                    "import": "use",
+                },
+            ]
+        }
+        self.assertMoved(base, head, config)
+        parent = self.text(head, "src/store/ladybug/migration.rs")
+        self.assertLess(parent.index("mod a;"), parent.index("use self::a::in_child;"))
+        self.assertIn("pub fn in_parent() {}", parent)
+
     def test_trailing_comment_stays_in_source(self):
         main = (
             "pub fn keep() -> u32 {\n"

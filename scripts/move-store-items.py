@@ -996,7 +996,8 @@ def build(base_root, out_root, config, rustfmt=False):
     for rel, blocks in sorted(created.items()):
         outputs[rel] = _assemble(blocks)
     for rel, group in sorted(groups.items()):
-        blocks = []
+        # A parent that also receives items keeps its `mod` and re-export lines.
+        blocks = list(created.get(rel, []))
         imports = config["imports"].get(rel, [])
         if imports:
             blocks.append(imports)
