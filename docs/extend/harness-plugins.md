@@ -9,6 +9,7 @@
 - `resolveProjectRoot` — walks up from a working directory to find the project root
 - `discoverProjectNamespace` — the last step of the namespace order below: `.NeuroStrata/session_queries.json`, else the project folder's name
 - `findRootMarker` — finds the project root marker for a folder, mirroring `neurostrata-mcp`'s walk (checked against the shared cases in `tests/fixtures/root-marker-cases.json`)
+- `extractFilePaths` — parses patch markers and unified-diff headers; a marker's two words need a separator (`*** Update File:`, not `*** UpdateFile:`), a `---`/`+++` pair needs a real hunk or strict git metadata anchor, one-character rename/copy paths anchor, and parsing stays linear-time.
 
 `initialize` asks the daemon for its tool list (`tools/list`) to set `adapterStatus()`; the CLI hook runners, which start one process per hook event, pass `perEventProcess: true` and skip that request, so their status stays `uninitialized` and their stderr `plugin initialized` line says the capability probe was skipped instead of naming a state. Long-lived hosts still run the probe and log its state.
 

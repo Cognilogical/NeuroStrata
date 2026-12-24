@@ -9144,6 +9144,10 @@ function patchMarkerPath(line) {
         word !== 'Move')
         return null;
     const secondStart = skipPatchSpaces(line, i);
+    // No separator between the two words (`*** UpdateFile:`) is malformed:
+    // the second token must start strictly after the first one ends.
+    if (secondStart === i)
+        return null;
     i = secondStart;
     while (i < line.length && !isPatchSpace(line[i]) && line[i] !== ':')
         i++;
@@ -9219,7 +9223,7 @@ function isDiffSimilarityLine(line) {
     return /^(?:similarity|dissimilarity) index (?:100|[1-9]?\d)%$/.test(line);
 }
 function isDiffNameStatusLine(line) {
-    return /^(?:(?:rename|copy) (?:from|to) \S.+)$/.test(line);
+    return /^(?:(?:rename|copy) (?:from|to) \S.*)$/.test(line);
 }
 function hasPatchStructure(lines) {
     return lines.some((line) => isUnifiedHunkHeader(line) ||
