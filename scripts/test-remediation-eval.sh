@@ -65,6 +65,18 @@ names_case only-ignored 1 "$tmp/names.ignored" "$tmp/names.ignored" '["m::a"]'
 names_case no-names 1 "$tmp/names.listed" "$tmp/names.empty" '[]'
 name_registry "$tmp/names-failing.json" '{"commands":["false -- --test-threads=1"],"tests":["m::a"]}'
 check_names "$tmp/names-failing.json" && fail "check-names passed a command that failed"
+# A registry the gate cannot read must fail, not check nothing.
+bad_registry() {
+  printf '%s' "$2" > "$tmp/names-bad-$1.json"
+  check_names "$tmp/names-bad-$1.json" && fail "check-names passed the $1 registry"
+  return 0
+}
+bad_registry not-json '{not json'
+bad_registry no-suites '{"version":1,"suites":{}}'
+bad_registry missing-suites '{"version":1}'
+bad_registry string-tests "$(jq -n --arg c "bash $fake_list $tmp/names.listed $tmp/names.empty -- -q" \
+  '{version:1,suites:{case:{commands:[$c],tests:"m::a"}}}')"
+bad_registry no-commands '{"version":1,"suites":{"case":{"commands":[],"tests":[]}}}'
 printf 'n::c: test\n' > "$tmp/names.second"
 name_registry "$tmp/names-two.json" "$(jq -n \
   --arg a "bash $fake_list $tmp/names.listed $tmp/names.empty -- --test-threads=1" \

@@ -4278,6 +4278,11 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
             modules.add(full)
             if _is_test_only(tokens_by_key[item["key"]]):
                 test_modules.add(full)
+        elif item["kind"] == "inner_attr":
+            # `#![cfg(test)]`: the `!` is not part of the predicate.
+            attribute = [t for t in tokens_by_key[item["key"]] if t.text != "!"]
+            if _is_test_only(attribute):
+                test_modules.add(item["module"])
     modules.update(item["module"] for item in items)
 
     def is_test(module: str) -> bool:
@@ -4304,6 +4309,7 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
     ]
     defines: dict[str, set[str]] = {}
     exports: dict[str, dict[str, tuple]] = {}
+    reexports: dict[str, set[str]] = {}
     references: list[tuple[str, tuple]] = []
     globs: list[tuple[str, str]] = []
     bare: dict[str, set[str]] = {}
@@ -4329,6 +4335,8 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
                     globs.append((module, "::".join(target)))
                 else:
                     exports.setdefault(module, {})[name] = target
+                    if texts[0] == "pub":
+                        reexports.setdefault(module, set()).add(name)
                     references.append((module, target))
             continue
         if item["kind"] in _CYCLE_DEF_KINDS:
@@ -4356,6 +4364,21 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
             else:
                 unresolved.setdefault(module, set()).add(tuple(path))
 
+    sources: dict[str, list[str]] = {}
+    for module, source in globs:
+        sources.setdefault(module, []).append(source)
+
+    def passes_on(module: str, name: str, seen: frozenset = frozenset()) -> bool:
+        """Whether a glob of *module* also carries *name* from a glob it holds."""
+        if module in seen:
+            return False
+        return any(
+            name in defines.get(source, ())
+            or name in reexports.get(source, ())
+            or passes_on(source, name, seen | {module})
+            for source in sources.get(module, ())
+        )
+
     def owner(target: tuple, seen: frozenset = frozenset()) -> str | None:
         if target[: len(_CYCLE_ROOT)] != _CYCLE_ROOT or target in seen:
             return None
@@ -4369,12 +4392,24 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
             elif segment in exports.get(current, {}):
                 return owner(exports[current][segment], seen | {target})
             else:
+                for source in sources.get(current, ()):
+                    if (
+                        segment in defines.get(source, ())
+                        or segment in reexports.get(source, ())
+                        or passes_on(source, segment)
+                    ):
+                        via = tuple(source.split("::")) + (segment,)
+                        return owner(via, seen | {target})
                 return current
         return current
 
     for module, source in globs:
         for name in bare.get(module, ()):
-            if name in exports.get(source, {}) or name in defines.get(source, ()):
+            if (
+                name in exports.get(source, {})
+                or name in defines.get(source, ())
+                or passes_on(source, name)
+            ):
                 references.append((module, tuple(source.split("::")) + (name,)))
         for path in unresolved.get(module, ()):
             if path and f"{source}::{path[0]}" in modules:
@@ -4410,7 +4445,9 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
     )
 
 
-def scan_layout(root_arg: str, config: dict, enforce: bool) -> dict:
+def scan_layout(
+    root_arg: str, config: dict, enforce: bool, cycles_decide: bool = False
+) -> dict:
     root = Path(root_arg)
     if not root.exists():
         raise VerifierError(f"missing root directory: {root}")
@@ -4523,12 +4560,19 @@ def scan_layout(root_arg: str, config: dict, enforce: bool) -> dict:
     if root_path is not None:
         try:
             cycles = find_module_cycles(root_arg)
-        except VerifierError:
+        except VerifierError as exc:
             # A tree the scanner cannot parse already has its own violations in
-            # report mode; with none, an enforcing run must not pass silently.
-            if enforce and not violations:
-                raise
+            # report mode. An enforcing run must not read that as no cycle: when
+            # only cycles decide the exit status, the others do not fail it.
             cycles = []
+            if cycles_decide or (enforce and not violations):
+                violations.append(
+                    _layout_violation(
+                        "module_cycle",
+                        LAYOUT_ROOT_REL,
+                        f"the cycle check could not run: {exc}",
+                    )
+                )
         for members in cycles:
             violations.append(
                 _layout_violation(
@@ -4597,7 +4641,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 def cmd_layout(args: argparse.Namespace) -> int:
     config = load_layout_config(args.config)
-    doc = scan_layout(args.root, config, args.enforce or args.enforce_cycles)
+    doc = scan_layout(
+        args.root,
+        config,
+        args.enforce or args.enforce_cycles,
+        cycles_decide=args.enforce_cycles,
+    )
     write_layout_report(doc, args.out)
     if args.enforce and doc["violations"]:
         return 1

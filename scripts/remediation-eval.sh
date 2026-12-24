@@ -163,6 +163,16 @@ listed_names() {
 
 check_all_names() {
   local bad=0 name cmd all ignored runnable union
+  # Every read below is a process substitution, whose failure is not seen: a
+  # registry of the wrong shape would be checked as if it named nothing.
+  if ! jq -e '(.suites | type) == "object" and (.suites | length) > 0
+      and all(.suites[];
+        (.commands | type) == "array" and (.commands | length) > 0
+        and (.tests | type) == "array"
+        and all(.commands[], .tests[]; type == "string"))' "$reg_snapshot" >/dev/null; then
+    echo "check-names: the registry has no suites, or a suite without command and test name lists" >&2
+    return 1
+  fi
   while IFS= read -r name; do
     if [ "$(jq -r --arg s "$name" '.suites[$s].tests | length' "$reg_snapshot")" -eq 0 ]; then
       echo "$name: suite has no expected tests" >&2

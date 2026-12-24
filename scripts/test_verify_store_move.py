@@ -2161,6 +2161,16 @@ class CiModeTest(GateCase):
     def test_added_public_super_glob_fails(self):
         self.assertImportRejected(child=CHILD.replace("use super::*", "pub use super::*"))
 
+    def test_attribute_on_the_allowed_glob_passes(self):
+        self.move_slice(
+            HEAD_MAIN,
+            {"child.rs": "#[allow(unused_imports)]\n" + CHILD},
+            BASE_MAIN,
+            {MOVED: MOVED_TO},
+        )
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+
     def test_added_renaming_import_fails(self):
         self.assertImportRejected(child="use std::fmt::Write as Sink;\n" + CHILD)
 

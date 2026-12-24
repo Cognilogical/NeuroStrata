@@ -707,7 +707,15 @@ def _import_failure(item, tokens, base_modules):
     The one glob a slice needs is a private `use super::*;` in a module it
     creates, which gives the moved code the names it had.
     """
-    texts = [token.text for token in tokens if token.kind != "doc"]
+    texts, index = [], 0
+    while index < len(tokens):
+        bracket = _attribute_start(tokens, index)
+        if bracket is not None:
+            index = SPLIT.match_delim(tokens, bracket)
+            continue
+        if tokens[index].kind != "doc":
+            texts.append(tokens[index].text)
+        index += 1
     if "*" not in texts and "as" not in texts:
         return None
     if "".join(texts) == "usesuper::*;" and item["module"] not in base_modules:

@@ -7415,6 +7415,40 @@ class ModuleCycleTests(unittest.TestCase):
                 )
                 self.assertEqual(len(self.cycles(1)), 1)
 
+    def test_unparsed_tree_cannot_hide_behind_another_violation(self) -> None:
+        self.tree(
+            '#[path = "a.rs"]\nmod a;\nmod b;\n',
+            a="use super::b::g;\npub fn f() { g() }\n",
+            b="use super::a::f;\npub fn g() { f() }\n",
+        )
+        messages = self.cycles(1)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("could not run", messages[0])
+
+    def test_cycle_through_root_glob_reexport_fails(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\npub use self::b::*;\n",
+            a="use super::*;\npub fn f() { g(); }\n",
+            b="use super::a::f;\npub fn g() { f() }\n",
+        )
+        self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_qualified_path_through_root_glob_reexport_fails(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::b::*;\n",
+            a="pub fn f() { super::g(); }\n",
+            b="pub fn g() { super::a::f() }\n",
+        )
+        self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_inner_cfg_test_modules_are_ignored(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="#![cfg(test)]\nuse super::b::g;\npub fn f() { g() }\n",
+            b="#![cfg(test)]\nuse super::a::f;\npub fn g() { f() }\n",
+        )
+        self.assertEqual(self.cycles(0), [])
+
     def test_cfg_that_requires_test_is_ignored(self) -> None:
         for predicate in ("all(test, unix)", "any(test)", "any(all(unix, test), test)"):
             with self.subTest(predicate=predicate):
