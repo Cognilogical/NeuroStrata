@@ -1662,7 +1662,9 @@ test('opencode reports a session as ours once an event places it here, and never
   // sends no session.created.
   writeFileSync(
     join(root, '.NeuroStrata', 'active_session.json'),
-    JSON.stringify({ session_parents: { ses_sub: 'ses_top' } })
+    JSON.stringify({
+      session_parents: { ses_sub: 'ses_top', ses_sub2: 'ses_top' }
+    })
   )
   try {
     const compacted = (sessionID, directory) => ({
@@ -1670,8 +1672,9 @@ test('opencode reports a session as ours once an event places it here, and never
       ...(directory ? { location: { directory } } : {}),
       data: { sessionID, reason: 'auto' }
     })
-    const deleted = (sessionID) => ({
+    const deleted = (sessionID, directory) => ({
       type: 'session.deleted',
+      ...(directory ? { location: { directory } } : {}),
       data: { sessionID }
     })
     await plugin.setup({
@@ -1690,13 +1693,24 @@ test('opencode reports a session as ours once an event places it here, and never
             compacted('ses_moved', tmpdir()),
             compacted('ses_moved', root),
             deleted('ses_moved'),
+            compacted('ses_ended', tmpdir()),
+            deleted('ses_ended', root),
             compacted('ses_sub', root),
             deleted('ses_sub'),
+            deleted('ses_sub2', root),
+            // A subagent that started in another folder and moved here.
+            {
+              type: 'session.created',
+              location: { directory: tmpdir() },
+              data: { sessionID: 'ses_sub3', parentID: 'ses_far' }
+            },
+            compacted('ses_sub3', root),
+            deleted('ses_sub3'),
             compacted('ses_last', root)
           ])
       }
     })
-    await settle(daemon.reports, 8)
+    await settle(daemon.reports, 11)
     assert.deepEqual(
       daemon.reports.map((r) => [r.kind, r.session_id, r.recall_only]),
       [
@@ -1706,10 +1720,15 @@ test('opencode reports a session as ours once an event places it here, and never
         ['compact', 'ses_moved', true],
         ['compact', 'ses_moved', undefined],
         ['end', 'ses_moved', undefined],
+        ['compact', 'ses_ended', true],
+        ['end', 'ses_ended', undefined],
         ['compact', 'ses_sub', true],
+        ['compact', 'ses_sub3', true],
         ['compact', 'ses_last', undefined]
       ]
     )
+    const file = join(root, '.NeuroStrata', 'active_session.json')
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).session_parents, {})
   } finally {
     daemon.close()
     resetModuleState()

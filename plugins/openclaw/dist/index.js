@@ -8567,6 +8567,7 @@ export function resetClientForTesting() {
     mcpClient = undefined;
     startHandoffsToShow.clear();
     openCodeSessionsHere.clear();
+    openCodeChildrenElsewhere.clear();
     pluginCtx = null;
     resetState();
 }
@@ -10568,6 +10569,9 @@ export async function reportSessionStart(event, env = process.env) {
  *  (#672 PR #631 P2-15) — never-seen sessions are reported under no
  *  folder at all. */
 const openCodeSessionsHere = new Set();
+/** Subagent sessions seen starting in another folder: never reported here,
+ *  even after they move in. */
+const openCodeChildrenElsewhere = new Set();
 export function openCodeSessionReport(event, folder, notOurs, sessionDir = folder) {
     const e = asRecord(event);
     const data = asRecord(e.data);
@@ -10578,6 +10582,10 @@ export function openCodeSessionReport(event, folder, notOurs, sessionDir = folde
         asString(asRecord(e.location).directory);
     const elsewhere = where !== undefined && !sameFolder(where, sessionDir);
     const base = { namespace: config.namespace, session_id: session, folder };
+    // An event that names this folder settles an earlier one that named
+    // another, or none. A subagent stays one wherever it moves.
+    if (where && !elsewhere && !openCodeChildrenElsewhere.has(session))
+        notOurs.delete(session);
     switch (asString(e.type)) {
         case 'session.created': {
             const parent = asString(data.parentID);
@@ -10593,6 +10601,10 @@ export function openCodeSessionReport(event, folder, notOurs, sessionDir = folde
                 recordSessionParent(session, parent);
                 keepSessionParent(folder, session, parent);
             }
+            if (parent && elsewhere) {
+                openCodeChildrenElsewhere.add(session);
+                boundSessionParentCache(openCodeChildrenElsewhere);
+            }
             if (!where || elsewhere || parent) {
                 notOurs.add(session);
                 openCodeSessionsHere.delete(session);
@@ -10607,10 +10619,6 @@ export function openCodeSessionReport(event, folder, notOurs, sessionDir = folde
             const report = reason
                 ? { ...base, kind: 'compact', reason }
                 : { ...base, kind: 'compact' };
-            // An event that names this folder settles an earlier one that named
-            // another, or none.
-            if (where && !elsewhere)
-                notOurs.delete(session);
             // Not ours (a child, another folder, or a location-less event for a
             // session never seen here): only its recall epoch starts over, since
             // its file touches were recorded under its own id.
@@ -10625,6 +10633,7 @@ export function openCodeSessionReport(event, folder, notOurs, sessionDir = folde
             return report;
         }
         case 'session.deleted': {
+            openCodeChildrenElsewhere.delete(session);
             const notReported = notOurs.delete(session) || sessionParents.has(session);
             endedSessions.add(session);
             boundSessionParentCache(endedSessions);
