@@ -6023,6 +6023,25 @@ pub fn reserve_normative_and_expansion_slots(
     if limit == 0 {
         return Vec::new();
     }
+    // The meaning rank a row needs to be kept: the `MEANING_KEPT`-th best
+    // rank among logical ids (none when fewer are ranked, so every rank is kept). A
+    // graph-only twin gives way only to a direct twin that will be kept.
+    let kept_rank_limit = {
+        let mut best: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for r in &candidates {
+            if let Some(rank) = crate::traits::meaning_rank(&r.evidence) {
+                let logical = bare_id_of(&r.id).unwrap_or_else(|| r.id.clone());
+                best.entry(logical)
+                    .and_modify(|b| *b = (*b).min(rank))
+                    .or_insert(rank);
+            }
+        }
+        let mut ranks: Vec<usize> = best.into_values().collect();
+        ranks.sort_unstable();
+        ranks
+            .get(crate::traits::MEANING_KEPT.saturating_sub(1))
+            .copied()
+    };
     let mut deduped: Vec<SearchResult> = Vec::with_capacity(candidates.len());
     let mut seen_logical: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -6035,12 +6054,14 @@ pub fn reserve_normative_and_expansion_slots(
             }
             // Dedupe keeps the better-scored twin; it inherits the better
             // meaning rank, and a twin found only through the graph gives way
-            // to a direct twin that has one, so dedupe never drops the
+            // to a direct twin that will be kept, so dedupe never drops the
             // guarantee.
             Some(&kept) => {
                 if let Some(rank) = crate::traits::meaning_rank(&r.evidence) {
                     if !crate::traits::is_direct_match(&deduped[kept].evidence) {
-                        deduped[kept] = r;
+                        if kept_rank_limit.is_none_or(|l| rank <= l) {
+                            deduped[kept] = r;
+                        }
                     } else if crate::traits::meaning_rank(&deduped[kept].evidence)
                         .is_none_or(|k| rank < k)
                     {
@@ -6080,15 +6101,12 @@ pub fn reserve_normative_and_expansion_slots(
     });
     let pinned: Vec<SearchResult> = pinned.into_iter().take(limit).collect();
     let cap = limit - pinned.len();
-    // A kept rule or fact uses one of the normative places, so the page keeps
-    // the same room for code and documents as before, e.g. an exact symbol
-    // found only by the keyword list.
+    // A kept rule or fact uses one of the normative places, even one past
+    // `MAX_NORMATIVE_DISTANCE`, so the page keeps the same room for code and
+    // documents as before, e.g. an exact symbol found only by the keyword list.
     let pinned_normative = pinned
         .iter()
-        .filter(|r| {
-            NORMATIVE_MEMORY_TYPES.contains(&r.payload.memory_type.as_str())
-                && r.score <= MAX_NORMATIVE_DISTANCE
-        })
+        .filter(|r| NORMATIVE_MEMORY_TYPES.contains(&r.payload.memory_type.as_str()))
         .count();
 
     let mut normative_primaries: Vec<SearchResult> = Vec::new();

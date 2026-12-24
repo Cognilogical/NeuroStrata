@@ -37217,6 +37217,45 @@ fn kept_rules_leave_the_last_normative_place_to_another_rule() {
     assert_eq!(sorted_ids(&page), ["c1", "c2", "r1", "r5", "r6"]);
 }
 
+/// Kept rules past `MAX_NORMATIVE_DISTANCE` still use normative places, so
+/// an exact symbol keeps its place on the page.
+#[test]
+fn far_kept_rules_still_use_the_normative_places() {
+    use crate::traits::EvidenceKind::DirectMatch;
+    let mut rows = vec![
+        slot_row("c1", "code_ast", 0.10, DirectMatch),
+        slot_row("r1", "rule", 0.20, DirectMatch),
+        slot_row("r2", "rule", 0.30, DirectMatch),
+        slot_row("r3", "rule", 0.40, DirectMatch),
+        slot_row("r5", "rule", 0.85, DirectMatch),
+        slot_row("r6", "rule", 0.86, DirectMatch),
+    ];
+    ranked(&mut rows, &[("r6", 1), ("r5", 2)]);
+    let page = super::reserve_normative_and_expansion_slots(rows, 5);
+    assert_eq!(sorted_ids(&page), ["c1", "r1", "r2", "r5", "r6"]);
+}
+
+/// A graph-only twin keeps its place when its direct twin ranks outside the
+/// two kept rows, as it did before meaning ranks.
+#[test]
+fn a_graph_twin_keeps_its_place_when_the_direct_twin_is_not_kept() {
+    use crate::traits::EvidenceKind::{DirectMatch, OneHop};
+    let mut rows = vec![
+        slot_row("r1", "rule", 0.10, DirectMatch),
+        slot_row("r2", "rule", 0.20, DirectMatch),
+        slot_row("r3", "rule", 0.30, DirectMatch),
+        slot_row("r4", "rule", 0.40, DirectMatch),
+        slot_row("r5", "rule", 0.45, DirectMatch),
+        slot_row("hyb::2::code", "code_ast", 0.05, OneHop),
+        slot_row("hyb::3::code", "code_ast", 0.65, DirectMatch),
+    ];
+    ranked(&mut rows, &[("r1", 1), ("r2", 2), ("hyb::3::code", 40)]);
+    let page = super::reserve_normative_and_expansion_slots(rows, 5);
+    let ids = result_ids(&page);
+    assert!(ids.contains(&"hyb::2::code".to_string()), "{ids:?}");
+    assert!(!ids.contains(&"hyb::3::code".to_string()), "{ids:?}");
+}
+
 /// Dedupe keeps the better-scored twin of a logical id. It inherits the
 /// dropped twin's better meaning rank, and a twin found only through the
 /// graph gives way to a direct twin that has one.
