@@ -227,7 +227,7 @@ The `cfg(test)` forms are used where only tests consume the item (the crate is a
 | `LEGACY_NODE_TABLE`                     | const  | 13603-13603 | —   | private | `pub(in crate::store::ladybug)` | tests: ladybug/store_migration.rs:5085 | `#[cfg(test)] use` |
 | `REBUILD_STATE_TABLE`                   | const  | 13609-13611 | —   | private | `pub(in crate::store::ladybug)` | tests: ladybug/store_migration.rs:2319 | `#[cfg(test)] use` |
 | `rebuild_rel_table`                     | fn     | 13613-13615 | —   | private | private                         | only its own file                      | none               |
-| `legacy_rel_table`                      | fn     | 13616-13618 | —   | private | private                         | only its own file                      | none               |
+| `legacy_rel_table`                      | fn     | 13616-13618 | —   | private | `pub(in crate::store::ladybug)` | tests: ladybug/store_migration.rs:9845 | `#[cfg(test)] use` |
 | `rebuild_state_table_exists`            | fn     | 13982-13989 | —   | private | private                         | only its own file                      | none               |
 | `retire_artifact`                       | fn     | 14007-14024 | —   | private | private                         | only its own file                      | none               |
 | `ensure_artifact_names_free`            | fn     | 14026-14044 | —   | private | private                         | only its own file                      | none               |
@@ -422,7 +422,7 @@ No local Rust builds: format, compile, lint and test evidence come from CI. Pyth
 
 ## 7. Testing: faults, properties, mutation, fuzzing
 
-Tools, versions and controls follow `2026-12-23-store-test-strength-design.md` and its plan. None of this goes into a move PR, and no production code changes.
+Tools, versions and controls follow `2026-12-23-store-test-strength-design.md` and its plan. None of this goes into a move PR, and no production behaviour changes. One exception to leaving production source alone: the `RenameLog::rollback` call could only be reached by adding a `fault_injected!(RebuildAfterSwap)` switch inside the rebuild swap, which compiles to `false` outside tests.
 
 ### T-identity and T-migration: required faults, before the move
 

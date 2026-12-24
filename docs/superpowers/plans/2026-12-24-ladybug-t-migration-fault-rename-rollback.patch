@@ -1,0 +1,10 @@
+--- a/src/store/ladybug.rs
++++ b/src/store/ladybug.rs
+@@ -14884,7 +14884,6 @@
+         Ok(())
+     })();
+     if let Err(error) = swap {
+-        renames.rollback(conn);
+         return Err(error);
+     }
+ 

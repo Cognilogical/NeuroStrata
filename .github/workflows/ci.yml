@@ -283,6 +283,27 @@ jobs:
         shell: bash
         run: cargo nextest run --locked -p neurostrata-mcp --partition slice:${{ matrix.shard }}/4 --test-threads=1
 
+      # Test-identity evidence for each store slice: its receipt diffs these
+      # lists against the parent commit's artifact (M3 plan D7).
+      - name: List test identities
+        if: matrix.shard == 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest list --locked -p neurostrata-mcp > nextest-list.txt
+          cargo nextest list --locked -p neurostrata-mcp --run-ignored ignored-only > nextest-ignored-list.txt
+
+      - name: Upload test lists
+        if: matrix.shard == 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-test-lists
+          path: |
+            nextest-list.txt
+            nextest-ignored-list.txt
+          if-no-files-found: error
+          retention-days: 30
+
       # The wasm crate is path-locked to the same workspace but builds its own
       # dep set (wasm-bindgen, tracing); run its unit tests explicitly so a
       # broken --locked resolution or a wasm-only test regression fails CI.
@@ -790,6 +811,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 -I scripts/test_move_store_items.py
           python3 -I scripts/test_verify_store_move.py
           # In a stacked PR `github.base_ref` is the stack's base, not the parent branch.
           python3 -I scripts/verify-store-move.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
