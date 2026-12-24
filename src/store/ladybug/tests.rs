@@ -37195,3 +37195,30 @@ fn mark_meaning_top_tags_the_two_best_direct_vector_ranks() {
         .count();
     assert_eq!(tags, 2);
 }
+
+/// Dedupe keeps the better-scored twin of a logical id; when the dropped
+/// twin was the one kept by meaning, the surviving twin keeps the place.
+#[test]
+fn a_kept_rows_twin_keeps_its_place_after_dedupe() {
+    use crate::traits::EvidenceKind::DirectMatch;
+    let mut rows = vec![
+        slot_row("r1", "rule", 0.10, DirectMatch),
+        slot_row("r2", "rule", 0.20, DirectMatch),
+        slot_row("r3", "rule", 0.30, DirectMatch),
+        slot_row("r4", "rule", 0.40, DirectMatch),
+        slot_row("r5", "rule", 0.45, DirectMatch),
+        slot_row("hyb::2::code", "code_ast", 0.60, DirectMatch),
+        slot_row("hyb::3::code", "code_ast", 0.65, DirectMatch),
+    ];
+    let ranks: std::collections::HashMap<String, (usize, f32)> = [("hyb::3::code", 1)]
+        .into_iter()
+        .map(|(id, rank)| (id.to_string(), (rank, 0.0)))
+        .collect();
+    super::mark_meaning_top(&mut rows, &ranks);
+    let page = super::reserve_normative_and_expansion_slots(rows, 5);
+    assert!(
+        result_ids(&page).contains(&"hyb::2::code".to_string()),
+        "{:?}",
+        result_ids(&page)
+    );
+}

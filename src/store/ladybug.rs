@@ -6040,11 +6040,28 @@ pub fn reserve_normative_and_expansion_slots(
         return Vec::new();
     }
     let mut deduped: Vec<SearchResult> = Vec::with_capacity(candidates.len());
-    let mut seen_logical: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_logical: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for r in candidates {
         let logical = bare_id_of(&r.id).unwrap_or_else(|| r.id.clone());
-        if seen_logical.insert(logical) {
-            deduped.push(r);
+        match seen_logical.get(&logical) {
+            None => {
+                seen_logical.insert(logical, deduped.len());
+                deduped.push(r);
+            }
+            // The kept twin inherits a dropped twin's meaning-top tag, so
+            // dedupe never silently drops the guarantee.
+            Some(&kept) if is_meaning_top(&r) && !is_meaning_top(&deduped[kept]) => {
+                let direct = deduped[kept].evidence.as_mut().and_then(|evs| {
+                    evs.iter_mut()
+                        .find(|e| e.kind == crate::traits::EvidenceKind::DirectMatch)
+                });
+                if let Some(ev) = direct {
+                    ev.derivation
+                        .push(crate::traits::MEANING_TOP_DERIVATION.to_string());
+                }
+            }
+            Some(_) => {}
         }
     }
 
