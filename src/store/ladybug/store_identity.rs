@@ -121,6 +121,42 @@ async fn row_count(store: &LadybugStore) -> i64 {
         .expect("row count query")
 }
 
+async fn store_identity_row_ids(store: &LadybugStore) -> Vec<String> {
+    store
+        .with_conn(|conn| {
+            let mut rows = conn.query("MATCH (s:StoreIdentity) RETURN s.id ORDER BY s.id")?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let row = row.row_result()?;
+                match row.first() {
+                    Some(lbug::Value::String(id)) => ids.push(id.clone()),
+                    other => anyhow::bail!("StoreIdentity.id is not a string: {other:?}"),
+                }
+            }
+            Ok(ids)
+        })
+        .await
+        .expect("StoreIdentity rows query")
+}
+
+fn marker_for_model(model: &str) -> StoreIdentityMarker {
+    StoreIdentityMarker {
+        marker_version: STORE_IDENTITY_MARKER_VERSION,
+        provider: "fastembed".into(),
+        model: model.into(),
+        revision: "onnx".into(),
+        dims: 4,
+        normalization: "unknown".into(),
+        preprocessing: "unknown".into(),
+        distance_metric: "cosine".into(),
+        recorded_at: "2026-12-24T00:00:00Z".into(),
+        adopted_from_provider: None,
+        adopted_from_model: None,
+        adopted_from_dims: None,
+        adopted_at: None,
+    }
+}
+
 /// Seed one row (which writes the vector marker) and return the fixture
 /// with the store dropped, so the next open is a fresh process-equivalent
 /// instance.
@@ -959,4 +995,80 @@ async fn a_failed_adoption_is_non_fatal_and_retried() {
         .expect("the retried adoption records the marker");
     assert_eq!(marker.descriptor(), serving("BGESmallENV15"));
     assert_eq!(marker.adopted_from_model.as_deref(), Some("BGESmallENV15"));
+}
+
+/// #409: the `StoreIdentity` table is single-row. The writer's
+/// `MERGE ... ON CREATE` is idempotent, so a second write for another
+/// descriptor neither adds a second row nor rewrites the first identity.
+#[tokio::test]
+async fn the_store_identity_marker_writer_is_idempotent_and_single_row() {
+    let fx = fixture("single-marker");
+    let store = open(&fx, "BGESmallENV15");
+    store.init("probe").await.expect("init");
+    assert!(
+        store_identity_row_ids(&store).await.is_empty(),
+        "init alone records no marker"
+    );
+
+    let first = marker_for_model("BGESmallENV15");
+    let second = marker_for_model("NomicEmbedTextV15");
+    store
+        .with_conn(move |conn| {
+            write_store_identity_marker(conn, &first)?;
+            write_store_identity_marker(conn, &second)
+        })
+        .await
+        .expect("writing the store identity marker twice succeeds");
+
+    assert_eq!(
+        store_identity_row_ids(&store).await,
+        vec![STORE_IDENTITY_ID.to_string()],
+        "the StoreIdentity table holds exactly one canonical marker row"
+    );
+    let marker = store
+        .read_store_identity_marker()
+        .await
+        .expect("read marker")
+        .expect("the canonical marker stays readable");
+    assert_eq!(
+        marker.model, "BGESmallENV15",
+        "the second write never rewrites the first recorded identity"
+    );
+}
+
+/// #409/#579: a row-identity audit and the first vector upsert share the
+/// store turn; the upsert records one marker while the audit reports the
+/// concurrent write instead of an all-clear.
+#[tokio::test]
+async fn a_concurrent_row_identity_audit_and_first_upsert_keep_one_marker() {
+    let fx = fixture("concurrent-audit-upsert");
+    let store = open(&fx, "BGESmallENV15");
+    store.init("probe").await.expect("init");
+    *store.last_row_identity_audit.lock().unwrap() = None;
+
+    let held = std::sync::Arc::clone(&store.write_lock).lock_owned().await;
+    let audit_fut = store.audit_row_identity_at_init();
+    let upsert_fut = store.upsert("probe", "m1", vector(), payload("owner"));
+    drop(held);
+    let ((), upsert_result) = tokio::join!(audit_fut, upsert_fut);
+    upsert_result.expect("the first vector upsert lands");
+
+    assert_eq!(
+        store_identity_row_ids(&store).await,
+        vec![STORE_IDENTITY_ID.to_string()],
+        "a concurrent audit and first upsert record only one canonical marker"
+    );
+    let marker = store
+        .read_store_identity_marker()
+        .await
+        .expect("read marker")
+        .expect("the first vector records the marker");
+    assert_eq!(marker.descriptor(), serving("BGESmallENV15"));
+    let audit = store
+        .last_row_identity_audit()
+        .expect("the concurrent audit recorded its result");
+    assert!(
+        audit.concurrent_writes,
+        "the upsert during the audit is reported as a concurrent write"
+    );
 }
