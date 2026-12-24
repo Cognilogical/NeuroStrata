@@ -865,12 +865,27 @@ def build(base_root, out_root, config, rustfmt=False):
                 raise MoveError(f"target file is a symlink: {rel}")
             raise MoveError(f"target file exists: {rel}")
 
-    existing = {STORE_MODULE}
+    existing, inline = {STORE_MODULE}, set()
     for item in base_items:
-        if item["kind"] == "mod":
-            existing.add(item["module"] + "::" + _tail(item))
+        if item["kind"] != "mod":
+            continue
+        path = item["module"] + "::" + _tail(item)
+        existing.add(path)
+        # The item's tokens stop at the name; the source says what follows it.
+        source = (base_root / item["file"]).read_text(encoding="utf-8")
+        rest = source[base_tokens[item["key"]][-1].end :]
+        if not re.match(r"(?:\s|//[^\n]*\n|/\*.*?\*/)*;", rest, re.DOTALL):
+            inline.add(path)
     declarations, planned = {}, set()
     for module in sorted({entry["module"] for entry in entries}):
+        node = module
+        while node != STORE_MODULE:
+            if node in inline:
+                raise MoveError(
+                    f"{node} is an inline module: a file at its conventional path "
+                    "would not be compiled"
+                )
+            node = node.rpartition("::")[0]
         chain, node = [], module
         while node != STORE_MODULE and node not in existing and node not in planned:
             parent, _, leaf = node.rpartition("::")

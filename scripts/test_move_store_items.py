@@ -659,6 +659,13 @@ class MoveTest(MoveCase):
         self.assertLess(parent.index("mod a;"), parent.index("use self::a::in_child;"))
         self.assertIn("pub fn in_parent() {}", parent)
 
+    def test_an_inline_module_in_the_destination_chain_is_refused(self):
+        base, head, config = self._move_one("mod migration {}\n\npub fn moved() {}\n")
+        config["items"][0]["file"] = "src/store/ladybug/migration/a.rs"
+        before = self.text(head, ROOT_REL)
+        self.assertRefused(base, head, config, "inline module")
+        self.assertEqual(self.text(head, ROOT_REL), before)
+
     def test_trailing_comment_stays_in_source(self):
         main = (
             "pub fn keep() -> u32 {\n"
