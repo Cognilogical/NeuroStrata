@@ -45,7 +45,7 @@ fn token_config_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+        let home = crate::util::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
         home.join(".config").join("neurostrata")
     }
 }
@@ -838,7 +838,7 @@ fn event_outbox_dir() -> Result<PathBuf, String> {
                 return Ok(parent.join("event-outbox"));
             }
         }
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = crate::util::home_dir() {
             return Ok(home
                 .join(".config")
                 .join("neurostrata")
@@ -966,7 +966,7 @@ pub(crate) fn served_project_root() -> Option<PathBuf> {
     // An unreadable cwd becomes the empty path, which is refused like a
     // filesystem root.
     let cwd = std::env::current_dir().unwrap_or_default();
-    served_root_for(env, &cwd, dirs::home_dir().as_deref())
+    served_root_for(env, &cwd, crate::util::home_dir().as_deref())
 }
 
 fn served_root_for(env: Option<PathBuf>, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
@@ -3808,7 +3808,7 @@ mod tests {
                 path.display()
             );
         }
-        let real = dirs::home_dir()
+        let real = crate::util::home_dir()
             .unwrap_or_default()
             .join(".config")
             .join("neurostrata")
@@ -6113,6 +6113,9 @@ mod tests {
         // As file_touch_plan builds it for memories stored under "NS", in a
         // request without a principal header.
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Windows keeps the temp folder inside the home folder, and a folder
+        // there without a project marker is refused.
+        let _home = crate::rebac::tests::HomeGuard::empty();
         let caller = request_authenticated_principal(&axum::http::HeaderMap::new());
         let scope = |session: &str, agent: Option<&str>| {
             crate::server::as_principal(&caller, || SessionScope::new("NS", session, agent))
@@ -6130,7 +6133,10 @@ mod tests {
             "namespace": "ns", "session_id": "s1", "folder": root.to_string_lossy(),
             "kind": "start", "reason": "clear"
         });
-        let _ = mcp_rpc(&state, axum::http::HeaderMap::new(), report_request(body)).await;
+        let reply = reply_json(
+            &mcp_rpc(&state, axum::http::HeaderMap::new(), report_request(body)).await,
+        );
+        assert_eq!(reply["ok"], true, "the clear: {reply}");
         assert!(!state.delivered.is_delivered(&scope("s1", None), "m1#abc"));
         assert!(!state
             .delivered
@@ -6224,11 +6230,18 @@ mod tests {
         /// The namespace's project root: reports must come from it to be
         /// applied at all (F0374).
         root: std::path::PathBuf,
+        // Declared before `_base` so it drops while `_base` still holds the
+        // env lock.
+        _home: crate::rebac::tests::HomeGuard,
         _base: crate::test_support::BasePrincipal,
     }
 
     impl LedgerRoutes {
         async fn new(tag: &str) -> Self {
+            let base = crate::test_support::base_principal("admin");
+            // Windows keeps the temp folder inside the home folder, and a
+            // folder there without a project marker is refused.
+            let home = crate::rebac::tests::HomeGuard::empty();
             let root = scratch_root(tag);
             std::fs::create_dir_all(&root).unwrap();
             let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
@@ -6253,7 +6266,8 @@ mod tests {
             Self {
                 state,
                 root,
-                _base: crate::test_support::base_principal("admin"),
+                _home: home,
+                _base: base,
             }
         }
 
@@ -6268,22 +6282,35 @@ mod tests {
             headers
         }
 
+        /// A report the call skipped leaves the ledger as it was, which
+        /// some checks cannot tell from a resume; a skip still answers with
+        /// a reply, so its body is checked.
+        fn assert_applied(reply: &serde_json::Value, what: &str) {
+            let body = reply_json(reply);
+            assert_eq!(body["ok"], true, "{what}: {body}");
+            assert!(body["skipped"].is_null(), "{what}: {body}");
+        }
+
         /// A start of session `s1` for `reason`, over POST /mcp.
         async fn report(&self, who: Option<&'static str>, reason: &str) {
+            use axum::response::IntoResponse;
             let event = serde_json::json!({
                 "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "start", "reason": reason, "recall_only": true
             });
-            mcp_rpc(&self.state, Self::headers(who), report_request(event)).await;
+            let reply = mcp_rpc(&self.state, Self::headers(who), report_request(event)).await;
+            Self::assert_applied(&reply, &format!("report {reason}"));
         }
 
         /// An end of session `s1`, over POST /mcp.
         async fn end(&self, who: Option<&'static str>) {
+            use axum::response::IntoResponse;
             let event = serde_json::json!({
                 "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "end", "recall_only": true
             });
-            mcp_rpc(&self.state, Self::headers(who), report_request(event)).await;
+            let reply = mcp_rpc(&self.state, Self::headers(who), report_request(event)).await;
+            Self::assert_applied(&reply, "end");
         }
 
         /// The ids one file touch of session `s1` sends, over POST /mcp.
@@ -6874,6 +6901,9 @@ mod tests {
     async fn session_report_ignores_body_session_id_for_the_principal() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "anonymous");
+        // Windows keeps the temp folder inside the home folder, and a folder
+        // there without a project marker is refused.
+        let _home = crate::rebac::tests::HomeGuard::empty();
 
         let root = scratch_root("session-event-body-principal");
         std::fs::create_dir_all(&root).unwrap();

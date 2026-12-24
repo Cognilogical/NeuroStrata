@@ -32,9 +32,11 @@ let failedEventName
 // The event being handled, so the catch can reply in the right hook shape.
 let currentEvent = null
 
+// Rejects when the write fails, so a reply that was not written is never
+// confirmed (hookReplyWritten runs only after a successful write).
 const writeStdout = (text) =>
-  new Promise((resolve) => {
-    process.stdout.write(text, () => resolve())
+  new Promise((resolve, reject) => {
+    process.stdout.write(text, (err) => (err ? reject(err) : resolve()))
   })
 
 function asString(value) {
@@ -326,6 +328,8 @@ async function main() {
     perEventProcess: true,
     projectDir
   })
+  // One event per process: confirm file memory only once the reply is out.
+  mod.deferHookReplyConfirmation?.()
   const handler =
     plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
   const name = eventName(event)
@@ -337,6 +341,7 @@ async function main() {
     const shaped =
       name === 'Stop' || name === 'SubagentStop' ? stopReply(reply) : reply
     await writeStdout(JSON.stringify(shaped))
+    await mod.hookReplyWritten?.()
     return
   }
   let out
@@ -406,6 +411,7 @@ ${lifecycleText}`
       : lifecycleText
   }
   await writeStdout(JSON.stringify(out))
+  await mod.hookReplyWritten?.()
 }
 main().catch(async (err) => {
   const reason = String(err)
