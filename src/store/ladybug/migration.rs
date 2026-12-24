@@ -1,7 +1,9 @@
 mod catalog;
 mod codec;
+mod legacy_alias;
 mod namespace;
 mod namespace_recovery;
+mod rebuild;
 mod schema;
 
 pub(super) use self::catalog::inspect_memory_embedding_and_count;
@@ -46,3 +48,30 @@ pub(super) use self::namespace_recovery::NAMESPACE_RECOVERY_OWNER_TOKEN;
 pub(super) use self::namespace_recovery::NAMESPACE_RECOVERY_SENTINEL_ID;
 #[cfg(test)]
 pub(super) use self::namespace_recovery::NAMESPACE_RECOVERY_STATE_TABLE;
+
+pub(super) use self::legacy_alias::alias_migration_complete;
+pub(super) use self::legacy_alias::exact_prefixed_bare_row;
+pub(super) use self::legacy_alias::generation_is_closed;
+pub(super) use self::legacy_alias::legacy_alias_in_conn;
+pub(super) use self::legacy_alias::legacy_alias_in_conn_for_upsert;
+pub(super) use self::legacy_alias::migrate_legacy_id_aliases;
+pub(super) use self::legacy_alias::read_legacy_alias_pairs;
+pub(super) use self::legacy_alias::retire_legacy_alias;
+pub(super) use self::legacy_alias::staging_marker_state;
+pub(super) use self::legacy_alias::StagingMarkerState;
+#[cfg(test)]
+pub(super) use self::legacy_alias::ALIAS_MIGRATION_OWNER_TOKEN;
+#[cfg(test)]
+pub(super) use self::legacy_alias::ALIAS_MIGRATION_SENTINEL_ID;
+pub(super) use self::legacy_alias::ALIAS_MIGRATION_STATE_TABLE;
+#[cfg(test)]
+pub(super) use self::rebuild::derived_legacy_id;
+pub(super) use self::rebuild::has_pending_rebuild_artifacts;
+#[cfg(test)]
+pub(super) use self::rebuild::legacy_rel_table;
+pub(super) use self::rebuild::rebuild_memory_table_with_id_key;
+pub(super) use self::rebuild::recover_interrupted_rebuild;
+#[cfg(test)]
+pub(super) use self::rebuild::LEGACY_NODE_TABLE;
+#[cfg(test)]
+pub(super) use self::rebuild::REBUILD_STATE_TABLE;
