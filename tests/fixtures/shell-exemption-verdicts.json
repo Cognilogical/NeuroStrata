@@ -243,6 +243,13 @@
     { "name": "exec_command command field only", "action_type": "exec_command", "payload": "{\"command\":\"ls\"}", "exempt": false },
     { "name": "exec_command escaped shell key", "action_type": "exec_command", "payload": "{\"cmd\":\"ls\",\"\\u0073hell\":\"/tmp/x\"}", "exempt": false },
     { "name": "exec_command raw read-only command", "action_type": "exec_command", "payload": "ls -la", "exempt": true },
-    { "name": "exec_command raw mutating command", "action_type": "exec_command", "payload": "rm -rf src", "exempt": false }
+    { "name": "exec_command raw mutating command", "action_type": "exec_command", "payload": "rm -rf src", "exempt": false },
+    { "name": "git status plain", "payload": "git status", "exempt": true },
+    { "name": "nbsp hides git config flag in a -C path", "payload": "git -C x\u00a0-c\u00a0core.fsmonitor=calc status", "exempt": false },
+    { "name": "nbsp hides git diff output flag", "payload": "git diff HEAD\u00a0--output=out.txt", "exempt": false },
+    { "name": "nbsp after git status", "payload": "git status\u00a0", "exempt": false },
+    { "name": "json nbsp hides git config flag", "payload": "{\"command\":\"git -C x\\u00a0-c\\u00a0core.fsmonitor=calc status\"}", "exempt": false },
+    { "name": "line separator hides git config flag", "payload": "git -C x\u2028-c\u2028core.fsmonitor=calc status", "exempt": false },
+    { "name": "exec_command nbsp hides git config flag", "action_type": "exec_command", "payload": "{\"cmd\":\"git -C x\\u00a0-c\\u00a0core.fsmonitor=calc status\"}", "exempt": false }
   ]
 }

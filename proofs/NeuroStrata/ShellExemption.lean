@@ -850,9 +850,23 @@ theorem optAll_some_false (l : List (Option Bool)) (h : some false ∈ l) :
           have : v ≠ true := fun e => ih m (by rw [ho, e])
           cases b <;> simp_all [optAll]
 
+/-- Rust `is_odd_whitespace`: whitespace that is not a shell blank, the union
+    of Rust `char::is_whitespace` and JavaScript `\s` minus space, tab and
+    LF. PowerShell splits words on some of these (U+00A0), so a word here
+    could hide a flag there. -/
+def oddWhitespace (c : Char) : Bool :=
+  c == '\x0B' || c == '\x0C' || c == '\r' || c == '\u0085' || c == '\u00A0' ||
+  c == '\u1680' || (0x2000 ≤ c.toNat && c.toNat ≤ 0x200A) || c == '\u2028' ||
+  c == '\u2029' || c == '\u202F' || c == '\u205F' || c == '\u3000' ||
+  c == '\uFEFF'
+
+/-- Whole-command verdict. The odd-whitespace check comes first and covers
+    every arm, so it answers `some false` even for heads outside the
+    read-only allowlist (Rust refuses those commands before segmenting). -/
 def readOnlyCommandVerdict (cmd : String) : Option Bool :=
   let raw := cmd.toList
-  if raw.contains '`' || (String.ofList raw).contains "$(" then some false
+  if raw.any oddWhitespace then some false
+  else if raw.contains '`' || (String.ofList raw).contains "$(" then some false
   else
     let t := stripHarmlessRedirects raw
     let segs := (splitOn isSegSep t).filter (fun s => s.any (! isShellBlank ·))
@@ -860,6 +874,13 @@ def readOnlyCommandVerdict (cmd : String) : Option Bool :=
     else if hasLoneAmp t then some false
     else if segs.isEmpty then some false
     else optAll (segs.map segmentVerdict)
+
+/-- A command holding odd whitespace anywhere is never exempt, whatever its
+    head. -/
+theorem readOnlyCommandVerdict_odd_whitespace_nonexempt (cmd : String)
+    (h : cmd.toList.any oddWhitespace = true) :
+    readOnlyCommandVerdict cmd = some false := by
+  simp [readOnlyCommandVerdict, h]
 
 /-- Any `>` or `<` left after the harmless-redirect strip, whatever its
     target, makes the whole-command verdict non-exempt. -/
@@ -959,7 +980,13 @@ def readOnlyParityCases : List (String × String) :=
     ("semi_fd2_devnull", "ls;2>/dev/null cat a"),
     ("pipe_fd2_devnull", "ls|2>/dev/null cat a"),
     ("andand_fd2_devnull", "ls&&2>/dev/null cat a"),
-    ("semi_fd2_file", "ls;2>err cat a") ]
+    ("semi_fd2_file", "ls;2>err cat a"),
+    ("git_nbsp_config", "git -C x\u00A0-c\u00A0core.fsmonitor=calc status"),
+    ("git_nbsp_output", "git diff HEAD\u00A0--output=out.txt"),
+    ("git_status_nbsp", "git status\u00A0"),
+    ("git_lsep_config", "git -C x\u2028-c\u2028core.fsmonitor=calc status"),
+    ("ls_cr", "ls\r"), ("ls_nel", "ls\u0085-la"), ("cat_bom", "cat a\uFEFF"),
+    ("ls_vt", "ls\x0B-la"), ("ls_ideographic", "ls\u3000-la") ]
 
 /-- On every parity case, a command the read-only model exempts is also
     exempt under the token denylist `evaluateShellExemption`. -/

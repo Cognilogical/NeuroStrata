@@ -6680,6 +6680,15 @@ function trimShellBlanks(text) {
         end--;
     return text.slice(start, end);
 }
+const ODD_WHITESPACE = /[\v\f\r\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
+/** Whitespace that is not a shell blank: the union of Rust
+ *  `char::is_whitespace` and JavaScript `\s`, minus space, tab and LF. A
+ *  shell may split words on some of these (PowerShell does on U+00A0), so a
+ *  command holding one is never exempt. Mirrors
+ *  `src/formal_kernel.rs::is_odd_whitespace`. */
+export function isOddWhitespace(ch) {
+    return ch.length === 1 && ODD_WHITESPACE.test(ch);
+}
 /** RFC 8259 insignificant whitespace: space, tab, LF, CR. Used only to find
  *  a JSON envelope. Mirrors `src/formal_kernel.rs::is_json_whitespace`. */
 function isJsonWhitespace(ch) {
@@ -6717,6 +6726,14 @@ const RG_DENIED_FLAGS = [
 ];
 /** `-z` (`--search-zip`) may sit in a short-flag bundle such as `-nz`.
  *  Mirrors `src/formal_kernel.rs::is_rg_denied_arg`. */
+/** find's actions that run commands, delete, or write files. The `-f`
+ *  token denylist masks `-fls` and `-fprint*` today; they stay listed so a
+ *  change to that denylist cannot open them. Mirrors
+ *  `src/formal_kernel.rs::is_find_denied_arg`. */
+export function isFindDeniedArg(arg) {
+    return (['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fls'].includes(arg) ||
+        arg.startsWith('-fprint'));
+}
 function isRgDeniedArg(arg) {
     return (RG_DENIED_FLAGS.some((flag) => arg === flag || arg.startsWith(`${flag}=`)) ||
         (arg.startsWith('-') && !arg.startsWith('--') && arg.includes('z')));
@@ -6923,9 +6940,8 @@ export function isZeroActionExemptShellSegment(segment) {
         return true;
     if (bin === 'rg')
         return !args.some(isRgDeniedArg);
-    // find's actions that run commands, delete, or write files.
     if (bin === 'find')
-        return !args.some((arg) => ['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fls'].includes(arg) || arg.startsWith('-fprint'));
+        return !args.some(isFindDeniedArg);
     return false;
 }
 /** A character after which an fd number starts a new word: a blank or a
@@ -7046,6 +7062,11 @@ export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
             command = pick(parsed.command) ?? pick(parsed.cmd) ?? '';
         }
     }
+    // Every arm splits words on shell blanks only, but PowerShell also splits
+    // on Unicode whitespace: `git -C x\u00a0-c\u00a0core.fsmonitor=calc status`
+    // is one word here and a `-c` flag there. Such a command is never exempt.
+    if (ODD_WHITESPACE.test(command))
+        return false;
     if (command.includes('`') || command.includes('$('))
         return false;
     const cmd = trimShellBlanks(stripHarmlessRedirects(command));

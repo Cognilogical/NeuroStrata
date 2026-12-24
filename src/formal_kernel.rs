@@ -5004,6 +5004,12 @@ fn shell_exemption_verdict(payload: &str, exec_command: bool) -> bool {
     } else {
         payload.to_string()
     };
+    // Every arm splits words on shell blanks only, but PowerShell also splits
+    // on Unicode whitespace: `git -C x\u{a0}-c\u{a0}core.fsmonitor=calc status`
+    // is one word here and a `-c` flag there. Such a command is never exempt.
+    if command.chars().any(is_odd_whitespace) {
+        return false;
+    }
     if command.contains('`') || command.contains("$(") {
         return false;
     }
@@ -5040,6 +5046,30 @@ fn is_json_whitespace(c: char) -> bool {
 /// Mirrors `plugins/core/index.ts::isShellBlank`.
 fn is_shell_blank(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n')
+}
+
+/// Whitespace that is not a shell blank: the union of Rust
+/// `char::is_whitespace` and JavaScript `\s`, minus space, tab and LF. A
+/// shell may split words on some of these (PowerShell does on U+00A0), so a
+/// command holding one is never exempt. Mirrors
+/// `plugins/core/index.ts::isOddWhitespace` and the Lean `oddWhitespace`.
+fn is_odd_whitespace(c: char) -> bool {
+    matches!(c, '\u{2000}'..='\u{200A}')
+        || matches!(
+            c,
+            '\u{0B}'
+                | '\u{0C}'
+                | '\r'
+                | '\u{85}'
+                | '\u{A0}'
+                | '\u{1680}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+        )
 }
 
 /// A character that ends a redirect target word: a blank or a shell
@@ -5747,15 +5777,19 @@ fn is_exempt_segment(segment: &str) -> bool {
         }
         "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" => true,
         "rg" => !args.iter().any(|a| is_rg_denied_arg(a)),
-        // find's actions that run commands, delete, or write files.
-        "find" => !args.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fls"
-            ) || a.starts_with("-fprint")
-        }),
+        "find" => !args.iter().any(|a| is_find_denied_arg(a)),
         _ => false,
     }
+}
+
+/// find's actions that run commands, delete, or write files. The `-f`
+/// token denylist masks `-fls` and `-fprint*` today; they stay listed so a
+/// change to that denylist cannot open them.
+fn is_find_denied_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fls"
+    ) || arg.starts_with("-fprint")
 }
 
 fn is_env_assignment(tok: &str) -> bool {
@@ -5817,4 +5851,39 @@ fn is_disallowed_git_arg(arg: &str) -> bool {
         || arg.starts_with("--upload-pack=")
         || arg == "--receive-pack"
         || arg.starts_with("--receive-pack=")
+}
+
+#[cfg(test)]
+mod shell_exemption_unit_tests {
+    use super::*;
+
+    /// The token denylist masks `-fls` and `-fprint*` in every whole-command
+    /// verdict, so only a direct test of the predicate pins them.
+    #[test]
+    fn find_denied_arg_names_every_find_action() {
+        for arg in [
+            "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0",
+            "-fprintf",
+        ] {
+            assert!(is_find_denied_arg(arg), "{arg} must be denied");
+        }
+        for arg in ["-name", "-type", "-print", "-print0", "-printf", "-ls", "."] {
+            assert!(!is_find_denied_arg(arg), "{arg} must be allowed");
+        }
+    }
+
+    /// The listed set is exactly the union of `char::is_whitespace` and
+    /// JavaScript `\s` (which adds U+FEFF and lacks U+0085), minus the blanks.
+    #[test]
+    fn odd_whitespace_is_the_union_minus_shell_blanks() {
+        for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
+            let union = c.is_whitespace() || c == '\u{FEFF}';
+            assert_eq!(
+                is_odd_whitespace(c),
+                union && !is_shell_blank(c),
+                "U+{:04X}",
+                c as u32
+            );
+        }
+    }
 }

@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 4,519-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 4,528-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -159,7 +159,7 @@ fn repo_root() -> PathBuf {
 /// executable's output, and its per-section asserts pin each section. So a
 /// drift shows up as a failed assertion, not as a silently wrong capacity;
 /// keep this number in sync when a section is added.
-const CANONICAL_TRUTH_TABLE_LINES: usize = 4519;
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4528;
 
 /// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
@@ -1552,6 +1552,21 @@ fn generate_rust_truth_table() -> Vec<String> {
         ("pipe_fd2_devnull", "ls|2>/dev/null cat a"),
         ("andand_fd2_devnull", "ls&&2>/dev/null cat a"),
         ("semi_fd2_file", "ls;2>err cat a"),
+        (
+            "git_nbsp_config",
+            "git -C x\u{a0}-c\u{a0}core.fsmonitor=calc status",
+        ),
+        ("git_nbsp_output", "git diff HEAD\u{a0}--output=out.txt"),
+        ("git_status_nbsp", "git status\u{a0}"),
+        (
+            "git_lsep_config",
+            "git -C x\u{2028}-c\u{2028}core.fsmonitor=calc status",
+        ),
+        ("ls_cr", "ls\r"),
+        ("ls_nel", "ls\u{85}-la"),
+        ("cat_bom", "cat a\u{feff}"),
+        ("ls_vt", "ls\u{0b}-la"),
+        ("ls_ideographic", "ls\u{3000}-la"),
     ] {
         lines.push(format!(
             "SHELL_READONLY|{}|{}",
@@ -1846,8 +1861,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     // below is the real check. Section-count assertions pin the breakdown.
     assert_eq!(
         rust_lines.len(),
-        4519,
-        "expected 4519 canonical lines; section asserts below are authoritative"
+        4528,
+        "expected 4528 canonical lines; section asserts below are authoritative"
     );
 
     // Section-count verification (authoritative breakdown; matches generation
@@ -2043,8 +2058,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("SHELL_READONLY").unwrap_or(&0),
-        92,
-        "expected 92 SHELL_READONLY rows"
+        101,
+        "expected 101 SHELL_READONLY rows"
     );
     assert_eq!(
         *section_counts

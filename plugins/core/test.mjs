@@ -10629,10 +10629,45 @@ describe('shell-exemption corpus (#314/#315)', () => {
       const p = c.payload
       if (c.action_type !== undefined || p.trim() === '') continue
       if (p.trimStart().startsWith('{') || /[;&|\n\r<>`]|\$\(/.test(p)) continue
+      // Odd whitespace is refused for the whole command, before segmenting.
+      if ([...p].some(mod.isOddWhitespace)) continue
       assert.equal(seg(p), c.exempt, `segment case: ${c.name} (${p})`)
       segmentChecked++
     }
     assert.ok(segmentChecked >= 50, `segment cases checked: ${segmentChecked}`)
+  })
+
+  it('denies every find action in the predicate itself', async () => {
+    // The -f token denylist masks -fls and -fprint* in every whole-command
+    // verdict, so only a direct test of the predicate pins them.
+    const { isFindDeniedArg } = await import('./dist/index.js')
+    for (const arg of [
+      '-exec',
+      '-execdir',
+      '-ok',
+      '-okdir',
+      '-delete',
+      '-fls',
+      '-fprint',
+      '-fprint0',
+      '-fprintf'
+    ])
+      assert.equal(isFindDeniedArg(arg), true, `${arg} must be denied`)
+    for (const arg of ['-name', '-type', '-print', '-print0', '-printf', '-ls'])
+      assert.equal(isFindDeniedArg(arg), false, `${arg} must be allowed`)
+  })
+
+  it('odd whitespace is JS \\s plus U+0085, minus the shell blanks', async () => {
+    // Rust char::is_whitespace adds U+0085 to \s and lacks U+FEFF; the
+    // kernel test checks the same set against Rust's side.
+    const { isOddWhitespace } = await import('./dist/index.js')
+    for (let cp = 0; cp <= 0xffff; cp++) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue
+      const ch = String.fromCharCode(cp)
+      const union = /\s/.test(ch) || ch === '\u0085'
+      const blank = ch === ' ' || ch === '\t' || ch === '\n'
+      assert.equal(isOddWhitespace(ch), union && !blank, `U+${cp.toString(16)}`)
+    }
   })
 
   it('stays linear on long blank, digit and env-prefix runs', async () => {
