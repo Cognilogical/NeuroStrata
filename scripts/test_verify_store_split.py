@@ -8651,7 +8651,13 @@ class ImportRuleTests(unittest.TestCase):
 
     def test_super_use_inside_a_body(self) -> None:
         self.tree("mod a;\nfn h() {}\n", a="fn f() { use super::h; h() }\n")
-        self.refused("ladybug/a.rs:1", "super:: outside a use")
+        self.assertEqual(
+            self.cycles(1),
+            [
+                "import refused: src/store/ladybug/a.rs:1: import inside a body: super::h",
+                "import refused: src/store/ladybug/a.rs:1: super:: outside a use",
+            ],
+        )
 
     def test_root_use_must_write_self_before_a_child(self) -> None:
         for statement, reason in (
@@ -8953,6 +8959,54 @@ class ImportRuleTests(unittest.TestCase):
                     "mod a;\nenum Kind { One }\n", a=f"{statement}\n"
                 )
                 self.refused("ladybug/a.rs:1", "re-exports an import")
+
+    def test_a_use_inside_a_body_is_parsed_like_any_other(self) -> None:
+        for statement in (
+            "use crate::store::{ladybug::g};",
+            "use crate::{store::ladybug::g};",
+            "use crate::{store::{ladybug}};",
+            "use crate::store as s;",
+            "use crate::{store as s};",
+            "use crate as root;",
+            "use ::neurostrata_mcp::store::{ladybug::g};",
+            "use crate::store::{g as h};",
+            "use super::{b::g};",
+        ):
+            with self.subTest(statement=statement):
+                self.tree(
+                    "mod a;\nmod b;\nuse self::b::g;\n",
+                    a=f"fn f() {{ {statement} }}\n",
+                    b="pub(super) fn g() {}\n",
+                )
+                messages = self.cycles(1)
+                self.assertTrue(
+                    messages and all("import refused" in m for m in messages),
+                    messages,
+                )
+
+    def test_a_body_use_built_by_a_macro_is_refused(self) -> None:
+        for statement in (
+            "use $crate::store as s;",
+            "use $crate::{store as s};",
+            "use $crate as root;",
+            "use crate::$name as s;",
+            "use $path;",
+            "use $($part)*;",
+        ):
+            with self.subTest(statement=statement):
+                self.tree(
+                    "mod a;\n",
+                    a=f"macro_rules! m {{ () => {{ {statement} }}; }}\n",
+                )
+                self.refused("ladybug/a.rs:1", "import inside a body: ")
+
+    def test_a_body_use_outside_ladybug_is_left_alone(self) -> None:
+        self.tree(
+            "mod a;\n",
+            a="fn f() {\n    use crate::store::{wal_header::Probe, wal_accounting as w};\n"
+            "    use crate::config as settings;\n    use std::fmt::*;\n}\n",
+        )
+        self.accepted()
 
     # --- owners and cycles ---
 

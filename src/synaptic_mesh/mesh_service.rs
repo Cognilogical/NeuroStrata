@@ -30,7 +30,7 @@ use super::storage_api::StorageApi;
 /// method on `MeshContext`: an ambient-reading constructor on the context
 /// struct invited handlers to reach for it (slice-2b checker landmine).
 pub fn conventional_base_root() -> PathBuf {
-    dirs::home_dir()
+    crate::util::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".NeuroStrata")
         .join("synaptic-mesh")
@@ -64,7 +64,7 @@ pub fn resolve_node_id_at(home: &Path) -> String {
 
 /// The call-site wrapper: resolves the local home once, then delegates.
 pub fn resolve_node_id() -> String {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home = crate::util::home_dir().unwrap_or_else(|| PathBuf::from("."));
     resolve_node_id_at(&home)
 }
 

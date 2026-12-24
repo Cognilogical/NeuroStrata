@@ -60,9 +60,11 @@ const RUNNER_DIR = dirname(fileURLToPath(import.meta.url));
 const HARNESS = basename(RUNNER_DIR);
 let currentEvent = null;
 
+// Rejects when the write fails, so a reply that was not written is never
+// confirmed (hookReplyWritten runs only after a successful write).
 const writeStdout = (text) =>
-  new Promise((resolve) => {
-    process.stdout.write(text, () => resolve());
+  new Promise((resolve, reject) => {
+    process.stdout.write(text, (err) => (err ? reject(err) : resolve()));
   });
 
 function eventName(event) {
@@ -237,6 +239,8 @@ async function main() {
     // One process per event: skip the capability probe (see initialize).
     await init({ config: { ...envConfig, ...config }, perEventProcess: true, projectDir });
   }
+  // One event per process: confirm file memory only once the reply is out.
+  mod.deferHookReplyConfirmation?.();
   const handler =
     mod.handleHookEvent ??
     plugin?.handleHookEvent ??
@@ -252,6 +256,8 @@ async function main() {
     const out =
       name === "Stop" || name === "SubagentStop" ? stopReply(reply) : reply;
     await writeStdout(JSON.stringify(out));
+    // The reply is out: its file memory now counts as delivered.
+    await mod.hookReplyWritten?.();
     return;
   }
   if (["PreToolUse", "Stop", "SubagentStop", "SubagentStart"].includes(name)) {
@@ -264,6 +270,7 @@ async function main() {
       const out =
         name === "Stop" || name === "SubagentStop" ? stopReply(reply) : reply;
       await writeStdout(JSON.stringify(out));
+      await mod.hookReplyWritten?.();
       return;
     }
     if (name === "Stop" && typeof event.transcript === "string") {

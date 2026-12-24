@@ -8289,7 +8289,7 @@ fn session_home_dirs() -> Vec<std::path::PathBuf> {
             .unwrap_or_else(|p| p.into_inner())
             .clone(),
     );
-    homes.extend(dirs::home_dir());
+    homes.extend(crate::util::home_dir());
     homes
 }
 

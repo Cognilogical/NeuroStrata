@@ -161,6 +161,9 @@ tower = { version = "0.5", features = ["util"] }
 # `start_paused` gives bracket timing tests an exact virtual clock, so a
 # no-sleep assertion is deterministic instead of a wall-clock ceiling.
 tokio = { version = "1.53", features = ["test-util"] }
+# Property tests for the pure identity helpers; already in Cargo.lock as a
+# transitive dependency, so the lock diff is this one edge.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 # Canonicalize the nightly verification cfg name used by the formal-kernel
 # `cfg(kani)` gates: register it as a known cfg instead of blanket-allowing.

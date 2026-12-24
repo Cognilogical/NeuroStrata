@@ -376,8 +376,8 @@ export declare class NeuroStrataMCPClient {
      *  epoch is the daemon's generation counter, not this process's guess:
      *  a clear or compaction in another process advances it, so a touch
      *  sends the stale known_epoch and the daemon re-sends what the caller
-     *  may have lost (F0373). Empty after a restart, so the first touch
-     *  re-derives it from the daemon's reply instead of trusting memory. */
+     *  may have lost (F0373). Empty after a restart: the first touch then
+     *  sends no known_epoch and adopts the epoch from the daemon's reply. */
     private contextEpochs;
     /** Daemon memory advisory captured on the last errored tool call, drained by
      *  the plugin's execute.after handler so the agent sees it as a suffix line
@@ -408,9 +408,8 @@ export declare class NeuroStrataMCPClient {
      */
     recallEpochUnsure(): Promise<boolean>;
     /** The daemon's context epoch this process last saw for a session, if
-     *  any. Unknown after a restart: the first touch sends 0 as known_epoch,
-     *  which no real epoch equals, so the daemon re-sends everything once and
-     *  its reply re-derives the value (F0373). */
+     *  any. Unknown after a restart: the touch then sends no known_epoch and
+     *  its reply gives the value (F0373). */
     knownContextEpoch(key: string): number | undefined;
     /** Adopts the daemon's epoch from a file-touch reply. */
     noteContextEpoch(key: string, epoch: unknown): void;
@@ -1157,8 +1156,10 @@ export declare function prefetchMemoriesForFiles(namespace: string, filePaths: s
     agentId?: string | null;
     /** A harness that reports no context reset: every call is stateless. */
     stateless?: boolean;
-    /** The guard may still deny the call (a mutating tool): what it sends
-     *  keeps no other touch from sending it until it is confirmed. */
+    /** Held until confirmed: what it sends counts as delivered only once the
+     *  caller settles it (the guard allowed the call and the agent got the
+     *  reply). Until then it keeps no other touch from sending the same
+     *  memories. */
     pending?: boolean;
 }): Promise<FileRecall[]>;
 /**
@@ -1174,11 +1175,18 @@ export declare function prefetchMemoriesForFile(namespace: string, filePath: str
 /** The recall block of a file touch: one section per file with snippets. */
 export declare function formatFileTouchRecallBlocks(recalls: FileRecall[]): string;
 type RecallRef = Pick<FileRecall, 'path' | 'request'>;
+/** Called by a per-hook runner before it handles its one event; `false`
+ *  turns it back off (tests). */
+export declare function deferHookReplyConfirmation(on?: boolean): void;
+/** Runs the confirmations held back for this process, once. The argument
+ *  is accepted for callers that pass the reply; it is not needed. */
+export declare function hookReplyWritten(_reply?: unknown): Promise<void>;
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled on daemon
- * (local map only as fallback when daemon call fails).
+ * re-inject them. A pending touch (every session touch: the guard may deny an edit, and a
+ * reply may not reach the agent) is settled on the daemon (local map only as
+ * fallback when the daemon call fails).
  */
 export declare function confirmPrefetchDelivery(namespace: string, recalls: RecallRef[]): Promise<void>;
 /**
