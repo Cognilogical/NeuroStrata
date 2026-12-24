@@ -1,0 +1,12 @@
+diff --git a/src/store/ladybug/limits.rs b/src/store/ladybug/limits.rs
+index 16fde9b5..75a5ce8e 100644
+--- a/src/store/ladybug/limits.rs
++++ b/src/store/ladybug/limits.rs
+@@ -796,7 +796,6 @@ pub(super) fn write_timeout() -> std::time::Duration {
+     let secs = std::env::var("NEUROSTRATA_WRITE_TIMEOUT_SECS")
+         .ok()
+         .and_then(|v| v.parse::<u64>().ok())
+-        .filter(|s| *s > 0)
+         .unwrap_or(30);
+     // MEDIUM 4822961571: cap at one year so downstream `Instant` arithmetic
+     // (compute_cap_lock_deadline) never sees an absurd budget; the helper still

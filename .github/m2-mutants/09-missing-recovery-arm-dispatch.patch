@@ -1,0 +1,22 @@
+diff --git a/src/store/ladybug/wal_recovery.rs b/src/store/ladybug/wal_recovery.rs
+index 23d37074..98f2bd08 100644
+--- a/src/store/ladybug/wal_recovery.rs
++++ b/src/store/ladybug/wal_recovery.rs
+@@ -795,7 +795,7 @@ fn open_after_quarantine(
+             break;
+         }
+         match run_recovery_arm(
+-            RecoveryArmId::QuarantineReopen,
++            RecoveryArmId::VerifiedOpen,
+             &ArmRequest {
+                 local_path,
+                 initial_config: None,
+@@ -1442,7 +1442,7 @@ fn open_verified_reopen(request: &ArmRequest) -> Result<Database> {
+ 
+ /// Arm 5 — the reopen after an unreadable WAL was renamed aside.
+ fn open_quarantine_reopen(request: &ArmRequest) -> Result<Database> {
+-    LAST_RECOVERY_ARM.with(|slot| slot.set(Some(RecoveryArmId::QuarantineReopen)));
++    LAST_RECOVERY_ARM.with(|slot| slot.set(Some(RecoveryArmId::VerifiedOpen)));
+     open_in_mode(ArmMode::QuarantineReopen, request)
+ }
+ 

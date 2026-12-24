@@ -1,0 +1,13 @@
+diff --git a/src/store/ladybug/limits.rs b/src/store/ladybug/limits.rs
+index 16fde9b5..e65c24e9 100644
+--- a/src/store/ladybug/limits.rs
++++ b/src/store/ladybug/limits.rs
+@@ -66,7 +66,7 @@ pub(crate) const DEFAULT_BUFFER_POOL_BYTES: u64 = 384 * 1024 * 1024;
+ /// with "Unable to allocate memory! The buffer pool is full". The floor sits
+ /// above the last size that worked because the largest query depends on the
+ /// data, which grows.
+-pub(crate) const MIN_BUFFER_POOL_BYTES: u64 = 128 * 1024 * 1024;
++pub(crate) const MIN_BUFFER_POOL_BYTES: u64 = 96 * 1024 * 1024;
+ 
+ /// The pool size in force, for the error message that tells a caller what to
+ /// change. 0 means the engine sized it.

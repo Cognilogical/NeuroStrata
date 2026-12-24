@@ -1,0 +1,13 @@
+diff --git a/src/store/ladybug/limits.rs b/src/store/ladybug/limits.rs
+index 16fde9b5..05b13958 100644
+--- a/src/store/ladybug/limits.rs
++++ b/src/store/ladybug/limits.rs
+@@ -287,7 +287,7 @@ pub(super) fn current_store_bytes_at(local_path: &std::path::Path) -> u64 {
+ /// Inclusive boundary: a write that lands exactly on the cap fits; one byte
+ /// past it does not. A cap of 0 never refuses.
+ pub(super) fn would_exceed_cap(current: u64, incoming: u64, cap: u64) -> bool {
+-    cap != 0 && current.saturating_add(incoming) > cap
++    cap != 0 && current.saturating_add(incoming) >= cap
+ }
+ 
+ /// Sidecar lock for the byte-cap admission. The in-process writer turn only

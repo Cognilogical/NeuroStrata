@@ -1,0 +1,13 @@
+diff --git a/src/store/ladybug/limits.rs b/src/store/ladybug/limits.rs
+index 16fde9b5..909e841a 100644
+--- a/src/store/ladybug/limits.rs
++++ b/src/store/ladybug/limits.rs
+@@ -832,7 +832,7 @@ pub(super) fn parse_write_queue_wait_ms(raw: Option<&str>) -> u64 {
+     match raw {
+         None => WRITE_QUEUE_WAIT_DEFAULT_MS,
+         Some(value) => match value.trim().parse::<u64>() {
+-            Ok(ms) if ms > 0 => ms.min(WRITE_QUEUE_WAIT_CAP_MS),
++            Ok(ms) => ms.min(WRITE_QUEUE_WAIT_CAP_MS),
+             _ => {
+                 tracing::warn!(
+                     value,

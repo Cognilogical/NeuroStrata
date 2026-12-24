@@ -1,0 +1,10 @@
+name	patch	filters	expected_tests	expected
+01-cap-exact-boundary	.github/m2-mutants/01-cap-exact-boundary.patch	store::ladybug::tests::a_write_exactly_at_the_cap_is_allowed_and_one_byte_over_is_not	store::ladybug::tests::a_write_exactly_at_the_cap_is_allowed_and_one_byte_over_is_not	KILLED
+02-min-buffer-pool-constant	.github/m2-mutants/02-min-buffer-pool-constant.patch	store::ladybug::store_limits_tests::a_pool_below_the_floor_is_raised_and_said_so	store::ladybug::store_limits_tests::a_pool_below_the_floor_is_raised_and_said_so	KILLED
+03-write-queue-wait-cap-constant	.github/m2-mutants/03-write-queue-wait-cap-constant.patch	store::ladybug::tests::write_queue_wait_parses_every_shape	store::ladybug::tests::write_queue_wait_parses_every_shape	KILLED
+04-byte-estimate-user-id-half	.github/m2-mutants/04-byte-estimate-user-id-half.patch	store::ladybug::tests::estimates_count_every_persisted_field_and_edge	store::ladybug::tests::estimates_count_every_persisted_field_and_edge	KILLED
+05-env-queue-wait-accepts-zero	.github/m2-mutants/05-env-queue-wait-accepts-zero.patch	store::ladybug::tests::write_queue_wait_parses_every_shape	store::ladybug::tests::write_queue_wait_parses_every_shape	KILLED
+06-env-write-timeout-accepts-zero	.github/m2-mutants/06-env-write-timeout-accepts-zero.patch	store::ladybug::tests::the_write_deadline_can_be_overridden	store::ladybug::tests::the_write_deadline_can_be_overridden	KILLED
+07-env-unparseable-cap-fallback-zero	.github/m2-mutants/07-env-unparseable-cap-fallback-zero.patch	store::ladybug::store_limits_tests::an_unparseable_environment_value_falls_back_to_the_config	store::ladybug::store_limits_tests::an_unparseable_environment_value_falls_back_to_the_config	KILLED
+08-second-database-opener	.github/m2-mutants/08-second-database-opener.patch	store::ladybug::tests::wal_recovery_arms_census_and_corrupted_rename	store::ladybug::tests::wal_recovery_arms_census_and_corrupted_rename	KILLED
+09-missing-recovery-arm-dispatch	.github/m2-mutants/09-missing-recovery-arm-dispatch.patch	store::ladybug::tests::wal_recovery_arms_census_and_corrupted_rename	store::ladybug::tests::wal_recovery_arms_census_and_corrupted_rename	KILLED

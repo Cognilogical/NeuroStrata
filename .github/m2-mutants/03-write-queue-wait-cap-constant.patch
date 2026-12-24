@@ -1,0 +1,13 @@
+diff --git a/src/store/ladybug/limits.rs b/src/store/ladybug/limits.rs
+index 16fde9b5..cf4e9758 100644
+--- a/src/store/ladybug/limits.rs
++++ b/src/store/ladybug/limits.rs
+@@ -821,7 +821,7 @@ pub(super) fn migration_write_budget() -> std::time::Duration {
+ 
+ /// The queue-wait default, and the hard cap on any configured value.
+ const WRITE_QUEUE_WAIT_DEFAULT_MS: u64 = 250;
+-const WRITE_QUEUE_WAIT_CAP_MS: u64 = 60_000;
++const WRITE_QUEUE_WAIT_CAP_MS: u64 = 30_000;
+ 
+ /// Parse one `NEUROSTRATA_WRITE_QUEUE_WAIT_MS` value (milliseconds). A
+ /// malformed, zero, or negative value falls back to the default with a

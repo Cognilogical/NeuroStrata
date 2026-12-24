@@ -1,0 +1,13 @@
+diff --git a/src/store/ladybug/limits.rs b/src/store/ladybug/limits.rs
+index 16fde9b5..e7b186e6 100644
+--- a/src/store/ladybug/limits.rs
++++ b/src/store/ladybug/limits.rs
+@@ -116,7 +116,7 @@ pub(super) fn resolve_store_limits(
+                 notes.push(format!(
+                     "NEUROSTRATA_MAX_DB_BYTES={value:?} is not a number of bytes; using {configured_cap} from the config"
+                 ));
+-                configured_cap
++                0
+             }
+         },
+         None => configured_cap,

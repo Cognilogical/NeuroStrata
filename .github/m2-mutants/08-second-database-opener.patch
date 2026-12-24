@@ -1,0 +1,16 @@
+diff --git a/src/store/ladybug/wal_recovery.rs b/src/store/ladybug/wal_recovery.rs
+index 23d37074..863404bf 100644
+--- a/src/store/ladybug/wal_recovery.rs
++++ b/src/store/ladybug/wal_recovery.rs
+@@ -1414,6 +1414,11 @@ fn open_in_mode(mode: ArmMode, request: &ArmRequest) -> Result<Database> {
+     Ok(Database::new(request.local_path, config)?)
+ }
+ 
++#[allow(dead_code)]
++fn second_open(local_path: &std::path::Path, config: SystemConfig) -> Result<Database> {
++    Ok(Database::new(local_path, config)?)
++}
++
+ /// Arm 1 — the verified open that starts the funnel.
+ fn open_verified(request: &ArmRequest) -> Result<Database> {
+     LAST_RECOVERY_ARM.with(|slot| slot.set(Some(RecoveryArmId::VerifiedOpen)));
