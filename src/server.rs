@@ -1502,9 +1502,9 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. The reply names the epoch in context_epoch. Without it the call is stateless." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
                                 "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
-                                "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id; inert with stateless." },
+                                "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless." },
                                 "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
-                                "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
+                                "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls whose reply reached the agent; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments." },
                                 "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session, a recovery path when a caller lost a request_id." }
                             },
@@ -9726,14 +9726,19 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
         Some(n) => n.to_string(),
         None => {
             if arguments.get("memory_id").is_some() {
-                return serde_json::json!({"ok":false,"error":"namespace required when memory_id given"}).to_string();
+                return serde_json::json!({"ok":false,"error":"namespace required when memory_id given","ordering_metadata":"none"}).to_string();
             }
-            return serde_json::json!({"ok":false,"error":"namespace or memory_id required"})
+            return serde_json::json!({"ok":false,"error":"namespace or memory_id required","ordering_metadata":"none"})
                 .to_string();
         }
     };
     if let Err(e) = check_namespace_arg(&namespace) {
-        return e;
+        return serde_json::json!({
+            "ok": false,
+            "error": e,
+            "ordering_metadata": "none"
+        })
+        .to_string();
     }
     // The id target is an address, so it is parsed and validated before
     // resolve_namespace consults the catalog. A malformed id must not cost a
@@ -9750,12 +9755,12 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
             if let Err(e) = crate::domain::validate_id(id) {
                 // This handler's error contract is the JSON envelope, so the
                 // typed ID refusal travels inside it rather than as plain text.
-                return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
+                return serde_json::json!({"ok":false,"error":e.to_string(),"ordering_metadata":"none"}).to_string();
             }
             match Uuid::parse_str(id) {
                 Ok(u) => Some(u.to_string()),
                 Err(e) => {
-                    return serde_json::json!({"ok":false,"error":format!("invalid memory_id: {e}")})
+                    return serde_json::json!({"ok":false,"error":format!("invalid memory_id: {e}"),"ordering_metadata":"none"})
                         .to_string();
                 }
             }
@@ -9772,7 +9777,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
     // ok:false error instead of burning a per-memory project for every row
     // before the unsupported profile is discovered at render time.
     if profile != "mesh" && profile != "local" {
-        return serde_json::json!({"ok":false,"error":format!("unsupported profile: {profile}")})
+        return serde_json::json!({"ok":false,"error":format!("unsupported profile: {profile}"),"ordering_metadata":"none"})
             .to_string();
     }
     let format = arguments
@@ -9782,7 +9787,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
     // N-Quads is the canonical serialization (spec §5.2d); TriG is a lossless
     // re-grouping of the same canonical quads into named graphs.
     if format != "n-quads" && format != "trig" {
-        return serde_json::json!({"ok":false,"error":format!("unsupported format: {format}")})
+        return serde_json::json!({"ok":false,"error":format!("unsupported format: {format}"),"ordering_metadata":"none"})
             .to_string();
     }
     // Canonical export targets: an explicit memory_id exports exactly that
@@ -9792,7 +9797,10 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
         Some(id) => vec![id],
         None => match store.list(namespace_str, None, None).await {
             Ok(rows) => rows.into_iter().map(|r| r.id).collect(),
-            Err(e) => return serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
+            Err(e) => {
+                return serde_json::json!({"ok":false,"error":e.to_string(),"ordering_metadata":"none"})
+                    .to_string();
+            }
         },
     };
 
@@ -9813,7 +9821,8 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                     None => {
                         export_errors.push(serde_json::json!({
                             "memory_id": id_str,
-                            "error": "created_at missing from memory metadata"
+                            "error": "created_at missing from memory metadata",
+                            "ordering_metadata": "none"
                         }));
                         continue;
                     }
@@ -9950,18 +9959,20 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                         })
                     }
                     other => {
-                        serde_json::json!({"ok":false,"error":format!("unsupported profile: {other}")})
+                        serde_json::json!({"ok":false,"error":format!("unsupported profile: {other}"),"ordering_metadata":"none"})
                     }
                 };
                 exports.push(result_obj);
             }
             Ok(None) => export_errors.push(serde_json::json!({
                 "memory_id": id_str,
-                "error": "memory not found"
+                "error": "memory not found",
+                "ordering_metadata": "none"
             })),
             Err(e) => export_errors.push(serde_json::json!({
                 "memory_id": id_str,
-                "error": e.to_string()
+                "error": e.to_string(),
+                "ordering_metadata": "none"
             })),
         }
     }
@@ -9974,6 +9985,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
             "format":format,
             "memory_count":0,
             "errors":export_errors,
+            "ordering_metadata":"none",
         })
         .to_string();
     }
@@ -9984,6 +9996,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                 failed["error"] = e.clone();
                 failed["memory_id"] = mid.clone();
             }
+            failed["ordering_metadata"] = serde_json::json!("none");
             return failed.to_string();
         }
         return exports[0].to_string();
@@ -9996,6 +10009,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
         "memory_count": exports.len(),
         "memories": exports,
         "errors": export_errors,
+        "ordering_metadata": "none",
     })
     .to_string()
 }
@@ -10086,14 +10100,14 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
     let namespace = match arguments.get("namespace").and_then(|v| v.as_str()) {
         Some(n) => n.to_string(),
         None => {
-            return serde_json::json!({"ok":false,"valid":false,"violations":["namespace missing"]})
+            return serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":["namespace missing"]})
                 .to_string();
         }
     };
     let memory_id = match arguments.get("memory_id").and_then(|v| v.as_str()) {
         Some(i) => i.to_string(),
         None => {
-            return serde_json::json!({"ok":false,"valid":false,"violations":["memory_id missing"]})
+            return serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":["memory_id missing"]})
                 .to_string();
         }
     };
@@ -10103,15 +10117,21 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
     // and before resolve_namespace lists the catalog. The handler's error
     // contract is the JSON envelope, so the typed refusal travels inside it.
     if let Err(e) = crate::domain::validate_id(&memory_id) {
-        return serde_json::json!({"ok":false,"valid":false,"violations":[e.to_string()]})
+        return serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":[e.to_string()]})
             .to_string();
     }
     let id = match Uuid::parse_str(&memory_id) {
         Ok(u) => u,
-        Err(e) => return serde_json::json!({"ok":false,"valid":false,"violations":[format!("invalid memory_id: {e}")]}).to_string(),
+        Err(e) => return serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":[format!("invalid memory_id: {e}")]}).to_string(),
     };
     if let Err(e) = check_namespace_arg(&namespace) {
-        return e;
+        return serde_json::json!({
+            "ok": false,
+            "valid": false,
+            "ordering_metadata": "none",
+            "violations": [e]
+        })
+        .to_string();
     }
     let namespace = resolve_namespace(&store, &namespace).await;
     let namespace = namespace.as_str();
@@ -10134,6 +10154,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                         return serde_json::json!({
                             "ok":false,
                             "valid":false,
+                            "ordering_metadata":"none",
                             "violations":[format!("invalid lifecycle_state: {lifecycle_state}")]
                         })
                         .to_string();
@@ -10142,7 +10163,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
             // created_at is required for deterministic canonical RDF (fail closed).
             let created_at = match meta.get("created_at").and_then(|v| v.as_str()) {
                 Some(t) => t.to_string(),
-                None => return serde_json::json!({"ok":false,"valid":false,"violations":["created_at missing from memory metadata"]}).to_string(),
+                None => return serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":["created_at missing from memory metadata"]}).to_string(),
             };
             // Fail closed: a non-RFC3339 created_at breaks deterministic
             // canonical ordering, so it is reported before any record is built.
@@ -10152,6 +10173,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                     return serde_json::json!({
                         "ok":false,
                         "valid":false,
+                        "ordering_metadata":"none",
                         "violations":[format!("invalid created_at (not RFC3339): {e}")]
                     })
                     .to_string();
@@ -10327,10 +10349,10 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 Err(violations) => serde_json::json!({"ok":true,"valid":false,"namespace":namespace,"memory_id":memory_id,"ordering_metadata":"none","violations":violations}).to_string(),
             }
         }
-        Ok(None) => serde_json::json!({"ok":false,"valid":false,"violations":["memory not found"]})
+        Ok(None) => serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":["memory not found"]})
             .to_string(),
         Err(e) => {
-            serde_json::json!({"ok":false,"valid":false,"violations":[e.to_string()]}).to_string()
+            serde_json::json!({"ok":false,"valid":false,"ordering_metadata":"none","violations":[e.to_string()]}).to_string()
         }
     }
 }
@@ -17762,13 +17784,91 @@ mod tests {
         assert_eq!(guard_bucket(&reply), idle_bucket, "{reply}");
     }
 
-    /// The rule reads use the call's window, not one of their own: with the
-    /// window over, a rule listing that is busy once rejects, and with time
-    /// left the same listing is retried and the call is allowed.
+    /// The task-list read and the rule reads use the call's window, not one of
+    /// their own: with the window over a busy listing rejects, with time left
+    /// the same listing is retried and the call continues, and a listing that
+    /// stays busy past the attempt limit is finite exhaustion. A fresh window
+    /// per read would ignore the passed window and let the window-zero cases
+    /// through.
     #[tokio::test]
     async fn guard_validate_gives_its_retry_window_to_the_rule_reads() {
         use crate::guard::testkit::{ListFailure, MockStore};
-        for (window_secs, rejected) in [(0, true), (3600, false)] {
+
+        // Task-list read (mutating call): window 0 => busy rejects on the
+        // first attempt; wide window => one busy attempt + one successful
+        // retry, then the empty task list falls through to rule validation,
+        // which performs four rule listings (probe then global; rule then
+        // guard_rule), for six calls total. A fresh window per read would
+        // retry despite the passed zero window.
+        for (window_secs, rejected, expected_list_calls) in [(0u64, true, 1usize), (3600, false, 6)]
+        {
+            let mock = Arc::new(MockStore::new());
+            mock.fail_list("probe", "task", ListFailure::Busy, 1);
+            let args = serde_json::json!({
+                "namespace": "probe", "action_type": "write", "payload": "/tmp/scratch.txt"
+            });
+            let window = std::time::Duration::from_secs(window_secs);
+            let reply = handle_guard_validate_within(
+                args,
+                mock.clone(),
+                Arc::new(StubEmbedder),
+                recording_bus().0,
+                crate::store::ladybug::BusyRetry::with_window(window),
+            )
+            .await;
+            assert_eq!(
+                reply.contains("busy"),
+                rejected,
+                "task list {window:?}: {reply}"
+            );
+            assert_eq!(
+                guard_bucket(&reply) == "DeterministicReject",
+                rejected,
+                "task list {window:?}: {reply}"
+            );
+            assert_eq!(
+                mock.list_calls(),
+                expected_list_calls,
+                "task list {window:?}: list call count"
+            );
+        }
+
+        // Finite exhaustion: a task-list read that stays busy past the attempt
+        // limit fails closed even with a wide window.
+        let mock = Arc::new(MockStore::new());
+        mock.fail_list(
+            "probe",
+            "task",
+            ListFailure::Busy,
+            crate::store::ladybug::BUSY_READ_ATTEMPTS as usize,
+        );
+        let args = serde_json::json!({
+            "namespace": "probe", "action_type": "write", "payload": "/tmp/scratch.txt"
+        });
+        let reply = handle_guard_validate_within(
+            args,
+            mock.clone(),
+            Arc::new(StubEmbedder),
+            recording_bus().0,
+            crate::store::ladybug::BusyRetry::with_window(std::time::Duration::from_secs(3600)),
+        )
+        .await;
+        assert!(
+            reply.contains("busy") && guard_bucket(&reply) == "DeterministicReject",
+            "exhausted task list: {reply}"
+        );
+        assert_eq!(
+            mock.list_calls(),
+            crate::store::ladybug::BUSY_READ_ATTEMPTS as usize,
+            "exhausted task list: list call count"
+        );
+
+        // Rule read: same window contract on the guard-rule listing. Listing
+        // order is fixed (probe then global; rule then guard_rule), so the
+        // global/guard_rule busy slot is reached at call 4 and, when retried,
+        // completes at call 5.
+        for (window_secs, rejected, expected_list_calls) in [(0u64, true, 4usize), (3600, false, 5)]
+        {
             let mock = Arc::new(MockStore::new());
             let mut rule = payload("never use docker");
             rule.memory_type = "guard_rule".to_string();
@@ -17786,7 +17886,7 @@ mod tests {
             let window = std::time::Duration::from_secs(window_secs);
             let reply = handle_guard_validate_within(
                 args,
-                mock,
+                mock.clone(),
                 Arc::new(StubEmbedder),
                 recording_bus().0,
                 crate::store::ladybug::BusyRetry::with_window(window),
@@ -17795,9 +17895,18 @@ mod tests {
             assert_eq!(
                 guard_bucket(&reply) == "DeterministicReject",
                 rejected,
-                "{window:?}: {reply}"
+                "rule list {window:?}: {reply}"
             );
-            assert_eq!(reply.contains("busy"), rejected, "{window:?}: {reply}");
+            assert_eq!(
+                reply.contains("busy"),
+                rejected,
+                "rule list {window:?}: {reply}"
+            );
+            assert_eq!(
+                mock.list_calls(),
+                expected_list_calls,
+                "rule list {window:?}: list call count"
+            );
         }
     }
 
@@ -21664,6 +21773,7 @@ mod tests {
         assert_eq!(reply["ok"], json!(true), "{text}");
         assert_eq!(reply["valid"], json!(true), "{text}");
         assert_eq!(reply["memory_id"], json!(id), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
         assert_eq!(
             mock.list_namespaces_calls(),
             1,
@@ -21674,6 +21784,183 @@ mod tests {
             1,
             "the valid path reads the row exactly once"
         );
+    }
+
+    #[tokio::test]
+    async fn canonical_rdf_handlers_mark_ordering_metadata_on_error_replies() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let id = uuid::Uuid::new_v4().to_string();
+
+        for bad in ["team:proj", ".hidden"] {
+            let text =
+                handle_export_canonical_rdf(&json!({ "namespace": bad }), store.clone()).await;
+            let reply: Value = serde_json::from_str(&text).expect("export namespace error is JSON");
+            assert_eq!(reply["ok"], json!(false), "{bad}: {text}");
+            assert_eq!(reply["ordering_metadata"], json!("none"), "{bad}: {text}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("not a valid namespace")),
+                "{bad}: {text}"
+            );
+
+            let text = handle_validate_canonical_rdf(
+                &json!({ "namespace": bad, "memory_id": id }),
+                store.clone(),
+            )
+            .await;
+            let reply: Value =
+                serde_json::from_str(&text).expect("validation namespace error is JSON");
+            assert_eq!(reply["ok"], json!(false), "{bad}: {text}");
+            assert_eq!(reply["valid"], json!(false), "{bad}: {text}");
+            assert_eq!(reply["ordering_metadata"], json!("none"), "{bad}: {text}");
+            assert!(
+                reply["violations"].as_array().is_some_and(|v| v.len() == 1
+                    && v[0]
+                        .as_str()
+                        .is_some_and(|s| s.contains("not a valid namespace"))),
+                "{bad}: {text}"
+            );
+        }
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "invalid namespaces must be refused before catalog access"
+        );
+        assert_eq!(mock.get_calls(), 0, "invalid namespaces must not read rows");
+
+        let text = handle_export_canonical_rdf(
+            &json!({ "namespace": "probe", "profile": "bogus" }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("export error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+
+        for args in [
+            json!({ "memory_id": uuid::Uuid::new_v4().to_string() }),
+            json!({}),
+            json!({ "namespace": "probe", "format": "bogus" }),
+            json!({ "namespace": "probe", "memory_id": "bad id" }),
+            json!({ "namespace": "probe", "memory_id": "not-a-uuid" }),
+        ] {
+            let text = handle_export_canonical_rdf(&args, store.clone()).await;
+            let reply: Value = serde_json::from_str(&text).expect("export early error is JSON");
+            assert_eq!(reply["ok"], json!(false), "{text}");
+            assert_eq!(reply["ordering_metadata"], json!("none"), "{args}: {text}");
+        }
+
+        let text = handle_export_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": id }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("single export error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+        let errors = reply["errors"].as_array().expect("single errors array");
+        assert_eq!(errors.len(), 1, "{text}");
+        assert_eq!(errors[0]["memory_id"], json!(id), "{text}");
+        assert_eq!(errors[0]["ordering_metadata"], json!("none"), "{text}");
+
+        let mut incomplete = payload("canonical export without timestamp");
+        incomplete.metadata = serde_json::json!({});
+        let incomplete_id = uuid::Uuid::new_v4().to_string();
+        store
+            .upsert("probe", &incomplete_id, vec![0.0; 4], incomplete)
+            .await
+            .expect("seed incomplete row");
+        let text =
+            handle_export_canonical_rdf(&json!({ "namespace": "probe" }), store.clone()).await;
+        let reply: Value = serde_json::from_str(&text).expect("namespace export error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+        let errors = reply["errors"].as_array().expect("errors array");
+        assert_eq!(errors.len(), 1, "{text}");
+        assert_eq!(errors[0]["ordering_metadata"], json!("none"), "{text}");
+
+        for args in [
+            json!({ "namespace": "probe" }),
+            json!({ "memory_id": id }),
+            json!({ "namespace": "probe", "memory_id": "bad id" }),
+            json!({ "namespace": "probe", "memory_id": "not-a-uuid" }),
+        ] {
+            let text = handle_validate_canonical_rdf(&args, store.clone()).await;
+            let reply: Value = serde_json::from_str(&text).expect("validation early error is JSON");
+            assert_eq!(reply["ok"], json!(false), "{text}");
+            assert_eq!(reply["ordering_metadata"], json!("none"), "{args}: {text}");
+        }
+
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": id }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("validation missing reply is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": incomplete_id }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value =
+            serde_json::from_str(&text).expect("validation missing created_at is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+
+        let mut bad_lifecycle = payload("canonical validation bad lifecycle");
+        bad_lifecycle.metadata = serde_json::json!({ "created_at": "2026-01-01T00:00:00+00:00", "lifecycle_state": "bogus" });
+        let bad_lifecycle_id = uuid::Uuid::new_v4().to_string();
+        store
+            .upsert("probe", &bad_lifecycle_id, vec![0.0; 4], bad_lifecycle)
+            .await
+            .expect("seed bad lifecycle row");
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": bad_lifecycle_id }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("validation lifecycle error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+
+        let mut bad_created_at = payload("canonical validation bad created_at");
+        bad_created_at.metadata = serde_json::json!({ "created_at": "not-rfc3339" });
+        let bad_created_at_id = uuid::Uuid::new_v4().to_string();
+        store
+            .upsert("probe", &bad_created_at_id, vec![0.0; 4], bad_created_at)
+            .await
+            .expect("seed bad created_at row");
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": bad_created_at_id }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value =
+            serde_json::from_str(&text).expect("validation created_at error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+
+        mock.set_get_fails(true);
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": id }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("validation store error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
+
+        let text =
+            handle_export_canonical_rdf(&json!({ "namespace": "probe", "memory_id": id }), store)
+                .await;
+        let reply: Value = serde_json::from_str(&text).expect("export store error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["ordering_metadata"], json!("none"), "{text}");
     }
 
     #[tokio::test]

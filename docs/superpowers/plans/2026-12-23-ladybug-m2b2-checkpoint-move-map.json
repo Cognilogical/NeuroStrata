@@ -1,0 +1,10 @@
+{
+  "renames": {
+    "struct:store::ladybug::CheckpointLatch": "struct:store::ladybug::checkpoint::CheckpointLatch",
+    "impl:store::ladybug::CheckpointLatch::new,store_path,is_stopped,engage,take_probe,clear,record_skip": "impl:store::ladybug::checkpoint::CheckpointLatch::new,store_path,is_stopped,engage,take_probe,clear,record_skip",
+    "fn:store::ladybug::stop_checkpoints_after_pool_failure": "fn:store::ladybug::checkpoint::stop_checkpoints_after_pool_failure",
+    "fn:store::ladybug::re_enable_checkpoints": "fn:store::ladybug::checkpoint::re_enable_checkpoints",
+    "enum:store::ladybug::CheckpointRun": "enum:store::ladybug::checkpoint::CheckpointRun",
+    "fn:store::ladybug::guarded_checkpoint": "fn:store::ladybug::checkpoint::guarded_checkpoint"
+  }
+}

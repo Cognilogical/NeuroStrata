@@ -152,6 +152,8 @@ import {
   getTrackingState,
   resetClientForTesting,
   handleHookEvent,
+  hookReplyWritten,
+  deferHookReplyConfirmation,
   handleClaudeHookEvent,
   buildSubagentContextHeader,
   injectSubagentPrompt,
@@ -278,12 +280,14 @@ function createMockDaemonServer({
   const counters = {
     memoriesForFile: 0,
     memoriesForFileLookups: 0,
+    toolsList: 0,
     taskList: 0,
     guardValidate: 0,
     taskCandidates: 0,
     memoriesForFilePaths: [],
     contextPlanArgs: [],
     guardArgs: [],
+    guardBodies: [],
     taskListArgs: []
   }
   return new Promise((resolve) => {
@@ -313,6 +317,7 @@ function createMockDaemonServer({
           const params = payload.params ?? {}
           const name = params.name ?? params.arguments?.name
           if (method === 'tools/list') {
+            counters.toolsList++
             respond({
               tools: [
                 { name: 'neurostrata_guard_validate' },
@@ -435,6 +440,7 @@ function createMockDaemonServer({
           if (name === 'neurostrata_guard_validate') {
             counters.guardValidate++
             counters.guardArgs.push(params.arguments ?? {})
+            counters.guardBodies.push(body)
             // `guardReject` may be a boolean or a getter, so a test can flip the
             // verdict between two calls against the same mock daemon.
             const reject =
@@ -674,6 +680,69 @@ describe('startup capability negotiation timeout', () => {
       server.closeAllConnections?.()
       server.close()
     }
+  })
+})
+
+describe('per-event hook processes skip the capability probe', () => {
+  const methodsSeenBy = async (extraCtx) => {
+    const methods = []
+    const server = http.createServer(async (req, res) => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      const call = JSON.parse(body)
+      methods.push(call.method)
+      res.setHeader('Content-Type', 'application/json')
+      res.end(
+        JSON.stringify({ jsonrpc: '2.0', id: call.id, result: { tools: [] } })
+      )
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const logged = []
+    const originalError = console.error
+    console.error = (...args) => {
+      if (args[0] === '[NeuroStrata] plugin initialized') logged.push(args[1])
+    }
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'ns-per-event-probe',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok'
+        },
+        hooks: {},
+        ...extraCtx
+      })
+      return { methods, state: adapterStatus().state, logged }
+    } finally {
+      console.error = originalError
+      resetModuleState()
+      server.closeAllConnections?.()
+      server.close()
+    }
+  }
+
+  it('a long-lived host still sends tools/list at initialize', async () => {
+    const { methods, state, logged } = await methodsSeenBy({})
+    assert.deepEqual(methods, ['tools/list'])
+    assert.equal(state, 'degraded')
+    assert.equal(logged.length, 1)
+    assert.equal(logged[0].state, 'degraded')
+    assert.ok(Array.isArray(logged[0].missingTools))
+    assert.equal(logged[0].capabilityProbe, undefined)
+  })
+
+  it('perEventProcess: true sends nothing at initialize', async () => {
+    const { methods, state, logged } = await methodsSeenBy({
+      perEventProcess: true
+    })
+    assert.deepEqual(methods, [])
+    assert.equal(state, 'uninitialized')
+    // The log line says the probe was skipped, not that the plugin is
+    // uninitialized.
+    assert.equal(logged.length, 1)
+    assert.equal(logged[0].state, undefined)
+    assert.match(logged[0].capabilityProbe, /skipped/)
   })
 })
 
@@ -1601,6 +1670,121 @@ describe('resolveActiveTaskFromDaemon', () => {
           '### Injected daemon context'
         )
       )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a per-event hook process leaves task resolution to the guard when the event names a session', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {},
+        perEventProcess: true
+      })
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'sess-d1',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo build' }
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      assert.equal(counters.taskList, 0)
+      assert.equal(counters.guardValidate, 1)
+      assert.equal(counters.guardArgs[0].session_id, 'sess-d1')
+      // No task id means no key: the schema declares an optional string, so
+      // the request must not carry null for it.
+      assert.equal(
+        Object.hasOwn(counters.guardArgs[0], 'active_task_id'),
+        false
+      )
+      assert.equal(counters.guardBodies[0].includes('"active_task_id"'), false)
+
+      // The guard reads "unknown" as no session, so the hook still names the
+      // task it finds.
+      resetModuleState()
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {},
+        perEventProcess: true
+      })
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'unknown',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo build' }
+      })
+      assert.equal(counters.taskList, 1)
+      assert.equal(counters.guardArgs[1].active_task_id, 'task-d1')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a long-lived host still lists tasks so Breath stays keyed by the task resumed after a completion', async () => {
+    // Session S works on A, claims B, completes B, then goes back to A. The
+    // completion clears the cached task but keeps S; only the listing finds
+    // A again, and A's Breath count must carry on from its earlier edits.
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: [
+        { id: 'task-A', session_id: 'sess-S', status: 'in_progress' }
+      ]
+    })
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const taskTool = (name, id) =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          session_id: 'sess-S',
+          tool_name: `mcp__neurostrata__neurostrata_${name}`,
+          tool_input: { namespace: 'ns', id, session_id: 'sess-S' }
+        })
+      const edit = () =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          session_id: 'sess-S',
+          tool_name: 'Bash',
+          tool_input: { command: 'cargo build' }
+        })
+      await taskTool('task_claim', 'task-A')
+      for (let i = 0; i < 5; i++) await edit()
+      await taskTool('task_claim', 'task-B')
+      await taskTool('task_complete', 'task-B')
+      const listed = counters.taskList
+      const before = counters.guardArgs.length
+      await edit()
+      assert.equal(counters.taskList, listed + 1, 'the host lists tasks again')
+      const guard = counters.guardArgs[before]
+      assert.equal(guard.session_id, 'sess-S')
+      assert.equal(guard.active_task_id, 'task-A')
+      assert.equal(guard.mutations_since_note, 5)
     } finally {
       server.close()
       resetModuleState()
@@ -2545,9 +2729,9 @@ describe('file touch through context_plan', () => {
         })
       await touch()
       assert.equal(
-        first.counters.contextPlanArgs[0].known_epoch,
-        0,
-        'an unknown epoch is sent as 0, which no real epoch equals'
+        'known_epoch' in first.counters.contextPlanArgs[0],
+        false,
+        'an unknown epoch is left out, so the daemon record decides'
       )
       const second = await touch()
       assert.equal(
@@ -2560,9 +2744,10 @@ describe('file touch through context_plan', () => {
         0,
         'the daemon suppresses what it already sent'
       )
-      // A clear from another process: this process never saw it.
+      // A clear from another process, which then got the memory again in
+      // the new epoch: this process never saw either. The delivered set
+      // still holds the key, so only the epoch mismatch can resend it.
       ledger.get('s1').epoch = 2
-      ledger.get('s1').delivered.clear()
       const stale = await touch()
       assert.equal(
         first.counters.contextPlanArgs[2].known_epoch,
@@ -2583,18 +2768,23 @@ describe('file touch through context_plan', () => {
     } finally {
       first.server.close()
     }
-    // A plugin restart forgets the in-memory epoch; the first touch then
-    // re-derives it from the daemon instead of suppressing on memory.
+    // A new process (a plugin restart, or a Claude Code or Codex hook, which
+    // runs one per call) has no epoch: it sends none, and the daemon's record
+    // of the session holds back what the session already received.
+    resetModuleState()
     const restarted = await touchDaemon({ ledger })
     try {
       const after = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
         sessionId: 's1'
       })
-      assert.equal(restarted.counters.contextPlanArgs[0].known_epoch, 0)
+      assert.equal(
+        'known_epoch' in restarted.counters.contextPlanArgs[0],
+        false
+      )
       assert.equal(
         after[0].snippets.length,
-        1,
-        'a restarted plugin suppresses nothing it cannot re-derive'
+        0,
+        'a new process does not resend what the session already has'
       )
       await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
         sessionId: 's1'
@@ -2604,6 +2794,230 @@ describe('file touch through context_plan', () => {
       restarted.server.close()
       resetModuleState()
     }
+  })
+
+  it('a read is held until its hook wrote the reply, so a lost reply is resent', async () => {
+    const ledger = new Map()
+    const readFoo = (session) =>
+      handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Read',
+        tool_input: { file_path: 'src/foo.ts' },
+        session_id: session
+      })
+    // A Claude Code read: the runner defers, then confirms after its write.
+    deferHookReplyConfirmation(true)
+    let mock = await touchDaemon({ ledger })
+    try {
+      const reply = await readFoo('s-read')
+      const [touch] = mock.counters.contextPlanArgs
+      assert.equal(touch.pending, true, 'a read is sent held')
+      assert.ok(touch.request_id)
+      assert.equal(
+        mock.counters.contextPlanArgs.length,
+        1,
+        'nothing is confirmed before the reply is written'
+      )
+      assert.equal(
+        JSON.stringify(reply).includes('hookReplyWritten'),
+        false,
+        'the confirmation stays off the reply JSON'
+      )
+      await hookReplyWritten(reply)
+      assert.deepEqual(
+        mock.counters.contextPlanArgs[1]?.settled,
+        [touch.request_id],
+        'confirmed once written'
+      )
+      await hookReplyWritten(reply)
+      assert.equal(mock.counters.contextPlanArgs.length, 2, 'only once')
+    } finally {
+      mock.server.close()
+      resetModuleState()
+    }
+    // The next hook is a new process: the confirmed read holds the memory.
+    mock = await touchDaemon({ ledger })
+    try {
+      await readFoo('s-read')
+      const [touch] = mock.counters.contextPlanArgs
+      assert.equal('known_epoch' in touch, false)
+      assert.equal(ledger.get('s-read').delivered.size, 1)
+      assert.deepEqual(
+        ledger.get('s-read').pending.get(touch.request_id),
+        [],
+        'sent once: the second read carries nothing'
+      )
+    } finally {
+      mock.server.close()
+      resetModuleState()
+    }
+    // A hook killed before it wrote its reply never confirms it: the next
+    // process gets the memory again, a duplicate rather than a gap. (Its
+    // own session: the mock gives every file the same memory.)
+    mock = await touchDaemon({ ledger })
+    try {
+      await readFoo('s-lost')
+    } finally {
+      mock.server.close()
+      resetModuleState()
+    }
+    mock = await touchDaemon({ ledger })
+    try {
+      await readFoo('s-lost')
+      const [touch] = mock.counters.contextPlanArgs
+      assert.equal(
+        ledger.get('s-lost').pending.get(touch.request_id)?.length,
+        1,
+        'the unwritten reply is sent again'
+      )
+    } finally {
+      mock.server.close()
+      resetModuleState()
+      deferHookReplyConfirmation(false)
+    }
+  })
+
+  it('an adapter that calls handleHookEvent alone still confirms its reads', async () => {
+    const mock = await touchDaemon({ ledger: new Map() })
+    try {
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Read',
+        tool_input: { file_path: 'src/foo.ts' },
+        session_id: 's-adapter'
+      })
+      const [touch, settle] = mock.counters.contextPlanArgs
+      assert.equal(touch.pending, true)
+      assert.deepEqual(settle?.settled, [touch.request_id], 'confirmed at once')
+    } finally {
+      mock.server.close()
+      resetModuleState()
+    }
+  })
+
+  it('every per-hook runner confirms a read only after writing its reply', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const projectDir = mkdtempSync(join(tmpdir(), 'ns-runner-confirm-'))
+    try {
+      mkdirSync(join(projectDir, '.NeuroStrata'), { recursive: true })
+      writeFileSync(
+        join(projectDir, '.NeuroStrata', 'neurostrata-plugin.json'),
+        JSON.stringify({
+          namespace: 'RunnerNs',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false
+        })
+      )
+      const env = { ...process.env }
+      delete env.NEUROSTRATA_NAMESPACE
+      for (const harness of ['claude', 'codex', 'github-cli', 'opencode']) {
+        const runner = fileURLToPath(
+          new URL(`../${harness}/cli-hook.mjs`, import.meta.url)
+        )
+        const session = `ses-runner-${harness}`
+        const event = JSON.stringify({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Read',
+          tool_input: { file_path: 'src/a.rs' },
+          session_id: session,
+          cwd: projectDir
+        })
+        // A reshaped reply (the GitHub CLI runner) must not lose it either.
+        const stdout = await new Promise((resolveRun, rejectRun) => {
+          let out = ''
+          const child = spawn(process.execPath, [runner], {
+            cwd: projectDir,
+            env,
+            stdio: ['pipe', 'pipe', 'ignore']
+          })
+          child.stdout.on('data', (chunk) => (out += chunk))
+          child.on('error', rejectRun)
+          child.on('close', () => resolveRun(out))
+          child.stdin.end(event)
+        })
+        assert.ok(stdout.trim().startsWith('{'), `${harness}: a reply`)
+        assert.ok(
+          stdout.includes('Always claim a task before editing files.'),
+          `${harness}: the confirmed reply carries the memory`
+        )
+        const calls = counters.contextPlanArgs.filter(
+          (args) => args.session_id === session
+        )
+        const touch = calls.find((args) => args.files?.length)
+        assert.equal(touch?.pending, true, `${harness}: the read is held`)
+        assert.ok(
+          calls.some((args) => (args.settled ?? []).includes(touch.request_id)),
+          `${harness}: and confirmed once the reply was written`
+        )
+        // A reply that cannot be written is never confirmed: this also fails
+        // if the runner lets handleHookEvent confirm before the write.
+        const lostSession = `ses-lost-${harness}`
+        await new Promise((resolveRun, rejectRun) => {
+          const child = spawn(process.execPath, [runner], {
+            cwd: projectDir,
+            env,
+            stdio: ['pipe', 'pipe', 'ignore']
+          })
+          child.stdout.destroy()
+          child.on('error', rejectRun)
+          child.on('close', () => resolveRun())
+          child.stdin.end(
+            JSON.stringify({
+              hook_event_name: 'PreToolUse',
+              tool_name: 'Read',
+              tool_input: { file_path: 'src/a.rs' },
+              session_id: lostSession,
+              cwd: projectDir
+            })
+          )
+        })
+        const lost = counters.contextPlanArgs.filter(
+          (args) => args.session_id === lostSession
+        )
+        const lostTouch = lost.find((args) => args.files?.length)
+        assert.equal(lostTouch?.pending, true, `${harness}: lost read is held`)
+        assert.equal(
+          lost.some((args) =>
+            (args.settled ?? []).includes(lostTouch.request_id)
+          ),
+          false,
+          `${harness}: an unwritten reply is not confirmed`
+        )
+      }
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(projectDir, { recursive: true, force: true })
+    }
+  })
+
+  it('the daemon-written runner defers and confirms after its write', () => {
+    // It imports a bundle the daemon writes beside it, so it is checked by
+    // source: deferral before the handler, confirm after each reply write.
+    const source = readFileSync(
+      fileURLToPath(
+        new URL('../../src/task/harness_plugins.rs', import.meta.url)
+      ),
+      'utf8'
+    ).replace(/\r\n/g, '\n') // a Windows checkout has CRLF line ends
+    const runner = source.slice(
+      source.indexOf('const CLI_HOOK_RUNNER_MJS'),
+      source.indexOf('"#;', source.indexOf('const CLI_HOOK_RUNNER_MJS'))
+    )
+    assert.match(
+      runner,
+      /mod\.deferHookReplyConfirmation\?\.\(\);\n\s*const handler/
+    )
+    assert.match(runner, /\(err\) => \(err \? reject\(err\) : resolve\(\)\)/)
+    const writes = [
+      ...runner.matchAll(
+        /await writeStdout\(JSON\.stringify\(out\)\);\n(?:\s*\/\/[^\n]*\n)?\s*(.*)/g
+      )
+    ]
+    assert.ok(writes.length > 0)
+    for (const [, next] of writes)
+      assert.match(next, /^await mod\.hookReplyWritten\?\.\(\);$/)
   })
 
   it('a memory mutation clears only the mutating session pending touches (F0465)', async () => {
@@ -3392,6 +3806,137 @@ describe('file touch through context_plan', () => {
       )
     } finally {
       __giveBackTest.failed().delete(key)
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  for (const [label, queued, evicted, sent, left] of [
+    ['an ordinary retry', ['old'], false, ['old'], ['late']],
+    // A failure folds into a queued wildcard, which stays for next time.
+    ['a queued wildcard retry', ['*'], false, ['*'], ['*']],
+    ['an eviction wildcard retry', ['old'], true, ['*'], ['late']]
+  ]) {
+    it(`keeps a give-back that failed while ${label} was in flight`, async () => {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetEvicted()
+      const session = { session_id: `s-race-${label}` }
+      const key = __giveBackTest.giveBackKey('pref-ns', session)
+      __giveBackTest.failed().set(key, [...queued])
+      if (evicted) __giveBackTest.noteEvicted(key)
+      const { server, calls } = await scriptedDaemon((args) => {
+        if (args.forget_request) {
+          // Another touch's give-back fails while this retry is in flight.
+          __giveBackTest.appendBounded(__giveBackTest.failed(), key, ['late'], {
+            collapseOnOverflow: __giveBackTest.forgetAllMarker
+          })
+        }
+        return { files: (args.files ?? []).map((path) => ({ path })) }
+      })
+      try {
+        await prefetchMemoriesForFiles('pref-ns', ['src/race.ts'], {
+          sessionId: session.session_id
+        })
+        assert.deepEqual(calls[0].forget_request, sent)
+        assert.deepEqual(
+          __giveBackTest.failed().get(key),
+          left,
+          'only what the retry sent leaves the queue'
+        )
+      } finally {
+        __giveBackTest.failed().clear()
+        server.close()
+        resetModuleState()
+      }
+    })
+  }
+
+  it('keeps an eviction recorded while its wildcard recovery was in flight', async () => {
+    __giveBackTest.failed().clear()
+    __giveBackTest.resetEvicted()
+    const session = { session_id: 's-re-evicted' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    const first = Date.now()
+    __giveBackTest.noteEvicted(key, first)
+    const { server, calls } = await scriptedDaemon((args) => {
+      // The session's queue is evicted again before the reply arrives.
+      if (args.forget_request) __giveBackTest.noteEvicted(key, first + 5)
+      return { files: (args.files ?? []).map((path) => ({ path })) }
+    })
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/re.ts'], {
+        sessionId: session.session_id
+      })
+      assert.deepEqual(calls[0].forget_request, ['*'])
+      assert.equal(
+        __giveBackTest.evicted().get(key),
+        first + 5,
+        'the newer eviction still sends a wildcard on the next touch'
+      )
+    } finally {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetEvicted()
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('tells apart two evictions stamped in the same millisecond', async () => {
+    __giveBackTest.failed().clear()
+    __giveBackTest.resetEvicted()
+    const session = { session_id: 's-same-ms' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    const at = Date.now()
+    __giveBackTest.noteEvicted(key, at)
+    const seen = __giveBackTest.evicted().get(key)
+    const { server } = await scriptedDaemon((args) => {
+      if (args.forget_request) __giveBackTest.noteEvicted(key, at)
+      return { files: (args.files ?? []).map((path) => ({ path })) }
+    })
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/ms.ts'], {
+        sessionId: session.session_id
+      })
+      assert.ok(
+        __giveBackTest.evicted().get(key) > seen,
+        'the second eviction outlives the wildcard that covered the first'
+      )
+    } finally {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetEvicted()
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a failed touch gives its wildcard back and keeps a newer eviction', async () => {
+    __giveBackTest.failed().clear()
+    __giveBackTest.resetEvicted()
+    const session = { session_id: 's-direct-evicted' }
+    const key = __giveBackTest.giveBackKey('pref-ns', session)
+    const first = Date.now()
+    __giveBackTest.noteEvicted(key, first)
+    const { server, calls } = await scriptedDaemon((args) => {
+      // The touch itself fails; its direct give-back succeeds while the
+      // session's queue is evicted again.
+      if ((args.files ?? []).length > 0) return null
+      __giveBackTest.noteEvicted(key, first + 5)
+      return { files: [] }
+    })
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/direct.ts'], {
+        sessionId: session.session_id
+      })
+      const giveBack = calls.find((args) => (args.files ?? []).length === 0)
+      assert.ok([giveBack?.forget_request].flat().includes('*'))
+      assert.equal(
+        __giveBackTest.evicted().get(key),
+        first + 5,
+        'the newer eviction still sends a wildcard on the next touch'
+      )
+    } finally {
+      __giveBackTest.failed().clear()
+      __giveBackTest.resetEvicted()
       server.close()
       resetModuleState()
     }
@@ -4242,20 +4787,83 @@ describe('extractFilePaths', () => {
       ['a/src/from.ts', 'b/src/to.ts']
     )
   })
-  it('parses adversarial padding in linear time (ReDoS regression)', () => {
-    const n = 200_000
-    for (const text of [
-      '\t'.repeat(n),
-      `*** Move to:${' '.repeat(n)}`,
-      `--- ${' '.repeat(n)}`,
-      `+++ ${' '.repeat(n)}`,
-      `*** Update${' '.repeat(n)}File:`
+  it('anchors a diff on a one-character rename/copy path', () => {
+    // `\S.+` needed two characters, so a path spelled `r` never anchored the
+    // following ---/+++ pair and the file was dropped.
+    for (const anchor of [
+      'rename from r',
+      'rename to r',
+      'copy from c',
+      'copy to c'
     ]) {
-      const started = Date.now()
-      const found = extractFilePaths({ diff: text })
-      const elapsed = Date.now() - started
-      assert.deepEqual(found, [], JSON.stringify(text.slice(0, 14)))
-      assert.ok(elapsed < 2_000, `${text.slice(0, 14)} took ${elapsed}ms`)
+      const diff = [anchor, '--- a/src/x.ts', '+++ b/src/x.ts', '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), ['src/x.ts'], anchor)
+    }
+  })
+  it('rejects malformed patch markers with no separator before the second word', () => {
+    for (const line of [
+      '*** UpdateFile: src/a.ts',
+      '*** Update: src/a.ts',
+      '*** Update',
+      '*** MoveTo: src/a.ts',
+      '*** Move to src/a.ts'
+    ]) {
+      const text = ['*** Begin Patch', line, '*** End Patch'].join('\n')
+      assert.deepEqual(extractFilePaths({ patchText: text }), [], line)
+    }
+  })
+  // ReDoS work meter: counts the characters handed to the regexp engine while
+  // `run` executes and aborts once `budget` is spent. A superlinear scan trips
+  // the budget after a fixed amount of work, so the regression fails on the
+  // work done rather than on the wall-clock speed of the machine. Only
+  // `RegExp.prototype.test` is metered: it is what the parser's per-character
+  // scans and validators call, and leaving `exec` alone keeps `String.split`
+  // on its own (linear) engine path.
+  function measureRegexpWork(budget, run) {
+    const originalTest = RegExp.prototype.test
+    let characters = 0
+    RegExp.prototype.test = function (value) {
+      characters += String(value).length
+      if (characters > budget) {
+        throw new Error(
+          `regexp work budget exceeded: ${characters} > ${budget} characters`
+        )
+      }
+      return originalTest.call(this, value)
+    }
+    try {
+      run()
+    } finally {
+      RegExp.prototype.test = originalTest
+    }
+    return characters
+  }
+
+  it('parses adversarial padding in linear work (ReDoS regression)', () => {
+    const n = 200_000
+    const cases = [
+      // Fast-reject shapes: the padding must not be rescanned.
+      { text: '\t'.repeat(n), minWork: 0 },
+      { text: `+++ ${' '.repeat(n)}`, minWork: 0 },
+      // Shapes that must walk the padding exactly once.
+      { text: `*** Move to:${' '.repeat(n)}`, minWork: n },
+      { text: `--- ${' '.repeat(n)}`, minWork: n },
+      { text: `*** Update${' '.repeat(n)}File:`, minWork: n }
+    ]
+    for (const { text, minWork } of cases) {
+      const label = JSON.stringify(text.slice(0, 14))
+      let found
+      const work = measureRegexpWork(16 * text.length + 4096, () => {
+        found = extractFilePaths({ diff: text })
+      })
+      assert.deepEqual(found, [], label)
+      // A regression that drops the per-character scans for an uncounted
+      // regexp falls under the lower bound; a quadratic rescan never gets here
+      // because it exhausts the budget first.
+      assert.ok(
+        work >= minWork,
+        `${label} handed only ${work} characters to the regexp engine`
+      )
     }
     const padded = `--- ${' '.repeat(n)}src/a.ts\n+++ ${' '.repeat(n)}src/a.ts\n@@ -1 +1 @@`
     assert.deepEqual(extractFilePaths({ diff: padded }), ['src/a.ts'])
@@ -4604,6 +5212,41 @@ describe('OpenCode handlers join a relative tool path onto the ctx folder', () =
         'settle is the last daemon call of the touch'
       )
       assert.ok(out?.additionalContext, 'the recall block is still returned')
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('a read is sent held and settled on the before and after paths', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-read-held-'))
+    try {
+      const h = await startOpenCode(url, root, { v2: true })
+      const settledFor = (touch) =>
+        counters.contextPlanArgs.some((args) =>
+          (args.settled ?? []).includes(touch.request_id)
+        )
+      await h['execute.before']({
+        tool: 'read',
+        input: { path: 'lib.rs' },
+        sessionID: 'ses-read-before'
+      })
+      const before = counters.contextPlanArgs.find(
+        (args) => args.session_id === 'ses-read-before' && args.files?.length
+      )
+      assert.equal(before.pending, true, 'the before-handler read is held')
+      assert.ok(settledFor(before), 'and settled')
+      await h['execute.after']({
+        ...afterRead('other.rs'),
+        sessionID: 'ses-read-after'
+      })
+      const after = counters.contextPlanArgs.find(
+        (args) => args.session_id === 'ses-read-after' && args.files?.length
+      )
+      assert.equal(after.pending, true, 'the after-handler read is held')
+      assert.ok(settledFor(after), 'and settled')
     } finally {
       server.close()
       rmSync(root, { recursive: true, force: true })
@@ -8169,6 +8812,11 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
           'DiskNs',
           `${harness}: the namespace from neurostrata-plugin.json must survive`
         )
+        assert.equal(
+          counters.toolsList,
+          0,
+          `${harness}: a per-event hook process must not send tools/list`
+        )
       }
     } finally {
       server.close()
@@ -10892,6 +11540,31 @@ describe('installer CLI hook runner contract', () => {
               /guard_validate/.test(String(c.params?.name))
           ),
           `neurostrata_guard_validate must have been called for ${adapter}`
+        )
+        assert.ok(
+          !calls.some((c) => c.method === 'tools/list'),
+          `the installed runner must not send tools/list for ${adapter}`
+        )
+        // A per-event runner leaves task resolution to the guard.
+        const toolCalls = calls.filter((c) => c.method === 'tools/call')
+        assert.equal(
+          toolCalls.filter((c) => c.params?.name === 'neurostrata_task_list')
+            .length,
+          0,
+          `the installed runner must not list tasks for ${adapter}`
+        )
+        const guardCalls = toolCalls.filter(
+          (c) => c.params?.name === 'neurostrata_guard_validate'
+        )
+        assert.equal(
+          guardCalls.length,
+          1,
+          `exactly one guard call for ${adapter}`
+        )
+        assert.equal(
+          guardCalls[0].params?.arguments?.session_id,
+          'runner-contract-test',
+          `the guard call must carry the fixture session for ${adapter}`
         )
       } finally {
         server.close()
@@ -18870,6 +19543,143 @@ describe('session start, end and compaction reports', () => {
       assert.ok(
         !(again.hookSpecificOutput?.additionalContext ?? '').includes('task-h'),
         'shown once'
+      )
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a per-event hook sends a queued handover twice before the guard, as the task listing did', async () => {
+    // A clear queues the end of ses-a and the start of ses-b. In the next
+    // hook process the first send fails once; the guard must still see ses-b,
+    // not ses-a's live claim.
+    // The claim moves to ses-b only when the daemon took ses-a's end and then
+    // a start of ses-b that names ses-a as the session it replaces.
+    const state = {
+      failing: Number.POSITIVE_INFINITY,
+      ended: false,
+      started: false
+    }
+    const seen = []
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        const json = (status, value) => {
+          res.writeHead(status, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(value))
+        }
+        if (req.url === '/session/event') {
+          const report = JSON.parse(text)
+          const entry = {
+            kind: report.kind,
+            session: report.session_id,
+            replaces: report.replaces ?? null
+          }
+          if (state.failing > 0) {
+            state.failing--
+            seen.push({ ...entry, status: 503 })
+            json(503, { ok: false })
+            return
+          }
+          seen.push({ ...entry, status: 200 })
+          if (report.kind === 'end' && report.session_id === 'ses-a')
+            state.ended = true
+          if (
+            report.kind === 'start' &&
+            report.session_id === 'ses-b' &&
+            report.replaces === 'ses-a' &&
+            state.ended
+          )
+            state.started = true
+          json(200, { ok: true, did: [], skipped: null, handoffs: [] })
+          return
+        }
+        const rpc = JSON.parse(text)
+        const name = rpc.params?.name
+        if (name === 'neurostrata_guard_validate')
+          seen.push({
+            kind: 'guard',
+            session: rpc.params?.arguments?.session_id ?? null
+          })
+        const verdict =
+          name === 'neurostrata_guard_validate' &&
+          !(state.started && rpc.params?.arguments?.session_id === 'ses-b')
+            ? {
+                bucket: 'DeterministicReject',
+                reasons: ['task held by ses-a']
+              }
+            : { bucket: 'Pass' }
+        json(200, {
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  name === 'neurostrata_guard_validate'
+                    ? { verdict, rule_ids_triggered: [] }
+                    : {}
+                )
+              }
+            ]
+          }
+        })
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+    const root = mkdtempSync(join(tmpdir(), 'ns-lifecycle-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const hookProcess = () =>
+      lifecycleInitialize({
+        config: {
+          endpoint,
+          namespace: 'LifecycleNs',
+          bearerToken: 't',
+          strictMode: true
+        },
+        perEventProcess: true,
+        projectDir: root
+      })
+    const env = { CLAUDE_PID: '100' }
+    try {
+      await hookProcess()
+      await writeSessionHandoff(
+        { hook_event_name: 'SessionEnd', session_id: 'ses-a', reason: 'clear' },
+        env
+      )
+      lifecycleReset()
+      await hookProcess()
+      await reportSessionStart({ session_id: 'ses-b', source: 'clear' }, env)
+      assert.equal(state.started, false, 'the daemon was away at the clear')
+      lifecycleReset()
+      state.failing = 1
+      seen.length = 0
+      await hookProcess()
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-b',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo build' }
+      })
+      // The failed end goes again before the start; the guard comes last.
+      assert.deepEqual(seen, [
+        { kind: 'end', session: 'ses-a', replaces: null, status: 503 },
+        { kind: 'end', session: 'ses-a', replaces: null, status: 200 },
+        { kind: 'start', session: 'ses-b', replaces: 'ses-a', status: 200 },
+        { kind: 'guard', session: 'ses-b' }
+      ])
+      assert.equal(state.started, true, JSON.stringify(seen))
+      assert.equal(
+        out.hookSpecificOutput.permissionDecision,
+        'allow',
+        JSON.stringify(out)
       )
     } finally {
       server.closeAllConnections?.()
