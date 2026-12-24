@@ -4348,6 +4348,8 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
     bare: dict[str, set[str]] = {}
     # Paths that start with a name the module does not declare: a glob may bring it.
     unresolved: dict[str, set[tuple]] = {}
+    # Names imported inside a body; module-level imports are in `exports`.
+    body_aliases: dict[str, dict[str, tuple]] = {}
     for item in live:
         module = item["module"]
         texts = [
@@ -4384,6 +4386,7 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
                     globs.append((module, "::".join(target)))
                 else:
                     references.append((module, target))
+                    body_aliases.setdefault(module, {})[name] = target
         if item["kind"] in _CYCLE_DEF_KINDS:
             defines.setdefault(module, set()).add(item["key"].rsplit("::", 1)[-1])
         for index, text in enumerate(texts):
@@ -4409,6 +4412,16 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
                 references.append((module, target))
             else:
                 unresolved.setdefault(module, set()).add(tuple(path))
+
+    # A path may start with an imported name. What that name stands for is
+    # already absolute, and an alias of an alias has its own `use` here.
+    for module, paths in unresolved.items():
+        aliases = {**body_aliases.get(module, {}), **exports.get(module, {})}
+        references.extend(
+            (module, aliases[path[0]] + path[1:])
+            for path in paths
+            if path and path[0] in aliases
+        )
 
     sources: dict[str, list[str]] = {}
     for module, source in globs:

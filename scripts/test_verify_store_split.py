@@ -7522,6 +7522,26 @@ class ModuleCycleTests(unittest.TestCase):
                 )
                 self.assertEqual(len(self.cycles(1)), 1)
 
+    def test_paths_through_an_imported_alias_are_followed(self) -> None:
+        for body in (
+            "use super::b as facade;\npub fn f() { facade::c::g() }\n",
+            "pub fn f() { use super::b as facade; facade::c::g() }\n",
+            "use super::b as facade;\nuse facade::c as deeper;\npub fn f() { deeper::g() }\n",
+            "use crate::store::ladybug as root;\npub fn f() { root::b::c::g() }\n",
+        ):
+            with self.subTest(body=body):
+                self.tree(
+                    "mod a;\nmod b;\n",
+                    a=body,
+                    b="pub mod c;\n",
+                    b__c="pub fn g() { super::super::a::f() }\n",
+                )
+                self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_self_referring_alias_terminates(self) -> None:
+        self.tree("mod a;\n", a="use x::y as x;\npub fn f() { x::z() }\n")
+        self.assertEqual(self.cycles(0), [])
+
     def test_cfg_that_requires_test_is_ignored(self) -> None:
         for predicate in ("all(test, unix)", "any(test)", "any(all(unix, test), test)"):
             with self.subTest(predicate=predicate):
