@@ -1774,13 +1774,19 @@ mod tests {
         };
         let holder = open_lock();
         fs2::FileExt::lock_exclusive(&holder).expect("hold the instance lock");
-        let hold = std::time::Duration::from_millis(50);
+        let waiter = open_lock();
+        let contended = fs2::FileExt::try_lock_exclusive(&waiter)
+            .expect_err("a second handle meets the held lock");
+        assert!(crate::util::is_lock_contention(&contended), "{contended}");
+        // Long enough that the caller is waiting when it ends, far inside the
+        // 60 s deadline below.
+        let hold = std::time::Duration::from_millis(300);
         let started = std::time::Instant::now();
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(hold);
             fs2::FileExt::unlock(&holder).expect("release the lock");
         });
-        lock_instance_within(&open_lock(), std::time::Duration::from_secs(60))
+        lock_instance_within(&waiter, std::time::Duration::from_secs(60))
             .expect("the lock is taken once it is released");
         assert!(
             started.elapsed() >= hold,
