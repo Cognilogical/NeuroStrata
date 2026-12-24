@@ -5369,6 +5369,25 @@ fn strip_matching_quotes(tok: &str) -> String {
     t.to_string()
 }
 
+/// Delete and force tokens that keep a read-only command under the guard; the
+/// same list as the Lean model `evaluateShellExemption`. Mirrors
+/// `plugins/core/index.ts::hasDeniedShellToken`.
+const DENIED_SHELL_TOKENS: [&str; 9] = [
+    "force",
+    "--delete",
+    "--dele",
+    "--no-verify",
+    "-X",
+    "-f",
+    "-F",
+    ":refs",
+    "-d",
+];
+
+fn has_denied_shell_token(segment: &str) -> bool {
+    DENIED_SHELL_TOKENS.iter().any(|t| segment.contains(t))
+}
+
 fn is_exempt_segment(segment: &str) -> bool {
     let mut tokens: Vec<String> = segment
         .split_whitespace()
@@ -5594,17 +5613,22 @@ fn is_exempt_segment(segment: &str) -> bool {
             .map(|t| t.ends_with("gate-receipt.sh") || t.ends_with("check-include-str-targets.sh"))
             .unwrap_or(false),
         "rustc" => matches!(args.first().map(|s| s.as_str()), Some("--version" | "-V")),
-        // Plainly read-only commands: they print and never write a file.
-        "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" => true,
+        // Plainly read-only commands: they print and never write a file. They
+        // still go through the guard when the segment holds a delete or force
+        // token, so a rewritten command cannot slip a flag past the check.
+        "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" => !has_denied_shell_token(segment),
         // `--pre` runs a preprocessor command on every searched file.
-        "rg" => !args.iter().any(|a| a.starts_with("--pre")),
+        "rg" => !has_denied_shell_token(segment) && !args.iter().any(|a| a.starts_with("--pre")),
         // find's actions that run commands, delete, or write files.
-        "find" => !args.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fls"
-            ) || a.starts_with("-fprint")
-        }),
+        "find" => {
+            !has_denied_shell_token(segment)
+                && !args.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fls"
+                    ) || a.starts_with("-fprint")
+                })
+        }
         _ => false,
     }
 }

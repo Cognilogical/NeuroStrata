@@ -159,7 +159,7 @@ fn repo_root() -> PathBuf {
 /// executable's output, and its per-section asserts pin each section. So a
 /// drift shows up as a failed assertion, not as a silently wrong capacity;
 /// keep this number in sync when a section is added.
-const CANONICAL_TRUTH_TABLE_LINES: usize = 4427;
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4474;
 
 /// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
@@ -1457,6 +1457,64 @@ fn generate_rust_truth_table() -> Vec<String> {
         }
     }
 
+    // SHELL_READONLY: read-only command heads and harmless redirects, one row
+    // per case in ShellExemption.lean `readOnlyParityCases` (same order).
+    for (label, cmd) in [
+        ("ls", "ls -la"),
+        ("ls_d", "ls -d dir"),
+        ("grep_F", "grep -F x f"),
+        ("rg_F", "rg -F x src"),
+        ("cat_force", "cat force.txt"),
+        ("find_depth", "find . -depth"),
+        ("cat", "cat Cargo.toml"),
+        ("head", "head -n 5 a.txt"),
+        ("tail", "tail -f log.txt"),
+        ("wc", "wc -l a b"),
+        ("grep", "grep -rn foo src"),
+        ("cd_chain", "cd src && ls"),
+        ("pipe", "cat a | grep b | wc -l"),
+        ("rg", "rg -n foo"),
+        ("rg_pre", "rg --pre cat foo"),
+        ("rg_pre_eq", "rg --pre=cat foo"),
+        ("rg_pre_glob", "rg --pre-glob x foo"),
+        ("find", "find . -name x"),
+        ("find_exec", "find . -exec rm {} ;"),
+        ("find_execdir", "find . -execdir rm {} +"),
+        ("find_ok", "find . -ok rm {} ;"),
+        ("find_okdir", "find . -okdir rm {} ;"),
+        ("find_delete", "find . -delete"),
+        ("find_fls", "find . -fls out"),
+        ("find_fprint", "find . -fprint out"),
+        ("find_fprintf", "find . -fprintf out x"),
+        ("find_fprint0", "find . -fprint0 out"),
+        ("devnull", "ls >/dev/null"),
+        ("devnull_sp", "ls > /dev/null"),
+        ("devnull_append", "ls >> /dev/null"),
+        ("fd2_devnull", "ls 2>/dev/null"),
+        ("fd_dup", "ls 2>&1"),
+        ("fd_dup_bare", "ls >&2"),
+        ("fd_dup_chain", "ls 2>&1 && wc -l a"),
+        ("to_file", "ls > out.txt"),
+        ("append_file", "ls >> out.txt"),
+        ("fd2_file", "ls 2>err.txt"),
+        ("devnull_suffix", "ls >/dev/nullx"),
+        ("devnull_path", "ls >/dev/null/x"),
+        ("fd_dup_nodigit", "ls >&x"),
+        ("input", "cat < a.txt"),
+        ("glued_fd", "ls a2>/dev/null"),
+        ("lone_amp", "ls &"),
+        ("subst", "ls $(pwd)"),
+        ("backtick", "ls `pwd`"),
+        ("chain_find_delete", "ls && find . -delete"),
+        ("chain_rg_pre", "cat a; rg --pre x y"),
+    ] {
+        lines.push(format!(
+            "SHELL_READONLY|{}|{}",
+            label,
+            bool_str(formal_kernel::evaluate_shell_exemption(cmd))
+        ));
+    }
+
     lines
 }
 
@@ -1731,8 +1789,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     // below is the real check. Section-count assertions pin the breakdown.
     assert_eq!(
         rust_lines.len(),
-        4427,
-        "expected 4427 canonical lines; section asserts below are authoritative"
+        4474,
+        "expected 4474 canonical lines; section asserts below are authoritative"
     );
 
     // Section-count verification (authoritative breakdown; matches generation
@@ -1925,6 +1983,11 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         *section_counts.get("WORKING_SET_STRIDE_FOLD").unwrap_or(&0),
         128,
         "expected 128 WORKING_SET_STRIDE_FOLD rows"
+    );
+    assert_eq!(
+        *section_counts.get("SHELL_READONLY").unwrap_or(&0),
+        47,
+        "expected 47 SHELL_READONLY rows"
     );
     assert_eq!(
         *section_counts
@@ -2134,6 +2197,17 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "WORKING_SET_STRIDE_FOLD|20|7|12|8|true|retain_raw_message",
         "WORKING_SET_STRIDE_FOLD|12|8|12|8|false|retain_raw_message",
         "WORKING_SET_STRIDE_FOLD|0|0|0|8|false|invalid_message_index",
+        "SHELL_READONLY|ls|true",
+        "SHELL_READONLY|tail|false",
+        "SHELL_READONLY|grep_F|false",
+        "SHELL_READONLY|ls_d|false",
+        "SHELL_READONLY|fd_dup|true",
+        "SHELL_READONLY|fd2_devnull|true",
+        "SHELL_READONLY|to_file|false",
+        "SHELL_READONLY|devnull_suffix|false",
+        "SHELL_READONLY|find_delete|false",
+        "SHELL_READONLY|rg_pre|false",
+        "SHELL_READONLY|chain_find_delete|false",
     ] {
         assert!(
             rust_lines.iter().any(|l| l == expected),

@@ -115,7 +115,7 @@
     { "name": "read-only ls", "payload": "ls -la", "exempt": true },
     { "name": "read-only cat", "payload": "cat README.md", "exempt": true },
     { "name": "read-only head", "payload": "head -n 5 src/lib.rs", "exempt": true },
-    { "name": "read-only tail follow", "payload": "tail -f daemon.log", "exempt": true },
+    { "name": "read-only tail follow keeps the -f check", "payload": "tail -f daemon.log", "exempt": false },
     { "name": "read-only wc", "payload": "wc -l src/lib.rs", "exempt": true },
     { "name": "read-only grep", "payload": "grep -rn TODO src", "exempt": true },
     { "name": "read-only rg", "payload": "rg -n evaluate_shell_exemption src", "exempt": true },
@@ -157,6 +157,12 @@
     { "name": "sort output flag", "payload": "sort -o out.txt in.txt", "exempt": false },
     { "name": "sed in place", "payload": "sed -i s/a/b/ f", "exempt": false },
     { "name": "echo stays mutating", "payload": "echo hi", "exempt": false },
-    { "name": "touch stays mutating", "payload": "touch x", "exempt": false }
+    { "name": "touch stays mutating", "payload": "touch x", "exempt": false },
+    { "name": "grep fixed strings keeps the -F check", "payload": "grep -F x f", "exempt": false },
+    { "name": "ls directory keeps the -d check", "payload": "ls -d dir", "exempt": false },
+    { "name": "rg fixed strings keeps the -F check", "payload": "rg -F x src", "exempt": false },
+    { "name": "cat of a force-named file stays checked", "payload": "cat force.txt", "exempt": false },
+    { "name": "find with a -depth flag stays checked", "payload": "find . -depth -name x", "exempt": false },
+    { "name": "read-only after dev null redirect stays exempt", "payload": "cat a 2>/dev/null | wc -l", "exempt": true }
   ]
 }

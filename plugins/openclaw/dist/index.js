@@ -6646,6 +6646,22 @@ function stripMatchingQuotes(token) {
     }
     return t;
 }
+/** Delete and force tokens that keep a read-only command under the guard.
+ *  Mirrors `src/formal_kernel.rs::has_denied_shell_token`. */
+const DENIED_SHELL_TOKENS = [
+    'force',
+    '--delete',
+    '--dele',
+    '--no-verify',
+    '-X',
+    '-f',
+    '-F',
+    ':refs',
+    '-d',
+];
+function hasDeniedShellToken(segment) {
+    return DENIED_SHELL_TOKENS.some((token) => segment.includes(token));
+}
 function isZeroActionExemptShellSegment(segment) {
     const s = segment.trim();
     if (s.replace(/&&/g, '').includes('&'))
@@ -6809,7 +6825,12 @@ function isZeroActionExemptShellSegment(segment) {
     }
     if (bin === 'rustc')
         return args[0] === '--version' || args[0] === '-V';
-    // Plainly read-only commands: they print and never write a file.
+    // Plainly read-only commands: they print and never write a file. They
+    // still go through the guard when the segment holds a delete or force
+    // token, so a rewritten command cannot slip a flag past the check.
+    const readOnly = ['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg', 'find'];
+    if (readOnly.includes(bin) && hasDeniedShellToken(segment))
+        return false;
     if (['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep'].includes(bin))
         return true;
     // `--pre` runs a preprocessor command on every searched file.
