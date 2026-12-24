@@ -165,7 +165,7 @@ pub async fn retrieve_context_with_egress(
                 let mut d = Vec::new();
                 for e in ev {
                     for s in &e.derivation {
-                        if !d.contains(s) {
+                        if s != crate::traits::MEANING_TOP_DERIVATION && !d.contains(s) {
                             d.push(s.clone());
                         }
                     }

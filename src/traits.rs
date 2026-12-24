@@ -233,6 +233,11 @@ pub struct SearchEvidence {
     pub derivation: Vec<String>,
 }
 
+/// Derivation tag on a DirectMatch that is one of the closest rows by meaning,
+/// which hybrid search always keeps (`mark_meaning_top` in the Ladybug store).
+/// Internal to ranking: leave it out wherever derivations are shown.
+pub const MEANING_TOP_DERIVATION: &str = "meaning-top";
+
 /// Returns true when the evidence carries a DirectMatch — the shared
 /// predicate used by both the recall path (buffer.rs) and the search
 /// handler's access-count bump (server.rs). One definition, two callers,

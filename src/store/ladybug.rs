@@ -1943,6 +1943,7 @@ let incomplete = budget_exhausted || lost_a_row;
                         .total_cmp(&b.score)
                         .then_with(|| a.id.cmp(&b.id))
                 });
+                mark_meaning_top(&mut hybrid_results, &vec_rank_by_id);
                 results = reserve_normative_and_expansion_slots(hybrid_results, limit);
             }
 
@@ -5956,8 +5957,74 @@ fn normative_slot_limit(limit: usize) -> usize {
     usize::min(3, limit.div_ceil(2))
 }
 
+/// How many direct matches closest by meaning always keep a place in a hybrid
+/// result. Rank fusion gives a row found by both the meaning and the keyword
+/// list extra credit, so without this a row that is middling on both lists can
+/// push out a rule that is 1st-3rd by meaning and absent from the keyword list.
+const MEANING_KEPT: usize = 2;
+
+/// Tags the `MEANING_KEPT` direct matches with the best vector rank (distinct
+/// logical ids) with `MEANING_TOP_DERIVATION`, which
+/// `reserve_normative_and_expansion_slots` keeps ahead of every other slot.
+/// The tag rides on the evidence so it survives the handler's second
+/// reservation at the page size.
+fn mark_meaning_top(
+    results: &mut [SearchResult],
+    vec_rank_by_id: &std::collections::HashMap<String, (usize, f32)>,
+) {
+    let mut ranked: Vec<(usize, usize)> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| crate::traits::is_direct_match(&r.evidence))
+        .filter_map(|(i, r)| vec_rank_by_id.get(&r.id).map(|(rank, _)| (*rank, i)))
+        .collect();
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| results[a.1].id.cmp(&results[b.1].id))
+    });
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut kept = 0;
+    for (_, i) in ranked {
+        if kept == MEANING_KEPT {
+            break;
+        }
+        let logical = bare_id_of(&results[i].id).unwrap_or_else(|| results[i].id.clone());
+        if !seen.insert(logical) {
+            continue;
+        }
+        let direct = results[i].evidence.as_mut().and_then(|evs| {
+            evs.iter_mut()
+                .find(|e| e.kind == crate::traits::EvidenceKind::DirectMatch)
+        });
+        if let Some(ev) = direct {
+            if !ev
+                .derivation
+                .iter()
+                .any(|d| d == crate::traits::MEANING_TOP_DERIVATION)
+            {
+                ev.derivation
+                    .push(crate::traits::MEANING_TOP_DERIVATION.to_string());
+            }
+            kept += 1;
+        }
+    }
+}
+
+fn is_meaning_top(r: &SearchResult) -> bool {
+    r.evidence.as_ref().is_some_and(|evs| {
+        evs.iter().any(|e| {
+            e.kind == crate::traits::EvidenceKind::DirectMatch
+                && e.derivation
+                    .iter()
+                    .any(|d| d == crate::traits::MEANING_TOP_DERIVATION)
+        })
+    })
+}
+
 /// Two-pool slot reservation (`neurostrata-5xjo` §4.3), backed by the formally
 /// verified `crate::formal_kernel::allocate_hybrid_slots` allocator:
+/// 0. Rows tagged by `mark_meaning_top` (the closest direct matches by
+///    meaning) come first; the quotas below then fill what is left of `limit`.
 /// 1. Primary Normative Quota (`normative_slot_limit(limit)`) for `DirectMatch`
 ///    normative rows (`rule`, `fact`, `decision`, `procedure`) passing `MAX_NORMATIVE_DISTANCE`.
 /// 2. Graph-Expansion Quota for graph-expanded rows
@@ -5979,6 +6046,11 @@ pub fn reserve_normative_and_expansion_slots(
             deduped.push(r);
         }
     }
+
+    let (pinned, deduped): (Vec<SearchResult>, Vec<SearchResult>) =
+        deduped.into_iter().partition(is_meaning_top);
+    let pinned: Vec<SearchResult> = pinned.into_iter().take(limit).collect();
+    let cap = limit - pinned.len();
 
     let mut normative_primaries: Vec<SearchResult> = Vec::new();
     let mut expansions: Vec<SearchResult> = Vec::new();
@@ -6036,14 +6108,20 @@ pub fn reserve_normative_and_expansion_slots(
         other_primaries.len() as u32,
     );
 
+    // Kept rows take their places first: the linked-row quota is honored next,
+    // then the normative quota, each within what is left of `limit`.
+    let exp_take = (alloc.expansion_taken as usize).min(cap);
+    let norm_take = (alloc.normative_taken as usize).min(cap - exp_take);
+
     let mut norm_iter = normative_primaries.into_iter();
     let mut exp_iter = expansions.into_iter();
     let mut reserved: Vec<SearchResult> = Vec::with_capacity(limit);
+    reserved.extend(pinned);
 
-    for r in norm_iter.by_ref().take(alloc.normative_taken as usize) {
+    for r in norm_iter.by_ref().take(norm_take) {
         reserved.push(r);
     }
-    for r in exp_iter.by_ref().take(alloc.expansion_taken as usize) {
+    for r in exp_iter.by_ref().take(exp_take) {
         reserved.push(r);
     }
 
@@ -6053,7 +6131,8 @@ pub fn reserve_normative_and_expansion_slots(
     leftover.extend(exp_iter);
     leftover.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
 
-    reserved.extend(leftover.into_iter().take(alloc.remaining_taken as usize));
+    let fill = limit.saturating_sub(reserved.len());
+    reserved.extend(leftover.into_iter().take(fill));
     reserved.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
     reserved
 }

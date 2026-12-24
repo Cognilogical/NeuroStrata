@@ -15918,10 +15918,16 @@ fn render_evidence_suffix(result: &SearchResult, remaining_bytes: usize) -> Opti
     for ev in evidence {
         let suffix = match ev.kind {
             crate::traits::EvidenceKind::DirectMatch => {
-                if ev.derivation.is_empty() {
+                let shown: Vec<&str> = ev
+                    .derivation
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|d| *d != crate::traits::MEANING_TOP_DERIVATION)
+                    .collect();
+                if shown.is_empty() {
                     continue;
                 }
-                format!("\nMatch [{}]", ev.derivation.join(", "))
+                format!("\nMatch [{}]", shown.join(", "))
             }
             crate::traits::EvidenceKind::OneHop => {
                 // Recover originating primary: endpoint other than result.id
@@ -29966,6 +29972,54 @@ mod tests {
             text, expected,
             "direct match should produce byte-identical output to format_memory"
         );
+    }
+
+    /// The meaning-top tag only steers slot reservation: a kept row reads the
+    /// same as before, and a row whose only derivation is the tag prints no
+    /// Match line at all.
+    #[test]
+    fn search_output_never_shows_the_meaning_top_tag() {
+        let evidence = |derivation: Vec<String>| {
+            Some(vec![SearchEvidence {
+                kind: EvidenceKind::DirectMatch,
+                path: vec![],
+                explanation: "This memory matched the query vector.".into(),
+                derivation,
+            }])
+        };
+        let tagged = search_result_with_evidence(
+            "rule-a",
+            "rule",
+            "a rule",
+            evidence(vec![
+                "vector".into(),
+                crate::traits::MEANING_TOP_DERIVATION.into(),
+            ]),
+        );
+        let plain = search_result_with_evidence(
+            "rule-a",
+            "rule",
+            "a rule",
+            evidence(vec!["vector".into()]),
+        );
+        assert_eq!(
+            render_search_results(&[tagged]),
+            render_search_results(&[plain])
+        );
+
+        let tag_only = search_result_with_evidence(
+            "rule-b",
+            "rule",
+            "b rule",
+            evidence(vec![crate::traits::MEANING_TOP_DERIVATION.into()]),
+        );
+        let none = search_result_with_evidence("rule-b", "rule", "b rule", evidence(vec![]));
+        let text = render_search_results(&[tag_only]);
+        assert!(
+            !text.contains(crate::traits::MEANING_TOP_DERIVATION),
+            "{text}"
+        );
+        assert_eq!(text, render_search_results(&[none]));
     }
 
     #[test]

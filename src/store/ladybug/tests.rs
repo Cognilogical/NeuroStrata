@@ -37066,3 +37066,107 @@ fn cfg_test_type_position_macro_braces_are_stripped_with_item_body() {
         "negative: expected malformed error, got: {neg_err}"
     );
 }
+
+fn slot_row(
+    id: &str,
+    memory_type: &str,
+    score: f32,
+    kind: crate::traits::EvidenceKind,
+) -> SearchResult {
+    SearchResult {
+        id: id.to_string(),
+        score,
+        payload: retired_test_payload(memory_type, "u", json!({})),
+        evidence: Some(vec![crate::traits::SearchEvidence {
+            kind,
+            path: vec![],
+            explanation: String::new(),
+            derivation: vec![],
+        }]),
+    }
+}
+
+fn tagged_ids(results: &[SearchResult]) -> Vec<String> {
+    results
+        .iter()
+        .filter(|r| super::is_meaning_top(r))
+        .map(|r| r.id.clone())
+        .collect()
+}
+
+/// The two direct matches closest by meaning keep their places even when rank
+/// fusion scored them below the rules that fill the normative quota; the
+/// linked-row slot stays, and the rules lose only the places the kept rows
+/// took. Without the tag the page is exactly what the quotas gave before.
+#[test]
+fn reserve_keeps_the_closest_rows_by_meaning_ahead_of_the_quotas() {
+    use crate::traits::EvidenceKind::{DirectMatch, OneHop};
+    let rows = || {
+        vec![
+            slot_row("r1", "rule", 0.10, DirectMatch),
+            slot_row("r2", "rule", 0.20, DirectMatch),
+            slot_row("r3", "rule", 0.30, DirectMatch),
+            slot_row("r4", "rule", 0.40, DirectMatch),
+            slot_row("e1", "rule", 0.50, OneHop),
+            slot_row("c1", "code_ast", 0.60, DirectMatch),
+            slot_row("c2", "code_ast", 0.70, DirectMatch),
+        ]
+    };
+    let mut untagged = result_ids(&super::reserve_normative_and_expansion_slots(rows(), 5));
+    untagged.sort();
+    assert_eq!(untagged, ["e1", "r1", "r2", "r3", "r4"]);
+
+    let mut tagged = rows();
+    let ranks: std::collections::HashMap<String, (usize, f32)> =
+        [("c2", 1), ("c1", 2), ("r4", 3), ("r1", 4)]
+            .into_iter()
+            .map(|(id, rank)| (id.to_string(), (rank, 0.0)))
+            .collect();
+    super::mark_meaning_top(&mut tagged, &ranks);
+    let page = super::reserve_normative_and_expansion_slots(tagged, 5);
+    let mut ids = result_ids(&page);
+    ids.sort();
+    assert_eq!(ids, ["c1", "c2", "e1", "r1", "r2"]);
+    assert_eq!(result_ids(&page)[0], "r1", "the page stays in score order");
+
+    // The handler reserves again at the page size: the kept rows survive it.
+    let again = super::reserve_normative_and_expansion_slots(page, 3);
+    let mut ids = result_ids(&again);
+    ids.sort();
+    assert_eq!(ids, ["c1", "c2", "r1"]);
+}
+
+/// Only direct matches with a vector rank are tagged, best rank first, one
+/// per logical id, and tagging twice adds nothing.
+#[test]
+fn mark_meaning_top_tags_the_two_best_direct_vector_ranks() {
+    use crate::traits::EvidenceKind::{DirectMatch, OneHop};
+    let mut rows = vec![
+        slot_row("hyb::3::best", "rule", 0.5, DirectMatch),
+        slot_row("hyb::2::best", "rule", 0.4, DirectMatch),
+        slot_row("linked", "rule", 0.1, OneHop),
+        slot_row("third", "fact", 0.3, DirectMatch),
+        slot_row("fourth", "fact", 0.2, DirectMatch),
+        slot_row("keyword-only", "rule", 0.05, DirectMatch),
+    ];
+    let ranks: std::collections::HashMap<String, (usize, f32)> = [
+        ("hyb::3::best", 1),
+        ("hyb::2::best", 2),
+        ("linked", 1),
+        ("third", 3),
+        ("fourth", 4),
+    ]
+    .into_iter()
+    .map(|(id, rank)| (id.to_string(), (rank, 0.0)))
+    .collect();
+    super::mark_meaning_top(&mut rows, &ranks);
+    assert_eq!(tagged_ids(&rows), ["hyb::3::best", "third"]);
+    super::mark_meaning_top(&mut rows, &ranks);
+    let tags: usize = rows
+        .iter()
+        .flat_map(|r| r.evidence.iter().flatten())
+        .flat_map(|e| e.derivation.iter())
+        .filter(|d| *d == crate::traits::MEANING_TOP_DERIVATION)
+        .count();
+    assert_eq!(tags, 2);
+}
