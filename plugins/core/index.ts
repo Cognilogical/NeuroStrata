@@ -8529,6 +8529,7 @@ export function isZeroActionExemptShellPayload(
 
 export interface CodeModeInspection {
   id?: string
+  completedId?: string
   sessionId?: string
   note?: string
   taskClaimed?: boolean
@@ -8616,6 +8617,7 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
 
     if (tool === 'neurostrata_task_claim') {
       if (idMatch) result.id = idMatch[1]
+      else if (hasIdKey) result.id = undefined
       if (sessionMatch) result.sessionId = sessionMatch[1]
       if ((idMatch || hasIdKey) && (sessionMatch || hasSessionKey)) {
         result.taskClaimed = true
@@ -8629,7 +8631,10 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
       else if (hasNoteKey) result.note = ''
     } else if (tool === 'neurostrata_task_complete') {
       result.taskCompleted = true
-      if (idMatch) result.id = idMatch[1]
+      if (idMatch) {
+        result.id = idMatch[1]
+        result.completedId = idMatch[1]
+      }
       if (sessionMatch) result.sessionId = sessionMatch[1]
     } else if (
       tool === 'neurostrata_memories_for_file' ||
@@ -12108,9 +12113,11 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         asString(args.worktree) ?? asString(input?.worktree),
         scopeCwd
       )
-      const completedTaskId = inspection.taskCompleted
-        ? (inspection.id ?? activeTaskId)
-        : undefined
+      const completedTaskId =
+        inspection.completedId ??
+        (inspection.taskCompleted
+          ? (inspection.id ?? activeTaskId)
+          : undefined)
       forgetScopedActiveTask(scopeSession, scopeWorktree, completedTaskId)
       if (inspection.taskClaimed && inspection.id)
         cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id)
@@ -12659,9 +12666,11 @@ export async function handleHookEvent(
           asString(toolInput.worktree),
           scopeCwd
         )
-        const completedTaskId = inspection.taskCompleted
-          ? (inspection.id ?? activeTaskId)
-          : undefined
+        const completedTaskId =
+          inspection.completedId ??
+          (inspection.taskCompleted
+            ? (inspection.id ?? activeTaskId)
+            : undefined)
         forgetScopedActiveTask(scopeSession, scopeWorktree, completedTaskId)
         if (inspection.taskClaimed && inspection.id)
           cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id)

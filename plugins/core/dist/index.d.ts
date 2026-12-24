@@ -947,6 +947,7 @@ export declare function isCodeExecTool(name: string): boolean;
 export declare function isZeroActionExemptShellPayload(actionType: string, payloadOrCommand: string): boolean;
 export interface CodeModeInspection {
     id?: string;
+    completedId?: string;
     sessionId?: string;
     note?: string;
     taskClaimed?: boolean;
