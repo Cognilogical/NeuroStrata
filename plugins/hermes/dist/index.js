@@ -2526,8 +2526,8 @@ export class NeuroStrataMCPClient {
      *  epoch is the daemon's generation counter, not this process's guess:
      *  a clear or compaction in another process advances it, so a touch
      *  sends the stale known_epoch and the daemon re-sends what the caller
-     *  may have lost (F0373). Empty after a restart, so the first touch
-     *  re-derives it from the daemon's reply instead of trusting memory. */
+     *  may have lost (F0373). Empty after a restart: the first touch then
+     *  sends no known_epoch and adopts the epoch from the daemon's reply. */
     contextEpochs = new Map();
     /** Daemon memory advisory captured on the last errored tool call, drained by
      *  the plugin's execute.after handler so the agent sees it as a suffix line
@@ -2544,9 +2544,15 @@ export class NeuroStrataMCPClient {
         this.pendingDaemonAdvisory = null;
         return advisory;
     }
+    /** Sends the reports still queued for the watched folder, if any.
+     *  False when one is still queued afterwards (the daemon is away). */
+    async flushWatchedSessionEvents() {
+        if (this.pendingRoot === null)
+            return true;
+        return this.flushSessionEvents(this.pendingRoot);
+    }
     async callTool(name, args) {
-        if (this.pendingRoot !== null)
-            await this.flushSessionEvents(this.pendingRoot);
+        await this.flushWatchedSessionEvents();
         const id = ++this.requestId;
         const response = await this.post(buildToolCallRequest(id, name, args));
         // Compute the tool text once: it is the same payload the error path
@@ -2599,14 +2605,12 @@ export class NeuroStrataMCPClient {
      * of the old epoch.
      */
     async recallEpochUnsure() {
-        if (this.pendingRoot !== null)
-            await this.flushSessionEvents(this.pendingRoot);
+        await this.flushWatchedSessionEvents();
         return this.pendingRoot !== null || this.reportsInFlight > 0;
     }
     /** The daemon's context epoch this process last saw for a session, if
-     *  any. Unknown after a restart: the first touch sends 0 as known_epoch,
-     *  which no real epoch equals, so the daemon re-sends everything once and
-     *  its reply re-derives the value (F0373). */
+     *  any. Unknown after a restart: the touch then sends no known_epoch and
+     *  its reply gives the value (F0373). */
     knownContextEpoch(key) {
         return this.contextEpochs.get(key);
     }
@@ -7079,10 +7083,11 @@ function setPendingPrefetch(key, entry) {
     }
 }
 /**
- * Pending touches (a mutating call the guard may deny) the guard allowed,
- * by giveBackKey: sent as `settled` with the session's next file touch, so
- * what they showed counts as delivered from then on. Bounded; a hook
- * process that exits first leaves the daemon's settle window to do it.
+ * Pending touches whose settle call failed, by giveBackKey: sent as
+ * `settled` with the session's next file touch, so what they showed counts
+ * as delivered from then on. Bounded; when a hook process exits first, the
+ * daemon drops the unsettled record after its settle window and the memory
+ * is sent again.
  */
 const settledPending = new Map();
 /**
@@ -7186,11 +7191,16 @@ function appendBounded(map, key, requests, options = {}) {
         }
     }
 }
+// Strictly increasing, so two evictions in one millisecond are told apart
+// by a wildcard recovery that saw only the first.
+let lastEvictionStamp = 0;
 /** Remembers that `key`'s failed give-back queue was evicted at the session
  *  key bound, bounded by key count, so its next touch sends one wildcard. */
 function noteGiveBackEvicted(key, now = Date.now()) {
+    const stamp = now > lastEvictionStamp ? now : lastEvictionStamp + 1;
+    lastEvictionStamp = stamp;
     evictedGiveBackKeys.delete(key);
-    evictedGiveBackKeys.set(key, now);
+    evictedGiveBackKeys.set(key, stamp);
     while (evictedGiveBackKeys.size > FAILED_GIVE_BACKS_MAX_KEYS) {
         const oldest = evictedGiveBackKeys.keys().next().value;
         if (oldest === undefined)
@@ -7214,8 +7224,11 @@ function giveBackOverflowRecovery(key, now = Date.now()) {
 }
 /** Consumes `key`'s eviction record once its wildcard was accepted, so the
  *  recovery wildcard is sent once per eviction. */
-function forgetGiveBackEvicted(key) {
-    evictedGiveBackKeys.delete(key);
+function forgetGiveBackEvicted(key, seenAt) {
+    // An eviction recorded while the wildcard was in flight is newer than the
+    // one it covered, and stays for the next touch.
+    if (evictedGiveBackKeys.get(key) === seenAt)
+        evictedGiveBackKeys.delete(key);
 }
 /** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
 export const __giveBackTest = {
@@ -7232,13 +7245,24 @@ export const __giveBackTest = {
     recovery: giveBackOverflowRecovery,
     resetEvicted: () => {
         evictedGiveBackKeys.clear();
+        lastEvictionStamp = 0;
     },
     recoveryWindowMs: FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS
 };
+/** Removes from `map[key]` only the entries a call carried: another touch
+ *  may have queued more while that call was in flight. */
+function dropSent(map, key, sent) {
+    const rest = (map.get(key) ?? []).filter((r) => !sent.includes(r));
+    if (rest.length > 0)
+        map.set(key, rest);
+    else
+        map.delete(key);
+}
 /** Gives `requests` back; on failure they are kept for the next call. */
 async function giveBackRequests(namespace, session, requests) {
     if (!mcpClient || requests.length === 0 || !session.session_id)
         return;
+    const evictedAt = evictedGiveBackKeys.get(giveBackKey(namespace, session));
     try {
         await mcpClient.callTool('neurostrata_context_plan', {
             namespace,
@@ -7248,7 +7272,7 @@ async function giveBackRequests(namespace, session, requests) {
             forget_request: requests
         });
         if (requests.includes(FORGET_ALL_MARKER))
-            forgetGiveBackEvicted(giveBackKey(namespace, session));
+            forgetGiveBackEvicted(giveBackKey(namespace, session), evictedAt);
     }
     catch {
         appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests, {
@@ -7616,12 +7640,17 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             ...(opts?.agentId ? { agent_id: opts.agentId } : {})
         }
         : {};
-    // The epoch this process last saw from the daemon. 0 when unknown (after
-    // a restart or a first touch): no real epoch equals it, so the daemon
-    // re-sends everything once and its reply re-derives the value (F0373).
+    // The epoch this process last saw from the daemon, sent so a clear or
+    // compaction from another process cannot hide memories (F0373). An
+    // unknown epoch is left out, not sent as 0: a process with no epoch has
+    // no old view to correct, and the daemon's own record of the session
+    // (which every reported clear and compaction resets) decides. Claude Code
+    // and Codex start a new process for every hook, so a 0 here would make
+    // every touch look stale and send a file's memories again on each touch.
+    // The reply gives the value for the next touch in this process.
     const epochKey = giveBackKey(namespace, session);
     const knownEpoch = sessionId
-        ? (mcpClient.knownContextEpoch(epochKey) ?? 0)
+        ? mcpClient.knownContextEpoch(epochKey)
         : undefined;
     // The caller's worktree, so the daemon reads that checkout's generation
     // and records the lookup in that checkout's session ledger.
@@ -7640,8 +7669,12 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     };
     const requestId = randomUUID();
     const retryKey = giveBackKey(namespace, session);
-    const queuedRetry = sessionId ? (failedGiveBacks.get(retryKey) ?? []) : [];
+    // Another touch may add to the queue while this call is in flight; every
+    // change replaces the list, so the reference tells whether one did.
+    const queuedBefore = sessionId ? failedGiveBacks.get(retryKey) : undefined;
+    const queuedRetry = [...(queuedBefore ?? [])];
     const overflowRecovery = Boolean(sessionId && giveBackOverflowRecovery(retryKey));
+    const evictedAt = evictedGiveBackKeys.get(retryKey);
     const retry = overflowRecovery ? [FORGET_ALL_MARKER] : queuedRetry;
     const settled = sessionId ? (settledPending.get(retryKey) ?? []) : [];
     const pending = Boolean(sessionId && opts?.pending);
@@ -7657,12 +7690,18 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             ...(settled.length > 0 ? { settled } : {})
         })));
         if (retry.length > 0) {
-            failedGiveBacks.delete(retryKey);
+            // Drop only what this call sent. A give-back that failed meanwhile and
+            // was folded into a queued wildcard keeps that wildcard for next time.
+            const queuedNow = failedGiveBacks.get(retryKey);
+            const sent = [...queuedRetry, ...retry];
+            dropSent(failedGiveBacks, retryKey, queuedNow !== queuedBefore && queuedNow?.includes(FORGET_ALL_MARKER)
+                ? sent.filter((r) => r !== FORGET_ALL_MARKER)
+                : sent);
             if (retry.includes(FORGET_ALL_MARKER))
-                forgetGiveBackEvicted(retryKey);
+                forgetGiveBackEvicted(retryKey, evictedAt);
         }
         if (settled.length > 0)
-            settledPending.delete(retryKey);
+            dropSent(settledPending, retryKey, settled);
         // Adopt the daemon's epoch: the next touch compares against it, not
         // against this process's memory of an older one (F0373).
         if (sessionId && mcpClient)
@@ -7813,11 +7852,43 @@ function takePending(namespace, recalls) {
     }
     return taken;
 }
+/** File-memory confirmations held back for a per-hook runner. By default
+ *  `handleHookEvent` confirms an allowed call's file memory itself, as
+ *  every adapter that calls it expects. A per-hook runner (Claude Code,
+ *  Codex, GitHub CLI, OpenCode CLI) handles one event per process: it calls
+ *  `deferHookReplyConfirmation` first and `hookReplyWritten` once its stdout
+ *  write succeeded, so a hook that dies before the agent got the reply never
+ *  confirms it and the next touch sends the memory again. A long-lived host
+ *  never defers, so one call cannot confirm another's reply. */
+let deferReplyConfirmations = false;
+const replyConfirmations = [];
+/** Called by a per-hook runner before it handles its one event; `false`
+ *  turns it back off (tests). */
+export function deferHookReplyConfirmation(on = true) {
+    deferReplyConfirmations = on;
+    if (!on)
+        replyConfirmations.length = 0;
+}
+async function confirmAfterWrite(reply, confirm) {
+    if (deferReplyConfirmations)
+        replyConfirmations.push(confirm);
+    else
+        await confirm();
+    return reply;
+}
+/** Runs the confirmations held back for this process, once. The argument
+ *  is accepted for callers that pass the reply; it is not needed. */
+export async function hookReplyWritten(_reply) {
+    const pending = replyConfirmations.splice(0);
+    for (const confirm of pending)
+        await confirm();
+}
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled on daemon
- * (local map only as fallback when daemon call fails).
+ * re-inject them. A pending touch (every session touch: the guard may deny an edit, and a
+ * reply may not reach the agent) is settled on the daemon (local map only as
+ * fallback when the daemon call fails).
  */
 export async function confirmPrefetchDelivery(namespace, recalls) {
     const bySession = new Map();
@@ -9141,6 +9212,10 @@ function patchMarkerPath(line) {
         word !== 'Move')
         return null;
     const secondStart = skipPatchSpaces(line, i);
+    // No separator between the two words (`*** UpdateFile:`) is malformed:
+    // the second token must start strictly after the first one ends.
+    if (secondStart === i)
+        return null;
     i = secondStart;
     while (i < line.length && !isPatchSpace(line[i]) && line[i] !== ':')
         i++;
@@ -9216,7 +9291,7 @@ function isDiffSimilarityLine(line) {
     return /^(?:similarity|dissimilarity) index (?:100|[1-9]?\d)%$/.test(line);
 }
 function isDiffNameStatusLine(line) {
-    return /^(?:(?:rename|copy) (?:from|to) \S.+)$/.test(line);
+    return /^(?:(?:rename|copy) (?:from|to) \S.*)$/.test(line);
 }
 function hasPatchStructure(lines) {
     return lines.some((line) => isUnifiedHunkHeader(line) ||
@@ -9548,6 +9623,9 @@ const executeAfterHandler = async (output, secondArg) => {
                     snippets = await prefetchMemoriesForFile(config.namespace, fp, {
                         recordLedgerDir: config.projectRoot,
                         resolved,
+                        // A daemon reply lost in transit is not counted. The confirm
+                        // comes before event.result is written below.
+                        pending: true,
                         sessionId: prefetchSessionId,
                         ...(agentId ? { agentId } : {})
                     });
@@ -9733,8 +9811,16 @@ const executeBeforeHandler = async (input) => {
         recalls = await prefetchMemoriesForFiles(config.namespace, files, {
             recordLedgerDir: config.projectRoot,
             projectRoot: config.projectRoot,
-            // The guard may yet deny a mutating call.
-            pending: isMutatingTool(toolName),
+            // Held until confirmed, reads too: the daemon counts the memories only
+            // once this hook confirms the agent got them. A reply that never reached
+            // the agent (a timeout, a hook killed before its reply was written) is
+            // never confirmed, so the next touch sends the memories again: a
+            // duplicate rather than a gap. The confirm runs in this same hook, so no state
+            // has to outlive the hook process. An in-process host (OpenCode, and
+            // the beforeToolExec/beforeToolCall/beforeCommand hooks) confirms in
+            // delivered() below, when the block is queued for the after-hook: a call
+            // cancelled between the two hooks loses that recall until the next epoch.
+            pending: true,
             sessionId: prefetchSessionId,
             ...(agentId ? { agentId } : {})
         });
@@ -9856,6 +9942,12 @@ const executeBeforeHandler = async (input) => {
 // Plugin entry point
 // ──────────────────────────────────────────────────────────────────────
 let initializeResolveGuard = false;
+/** Whether this process handles one hook event and exits (a CLI hook
+ *  runner passes `perEventProcess: true`). Its in-memory task and Breath
+ *  state then starts empty on every event. */
+function perEventProcess() {
+    return pluginCtx?.perEventProcess === true;
+}
 export async function initialize(ctx) {
     pluginCtx = ctx;
     const projectRoot = resolveProjectRoot(ctx);
@@ -9936,6 +10028,18 @@ export async function initialize(ctx) {
     }
     if (ctx?.hooks?.onTurnEnd && typeof ctx.hooks.onTurnEnd === 'function') {
         await ctx.hooks.onTurnEnd(onTurnEnd);
+    }
+    // A CLI hook runner starts one process per hook event, and only the log
+    // line below reads the probe's result, so it skips the tools/list round
+    // trip. Long-lived hosts keep it.
+    if (perEventProcess()) {
+        console.error('[NeuroStrata] plugin initialized', {
+            namespace: config.namespace,
+            endpoint: config.endpoint,
+            authenticated: status.authenticated,
+            capabilityProbe: 'skipped (one process per hook event)'
+        });
+        return;
     }
     await negotiateCapabilities();
     console.error('[NeuroStrata] plugin initialized', {
@@ -10106,11 +10210,16 @@ export async function handleHookEvent(event) {
             const canonicalTouch = eventSessionId
                 ? callerSession(eventSessionId, touchSession.agentId)
                 : { sessionId: undefined, agentId: touchSession.agentId };
-            // The guard may yet deny a mutating call.
             recalls = await prefetchMemoriesForFiles(config.namespace, files, {
                 sessionId: canonicalTouch.sessionId,
                 ...(canonicalTouch.agentId ? { agentId: canonicalTouch.agentId } : {}),
-                pending: isMutatingTool(toolNameRaw)
+                // Held until confirmed, reads too: the daemon counts the memories only
+                // once this hook confirms the agent got them. A reply that never reached
+                // the agent (a timeout, a hook killed before its reply was written) is
+                // never confirmed, so the next touch sends the memories again: a
+                // duplicate rather than a gap. The confirm runs in this same hook, so no state
+                // has to outlive the hook process.
+                pending: true
             });
         }
         const recallBlock = formatFileTouchRecallBlocks(recalls) || undefined;
@@ -10134,7 +10243,33 @@ export async function handleHookEvent(event) {
         // Mutating tools: resolve active task from daemon if unset, run guard_validate,
         // deny on reject or on guard-unavailable errors.
         if (isMutatingTool(toolNameRaw)) {
-            if (!activeTaskId) {
+            const callArgs = firstRecord(toolInput);
+            const session_id = asString(callArgs.session_id) ??
+                eventSessionId ??
+                activeSessionId ??
+                undefined;
+            // In a process that handles one event, the guard resolves the event's
+            // session's task itself, and the Breath count starts at zero whichever
+            // task keys it, so the listing would only add a daemon call. "unknown"
+            // is no session to the guard. A long-lived host keeps the listing: it
+            // recovers the session's task after a completion, and the Breath count
+            // is keyed by that task.
+            const guardResolvesTask = perEventProcess() &&
+                session_id !== undefined &&
+                session_id.trim() !== '' &&
+                session_id.trim() !== 'unknown';
+            if (!activeTaskId && guardResolvesTask) {
+                // The listing's call sent a queued handover before the guard's call
+                // retried it; keep that first attempt so one failed send does not
+                // leave the guard reading the replaced session's claim.
+                try {
+                    await mcpClient?.flushWatchedSessionEvents();
+                }
+                catch {
+                    // fail-soft: the guard's call tries again
+                }
+            }
+            else if (!activeTaskId) {
                 try {
                     await resolveActiveTaskFromDaemon(config.namespace, null, false);
                 }
@@ -10142,7 +10277,6 @@ export async function handleHookEvent(event) {
                     // fail-soft
                 }
             }
-            const callArgs = firstRecord(toolInput);
             const payload = JSON.stringify(callArgs);
             // A raw-string tool input (Codex apply_patch) is discarded by
             // firstRecord; forward the text itself so the daemon can scan the
@@ -10158,10 +10292,6 @@ export async function handleHookEvent(event) {
                 asString(event.directory) ??
                 asString(event.worktree) ??
                 projectRoot;
-            const session_id = asString(callArgs.session_id) ??
-                eventSessionId ??
-                activeSessionId ??
-                undefined;
             const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId;
             const targetFilePath = extractFilePaths(toolInput, undefined, toolInputRaw)[0];
             // A touched file resolves against the hook's cwd, as its recall did.
@@ -10179,7 +10309,9 @@ export async function handleHookEvent(event) {
                     const text = await mcpClient.callTool('neurostrata_guard_validate', {
                         namespace: config.namespace,
                         session_id,
-                        active_task_id,
+                        // Omitted, not null, when no task is known: the schema declares
+                        // an optional string.
+                        ...(active_task_id != null ? { active_task_id } : {}),
                         worktree,
                         action_type: toolNameRaw,
                         payload: guardPayload,
@@ -10208,8 +10340,8 @@ export async function handleHookEvent(event) {
             if (!shellExempt)
                 bumpMutationsSinceNote(session_id, active_task_id, worktree);
         }
-        await confirmPrefetchDelivery(config.namespace, recalls);
-        return {
+        // Confirmed now, or by a per-hook runner once it wrote this reply.
+        return confirmAfterWrite({
             ...(recallBlock ? { systemMessage: recallBlock } : {}),
             hookSpecificOutput: {
                 hookEventName: 'PreToolUse',
@@ -10217,7 +10349,7 @@ export async function handleHookEvent(event) {
                 updatedInput: toolInput,
                 ...(agentContext ? { additionalContext: agentContext } : {})
             }
-        };
+        }, () => confirmPrefetchDelivery(config.namespace, recalls));
     }
     if (['Stop', 'SubagentStop'].includes(hookEventName)) {
         const transcript = asString(event.transcript) ??

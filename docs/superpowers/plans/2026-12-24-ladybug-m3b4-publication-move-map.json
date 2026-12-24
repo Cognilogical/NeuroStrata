@@ -1,0 +1,18 @@
+{
+  "renames": {
+    "const:store::ladybug::PUBLICATION_STATE_TABLE": "const:store::ladybug::migration::publication::PUBLICATION_STATE_TABLE",
+    "fn:store::ladybug::clear_publication_marker": "fn:store::ladybug::migration::publication::clear_publication_marker",
+    "fn:store::ladybug::ensure_publication_state": "fn:store::ladybug::migration::publication::ensure_publication_state",
+    "fn:store::ladybug::journal_literal": "fn:store::ladybug::migration::publication::journal_literal",
+    "fn:store::ladybug::journal_property": "fn:store::ladybug::migration::publication::journal_property",
+    "fn:store::ladybug::mark_publication": "fn:store::ladybug::migration::publication::mark_publication",
+    "fn:store::ladybug::migrate_legacy_store": "fn:store::ladybug::migration::legacy_store::migrate_legacy_store",
+    "fn:store::ladybug::publication_marker_exists": "fn:store::ladybug::migration::publication::publication_marker_exists",
+    "fn:store::ladybug::publication_marker_id": "fn:store::ladybug::migration::publication::publication_marker_id",
+    "fn:store::ladybug::reconcile_publication": "fn:store::ladybug::migration::publication::reconcile_publication",
+    "fn:store::ladybug::reconcile_publication_journaled": "fn:store::ladybug::migration::publication::reconcile_publication_journaled",
+    "fn:store::ladybug::recover_interrupted_publications": "fn:store::ladybug::migration::publication::recover_interrupted_publications",
+    "impl:store::ladybug::PublicationJournal::rollback": "impl:store::ladybug::migration::publication::PublicationJournal::rollback",
+    "struct:store::ladybug::PublicationJournal": "struct:store::ladybug::migration::publication::PublicationJournal"
+  }
+}

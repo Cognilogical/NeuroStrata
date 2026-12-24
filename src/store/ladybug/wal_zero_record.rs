@@ -89,6 +89,8 @@ async fn memory_count(store: &LadybugStore, prefix: &str) -> i64 {
 /// the byte-layout assumption honest against bytes the pinned engine wrote.
 #[tokio::test]
 async fn scanner_reads_a_real_wal_written_by_the_pinned_engine() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-scan-real-{}-{}",
         std::process::id(),
@@ -241,6 +243,8 @@ async fn scanner_reads_a_real_wal_written_by_the_pinned_engine() {
 /// report `Replayed` and invite an arm to "account" for a healthy open.
 #[tokio::test]
 async fn valid_wal_opens_verified_with_its_committed_row() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-valid-{}-{}",
         std::process::id(),
@@ -298,6 +302,8 @@ async fn valid_wal_opens_verified_with_its_committed_row() {
 /// a WAL that belongs to another database is not this store's data).
 #[tokio::test]
 async fn clean_foreign_wal_is_quarantined_and_the_store_opens() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-clean-foreign-{}-{}",
         std::process::id(),
@@ -374,6 +380,8 @@ async fn clean_foreign_wal_is_quarantined_and_the_store_opens() {
 /// `pre_replay_active_wal_bytes == 0` and `has_memory_table` is true.
 #[tokio::test]
 async fn frozen_only_zero_record_replay_refuses_and_preserves_the_frozen_wal() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-frozen-zero-{}-{}",
         std::process::id(),
@@ -475,6 +483,8 @@ async fn frozen_only_zero_record_replay_refuses_and_preserves_the_frozen_wal() {
 /// replays under the WAL's own flag and classifies before any checkpoint.
 #[tokio::test]
 async fn checksum_mismatch_arm_refuses_unreadable_records_before_checkpointing() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-checksum-arm-{}-{}",
         std::process::id(),
@@ -614,6 +624,8 @@ async fn torn_only_commit_wal_opens_without_a_data_loss_refusal() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let db = root.join("torn-commit.lbug");
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let previous_model = without_model_env();
     // A COMMIT frame is `u64 len | u8 type | u64 ownerLen | u64 checksum`
     // = 25 bytes; 9 bytes off the end cuts the payload, which is the shape
@@ -656,6 +668,8 @@ async fn torn_commit_checksum_tail_opens_instead_of_an_unclassified_error() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let db = root.join("torn-checksum.lbug");
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let previous_model = without_model_env();
     let torn = torn_only_commit_fixture(&db, &root, 2).await;
     assert_eq!(torn.tail, crate::store::wal_accounting::WalTail::TornTail);
@@ -667,6 +681,56 @@ async fn torn_commit_checksum_tail_opens_instead_of_an_unclassified_error() {
     drop(_wal_env_serial);
 
     assert_torn_commit_opens(result, &db).await;
+
+    let _ = std::fs::remove_dir_all(&root);
+    restore_model_env(previous_model);
+}
+
+/// The strict default still refuses a WAL whose last commit lost part of
+/// its checksum, and leaves the WAL as it was.
+#[tokio::test]
+async fn torn_commit_checksum_tail_is_refused_under_the_strict_default() {
+    let root = std::env::temp_dir().join(format!(
+        "lbug-wal-torn-strict-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("torn-strict.lbug");
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
+    let previous_model = without_model_env();
+    let torn = torn_only_commit_fixture(&db, &root, 2).await;
+    assert_eq!(torn.tail, crate::store::wal_accounting::WalTail::TornTail);
+    let wal = wal_of(&db);
+    let before = std::fs::read(&wal).expect("the WAL");
+
+    let _wal_env_serial = WAL_ENV_LOCK.lock().await;
+    let previous_wal = (
+        std::env::var("NEUROSTRATA_STRICT_WAL").ok(),
+        std::env::var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL").ok(),
+    );
+    std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL");
+    std::env::remove_var("NEUROSTRATA_STRICT_WAL");
+    let result = LadybugStore::for_testing(&db, 8);
+    restore_wal_env(previous_wal);
+    drop(_wal_env_serial);
+
+    let Err(refusal) = result else {
+        panic!("the strict default must refuse a torn last commit");
+    };
+    assert!(
+        refusal.to_string().contains("[accounting:"),
+        "the refusal is the strict WAL one: {refusal}"
+    );
+    assert!(
+        std::fs::read(&wal).expect("the WAL") == before,
+        "the refusal leaves the WAL as it was, byte for byte"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
     restore_model_env(previous_model);
@@ -699,6 +763,8 @@ async fn assert_torn_commit_opens(result: Result<LadybugStore>, db: &std::path::
 /// the over-refusal guard for Phase B.
 #[tokio::test]
 async fn delete_only_wal_still_opens() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-delete-only-{}-{}",
         std::process::id(),
@@ -739,6 +805,8 @@ async fn delete_only_wal_still_opens() {
 /// `NoWal`. Green at baseline; over-refusal guard for Phase B.
 #[tokio::test]
 async fn no_wal_store_still_opens_verified() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-none-{}-{}",
         std::process::id(),
@@ -772,6 +840,8 @@ async fn no_wal_store_still_opens_verified() {
 /// is silently deleted.
 #[tokio::test]
 async fn mixed_header_pair_is_refused_and_both_wals_survive() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-mixed-header-{}-{}",
         std::process::id(),
@@ -852,6 +922,8 @@ async fn mixed_header_pair_is_refused_and_both_wals_survive() {
 /// hedged message) instead of ever claiming "nothing was discarded".
 #[tokio::test]
 async fn a_flipped_database_id_is_quarantined_with_the_bytes_kept() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-flipped-id-{}-{}",
         std::process::id(),
@@ -931,6 +1003,8 @@ async fn a_flipped_database_id_is_quarantined_with_the_bytes_kept() {
 /// there the records are still attributable, evidence `Some`.)
 #[tokio::test]
 async fn a_checksummed_flipped_database_id_is_refused_not_quarantined() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-checksummed-flipped-id-{}-{}",
         std::process::id(),
@@ -1042,6 +1116,8 @@ async fn a_checksummed_flipped_database_id_is_refused_not_quarantined() {
 /// RED log.)
 #[tokio::test]
 async fn a_foreign_frozen_wal_with_an_unknown_active_peer_is_refused_not_quarantined() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-foreign-plus-unknown-{}-{}",
         std::process::id(),
@@ -1167,6 +1243,8 @@ async fn a_foreign_frozen_wal_with_an_unknown_active_peer_is_refused_not_quarant
 /// refusal, with the accounting slug attached and the bytes untouched.
 #[tokio::test]
 async fn strict_clean_foreign_wal_is_still_refused() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-strict-foreign-{}-{}",
         std::process::id(),
@@ -1235,6 +1313,8 @@ async fn strict_clean_foreign_wal_is_still_refused() {
 /// the active one foreign too, quarantine it, and open.
 #[tokio::test]
 async fn foreign_active_and_frozen_are_both_quarantined() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-foreign-pair-{}-{}",
         std::process::id(),
@@ -1310,6 +1390,8 @@ async fn foreign_active_and_frozen_are_both_quarantined() {
 /// lenient replay checkpoint it.
 #[tokio::test]
 async fn oversized_wal_refuses_after_a_failed_verified_open() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-oversized-{}-{}",
         std::process::id(),
@@ -1395,6 +1477,8 @@ async fn oversized_wal_refuses_after_a_failed_verified_open() {
 /// removes `<db>.wal`, and this assertion fails.
 #[tokio::test]
 async fn refusal_keeps_the_active_wal_when_it_still_has_bytes() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
     let root = std::env::temp_dir().join(format!(
         "lbug-wal-refusal-residual-{}-{}",
         std::process::id(),

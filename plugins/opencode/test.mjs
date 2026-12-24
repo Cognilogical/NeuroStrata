@@ -10,10 +10,15 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   canonicalTempDir,
   writeMarker
 } from '../../tests/fixtures/root-marker-layout.mjs'
+import {
+  assertLeanPreToolUse,
+  runHookAgainstRecordingDaemon
+} from '../../tests/fixtures/hook-runner-daemon.mjs'
 import plugin, {
   createHarnessPlugin,
   detectTaskIntentsLocal,
@@ -1935,4 +1940,19 @@ test('cli-hook truncation caps byte length including marker (F0222)', async () =
   const keptMarks = marked.slice(0, -marker.length)
   assert.equal(keptMarks, base)
   assert.ok(!/[\u0300-\u036f]/.test(keptMarks), 'lone combining mark kept')
+})
+
+test('a PreToolUse through the runner, in the OpenCode spelling, skips the task listing and the capability probe', async () => {
+  // One process per event: the guard resolves the session's task itself.
+  const run = await runHookAgainstRecordingDaemon({
+    runner: fileURLToPath(new URL('./cli-hook.mjs', import.meta.url)),
+    event: (root) => ({
+      hook_event_name: 'PreToolUse',
+      session_id: 'ses-oc-lean',
+      cwd: root,
+      tool_name: 'Bash',
+      tool_input: { command: 'cargo build' }
+    })
+  })
+  assertLeanPreToolUse(assert, run, 'ses-oc-lean')
 })

@@ -355,7 +355,7 @@ pub fn marker_dir_is_safe(dir: &Path) -> bool {
 ///   skipping `node_modules`, `target` and `.git`), so it is a workspace
 ///   folder above projects, not a project.
 pub fn refuse_root_target(dir: &Path) -> Option<&'static str> {
-    refuse_root_target_with(dir, dirs::home_dir().as_deref())
+    refuse_root_target_with(dir, crate::util::home_dir().as_deref())
 }
 
 pub(crate) fn refuse_root_target_with(dir: &Path, home: Option<&Path>) -> Option<&'static str> {
@@ -1187,7 +1187,7 @@ pub fn no_marker_hint(namespace: &str, path: &Path) -> Option<String> {
     }
     let folder = start_folder(path)?;
     if folder.parent().is_none()
-        || crate::task::is_home_folder(&folder, dirs::home_dir().as_deref())
+        || crate::task::is_home_folder(&folder, crate::util::home_dir().as_deref())
     {
         return None;
     }

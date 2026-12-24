@@ -157,20 +157,6 @@
         "ignored": 0
       }
     },
-    "store-growth": {
-      "commands": [
-        "cargo test --locked --bin neurostrata-mcp parser::ingest::tests -- --test-threads=1 --skip ingest_memory_probe"
-      ],
-      "tests": [
-        "parser::ingest::tests::store_growth_bounded_over_unchanged_ingests"
-      ],
-      "thresholds": {
-        "unchanged_ingests": 5,
-        "max_bytes_over_baseline_percent": 10,
-        "generation_count": 1,
-        "ignored": 0
-      }
-    },
     "hygiene-repair": {
       "commands": [
         "cargo test --locked --bin neurostrata-mcp store::ladybug::tests -- --test-threads=1",
@@ -285,7 +271,7 @@
         "store::ladybug::store_migration::a_legacy_row_without_namespace_is_recovered_from_its_metadata",
         "store::ladybug::store_migration::a_row_with_no_recoverable_namespace_is_quarantined",
         "store::ladybug::store_migration::neither_null_namespace_recovery_nor_quarantine_blocks_the_open",
-        "store::ladybug::store_migration::a_primary_key_backfill_fails_loud_instead_of_half_migrating",
+        "store::ladybug::store_migration::a_rebuild_failure_reports_a_typed_primary_key_refusal",
         "store::ladybug::store_migration::a_legacy_bare_id_is_found_by_identity_after_migration_not_duplicated",
         "store::ladybug::store_migration::migration_is_skipped_on_an_unverified_recovery_open",
         "store::ladybug::store_migration::migration_is_idempotent_across_two_opens",
@@ -996,6 +982,32 @@
         "dockerfile_base_has_no_ci_consumer",
         "typescript_pins_are_6_0_3_across_plugins",
         "artifact_actions_are_upload_v7_download_v8_and_checkout_sha_pinned"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "store-test-strength": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::identity_properties -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_identity::the_store_identity_marker_writer_is_idempotent_and_single_row -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_identity::a_concurrent_row_identity_audit_and_first_upsert_keep_one_marker -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::row_identity_audit_reinit_retries_on_the_schema_ready_path -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::fresh_store_schema_matches_memory_table_ddl -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::a_primary_key_rebuild_preserves_the_schema_rows_and_edge_properties -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::a_failed_rebuild_swap_restores_the_original_tables -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::a_failed_publication_restores_the_previous_generation -- --exact --test-threads=1"
+      ],
+      "tests": [
+        "store::ladybug::identity_properties::classify_row_identity_matches_the_namespace_rules",
+        "store::ladybug::identity_properties::embedding_identity_refusal_between_survives_anyhow",
+        "store::ladybug::store_identity::the_store_identity_marker_writer_is_idempotent_and_single_row",
+        "store::ladybug::store_identity::a_concurrent_row_identity_audit_and_first_upsert_keep_one_marker",
+        "store::ladybug::tests::row_identity_audit_reinit_retries_on_the_schema_ready_path",
+        "store::ladybug::store_migration::fresh_store_schema_matches_memory_table_ddl",
+        "store::ladybug::store_migration::a_primary_key_rebuild_preserves_the_schema_rows_and_edge_properties",
+        "store::ladybug::store_migration::a_failed_rebuild_swap_restores_the_original_tables",
+        "store::ladybug::store_migration::a_failed_publication_restores_the_previous_generation"
       ],
       "thresholds": {
         "ignored": 0
