@@ -33,6 +33,7 @@ pub enum SourceKind {
 /// `kind`/`category` fields on `TaskCandidate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum CandidateKind {
     Task,
     Fact,
@@ -53,6 +54,7 @@ impl std::fmt::Display for CandidateKind {
 
 /// Map a brief-style `category` string ("fact" | "decision" | "rule_candidate")
 /// to a `CandidateKind`. Unknown or absent categories fall back to `Task`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn category_to_kind(category: &Option<String>) -> CandidateKind {
     match category.as_deref() {
         Some("fact") => CandidateKind::Fact,
@@ -579,7 +581,7 @@ pub async fn undisposed_high_confidence_obligations(
                 .as_ref()
                 .and_then(|p| p.parent_task_id.as_deref())
                 .or(c.task_id.as_deref());
-            scoped_parent.map_or(true, |pt| pt == parent)
+            scoped_parent.is_none_or(|pt| pt == parent)
         });
     }
     Ok(obligations)
