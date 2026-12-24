@@ -680,6 +680,20 @@ class MoveTest(MoveCase):
         self.assertMoved(base, head, config)
         self.assertIn(split, self.text(head, ROOT_REL))
 
+    def test_an_import_the_gate_rejects_leaves_the_tree_unchanged(self):
+        for name, line in (
+            ("rename", "use std::fmt as renamed_fmt;"),
+            ("glob", "use std::fmt::*;"),
+        ):
+            with self.subTest(name):
+                base, head, config = self._move_one(
+                    "fn moved() -> u32 { 1 }\n", name=name
+                )
+                config["file_imports"] = {CHILD: [line]}
+                before = self.text(head, ROOT_REL)
+                self.assertRefused(base, head, config, "conservation gate")
+                self.assertEqual(self.text(head, ROOT_REL), before)
+
     def test_trailing_comment_stays_in_source(self):
         main = (
             "pub fn keep() -> u32 {\n"
