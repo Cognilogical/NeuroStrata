@@ -992,14 +992,22 @@
         "cargo test --locked --bin neurostrata-mcp store::ladybug::identity_properties -- --test-threads=1",
         "cargo test --locked --bin neurostrata-mcp store::ladybug::store_identity::the_store_identity_marker_writer_is_idempotent_and_single_row -- --exact --test-threads=1",
         "cargo test --locked --bin neurostrata-mcp store::ladybug::store_identity::a_concurrent_row_identity_audit_and_first_upsert_keep_one_marker -- --exact --test-threads=1",
-        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::row_identity_audit_reinit_retries_on_the_schema_ready_path -- --exact --test-threads=1"
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::row_identity_audit_reinit_retries_on_the_schema_ready_path -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::fresh_store_schema_matches_memory_table_ddl -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::a_primary_key_rebuild_preserves_the_schema_rows_and_edge_properties -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::a_failed_rebuild_swap_restores_the_original_tables -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::a_failed_publication_restores_the_previous_generation -- --exact --test-threads=1"
       ],
       "tests": [
         "store::ladybug::identity_properties::classify_row_identity_matches_the_namespace_rules",
         "store::ladybug::identity_properties::embedding_identity_refusal_between_survives_anyhow",
         "store::ladybug::store_identity::the_store_identity_marker_writer_is_idempotent_and_single_row",
         "store::ladybug::store_identity::a_concurrent_row_identity_audit_and_first_upsert_keep_one_marker",
-        "store::ladybug::tests::row_identity_audit_reinit_retries_on_the_schema_ready_path"
+        "store::ladybug::tests::row_identity_audit_reinit_retries_on_the_schema_ready_path",
+        "store::ladybug::store_migration::fresh_store_schema_matches_memory_table_ddl",
+        "store::ladybug::store_migration::a_primary_key_rebuild_preserves_the_schema_rows_and_edge_properties",
+        "store::ladybug::store_migration::a_failed_rebuild_swap_restores_the_original_tables",
+        "store::ladybug::store_migration::a_failed_publication_restores_the_previous_generation"
       ],
       "thresholds": {
         "ignored": 0

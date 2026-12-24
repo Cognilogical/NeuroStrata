@@ -9541,3 +9541,313 @@ async fn relink_edges_preserves_mention_edges_on_a_legacy_unscoped_store() {
         "metadata.mentions survives relink verbatim"
     );
 }
+
+/// The columns `CALL table_info('{table}')` reports, as `(name, type,
+/// primary key flag)` in catalog order.
+async fn schema_columns(store: &LadybugStore, table: &str) -> Vec<(String, String, bool)> {
+    let table = table.to_string();
+    store
+        .with_conn(move |conn| {
+            let mut columns = Vec::new();
+            for row in conn.query(&format!("CALL table_info('{table}') RETURN *"))? {
+                let row = row.row_result()?;
+                let Some(lbug::Value::String(name)) = row.get(1) else {
+                    continue;
+                };
+                let ty = match row.get(2) {
+                    Some(lbug::Value::String(ty)) => ty.clone(),
+                    _ => String::new(),
+                };
+                let is_primary_key = matches!(row.get(4), Some(lbug::Value::Bool(true)));
+                columns.push((name.clone(), ty, is_primary_key));
+            }
+            Ok(columns)
+        })
+        .await
+        .expect("table_info columns")
+}
+
+fn expected_fresh_memory_schema() -> Vec<(String, String, bool)> {
+    vec![
+        ("id".to_string(), "STRING".to_string(), true),
+        ("namespace".to_string(), "STRING".to_string(), false),
+        ("content".to_string(), "STRING".to_string(), false),
+        ("user_id".to_string(), "STRING".to_string(), false),
+        ("memory_type".to_string(), "STRING".to_string(), false),
+        ("agent_name".to_string(), "STRING".to_string(), false),
+        ("location".to_string(), "STRING".to_string(), false),
+        ("location_lines".to_string(), "STRING".to_string(), false),
+        ("metadata".to_string(), "STRING".to_string(), false),
+        ("embedding".to_string(), format!("FLOAT[{DIMS}]"), false),
+    ]
+}
+
+fn expected_rebuilt_memory_schema() -> Vec<(String, String, bool)> {
+    let mut schema = expected_fresh_memory_schema();
+    schema.push(("name".to_string(), "STRING".to_string(), false));
+    schema
+}
+
+fn expected_rel_table_schema() -> Vec<(String, String, bool)> {
+    [
+        ("source", "STRING"),
+        ("valid_from", "INT64"),
+        ("valid_to", "INT64"),
+        ("generation", "INT64"),
+        ("extractor", "STRING"),
+        ("confidence", "DOUBLE"),
+        ("evidence_id", "STRING"),
+        ("origin", "STRING"),
+    ]
+    .into_iter()
+    .map(|(name, ty)| (name.to_string(), ty.to_string(), false))
+    .collect()
+}
+
+async fn assert_fresh_store_schema(store: &LadybugStore) {
+    assert_eq!(
+        schema_columns(store, "Memory").await,
+        expected_fresh_memory_schema(),
+        "the Memory table columns match memory_table_ddl"
+    );
+    for table in [
+        "RELATES_TO",
+        "CONTAINS",
+        "GOVERNS",
+        "EXTRACTED_FROM",
+        "DEPENDS_ON",
+    ] {
+        assert_eq!(
+            schema_columns(store, table).await,
+            expected_rel_table_schema(),
+            "{table} columns match memory_table_ddl"
+        );
+        assert_eq!(
+            rel_endpoints(store, table).await,
+            vec![("Memory".to_string(), "Memory".to_string())],
+            "{table} keeps its Memory -> Memory connection"
+        );
+    }
+}
+
+/// M3b-1: the production `memory_table_ddl` schema is read back from the
+/// engine on a fresh store and after a reopen. A changed, added or removed
+/// Memory or relationship column fails this before the DDL can move.
+#[tokio::test]
+async fn fresh_store_schema_matches_memory_table_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("schema.lbug");
+    let store = open(&db);
+    store.init("alpha").await.expect("fresh store opens");
+    assert_fresh_store_schema(&store).await;
+    drop(store);
+
+    let reopened = open(&db);
+    reopened.init("alpha").await.expect("store reopens");
+    assert_fresh_store_schema(&reopened).await;
+}
+
+/// M3b-3: the rebuilt Memory schema, copied row fields and copied relationship
+/// schema/properties are all read back from the engine. A rebuild SQL
+/// statement that changes a column, omits a projected field or drops an edge
+/// property fails this.
+#[tokio::test]
+async fn a_primary_key_rebuild_preserves_the_schema_rows_and_edge_properties() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("legacy.lbug");
+    let edge_ddl = "CREATE REL TABLE RELATES_TO (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)";
+    let row_a = "CREATE (:Memory {id: 'legacy-a', namespace: 'alpha', content: 'content-a', user_id: 'user-a', memory_type: 'note', agent_name: 'agent-a', location: 'src/a.rs', location_lines: '10-12', metadata: '{\"tag\":\"a\"}', embedding: [1.0, 2.0, 3.0, 4.0], name: 'n-a'})";
+    let row_b = "CREATE (:Memory {id: 'legacy-b', namespace: 'beta', content: 'content-b', user_id: 'user-b', memory_type: 'file', agent_name: 'agent-b', location: 'src/b.rs', location_lines: '20-24', metadata: '{\"tag\":\"b\"}', embedding: [5.0, 6.0, 7.0, 8.0], name: 'n-b'})";
+    let edge = "MATCH (a:Memory {name: 'n-a'}), (b:Memory {name: 'n-b'}) CREATE (a)-[:RELATES_TO {source: 'alpha', valid_from: 11, valid_to: 22, generation: 3, extractor: 'mention', confidence: 0.5, evidence_id: 'ev-1', origin: 'local'}]->(b)";
+    seed(&db, &memory_ddl("name"), &[edge_ddl, row_a, row_b, edge]);
+
+    let store = open(&db);
+    store.init("alpha").await.expect("legacy store opens");
+    let report = store.last_migration_report().expect("migration report");
+    assert!(report.pk_rebuilt, "the legacy primary key was rebuilt");
+    assert_eq!(
+        schema_columns(&store, "Memory").await,
+        expected_rebuilt_memory_schema(),
+        "the rebuilt Memory schema keeps every source column and keys on id"
+    );
+    assert_eq!(
+        schema_columns(&store, "RELATES_TO").await,
+        expected_rel_table_schema(),
+        "the rebuilt relationship table keeps every source property"
+    );
+    assert_eq!(
+        rel_endpoints(&store, "RELATES_TO").await,
+        vec![("Memory".to_string(), "Memory".to_string())],
+        "the rebuilt relationship connection still links Memory to Memory"
+    );
+
+    let rows = store
+        .with_conn(|conn| {
+            let rows = conn.query(
+                "MATCH (m:Memory) RETURN m.id, m.namespace, m.content, m.user_id, \
+                 m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata, \
+                 m.name ORDER BY m.id",
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                let row = row.row_result()?;
+                let mut cells = Vec::new();
+                for index in 0..10 {
+                    cells.push(match row.get(index) {
+                        Some(lbug::Value::String(text)) => text.clone(),
+                        Some(other) => format!("{other}"),
+                        None => String::new(),
+                    });
+                }
+                out.push(cells);
+            }
+            Ok(out)
+        })
+        .await
+        .expect("rebuilt rows query");
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                "legacy-a".to_string(),
+                "alpha".to_string(),
+                "content-a".to_string(),
+                "user-a".to_string(),
+                "note".to_string(),
+                "agent-a".to_string(),
+                "src/a.rs".to_string(),
+                "10-12".to_string(),
+                "{\"tag\":\"a\"}".to_string(),
+                "n-a".to_string(),
+            ],
+            vec![
+                "legacy-b".to_string(),
+                "beta".to_string(),
+                "content-b".to_string(),
+                "user-b".to_string(),
+                "file".to_string(),
+                "agent-b".to_string(),
+                "src/b.rs".to_string(),
+                "20-24".to_string(),
+                "{\"tag\":\"b\"}".to_string(),
+                "n-b".to_string(),
+            ],
+        ],
+        "every source row field survives the rebuild copy"
+    );
+
+    let edge = store
+        .with_conn(|conn| {
+            let mut rows = conn.query(
+                "MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory) RETURN a.id, b.id, \
+                 r.source, r.valid_from, r.valid_to, r.generation, r.extractor, \
+                 r.confidence, r.evidence_id, r.origin",
+            )?;
+            let row = rows.next().expect("copied edge row").row_result()?;
+            let text = |index: usize| match row.get(index) {
+                Some(lbug::Value::String(value)) => value.clone(),
+                Some(other) => format!("{other}"),
+                None => String::new(),
+            };
+            let int = |index: usize| match row.get(index) {
+                Some(lbug::Value::Int64(value)) => Some(*value),
+                _ => None,
+            };
+            let confidence = match row.get(7) {
+                Some(lbug::Value::Double(value)) => Some(*value),
+                Some(lbug::Value::Float(value)) => Some(f64::from(*value)),
+                Some(lbug::Value::Int64(value)) => Some(*value as f64),
+                _ => None,
+            };
+            Ok((
+                text(0),
+                text(1),
+                text(2),
+                int(3),
+                int(4),
+                int(5),
+                text(6),
+                confidence,
+                text(8),
+                text(9),
+            ))
+        })
+        .await
+        .expect("copied edge query");
+    assert_eq!(
+        edge,
+        (
+            "legacy-a".to_string(),
+            "legacy-b".to_string(),
+            "alpha".to_string(),
+            Some(11),
+            Some(22),
+            Some(3),
+            "mention".to_string(),
+            Some(0.5),
+            "ev-1".to_string(),
+            "local".to_string(),
+        ),
+        "every edge endpoint, property and provenance value survives the rebuild copy"
+    );
+}
+
+/// M3b-3: a swap that fails after its renames is undone by
+/// `RenameLog::rollback`. The raw database is read before any reopen, whose
+/// recovery would otherwise hide a missing rollback.
+#[tokio::test]
+async fn a_failed_rebuild_swap_restores_the_original_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("legacy.lbug");
+    seed(
+        &db,
+        &memory_ddl("name"),
+        &[
+            rel_table_ddl(),
+            &insert_row("src/main.rs", Some("alpha"), "{}"),
+        ],
+    );
+
+    let store = open(&db);
+    let faults = FaultGuard::arm(&store, &[fault_injection::Fault::RebuildAfterSwap]);
+    store
+        .init("alpha")
+        .await
+        .expect_err("the injected swap failure fails the open");
+    drop(faults);
+    drop(store);
+
+    let raw = Database::new(&db, seed_config()).expect("raw reopen");
+    let conn = Connection::new(&raw).expect("connection");
+    let mut pk_columns = Vec::new();
+    for row in conn
+        .query("CALL table_info('Memory') RETURN *")
+        .expect("restored Memory catalog")
+    {
+        let row = row.row_result().expect("table_info row");
+        if matches!(row.get(4), Some(lbug::Value::Bool(true))) {
+            if let Some(lbug::Value::String(name)) = row.get(1) {
+                pk_columns.push(name.clone());
+            }
+        }
+    }
+    assert_eq!(
+        pk_columns,
+        vec!["name".to_string()],
+        "the original composite-key table is back under its name"
+    );
+    assert!(
+        conn.query("CALL table_info('RELATES_TO') RETURN *").is_ok(),
+        "the original relationship table is back under its name"
+    );
+    for backup in [
+        LEGACY_NODE_TABLE.to_string(),
+        legacy_rel_table("RELATES_TO"),
+    ] {
+        assert!(
+            conn.query(&format!("CALL table_info('{backup}') RETURN *"))
+                .is_err(),
+            "no backup name is left behind: {backup}"
+        );
+    }
+}
