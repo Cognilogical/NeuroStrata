@@ -7986,6 +7986,7 @@ fn already_delivered_line(ids: &[String]) -> String {
 fn snapshot_rows_suffice(
     rows: &[SearchResult],
     now: i64,
+    namespace: &str,
     mode: &str,
     requested_slugs: &[String],
 ) -> bool {
@@ -8007,8 +8008,16 @@ fn snapshot_rows_suffice(
         return true;
     }
     sort_snapshot_by_access_count(&mut live);
-    let top5_ids: Vec<String> = live.iter().take(5).map(|r| r.id.clone()).collect();
-    let picks = select_domain_strap(&live, &top5_ids, mode, requested_slugs);
+    // The final strap leaves out every Golden Rule row (it is shown whole in
+    // its own section), so the check that the narrow rows decide the strap
+    // leaves them out too.
+    let mut excluded: Vec<String> = live.iter().take(5).map(|r| r.id.clone()).collect();
+    excluded.extend(
+        live.iter()
+            .filter(|r| crate::task::qualifies_as_golden_rule(namespace, &r.payload))
+            .map(|r| r.id.clone()),
+    );
+    let picks = select_domain_strap(&live, &excluded, mode, requested_slugs);
     picks.len() == 3 && picks.iter().all(|r| snapshot_valid_from(r) > 0)
 }
 
@@ -8292,7 +8301,7 @@ async fn get_snapshot_reading_with_delivery(
 
     // A namespace whose knowledge rows cannot decide the top five or the
     // domain strap on their own is read whole, as before.
-    if !full_read && !snapshot_rows_suffice(&all_memories, now, mode, &requested_slugs) {
+    if !full_read && !snapshot_rows_suffice(&all_memories, now, namespace, mode, &requested_slugs) {
         (all_memories, registered_domains) =
             snapshot_full_rows(&store, namespace, include_archived, &snapshot_principal).await?;
         all_memories.sort_by(|a, b| a.id.cmp(&b.id));
@@ -40229,6 +40238,57 @@ mod snapshot_narrow_read_tests {
         (full, narrow)
     }
 
+    /// The narrow read decides the domain strap only when the rows it holds
+    /// fill the strap after the Golden Rules are left out, as the final
+    /// strap leaves them out: three pinned dated facts do not count, so a
+    /// domain document the narrow read skips still reaches the strap.
+    #[tokio::test]
+    async fn the_narrow_read_does_not_count_golden_rules_toward_the_strap() {
+        let store = test_store().await;
+        put_fresh_registry(&store).await;
+        for i in 0..5 {
+            put(
+                &store,
+                &format!("hot-{i}"),
+                row(
+                    "fact",
+                    "agent",
+                    &format!("much-read fact {i}"),
+                    json!({ "access_count": 100 + i as i64 }),
+                ),
+            )
+            .await;
+        }
+        for (i, domain) in ["alpha", "beta", "gamma"].iter().enumerate() {
+            put(
+                &store,
+                &format!("pinned-{i}"),
+                row(
+                    "fact",
+                    "agent",
+                    &format!("pinned dated fact {i} about {domain}"),
+                    json!({ "domain": domain, "valid_from": 3_000 + i as i64, "pinned": true }),
+                ),
+            )
+            .await;
+        }
+        put(
+            &store,
+            "probe::docs/d.md#section:delta@ee",
+            row(
+                "doc_section",
+                "auto-ingestor",
+                "a delta domain document",
+                json!({ "domain": "delta" }),
+            ),
+        )
+        .await;
+        let store: Arc<dyn VectorStore> = Arc::new(store);
+        let (full, narrow) = both_reads(store, json!({ "namespace": NS })).await;
+        assert!(full.contains("probe::docs/d.md#section:delta@ee"), "{full}");
+        assert_eq!(narrow, full);
+    }
+
     /// The narrow read gives the reply the whole-namespace read gives, on a
     /// namespace where it does not fall back: pinned rows of the bulk types
     /// reach Golden Rules, a stale doc_section still warns, a much-read code
@@ -41560,6 +41620,7 @@ mod snapshot_narrow_read_tests {
             let suffice = snapshot_rows_suffice(
                 &narrow_rows,
                 chrono::Utc::now().timestamp(),
+                ns,
                 "recent_domain",
                 &[],
             );

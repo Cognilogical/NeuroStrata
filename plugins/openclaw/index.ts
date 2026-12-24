@@ -706,7 +706,15 @@ function createOpenClawShim() {
           upsertWorkingSetFrame(turn, result.frame)
           // The delivered rules mark moves the window of rules that do not
           // fit, so each later turn shows the next ones whole.
-          await recordWorkingSetFrameDelivered(scope, result.goldenFingerprint)
+          await recordWorkingSetFrameDelivered(
+            scope,
+            result.goldenFingerprint,
+            {
+              // This host reports no compaction or clear: after the last
+              // window the rules start over, so none stays out of view.
+              wrapAtRest: true
+            }
+          )
         }
       } catch {
         // Turn-boundary GC is fail-soft.

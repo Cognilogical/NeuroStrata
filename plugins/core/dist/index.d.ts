@@ -832,28 +832,6 @@ export interface WsRuleWindow {
     /** How many rules it shows whole, from `start` on, wrapping. */
     shown: number;
 }
-/** Decide which Golden Rules a frame shows, the one place that does.
- *
- *  Invariants (each has a table-driven test in test.mjs):
- *  - Whole: a rule is shown whole or not at all, never cut.
- *  - Named: every rule a window does not show is named in its Not Shown
- *    line (by id while ids fit, else counted with `...`).
- *  - Progress: every window leads with a whole rule, even one that does not
- *    fit `room` beside the Not Shown line (the window then outgrows `room`:
- *    a budget is for code and doc rows, never for rules); the next window
- *    starts after the last rule the delivered one showed. So within
- *    ceil(rules / rules per window) deliveries every rule has been sent
- *    whole; then the window rests on the last one and its mark stops
- *    changing.
- *  - Change: the mark covers every rule's full text and every rule that has
- *    no text, so an added, removed or edited rule restarts the windows at
- *    the list head and is sent again.
- *  - Cursor: `sent` is the delivered mark the caller verified ('' when it
- *    has none, or at a session start); a mark that names no window of these
- *    rules starts at the list head.
- *  - Distinct: two windows of the same rules lead with different rules, so
- *    their texts differ and a fingerprint-only gate still sends each one.
- */
 export declare function wsDecideRuleWindow(input: {
     rules: WsGoldenRuleRef[];
     unresolved: string[];
@@ -999,8 +977,15 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: Worki
  * Record that an adapter delivered a turn-boundary frame (Hermes, OpenClaw
  * `onTurnEnd`): its Golden Rule mark is what moves the window of rules that
  * do not fit, so without it every turn would show the same window.
+ *
+ * With `wrapAtRest` (hosts that report no compaction or clear, so a rule may
+ * leave the context unseen), the last window's mark is recorded as one that
+ * names no window, so the next frame starts again at the list head instead
+ * of resting on the last window for the rest of the session.
  */
-export declare function recordWorkingSetFrameDelivered(scope: WorkingSetScope, goldenFingerprint: string | undefined): Promise<void>;
+export declare function recordWorkingSetFrameDelivered(scope: WorkingSetScope, goldenFingerprint: string | undefined, options?: {
+    wrapAtRest?: boolean;
+}): Promise<void>;
 /**
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.

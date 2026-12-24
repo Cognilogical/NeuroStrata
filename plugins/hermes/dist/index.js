@@ -5393,11 +5393,6 @@ function wsRulesNotShownLine(rules, count) {
         ids.push('...');
     return `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${ids.join(',')} | expand:${WS_RULES_EXPAND_TOOL}\n`;
 }
-/** The longest Not Shown line `count` rules can produce: the room a window
- *  keeps so the line naming its rest always fits beside its rules. */
-function wsRulesNotShownReserve(count) {
-    return Buffer.byteLength(`${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${'x'.repeat(GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES)} | expand:${WS_RULES_EXPAND_TOOL}\n`);
-}
 /** Decide which Golden Rules a frame shows, the one place that does.
  *
  *  Invariants (each has a table-driven test in test.mjs):
@@ -5410,7 +5405,9 @@ function wsRulesNotShownReserve(count) {
  *    starts after the last rule the delivered one showed. So within
  *    ceil(rules / rules per window) deliveries every rule has been sent
  *    whole; then the window rests on the last one and its mark stops
- *    changing.
+ *    changing. A host that reports no compaction or clear (Hermes,
+ *    OpenClaw) records the resting mark as one that names no window, so its
+ *    windows start over at the list head (recordWorkingSetFrameDelivered).
  *  - Change: the mark covers every rule's full text and every rule that has
  *    no text, so an added, removed or edited rule restarts the windows at
  *    the list head and is sent again.
@@ -5420,6 +5417,26 @@ function wsRulesNotShownReserve(count) {
  *  - Distinct: two windows of the same rules lead with different rules, so
  *    their texts differ and a fingerprint-only gate still sends each one.
  */
+/** The rule lines of a window and the digest every window mark hashes.
+ *  With every rule known whole the digest is the hash of the rule lines
+ *  alone, the same mark the OpenCode prefix records for the same rules. */
+function wsRuleWindowLines(input) {
+    const lines = input.rules.map((rule) => wsGoldenProjection({ id: rule.id }, rule.summary));
+    const digest = wsSha(lines.join('') +
+        (input.unresolved.length + input.unnamed > 0
+            ? `[unresolved] ${input.unresolved.map(wsEscapeManifestId).join(',')} unnamed=${input.unnamed}\n`
+            : ''));
+    return { lines, digest };
+}
+/** Whether `mark` is the mark of the last window of these rules, where the
+ *  windows rest. */
+function wsRuleMarkRests(input, mark) {
+    const { digest } = wsRuleWindowLines(input);
+    for (let at = 0; at < input.rules.length; at++)
+        if (wsSha(`[window] rest=${at}\n${digest}`) === mark)
+            return true;
+    return false;
+}
 export function wsDecideRuleWindow(input) {
     const { rules, unnamed } = input;
     const missing = input.unresolved.map((id) => ({
@@ -5436,16 +5453,10 @@ export function wsDecideRuleWindow(input) {
             start: 0,
             shown: 0
         };
-    const lines = rules.map((rule) => wsGoldenProjection({ id: rule.id }, rule.summary));
+    const { lines, digest } = wsRuleWindowLines(input);
     const notice = (rest) => rest.length + unnamed > 0
         ? wsRulesNotShownLine(rest, rest.length + unnamed)
         : '';
-    // With every rule known whole this is the hash of the rule lines alone,
-    // the same mark the OpenCode prefix records for the same rules.
-    const digest = wsSha(lines.join('') +
-        (missing.length + unnamed > 0
-            ? `[unresolved] ${input.unresolved.map(wsEscapeManifestId).join(',')} unnamed=${unnamed}\n`
-            : ''));
     const full = lines.join('') + notice(missing);
     if (n === 0 || Buffer.byteLength(full) <= input.room)
         return {
@@ -5456,18 +5467,22 @@ export function wsDecideRuleWindow(input) {
             shown: n
         };
     const lineBytes = lines.map((line) => Buffer.byteLength(line));
-    const reserve = wsRulesNotShownReserve(n + missing.length + unnamed);
+    // The Not Shown line a window would carry when it shows `k` rules from
+    // `at`: the rules after them, then those without text.
+    const noticeBytesAt = (at, k) => Buffer.byteLength(notice([
+        ...Array.from({ length: n - k }, (_, j) => rules[(at + k + j) % n]),
+        ...missing
+    ]));
     // How many rules the window at `at` shows: its lead always, then each
-    // next rule in list order while it fits beside the reserve. The walk stops
-    // at the first rule that does not fit, so a later smaller rule never jumps
-    // the queue (rule 9028ffc9).
+    // next rule in list order while it fits beside the Not Shown line naming
+    // the rest. The walk stops at the first rule that does not fit, so a later
+    // smaller rule never jumps the queue (rule 9028ffc9).
     const shownAt = (at) => {
         let used = lineBytes[at];
         let k = 1;
         for (; k < n; k++) {
             const i = (at + k) % n;
-            const restLeft = n - k - 1 + missing.length + unnamed;
-            if (used + lineBytes[i] + (restLeft > 0 ? reserve : 0) > input.room)
+            if (used + lineBytes[i] + noticeBytesAt(at, k + 1) > input.room)
                 break;
             used += lineBytes[i];
         }
@@ -6639,14 +6654,25 @@ async function workingSetInjectionInner(scope, cycle, options) {
  * Record that an adapter delivered a turn-boundary frame (Hermes, OpenClaw
  * `onTurnEnd`): its Golden Rule mark is what moves the window of rules that
  * do not fit, so without it every turn would show the same window.
+ *
+ * With `wrapAtRest` (hosts that report no compaction or clear, so a rule may
+ * leave the context unseen), the last window's mark is recorded as one that
+ * names no window, so the next frame starts again at the list head instead
+ * of resting on the last window for the rest of the session.
  */
-export async function recordWorkingSetFrameDelivered(scope, goldenFingerprint) {
+export async function recordWorkingSetFrameDelivered(scope, goldenFingerprint, options) {
     const active = wsScope(scope);
     if (active === null ||
         typeof goldenFingerprint !== 'string' ||
         !HEX64.test(goldenFingerprint))
         return;
-    await persistInjectionMarks(active, goldenFingerprint, null, wsBlankState(active));
+    let mark = goldenFingerprint;
+    if (options?.wrapAtRest) {
+        const state = await loadWorkingSet(active);
+        if (wsRuleMarkRests(wsRuleSet(state, wsActiveParent(active)), mark))
+            mark = wsSha(`[window] wrap\n${mark}`);
+    }
+    await persistInjectionMarks(active, mark, null, wsBlankState(active));
 }
 /**
  * Write only the injection fingerprints inside the session file lock, so a
@@ -11381,7 +11407,11 @@ function createHermesShim() {
                     upsertWorkingSetFrame(turn, result.frame);
                     // The delivered rules mark moves the window of rules that do not
                     // fit, so each later turn shows the next ones whole.
-                    await recordWorkingSetFrameDelivered(scope, result.goldenFingerprint);
+                    await recordWorkingSetFrameDelivered(scope, result.goldenFingerprint, {
+                        // This host reports no compaction or clear: after the last
+                        // window the rules start over, so none stays out of view.
+                        wrapAtRest: true
+                    });
                 }
             }
             catch {

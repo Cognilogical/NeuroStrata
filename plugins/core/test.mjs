@@ -11912,7 +11912,7 @@ const wsNode = (id, kind, overrides = {}) => {
   return value
 }
 // Task headers too big to leave room even for the line naming the Golden
-// Rules: the only case where the frame falls back to the rotating manifest.
+// Rules: the frame still leads with a whole rule and names the rest.
 const wsBigTaskHeaders = () =>
   Array.from({ length: 3 }, (_, i) =>
     wsNode(`task:hdr-${i}-${'h'.repeat(900)}`, 'task_header', {
@@ -13460,7 +13460,7 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     }
   })
 
-  it('shows whole overflowing Golden Rules in order and names the rest before using the manifest fallback', () => {
+  it('shows whole overflowing Golden Rules in order and names the rest', () => {
     const scope = wsScope(REPO_ROOT)
     const rules = Array.from({ length: 30 }, (_, i) =>
       wsNode(`rule:${i}`, 'golden_rule', {
@@ -17761,7 +17761,7 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     )
   })
 
-  it('defers a rule that fits alone when the reserve for the rest does not', () => {
+  it('leads with a rule that fits alone but not beside the line naming the rest, whole', () => {
     const scope = wsScope(REPO_ROOT)
     // The first rule fits by itself, but not together with the line naming
     // every rule behind it. It is never skipped for a later, smaller rule.
@@ -21516,10 +21516,23 @@ describe('Golden Rule delivery invariants', () => {
     })
   }
 
+  it('a window charges the Not Shown line it carries, not the longest one possible', async () => {
+    const { renderRuleWindowForTesting } = await import('./dist/index.js')
+    const scope = wsScope(REPO_ROOT)
+    // Two rule lines and a line naming the third fit 3,600 bytes; a reserve
+    // for the longest possible line (512 bytes of ids) would not.
+    const { parent } = sessionRules([1500, 1500, 1500])
+    const window = renderRuleWindowForTesting(wsState(scope), parent, 3600)
+    assert.equal(window.branch, 'partial')
+    assert.equal(window.shown, 2)
+    assert.ok(Buffer.byteLength(window.body) <= 3600, window.body)
+    assert.ok(notShown(window.body).includes('count=1 |'), window.body)
+  })
+
   it('change: an edit to any rule, shown or not, restarts the windows at the list head', async () => {
     const core = await import('./dist/index.js')
     const scope = wsScope(REPO_ROOT)
-    const { lines, parent } = sessionRules(Array(8).fill(700))
+    const { lines, parent } = sessionRules(Array(12).fill(700))
     const state = wsState(scope)
     const frames = deliver(core, state, parent)
     assert.ok(frames.length > 2)

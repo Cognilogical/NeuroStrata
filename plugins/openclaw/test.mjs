@@ -1014,6 +1014,53 @@ test('working-set onTurnEnd rotates overflowing Golden Rules until each was show
   }
 })
 
+test('working-set onTurnEnd starts the rule windows over after the last one, since this host reports no compaction', async () => {
+  const root = markerTempDir('ns-openclaw-ws-wrap-')
+  try {
+    writeGcMarker(root, 'gc-openclaw')
+    const rules = Array.from(
+      { length: 5 },
+      (_, i) => `rule ${i} ` + `${i}`.repeat(1000) + ` end of rule ${i}.`
+    )
+    writeFileSync(
+      gcJoin(root, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({
+        namespace: 'gc-openclaw',
+        session_id: 'ses-openclaw-gc',
+        task_id: 'task-openclaw-gc',
+        status: 'in_progress',
+        golden_rules: rules
+      })
+    )
+    const { mod, hooks } = await registerOpenClawGc(root)
+    const frames = []
+    for (let i = 0; i < rules.length * 3; i++) {
+      const turn = {
+        role: 'assistant',
+        content: 'host text',
+        turnId: `turn-wrap-${i}`,
+        sessionId: 'ses-openclaw-gc'
+      }
+      await hooks.onTurnEnd(turn)
+      frames.push(turn.content)
+    }
+    // Once the last window was shown, a rule it left out is shown whole
+    // again: a host that may drop old turns unseen never keeps a rule out
+    // of view for good.
+    const lastShown = frames.findIndex((frame) => frame.includes(rules[4]))
+    assert.ok(lastShown >= 0, 'the last rule was never shown whole')
+    const leftOut = rules.find((rule) => !frames[lastShown].includes(rule))
+    assert.ok(leftOut, 'the last window showed every rule')
+    assert.ok(
+      frames.slice(lastShown + 1).some((frame) => frame.includes(leftOut)),
+      'a rule never came back whole after the last window'
+    )
+    mod.resetState()
+  } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
+
 test('working-set onTurnEnd delivers a session file as the daemon writes it: whole rules, named rest, no notice as a rule', async () => {
   const root = markerTempDir('ns-openclaw-ws-session-file-')
   try {
