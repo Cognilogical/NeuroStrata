@@ -624,6 +624,17 @@ class MoveTest(MoveCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.text(head, ROOT_REL), before)
 
+    def test_an_edit_only_in_the_output_tree_is_not_overwritten(self):
+        base, head, config = self._move_one(
+            "pub fn keeper() -> u32 { 1 }\n\npub fn moved() {}\n"
+        )
+        (head / ROOT_REL).write_text(
+            "pub fn keeper() -> u32 { 99 }\n\npub fn moved() {}\n", encoding="utf-8"
+        )
+        self.assertRefused(base, head, config, "differs from --base")
+        self.assertIn("99", self.text(head, ROOT_REL))
+        self.assertFalse((head / CHILD).exists())
+
     def test_trailing_comment_stays_in_source(self):
         main = (
             "pub fn keep() -> u32 {\n"

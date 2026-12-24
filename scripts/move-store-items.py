@@ -1008,6 +1008,13 @@ def build(base_root, out_root, config, rustfmt=False):
         exists, info = _check_no_symlink(out_root, rel, "--root")
         if exists and not stat.S_ISREG(info.st_mode):
             raise MoveError(f"target path is not a regular file: {rel}")
+        # Outputs are built from --base, so writing one over a --root file that
+        # has moved on would drop those edits, and every check reads --base.
+        base_exists, _ = _check_no_symlink(base_root, rel, "--base")
+        current = (out_root / rel).read_bytes() if exists else None
+        original = (base_root / rel).read_bytes() if base_exists else None
+        if current != original:
+            raise MoveError(f"--root {rel} differs from --base; refusing to overwrite")
 
     result = {
         "entries": entries,
