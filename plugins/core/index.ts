@@ -12119,7 +12119,11 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
           ? (inspection.id ?? activeTaskId)
           : undefined)
       forgetScopedActiveTask(scopeSession, scopeWorktree, completedTaskId)
-      if (inspection.taskClaimed && inspection.id)
+      if (
+        inspection.taskClaimed &&
+        !inspection.taskCompleted &&
+        inspection.id
+      )
         cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id)
     }
     if (
@@ -12672,7 +12676,11 @@ export async function handleHookEvent(
             ? (inspection.id ?? activeTaskId)
             : undefined)
         forgetScopedActiveTask(scopeSession, scopeWorktree, completedTaskId)
-        if (inspection.taskClaimed && inspection.id)
+        if (
+          inspection.taskClaimed &&
+          !inspection.taskCompleted &&
+          inspection.id
+        )
           cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id)
       }
       if (

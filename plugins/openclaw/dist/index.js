@@ -9829,7 +9829,9 @@ const executeBeforeHandler = async (input) => {
                     ? (inspection.id ?? activeTaskId)
                     : undefined);
             forgetScopedActiveTask(scopeSession, scopeWorktree, completedTaskId);
-            if (inspection.taskClaimed && inspection.id)
+            if (inspection.taskClaimed &&
+                !inspection.taskCompleted &&
+                inspection.id)
                 cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id);
         }
         if (inspection.taskClaimed ||
@@ -10259,7 +10261,9 @@ export async function handleHookEvent(event) {
                         ? (inspection.id ?? activeTaskId)
                         : undefined);
                 forgetScopedActiveTask(scopeSession, scopeWorktree, completedTaskId);
-                if (inspection.taskClaimed && inspection.id)
+                if (inspection.taskClaimed &&
+                    !inspection.taskCompleted &&
+                    inspection.id)
                     cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id);
             }
             if (inspection.taskClaimed ||

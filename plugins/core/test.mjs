@@ -2351,6 +2351,84 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
       }
     }
   })
+
+  it('Code Mode batch claim + complete does not recache the completed task', async () => {
+    for (const kind of ['before', 'hook']) {
+      const worktree = canonicalTempDir(`ns-code-claim-complete-${kind}-`)
+      const { server, url, counters } = await createMockDaemonServer({
+        returnTask: [
+          {
+            id: 'task-B',
+            session_id: 'ses-owner',
+            worktree,
+            status: 'in_progress'
+          }
+        ]
+      })
+      try {
+        resetClientForTesting()
+        let beforeHandler
+        await initialize({
+          config: {
+            namespace: 'ns',
+            endpoint: url,
+            bearerToken: 'tok',
+            strictMode: true,
+            requestTimeoutMs: 2000
+          },
+          tool: {
+            hook: async (name, cb) => {
+              if (name === 'execute.before') beforeHandler = cb
+            }
+          },
+          hooks: {}
+        })
+        const code =
+          'neurostrata_task_claim({ id: "task-A", session_id: "ses-owner" });\nneurostrata_task_complete({ id: "task-A", session_id: "ses-owner" });'
+        if (kind === 'before') {
+          await beforeHandler({
+            tool: 'execute',
+            input: { code },
+            session_id: 'ses-owner',
+            worktree
+          })
+          await beforeHandler({
+            tool: 'bash',
+            input: { command: 'echo after-claim-complete' },
+            session_id: 'ses-owner',
+            worktree
+          })
+        } else {
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'execute',
+            tool_input: { code },
+            session_id: 'ses-owner',
+            cwd: worktree
+          })
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Bash',
+            tool_input: {
+              command: 'echo after-claim-complete',
+              worktree
+            },
+            session_id: 'ses-owner',
+            cwd: worktree
+          })
+        }
+        assert.equal(
+          counters.guardArgs.at(-1).active_task_id,
+          'task-B',
+          `${kind}: claim+complete batch resolves task-B, never recaches completed task-A`
+        )
+        assert.equal(counters.guardArgs.at(-1).mutations_since_note, 0)
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    }
+  })
 })
 
 // ──────────────────────────────────────────────────────────────────────
