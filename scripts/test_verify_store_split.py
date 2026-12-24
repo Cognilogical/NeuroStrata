@@ -8942,6 +8942,18 @@ class ImportRuleTests(unittest.TestCase):
                 )
                 self.accepted()
 
+    def test_a_child_may_not_re_export_what_it_imports(self) -> None:
+        for statement in (
+            "pub(super) use super::Kind::One;",
+            "pub use crate::store::ladybug::Kind::One;",
+            "pub(crate) use super::{Kind};",
+        ):
+            with self.subTest(statement=statement):
+                self.tree(
+                    "mod a;\nenum Kind { One }\n", a=f"{statement}\n"
+                )
+                self.refused("ladybug/a.rs:1", "re-exports an import")
+
     # --- owners and cycles ---
 
     def test_cycle_through_root_reexports(self) -> None:

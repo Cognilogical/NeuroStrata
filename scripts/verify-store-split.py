@@ -4386,6 +4386,9 @@ def find_import_edges(root_arg: str) -> tuple[list[str], dict[str, set[str]]]:
                 rest = path[1:] if head == "super" else path[3:]
                 if glob or renamed:
                     refuse(item, line, f"glob or as: {shown}")
+                elif "pub" in words[: words.index("use")]:
+                    # A name passed on this way would be charged to this module.
+                    refuse(item, line, f"re-exports an import: {shown}")
                 elif (
                     not rest
                     or rest[0] == "super"

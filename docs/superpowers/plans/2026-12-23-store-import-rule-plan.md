@@ -59,7 +59,7 @@ Root file:
 - A `macro_rules!` body may not contain `super::`, `self::`, `store::ladybug`, `<production child>::`, or a name the root binds from a production child.
 - `macro_use` and `macro_export` attributes on any item are refused.
 
-A `use self::child::` re-export, in any module, names exactly one item (no `Kind::Variant`).
+A `use self::child::` re-export, in any module, names exactly one item (no `Kind::Variant`). A child may not re-export a name it imported through the root (no `pub` on such a `use`).
 
 **Owner.** Start at the root's `use self::` bindings for the name and follow child bindings through every re-export, carrying a set: a name bound twice (different `cfg`) has every owner, at any level. A name the root does not bind is a root item and gives no edge.
 
