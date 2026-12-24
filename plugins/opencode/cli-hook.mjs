@@ -302,6 +302,8 @@ async function main() {
       ...envConfig,
       ...readHarnessConfig(HARNESS, projectDir, RUNNER_DIR)
     },
+    // One process per event: skip the capability probe (see initialize).
+    perEventProcess: true,
     projectDir
   })
   // Handler chain: execute.before-style handleHookEvent takes precedence, then

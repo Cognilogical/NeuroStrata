@@ -280,12 +280,14 @@ function createMockDaemonServer({
   const counters = {
     memoriesForFile: 0,
     memoriesForFileLookups: 0,
+    toolsList: 0,
     taskList: 0,
     guardValidate: 0,
     taskCandidates: 0,
     memoriesForFilePaths: [],
     contextPlanArgs: [],
     guardArgs: [],
+    guardBodies: [],
     taskListArgs: []
   }
   return new Promise((resolve) => {
@@ -315,6 +317,7 @@ function createMockDaemonServer({
           const params = payload.params ?? {}
           const name = params.name ?? params.arguments?.name
           if (method === 'tools/list') {
+            counters.toolsList++
             respond({
               tools: [
                 { name: 'neurostrata_guard_validate' },
@@ -437,6 +440,7 @@ function createMockDaemonServer({
           if (name === 'neurostrata_guard_validate') {
             counters.guardValidate++
             counters.guardArgs.push(params.arguments ?? {})
+            counters.guardBodies.push(body)
             // `guardReject` may be a boolean or a getter, so a test can flip the
             // verdict between two calls against the same mock daemon.
             const reject =
@@ -676,6 +680,69 @@ describe('startup capability negotiation timeout', () => {
       server.closeAllConnections?.()
       server.close()
     }
+  })
+})
+
+describe('per-event hook processes skip the capability probe', () => {
+  const methodsSeenBy = async (extraCtx) => {
+    const methods = []
+    const server = http.createServer(async (req, res) => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      const call = JSON.parse(body)
+      methods.push(call.method)
+      res.setHeader('Content-Type', 'application/json')
+      res.end(
+        JSON.stringify({ jsonrpc: '2.0', id: call.id, result: { tools: [] } })
+      )
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const logged = []
+    const originalError = console.error
+    console.error = (...args) => {
+      if (args[0] === '[NeuroStrata] plugin initialized') logged.push(args[1])
+    }
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'ns-per-event-probe',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok'
+        },
+        hooks: {},
+        ...extraCtx
+      })
+      return { methods, state: adapterStatus().state, logged }
+    } finally {
+      console.error = originalError
+      resetModuleState()
+      server.closeAllConnections?.()
+      server.close()
+    }
+  }
+
+  it('a long-lived host still sends tools/list at initialize', async () => {
+    const { methods, state, logged } = await methodsSeenBy({})
+    assert.deepEqual(methods, ['tools/list'])
+    assert.equal(state, 'degraded')
+    assert.equal(logged.length, 1)
+    assert.equal(logged[0].state, 'degraded')
+    assert.ok(Array.isArray(logged[0].missingTools))
+    assert.equal(logged[0].capabilityProbe, undefined)
+  })
+
+  it('perEventProcess: true sends nothing at initialize', async () => {
+    const { methods, state, logged } = await methodsSeenBy({
+      perEventProcess: true
+    })
+    assert.deepEqual(methods, [])
+    assert.equal(state, 'uninitialized')
+    // The log line says the probe was skipped, not that the plugin is
+    // uninitialized.
+    assert.equal(logged.length, 1)
+    assert.equal(logged[0].state, undefined)
+    assert.match(logged[0].capabilityProbe, /skipped/)
   })
 })
 
@@ -1603,6 +1670,121 @@ describe('resolveActiveTaskFromDaemon', () => {
           '### Injected daemon context'
         )
       )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a per-event hook process leaves task resolution to the guard when the event names a session', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {},
+        perEventProcess: true
+      })
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'sess-d1',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo build' }
+      })
+      assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+      assert.equal(counters.taskList, 0)
+      assert.equal(counters.guardValidate, 1)
+      assert.equal(counters.guardArgs[0].session_id, 'sess-d1')
+      // No task id means no key: the schema declares an optional string, so
+      // the request must not carry null for it.
+      assert.equal(
+        Object.hasOwn(counters.guardArgs[0], 'active_task_id'),
+        false
+      )
+      assert.equal(counters.guardBodies[0].includes('"active_task_id"'), false)
+
+      // The guard reads "unknown" as no session, so the hook still names the
+      // task it finds.
+      resetModuleState()
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {},
+        perEventProcess: true
+      })
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'unknown',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo build' }
+      })
+      assert.equal(counters.taskList, 1)
+      assert.equal(counters.guardArgs[1].active_task_id, 'task-d1')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a long-lived host still lists tasks so Breath stays keyed by the task resumed after a completion', async () => {
+    // Session S works on A, claims B, completes B, then goes back to A. The
+    // completion clears the cached task but keeps S; only the listing finds
+    // A again, and A's Breath count must carry on from its earlier edits.
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: [
+        { id: 'task-A', session_id: 'sess-S', status: 'in_progress' }
+      ]
+    })
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const taskTool = (name, id) =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          session_id: 'sess-S',
+          tool_name: `mcp__neurostrata__neurostrata_${name}`,
+          tool_input: { namespace: 'ns', id, session_id: 'sess-S' }
+        })
+      const edit = () =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          session_id: 'sess-S',
+          tool_name: 'Bash',
+          tool_input: { command: 'cargo build' }
+        })
+      await taskTool('task_claim', 'task-A')
+      for (let i = 0; i < 5; i++) await edit()
+      await taskTool('task_claim', 'task-B')
+      await taskTool('task_complete', 'task-B')
+      const listed = counters.taskList
+      const before = counters.guardArgs.length
+      await edit()
+      assert.equal(counters.taskList, listed + 1, 'the host lists tasks again')
+      const guard = counters.guardArgs[before]
+      assert.equal(guard.session_id, 'sess-S')
+      assert.equal(guard.active_task_id, 'task-A')
+      assert.equal(guard.mutations_since_note, 5)
     } finally {
       server.close()
       resetModuleState()
@@ -8630,6 +8812,11 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
           'DiskNs',
           `${harness}: the namespace from neurostrata-plugin.json must survive`
         )
+        assert.equal(
+          counters.toolsList,
+          0,
+          `${harness}: a per-event hook process must not send tools/list`
+        )
       }
     } finally {
       server.close()
@@ -11353,6 +11540,31 @@ describe('installer CLI hook runner contract', () => {
               /guard_validate/.test(String(c.params?.name))
           ),
           `neurostrata_guard_validate must have been called for ${adapter}`
+        )
+        assert.ok(
+          !calls.some((c) => c.method === 'tools/list'),
+          `the installed runner must not send tools/list for ${adapter}`
+        )
+        // A per-event runner leaves task resolution to the guard.
+        const toolCalls = calls.filter((c) => c.method === 'tools/call')
+        assert.equal(
+          toolCalls.filter((c) => c.params?.name === 'neurostrata_task_list')
+            .length,
+          0,
+          `the installed runner must not list tasks for ${adapter}`
+        )
+        const guardCalls = toolCalls.filter(
+          (c) => c.params?.name === 'neurostrata_guard_validate'
+        )
+        assert.equal(
+          guardCalls.length,
+          1,
+          `exactly one guard call for ${adapter}`
+        )
+        assert.equal(
+          guardCalls[0].params?.arguments?.session_id,
+          'runner-contract-test',
+          `the guard call must carry the fixture session for ${adapter}`
         )
       } finally {
         server.close()
@@ -19331,6 +19543,143 @@ describe('session start, end and compaction reports', () => {
       assert.ok(
         !(again.hookSpecificOutput?.additionalContext ?? '').includes('task-h'),
         'shown once'
+      )
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a per-event hook sends a queued handover twice before the guard, as the task listing did', async () => {
+    // A clear queues the end of ses-a and the start of ses-b. In the next
+    // hook process the first send fails once; the guard must still see ses-b,
+    // not ses-a's live claim.
+    // The claim moves to ses-b only when the daemon took ses-a's end and then
+    // a start of ses-b that names ses-a as the session it replaces.
+    const state = {
+      failing: Number.POSITIVE_INFINITY,
+      ended: false,
+      started: false
+    }
+    const seen = []
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        const json = (status, value) => {
+          res.writeHead(status, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(value))
+        }
+        if (req.url === '/session/event') {
+          const report = JSON.parse(text)
+          const entry = {
+            kind: report.kind,
+            session: report.session_id,
+            replaces: report.replaces ?? null
+          }
+          if (state.failing > 0) {
+            state.failing--
+            seen.push({ ...entry, status: 503 })
+            json(503, { ok: false })
+            return
+          }
+          seen.push({ ...entry, status: 200 })
+          if (report.kind === 'end' && report.session_id === 'ses-a')
+            state.ended = true
+          if (
+            report.kind === 'start' &&
+            report.session_id === 'ses-b' &&
+            report.replaces === 'ses-a' &&
+            state.ended
+          )
+            state.started = true
+          json(200, { ok: true, did: [], skipped: null, handoffs: [] })
+          return
+        }
+        const rpc = JSON.parse(text)
+        const name = rpc.params?.name
+        if (name === 'neurostrata_guard_validate')
+          seen.push({
+            kind: 'guard',
+            session: rpc.params?.arguments?.session_id ?? null
+          })
+        const verdict =
+          name === 'neurostrata_guard_validate' &&
+          !(state.started && rpc.params?.arguments?.session_id === 'ses-b')
+            ? {
+                bucket: 'DeterministicReject',
+                reasons: ['task held by ses-a']
+              }
+            : { bucket: 'Pass' }
+        json(200, {
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  name === 'neurostrata_guard_validate'
+                    ? { verdict, rule_ids_triggered: [] }
+                    : {}
+                )
+              }
+            ]
+          }
+        })
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+    const root = mkdtempSync(join(tmpdir(), 'ns-lifecycle-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const hookProcess = () =>
+      lifecycleInitialize({
+        config: {
+          endpoint,
+          namespace: 'LifecycleNs',
+          bearerToken: 't',
+          strictMode: true
+        },
+        perEventProcess: true,
+        projectDir: root
+      })
+    const env = { CLAUDE_PID: '100' }
+    try {
+      await hookProcess()
+      await writeSessionHandoff(
+        { hook_event_name: 'SessionEnd', session_id: 'ses-a', reason: 'clear' },
+        env
+      )
+      lifecycleReset()
+      await hookProcess()
+      await reportSessionStart({ session_id: 'ses-b', source: 'clear' }, env)
+      assert.equal(state.started, false, 'the daemon was away at the clear')
+      lifecycleReset()
+      state.failing = 1
+      seen.length = 0
+      await hookProcess()
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-b',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo build' }
+      })
+      // The failed end goes again before the start; the guard comes last.
+      assert.deepEqual(seen, [
+        { kind: 'end', session: 'ses-a', replaces: null, status: 503 },
+        { kind: 'end', session: 'ses-a', replaces: null, status: 200 },
+        { kind: 'start', session: 'ses-b', replaces: 'ses-a', status: 200 },
+        { kind: 'guard', session: 'ses-b' }
+      ])
+      assert.equal(state.started, true, JSON.stringify(seen))
+      assert.equal(
+        out.hookSpecificOutput.permissionDecision,
+        'allow',
+        JSON.stringify(out)
       )
     } finally {
       server.closeAllConnections?.()

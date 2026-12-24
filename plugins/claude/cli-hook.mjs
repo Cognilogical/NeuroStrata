@@ -324,6 +324,8 @@ async function main() {
       ...envConfig,
       ...readHarnessConfig(HARNESS, projectDir, RUNNER_DIR)
     },
+    // One process per event: skip the capability probe (see initialize).
+    perEventProcess: true,
     projectDir
   })
   // One event per process: confirm file memory only once the reply is out.

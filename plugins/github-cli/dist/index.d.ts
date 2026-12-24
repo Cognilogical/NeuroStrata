@@ -390,6 +390,9 @@ export declare class NeuroStrataMCPClient {
     });
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
+    /** Sends the reports still queued for the watched folder, if any.
+     *  False when one is still queued afterwards (the daemon is away). */
+    flushWatchedSessionEvents(): Promise<boolean>;
     callTool(name: string, args: unknown): Promise<string>;
     /**
      * POSTs one lifecycle report. Never throws: a daemon that is down or hung
