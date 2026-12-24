@@ -8353,7 +8353,7 @@ const ODD_WHITESPACE =
  *  shell may split words on some of these (PowerShell does on U+00A0), so a
  *  command holding one is never exempt. Mirrors
  *  `src/formal_kernel.rs::is_odd_whitespace`. */
-export function isOddWhitespace(ch: string): boolean {
+function isOddWhitespace(ch: string): boolean {
   return ch.length === 1 && ODD_WHITESPACE.test(ch)
 }
 
@@ -8401,9 +8401,8 @@ export function isFindDeniedArg(arg: string): boolean {
 /**
  * Verdict for one segment of a shell command (no chain operators or
  * redirects; `isZeroActionExemptShellPayload` refuses those first).
- * Exported so the verdict corpus can check segment and payload agree.
  */
-export function isZeroActionExemptShellSegment(segment: string): boolean {
+function isZeroActionExemptShellSegment(segment: string): boolean {
   const s = trimShellBlanks(segment)
   if (s.replace(/&&/g, '').includes('&')) return false
   let tokens = s
@@ -8642,7 +8641,7 @@ export function isZeroActionExemptShellPayload(
   // Every arm splits words on shell blanks only, but PowerShell also splits
   // on Unicode whitespace: `git -C x\u00a0-c\u00a0core.fsmonitor=calc status`
   // is one word here and a `-c` flag there. Such a command is never exempt.
-  if (ODD_WHITESPACE.test(command)) return false
+  if (Array.from(command).some(isOddWhitespace)) return false
   if (command.includes('`') || command.includes('$(')) return false
   const cmd = trimShellBlanks(command)
   if (!cmd || cmd.includes('>') || cmd.includes('<')) return false

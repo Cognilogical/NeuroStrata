@@ -939,23 +939,11 @@ export declare function isSubagentTool(name: string): boolean;
  */
 export declare function isSubagentEvent(event: any): boolean;
 export declare function isCodeExecTool(name: string): boolean;
-/** Whitespace that is not a shell blank: the union of Rust
- *  `char::is_whitespace` and JavaScript `\s`, minus space, tab and LF. A
- *  shell may split words on some of these (PowerShell does on U+00A0), so a
- *  command holding one is never exempt. Mirrors
- *  `src/formal_kernel.rs::is_odd_whitespace`. */
-export declare function isOddWhitespace(ch: string): boolean;
 /** find's actions that run commands, delete, or write files. The `-f`
  *  token denylist masks `-fls` and `-fprint*` today; they stay listed so a
  *  change to that denylist cannot open them. Mirrors
  *  `src/formal_kernel.rs::is_find_denied_arg`. */
 export declare function isFindDeniedArg(arg: string): boolean;
-/**
- * Verdict for one segment of a shell command (no chain operators or
- * redirects; `isZeroActionExemptShellPayload` refuses those first).
- * Exported so the verdict corpus can check segment and payload agree.
- */
-export declare function isZeroActionExemptShellSegment(segment: string): boolean;
 /**
  * True only for shell tools whose payload is provably read-only/verification.
  * JSON payloads are unwrapped via `command`/`cmd`; substitutions, any

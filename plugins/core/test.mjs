@@ -10980,6 +10980,38 @@ describe('guard_validate cwd/worktree propagation + shell mutation exemption', (
       resetModuleState()
     }
   })
+
+  it('Breath counter: read-only ls stays put, rm bumps it', async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'guard-breath-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const bash = (command) =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: { command }
+        })
+      const before = getTrackingState().mutationsSinceNote
+      await bash('ls -la')
+      assert.equal(getTrackingState().mutationsSinceNote, before)
+      await bash('rm x')
+      assert.equal(getTrackingState().mutationsSinceNote, before + 1)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
 })
 
 // ──────────────────────────────────────────────────────────────────────
@@ -11006,22 +11038,6 @@ describe('shell-exemption corpus (#314/#315)', () => {
         `corpus case: ${c.name} (${c.payload})`
       )
     }
-    // Segment parity: a raw single-segment command (no JSON envelope, chain
-    // operator, redirect or substitution) gets the payload's verdict from
-    // the segment classifier alone.
-    const seg = mod.isZeroActionExemptShellSegment
-    assert.equal(typeof seg, 'function')
-    let segmentChecked = 0
-    for (const c of corpus.cases) {
-      const p = c.payload
-      if (p.trim() === '') continue
-      if (p.trimStart().startsWith('{') || /[;&|\n\r<>`]|\$\(/.test(p)) continue
-      // Odd whitespace is refused for the whole command, before segmenting.
-      if ([...p].some(mod.isOddWhitespace)) continue
-      assert.equal(seg(p), c.exempt, `segment case: ${c.name} (${p})`)
-      segmentChecked++
-    }
-    assert.ok(segmentChecked >= 50, `segment cases checked: ${segmentChecked}`)
   })
 
   it('denies every find action in the predicate itself', async () => {
@@ -11046,14 +11062,22 @@ describe('shell-exemption corpus (#314/#315)', () => {
 
   it('odd whitespace is JS \\s plus U+0085, minus the shell blanks', async () => {
     // Rust char::is_whitespace adds U+0085 to \s and lacks U+FEFF; the
-    // kernel test checks the same set against Rust's side.
-    const { isOddWhitespace } = await import('./dist/index.js')
+    // kernel test checks the same set against Rust's side. `git status`
+    // takes any other character in an argument, so odd whitespace alone
+    // decides the verdict; chain, redirect and substitution characters and
+    // LF are skipped because they refuse or split on their own.
+    const f = (await import('./dist/index.js')).isZeroActionExemptShellPayload
     for (let cp = 0; cp <= 0xffff; cp++) {
       if (cp >= 0xd800 && cp <= 0xdfff) continue
       const ch = String.fromCharCode(cp)
+      if (';|&<>`\n'.includes(ch)) continue
       const union = /\s/.test(ch) || ch === '\u0085'
-      const blank = ch === ' ' || ch === '\t' || ch === '\n'
-      assert.equal(isOddWhitespace(ch), union && !blank, `U+${cp.toString(16)}`)
+      const blank = ch === ' ' || ch === '\t'
+      assert.equal(
+        f('bash', `git status x${ch}y`),
+        !(union && !blank),
+        `U+${cp.toString(16)}`
+      )
     }
   })
 

@@ -6685,7 +6685,7 @@ const ODD_WHITESPACE = /[\v\f\r\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f
  *  shell may split words on some of these (PowerShell does on U+00A0), so a
  *  command holding one is never exempt. Mirrors
  *  `src/formal_kernel.rs::is_odd_whitespace`. */
-export function isOddWhitespace(ch) {
+function isOddWhitespace(ch) {
     return ch.length === 1 && ODD_WHITESPACE.test(ch);
 }
 /** RFC 8259 insignificant whitespace: space, tab, LF, CR. Used only to find
@@ -6725,9 +6725,8 @@ export function isFindDeniedArg(arg) {
 /**
  * Verdict for one segment of a shell command (no chain operators or
  * redirects; `isZeroActionExemptShellPayload` refuses those first).
- * Exported so the verdict corpus can check segment and payload agree.
  */
-export function isZeroActionExemptShellSegment(segment) {
+function isZeroActionExemptShellSegment(segment) {
     const s = trimShellBlanks(segment);
     if (s.replace(/&&/g, '').includes('&'))
         return false;
@@ -6946,7 +6945,7 @@ export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
     // Every arm splits words on shell blanks only, but PowerShell also splits
     // on Unicode whitespace: `git -C x\u00a0-c\u00a0core.fsmonitor=calc status`
     // is one word here and a `-c` flag there. Such a command is never exempt.
-    if (ODD_WHITESPACE.test(command))
+    if (Array.from(command).some(isOddWhitespace))
         return false;
     if (command.includes('`') || command.includes('$('))
         return false;
