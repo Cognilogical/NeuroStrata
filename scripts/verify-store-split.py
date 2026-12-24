@@ -4255,6 +4255,8 @@ def _without_test_parts(tokens: list[Token]) -> list[Token]:
             text = tokens[i].text
             if text == "{":
                 i = match_delim(tokens, i)
+                if [t.text for t in tokens[i : i + 1]] == ["else"]:
+                    continue
                 break
             if text in ("(", "["):
                 i = match_delim(tokens, i)
@@ -4302,6 +4304,14 @@ def _use_leaves(texts: list[str], i: int, prefix: tuple) -> tuple[list, int]:
 
 
 def find_module_cycles(root_arg: str) -> list[list[str]]:
+    """Import cycles between the store's child modules, read from source tokens.
+
+    This is not Rust name resolution, and lexical scopes are not modelled. A
+    generic parameter or local that shares a sibling's name, with a glob in
+    scope, is reported as a reference to the sibling: a cycle too many, which
+    fails the check. A shape it does not know can hide a cycle, so it is a
+    guard for the split and not a proof that the modules are acyclic.
+    """
     items, tokens_by_key = _scan_root_with_tokens(root_arg)
     test_modules = set()
     modules = {"::".join(_CYCLE_ROOT)}
@@ -4348,6 +4358,8 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
     bare: dict[str, set[str]] = {}
     # Paths that start with a name the module does not declare: a glob may bring it.
     unresolved: dict[str, set[tuple]] = {}
+    # Such paths when a `use` wrote them, with the name each one binds.
+    pending: dict[str, set[tuple[str, tuple]]] = {}
     # Names imported inside a body; module-level imports are in `exports`.
     body_aliases: dict[str, set[tuple[str, tuple]]] = {}
     for item in live:
@@ -4365,12 +4377,14 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
                 target = absolute(path, module)
                 if target is None:
                     unresolved.setdefault(module, set()).add(path)
+                    pending.setdefault(module, set()).add((name, path))
                     continue
                 if name == "*":
                     globs.append((module, "::".join(target)))
                 else:
                     exports.setdefault(module, {})[name] = target
-                    if texts[0] == "pub":
+                    keyword = texts.index("use")
+                    if texts[keyword - 1 : keyword] in (["pub"], [")"]):
                         reexports.setdefault(module, set()).add(name)
                     references.append((module, target))
             continue
@@ -4382,6 +4396,7 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
                 target = absolute(path, module)
                 if target is None:
                     unresolved.setdefault(module, set()).add(path)
+                    pending.setdefault(module, set()).add((name, path))
                 elif name == "*":
                     globs.append((module, "::".join(target)))
                 else:
@@ -4416,11 +4431,23 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
     # A path may start with an imported name. What that name stands for is
     # already absolute, and an alias of an alias has its own `use` here. Scopes
     # are not modelled, so every target the module gives a name is followed:
-    # that can report a cycle too many, never one too few.
+    # sharing a name can then only add a cycle, not hide one.
     for module, paths in unresolved.items():
         aliases = body_aliases.get(module, set()) | set(
             exports.get(module, {}).items()
         )
+        # Each round follows one more link; a chain has at most one per `use`.
+        chained = pending.get(module, set())
+        for _ in chained:
+            found = {
+                (name, target + path[1:])
+                for name, path in chained
+                for alias, target in aliases
+                if path[:1] == (alias,) and name not in ("*", alias)
+            }
+            if found <= aliases:
+                break
+            aliases |= found
         references.extend(
             (module, target + path[1:])
             for path in paths
@@ -4432,14 +4459,21 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
     for module, source in globs:
         sources.setdefault(module, []).append(source)
 
-    def passes_on(module: str, name: str, seen: frozenset = frozenset()) -> bool:
-        """Whether a glob of *module* also carries *name* from a glob it holds."""
+    def passes_on(
+        module: str, name: str, paths: bool, seen: frozenset = frozenset()
+    ) -> bool:
+        """Whether a glob of *module* also carries *name* from a glob it holds.
+
+        A module name counts only when a path is being followed (*paths*): a
+        bare word that matches one is more likely a local.
+        """
         if module in seen:
             return False
         return any(
-            name in defines.get(source, ())
+            (paths and f"{source}::{name}" in modules)
+            or name in defines.get(source, ())
             or name in reexports.get(source, ())
-            or passes_on(source, name, seen | {module})
+            or passes_on(source, name, paths, seen | {module})
             for source in sources.get(module, ())
         )
 
@@ -4465,7 +4499,7 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
                         if f"{source}::{segment}" in modules
                         or segment in defines.get(source, ())
                         or segment in reexports.get(source, ())
-                        or passes_on(source, segment)
+                        or passes_on(source, segment, True)
                     ),
                     None,
                 )
@@ -4482,11 +4516,18 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
             if (
                 name in exports.get(source, {})
                 or name in defines.get(source, ())
-                or passes_on(source, name)
+                or passes_on(source, name, False)
             ):
                 references.append((module, tuple(source.split("::")) + (name,)))
         for path in unresolved.get(module, ()):
-            if path and path[0] not in local and f"{source}::{path[0]}" in modules:
+            if (
+                path
+                and path[0] not in local
+                and (
+                    f"{source}::{path[0]}" in modules
+                    or passes_on(source, path[0], True)
+                )
+            ):
                 references.append((module, tuple(source.split("::")) + path))
 
     root = "::".join(_CYCLE_ROOT)

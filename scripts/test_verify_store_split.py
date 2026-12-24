@@ -7556,6 +7556,59 @@ class ModuleCycleTests(unittest.TestCase):
                 )
                 self.assertEqual(len(self.cycles(1)), 1)
 
+    def test_reexport_behind_an_attribute_still_counts(self) -> None:
+        for reexport in (
+            "pub use super::b::g;",
+            "#[allow(unused_imports)]\npub use super::b::g;",
+            "#[allow(unused_imports)]\npub(crate) use super::b::g;",
+        ):
+            with self.subTest(reexport=reexport):
+                self.tree(
+                    "mod a;\nmod b;\nmod m;\npub use self::m::*;\n",
+                    a="use super::*;\npub fn f() { g(); }\n",
+                    b="use super::a::f;\npub fn g() { f() }\n",
+                    m=reexport + "\n",
+                )
+                self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_import_of_an_alias_is_an_alias_too(self) -> None:
+        uses = "use super::b as facade;\nuse facade::c as deeper;\n"
+        for body in (
+            uses + "pub fn f() { deeper::inner::g(); }\n",
+            "pub fn f() { " + uses + "deeper::inner::g(); }\n",
+        ):
+            with self.subTest(body=body):
+                self.tree(
+                    "mod a;\nmod b;\n",
+                    a=body,
+                    b="pub mod c;\n",
+                    b__c="pub mod inner;\n",
+                    b__c__inner="pub fn g() { super::super::super::a::f() }\n",
+                )
+                self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_module_name_carried_by_a_root_glob_counts(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\npub use self::b::*;\n",
+            a="use super::*;\npub fn f() { c::g() }\n",
+            b="pub mod c;\n",
+            b__c="pub fn g() { super::super::a::f() }\n",
+        )
+        self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_both_branches_of_a_test_gated_if_are_ignored(self) -> None:
+        for statement in (
+            "if x { super::b::g(); } else { super::b::g(); }",
+            "if x {} else if y { super::b::g(); } else { super::b::g(); }",
+        ):
+            with self.subTest(statement=statement):
+                self.tree(
+                    "mod a;\nmod b;\n",
+                    a=f"pub fn f() {{ #[cfg(test)]\n    {statement} }}\n",
+                    b="pub fn g() { super::a::f() }\n",
+                )
+                self.assertEqual(self.cycles(0), [])
+
     def test_self_referring_alias_terminates(self) -> None:
         self.tree("mod a;\n", a="use x::y as x;\npub fn f() { x::z() }\n")
         self.assertEqual(self.cycles(0), [])
