@@ -3075,7 +3075,8 @@ function decodeSessionReportReply(
   if (fields.ok !== true) return { ok: false, status: 200 }
   if (!Array.isArray(fields.handoffs)) return { ok: true, status: 200 }
   const handoffs = fields.handoffs.filter(
-    (h): h is SessionHandoff => typeof h === 'object' && h !== null
+    (h): h is SessionHandoff =>
+      typeof h === 'object' && h !== null && !Array.isArray(h)
   )
   return { ok: true, status: 200, handoffs }
 }

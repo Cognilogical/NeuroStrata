@@ -2561,7 +2561,7 @@ function decodeSessionReportReply(envelope, id) {
         return { ok: false, status: 200 };
     if (!Array.isArray(fields.handoffs))
         return { ok: true, status: 200 };
-    const handoffs = fields.handoffs.filter((h) => typeof h === 'object' && h !== null);
+    const handoffs = fields.handoffs.filter((h) => typeof h === 'object' && h !== null && !Array.isArray(h));
     return { ok: true, status: 200, handoffs };
 }
 export class NeuroStrataMCPClient {

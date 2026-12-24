@@ -21082,6 +21082,11 @@ describe('session reports go to the daemon as an MCP tool call', () => {
       { ok: true, status: 200, kept: false, handoffs: HANDOFFS, shown: true }
     ],
     [
+      'handoffs with an array entry',
+      replying({ ok: true, did: [], handoffs: [[], HANDOFFS[0]] }),
+      { ok: true, status: 200, kept: false, handoffs: HANDOFFS, shown: true }
+    ],
+    [
       'several content blocks: only the first is read',
       content([
         { type: 'text', text: OK_TEXT },
