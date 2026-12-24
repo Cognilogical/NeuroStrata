@@ -4946,61 +4946,17 @@ mod kani_proofs {
 /// write flags. Redirects to `/dev/null` and fd duplications (`2>&1`) are
 /// dropped first; any other redirect fails closed. Mirrors `plugins/core/index.ts::isZeroActionExemptShellSegment`.
 pub fn evaluate_shell_exemption(payload: &str) -> bool {
-    shell_exemption_verdict(payload, false)
-}
-
-/// Top-level keys a Codex `exec_command` payload may carry and stay exempt.
-/// None of them changes which program runs or with what privileges; `shell`,
-/// `login`, `sandbox_permissions`, `additional_permissions` and `prefix_rule`
-/// (the other fields of Codex's `ExecCommandArgs`) are left out on purpose.
-pub const EXEC_COMMAND_EXEMPT_KEYS: [&str; 6] = [
-    "cmd",
-    "workdir",
-    "yield_time_ms",
-    "max_output_tokens",
-    "tty",
-    "justification",
-];
-
-/// [`evaluate_shell_exemption`] for a Codex `exec_command` payload. Codex
-/// runs `cmd`, so only `cmd` is classified, and a JSON payload holding any
-/// key outside [`EXEC_COMMAND_EXEMPT_KEYS`] (a `command` decoy, a `shell`
-/// binary) is not exempt.
-pub fn evaluate_exec_command_exemption(payload: &str) -> bool {
-    shell_exemption_verdict(payload, true)
-}
-
-fn shell_exemption_verdict(payload: &str, exec_command: bool) -> bool {
     // action_type is checked by the caller; here payload may be JSON or raw.
     // Envelope detection skips JSON whitespace (CR included, so a CRLF before
     // `{` still unwraps); the command text itself keeps the shell-blank rules.
     let trimmed = payload.trim_matches(is_json_whitespace);
     let command = if trimmed.starts_with('{') {
-        let Some(fields) = parse_json_command_fields(trimmed) else {
+        let Some((command, cmd)) = parse_json_command_fields(trimmed) else {
             return false;
         };
-        // A payload naming both fields could show the guard one command while
-        // the harness runs the other, so neither is trusted.
-        let has = |name: &str| fields.keys.iter().any(|k| k == name);
-        if has("command") && has("cmd") {
-            return false;
-        }
         let pick =
             |value: Option<String>| value.filter(|s| !s.trim_matches(is_shell_blank).is_empty());
-        if exec_command {
-            if !fields
-                .keys
-                .iter()
-                .all(|k| EXEC_COMMAND_EXEMPT_KEYS.contains(&k.as_str()))
-            {
-                return false;
-            }
-            pick(fields.cmd).unwrap_or_default()
-        } else {
-            pick(fields.command)
-                .or_else(|| pick(fields.cmd))
-                .unwrap_or_default()
-        }
+        pick(command).or_else(|| pick(cmd)).unwrap_or_default()
     } else {
         payload.to_string()
     };
@@ -5387,19 +5343,11 @@ impl<'a> JsonReader<'a> {
     }
 }
 
-/// Top-level fields of a JSON shell payload: the `command`/`cmd` string
-/// values and every top-level key name (decoded), whatever its value.
-struct JsonCommandFields {
-    command: Option<String>,
-    cmd: Option<String>,
-    keys: Vec<String>,
-}
-
-/// Parse a JSON object, returning the top-level `command`/`cmd` string values
-/// and key names. Invalid JSON (including trailing content) fails closed.
-/// Duplicate keys are last-wins and a non-string value clears the field,
-/// matching `JSON.parse` plus `asString` in the TS plugin.
-fn parse_json_command_fields(json: &str) -> Option<JsonCommandFields> {
+/// Parse a JSON object, returning only top-level `command`/`cmd` string values.
+/// Invalid JSON (including trailing content) fails closed. Duplicate keys are
+/// last-wins and a non-string value clears the field, matching `JSON.parse`
+/// plus `asString` in the TS plugin.
+fn parse_json_command_fields(json: &str) -> Option<(Option<String>, Option<String>)> {
     let mut reader = JsonReader {
         bytes: json.as_bytes(),
         pos: 0,
@@ -5413,7 +5361,6 @@ fn parse_json_command_fields(json: &str) -> Option<JsonCommandFields> {
     reader.skip_ws();
     let mut command: Option<String> = None;
     let mut cmd: Option<String> = None;
-    let mut keys: Vec<String> = Vec::new();
     if reader.bytes.get(reader.pos) == Some(&b'}') {
         reader.pos += 1;
     } else {
@@ -5424,9 +5371,6 @@ fn parse_json_command_fields(json: &str) -> Option<JsonCommandFields> {
             if reader.bytes.get(reader.pos) != Some(&b':') {
                 return None;
             }
-            // Repeats are kept: a lookup per key would make a payload with
-            // many keys quadratic.
-            keys.push(key.clone());
             reader.pos += 1;
             reader.skip_ws();
             if reader.bytes.get(reader.pos) == Some(&b'"') {
@@ -5465,7 +5409,7 @@ fn parse_json_command_fields(json: &str) -> Option<JsonCommandFields> {
     if reader.pos != reader.bytes.len() {
         return None;
     }
-    Some(JsonCommandFields { command, cmd, keys })
+    Some((command, cmd))
 }
 
 fn strip_matching_quotes(tok: &str) -> String {
@@ -5513,23 +5457,6 @@ fn is_plain_shell_segment(segment: &str) -> bool {
     segment
         .split([' ', '\t'])
         .all(|tok| tok.chars().all(is_plain_shell_char))
-}
-
-/// rg flags that run another program: `--pre`/`--pre-glob` (preprocessor),
-/// `--hostname-bin` (hyperlink host command) and `--search-zip` (runs
-/// decompressors). Matched exactly or as `flag=value`, so an unrelated flag
-/// sharing a prefix (`--pretty`) stays allowed; the spaced form `--pre cmd`
-/// matches the bare flag. Mirrors the Lean `rgForbidden` and
-/// `plugins/core/index.ts::RG_DENIED_FLAGS`.
-const RG_DENIED_FLAGS: [&str; 4] = ["--pre", "--pre-glob", "--hostname-bin", "--search-zip"];
-
-/// `-z` (`--search-zip`) may sit in a short-flag bundle such as `-nz`, so any
-/// short-option token holding a `z` fails closed.
-fn is_rg_denied_arg(arg: &str) -> bool {
-    RG_DENIED_FLAGS
-        .iter()
-        .any(|f| arg == *f || arg.starts_with(&format!("{f}=")))
-        || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('z'))
 }
 
 fn is_exempt_segment(segment: &str) -> bool {
@@ -5763,11 +5690,11 @@ fn is_exempt_segment(segment: &str) -> bool {
         "rustc" => matches!(args.first().map(|s| s.as_str()), Some("--version" | "-V")),
         // Plainly read-only commands: they print and never write a file. Only
         // their plainest form is exempt: a bare head (`./ls` may be any
-        // program), no env-assignment prefix (`LD_PRELOAD`,
-        // `RIPGREP_CONFIG_PATH` can make them run code), only plain
+        // program), no env-assignment prefix (`LD_PRELOAD` can make them
+        // run code), only plain
         // characters (quotes, globs and expansions can build a hidden flag)
         // and no delete or force token. Anything else takes the guard.
-        "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "rg" | "find"
+        "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "find"
             if env_prefixed
                 || tokens[0] != bin
                 || !is_plain_shell_segment(segment)
@@ -5776,7 +5703,6 @@ fn is_exempt_segment(segment: &str) -> bool {
             false
         }
         "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" => true,
-        "rg" => !args.iter().any(|a| is_rg_denied_arg(a)),
         "find" => !args.iter().any(|a| is_find_denied_arg(a)),
         _ => false,
     }

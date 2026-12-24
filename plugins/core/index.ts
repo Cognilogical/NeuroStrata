@@ -8388,18 +8388,6 @@ function isPlainShellSegment(segment: string): boolean {
   )
 }
 
-/** rg flags that run another program, matched exactly or as `flag=value` so
- *  an unrelated flag sharing a prefix (`--pretty`) stays allowed. Mirrors
- *  `src/formal_kernel.rs::RG_DENIED_FLAGS`. */
-const RG_DENIED_FLAGS = [
-  '--pre',
-  '--pre-glob',
-  '--hostname-bin',
-  '--search-zip'
-]
-
-/** `-z` (`--search-zip`) may sit in a short-flag bundle such as `-nz`.
- *  Mirrors `src/formal_kernel.rs::is_rg_denied_arg`. */
 /** find's actions that run commands, delete, or write files. The `-f`
  *  token denylist masks `-fls` and `-fprint*` today; they stay listed so a
  *  change to that denylist cannot open them. Mirrors
@@ -8408,15 +8396,6 @@ export function isFindDeniedArg(arg: string): boolean {
   return (
     ['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fls'].includes(arg) ||
     arg.startsWith('-fprint')
-  )
-}
-
-function isRgDeniedArg(arg: string): boolean {
-  return (
-    RG_DENIED_FLAGS.some(
-      (flag) => arg === flag || arg.startsWith(`${flag}=`)
-    ) ||
-    (arg.startsWith('-') && !arg.startsWith('--') && arg.includes('z'))
   )
 }
 
@@ -8611,17 +8590,7 @@ export function isZeroActionExemptShellSegment(segment: string): boolean {
   // their plainest form is exempt: a bare head, no env-assignment prefix,
   // only plain characters and no delete or force token. Anything else takes
   // the guard.
-  const readOnly = [
-    'cd',
-    'ls',
-    'cat',
-    'head',
-    'tail',
-    'wc',
-    'grep',
-    'rg',
-    'find'
-  ]
+  const readOnly = ['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'find']
   if (
     readOnly.includes(bin) &&
     (envPrefixed ||
@@ -8632,7 +8601,6 @@ export function isZeroActionExemptShellSegment(segment: string): boolean {
     return false
   if (['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep'].includes(bin))
     return true
-  if (bin === 'rg') return !args.some(isRgDeniedArg)
   if (bin === 'find') return !args.some(isFindDeniedArg)
 
   return false
@@ -8701,35 +8669,20 @@ function stripHarmlessRedirects(command: string): string {
 }
 
 /**
- * Top-level keys a Codex `exec_command` payload may carry and stay exempt.
- * None of them changes which program runs or with what privileges; `shell`,
- * `login`, `sandbox_permissions`, `additional_permissions` and `prefix_rule`
- * are left out on purpose. Mirrors `EXEC_COMMAND_EXEMPT_KEYS` in
- * `src/formal_kernel.rs`.
- */
-export const EXEC_COMMAND_EXEMPT_KEYS: readonly string[] = [
-  'cmd',
-  'workdir',
-  'yield_time_ms',
-  'max_output_tokens',
-  'tty',
-  'justification'
-]
-
-/**
  * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd` (only `cmd` for Codex
- * `exec_command`, which runs it); a payload holding both fields, an
- * `exec_command` key outside `EXEC_COMMAND_EXEMPT_KEYS`, substitutions,
- * redirects other than to `/dev/null` or between fds, and chains containing
- * any mutating segment fail closed.
+ * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirects
+ * other than to `/dev/null` or between fds, and chains containing any
+ * mutating segment fail closed.
  */
 export function isZeroActionExemptShellPayload(
   actionType: string,
   payloadOrCommand: string
 ): boolean {
-  const tool = String(actionType).toLowerCase()
-  if (!['bash', 'shell', 'command', 'exec', 'exec_command'].includes(tool))
+  if (
+    !['bash', 'shell', 'command', 'exec'].includes(
+      String(actionType).toLowerCase()
+    )
+  )
     return false
   let command = payloadOrCommand
   // Envelope detection skips JSON whitespace (CR included, so a CRLF before
@@ -8748,19 +8701,7 @@ export function isZeroActionExemptShellPayload(
       typeof value === 'string' && trimShellBlanks(value) !== ''
         ? value
         : undefined
-    // A payload naming both fields could show the guard one command while
-    // the harness runs the other, so neither is trusted.
-    if (Object.hasOwn(parsed, 'command') && Object.hasOwn(parsed, 'cmd'))
-      return false
-    if (tool === 'exec_command') {
-      if (
-        !Object.keys(parsed).every((k) => EXEC_COMMAND_EXEMPT_KEYS.includes(k))
-      )
-        return false
-      command = pick(parsed.cmd) ?? ''
-    } else {
-      command = pick(parsed.command) ?? pick(parsed.cmd) ?? ''
-    }
+    command = pick(parsed.command) ?? pick(parsed.cmd) ?? ''
   }
   // Every arm splits words on shell blanks only, but PowerShell also splits
   // on Unicode whitespace: `git -C x\u00a0-c\u00a0core.fsmonitor=calc status`

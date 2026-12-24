@@ -16095,14 +16095,13 @@ async fn build_guard_validator(
 }
 
 pub(crate) fn is_zero_action_exempt_shell_payload(action_type: &str, payload: &str) -> bool {
-    match action_type.to_lowercase().as_str() {
-        "bash" | "shell" | "command" | "exec" => {
-            crate::formal_kernel::evaluate_shell_exemption(payload)
-        }
-        // Codex runs `cmd` and honours other fields, such as `shell`.
-        "exec_command" => crate::formal_kernel::evaluate_exec_command_exemption(payload),
-        _ => false,
+    if !matches!(
+        action_type.to_lowercase().as_str(),
+        "bash" | "shell" | "command" | "exec"
+    ) {
+        return false;
     }
+    crate::formal_kernel::evaluate_shell_exemption(payload)
 }
 
 /// Validate an action against stored behavioral rules and (optionally) the
@@ -17581,24 +17580,6 @@ mod tests {
         ));
     }
 
-    /// Codex's shell tool is `exec_command` with a `cmd` field; it shares the
-    /// exemption with `bash`, and a mutating `cmd` still takes the guard.
-    #[test]
-    fn exec_command_shares_the_shell_exemption() {
-        assert!(is_zero_action_exempt_shell_payload(
-            "exec_command",
-            r#"{"cmd":"ls -la"}"#
-        ));
-        assert!(!is_zero_action_exempt_shell_payload(
-            "exec_command",
-            r#"{"cmd":"rm -rf x"}"#
-        ));
-        assert!(!is_zero_action_exempt_shell_payload(
-            "apply_patch",
-            r#"{"cmd":"ls -la"}"#
-        ));
-    }
-
     #[test]
     fn shell_exemption_corpus_agrees() {
         let path = concat!(
@@ -17611,11 +17592,10 @@ mod tests {
             let name = case["name"].as_str().unwrap_or("");
             let payload = case["payload"].as_str().expect("payload");
             let expected = case["exempt"].as_bool().expect("exempt");
-            let action_type = case["action_type"].as_str().unwrap_or("bash");
-            let got = is_zero_action_exempt_shell_payload(action_type, payload);
+            let got = is_zero_action_exempt_shell_payload("bash", payload);
             assert_eq!(
                 got, expected,
-                "corpus case mismatch: {name} action_type={action_type} payload={payload} got={got} expected={expected}"
+                "corpus case mismatch: {name} payload={payload} got={got} expected={expected}"
             );
         }
     }

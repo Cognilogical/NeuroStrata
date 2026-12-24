@@ -8,10 +8,8 @@ namespace NeuroStrata.ShellExemption
     (`has_denied_shell_token`), so `tail -f`, `grep -F` and `ls -d` stay under
     the guard in both models; the read-only heads and redirects are decided
     by `readOnlyCommandVerdict` below, and only that model feeds the
-    `SHELL_READONLY` parity rows. The JSON envelope is not modeled: Rust
-    refuses a payload holding both `command` and `cmd`, and for Codex
-    `exec_command` reads only `cmd` and refuses any key outside
-    `EXEC_COMMAND_EXEMPT_KEYS`; those verdicts are pinned by the shared corpus
+    `SHELL_READONLY` parity rows. The JSON envelope is not modeled; its
+    verdicts are pinned by the shared corpus
     `tests/fixtures/shell-exemption-verdicts.json` instead. -/
 def evaluateShellExemption (payload : String) : Bool :=
   !(payload.contains "force" ||
@@ -72,7 +70,7 @@ theorem evaluateShellExemption_trailing_comma_coarse :
 
 A faithful model of two pieces of `src/formal_kernel.rs`:
 `strip_harmless_redirects` (character scanner) and the read-only arms of
-`is_exempt_segment` (`cd`/`ls`/`cat`/`head`/`tail`/`wc`/`grep`, `rg`, `find`).
+`is_exempt_segment` (`cd`/`ls`/`cat`/`head`/`tail`/`wc`/`grep`, `find`).
 The coarse `evaluateShellExemption` above stays as it was. -/
 
 /-- Rust `is_shell_blank`: the blanks bash splits words on. Unicode
@@ -625,24 +623,13 @@ def plainChar (c : Char) : Bool :=
 def plainSegment (seg : String) : Bool :=
   seg.toList.all (fun c => plainChar c || isBlank c)
 
-/-- Rust `RG_DENIED_FLAGS`: rg long flags that run another program. -/
-def rgDeniedLong : List String :=
-  ["--pre", "--pre-glob", "--hostname-bin", "--search-zip"]
-
-/-- Rust `is_rg_denied_arg`: a denied long flag, exactly or as `flag=value`
-    (so `--pretty` stays allowed), or any short-option token holding `z`
-    (`-z` is `--search-zip` and may sit in a bundle such as `-nz`). -/
-def rgForbidden (a : String) : Bool :=
-  rgDeniedLong.any (fun f => a == f || a.startsWith (f ++ "=")) ||
-  (a.startsWith "-" && !a.startsWith "--" && a.contains 'z')
-
 /-- find actions that run commands, delete, or write files. -/
 def findForbidden (a : String) : Bool :=
   a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir" ||
   a == "-delete" || a == "-fls" || a.startsWith "-fprint"
 
 def readOnlyHeads : List String :=
-  ["cd", "ls", "cat", "head", "tail", "wc", "grep", "rg", "find"]
+  ["cd", "ls", "cat", "head", "tail", "wc", "grep", "find"]
 
 /-- Verdict of the read-only arms for a segment, its head (file name of the
     first token) and its arguments; `none` for any other head, which the
@@ -659,7 +646,6 @@ def readOnlyVerdict (seg head : String) (args : List String)
   else if !bare then some false
   else if !plainSegment seg then some false
   else if !evaluateShellExemption seg then some false
-  else if head == "rg" then some (!args.any rgForbidden)
   else if head == "find" then some (!args.any findForbidden)
   else some true
 
@@ -698,7 +684,7 @@ theorem readOnly_nonplain_nonexempt (seg head : String) (args : List String)
   cases env <;> cases bare <;> simp [readOnlyVerdict, hh, hs]
 
 /-- (2a) A read-only head with an env-assignment prefix is non-exempt
-    (`LD_PRELOAD=… cat`, `RIPGREP_CONFIG_PATH=… rg`). -/
+    (`LD_PRELOAD=… cat`). -/
 theorem readOnly_env_prefixed_nonexempt (seg head : String) (args : List String)
     (bare : Bool) (hh : head ∈ readOnlyHeads) :
     readOnlyVerdict seg head args true bare = some false := by
@@ -729,34 +715,6 @@ theorem find_forbidden_nonexempt (args : List String) (a : String)
   unfold readOnlyVerdict
   cases plainSegment seg <;> cases evaluateShellExemption seg <;>
     simp [this, readOnlyHeads]
-
-/-- rg with any flag that runs a program (`--pre`, `--pre-glob`,
-    `--hostname-bin`, `--search-zip`, `-z` in a bundle) is non-exempt. -/
-theorem rg_forbidden_nonexempt (args : List String) (a : String)
-    (seg : String) (hm : a ∈ args) (hp : rgForbidden a = true) :
-    readOnlyVerdict seg "rg" args = some false := by
-  have : args.any rgForbidden = true := List.any_eq_true.mpr ⟨a, hm, hp⟩
-  unfold readOnlyVerdict
-  cases plainSegment seg <;> cases evaluateShellExemption seg <;>
-    simp [this, readOnlyHeads]
-
-/-- rg with a `--pre` preprocessor (`--pre` or `--pre=…`) is non-exempt. -/
-theorem rg_pre_nonexempt (args : List String) (a : String)
-    (seg : String) (hm : a ∈ args)
-    (hp : (a == "--pre" || a.startsWith "--pre=") = true) :
-    readOnlyVerdict seg "rg" args = some false :=
-  rg_forbidden_nonexempt args a seg hm (by
-    simp only [rgForbidden, rgDeniedLong, List.any_cons, Bool.or_eq_true] at hp ⊢
-    exact Or.inl (Or.inl hp))
-
-/-- Concrete: denied rg flags match exactly or with `=value`; an unrelated
-    flag that shares a prefix stays allowed. -/
-theorem rgForbidden_examples :
-    rgForbidden "--pre" = true ∧ rgForbidden "--pre=cat" = true ∧
-    rgForbidden "--pre-glob=x" = true ∧ rgForbidden "--search-zip" = true ∧
-    rgForbidden "--hostname-bin=./x" = true ∧ rgForbidden "-uz" = true ∧
-    rgForbidden "--pretty" = false ∧ rgForbidden "--prefix" = false := by
-  native_decide
 
 /-- The read-only arms add verdicts only for their own heads. -/
 theorem readOnlyVerdict_other_heads (seg head : String) (args : List String)
@@ -814,7 +772,7 @@ theorem readOnly_slash_head_not_exempt (seg : String) (tok : List Char)
       intro hm
       have hs' : '/' ∈ (String.ofList tok).toList := by simpa using hs
       simp only [readOnlyHeads, List.mem_cons, List.mem_nil_iff, or_false] at hm
-      rcases hm with e | e | e | e | e | e | e | e | e <;> rw [e] at hs' <;>
+      rcases hm with e | e | e | e | e | e | e | e <;> rw [e] at hs' <;>
         revert hs' <;> decide
     rw [he]
     simp [readOnlyVerdict, hn]
@@ -917,56 +875,68 @@ theorem redirect_glued_examples :
 
 /-- Parity rows: label, command. Labels avoid `|`. -/
 def readOnlyParityCases : List (String × String) :=
-  [ ("ls", "ls -la"), ("ls_d", "ls -d dir"), ("grep_F", "grep -F x f"),
-    ("rg_F", "rg -F x src"), ("cat_force", "cat force.txt"), ("find_depth", "find . -depth"), ("cat", "cat Cargo.toml"), ("head", "head -n 5 a.txt"),
-    ("tail", "tail -f log.txt"), ("wc", "wc -l a b"), ("grep", "grep -rn foo src"),
-    ("cd_chain", "cd src && ls"), ("pipe", "cat a | grep b | wc -l"),
-    ("rg", "rg -n foo"), ("rg_pre", "rg --pre cat foo"), ("rg_pre_eq", "rg --pre=cat foo"),
-    ("rg_pre_glob", "rg --pre-glob x foo"),
-    ("find", "find . -name x"), ("find_exec", "find . -exec rm {} ;"),
-    ("find_execdir", "find . -execdir rm {} +"), ("find_ok", "find . -ok rm {} ;"),
-    ("find_okdir", "find . -okdir rm {} ;"), ("find_delete", "find . -delete"),
-    ("find_fls", "find . -fls out"), ("find_fprint", "find . -fprint out"),
-    ("find_fprintf", "find . -fprintf out x"), ("find_fprint0", "find . -fprint0 out"),
-    ("find_exec_plain", "find . -exec rm x"), ("find_execdir_plain", "find . -execdir rm x"),
-    ("find_ok_plain", "find . -ok rm x"), ("find_okdir_plain", "find . -okdir rm x"),
-    ("devnull", "ls >/dev/null"), ("devnull_sp", "ls > /dev/null"),
-    ("devnull_append", "ls >> /dev/null"), ("fd2_devnull", "ls 2>/dev/null"),
-    ("fd_dup", "ls 2>&1"), ("fd_dup_bare", "ls >&2"), ("fd_dup_chain", "ls 2>&1 && wc -l a"),
-    ("to_file", "ls > out.txt"), ("append_file", "ls >> out.txt"),
-    ("fd2_file", "ls 2>err.txt"), ("devnull_suffix", "ls >/dev/nullx"),
-    ("devnull_path", "ls >/dev/null/x"), ("fd_dup_nodigit", "ls >&x"),
-    ("input", "cat < a.txt"), ("glued_fd", "ls a2>/dev/null"),
-    ("lone_amp", "ls &"), ("subst", "ls $(pwd)"), ("backtick", "ls `pwd`"),
+  [ ("ls", "ls -la"),
+    ("ls_d", "ls -d dir"),
+    ("grep_F", "grep -F x f"),
+    ("cat_force", "cat force.txt"),
+    ("find_depth", "find . -depth"),
+    ("cat", "cat Cargo.toml"),
+    ("head", "head -n 5 a.txt"),
+    ("tail", "tail -f log.txt"),
+    ("wc", "wc -l a b"),
+    ("grep", "grep -rn foo src"),
+    ("cd_chain", "cd src && ls"),
+    ("pipe", "cat a | grep b | wc -l"),
+    ("find", "find . -name x"),
+    ("find_exec", "find . -exec rm {} ;"),
+    ("find_execdir", "find . -execdir rm {} +"),
+    ("find_ok", "find . -ok rm {} ;"),
+    ("find_okdir", "find . -okdir rm {} ;"),
+    ("find_delete", "find . -delete"),
+    ("find_fls", "find . -fls out"),
+    ("find_fprint", "find . -fprint out"),
+    ("find_fprintf", "find . -fprintf out x"),
+    ("find_fprint0", "find . -fprint0 out"),
+    ("find_exec_plain", "find . -exec rm x"),
+    ("find_execdir_plain", "find . -execdir rm x"),
+    ("find_ok_plain", "find . -ok rm x"),
+    ("find_okdir_plain", "find . -okdir rm x"),
+    ("devnull", "ls >/dev/null"),
+    ("devnull_sp", "ls > /dev/null"),
+    ("devnull_append", "ls >> /dev/null"),
+    ("fd2_devnull", "ls 2>/dev/null"),
+    ("fd_dup", "ls 2>&1"),
+    ("fd_dup_bare", "ls >&2"),
+    ("fd_dup_chain", "ls 2>&1 && wc -l a"),
+    ("to_file", "ls > out.txt"),
+    ("append_file", "ls >> out.txt"),
+    ("fd2_file", "ls 2>err.txt"),
+    ("devnull_suffix", "ls >/dev/nullx"),
+    ("devnull_path", "ls >/dev/null/x"),
+    ("fd_dup_nodigit", "ls >&x"),
+    ("input", "cat < a.txt"),
+    ("glued_fd", "ls a2>/dev/null"),
+    ("lone_amp", "ls &"),
+    ("subst", "ls $(pwd)"),
+    ("backtick", "ls `pwd`"),
     ("chain_find_delete", "ls && find . -delete"),
-    ("chain_rg_pre", "cat a; rg --pre x y"),
     ("find_exec_empty_quotes", "find . -ex''ec rm x"),
     ("find_exec_backslash", "find . -ex\\ec rm x"),
     ("find_ok_backslash", "find . -o\\k rm x"),
     ("find_exec_expansion", "find . ${PWD:0:0}-exec rm x"),
     ("find_exec_dollar", "find . $X-exec rm x"),
     ("find_exec_braces", "find . -{ex,}ec rm x"),
-    ("rg_pre_empty_quotes", "rg --p''re=./x.sh y"),
-    ("rg_pre_backslash", "rg --p\\re ./x.sh y"),
     ("grep_dollar", "grep x$ f"),
     ("cat_inner_quote", "cat 'a'\"b\"'c'"),
     ("grep_quoted_token", "grep -rn \"TODO\" src"),
     ("cat_quoted_file", "cat 'README.md'"),
     ("find_quoted_name", "find . -name '*.rs'"),
     ("find_quoted_exec", "find . '-exec' rm x"),
-    ("env_rg", "RIPGREP_CONFIG_PATH=./cfg rg x"),
     ("env_cat", "LD_PRELOAD=./x.so cat a"),
     ("env_ls", "LC_ALL=C ls"),
-    ("rg_hostname_bin", "rg --hostname-bin=./evil x"),
-    ("rg_hostname_bin_sp", "rg --hostname-bin ./evil x"),
-    ("rg_pre_glob_eq", "rg --pre-glob=x y"),
-    ("rg_search_zip", "rg --search-zip x"),
-    ("rg_z", "rg -z x"),
-    ("rg_nz", "rg -nz x"),
     ("dot_slash_ls", "./ls -la"),
     ("abs_path_ls", "/usr/bin/ls -la"),
     ("find_glob_delete", "find . -?elete"),
-    ("rg_glob_pre", "rg x -?pre=sh"),
     ("ls_tilde", "ls ~"),
     ("cat_plain_punct", "cat a,b:c@d+e=f.txt"),
     ("grep_plain", "grep -rn TODO src"),
@@ -975,8 +945,6 @@ def readOnlyParityCases : List (String × String) :=
     ("devnull_glued_twice", "ls >/dev/null>/dev/null"),
     ("devnull_glued_input", "ls >/dev/null<f"),
     ("devnull_nbsp", "cat a >/dev/null\u00A0x"),
-    ("rg_pretty", "rg --pretty x src"),
-    ("rg_uz", "rg -uz x"),
     ("semi_fd2_devnull", "ls;2>/dev/null cat a"),
     ("pipe_fd2_devnull", "ls|2>/dev/null cat a"),
     ("andand_fd2_devnull", "ls&&2>/dev/null cat a"),
@@ -985,8 +953,11 @@ def readOnlyParityCases : List (String × String) :=
     ("git_nbsp_output", "git diff HEAD\u00A0--output=out.txt"),
     ("git_status_nbsp", "git status\u00A0"),
     ("git_lsep_config", "git -C x\u2028-c\u2028core.fsmonitor=calc status"),
-    ("ls_cr", "ls\r"), ("ls_nel", "ls\u0085-la"), ("cat_bom", "cat a\uFEFF"),
-    ("ls_vt", "ls\x0B-la"), ("ls_ideographic", "ls\u3000-la") ]
+    ("ls_cr", "ls\r"),
+    ("ls_nel", "ls\u0085-la"),
+    ("cat_bom", "cat a\uFEFF"),
+    ("ls_vt", "ls\x0B-la"),
+    ("ls_ideographic", "ls\u3000-la") ]
 
 /-- On every parity case, a command the read-only model exempts is also
     exempt under the token denylist `evaluateShellExemption`. -/

@@ -10336,19 +10336,9 @@ describe('isZeroActionExemptShellPayload (read-only / verification commands)', (
 
   it('accepts only shell action types and rejects non-shell tools', async () => {
     const f = await exempt()
-    for (const t of [
-      'bash',
-      'Bash',
-      'shell',
-      'command',
-      'exec',
-      'exec_command'
-    ]) {
+    for (const t of ['bash', 'Bash', 'shell', 'command', 'exec']) {
       assert.equal(f(t, 'git status'), true, `${t} allowed`)
     }
-    // Codex's shell tool sends its command under `cmd`.
-    assert.equal(f('exec_command', '{"cmd":"ls -la"}'), true)
-    assert.equal(f('exec_command', '{"cmd":"rm -rf x"}'), false)
     for (const t of ['write', 'read', 'execute', '']) {
       assert.equal(f(t, 'git status'), false, `${t} rejected`)
     }
@@ -10612,11 +10602,10 @@ describe('shell-exemption corpus (#314/#315)', () => {
       )
     )
     for (const c of corpus.cases) {
-      const actionType = c.action_type ?? 'bash'
       assert.equal(
-        f(actionType, c.payload),
+        f('bash', c.payload),
         c.exempt,
-        `corpus case: ${c.name} [${actionType}] (${c.payload})`
+        `corpus case: ${c.name} (${c.payload})`
       )
     }
     // Segment parity: a raw single-segment command (no JSON envelope, chain
@@ -10627,7 +10616,7 @@ describe('shell-exemption corpus (#314/#315)', () => {
     let segmentChecked = 0
     for (const c of corpus.cases) {
       const p = c.payload
-      if (c.action_type !== undefined || p.trim() === '') continue
+      if (p.trim() === '') continue
       if (p.trimStart().startsWith('{') || /[;&|\n\r<>`]|\$\(/.test(p)) continue
       // Odd whitespace is refused for the whole command, before segmenting.
       if ([...p].some(mod.isOddWhitespace)) continue

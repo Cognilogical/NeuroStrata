@@ -946,8 +946,6 @@ export declare function isCodeExecTool(name: string): boolean;
  *  command holding one is never exempt. Mirrors
  *  `src/formal_kernel.rs::is_odd_whitespace`. */
 export declare function isOddWhitespace(ch: string): boolean;
-/** `-z` (`--search-zip`) may sit in a short-flag bundle such as `-nz`.
- *  Mirrors `src/formal_kernel.rs::is_rg_denied_arg`. */
 /** find's actions that run commands, delete, or write files. The `-f`
  *  token denylist masks `-fls` and `-fprint*` today; they stay listed so a
  *  change to that denylist cannot open them. Mirrors
@@ -960,20 +958,10 @@ export declare function isFindDeniedArg(arg: string): boolean;
  */
 export declare function isZeroActionExemptShellSegment(segment: string): boolean;
 /**
- * Top-level keys a Codex `exec_command` payload may carry and stay exempt.
- * None of them changes which program runs or with what privileges; `shell`,
- * `login`, `sandbox_permissions`, `additional_permissions` and `prefix_rule`
- * are left out on purpose. Mirrors `EXEC_COMMAND_EXEMPT_KEYS` in
- * `src/formal_kernel.rs`.
- */
-export declare const EXEC_COMMAND_EXEMPT_KEYS: readonly string[];
-/**
  * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd` (only `cmd` for Codex
- * `exec_command`, which runs it); a payload holding both fields, an
- * `exec_command` key outside `EXEC_COMMAND_EXEMPT_KEYS`, substitutions,
- * redirects other than to `/dev/null` or between fds, and chains containing
- * any mutating segment fail closed.
+ * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirects
+ * other than to `/dev/null` or between fds, and chains containing any
+ * mutating segment fail closed.
  */
 export declare function isZeroActionExemptShellPayload(actionType: string, payloadOrCommand: string): boolean;
 export interface CodeModeInspection {
