@@ -1,0 +1,65 @@
+{
+  "additions": [
+    {
+      "key": "mod:store::ladybug::checkpoint",
+      "hash": "e55cffc81a5ad8cfe85239d944a3ae9513645a9eed79bc884f51b80b2760fc46"
+    },
+    {
+      "key": "use:store::ladybug::import#19",
+      "hash": "8d820fb28c2732a16f90ef9591fadeb4e376b6f09b65f94044feaf86e8e947dc"
+    },
+    {
+      "key": "use:store::ladybug::checkpoint::import#1",
+      "hash": "84c825f0c077be1fa36f75b04d54913d414e2e0a1779c77087dc906731026095"
+    },
+    {
+      "key": "use:store::ladybug::checkpoint::import#2",
+      "hash": "d4c5a09f07dc044ffc2c9a8d90379f0acda8526cc6ba3550688979b6240de245"
+    },
+    {
+      "key": "use:store::ladybug::checkpoint::import#3",
+      "hash": "fa3f2ad89dcf1f7ab90f6070033ced926cb0a6a0b55ca6b314d3c8e6d4663826"
+    },
+    {
+      "key": "use:store::ladybug::checkpoint::import#4",
+      "hash": "bead6277284234642983d7e10fbfe255967dee5ee65ec92a0c986c855de77ae5"
+    }
+  ],
+  "changes": [
+    {
+      "from_key": "struct:store::ladybug::CheckpointLatch",
+      "to_key": "struct:store::ladybug::checkpoint::CheckpointLatch",
+      "from_hash": "675b3df061e571d60a73b5d4b8b2280dcf08b6038a19db56b09a8ab2566dbf58",
+      "to_hash": "d223e4777f4f3089072732b805b7798f2ef7ca60e1ea9cf1dbc73f374f8fcc75",
+      "reason": "visibility only: pub(super) on the struct so the store root can hold it in LadybugStore and build it, and pub(super) on the probe field that checkpoint_latch_tests.rs reads"
+    },
+    {
+      "from_key": "impl:store::ladybug::CheckpointLatch::new,store_path,is_stopped,engage,take_probe,clear,record_skip",
+      "to_key": "impl:store::ladybug::checkpoint::CheckpointLatch::new,store_path,is_stopped,engage,take_probe,clear,record_skip",
+      "from_hash": "816bbf347431aaddb7d9b917a55aacf84c733d32cde61467b49272bb1cb60c3d",
+      "to_hash": "9a852a08bf573de7f49ae39bd4880a93aa69b32384d5ef84ed9e75e2c894a99f",
+      "reason": "visibility only: pub(super) on new, is_stopped and take_probe, the three methods called from outside this module; engage, clear, record_skip and store_path stay private because only this module calls them"
+    },
+    {
+      "from_key": "fn:store::ladybug::stop_checkpoints_after_pool_failure",
+      "to_key": "fn:store::ladybug::checkpoint::stop_checkpoints_after_pool_failure",
+      "from_hash": "dea45856c97a3a05c0269c1a4f6f2289559bcd58f31e04fc0a314b1fad7b9fda",
+      "to_hash": "6a550ce5617bf52802664ec0d55ec84cc933db68e71c8f1bad4fc3c87acee472",
+      "reason": "visibility only: pub(super) so the write paths, the form-hit path and the latch test in the store root can report a buffer-pool failure"
+    },
+    {
+      "from_key": "enum:store::ladybug::CheckpointRun",
+      "to_key": "enum:store::ladybug::checkpoint::CheckpointRun",
+      "from_hash": "3b412018a3fc93c958f15c6cc54ac6a1389efbd4911f02e171da626ef3c033d9",
+      "to_hash": "8483a1c0dd2c9c8b732734838d6b41d49b6dbdcf9b211fb13714d46578938a68",
+      "reason": "visibility only: pub(super) so export_database in the store root can name the enum and match its variants"
+    },
+    {
+      "from_key": "fn:store::ladybug::guarded_checkpoint",
+      "to_key": "fn:store::ladybug::checkpoint::guarded_checkpoint",
+      "from_hash": "12b063152991b161a9dec56085bb58f2fcfd19e00ac1af10c2a56182177010c7",
+      "to_hash": "67c6b94878d26c93acc7ae3bae79b357bc22ce09999c0d9f95271a3deaa90fe7",
+      "reason": "visibility only: pub(super) so export_database in the store root can run the guarded CHECKPOINT"
+    }
+  ]
+}

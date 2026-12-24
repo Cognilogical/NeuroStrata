@@ -27584,52 +27584,81 @@ mod store_busy {
         );
     }
 
-    /// A read that is busy because another caller holds the turn for a
-    /// few hundred milliseconds succeeds on a retry once the turn frees.
+    /// A read that is busy because another caller holds the turn succeeds
+    /// on a retry once the turn frees. The release is tied to the first
+    /// observed busy result, not to a wall-clock sleep, so the test proves
+    /// "busy, then freed, then retried" without a release/attempt race.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_busy_read_is_retried_until_the_turn_frees() {
         let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
         let (_dir, store) = fresh_store().await;
-        let held = store.hold_turn_for_tests().await;
-        let release = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            drop(held);
-        });
-
+        let store = Arc::new(store);
+        let held = Arc::new(std::sync::Mutex::new(Some(
+            store.hold_turn_for_tests().await,
+        )));
         store.read_attempts.store(0, Ordering::Relaxed);
         let value = BusyRetry::start()
-            .read("probe read", || store.with_conn(|_| Ok(42u64)))
+            .read("probe read", || {
+                let held = Arc::clone(&held);
+                let store = Arc::clone(&store);
+                async move {
+                    let result = store
+                        .read_with_turn_within(
+                            "reading a memory",
+                            Duration::from_millis(20),
+                            |_| Ok(42u64),
+                        )
+                        .await;
+                    if result.as_ref().is_err_and(is_store_busy_pre_dispatch) {
+                        drop(held.lock().expect("held turn lock").take());
+                    }
+                    result
+                }
+            })
             .await
             .expect("the read succeeds once the turn frees");
-        release.await.expect("release task");
         assert_eq!(value, 42);
-        assert!(
-            store.read_attempts.load(Ordering::Relaxed) >= 2,
-            "the first try was busy, so the value came from a retry"
+        let tries = store.read_attempts.load(Ordering::Relaxed);
+        assert_eq!(
+            tries, 2,
+            "the first try was busy, so the value came from a retry; the released turn let the second succeed: {tries}"
         );
     }
 
-    /// A store that stays busy still fails, with the busy error. The
-    /// number of tries has bounds here, because the store's waits are
-    /// real time; `the_tries_and_the_window_are_both_limits` counts them.
+    /// A store that stays busy still fails, with the busy error. A wide
+    /// window keeps the time limit out of the way and a short read-turn
+    /// budget keeps the busy detection deterministic, so the attempt limit
+    /// is the only bound and the count is exact.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_read_still_busy_after_the_retries_returns_busy() {
         let _busy_count = READ_TURNS_BUSY_TEST_LOCK.lock().await;
         let (_dir, store) = fresh_store().await;
+        let store = Arc::new(store);
         let held = store.hold_turn_for_tests().await;
         store.read_attempts.store(0, Ordering::Relaxed);
 
-        let err = BusyRetry::start()
-            .read("probe read", || store.with_conn(|_| Ok(42u64)))
+        let err = BusyRetry::with_window(Duration::from_secs(3600))
+            .read("probe read", || {
+                let store = Arc::clone(&store);
+                async move {
+                    store
+                        .read_with_turn_within(
+                            "reading a memory",
+                            Duration::from_millis(20),
+                            |_| Ok(42u64),
+                        )
+                        .await
+                }
+            })
             .await
             .expect_err("a held turn stays busy");
         drop(held);
 
         assert!(is_store_busy_pre_dispatch(&err), "{err:?}");
         let tries = store.read_attempts.load(Ordering::Relaxed);
-        assert!(
-            (2..=BUSY_READ_ATTEMPTS as usize).contains(&tries),
-            "{tries}"
+        assert_eq!(
+            tries, BUSY_READ_ATTEMPTS as usize,
+            "every allowed retry was spent on a still-busy store: {tries}"
         );
     }
 
@@ -30634,6 +30663,7 @@ fn production_macro_invocation_end(
     Ok(Some((end, segments)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn strip_cfg_test_range(
     bytes: &[u8],
     start: usize,
@@ -30987,6 +31017,7 @@ fn strip_cfg_test_range(
 /// comment-stripped Rust code, returning the remaining code and the
 /// fully qualified externally declared test-module paths relative to the
 /// current module file.
+#[allow(dead_code)]
 fn strip_cfg_test_modules_from_code(code: &str) -> Result<(String, Vec<String>), String> {
     strip_cfg_test_modules_from_code_with_macro_mode(code, true)
 }
@@ -31018,6 +31049,7 @@ fn resolve_test_only_external_modules(
     Ok(resolved)
 }
 
+#[allow(dead_code)]
 fn strip_cfg_test_modules_from_code_with_macro_mode(
     code: &str,
     strip_opaque_macros: bool,
