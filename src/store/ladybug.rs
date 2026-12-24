@@ -9560,37 +9560,6 @@ impl LadybugStore {
     }
 }
 
-/// The Memory schema DDL at `dimensions`: the node-table string
-/// and the five rel-table strings `init`'s schema closure runs.
-/// Single-sourced so the #74 provenance re-attestation at stamp
-/// time (see
-/// `LadybugStore::reattest_and_upgrade_empty_locked_unknown_store_state`)
-/// reconciles with exactly the DDL the schema closure used — the
-/// strings are deterministic from `dimensions`.
-fn memory_table_ddl(dimensions: usize) -> (String, [&'static str; 5]) {
-    let create_node_table = format!(
-        "CREATE NODE TABLE Memory (id STRING, namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{}], PRIMARY KEY (id))",
-        dimensions
-    );
-    let create_rel_table = "CREATE REL TABLE RELATES_TO (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)";
-    let create_contains_table = "CREATE REL TABLE CONTAINS (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)";
-    let create_governs_table = "CREATE REL TABLE GOVERNS (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)";
-    // Vocabulary v10: extraction edges (memory -> task) behind Lock 2.
-    let create_extracted_table = "CREATE REL TABLE EXTRACTED_FROM (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)";
-    // F7: dependency edges (directed).
-    let create_depends_table = "CREATE REL TABLE DEPENDS_ON (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)";
-    (
-        create_node_table,
-        [
-            create_rel_table,
-            create_contains_table,
-            create_governs_table,
-            create_extracted_table,
-            create_depends_table,
-        ],
-    )
-}
-
 /// The namespace a row with no recoverable owner is moved into (`#408`).
 ///
 /// Quarantine is a namespace, not a separate table: the row keeps its id,
@@ -9644,75 +9613,6 @@ fn reject_embedded_namespace(namespace: &str, operation: &str) -> Result<()> {
     Ok(())
 }
 
-/// One column as `CALL table_info('Memory')` reports it (`#408`).
-///
-/// The engine's own cell 4 is the primary-key flag; the migration decision is
-/// expressed over this shape so it can be pinned without a PK-less table,
-/// which lbug 0.22.3 refuses to create at all.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ColumnInfo {
-    pub name: String,
-    pub is_primary_key: bool,
-}
-
-/// Whether a `Memory` catalog needs the primary-key leg of the store-open
-/// migration (`#408`): `id` must be the table's ONLY primary-key column. A
-/// composite key that merely contains `id` is not a uniqueness contract keyed
-/// by id — reads and `MERGE` would still match on the whole tuple — so it is
-/// rebuilt as well.
-pub fn needs_primary_key_rebuild(columns: &[ColumnInfo]) -> bool {
-    let mut primary_keys = columns.iter().filter(|column| column.is_primary_key);
-    !matches!(primary_keys.next(), Some(column) if column.name == "id")
-        || primary_keys.next().is_some()
-}
-
-/// Legacy type kept for callers that still pattern-match a refused open.
-///
-/// A foreign primary key is no longer fatal: the store-open migration copies
-/// the table into a new `Memory` keyed by `id` (see
-/// [`rebuild_memory_table_with_id_key`]). The typed error remains part of the
-/// public surface so older diagnostics keep compiling.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LegacyPrimaryKeyMigrationError {
-    pub detail: String,
-}
-
-impl LegacyPrimaryKeyMigrationError {
-    fn new(detail: impl Into<String>) -> Self {
-        Self {
-            detail: detail.into(),
-        }
-    }
-}
-
-impl std::fmt::Display for LegacyPrimaryKeyMigrationError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "legacy store migration refused the open: {}",
-            self.detail
-        )
-    }
-}
-
-impl std::error::Error for LegacyPrimaryKeyMigrationError {}
-
-/// Keep the typed refusal at the top of the error chain, so a caller can tell
-/// a primary-key migration failure from any other open failure even when the
-/// underlying engine error arrived as a plain `anyhow` error (#13).
-fn legacy_primary_key_error(error: anyhow::Error) -> anyhow::Error {
-    if error
-        .downcast_ref::<LegacyPrimaryKeyMigrationError>()
-        .is_some()
-    {
-        return error;
-    }
-    LegacyPrimaryKeyMigrationError {
-        detail: error.to_string(),
-    }
-    .into()
-}
-
 /// Test-only fault injection for failure paths that the public surface cannot
 /// reach (a second engine error during a rollback, a catalog probe failure).
 /// Entirely compiled out of production builds: [`fault_injected`] expands to
@@ -9759,6 +9659,7 @@ macro_rules! fault_injected {
 mod checkpoint;
 mod identity;
 mod limits;
+mod migration;
 mod turn;
 mod wal_probe;
 mod wal_recovery;
@@ -9864,44 +9765,20 @@ pub use self::identity::STORE_IDENTITY_ID;
 #[cfg(test)]
 pub use self::identity::STORE_IDENTITY_MARKER_VERSION;
 
-/// What the store-open migration did (`#408`).
-///
-/// `run` is false only when the migration was skipped before touching the
-/// store (no pre-existing table, or an unverified recovery open). Every count
-/// is the number of rows/aliases changed by this open, so a second open over
-/// the same store reports zeroes while still reporting `run = true`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct MigrationReport {
-    pub run: bool,
-    pub pk_rebuilt: bool,
-    pub null_namespace_recovered: usize,
-    pub quarantined: usize,
-    pub aliases_recorded: usize,
-    pub skipped_reason: Option<String>,
-}
-
-/// The Memory columns `CALL table_info('Memory')` reports.
-fn inspect_memory_columns(conn: &Connection) -> Result<Vec<ColumnInfo>> {
-    let mut columns = Vec::new();
-    for row in conn.query("CALL table_info('Memory') RETURN *")? {
-        let row = row.row_result()?;
-        let Some(lbug::Value::String(name)) = row.get(1) else {
-            continue;
-        };
-        columns.push(ColumnInfo {
-            name: name.clone(),
-            is_primary_key: matches!(row.get(4), Some(lbug::Value::Bool(true))),
-        });
-    }
-    Ok(columns)
-}
-
-fn migration_value_string(value: Option<&lbug::Value>) -> Option<String> {
-    match value {
-        Some(lbug::Value::String(text)) if !text.is_empty() => Some(text.clone()),
-        _ => None,
-    }
-}
+use self::migration::inspect_memory_columns;
+use self::migration::inspect_memory_embedding_and_count;
+use self::migration::legacy_primary_key_error;
+use self::migration::memory_table_ddl;
+use self::migration::migration_report_needs_retry;
+use self::migration::migration_value_string;
+pub use self::migration::needs_primary_key_rebuild;
+use self::migration::reconcile_empty_locked_unknown_width;
+use self::migration::reconcile_pristine_embedding_width;
+use self::migration::store_has_real_vector;
+#[cfg(test)]
+pub use self::migration::ColumnInfo;
+pub use self::migration::LegacyPrimaryKeyMigrationError;
+pub use self::migration::MigrationReport;
 
 /// The journal's view of a property: `None` means the engine returned NULL or
 /// no cell, `Some("")` is a genuine empty string. Collapsing the two would let a
@@ -11512,19 +11389,6 @@ fn set_alias_migration_state(conn: &Connection, state: &str) -> Result<()> {
         "MERGE (s:{ALIAS_MIGRATION_STATE_TABLE} {{id: '{sentinel}'}}) ON CREATE SET s.state = '{state_escaped}', s.owner = '{owner}' ON MATCH SET s.state = '{state_escaped}', s.owner = '{owner}'"
     ))?;
     Ok(())
-}
-
-/// Whether a store-open migration report records a leg that must be retried
-/// before a qualified write can trust the store (`#17`).
-///
-/// A partial alias table is the fail-open case: the open succeeded, so the
-/// store keeps serving, but the alias map it would publish is incomplete.
-fn migration_report_needs_retry(report: &MigrationReport) -> bool {
-    let Some(reason) = report.skipped_reason.as_deref() else {
-        return false;
-    };
-    reason.starts_with("namespace_recovery_failed:")
-        || reason.starts_with("alias_recording_failed:")
 }
 
 /// Read every recorded alias as `(canonical_id, stored_id)` pairs. The loader
@@ -13988,267 +13852,6 @@ fn migrate_legacy_store(conn: &Connection) -> Result<MigrationReport> {
         }
     }
     Ok(report)
-}
-
-/// The raw catalog facts the two width reconciliations consult
-/// (#83): exactly what the engine returned. `embedding` is the
-/// `embedding` property's catalog type cell (None when the table has
-/// no such property); `count` is the count cell of the first row of
-/// `MATCH (m:Memory) RETURN count(m)` (None when that query returned
-/// no row). Query-execution errors propagate unchanged — value-shape
-/// interpretation is each wrapper's policy, so the fail-open
-/// (LockedUnknown) and fail-closed (recorded pristine) wrappers keep
-/// their exact messages and downgrade/refusal decisions.
-struct MemoryCatalogFacts {
-    embedding: Option<lbug::Value>,
-    count: Option<lbug::Value>,
-}
-
-impl MemoryCatalogFacts {
-    /// The physical embedding width when the catalog attests a
-    /// `FLOAT[width]` column; any other shape reads as none.
-    fn physical_width(&self) -> Option<usize> {
-        match self.embedding.as_ref() {
-            Some(lbug::Value::String(ty)) => ty
-                .strip_prefix("FLOAT[")
-                .and_then(|rest| rest.strip_suffix(']'))
-                .and_then(|digits| digits.parse::<usize>().ok()),
-            _ => None,
-        }
-    }
-
-    /// The attested row count when the count query returned an Int64
-    /// cell.
-    fn row_count(&self) -> Option<i64> {
-        match self.count.as_ref() {
-            Some(lbug::Value::Int64(n)) => Some(*n),
-            _ => None,
-        }
-    }
-}
-
-/// The shared catalog inspection both width-reconcile paths perform
-/// (#83): `CALL table_info('Memory') RETURN *` for the `embedding`
-/// property's catalog type, then `MATCH (m:Memory) RETURN count(m)`
-/// for the attested row count. Execution errors propagate — the
-/// wrapper decides whether they downgrade or refuse.
-fn inspect_memory_embedding_and_count(conn: &Connection) -> Result<MemoryCatalogFacts> {
-    let mut embedding: Option<lbug::Value> = None;
-    for row in conn.query("CALL table_info('Memory') RETURN *")? {
-        let row = row.row_result()?;
-        let name = match row.get(1) {
-            Some(lbug::Value::String(s)) => s.as_str(),
-            _ => continue,
-        };
-        if name != "embedding" {
-            continue;
-        }
-        embedding = row.get(2).cloned();
-    }
-    let mut count_rows = conn.query("MATCH (m:Memory) RETURN count(m)")?;
-    let count = count_rows
-        .next()
-        .map(|row| row.row_result())
-        .transpose()?
-        .and_then(|row| row.first().cloned());
-    Ok(MemoryCatalogFacts { embedding, count })
-}
-
-/// Whether any row holds a real (non-all-zero) embedding. Metadata-only
-/// pointers are written with a zero vector and must not count as data from
-/// an embedding space when the store's producer is established (#409
-/// re-review). The probe is capped; an oversized scan is treated as
-/// data-bearing so an unknown store fails closed.
-fn store_has_real_vector(conn: &Connection) -> Result<bool> {
-    const PROBE_LIMIT: usize = 5000;
-    for (seen, row) in conn
-        .query(&format!(
-            "MATCH (m:Memory) RETURN m.embedding LIMIT {}",
-            PROBE_LIMIT + 1
-        ))?
-        .enumerate()
-    {
-        if seen >= PROBE_LIMIT {
-            return Ok(true);
-        }
-        let row = row.row_result()?;
-        if let Some(lbug::Value::Array(_, vals) | lbug::Value::List(_, vals)) = row.first() {
-            for value in vals {
-                match value {
-                    lbug::Value::Float(f) if *f != 0.0 => return Ok(true),
-                    lbug::Value::Double(d) if *d != 0.0 => return Ok(true),
-                    _ => {}
-                }
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// The shared drop/recreate write leg both width reconciliations
-/// perform (#83): drop the `Memory` node table and its five rel
-/// tables and recreate them from the caller's DDL strings (the rel
-/// tables reference `Memory`, so they go first). Safe only on an
-/// engine-attested empty table — edges require Memory nodes, so
-/// both callers attest emptiness before invoking it.
-/// Failures propagate: the schema may have been altered.
-fn drop_and_recreate_memory_schema(
-    conn: &Connection,
-    create_node_table: &str,
-    create_rel_tables: &[&str],
-) -> Result<()> {
-    for table in [
-        "RELATES_TO",
-        "CONTAINS",
-        "GOVERNS",
-        "EXTRACTED_FROM",
-        "DEPENDS_ON",
-        "Memory",
-    ] {
-        conn.query(&format!("DROP TABLE {table}"))?;
-    }
-    conn.query(create_node_table)?;
-    for ddl in create_rel_tables {
-        conn.query(ddl)?;
-    }
-    Ok(())
-}
-
-/// The LockedUnknown counterpart of
-/// [`reconcile_pristine_embedding_width`] (issue #74): attest from the
-/// engine whether the Memory table is empty, reconciling its physical
-/// width with `dimensions` first when it is. Returns `true` only when
-/// the engine attests the table holds no rows (and, on a width
-/// mismatch, the empty tables were recreated at `dimensions`). Every
-/// other outcome — rows present, an unreadable catalog width, an
-/// unreadable row count, or an attestation query that fails to
-/// execute — returns `false` and leaves the store
-/// exactly as found: unlike the pristine path this helper never
-/// refuses an open, because a genuine pre-sidecar store with data
-/// must behave exactly as it did before the recorded-identity
-/// feature. A failure of the drop/recreate itself is propagated: the
-/// schema may have been altered, so the init must not proceed to
-/// record an identity over it.
-fn reconcile_empty_locked_unknown_width(
-    conn: &Connection,
-    dimensions: usize,
-    create_node_table: &str,
-    create_rel_tables: &[&str],
-) -> Result<bool> {
-    // A query-EXECUTION failure attests nothing either: downgrade
-    // it to the same leave-as-found `false` as an unreadable width
-    // below — this helper never refuses an open (panel condition 2,
-    // finding P4-F3). The failure is logged, so a store whose
-    // attestation persistently fails is distinguishable from a
-    // healthy legacy store.
-    let facts = match inspect_memory_embedding_and_count(conn) {
-        Ok(facts) => facts,
-        Err(e) => {
-            tracing::warn!(
-                "provenance attestation could not execute ({e}); leaving the store as found"
-            );
-            return Ok(false);
-        }
-    };
-    let Some(physical) = facts.physical_width() else {
-        return Ok(false);
-    };
-    let Some(rows) = facts.row_count() else {
-        return Ok(false);
-    };
-    if rows > 0 {
-        return Ok(false);
-    }
-
-    if physical != dimensions {
-        // The table is engine-attested empty, and a store with no
-        // Memory rows has no rel rows either (edges require Memory
-        // nodes), so dropping and recreating loses nothing — the
-        // same mechanism the pristine reconciliation proved.
-        drop_and_recreate_memory_schema(conn, create_node_table, create_rel_tables)?;
-    }
-    Ok(true)
-}
-
-/// Reconcile the physical width of `Memory.embedding` with the width
-/// this process serves, on a store the caller has already armed for
-/// reconciliation (recorded pristine, or fresh and unrecorded — see
-/// `VectorStore::init`). The physical width is read from the engine
-/// catalog (`CALL table_info('Memory')` — rows of
-/// (id, name, type, default, primary key); the embedding row's type is
-/// rendered `FLOAT[n]`), never inferred from the sidecar: the engine
-/// is the only witness that can attest both the column's width and
-/// the table's row count. A width mismatch is reconciled only when
-/// the engine attests the table is empty, by dropping `Memory` and
-/// its five rel tables and recreating them from the caller's DDL
-/// strings (the rel tables go first: they reference `Memory`). The
-/// narrower alternative — `ALTER TABLE Memory DROP embedding` plus
-/// `ALTER TABLE … ADD embedding FLOAT[n]` — was spiked first and
-/// rejected on evidence: the DDL succeeds, but the engine then
-/// segfaults on the production MERGE upsert against the re-added
-/// column, so the recreated table (fresh, contiguous property ids)
-/// is the mechanism the spike proved. A pristine-labelled table that
-/// is not empty is the stale-label residual class: the open is
-/// refused with a plain error naming the inconsistency, and nothing
-/// is altered. An unparseable or missing physical width is likewise
-/// an error — fail closed, never a guess.
-fn reconcile_pristine_embedding_width(
-    conn: &Connection,
-    dimensions: usize,
-    create_node_table: &str,
-    create_rel_tables: &[&str],
-) -> Result<()> {
-    let facts = inspect_memory_embedding_and_count(conn)?;
-    let ty = match facts.embedding {
-        Some(lbug::Value::String(ty)) => ty,
-        Some(other) => {
-            anyhow::bail!(
-                "cannot reconcile the embedding width: the Memory table's embedding property has an unreadable catalog type ({other:?})"
-            )
-        }
-        None => {
-            anyhow::bail!(
-                "cannot reconcile the embedding width: the Memory table has no embedding property in the engine catalog"
-            )
-        }
-    };
-    let physical = ty
-        .strip_prefix("FLOAT[")
-        .and_then(|rest| rest.strip_suffix(']'))
-        .and_then(|digits| digits.parse::<usize>().ok())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "cannot reconcile the embedding width: the Memory table's embedding property type '{ty}' is not a FLOAT[width] column"
-            )
-        })?;
-    if physical == dimensions {
-        return Ok(());
-    }
-
-    let rows = match facts.count {
-        Some(lbug::Value::Int64(n)) => n,
-        Some(other) => {
-            anyhow::bail!(
-                "cannot reconcile the embedding width: the Memory row count came back unreadable ({other:?})"
-            )
-        }
-        None => {
-            anyhow::bail!(
-                "cannot reconcile the embedding width: the Memory row count query returned no rows"
-            )
-        }
-    };
-    if rows > 0 {
-        anyhow::bail!(
-            "refusing to reconcile the embedding width of a store recorded as pristine: the Memory table already holds {rows} row(s), its embedding column is FLOAT[{physical}], and this process serves FLOAT[{dimensions}]; the recorded pristine state is inconsistent with the table's contents, so the store is left unchanged — open it under its recorded model, or investigate the stale store-state sidecar"
-        );
-    }
-
-    // The table is engine-attested empty, and a pristine store's rel
-    // tables are empty by construction (edges require Memory nodes),
-    // so dropping and recreating loses nothing.
-    drop_and_recreate_memory_schema(conn, create_node_table, create_rel_tables)?;
-    Ok(())
 }
 
 /// Copy one snapshot member, bracketed by its source `(len, mtime)` (#95, #209).
