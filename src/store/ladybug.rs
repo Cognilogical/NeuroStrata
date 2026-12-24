@@ -14749,7 +14749,7 @@ fn rebuild_memory_table_with_id_key(conn: &Connection) -> Result<()> {
     // Build the replacement under scratch names. Nothing here can affect the
     // source tables: a failure simply leaves the legacy store as it was.
     let ddl = format!(
-        "CREATE NODE TABLE {REBUILD_NODE_TABLE} ({}, PRIMARY KEY (id))",
+        "CREATE NODE TABLE {REBUILD_NODE_TABLE} ({}, rebuild_probe STRING, PRIMARY KEY (id))",
         columns
             .iter()
             .map(|(name, ty)| format!("{name} {ty}"))
