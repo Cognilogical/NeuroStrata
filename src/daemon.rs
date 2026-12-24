@@ -6133,9 +6133,8 @@ mod tests {
             "namespace": "ns", "session_id": "s1", "folder": root.to_string_lossy(),
             "kind": "start", "reason": "clear"
         });
-        let reply = reply_json(
-            &mcp_rpc(&state, axum::http::HeaderMap::new(), report_request(body)).await,
-        );
+        let reply =
+            reply_json(&mcp_rpc(&state, axum::http::HeaderMap::new(), report_request(body)).await);
         assert_eq!(reply["ok"], true, "the clear: {reply}");
         assert!(!state.delivered.is_delivered(&scope("s1", None), "m1#abc"));
         assert!(!state
