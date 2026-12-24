@@ -766,14 +766,16 @@ jobs:
         shell: bash
         run: python3 scripts/verify-store-split.py layout --root .
 
-      # M2 conservation gate. It is opt-in by marker: a PR that adds or
-      # modifies docs/superpowers/plans/*-move-map.json (with its sibling
-      # *-move-delta.json) is verified against the merge base with that map and
-      # delta; every other PR, including one that edits src/store/ladybug*,
-      # prints "no store slice in this change" and passes. The gate is not
-      # pinned to a standing base, so each M2 slice retargets the base through
-      # its own marker and supplies its own map and delta. Because the marker
-      # is the gate's only trigger, reviewers must require it on a slice PR.
+      # Store move conservation gate. A PR that adds or modifies
+      # docs/superpowers/plans/*-move-map.json (with its siblings
+      # *-move-delta.json and *-move-visibility.json) is verified against the
+      # merge base with those three files. A PR without such a marker prints
+      # "no store slice in this change" and passes, unless it breaks one of the
+      # standing rules: a `mod.rs` under src/store/ladybug/, a deleted marker or
+      # edited sibling of a retained one, or a re-land of moved source under a
+      # retained marker. The gate is not pinned to a standing base, so each
+      # slice supplies its own files. Because the marker is the only trigger for
+      # the conservation check, reviewers must require it on a slice PR.
       - name: Store move conservation gate
         shell: bash
         run: |
