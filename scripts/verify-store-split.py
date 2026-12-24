@@ -4349,7 +4349,7 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
     # Paths that start with a name the module does not declare: a glob may bring it.
     unresolved: dict[str, set[tuple]] = {}
     # Names imported inside a body; module-level imports are in `exports`.
-    body_aliases: dict[str, dict[str, tuple]] = {}
+    body_aliases: dict[str, set[tuple[str, tuple]]] = {}
     for item in live:
         module = item["module"]
         texts = [
@@ -4386,7 +4386,7 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
                     globs.append((module, "::".join(target)))
                 else:
                     references.append((module, target))
-                    body_aliases.setdefault(module, {})[name] = target
+                    body_aliases.setdefault(module, set()).add((name, target))
         if item["kind"] in _CYCLE_DEF_KINDS:
             defines.setdefault(module, set()).add(item["key"].rsplit("::", 1)[-1])
         for index, text in enumerate(texts):
@@ -4414,13 +4414,18 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
                 unresolved.setdefault(module, set()).add(tuple(path))
 
     # A path may start with an imported name. What that name stands for is
-    # already absolute, and an alias of an alias has its own `use` here.
+    # already absolute, and an alias of an alias has its own `use` here. Scopes
+    # are not modelled, so every target the module gives a name is followed:
+    # that can report a cycle too many, never one too few.
     for module, paths in unresolved.items():
-        aliases = {**body_aliases.get(module, {}), **exports.get(module, {})}
+        aliases = body_aliases.get(module, set()) | set(
+            exports.get(module, {}).items()
+        )
         references.extend(
-            (module, aliases[path[0]] + path[1:])
+            (module, target + path[1:])
             for path in paths
-            if path and path[0] in aliases
+            for name, target in aliases
+            if path[:1] == (name,)
         )
 
     sources: dict[str, list[str]] = {}
