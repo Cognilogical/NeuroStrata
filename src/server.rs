@@ -40876,6 +40876,41 @@ mod snapshot_narrow_read_tests {
         );
     }
 
+    /// The doctor report gates the enrichment state on the caller's read
+    /// access to the registry row (#932): a restricted row must not leak its
+    /// state to a stranger, while the owner and admin still see it.
+    #[tokio::test]
+    async fn snapshot_doctor_enrichment_state_requires_readable_registry_row() {
+        for (principal, expected) in [("bob", false), ("kenton", true), ("admin", true)] {
+            let inner = test_store().await;
+            let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+            put_registry(&inner, 19, last_run_ts).await;
+            let rid = crate::registry::registry_row_id(NS);
+            let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("registry");
+            registry.user_id = "kenton".to_string();
+            registry.metadata["visible_to"] = json!(["alice"]);
+            registry.metadata["enrichment_state"] = json!({ "state": "failed" });
+            put(&inner, &rid, registry).await;
+            seed_mixed(&inner, 6).await;
+
+            let store = wrap_counting(inner);
+            let dyn_store: Arc<dyn VectorStore> = store.clone();
+            let reply = with_authenticated_principal(
+                principal,
+                handle_get_snapshot(json!({ "namespace": NS }), dyn_store),
+            )
+            .await
+            .expect("snapshot answers");
+
+            assert!(reply.contains("DOCTOR REPORT:"), "{principal}: {reply}");
+            assert_eq!(
+                reply.contains("enrichment state: failed"),
+                expected,
+                "{principal}: {reply}"
+            );
+        }
+    }
+
     /// A transient row-read failure followed by generation churn must report
     /// the terminal cause (the bracket never settled), not the earlier row-read
     /// error that recovered. The safety outcome is the same either way; the

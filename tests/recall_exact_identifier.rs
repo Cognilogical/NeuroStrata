@@ -2725,6 +2725,7 @@ fn production_macro_invocation_end(
     Ok(Some((end, segments)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn strip_cfg_test_range(
     tokens: &[Tok],
     start: usize,
@@ -2881,7 +2882,14 @@ fn strip_cfg_test_range(
                 }
                 i = macro_end;
                 continue;
+            } else {
+                // Allowlisted macro invocation: preserve invocation tokens verbatim
+                // in both projections instead of descending into argument tokens that
+                // may contain #[cfg(test)] misinterpreted as real cfg attributes.
+                out.extend_from_slice(&tokens[i..macro_end]);
             }
+            i = macro_end;
+            continue;
         }
         let tok = &tokens[i];
         if tok.kind == TokKind::Ident {
@@ -3039,10 +3047,8 @@ fn strip_cfg_test_range(
                     };
                     delim_stack.push(CfgDelimFrame::new(child_kind));
                 }
-                ")" | "]" | "}" => {
-                    if delim_stack.len() > 1 {
-                        delim_stack.pop();
-                    }
+                ")" | "]" | "}" if delim_stack.len() > 1 => {
+                    delim_stack.pop();
                 }
                 _ => {}
             }
@@ -3093,6 +3099,7 @@ fn strip_cfg_test_modules_with_macro_mode(
     Ok((out, external))
 }
 
+#[allow(clippy::type_complexity)]
 fn strip_cfg_test_modules_with_macro_mode_and_prod(
     tokens: &[Tok],
     strip_opaque_macros: bool,
@@ -5763,6 +5770,30 @@ fn recall_negative_census_preserves_macro_arguments() {
     let error = check_raw_distance_semantic_contract(&[("ladybug.rs", &macro_rules_decoy)], traits)
         .expect_err("production macro_rules bodies remain in the negative recall census");
     assert!(error.contains("must never degrade to LIKE"), "{error}");
+}
+
+#[test]
+fn allowlisted_macro_arguments_stay_opaque_in_both_recall_projections() {
+    let source = format!(
+        "{}\nfn extra() {{ vec!(#[cfg(test)] fn hidden() {{}}); }}\n",
+        valid_lane_source()
+    );
+    for strip_opaque_macros in [true, false] {
+        let production = production_tokens_from_modules_with_macro_mode(
+            &[("ladybug.rs", source.as_str())],
+            strip_opaque_macros,
+        )
+        .expect("production scan");
+        let text = production
+            .iter()
+            .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("hidden"),
+            "allowlisted macro arguments must stay verbatim in both projections (strip_opaque_macros={strip_opaque_macros}): {text}"
+        );
+    }
 }
 
 #[test]

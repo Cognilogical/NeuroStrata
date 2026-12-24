@@ -1575,6 +1575,269 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
       assert.deepEqual(out, { continue: true })
     }
   })
+
+  // #965: the event session and its task, not stale globals or tool args,
+  // decide the guard's session, task, and Breath scope.
+  const startStrict = async (url, namespace = 'ns') =>
+    initialize({
+      config: {
+        namespace,
+        endpoint: url,
+        bearerToken: 'tok',
+        strictMode: true,
+        requestTimeoutMs: 2000
+      },
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+
+  it('a mutating tool arg naming another session or task does not override the event session (#965/1)', async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-event',
+          session_id: 'ses-event',
+          status: 'in_progress',
+          subagent_prompt_injection: 'EVENT'
+        },
+        {
+          id: 'task-tool',
+          session_id: 'ses-tool-arg',
+          status: 'in_progress',
+          subagent_prompt_injection: 'TOOL'
+        }
+      ]
+    })
+    try {
+      resetClientForTesting()
+      await startStrict(url)
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: {
+          command: 'cargo build',
+          session_id: 'ses-tool-arg',
+          active_task_id: 'task-tool'
+        },
+        session_id: 'ses-event'
+      })
+      const guard = counters.guardArgs.at(-1)
+      assert.ok(guard, 'a mutating tool in strict mode must reach the guard')
+      assert.equal(guard.session_id, 'ses-event')
+      assert.equal(guard.active_task_id, 'task-event')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a missing or "unknown" event session falls back to the tool arg session (#965/1)', async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-tool',
+          session_id: 'ses-tool-arg',
+          status: 'in_progress',
+          subagent_prompt_injection: 'TOOL'
+        }
+      ]
+    })
+    try {
+      resetClientForTesting()
+      await startStrict(url)
+      // No event session at all: the tool arg supplies the session.
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo build', session_id: 'ses-tool-arg' }
+      })
+      let guard = counters.guardArgs.at(-1)
+      assert.equal(
+        guard.session_id,
+        'ses-tool-arg',
+        'with no event session the tool arg session is sent'
+      )
+      assert.equal(guard.active_task_id, 'task-tool')
+      // A placeholder "unknown" event session is no session either.
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo test', session_id: 'ses-tool-arg' },
+        session_id: 'unknown'
+      })
+      guard = counters.guardArgs.at(-1)
+      assert.equal(
+        guard.session_id,
+        'ses-tool-arg',
+        'an "unknown" event session leaves the tool arg session in charge'
+      )
+      assert.equal(guard.active_task_id, 'task-tool')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a child session is sent to the guard as its parent with agent id and the parent task (#965/2)', async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-parent',
+          session_id: 'ses-parent',
+          status: 'in_progress',
+          subagent_prompt_injection: 'PARENT'
+        },
+        {
+          id: 'task-other',
+          session_id: 'ses-tool-arg',
+          status: 'in_progress',
+          subagent_prompt_injection: 'OTHER'
+        }
+      ]
+    })
+    try {
+      resetClientForTesting()
+      await startStrict(url)
+      recordSessionParent('ses-child', 'ses-parent')
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: {
+          command: 'cargo build',
+          session_id: 'ses-tool-arg',
+          active_task_id: 'task-other'
+        },
+        session_id: 'ses-child'
+      })
+      const guard = counters.guardArgs.at(-1)
+      assert.equal(
+        guard.session_id,
+        'ses-parent',
+        'the child session reaches the guard as its parent'
+      )
+      assert.equal(
+        guard.agent_id,
+        'ses-child',
+        'the child session id travels as agent_id'
+      )
+      assert.equal(
+        guard.active_task_id,
+        'task-parent',
+        'the guard receives the parent task, not a composite task id'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('two sessions taking turns in one long-lived host keep their tasks and Breath threshold (#965/3)', async () => {
+    let counters
+    const created = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-A',
+          session_id: 'ses-A',
+          worktree: '/wt/shared',
+          status: 'in_progress',
+          subagent_prompt_injection: 'A'
+        },
+        {
+          id: 'task-B',
+          session_id: 'ses-B',
+          worktree: '/wt/shared',
+          status: 'in_progress',
+          subagent_prompt_injection: 'B'
+        }
+      ],
+      guardReject: () =>
+        (counters?.guardArgs.at(-1)?.mutations_since_note ?? 0) >= 5
+    })
+    counters = created.counters
+    const { server, url } = created
+    try {
+      resetClientForTesting()
+      await startStrict(url)
+      const claim = (id, session) =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'neurostrata_task_claim',
+          tool_input: { id, worktree: '/wt/shared' },
+          session_id: session
+        })
+      const edit = (session, n) =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: {
+            command: `cargo build ${session}-${n}`,
+            worktree: '/wt/shared'
+          },
+          session_id: session
+        })
+
+      await claim('task-A', 'ses-A')
+      for (let i = 1; i <= 5; i += 1) await edit('ses-A', i)
+
+      // Session B claims through the same long-lived host after A has
+      // accumulated five mutations.
+      await claim('task-B', 'ses-B')
+      await edit('ses-B', 1)
+      await edit('ses-B', 2)
+
+      // A's sixth mutation must still resolve A's task and Breath count.
+      const deniedA = await edit('ses-A', 6)
+      assert.equal(
+        deniedA.hookSpecificOutput.permissionDecision,
+        'deny',
+        'session A reaches the Breath threshold under its own task'
+      )
+
+      for (let i = 3; i <= 5; i += 1) await edit('ses-B', i)
+      const deniedB = await edit('ses-B', 6)
+      assert.equal(
+        deniedB.hookSpecificOutput.permissionDecision,
+        'deny',
+        'session B reaches the Breath threshold under its own task'
+      )
+
+      const guards = counters.guardArgs
+      assert.equal(guards.length, 12)
+      for (const [i, guard] of guards.slice(0, 5).entries()) {
+        assert.equal(guard.session_id, 'ses-A')
+        assert.equal(guard.active_task_id, 'task-A')
+        assert.equal(guard.mutations_since_note, i)
+      }
+      assert.equal(guards[5].session_id, 'ses-B')
+      assert.equal(guards[5].active_task_id, 'task-B')
+      assert.equal(guards[5].mutations_since_note, 0)
+      assert.equal(guards[6].session_id, 'ses-B')
+      assert.equal(guards[6].mutations_since_note, 1)
+      assert.equal(
+        guards[7].session_id,
+        'ses-A',
+        'A after B claim keeps its session'
+      )
+      assert.equal(
+        guards[7].active_task_id,
+        'task-A',
+        'A after B claim keeps its own task'
+      )
+      assert.equal(
+        guards[7].mutations_since_note,
+        5,
+        'A after B claim keeps its Breath count instead of restarting at 0'
+      )
+      assert.equal(guards[8].active_task_id, 'task-B')
+      assert.equal(guards[8].mutations_since_note, 2)
+      assert.equal(guards[11].session_id, 'ses-B')
+      assert.equal(guards[11].active_task_id, 'task-B')
+      assert.equal(guards[11].mutations_since_note, 5)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
 })
 
 // ──────────────────────────────────────────────────────────────────────
@@ -2012,7 +2275,7 @@ describe('resolveActiveTaskFromDaemon', () => {
       'utf8'
     )
     const lookups = source.match(/await resolveActiveTaskFromDaemon\(/g) ?? []
-    assert.equal(lookups.length, 5)
+    assert.equal(lookups.length, 4)
     assert.doesNotMatch(
       source,
       /withPromptInjection\s*=/,
