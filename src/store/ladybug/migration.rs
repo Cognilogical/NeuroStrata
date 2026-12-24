@@ -1,8 +1,10 @@
 mod catalog;
 mod codec;
 mod legacy_alias;
+mod legacy_store;
 mod namespace;
 mod namespace_recovery;
+mod publication;
 mod rebuild;
 mod schema;
 
@@ -75,3 +77,15 @@ pub(super) use self::rebuild::recover_interrupted_rebuild;
 pub(super) use self::rebuild::LEGACY_NODE_TABLE;
 #[cfg(test)]
 pub(super) use self::rebuild::REBUILD_STATE_TABLE;
+
+pub(super) use self::legacy_store::migrate_legacy_store;
+pub(super) use self::publication::clear_publication_marker;
+#[cfg(test)]
+pub(super) use self::publication::ensure_publication_state;
+pub(super) use self::publication::mark_publication;
+pub(super) use self::publication::publication_marker_exists;
+pub(super) use self::publication::publication_marker_id;
+pub(super) use self::publication::reconcile_publication_journaled;
+pub(super) use self::publication::recover_interrupted_publications;
+pub(super) use self::publication::PublicationJournal;
+pub(super) use self::publication::PUBLICATION_STATE_TABLE;
