@@ -309,21 +309,6 @@ pub(crate) async fn handle_report(
     reply
 }
 
-/// The HTTP status for a reply of [`handle_session_event`]: 403 for a folder
-/// the namespace does not own; 503 when the store failed a read or a write,
-/// so the plugin keeps the report and sends it again (a replay of what did
-/// land is a no-op); else 200 (a skipped report is still accepted, so the
-/// plugin does not retry what can never succeed).
-pub fn http_status(reply: &Value) -> u16 {
-    if reply.get("skipped").and_then(Value::as_str) == Some(FOLDER_NOT_AUTHORIZED) {
-        403
-    } else if reply.get("error").is_some_and(|e| !e.is_null()) {
-        503
-    } else {
-        200
-    }
-}
-
 fn reply(did: Vec<Value>, skipped: Option<&str>) -> Value {
     json!({
         "ok": skipped != Some(FOLDER_NOT_AUTHORIZED),
@@ -2489,13 +2474,13 @@ pub(crate) mod tests {
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
         assert_eq!(reply["ok"], json!(false), "{reply}");
-        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(reply["error"].is_string(), "{reply}");
         assert!(claim_of(&f.store, "t-1").await.ended.is_none());
 
         flaky.fail_writes.store(false, Ordering::SeqCst);
         flaky.fail_list.store(true, Ordering::SeqCst);
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
-        assert_eq!(http_status(&reply), 503, "a failed listing: {reply}");
+        assert!(reply["error"].is_string(), "a failed listing: {reply}");
 
         flaky.fail_list.store(false, Ordering::SeqCst);
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 6).await;
@@ -3347,7 +3332,7 @@ pub(crate) mod tests {
         assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
         assert!(reply["skipped"].is_null(), "{reply}");
         assert!(claim_of(&f.store, "t-1").await.ended.is_some());
-        assert_eq!(http_status(&reply), 200);
+        assert!(reply["error"].is_null(), "{reply}");
     }
 
     /// A replacing start moves the ended session's claim, answers with
@@ -3911,14 +3896,18 @@ pub(crate) mod tests {
         let mut ev = event("start", "ses-c", &wt);
         ev["replaces"] = json!("ses-a");
         let ok = send(&f, "admin", ev, NOW + 5).await;
-        assert_eq!(http_status(&ok), 200, "{ok}");
+        assert!(ok["error"].is_null() && ok["ok"] == json!(true), "{ok}");
         assert_eq!(claim_of(&f.store, "t-wt").await.holder.session_id, "ses-c");
 
         let foreign = git_repo();
         let fr = foreign.path().to_string_lossy().into_owned();
         seed(&f.store, "t-foreign", ("ses-x", None), &fr, NOW).await;
         let refused = send(&f, "admin", event("end", "ses-x", &fr), NOW + 5).await;
-        assert_eq!(http_status(&refused), 403, "{refused}");
+        assert_eq!(
+            refused["skipped"],
+            json!(FOLDER_NOT_AUTHORIZED),
+            "{refused}"
+        );
         assert_eq!(refused["ok"], json!(false));
         assert!(claim_of(&f.store, "t-foreign").await.ended.is_none());
         assert!(!foreign.path().join(".NeuroStrata").exists());
@@ -3955,7 +3944,7 @@ pub(crate) mod tests {
             let reply = send(&f, "admin", body.clone(), NOW).await;
             assert_eq!(reply["ok"], json!(true), "{body}: {reply}");
             assert_eq!(reply["skipped"], json!(why), "{body}: {reply}");
-            assert_eq!(http_status(&reply), 200);
+            assert!(reply["error"].is_null(), "{body}: {reply}");
         }
     }
 
@@ -5530,7 +5519,7 @@ pub(crate) mod tests {
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
-        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(reply["error"].is_string(), "{reply}");
         assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
         assert!(reply["error"].as_str().unwrap().contains("t-2"), "{reply}");
         assert!(
@@ -5570,7 +5559,7 @@ pub(crate) mod tests {
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
-        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(reply["error"].is_string(), "{reply}");
         assert_eq!(
             handoff_count(&task_of(&f.store, "t-1").await),
             1,
@@ -5656,7 +5645,7 @@ pub(crate) mod tests {
         let mut start = event("start", "ses-c", &f.root());
         start["replaces"] = json!("ses-a");
         let reply = send(&f, "admin", start.clone(), NOW + 5).await;
-        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(reply["error"].is_string(), "{reply}");
         assert_eq!(reply["did"], json!([]), "{reply}");
         assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-a");
 

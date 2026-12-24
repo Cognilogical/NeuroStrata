@@ -1451,6 +1451,57 @@ async fn drain_mesh_once(
     }
 }
 
+/// The daemon's HTTP routes with auth and caller-store middleware. Kept as
+/// the first `Router::new()` in this file: check-release-references.sh reads
+/// the production route list from it.
+fn daemon_router(state: AppState) -> Router {
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/info", get(handle_info))
+        .route("/graph", get(handle_get_graph))
+        .route("/ingest", post(handle_ingest))
+        .route("/ingest-scip", post(handle_ingest_scip))
+        .route("/delete", post(handle_delete))
+        .route("/memory/archive", post(handle_memory_archive))
+        .route("/edit", post(handle_edit))
+        .route("/set-metadata", post(handle_set_metadata))
+        .route("/validate", post(handle_validate))
+        .route("/mcp", post(handle_mcp))
+        .route("/backup", post(handle_backup))
+        .route("/export-graph", post(handle_export_graph))
+        .route("/tasks/import", post(handle_tasks_import))
+        .route("/cli/read", post(handle_cli_read))
+        .route("/cli/root", post(handle_cli_root))
+        .route("/tasks/gate", post(handle_tasks_gate))
+        .route("/bus/metrics", post(handle_bus_metrics))
+        .route("/sparql", post(handle_http_sparql))
+        .route("/graphql", post(handle_http_graphql))
+        .route("/chat/ask", post(handle_http_chat_ask))
+        .route(
+            "/storage/status",
+            get(handle_http_storage_status).post(handle_http_storage_status),
+        )
+        .route("/learning/status", get(handle_http_learning_status))
+        .route("/learning/control", post(handle_http_learning_control))
+        .route("/action", post(handle_http_action))
+        .route("/scenario", post(handle_http_scenario))
+        .route("/object-view", post(handle_http_object_view))
+        .route("/locate", post(handle_http_locate))
+        .route("/diff-tour", post(handle_http_diff_tour))
+        .route("/insights", post(handle_http_insights))
+        .route("/taxonomy", post(handle_http_taxonomy))
+        .route("/ontology-catalog", post(handle_http_ontology_catalog))
+        .route("/data-connector", post(handle_http_data_connector))
+        .route("/vault-sync", post(handle_http_vault_sync))
+        .route("/shutdown", post(handle_shutdown))
+        .route("/ingest/watch/status", get(handle_ingest_watch_status))
+        .route("/ingest/watch/unwatch", post(handle_ingest_watch_unwatch))
+        .with_state(state.clone())
+        .layer(axum::middleware::from_fn_with_state(state, auth_middleware));
+    // Outermost, so every route's store handle is set before auth runs.
+    app.layer(axum::middleware::from_fn(store_caller_middleware))
+}
+
 #[allow(clippy::manual_is_multiple_of)]
 pub(crate) async fn start_daemon_on(
     bind_addr: String,
@@ -1606,51 +1657,7 @@ pub(crate) async fn start_daemon_on(
         watch_service.run(watch_shutdown_rx),
     ));
 
-    let app = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .route("/info", get(handle_info))
-        .route("/graph", get(handle_get_graph))
-        .route("/ingest", post(handle_ingest))
-        .route("/ingest-scip", post(handle_ingest_scip))
-        .route("/delete", post(handle_delete))
-        .route("/memory/archive", post(handle_memory_archive))
-        .route("/edit", post(handle_edit))
-        .route("/set-metadata", post(handle_set_metadata))
-        .route("/validate", post(handle_validate))
-        .route("/mcp", post(handle_mcp))
-        .route("/session/event", post(handle_http_session_event))
-        .route("/backup", post(handle_backup))
-        .route("/export-graph", post(handle_export_graph))
-        .route("/tasks/import", post(handle_tasks_import))
-        .route("/cli/read", post(handle_cli_read))
-        .route("/cli/root", post(handle_cli_root))
-        .route("/tasks/gate", post(handle_tasks_gate))
-        .route("/bus/metrics", post(handle_bus_metrics))
-        .route("/sparql", post(handle_http_sparql))
-        .route("/graphql", post(handle_http_graphql))
-        .route("/chat/ask", post(handle_http_chat_ask))
-        .route(
-            "/storage/status",
-            get(handle_http_storage_status).post(handle_http_storage_status),
-        )
-        .route("/learning/status", get(handle_http_learning_status))
-        .route("/learning/control", post(handle_http_learning_control))
-        .route("/action", post(handle_http_action))
-        .route("/scenario", post(handle_http_scenario))
-        .route("/object-view", post(handle_http_object_view))
-        .route("/locate", post(handle_http_locate))
-        .route("/diff-tour", post(handle_http_diff_tour))
-        .route("/insights", post(handle_http_insights))
-        .route("/taxonomy", post(handle_http_taxonomy))
-        .route("/ontology-catalog", post(handle_http_ontology_catalog))
-        .route("/data-connector", post(handle_http_data_connector))
-        .route("/vault-sync", post(handle_http_vault_sync))
-        .route("/shutdown", post(handle_shutdown))
-        .route("/ingest/watch/status", get(handle_ingest_watch_status))
-        .route("/ingest/watch/unwatch", post(handle_ingest_watch_unwatch))
-        .with_state(state.clone())
-        .layer(axum::middleware::from_fn_with_state(state, auth_middleware))
-        .layer(axum::middleware::from_fn(store_caller_middleware));
+    let app = daemon_router(state.clone());
 
     // Bound the loss window for anything that kills us without warning.
     //
@@ -3276,28 +3283,6 @@ async fn handle_http_insights(
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
     )
-}
-
-/// A harness plugin's session lifecycle report (start, end, compaction).
-/// Not an MCP tool: agents never call it, the plugin's hooks do. The body is
-/// read leniently, so a report with missing or odd fields is skipped with a
-/// reason instead of failing the hook that sent it.
-async fn handle_http_session_event(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    Json(req): Json<serde_json::Value>,
-) -> impl axum::response::IntoResponse {
-    let principal = request_authenticated_principal(&headers);
-    let reply = crate::task::session_events::handle_report(
-        &req,
-        state.vector_store.clone(),
-        &state.delivered,
-        &principal,
-    )
-    .await;
-    let status = axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
-        .unwrap_or(axum::http::StatusCode::OK);
-    (status, axum::Json(reply))
 }
 
 async fn handle_http_taxonomy(
@@ -6113,7 +6098,6 @@ mod tests {
     #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
     async fn a_session_event_resets_the_ledger_file_touch_reads() {
         use crate::context::delivered::{EpochStart, SessionScope};
-        use axum::response::IntoResponse;
         let root = scratch_root("session-event-ledger");
         std::fs::create_dir_all(&root).unwrap();
         // A folder the namespace does not own: its marker names another one,
@@ -6146,13 +6130,7 @@ mod tests {
             "namespace": "ns", "session_id": "s1", "folder": root.to_string_lossy(),
             "kind": "start", "reason": "clear"
         });
-        let _ = handle_http_session_event(
-            State(state.clone()),
-            axum::http::HeaderMap::new(),
-            Json(body),
-        )
-        .await
-        .into_response();
+        let _ = mcp_rpc(&state, axum::http::HeaderMap::new(), report_request(body)).await;
         assert!(!state.delivered.is_delivered(&scope("s1", None), "m1#abc"));
         assert!(!state
             .delivered
@@ -6166,14 +6144,19 @@ mod tests {
             "namespace": "ns", "session_id": "s2", "folder": foreign_root.to_string_lossy(),
             "kind": "compact", "recall_only": true
         });
-        let reply = handle_http_session_event(
-            State(state.clone()),
-            axum::http::HeaderMap::new(),
-            Json(foreign),
-        )
-        .await
-        .into_response();
-        assert_eq!(reply.status(), axum::http::StatusCode::FORBIDDEN);
+        let reply = reply_json(
+            &mcp_rpc(
+                &state,
+                axum::http::HeaderMap::new(),
+                report_request(foreign),
+            )
+            .await,
+        );
+        assert_eq!(
+            reply["skipped"],
+            serde_json::json!("folder not authorized"),
+            "{reply}"
+        );
         assert!(
             state.delivered.is_delivered(&scope("s2", None), "m1#abc"),
             "a foreign folder's recall-only report must not drop the key"
@@ -6184,20 +6167,53 @@ mod tests {
             "namespace": "ns", "session_id": "s2", "folder": root.to_string_lossy(),
             "kind": "compact", "recall_only": true
         });
-        let reply = handle_http_session_event(
-            State(state.clone()),
-            axum::http::HeaderMap::new(),
-            Json(ours),
-        )
-        .await
-        .into_response();
-        assert_eq!(reply.status(), axum::http::StatusCode::OK);
+        let reply =
+            reply_json(&mcp_rpc(&state, axum::http::HeaderMap::new(), report_request(ours)).await);
+        assert_eq!(reply["ok"], serde_json::json!(true), "{reply}");
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
         // A touch that records after the reset suppresses the next one: the
         // reset did not leave the scope unable to record (no repeated
         // re-send).
         state.delivered.mark_delivered(&scope("s2", None), &key);
         assert!(state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
+    }
+
+    /// One JSON-RPC request through `handle_mcp` as the authenticated admin
+    /// transport (the daemon's base principal is `admin`): the parsed reply.
+    async fn mcp_rpc(
+        state: &AppState,
+        headers: axum::http::HeaderMap,
+        request: serde_json::Value,
+    ) -> serde_json::Value {
+        let reply = with_authenticated_admin_transport(handle_mcp(
+            State(state.clone()),
+            headers,
+            Json(request),
+        ))
+        .await;
+        let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// The `tools/call` request for a session report.
+    fn report_request(report: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": crate::server::SESSION_REPORT_TOOL,
+                "arguments": {"report": report}
+            }
+        })
+    }
+
+    /// The first text block of a tool reply, parsed as JSON.
+    fn reply_json(reply: &serde_json::Value) -> serde_json::Value {
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a tool reply: {reply}"));
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("JSON text ({e}): {text}"))
     }
 
     /// One client's two routes into the ledger, over a real store with one
@@ -6252,32 +6268,22 @@ mod tests {
             headers
         }
 
-        /// A start of session `s1` for `reason`, over POST /session/event.
+        /// A start of session `s1` for `reason`, over POST /mcp.
         async fn report(&self, who: Option<&'static str>, reason: &str) {
             let event = serde_json::json!({
                 "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "start", "reason": reason, "recall_only": true
             });
-            let _ = with_authenticated_admin_transport(handle_http_session_event(
-                State(self.state.clone()),
-                Self::headers(who),
-                Json(event),
-            ))
-            .await;
+            mcp_rpc(&self.state, Self::headers(who), report_request(event)).await;
         }
 
-        /// An end of session `s1`, over POST /session/event.
+        /// An end of session `s1`, over POST /mcp.
         async fn end(&self, who: Option<&'static str>) {
             let event = serde_json::json!({
                 "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "end", "recall_only": true
             });
-            let _ = with_authenticated_admin_transport(handle_http_session_event(
-                State(self.state.clone()),
-                Self::headers(who),
-                Json(event),
-            ))
-            .await;
+            mcp_rpc(&self.state, Self::headers(who), report_request(event)).await;
         }
 
         /// The ids one file touch of session `s1` sends, over POST /mcp.
@@ -6411,22 +6417,11 @@ mod tests {
         state: AppState,
         store: Arc<dyn crate::traits::VectorStore>,
         root: std::path::PathBuf,
-        _base: Option<crate::test_support::BasePrincipal>,
+        _base: crate::test_support::BasePrincipal,
     }
 
     impl ReportRig {
         async fn new(tag: &str) -> Self {
-            Self::build(tag, true).await
-        }
-
-        /// A second rig in a test that already holds the base principal:
-        /// its guard takes the process-wide env lock, which a test cannot
-        /// take twice.
-        async fn sibling(tag: &str) -> Self {
-            Self::build(tag, false).await
-        }
-
-        async fn build(tag: &str, own_base: bool) -> Self {
             let root = scratch_root(tag);
             std::fs::create_dir_all(&root).unwrap();
             let root_s = root.to_string_lossy().into_owned();
@@ -6483,7 +6478,7 @@ mod tests {
                 state,
                 store,
                 root,
-                _base: own_base.then(|| crate::test_support::base_principal("admin")),
+                _base: crate::test_support::base_principal("admin"),
             }
         }
 
@@ -6745,11 +6740,10 @@ mod tests {
         assert_notice_pending(&rig, ns, session).await;
     }
 
-    /// An end over POST /mcp ends the claim and answers exactly what the
-    /// route answers for the same body.
+    /// An end over POST /mcp ends the claim and answers with the report's
+    /// result: ok, what it did, nothing skipped and no handoffs.
     #[tokio::test]
     async fn session_report_accepted_end_through_mcp() {
-        use axum::response::IntoResponse;
         let rig = ReportRig::new("report-end-mcp").await;
         let reply = rig
             .call(
@@ -6762,20 +6756,12 @@ mod tests {
         let (_, payload) = rig.store.get("ns", "t-1").await.unwrap().unwrap();
         let held = crate::task::claim::read_claim(&payload.metadata["task"]).unwrap();
         assert!(held.ended.is_some());
-        // The same report over the route, on an identical fresh rig.
-        let other = ReportRig::sibling("report-end-route").await;
-        let routed = with_authenticated_admin_transport(handle_http_session_event(
-            State(other.state.clone()),
-            axum::http::HeaderMap::new(),
-            Json(other.report("end")),
-        ))
-        .await
-        .into_response();
-        let bytes = axum::body::to_bytes(routed.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let routed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body, routed);
+        assert!(
+            !body["did"].as_array().expect("did array").is_empty(),
+            "{body}"
+        );
+        assert!(body["skipped"].is_null(), "{body}");
+        assert!(body.get("handoffs").is_none(), "{body}");
     }
 
     /// A replacing start over POST /mcp moves the ended session's claim,
@@ -6853,15 +6839,39 @@ mod tests {
         assert!(!rig.delivered(), "cleared on the retry");
     }
 
-    /// #766 P2-2: the route derives the principal from the transport only.
+    /// Session reports travel on POST /mcp only: the old route is gone, even
+    /// for a caller that is authenticated and sends a valid body.
+    #[tokio::test]
+    async fn session_event_route_is_gone() {
+        use tower::ServiceExt;
+        let rig = ReportRig::new("report-route-gone").await;
+        let app = daemon_router(rig.state.clone());
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/session/event")
+                    .header(axum::http::header::HOST, "127.0.0.1")
+                    .header(
+                        axum::http::header::AUTHORIZATION,
+                        "Bearer test-daemon-token",
+                    )
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(rig.report("end").to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    /// #766 P2-2: the call derives the principal from the transport only.
     /// The body names a session that holds a live claim, but the caller is
     /// anonymous with no session-file evidence: if the handler read the
     /// body's `session_id` as the principal, the claim would be ended. It
     /// must be refused and the claim left live.
     #[tokio::test]
-    async fn session_event_route_ignores_body_session_id_for_the_principal() {
-        use axum::response::IntoResponse;
-
+    async fn session_report_ignores_body_session_id_for_the_principal() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _principal = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "anonymous");
 
@@ -6929,14 +6939,12 @@ mod tests {
             "x-neurostrata-principal",
             axum::http::HeaderValue::from_static("ses-victim"),
         );
-        let response = handle_http_session_event(State(state), headers, Json(body))
-            .await
-            .into_response();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        // No admin transport is installed, so the header names no principal.
+        let reply = handle_mcp(State(state), headers, Json(report_request(body))).await;
+        let bytes = axum::body::to_bytes(reply.into_body(), usize::MAX)
             .await
             .unwrap();
-        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let reply = reply_json(&serde_json::from_slice(&bytes).unwrap());
         // The identity gate, not the evidence gate, is what refuses here: the
         // caller is anonymous, so even a held claim named by the body cannot
         // be ended. A body-selected principal would pass this gate.
