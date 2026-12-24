@@ -52,7 +52,8 @@ file of a marker it leaves unchanged. Any `mod.rs` under `src/store/ladybug/` at
 HEAD fails, marker or no marker. A re-land slips past every marker: it re-applies
 moved source while the merged marker stays unchanged, so ci fails when an item
 key is a rename target of a retained marker, present at HEAD and absent at the
-merge base, unless a marker of this change names it. A modified marker whose
+merge base while the merge base has its old key again, unless a marker of this
+change names it. A modified marker whose
 `renames` did not change arms nothing. Known limit: adding or removing a method
 in an already-moved `impl` changes that block's key, so the re-land rule cannot
 see the block come back. Any other change prints `no store slice in this change`
@@ -956,7 +957,9 @@ def _reland_failures(retained, head_dir, base_dir, new_markers, added):
 
     A re-land re-applies moved source while the merged marker stays unchanged, so
     the marker arms nothing. Every item key that is a rename target of a retained
-    marker, present at HEAD and absent at the merge base, is that re-land. An
+    marker, present at HEAD and absent at the merge base, is that re-land, when
+    the merge base has the item back under its old key. Without the old key the
+    source was not put back: the item was removed and restored in place. An
     added destination file is the same rule, because its items are new keys, so
     the check does not rest on the file's status: it must not fire for an edit
     inside a moved module, whose keys the merge base already has.
@@ -979,7 +982,12 @@ def _reland_failures(retained, head_dir, base_dir, new_markers, added):
     }
     failures = []
     for marker in retained:
-        targets = load_move_map(head_dir / marker).values()
+        # Only renames whose source is back at the merge base can be re-applied.
+        targets = [
+            new
+            for old, new in load_move_map(head_dir / marker).items()
+            if old in base_keys
+        ]
         reapplied = {}
         for target in targets:
             if target in armed or target in base_keys or target not in by_key:

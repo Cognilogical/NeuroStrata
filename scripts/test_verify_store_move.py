@@ -1941,7 +1941,11 @@ class CiModeTest(GateCase):
             "2026-12-22-ladybug-test-move-map.json",
         )
 
-    def test_reland_with_an_impl_only_destination_fails(self):
+    def identity_file(self):
+        return self.repo / "src" / "store" / "ladybug" / "identity.rs"
+
+    def landed_impl_slice(self):
+        """Land a move whose only item is an `impl` block; return its marker."""
         plans = self.repo / "docs" / "superpowers" / "plans"
         base = self.write_tree("impl-base", IMPL_BASE, {})
         head = self.write_tree("impl-head", IMPL_HEAD, {"identity.rs": IMPL_IN_IDENTITY})
@@ -1958,7 +1962,7 @@ class CiModeTest(GateCase):
         marker = "2026-12-22-ladybug-impl-move-map.json"
         git(["checkout", "-b", "implslice"], self.repo)
         (self.repo / "src" / "store" / "ladybug.rs").write_text(IMPL_HEAD, encoding="utf-8")
-        identity = self.repo / "src" / "store" / "ladybug" / "identity.rs"
+        identity = self.identity_file()
         identity.parent.mkdir(parents=True, exist_ok=True)
         identity.write_text(IMPL_IN_IDENTITY, encoding="utf-8")
         for kind, doc in (
@@ -1973,6 +1977,11 @@ class CiModeTest(GateCase):
         git(["commit", "-m", "move the display impl"], self.repo)
         git(["checkout", "main"], self.repo)
         git(["merge", "--ff-only", "implslice"], self.repo)
+        return marker
+
+    def test_reland_with_an_impl_only_destination_fails(self):
+        marker = self.landed_impl_slice()
+        identity = self.identity_file()
         git(["checkout", "-b", "implrevert"], self.repo)
         (self.repo / "src" / "store" / "ladybug.rs").write_text(IMPL_BASE, encoding="utf-8")
         identity.unlink()
@@ -1988,6 +1997,39 @@ class CiModeTest(GateCase):
         git(["commit", "-m", "re-land the source only"], self.repo)
         code, output = self.gate_ci()
         self.assertFails((code, output), "re-land", "src/store/ladybug/identity.rs", marker)
+
+    # -- a destination that returns without its source is not a re-land ------
+    def commit_on_main(self, path, text, message):
+        git(["checkout", "-b", message], self.repo)
+        path.write_text(text, encoding="utf-8")
+        git(["add", "-A"], self.repo)
+        git(["commit", "-m", message], self.repo)
+
+    def test_restoring_a_removed_moved_item_passes(self):
+        self.stage_move()
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "slice"], self.repo)
+        child = self.repo / "src" / "store" / "ladybug" / "child.rs"
+        self.commit_on_main(child, "", "remove")
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "remove"], self.repo)
+        self.commit_on_main(child, CHILD, "restore")
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("no store slice in this change", output)
+
+    def test_removing_a_method_added_to_a_moved_impl_passes(self):
+        self.landed_impl_slice()
+        identity = self.identity_file()
+        head, brace, tail = IMPL_IN_IDENTITY.rpartition("}")
+        grown = head + "    fn extra(&self) {}\n" + brace + tail
+        self.commit_on_main(identity, grown, "grow")
+        git(["checkout", "main"], self.repo)
+        git(["merge", "--ff-only", "grow"], self.repo)
+        self.commit_on_main(identity, IMPL_IN_IDENTITY, "shrink")
+        code, output = self.gate_ci()
+        self.assertEqual(code, 0, output)
+        self.assertIn("no store slice in this change", output)
 
     def test_reland_with_new_marker_filenames_passes(self):
         plans = self.repo / "docs" / "superpowers" / "plans"
