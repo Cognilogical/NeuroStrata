@@ -7609,6 +7609,61 @@ class ModuleCycleTests(unittest.TestCase):
                 )
                 self.assertEqual(self.cycles(0), [])
 
+    def test_public_use_through_an_alias_is_a_reexport(self) -> None:
+        for m, call in (
+            ("pub use super::b as facade;\npub use facade as re;\n", "re::x::g"),
+            ("pub use super::b as facade;\npub use facade::x as other;\n", "other::g"),
+        ):
+            with self.subTest(m=m):
+                self.tree(
+                    "mod a;\nmod b;\nmod m;\npub use self::m::*;\n",
+                    a=f"use super::*;\npub fn f() {{ {call}(); }}\n",
+                    b="pub mod x;\n",
+                    b__x="pub fn g() { super::super::a::f(); }\n",
+                    m=m,
+                )
+                self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_glob_through_an_alias_is_followed(self) -> None:
+        for a, leaf in (
+            ("use super::b as facade;\nuse facade::*;\npub fn f() { c::g(); }\n", "c"),
+            ("pub fn f() { use super::b as facade; use facade::*; c::g(); }\n", "c"),
+            ("use super::b::c as c2;\nuse c2::*;\npub fn f() { inner::g(); }\n", "c/inner"),
+        ):
+            with self.subTest(a=a):
+                children = {"a": a, "b": "pub mod c;\n"}
+                call = "pub fn g() { crate::store::ladybug::a::f(); }\n"
+                if leaf == "c":
+                    children["b__c"] = call
+                else:
+                    children["b__c"] = "pub mod inner;\n"
+                    children["b__c__inner"] = call
+                self.tree("mod a;\nmod b;\n", **children)
+                self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_public_use_of_a_glob_brought_module_is_a_reexport(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nmod m;\npub use self::m::*;\npub use self::b::*;\n",
+            a="use super::*;\npub fn f() { other::g(); }\n",
+            b="pub mod c;\n",
+            b__c="pub fn g() { crate::store::ladybug::a::f(); }\n",
+            m="use super::*;\npub use c as other;\n",
+        )
+        self.assertEqual(len(self.cycles(1)), 1)
+
+    def test_body_import_does_not_hide_the_module_reexport(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nmod m;\npub use self::m::*;\n",
+            a="use super::*;\npub fn f() { x::g(); }\n",
+            b="pub mod x;\n",
+            b__x="pub fn g() { super::super::a::f(); }\n",
+            m="pub fn h() { use super::b::x; }\npub use super::b::x;\n",
+        )
+        # The path through `m` ends in `b::x`, so `m` is not in the cycle.
+        messages = self.cycles(1)
+        self.assertEqual(len(messages), 1)
+        self.assertTrue(messages[0].endswith(": a, b::x"), messages[0])
+
     def test_self_referring_alias_terminates(self) -> None:
         self.tree("mod a;\n", a="use x::y as x;\npub fn f() { x::z() }\n")
         self.assertEqual(self.cycles(0), [])

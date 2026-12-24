@@ -4351,17 +4351,13 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
         if not is_test(item["module"]) and not _is_test_only(tokens_by_key[item["key"]])
     ]
     defines: dict[str, set[str]] = {}
-    exports: dict[str, dict[str, tuple]] = {}
-    reexports: dict[str, set[str]] = {}
     references: list[tuple[str, tuple]] = []
-    globs: list[tuple[str, str]] = []
     bare: dict[str, set[str]] = {}
-    # Paths that start with a name the module does not declare: a glob may bring it.
+    # Paths that start with a name the module does not declare: an import may
+    # bring it, by that name or through a glob.
     unresolved: dict[str, set[tuple]] = {}
-    # Such paths when a `use` wrote them, with the name each one binds.
-    pending: dict[str, set[tuple[str, tuple]]] = {}
-    # Names imported inside a body; module-level imports are in `exports`.
-    body_aliases: dict[str, set[tuple[str, tuple]]] = {}
+    # Every name a `use` binds: (module, name, path, public, in a body).
+    leaves: list[tuple[str, str, tuple, bool, bool]] = []
     for item in live:
         module = item["module"]
         texts = [
@@ -4369,39 +4365,16 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
             for t in _without_test_parts(tokens_by_key[item["key"]])
             if t.kind not in ("doc", "doc_inner")
         ]
-        if item["kind"] == "use":
-            if "use" not in texts:
-                continue
-            leaves, _ = _use_leaves(texts, texts.index("use") + 1, ())
-            for path, name in leaves:
-                target = absolute(path, module)
-                if target is None:
-                    unresolved.setdefault(module, set()).add(path)
-                    pending.setdefault(module, set()).add((name, path))
-                    continue
-                if name == "*":
-                    globs.append((module, "::".join(target)))
-                else:
-                    exports.setdefault(module, {})[name] = target
-                    keyword = texts.index("use")
-                    if texts[keyword - 1 : keyword] in (["pub"], [")"]):
-                        reexports.setdefault(module, set()).add(name)
-                    references.append((module, target))
-            continue
-        # A `use` inside a body brings names into that body.
+        top = item["kind"] == "use"
         for position, text in enumerate(texts):
             if text != "use":
                 continue
+            # `pub` or `pub(..)` ends right before the keyword, past attributes.
+            public = top and texts[position - 1 : position] in (["pub"], [")"])
             for path, name in _use_leaves(texts, position + 1, ())[0]:
-                target = absolute(path, module)
-                if target is None:
-                    unresolved.setdefault(module, set()).add(path)
-                    pending.setdefault(module, set()).add((name, path))
-                elif name == "*":
-                    globs.append((module, "::".join(target)))
-                else:
-                    references.append((module, target))
-                    body_aliases.setdefault(module, set()).add((name, target))
+                leaves.append((module, name, path, public, not top))
+        if top:
+            continue
         if item["kind"] in _CYCLE_DEF_KINDS:
             defines.setdefault(module, set()).add(item["key"].rsplit("::", 1)[-1])
         for index, text in enumerate(texts):
@@ -4428,36 +4401,11 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
             else:
                 unresolved.setdefault(module, set()).add(tuple(path))
 
-    # A path may start with an imported name. What that name stands for is
-    # already absolute, and an alias of an alias has its own `use` here. Scopes
-    # are not modelled, so every target the module gives a name is followed:
-    # sharing a name can then only add a cycle, not hide one.
-    for module, paths in unresolved.items():
-        aliases = body_aliases.get(module, set()) | set(
-            exports.get(module, {}).items()
-        )
-        # Each round follows one more link; a chain has at most one per `use`.
-        chained = pending.get(module, set())
-        for _ in chained:
-            found = {
-                (name, target + path[1:])
-                for name, path in chained
-                for alias, target in aliases
-                if path[:1] == (alias,) and name not in ("*", alias)
-            }
-            if found <= aliases:
-                break
-            aliases |= found
-        references.extend(
-            (module, target + path[1:])
-            for path in paths
-            for name, target in aliases
-            if path[:1] == (name,)
-        )
-
-    sources: dict[str, list[str]] = {}
-    for module, source in globs:
-        sources.setdefault(module, []).append(source)
+    exports: dict[str, dict[str, tuple]] = {}
+    reexports: dict[str, set[str]] = {}
+    aliases: dict[str, set[tuple[str, tuple]]] = {}
+    globs: set[tuple[str, str]] = set()
+    sources: dict[str, set[str]] = {}
 
     def passes_on(
         module: str, name: str, paths: bool, seen: frozenset = frozenset()
@@ -4475,6 +4423,63 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
             or name in reexports.get(source, ())
             or passes_on(source, name, paths, seen | {module})
             for source in sources.get(module, ())
+        )
+
+    def targets(module: str, path: tuple, bound: str) -> set[tuple]:
+        """Every place *path*, in a `use` in *module* binding *bound*, can lead."""
+        direct = absolute(path, module)
+        if direct is not None:
+            return {direct}
+        found = {
+            target + path[1:]
+            for name, target in aliases.get(module, ())
+            # `use x::y as x` must not follow the name it is binding.
+            if path[:1] == (name,) and name != bound
+        }
+        for source in sources.get(module, ()):
+            head = path[0] if path else ""
+            if f"{source}::{head}" in modules or passes_on(source, head, True):
+                found.add(tuple(source.split("::")) + path)
+        return found
+
+    # A `use` may start with what another `use` binds, by name or by glob, so
+    # they are resolved together until nothing changes. A chain has at most one
+    # link per leaf, which also ends a self-referring one. Scopes are not
+    # modelled, so every target a name has in the module is kept: sharing a name
+    # can then only add a cycle, not hide one.
+    for _ in range(len(leaves) + 1):
+        changed = False
+        for module, name, path, public, in_body in leaves:
+            for target in sorted(targets(module, path, name)):
+                if name == "*":
+                    source = "::".join(target)
+                    if source not in sources.setdefault(module, set()):
+                        sources[module].add(source)
+                        globs.add((module, source))
+                        changed = True
+                    continue
+                if (name, target) not in aliases.setdefault(module, set()):
+                    aliases[module].add((name, target))
+                    references.append((module, target))
+                    changed = True
+                if not in_body and name not in exports.setdefault(module, {}):
+                    exports[module][name] = target
+                    changed = True
+                if public and name not in reexports.setdefault(module, set()):
+                    reexports[module].add(name)
+                    changed = True
+        if not changed:
+            break
+
+    for module, _, path, _, _ in leaves:
+        if absolute(path, module) is None:
+            unresolved.setdefault(module, set()).add(path)
+    for module, paths in unresolved.items():
+        references.extend(
+            (module, target + path[1:])
+            for path in paths
+            for name, target in aliases.get(module, ())
+            if path[:1] == (name,)
         )
 
     def owner(target: tuple, seen: frozenset = frozenset()) -> str | None:
@@ -4495,7 +4500,7 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
                 via = next(
                     (
                         tuple(source.split("::")) + (segment,)
-                        for source in sources.get(current, ())
+                        for source in sorted(sources.get(current, ()))
                         if f"{source}::{segment}" in modules
                         or segment in defines.get(source, ())
                         or segment in reexports.get(source, ())
@@ -4509,7 +4514,7 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
             return owner(via + target[position + 1 :], seen | {(current, segment)})
         return current
 
-    for module, source in globs:
+    for module, source in sorted(globs):
         # What the module declares or imports by name shadows what a glob brings.
         local = defines.get(module, set()) | set(exports.get(module, {}))
         for name in bare.get(module, set()) - local:
