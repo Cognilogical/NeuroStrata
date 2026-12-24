@@ -170,8 +170,9 @@ at that point; do not add it in this PR.
     subkey variant. All are refused, no token is created or replaced, and the
     victim's claim stays live. A fallback that engages only when the operator
     token is unusable accepts one and fails this test.
-15. `session_event_route_ignores_body_session_id_for_the_principal`
-    (`src/daemon.rs`): through the real `/session/event` handler over a store
+15. `session_report_ignores_body_session_id_for_the_principal`
+    (`src/daemon.rs`): through `/mcp` (`neurostrata_session_report`, which
+    replaced the `/session/event` route in #1000) over a store
     holding one live claim, an anonymous caller whose body names that claim's
     session is refused at the End identity gate and the claim is left live.
     Deriving the principal from the parsed body instead of the headers passes

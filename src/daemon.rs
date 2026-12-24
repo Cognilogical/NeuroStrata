@@ -6292,7 +6292,6 @@ mod tests {
 
         /// A start of session `s1` for `reason`, over POST /mcp.
         async fn report(&self, who: Option<&'static str>, reason: &str) {
-            use axum::response::IntoResponse;
             let event = serde_json::json!({
                 "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "start", "reason": reason, "recall_only": true
@@ -6303,7 +6302,6 @@ mod tests {
 
         /// An end of session `s1`, over POST /mcp.
         async fn end(&self, who: Option<&'static str>) {
-            use axum::response::IntoResponse;
             let event = serde_json::json!({
                 "namespace": "ns", "session_id": "s1", "folder": self.root.to_string_lossy(),
                 "kind": "end", "recall_only": true
