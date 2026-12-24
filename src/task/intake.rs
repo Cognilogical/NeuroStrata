@@ -846,6 +846,69 @@ mod tests {
     /// Guards the LIMIT syntax: `OFFSET` is not Ladybug Cypher, so any output
     /// containing "parser exception" (or an ERROR from the underlying query)
     /// fails here.
+    /// Only the `disposition` filter is sent: a `review_state` filter would
+    /// hide a listing that ignores the disposition.
+    #[tokio::test]
+    async fn list_candidates_filters_on_disposition() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(
+                dir.path().join("intake.lbug").to_string_lossy().to_string(),
+                4,
+            )
+            .expect("open temp database"),
+        );
+        let ns = "intake-disposition-test";
+        store.init(ns).await.expect("create schema");
+
+        for (rev, digest) in [("rev-1", "digest-1"), ("rev-2", "digest-2")] {
+            let out = handle_intake(
+                json!({
+                    "namespace": ns,
+                    "source_revision": rev,
+                    "source_digest": digest,
+                    "text": "TODO: fix the offset pagination bug",
+                }),
+                store.clone(),
+            )
+            .await;
+            assert!(!out.contains("ERROR"), "intake {} failed: {}", rev, out);
+        }
+        let ids = page_of(
+            handle_intake_list(
+                json!({"namespace": ns, "mode": "candidates"}),
+                store.clone(),
+            )
+            .await,
+            "candidates",
+        );
+        assert_eq!(ids.len(), 2, "one candidate per receipt: {ids:?}");
+
+        let out = handle_intake_resolve(
+            json!({
+                "namespace": ns,
+                "candidate_id": ids[0],
+                "disposition": "dismissed",
+                "cas_version": 1,
+            }),
+            store.clone(),
+        )
+        .await;
+        assert!(!out.contains("ERROR"), "resolve failed: {out}");
+
+        let out = handle_intake_list(
+            json!({"namespace": ns, "mode": "candidates", "disposition": "pending"}),
+            store.clone(),
+        )
+        .await;
+        let pending: Value = serde_json::from_str(&out).expect("parse pending");
+        assert_eq!(pending["count"], json!(1), "{out}");
+        assert_eq!(pending["total"], json!(1), "{out}");
+        assert_eq!(pending["candidates"][0]["id"], json!(ids[1]), "{out}");
+    }
+
     #[tokio::test]
     async fn handle_intake_round_trips_receipts_candidates_and_pagination() {
         use serde_json::json;
