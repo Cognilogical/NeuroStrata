@@ -8527,6 +8527,9 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
     const resetTaskId = taskId ?? activeTaskId;
     const resetWorktree = asString(payloadArgs.worktree) ??
         asString(outerInput?.worktree) ??
+        asString(payloadArgs.project_root) ??
+        asString(outerInput?.project_root) ??
+        asString(payloadArgs.cwd) ??
         asString(outerInput?.cwd) ??
         worktreeHint;
     if (toolName === 'neurostrata_task_claim' ||

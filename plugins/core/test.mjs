@@ -2041,6 +2041,138 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
       resetModuleState()
     }
   })
+
+  it('native task_claim caches under its project_root or cwd worktree (#965 native root)', async () => {
+    const cases = [
+      {
+        kind: 'before',
+        field: 'project_root',
+        worktree: canonicalTempDir('ns-native-root-before-pr-'),
+        idA: 'task-A-before-pr',
+        idB: 'task-B-before-pr'
+      },
+      {
+        kind: 'before',
+        field: 'cwd',
+        worktree: canonicalTempDir('ns-native-root-before-cwd-'),
+        idA: 'task-A-before-cwd',
+        idB: 'task-B-before-cwd'
+      },
+      {
+        kind: 'hook',
+        field: 'project_root',
+        worktree: canonicalTempDir('ns-native-root-hook-pr-'),
+        idA: 'task-A-hook-pr',
+        idB: 'task-B-hook-pr'
+      },
+      {
+        kind: 'hook',
+        field: 'cwd',
+        worktree: canonicalTempDir('ns-native-root-hook-cwd-'),
+        idA: 'task-A-hook-cwd',
+        idB: 'task-B-hook-cwd'
+      }
+    ]
+    const returnTask = []
+    for (const c of cases) {
+      for (const id of [c.idA, c.idB]) {
+        returnTask.push({
+          id,
+          session_id: 'ses-owner',
+          worktree: c.worktree,
+          status: 'in_progress'
+        })
+      }
+    }
+    const { server, url, counters } = await createMockDaemonServer({ returnTask })
+    try {
+      resetClientForTesting()
+      let beforeHandler
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: {
+          hook: async (name, cb) => {
+            if (name === 'execute.before') beforeHandler = cb
+          }
+        },
+        hooks: {}
+      })
+
+      for (const c of cases) {
+        if (c.kind === 'before') {
+          await beforeHandler({
+            tool: 'bash',
+            input: { command: 'echo prime-before' },
+            session_id: 'ses-owner',
+            worktree: c.worktree
+          })
+          assert.equal(
+            counters.guardArgs.at(-1).active_task_id,
+            c.idA,
+            `${c.kind}/${c.field}: prime resolves task-A and caches it`
+          )
+          await beforeHandler({
+            tool: 'neurostrata_task_claim',
+            args: {
+              id: c.idB,
+              session_id: 'ses-owner',
+              [c.field]: c.worktree
+            }
+          })
+          await beforeHandler({
+            tool: 'bash',
+            input: { command: 'echo after-claim-before' },
+            session_id: 'ses-owner',
+            worktree: c.worktree
+          })
+        } else {
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Bash',
+            tool_input: { command: 'echo prime-hook', worktree: c.worktree },
+            session_id: 'ses-owner',
+            cwd: c.worktree
+          })
+          assert.equal(
+            counters.guardArgs.at(-1).active_task_id,
+            c.idA,
+            `${c.kind}/${c.field}: prime resolves task-A and caches it`
+          )
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'neurostrata_task_claim',
+            tool_input: {
+              id: c.idB,
+              session_id: 'ses-owner',
+              [c.field]: c.worktree
+            },
+            session_id: 'ses-owner'
+          })
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Bash',
+            tool_input: { command: 'echo after-claim-hook', worktree: c.worktree },
+            session_id: 'ses-owner',
+            cwd: c.worktree
+          })
+        }
+        assert.equal(
+          counters.guardArgs.at(-1).active_task_id,
+          c.idB,
+          `${c.kind}/${c.field}: next mutation guards claimed task-B`
+        )
+      }
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
 })
 
 // ──────────────────────────────────────────────────────────────────────
