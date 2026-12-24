@@ -456,11 +456,15 @@ async fn rules_a_ruling_may_change(
         // search page, so the three-row nudge does not drop them by score.
         let mut hits = hits;
         crate::traits::put_meaning_kept_first(&mut hits, |r| ruling_may_name(&r.payload, now));
+        // The round's kept rows lead the eligible rows; the cap waits until
+        // both are taken so a full list never drops the second one.
+        let mut eligible_in_round = 0usize;
         for r in hits {
             let rank = crate::traits::meaning_rank(&r.evidence);
             if !ruling_may_name(&r.payload, now) {
                 continue;
             }
+            eligible_in_round += 1;
             if !seen.insert(r.id.clone()) {
                 // Ranks differ between rounds; keep the best one seen.
                 if let Some(prev) = found.iter_mut().find(|f| f.id == r.id) {
@@ -477,7 +481,9 @@ async fn rules_a_ruling_may_change(
                 content: r.payload.content,
                 meaning_rank: rank,
             });
-            if found.len() >= RULING_RELATED_LIMIT * 4 {
+            if found.len() >= RULING_RELATED_LIMIT * 4
+                && eligible_in_round >= crate::traits::MEANING_KEPT
+            {
                 break;
             }
         }
@@ -21930,6 +21936,60 @@ exit 0
         let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
         let nudge = nudge.as_str().expect("a nudge");
         assert!(nudge.contains("closest-rule"), "{nudge}");
+    }
+
+    /// When a wider round brings the two closest rules and the first of them
+    /// fills the candidate list, the second is still taken before the cap.
+    #[tokio::test]
+    async fn ruling_nudge_keeps_both_closest_rules_when_the_list_fills() {
+        let store = temp_store().await;
+        store.init("MyProj").await.expect("create the schema");
+        let note = "Owner: no need to wait for fork CI; builds are slow";
+        let q = StubEmbedder.embed(note).await.unwrap();
+        for (i, theta) in [0.02f32, 0.04].into_iter().enumerate() {
+            seed_vector_row(
+                &store,
+                "MyProj",
+                &format!("near-decision-{i}"),
+                "decision",
+                &format!("Quarterly roadmap themes {i}"),
+                tilted_from(&q, theta),
+            )
+            .await;
+        }
+        for (id, theta) in [("closest-rule-a", 0.08f32), ("closest-rule-b", 0.10)] {
+            seed_vector_row(
+                &store,
+                "MyProj",
+                id,
+                "rule",
+                &format!("Ship releases only after a second review ({id})."),
+                tilted_from(&q, theta),
+            )
+            .await;
+        }
+        // Eleven keyword rules fill the first round's list to one short of
+        // the cap, so the second round's first closest rule fills it.
+        for i in 0..24 {
+            let memory_type = if i < 11 { "rule" } else { "decision" };
+            seed_vector_row(
+                &store,
+                "MyProj",
+                &format!("both-{i}"),
+                memory_type,
+                &format!("wait for fork CI because builds are slow, case {i}"),
+                tilted_from(&q, 0.3 + 0.01 * i as f32),
+            )
+            .await;
+        }
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
+            .await
+            .expect("a ruling note");
+        let rows =
+            ruling_candidates_still_nameable(&store, "MyProj", rows, ruling_deadline()).await;
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert!(ids.contains(&"closest-rule-a"), "{ids:?}");
+        assert!(ids.contains(&"closest-rule-b"), "{ids:?}");
     }
 
     #[tokio::test]
