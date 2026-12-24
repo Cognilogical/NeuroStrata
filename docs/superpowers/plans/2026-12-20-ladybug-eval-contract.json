@@ -20,8 +20,11 @@
     "root_max_lines": 500,
     "module_max_lines": 2000,
     "exceptions": {
-      "src/store/ladybug/vector_store.rs": 4985
+      "src/store/ladybug/vector_store.rs": 5200
     },
+    "exception_amendments": [
+      "2026-12-24, owner approved (M4 decision D-M4-5): the vector_store.rs exception moved from 4985 to a fixed 5200 before any M4 move. The block measured 5084 lines; the growth predates M4."
+    ],
     "forbidden": ["include!", "src/store/ladybug/mod.rs"]
   },
   "code_acceptance": {
@@ -70,7 +73,7 @@
   },
   "anti_gaming": [
     "Freeze baseline artifacts and source/item hashes from the clean base commit; never regenerate them from a candidate branch.",
-    "Do not edit thresholds, expected test names, or frozen hashes after measurement or after seeing results.",
+    "Do not edit thresholds, expected test names, or frozen hashes after measurement or after seeing results. The only exception is the owner-approved one recorded in layout.exception_amendments.",
     "Include at least one failing negative control for every structural guard and source guard.",
     "Scan the module root plus all child module files under the declared allowlist; reject unscanned or unlisted files.",
     "Reject comment-only, empty, or zero-match results as passing evidence.",
