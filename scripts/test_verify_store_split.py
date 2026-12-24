@@ -8651,8 +8651,7 @@ class ImportRuleTests(unittest.TestCase):
 
     def test_super_use_inside_a_body(self) -> None:
         self.tree("mod a;\nfn h() {}\n", a="fn f() { use super::h; h() }\n")
-        messages = self.cycles(1)
-        self.assertTrue(all("import refused" in m for m in messages), messages)
+        self.refused("ladybug/a.rs:1", "super:: outside a use")
 
     def test_root_use_must_write_self_before_a_child(self) -> None:
         for statement, reason in (
@@ -8698,14 +8697,15 @@ class ImportRuleTests(unittest.TestCase):
             a="pub(in crate::store::ladybug) struct S {\n"
             "    pub(in crate::store::ladybug) x: u8,\n}\n"
             "impl S {\n    pub(in crate::store::ladybug) fn f(&self) {}\n}\n"
-            "pub(super) fn g() {}\n",
+            "pub(in crate::store::ladybug) fn g() {}\n",
         )
         self.accepted()
 
     def test_comments_and_strings_are_not_paths(self) -> None:
         self.tree(
             "mod a;\n",
-            a='// super::b::g()\n/// self::x\npub fn f() { let _ = "super::b"; }\n',
+            a='// super::b::g()\n/// self::x\n/* super::y */\n'
+            'pub fn f() { let _ = ("super::b", r#"self::c"#, b"super::d"); }\n',
         )
         self.accepted()
 
@@ -8743,6 +8743,158 @@ class ImportRuleTests(unittest.TestCase):
         )
         self.accepted()
 
+    def test_test_gated_part_of_a_production_item_is_not_skipped(self) -> None:
+        for item in (
+            "impl S {\n    #[cfg(test)]\n    fn probe(&self) { super::h() }\n}\n",
+            "pub fn run() {\n    #[cfg(test)]\n    super::h();\n}\n\n",
+        ):
+            with self.subTest(item=item):
+                self.tree("mod a;\nfn h() {}\n", a="struct S;\n" + item)
+                self.refused("ladybug/a.rs:4", "super:: outside a use")
+
+    def test_raw_identifier_in_a_use(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n", a="use super::r#b::g;\n", b="pub fn g() {}\n"
+        )
+        self.refused("ladybug/a.rs:1", "imports a module or goes through one")
+        self.tree(
+            "mod a;\nmod r#match;\nuse self::a::fa;\nuse self::r#match::g;\n",
+            a="use super::r#g;\npub(super) fn fa() {}\n",
+            match="use super::fa;\npub(super) fn g() {}\n",
+        )
+        self.cycle("a, match")
+
+    def test_variant_resolves_on_its_type(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::a::fa;\nuse self::b::Kind;\n",
+            a="use super::Kind::One;\npub(super) fn fa() {}\n",
+            b="use super::fa;\npub(super) enum Kind { One }\n",
+        )
+        self.cycle("a, b")
+
+    def test_test_only_root_binding_and_module_are_skipped(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::a::fa;\n#[cfg(test)]\nuse self::b::g;\n"
+            "#[cfg(test)]\nmod t;\n",
+            a="use super::g;\npub(super) fn fa() {}\n",
+            b="use super::fa;\npub(super) fn g() {}\n",
+            t="pub fn f() { super::a::fa() }\n",
+        )
+        self.accepted()
+
+    def test_every_re_export_hop_is_followed(self) -> None:
+        self.tree(
+            "mod a;\nmod m;\nuse self::a::fa;\nuse self::m::g;\n",
+            a="use super::g;\npub(super) fn fa() {}\n",
+            m="mod p;\npub(super) use self::p::g;\n",
+            m__p="mod q;\npub(super) use self::q::g;\n",
+            m__p__q="use crate::store::ladybug::fa;\npub(super) fn g() {}\n",
+        )
+        self.cycle("a, m::p::q")
+
+    def test_nested_braces_and_prefix_variants_are_refused(self) -> None:
+        for statement, reason in (
+            ("use super::{b::g};", "imports a module or goes through one"),
+            ("use super::{h as g};", "glob or as"),
+            ("use crate::store::ladybug::{b};", "imports a module or goes through one"),
+            ("use crate::store::ladybug::{h as g};", "glob or as"),
+            ("use super::super::h;", "imports a module or goes through one"),
+            ("use store::ladybug::h;", "other route to ladybug"),
+            ("fn f() { store::ladybug::h() }", "ladybug path outside a use"),
+            ("use crate::store::{g};", "child item through store"),
+            ("use crate::store::g as x;", "child item through store"),
+            ("fn f() { store::g() }", "child item through store"),
+            ("use crate::*;", "imports an ancestor of ladybug"),
+        ):
+            with self.subTest(statement=statement):
+                self.tree(
+                    "mod a;\nmod b;\nuse self::b::g;\nfn h() {}\n",
+                    a=f"{statement}\n",
+                    b="pub(super) fn g() {}\n",
+                )
+                self.refused("ladybug/a.rs:1", reason)
+
+    def test_parent_may_not_glob_or_import_its_child(self) -> None:
+        for statement, reason in (
+            ("use self::x::*;", "glob or as"),
+            ("use self::{x};", "imports a module or goes through one"),
+        ):
+            with self.subTest(statement=statement):
+                self.tree("mod a;\n", a=f"mod x;\n{statement}\n", a__x="\n")
+                self.refused("ladybug/a.rs:2", reason)
+
+    def test_root_may_not_import_a_child_module(self) -> None:
+        self.tree("mod a;\nuse self::a;\n", a="\n")
+        self.refused("ladybug.rs:2", "imports a module or goes through one")
+
+    def test_root_macro_with_super_or_bare_store_is_refused(self) -> None:
+        for body, reason in (
+            ("super::h()", "super:: outside a use"),
+            ("store::ladybug::h()", "ladybug path outside a use"),
+        ):
+            with self.subTest(body=body):
+                self.tree(
+                    f"macro_rules! m {{ () => {{ {body} }} }}\nmod a;\n",
+                    a="\n",
+                )
+                self.refused("ladybug.rs:1", reason)
+
+    def test_aliases_outside_ladybug_are_left_alone(self) -> None:
+        self.tree(
+            "mod a;\n",
+            a="use crate::config as settings;\n"
+            "use crate::store::wal_header as header;\n"
+            "use crate::config::*;\n",
+        )
+        self.accepted()
+
+    def test_root_crate_wide_macro_forms_are_refused(self) -> None:
+        for root, reason in (
+            ("#[macro_use]\nmod a;\n", "macro_use"),
+            ("#[macro_export]\nmacro_rules! m { () => {} }\nmod a;\n", "macro_export"),
+        ):
+            with self.subTest(reason=reason):
+                self.tree(root, a="\n")
+                self.refused("ladybug.rs:1", reason)
+
+    def test_root_may_not_reach_a_child_around_self(self) -> None:
+        for statement in (
+            "use super::ladybug::a::f;",
+            "use crate::store::ladybug as me;",
+        ):
+            with self.subTest(statement=statement):
+                self.tree(f"mod a;\n{statement}\n", a="pub fn f() {}\n")
+                self.refused("ladybug.rs:2", "write self:: in the root")
+
+    def test_super_past_the_root_back_into_ladybug(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="use super::super::ladybug::b::g;\n",
+            b="pub fn g() {}\n",
+        )
+        self.refused("ladybug/a.rs:1", "imports a module or goes through one")
+
+    def test_tuple_field_type_is_not_a_visibility_clause(self) -> None:
+        self.tree("mod a;\nstruct T;\n", a="struct S(pub (super::T, u8));\n")
+        self.refused("ladybug/a.rs:1", "super:: outside a use")
+
+    def test_longer_path_sharing_a_child_name_is_not_refused(self) -> None:
+        self.tree(
+            "mod m;\n",
+            m="mod schema;\nfn f() { crate::rdf::schema::g() }\n",
+            m__schema="\n",
+        )
+        self.accepted()
+
+    def test_compound_test_only_predicates_are_skipped(self) -> None:
+        for predicate in ("all(test, unix)", "any(test)", "any(all(unix, test), test)"):
+            with self.subTest(predicate=predicate):
+                self.tree(
+                    "mod a;\nfn h() {}\n",
+                    a=f"#[cfg({predicate})]\nfn probe() {{ super::h() }}\n",
+                )
+                self.accepted()
+
     # --- owners and cycles ---
 
     def test_cycle_through_root_reexports(self) -> None:
@@ -8775,14 +8927,19 @@ class ImportRuleTests(unittest.TestCase):
         self.cycle("migration, migration::catalog")
 
     def test_name_bound_twice_in_the_root_has_every_owner(self) -> None:
-        self.tree(
-            "mod a;\nmod b;\nmod c;\nuse self::a::fa;\n"
-            "#[cfg(unix)]\nuse self::b::g;\n#[cfg(not(unix))]\nuse self::c::g;\n",
-            a="use super::g;\npub(super) fn fa() {}\n",
-            b="use super::fa;\npub(super) fn g() {}\n",
-            c="pub(super) fn g() {}\n",
-        )
-        self.cycle("a, b")
+        closing = "use super::fa;\npub(super) fn g() {}\n"
+        plain = "pub(super) fn g() {}\n"
+        for b, third, members in ((closing, plain, "a, b"), (plain, closing, "a, c")):
+            with self.subTest(members=members):
+                self.tree(
+                    "mod a;\nmod b;\nmod c;\nuse self::a::fa;\n"
+                    "#[cfg(unix)]\nuse self::b::g;\n"
+                    "#[cfg(not(unix))]\nuse self::c::g;\n",
+                    a="use super::g;\npub(super) fn fa() {}\n",
+                    b=b,
+                    c=third,
+                )
+                self.cycle(members)
 
     def test_name_bound_twice_below_has_every_owner(self) -> None:
         self.tree(
@@ -8790,10 +8947,10 @@ class ImportRuleTests(unittest.TestCase):
             a="use super::g;\npub(super) fn fa() {}\n",
             m="mod p;\nmod q;\n#[cfg(unix)]\npub(super) use self::p::g;\n"
             "#[cfg(not(unix))]\npub(super) use self::q::g;\n",
-            m__p="use crate::store::ladybug::fa;\npub(super) fn g() {}\n",
-            m__q="pub(super) fn g() {}\n",
+            m__p="pub(super) fn g() {}\n",
+            m__q="use crate::store::ladybug::fa;\npub(super) fn g() {}\n",
         )
-        self.cycle("a, m::p")
+        self.cycle("a, m::q")
 
     def test_every_refusal_and_cycle_is_reported(self) -> None:
         self.tree(
@@ -8801,8 +8958,14 @@ class ImportRuleTests(unittest.TestCase):
             a="use super::g;\nuse super::*;\npub(super) fn f() {}\n",
             b="use super::f;\npub(super) fn g() { super::f() }\n",
         )
-        messages = self.cycles(1)
-        self.assertEqual(len(messages), 3, messages)
+        self.assertEqual(
+            self.cycles(1),
+            [
+                "import cycle between child modules: a, b",
+                "import refused: src/store/ladybug/a.rs:2: glob or as: super::*",
+                "import refused: src/store/ladybug/b.rs:2: super:: outside a use",
+            ],
+        )
 
     def test_real_tree_passes_and_is_not_vacuous(self) -> None:
         spec = importlib.util.spec_from_file_location("split_under_test", SCRIPT)

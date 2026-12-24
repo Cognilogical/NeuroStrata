@@ -4243,7 +4243,11 @@ def _import_words(tokens: list[Token]) -> list[tuple[str, int]]:
     out, i = [], 0
     while i < len(words):
         out.append(words[i])
-        if words[i][0] != "pub" or [w for w, _ in words[i + 1 : i + 2]] != ["("]:
+        clause = [w for w, _ in words[i + 1 : i + 4]]
+        restriction = clause[:2] == ["(", "in"] or (
+            clause[1:2] in (["crate"], ["self"], ["super"]) and clause[2:] == [")"]
+        )
+        if words[i][0] != "pub" or clause[:1] != ["("] or not restriction:
             i += 1
             continue
         depth, i = 0, i + 1
@@ -4357,11 +4361,13 @@ def find_import_edges(root_arg: str) -> tuple[list[str], dict[str, set[str]]]:
             elif head in kids:
                 refuse(item, line, f"write self:: before a child module: {shown}")
             elif module == root:
-                if path[:3] == ladybug and len(path) > 3 and path[3] in kids:
-                    refuse(item, line, f"write self:: in the root: {shown}")
+                if "ladybug" in path:
+                    after = path[path.index("ladybug") + 1 :]
+                    if not after or after[0] in kids or after in (("*",), ("self",)):
+                        refuse(item, line, f"write self:: in the root: {shown}")
             elif head == "crate" and path[:3] != ladybug:
-                whole = len(path) <= 3 and (glob or renamed or path[-1] == "self")
-                if path in (ladybug[:1], ladybug[:2]) or whole:
+                target = path[:-1] if glob or path[-1] == "self" else path
+                if target in (ladybug[:1], ladybug[:2]):
                     refuse(item, line, f"imports an ancestor of ladybug: {shown}")
                 elif path[:2] == ladybug[:2] and path[-1] in binds.get(root, {}):
                     refuse(item, line, f"child item through store: {shown}")
@@ -4392,15 +4398,25 @@ def find_import_edges(root_arg: str) -> tuple[list[str], dict[str, set[str]]]:
         in_root = module == root
         # Root code may name its children, except inside a macro: that expands
         # wherever a child invokes it.
-        if item["kind"] == "use" or (in_root and item["kind"] != "macro_rules"):
+        if item["kind"] == "use":
             continue
         pairs = _import_words(tokens_by_key[item["key"]])
         words = [word for word, _ in pairs]
+        if in_root and item["kind"] != "macro_rules":
+            for i, (word, line) in enumerate(pairs):
+                if words[i - 2 : i] == ["#", "["] and word in (
+                    "macro_use",
+                    "macro_export",
+                ):
+                    refuse(item, line, word)
+            continue
         for i, (word, line) in enumerate(pairs):
             ahead = words[i + 1 : i + 3]
             qualified = ahead[:1] == ["::"]
+            starts_path = words[i - 1 : i] != ["::"]
             if qualified and (
-                word in ("super", "self") or word in children.get(module, ())
+                word in ("super", "self")
+                or (starts_path and word in children.get(module, ()))
             ):
                 refuse(item, line, f"{word}:: outside a use")
             elif word == "store" and ahead == ["::", "ladybug"]:

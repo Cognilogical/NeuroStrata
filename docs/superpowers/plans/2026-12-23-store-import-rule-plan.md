@@ -37,26 +37,27 @@ Rejected alternatives: merging the resolver as it is (misses the four bypasses a
 
 Scope: production modules below `store::ladybug` at any depth, plus two checks on the root file. Allowed rows are tested first.
 
-| Form                                                                                                                                | Verdict                       |
-| ----------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
-| `use super::Name;` / `use super::{A, B};`, module directly below the root                                                           | allowed                       |
-| `use crate::store::ladybug::Name;`, any depth                                                                                       | allowed                       |
-| `use self::child::Name;` / `pub(super) use self::child::Name;`, `child` declared here                                               | allowed, an edge to the owner |
-| `use super::Kind::Variant;`, `Kind` not a module                                                                                    | allowed, resolved on `Kind`   |
-| `pub(…)` visibility clauses, including `pub(in crate::store::ladybug)`                                                              | ignored                       |
-| `super` two or more levels down                                                                                                     | refused                       |
-| `super::`, `self::`, `store::ladybug` (any prefix, including `::crate_name`) or `<production child>::` outside a module-level `use` | refused                       |
-| a `use` of a declared child without `self::`                                                                                        | refused                       |
-| glob or `as` in a `use` that starts `super` or `self` or reaches `ladybug`                                                          | refused                       |
-| importing a module or a path through one (`use super::turn;`, `use super::turn::X;`)                                                | refused                       |
-| `use` or alias of `crate` or `crate::store` itself; any other `use` path holding both `store` and `ladybug`                         | refused                       |
-| `store::X` (use or expression) where the root binds `X` from a child                                                                | refused                       |
-| `extern crate`, `macro_use`, `macro_export`                                                                                         | refused                       |
+| Form                                                                                                                              | Verdict                       |
+| --------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| `use super::Name;` / `use super::{A, B};`, module directly below the root                                                         | allowed                       |
+| `use crate::store::ladybug::Name;` or braced, any depth                                                                           | allowed                       |
+| `use self::child::Name;` or braced, any visibility, `child` declared here                                                         | allowed, an edge to the owner |
+| `Kind::Variant` after either root prefix, `Kind` not a module                                                                     | allowed, resolved on `Kind`   |
+| `pub(crate)`, `pub(self)`, `pub(super)`, `pub(in …)` clauses                                                                      | ignored                       |
+| `super` two or more levels down, or `super::super` anywhere                                                                       | refused                       |
+| `super::`, `self::`, `store::ladybug` (any prefix) or a path starting `<production child>::`, outside a module-level `use`        | refused                       |
+| a `use` of a declared child without `self::`                                                                                      | refused                       |
+| glob or `as` in a `use` that starts `super` or `self` or reaches `ladybug`                                                        | refused                       |
+| importing a module or a path through one (`use super::turn;`, `use super::turn::X;`)                                              | refused                       |
+| `use` whose target is `crate` or `crate::store` itself (alias, `*`, `{self}`); any other `use` holding both `store` and `ladybug` | refused                       |
+| `store::X` (use or expression) where the root binds `X` from a child                                                              | refused                       |
+| `extern crate` in a body (at top level the scanner already fails), `macro_use`, `macro_export`                                    | refused                       |
 
 Root file:
 
-- A production `use` names a child only as `use self::<child>::…`, with no glob and no `as`.
+- A production `use` names a child only as `use self::<child>::…`, never a child module itself, with no `as` and no glob. A path through `ladybug` to a child, or an alias of `ladybug`, is refused.
 - A `macro_rules!` body may not contain `super::`, `self::`, `store::ladybug`, `<production child>::`, or a name the root binds from a production child.
+- `macro_use` and `macro_export` attributes on any item are refused.
 
 **Owner.** Start at the root's `use self::` bindings for the name and follow child bindings through every re-export, carrying a set: a name bound twice (different `cfg`) has every owner, at any level. A name the root does not bind is a root item and gives no edge.
 
