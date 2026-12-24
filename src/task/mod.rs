@@ -685,12 +685,19 @@ fn ruling_nudge(task_id: &str, note: Option<&str>, related: Option<&[RulingRelat
 
 /// The `waiting_memories` reply field of `task_complete`: live rule and fact
 /// rows whose `metadata.waits_on` names the completed task (one id or a
-/// list), each as `{id, first_sentence}`. Filters the namespace listing the
-/// completion already holds; reads nothing more.
-fn waiting_memories(memories: &[SearchResult], task_id: &str, now: i64) -> Vec<Value> {
+/// list) and that `principal` may read, each as `{id, first_sentence}`.
+/// Filters the namespace listing the completion already holds; reads nothing
+/// more.
+fn waiting_memories(
+    memories: &[SearchResult],
+    task_id: &str,
+    now: i64,
+    principal: &str,
+) -> Vec<Value> {
     memories
         .iter()
         .filter(|m| matches!(m.payload.memory_type.as_str(), "rule" | "fact"))
+        .filter(|m| row_is_visible(RowVisibility::Principal(principal), &m.payload))
         .filter(|m| match m.payload.metadata.get("waits_on") {
             Some(Value::String(s)) => s == task_id,
             Some(Value::Array(ids)) => ids.iter().any(|v| v.as_str() == Some(task_id)),
@@ -3386,8 +3393,9 @@ fn restored_task_context(mut restored: Value, full_rows: bool) -> Value {
 /// a hybrid search and lists the namespace, which took seconds on a large
 /// store, longer than session start waits. An entry whose row is not found is
 /// kept (it may live in a namespace this read does not ask), and if the rows
-/// cannot be read the cached block keeps its non-golden entries only (golden
-/// entries are dropped because visibility and retirement cannot be verified).
+/// cannot be read the cached block keeps only its goal and instruction text:
+/// every memory entry and bridge line is dropped, since visibility and
+/// retirement cannot be checked.
 pub(crate) async fn task_payload_without_retired_entries(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -3420,10 +3428,13 @@ pub(crate) async fn task_payload_without_retired_entries(
     let rows = match store.get_many(&namespaces, &ids).await {
         Ok(rows) => rows,
         Err(_) => {
-            // Fail safe: cannot verify visibility/retirement, so drop golden
-            // rule entries (a known restricted rule must never survive) and keep
-            // only entries that are not golden.
-            let kept: Vec<&TaskBlockPart> = parts.iter().filter(|p| !p.is_golden).collect();
+            // Fail safe: visibility and retirement cannot be checked, so drop
+            // every memory entry and bridge line (with their headers) and keep
+            // the goal and instruction text.
+            let kept: Vec<&TaskBlockPart> = parts
+                .iter()
+                .filter(|p| p.section == TaskBlockSection::Other)
+                .collect();
             if kept.len() == parts.len() {
                 return payload.clone();
             }
@@ -6722,8 +6733,8 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
 }
 
 /// Visibility a row must satisfy before a task reply or its saved copy quotes
-/// it: Golden Rule hits, conceptual bridges and `task_decisions` all pass this
-/// one check. Caller-facing replies check the caller's read access, while
+/// it: search hits, related edges, conceptual bridges and `task_decisions`
+/// all pass this one check. Caller-facing replies check the caller's read access, while
 /// saved/shared copies admit only unrestricted rows (`admin` bypasses
 /// `can_read_memory`, so it must not be used to decide what a stored copy may
 /// contain).
@@ -6855,8 +6866,10 @@ async fn build_task_graph_context_with_rules(
         if r.id == task_id
             || seen_ids.contains(&r.id)
             || r.payload.memory_type == "task"
-            || (qualifies_as_global_golden_rule(&r.payload)
-                && !row_is_visible(rules.visibility, &r.payload))
+            // Hybrid search runs its lexical legs as admin and its vector leg
+            // without an ACL, so every hit is held to the reader here before
+            // it can reach the reply, the saved block or a derived edge.
+            || !row_is_visible(rules.visibility, &r.payload)
             || is_golden_rule_row(namespace, &r.payload)
             || crate::registry::is_registry_row(&r.payload.metadata)
             || crate::handlers::archive_memory::is_archived(&r.payload)
@@ -7095,6 +7108,40 @@ async fn build_task_graph_context_with_rules(
     // next_hop_calls: <=3 copy-pasteable related calls derived from returned
     // IDs. `T_SEED_EXPAND` is the task-context leg; it fires only for seeds
     // with a real related edge and never claims a blast-radius signal.
+    // An edge names both its ends, so an edge is left out when an end is a
+    // row the reader may not read. Seeds are hits and already passed. An end
+    // with no memory row (a file or symbol) may stay; if the rows cannot be
+    // read, only edges between seeds stay.
+    let seed_set: HashSet<&str> = seeds.iter().map(String::as_str).collect();
+    let mut ends: Vec<String> = related_edges
+        .iter()
+        .flat_map(|e| [e.get("source"), e.get("target")])
+        .filter_map(|v| v.and_then(Value::as_str))
+        .filter(|id| !seed_set.contains(id))
+        .map(str::to_string)
+        .collect();
+    ends.sort();
+    ends.dedup();
+    if !ends.is_empty() {
+        let hidden: Option<HashSet<String>> = match store.get_many(&[namespace], &ends).await {
+            Ok(rows) => Some(
+                rows.into_iter()
+                    .filter(|(_, row)| !row_is_visible(rules.visibility, row))
+                    .map(|(id, _)| id)
+                    .collect(),
+            ),
+            Err(_) => None,
+        };
+        related_edges.retain(|e| {
+            [e.get("source"), e.get("target")]
+                .into_iter()
+                .filter_map(|v| v.and_then(Value::as_str))
+                .all(|id| match &hidden {
+                    Some(hidden) => !hidden.contains(id),
+                    None => seed_set.contains(id),
+                })
+        });
+    }
     let mut next_hop_calls = seed_expand_next_hops(namespace, &seeds, &related_edges);
     // Task-level R4 triggers give `routing::evaluate_triggers` a production
     // caller. Default task metadata fires nothing, so existing context tests
@@ -13957,7 +14004,7 @@ pub async fn handle_task_complete(
         &crate::daemon::resolve_project_root(),
     )
     .await;
-    let waiting = waiting_memories(&memories, &id, now);
+    let waiting = waiting_memories(&memories, &id, now, &principal);
     let mut reply = json!({
         "task": task_summary(&id, &completed.payload, false),
         "resolution": resolution,
@@ -17153,15 +17200,6 @@ mod tests {
             "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)",
             "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
             "  - [rule] `rule-gone`: a goal line that looks like an entry",
-            TASK_BLOCK_ENTRIES_HEADER,
-            "  - [fact] `fact-elsewhere` (src/a.rs): Lives in another namespace.",
-            "  - [fact] `fact-gone` (memory): Expired fact.",
-            "continued expired fact",
-            "  - [fact] `fact-ending` (memory): Expires later, still live.",
-            TASK_BLOCK_BRIDGES_HEADER,
-            "  - fact-live -> src/a.rs -> rule-live",
-            "  - fact-live -> src/a.rs -> rule-gone",
-            "  - fact-gone -> src/b.rs -> rule-live",
             "### Project Thesis & Domain Expertise",
             "  - [concept:a | b] `rule-gone` (Label): a concept line",
             "- Mandatory Graph-First Lookup Rule: ...",
@@ -17170,7 +17208,7 @@ mod tests {
         assert_eq!(
             unread.metadata["task"]["subagent_prompt_injection"],
             json!(expected_unread),
-            "a read error drops unverifiable Golden Rule entries and keeps the rest"
+            "a read error drops every memory entry and bridge line (#960)"
         );
     }
 
@@ -37447,6 +37485,46 @@ exit 0
     }
 
     #[tokio::test]
+    async fn waiting_memories_list_only_rows_the_caller_may_read() {
+        for (principal, sees_secret) in [("alice", true), ("bob", false)] {
+            let store = store_with_namespace("MyProj").await;
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim(&store, &id).await;
+            let public = put_decision(
+                &store,
+                "fact",
+                "Anyone may read this",
+                json!({ "waits_on": id.as_str() }),
+            )
+            .await;
+            let secret = put_decision(
+                &store,
+                "fact",
+                "Only alice may read this",
+                json!({ "waits_on": id.as_str(), "visible_to": ["alice"] }),
+            )
+            .await;
+            let parsed = crate::server::with_authenticated_principal_for_test(
+                principal,
+                complete_with_lesson(&store, &id),
+            )
+            .await;
+            let listed: Vec<&str> = parsed["waiting_memories"]
+                .as_array()
+                .expect("waiting_memories is a list")
+                .iter()
+                .filter_map(|m| m["id"].as_str())
+                .collect();
+            assert!(listed.contains(&public.as_str()), "{principal}: {parsed}");
+            assert_eq!(
+                listed.contains(&secret.as_str()),
+                sees_secret,
+                "{principal}: {parsed}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn completing_a_task_lists_memories_waiting_on_it() {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
@@ -44469,8 +44547,12 @@ exit 0
         assert_eq!(bridge_ids(&alice), ["mem-rule-m2"], "{alice}");
         let (bob, bob_prompt) = caller(store.clone(), "bob").await;
         assert!(bridge_ids(&bob).is_empty(), "{bob}");
-        // The via node is a plain search hit too; that hit is not this check's
-        // (the hit loop holds back Golden Rules only). No bridge line names it.
+        // The via node is a search hit too, held back from bob like any row
+        // he may not read; no bridge line names it either.
+        assert!(
+            !context_hit_ids(&bob).iter().any(|id| id == "mem-via"),
+            "{bob}"
+        );
         assert!(
             !bob_prompt.lines().any(|l| l.contains("-> mem-via ->")),
             "{bob_prompt}"
@@ -47065,6 +47147,219 @@ exit 0
                 );
             }
         }
+    }
+
+    /// Restricted non-rule hits (`fact`, `code_ast`) must be gated by the same
+    /// visibility check as rules: a non-reader and the public/shared builder
+    /// must not receive their ids or snippets, while a listed reader keeps them.
+    #[tokio::test]
+    async fn restricted_non_rule_hits_do_not_leak_into_task_context() {
+        async fn put(
+            store: &Arc<dyn VectorStore>,
+            id: &str,
+            memory_type: &str,
+            content: &str,
+            metadata: Value,
+        ) {
+            store
+                .upsert(
+                    "OnceNs",
+                    id,
+                    vec![0.5f32; 4],
+                    MemoryPayload {
+                        content: content.to_string(),
+                        user_id: "kenton".to_string(),
+                        memory_type: memory_type.to_string(),
+                        agent_name: None,
+                        location: "src/secret.rs".to_string(),
+                        location_lines: String::new(),
+                        metadata,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init probe");
+        put(
+            &store,
+            "restricted-fact",
+            "fact",
+            "RESTRICTED_FACT leak check alpha",
+            json!({"visible_to": ["alice"]}),
+        )
+        .await;
+        put(
+            &store,
+            "restricted-code",
+            "code_ast",
+            "fn restricted_fn() { /* RESTRICTED_CODE leak check */ }",
+            json!({
+                "visible_to": ["alice"],
+                "symbol": "restricted_fn",
+                "domain": "backend"
+            }),
+        )
+        .await;
+        put(
+            &store,
+            "public-fact",
+            "fact",
+            "public control fact alpha",
+            json!({}),
+        )
+        .await;
+        let payload = MemoryPayload {
+            content: "work with restricted snippet alpha".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (ctx_bob, prompt_bob) = build_task_graph_context_with_delivery_for_principal(
+            &store,
+            "OnceNs",
+            "task-1",
+            &[0.5f32; 4],
+            &payload,
+            None,
+            "bob",
+        )
+        .await;
+        let (ctx_public, prompt_public) =
+            build_task_graph_context_public(&store, "OnceNs", "task-1", &[0.5f32; 4], &payload)
+                .await;
+        let (ctx_alice, prompt_alice) = build_task_graph_context_with_delivery_for_principal(
+            &store,
+            "OnceNs",
+            "task-1",
+            &[0.5f32; 4],
+            &payload,
+            None,
+            "alice",
+        )
+        .await;
+
+        // The public control row proves the search returned rows, so the
+        // absence assertions below cannot pass vacuously.
+        for (label, ctx, prompt) in [
+            ("bob", &ctx_bob, &prompt_bob),
+            ("public", &ctx_public, &prompt_public),
+        ] {
+            let text = ctx.to_string();
+            for needle in [
+                "restricted-fact",
+                "RESTRICTED_FACT",
+                "restricted-code",
+                "RESTRICTED_CODE",
+            ] {
+                assert!(
+                    !text.contains(needle) && !prompt.contains(needle),
+                    "{label} leaked restricted non-rule row via {needle}: ctx={ctx} prompt={prompt}"
+                );
+            }
+            assert!(text.contains("public-fact"), "{label}: {ctx}");
+            assert!(prompt.contains("public-fact"), "{label}: {prompt}");
+        }
+        for needle in [
+            "restricted-fact",
+            "RESTRICTED_FACT",
+            "restricted-code",
+            "RESTRICTED_CODE",
+        ] {
+            assert!(
+                ctx_alice.to_string().contains(needle) || prompt_alice.contains(needle),
+                "listed reader alice lost {needle}: ctx={ctx_alice} prompt={prompt_alice}"
+            );
+        }
+    }
+
+    /// An edge names both its ends, so the task context leaves out an edge
+    /// whose end is a row the reader may not read; an end with no memory row
+    /// (a file) stays, and the listed reader keeps every edge.
+    #[tokio::test]
+    async fn related_edges_leave_out_ends_the_caller_may_not_read() {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init probe");
+        let row = |content: &str, metadata: Value| MemoryPayload {
+            content: content.to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        store
+            .upsert(
+                "OnceNs",
+                "edge-hit",
+                vec![0.5f32; 4],
+                row(
+                    "edge probe alpha",
+                    json!({ "governs": ["edge-secret", "src/open.rs"] }),
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "OnceNs",
+                "edge-secret",
+                vec![-0.5f32; 4],
+                row("unrelated zzz", json!({ "visible_to": ["alice"] })),
+            )
+            .await
+            .unwrap();
+        let task = MemoryPayload {
+            memory_type: "task".to_string(),
+            ..row("edge probe alpha task", json!({}))
+        };
+        let targets = |ctx: &Value| -> Vec<String> {
+            ctx["related_edges"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|e| e["source"] == "edge-hit")
+                .filter_map(|e| e["target"].as_str().map(str::to_string))
+                .collect()
+        };
+        let for_principal = |principal: &'static str| {
+            let store = store.clone();
+            let task = task.clone();
+            async move {
+                context_with_hit("edge-hit", || {
+                    build_task_graph_context_with_delivery_for_principal(
+                        &store,
+                        "OnceNs",
+                        "task-1",
+                        &[0.5f32; 4],
+                        &task,
+                        None,
+                        principal,
+                    )
+                })
+                .await
+            }
+        };
+        let (bob, _) = for_principal("bob").await;
+        assert!(targets(&bob).iter().any(|t| t == "src/open.rs"), "{bob}");
+        assert!(!targets(&bob).iter().any(|t| t == "edge-secret"), "{bob}");
+        let (saved, _) = context_with_hit("edge-hit", || {
+            build_task_graph_context_public(&store, "OnceNs", "task-1", &[0.5f32; 4], &task)
+        })
+        .await;
+        assert!(
+            !targets(&saved).iter().any(|t| t == "edge-secret"),
+            "{saved}"
+        );
+        let (alice, _) = for_principal("alice").await;
+        assert!(
+            targets(&alice).iter().any(|t| t == "edge-secret"),
+            "{alice}"
+        );
     }
 
     // Rules over 3,500 chars on their own: every rule still arrives whole, and
