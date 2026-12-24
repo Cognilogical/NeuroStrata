@@ -233,10 +233,78 @@ pub struct SearchEvidence {
     pub derivation: Vec<String>,
 }
 
-/// Derivation tag on a DirectMatch that is one of the closest rows by meaning,
-/// which hybrid search always keeps (`mark_meaning_top` in the Ladybug store).
-/// Internal to ranking: leave it out wherever derivations are shown.
+/// How many direct matches closest by meaning always keep a place in a hybrid
+/// result. Rank fusion gives a row found by both the meaning and the keyword
+/// list extra credit, so without this a row that is middling on both lists can
+/// push out a rule that is 1st-3rd by meaning and absent from the keyword list.
+pub const MEANING_KEPT: usize = 2;
+
+/// Derivation tag on the DirectMatch of a row that slot reservation kept for
+/// being among the `MEANING_KEPT` closest by meaning. Internal to ranking.
 pub const MEANING_TOP_DERIVATION: &str = "meaning-top";
+
+/// Derivation prefix carrying a DirectMatch's vector rank (`meaning-rank:3`),
+/// written by the Ladybug hybrid search so that every later reservation, after
+/// any filter, keeps the best-ranked rows that are still there. Internal.
+pub const MEANING_RANK_PREFIX: &str = "meaning-rank:";
+
+/// Whether a derivation only steers ranking and is left out wherever
+/// derivations are shown.
+pub fn is_ranking_derivation(d: &str) -> bool {
+    d == MEANING_TOP_DERIVATION || d.starts_with(MEANING_RANK_PREFIX)
+}
+
+/// The vector rank recorded on a result's DirectMatch, if any.
+pub fn meaning_rank(evidence: &Option<Vec<SearchEvidence>>) -> Option<usize> {
+    evidence.as_ref()?.iter().find_map(|e| {
+        (e.kind == EvidenceKind::DirectMatch)
+            .then(|| {
+                e.derivation
+                    .iter()
+                    .find_map(|d| d.strip_prefix(MEANING_RANK_PREFIX)?.parse().ok())
+            })
+            .flatten()
+    })
+}
+
+/// Moves the `MEANING_KEPT` results with the best meaning rank among those
+/// `eligible` accepts to the front, best first, keeping the order of the rest.
+/// For callers that pick a few rows of their own kind from a search page.
+pub fn put_meaning_kept_first(
+    results: &mut Vec<SearchResult>,
+    eligible: impl Fn(&SearchResult) -> bool,
+) {
+    let mut ranked: Vec<(usize, usize)> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| eligible(r))
+        .filter_map(|(i, r)| meaning_rank(&r.evidence).map(|rank| (rank, i)))
+        .collect();
+    ranked.sort();
+    let front: Vec<usize> = ranked
+        .into_iter()
+        .take(MEANING_KEPT)
+        .map(|(_, i)| i)
+        .collect();
+    if front.is_empty() {
+        return;
+    }
+    let mut slots: Vec<Option<SearchResult>> =
+        std::mem::take(results).into_iter().map(Some).collect();
+    let mut out: Vec<SearchResult> = front.iter().filter_map(|&i| slots[i].take()).collect();
+    out.extend(slots.into_iter().flatten());
+    *results = out;
+}
+
+/// Whether slot reservation kept this result for its meaning rank.
+pub fn is_meaning_top(evidence: &Option<Vec<SearchEvidence>>) -> bool {
+    evidence.as_ref().is_some_and(|evs| {
+        evs.iter().any(|e| {
+            e.kind == EvidenceKind::DirectMatch
+                && e.derivation.iter().any(|d| d == MEANING_TOP_DERIVATION)
+        })
+    })
+}
 
 /// Returns true when the evidence carries a DirectMatch — the shared
 /// predicate used by both the recall path (buffer.rs) and the search

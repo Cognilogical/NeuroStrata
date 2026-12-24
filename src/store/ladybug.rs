@@ -1943,7 +1943,7 @@ let incomplete = budget_exhausted || lost_a_row;
                         .total_cmp(&b.score)
                         .then_with(|| a.id.cmp(&b.id))
                 });
-                mark_meaning_top(&mut hybrid_results, &vec_rank_by_id);
+                annotate_meaning_ranks(&mut hybrid_results, &vec_rank_by_id);
                 results = reserve_normative_and_expansion_slots(hybrid_results, limit);
             }
 
@@ -5957,75 +5957,59 @@ fn normative_slot_limit(limit: usize) -> usize {
     usize::min(3, limit.div_ceil(2))
 }
 
-/// How many direct matches closest by meaning always keep a place in a hybrid
-/// result. Rank fusion gives a row found by both the meaning and the keyword
-/// list extra credit, so without this a row that is middling on both lists can
-/// push out a rule that is 1st-3rd by meaning and absent from the keyword list.
-const MEANING_KEPT: usize = 2;
-
-/// Tags the `MEANING_KEPT` direct matches with the best vector rank (distinct
-/// logical ids) with `MEANING_TOP_DERIVATION`, which
-/// `reserve_normative_and_expansion_slots` keeps ahead of every other slot.
-/// The tag rides on the evidence so it survives the handler's second
-/// reservation at the page size.
-fn mark_meaning_top(
+/// Records each direct match's vector rank on its DirectMatch evidence
+/// (`MEANING_RANK_PREFIX`), replacing an earlier one, so that
+/// `reserve_normative_and_expansion_slots` can keep the closest rows by
+/// meaning among whatever candidates reach it, including after the search
+/// handler's filters.
+fn annotate_meaning_ranks(
     results: &mut [SearchResult],
     vec_rank_by_id: &std::collections::HashMap<String, (usize, f32)>,
 ) {
-    let mut ranked: Vec<(usize, usize)> = results
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| crate::traits::is_direct_match(&r.evidence))
-        .filter_map(|(i, r)| vec_rank_by_id.get(&r.id).map(|(rank, _)| (*rank, i)))
-        .collect();
-    ranked.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| results[a.1].id.cmp(&results[b.1].id))
-    });
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut kept = 0;
-    for (_, i) in ranked {
-        if kept == MEANING_KEPT {
-            break;
+    for r in results.iter_mut() {
+        if let Some(&(rank, _)) = vec_rank_by_id.get(&r.id) {
+            set_meaning_rank(r, rank);
         }
-        let logical = bare_id_of(&results[i].id).unwrap_or_else(|| results[i].id.clone());
-        if !seen.insert(logical) {
-            continue;
-        }
-        let direct = results[i].evidence.as_mut().and_then(|evs| {
-            evs.iter_mut()
-                .find(|e| e.kind == crate::traits::EvidenceKind::DirectMatch)
-        });
-        if let Some(ev) = direct {
-            if !ev
-                .derivation
-                .iter()
-                .any(|d| d == crate::traits::MEANING_TOP_DERIVATION)
-            {
-                ev.derivation
-                    .push(crate::traits::MEANING_TOP_DERIVATION.to_string());
-            }
-            kept += 1;
+    }
+}
+
+fn direct_evidence_mut(r: &mut SearchResult) -> Option<&mut crate::traits::SearchEvidence> {
+    r.evidence
+        .as_mut()?
+        .iter_mut()
+        .find(|e| e.kind == crate::traits::EvidenceKind::DirectMatch)
+}
+
+fn set_meaning_rank(r: &mut SearchResult, rank: usize) {
+    if let Some(ev) = direct_evidence_mut(r) {
+        ev.derivation
+            .retain(|d| !d.starts_with(crate::traits::MEANING_RANK_PREFIX));
+        ev.derivation
+            .push(format!("{}{rank}", crate::traits::MEANING_RANK_PREFIX));
+    }
+}
+
+fn set_meaning_top(r: &mut SearchResult, on: bool) {
+    if let Some(ev) = direct_evidence_mut(r) {
+        ev.derivation
+            .retain(|d| d != crate::traits::MEANING_TOP_DERIVATION);
+        if on {
+            ev.derivation
+                .push(crate::traits::MEANING_TOP_DERIVATION.to_string());
         }
     }
 }
 
 fn is_meaning_top(r: &SearchResult) -> bool {
-    r.evidence.as_ref().is_some_and(|evs| {
-        evs.iter().any(|e| {
-            e.kind == crate::traits::EvidenceKind::DirectMatch
-                && e.derivation
-                    .iter()
-                    .any(|d| d == crate::traits::MEANING_TOP_DERIVATION)
-        })
-    })
+    crate::traits::is_meaning_top(&r.evidence)
 }
 
 /// Two-pool slot reservation (`neurostrata-5xjo` §4.3), backed by the formally
 /// verified `crate::formal_kernel::allocate_hybrid_slots` allocator:
-/// 0. Rows tagged by `mark_meaning_top` (the closest direct matches by
-///    meaning) come first; a kept normative row counts against quota 1, and
-///    the quotas below fill what is left of `limit`.
+/// 0. The `MEANING_KEPT` candidates with the best recorded meaning rank
+///    (`annotate_meaning_ranks`) come first and are tagged
+///    `MEANING_TOP_DERIVATION`; a kept normative row counts against quota 1,
+///    and the quotas below fill what is left of `limit`.
 /// 1. Primary Normative Quota (`normative_slot_limit(limit)`) for `DirectMatch`
 ///    normative rows (`rule`, `fact`, `decision`, `procedure`) passing `MAX_NORMATIVE_DISTANCE`.
 /// 2. Graph-Expansion Quota for graph-expanded rows
@@ -6049,22 +6033,43 @@ pub fn reserve_normative_and_expansion_slots(
                 seen_logical.insert(logical, deduped.len());
                 deduped.push(r);
             }
-            // The kept twin inherits a dropped twin's meaning-top tag, so
-            // dedupe never silently drops the guarantee.
-            Some(&kept) if is_meaning_top(&r) && !is_meaning_top(&deduped[kept]) => {
-                let direct = deduped[kept].evidence.as_mut().and_then(|evs| {
-                    evs.iter_mut()
-                        .find(|e| e.kind == crate::traits::EvidenceKind::DirectMatch)
-                });
-                if let Some(ev) = direct {
-                    ev.derivation
-                        .push(crate::traits::MEANING_TOP_DERIVATION.to_string());
+            // Dedupe keeps the better-scored twin; it inherits the better
+            // meaning rank, and a twin found only through the graph gives way
+            // to a direct twin that has one, so dedupe never drops the
+            // guarantee.
+            Some(&kept) => {
+                if let Some(rank) = crate::traits::meaning_rank(&r.evidence) {
+                    if !crate::traits::is_direct_match(&deduped[kept].evidence) {
+                        deduped[kept] = r;
+                    } else if crate::traits::meaning_rank(&deduped[kept].evidence)
+                        .is_none_or(|k| rank < k)
+                    {
+                        set_meaning_rank(&mut deduped[kept], rank);
+                    }
                 }
             }
-            Some(_) => {}
         }
     }
 
+    // Keep the `MEANING_KEPT` best meaning ranks among the candidates that
+    // reached this call; a tag from an earlier reservation is recomputed.
+    let mut by_rank: Vec<(usize, usize)> = deduped
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| crate::traits::meaning_rank(&r.evidence).map(|rank| (rank, i)))
+        .collect();
+    by_rank.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| deduped[a.1].id.cmp(&deduped[b.1].id))
+    });
+    let keep: std::collections::HashSet<usize> = by_rank
+        .into_iter()
+        .take(crate::traits::MEANING_KEPT)
+        .map(|(_, i)| i)
+        .collect();
+    for (i, r) in deduped.iter_mut().enumerate() {
+        set_meaning_top(r, keep.contains(&i));
+    }
     let (pinned, deduped): (Vec<SearchResult>, Vec<SearchResult>) =
         deduped.into_iter().partition(is_meaning_top);
     let pinned: Vec<SearchResult> = pinned.into_iter().take(limit).collect();

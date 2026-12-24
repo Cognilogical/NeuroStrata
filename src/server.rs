@@ -15922,7 +15922,7 @@ fn render_evidence_suffix(result: &SearchResult, remaining_bytes: usize) -> Opti
                     .derivation
                     .iter()
                     .map(String::as_str)
-                    .filter(|d| *d != crate::traits::MEANING_TOP_DERIVATION)
+                    .filter(|d| !crate::traits::is_ranking_derivation(d))
                     .collect();
                 if shown.is_empty() {
                     continue;
@@ -29974,9 +29974,9 @@ mod tests {
         );
     }
 
-    /// The meaning-top tag only steers slot reservation: a kept row reads the
-    /// same as before, and a row whose only derivation is the tag prints no
-    /// Match line at all.
+    /// The meaning tags only steer slot reservation: a kept row reads the same
+    /// as before, and a row whose only derivations are the tags prints no Match
+    /// line at all.
     #[test]
     fn search_output_never_shows_the_meaning_top_tag() {
         let evidence = |derivation: Vec<String>| {
@@ -29993,6 +29993,7 @@ mod tests {
             "a rule",
             evidence(vec![
                 "vector".into(),
+                format!("{}3", crate::traits::MEANING_RANK_PREFIX),
                 crate::traits::MEANING_TOP_DERIVATION.into(),
             ]),
         );
@@ -30011,7 +30012,10 @@ mod tests {
             "rule-b",
             "rule",
             "b rule",
-            evidence(vec![crate::traits::MEANING_TOP_DERIVATION.into()]),
+            evidence(vec![
+                crate::traits::MEANING_TOP_DERIVATION.into(),
+                format!("{}1", crate::traits::MEANING_RANK_PREFIX),
+            ]),
         );
         let none = search_result_with_evidence("rule-b", "rule", "b rule", evidence(vec![]));
         let text = render_search_results(&[tag_only]);

@@ -449,6 +449,10 @@ async fn rules_a_ruling_may_change(
         };
         let hit_count = hits.len();
         let now = chrono::Utc::now().timestamp();
+        // The closest rows by meaning that may be named come first, as in a
+        // search page, so the three-row nudge does not drop them by score.
+        let mut hits = hits;
+        crate::traits::put_meaning_kept_first(&mut hits, |r| ruling_may_name(&r.payload, now));
         for r in hits {
             if ruling_may_name(&r.payload, now) && seen.insert(r.id.clone()) {
                 found.push(RulingRelated {
