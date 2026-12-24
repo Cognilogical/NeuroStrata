@@ -24,8 +24,8 @@ Source-reading checks and behavior-sensitive attributes are coupled to this layo
 
 ## Non-goals
 
-- No behavior, SQL, schema, error-text, diagnostic-location, cfg, feature, dependency, or test-outcome changes in mechanical moves.
-- No split of `search_inner_with_prefilter` (lines 410-1,937, 1,528 lines) or `impl VectorStore for LadybugStore` (lines 20,555-25,539, 4,985 lines) in the first move program. `vector_store.rs` is an approved, non-growing exception.
+- No behavior, SQL, schema, error-text, diagnostic-location, cfg, feature, dependency, or test-outcome changes in mechanical moves, except the M4 diagnostic changes listed under Amendments (M4).
+- No split of `search_inner_with_prefilter` (lines 410-1,937, 1,528 lines) or `impl VectorStore for LadybugStore` (lines 20,555-25,539, 4,985 lines) in the first move program. `vector_store.rs` is an approved exception. Amended for M4: the `impl VectorStore` block moves whole into `vector_store.rs` and its body is not split; see Amendments (M4).
 - No `include!`-based splitting and no dual `ladybug.rs`/`ladybug/mod.rs` layout.
 - No compile-time improvement claim. Compile time is a regression guard only.
 - No context-burden reduction claim without a pre-registered measurement task set.
@@ -38,6 +38,7 @@ Keep the root file path `src/store/ladybug.rs` so existing module paths remain s
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | `src/store/ladybug.rs`                                     | Root: shared imports, declarations, `LadybugStore` core state, explicit re-exports, module map |
 | `src/store/ladybug/search.rs`                              | Search helpers, search types, search methods; prefilter body stays whole                       |
+| `src/store/ladybug/lexical.rs`                             | Lexical rows, hydration, revalidation and paged lexical search (added in M4)                   |
 | `src/store/ladybug/turn.rs`                                | `StoreCaller`, turn holders, wait/annotation, `StoreBusy`, `BusyRetry`                         |
 | `src/store/ladybug/limits.rs`                              | Store limits, cap lock, byte estimates, write/migration/queue budgets                          |
 | `src/store/ladybug/checkpoint.rs`                          | `CheckpointLatch`, checkpoint run helpers                                                      |
@@ -61,7 +62,7 @@ No child module may use `include!` to pull text from another file. The root file
 | C5 Test identity            | Test manifests match unless a rename map is approved; zero ignored tests; zero-match filters fail                                                                                                    | `cargo test --list` / `cargo nextest list`, `scripts/remediation-eval.sh` |
 | C6 Source guards            | Source-reading tests, `include_str!` census, capability anchor, and eval registry paths keep assertion strength across the module tree                                                               | Retargeted guards with mutation proofs                                    |
 | C7 Cfg and dependencies     | No new dependency, feature, `#[allow]`, cfg boundary drift, or production dependence on test-only modules                                                                                            | Cfg probe; dependency diff                                                |
-| C8 Layout and size          | No unapproved file exceeds its budget; root target <=500 lines; `vector_store.rs` is the only temporary large-item exception and cannot grow                                                         | Layout/size guard with negative controls                                  |
+| C8 Layout and size          | No unapproved file exceeds its budget; root target <=500 lines; `vector_store.rs` is the only temporary large-item exception, at a fixed 5,200 lines (amended in M4)                                 | Layout/size guard with negative controls                                  |
 | C9 Guardrails               | Every structural assertion and size guard fails for its intended reason on a fixture                                                                                                                 | Mutation fixtures; negative-control logs                                  |
 | C10 Evaluation              | Baselines are frozen; code acceptance and refactor outcome are separate; receipts carry commit, commands, and outcomes                                                                               | Baseline receipt; per-slice evaluation receipts                           |
 
@@ -92,6 +93,17 @@ The guards recorded in the frozen baseline artifact keep their assertion strengt
 - Capability anchor: `docs/capabilities.json` `ontology_catalog_project` (its anchor is the `src/store/ladybug` directory).
 - Source-guard walkers in `src/store/ladybug/tests.rs`, `tests/raw_distance_contract.rs` and `tests/recall_exact_identifier.rs` resolve `mod` declarations from the root into nested directories and reject orphans; `tests/vocabulary/v8_decision_test.rs` (with its deep-nesting fixture) reads every `.rs` file under `ladybug/` without resolving declarations. They already recurse into nested production directories; `migration/` is the first nested production directory and `migration.rs` holds no `#[cfg(test)] mod` because the spawn guard treats a test-gated child of a production module other than the root as production code.
 
+## Amendments (M4)
+
+The plan is `docs/superpowers/plans/2026-12-24-ladybug-m4-search-vector-read-plan.md`; the owner approved its decisions on 2026-12-24.
+
+- **Search in two files (D-M4-1).** `search.rs` and `lexical.rs`. `lexical.rs` may import from `search.rs` through the root; `search.rs` never imports from `lexical.rs`.
+- **`vector_store.rs` limit (D-M4-5).** The limit is a fixed 5,200 lines, up from 4,985. This edits a threshold after measuring: the block was 5,084 lines when the limit was amended, and the growth predates M4. The baseline artifact keeps 4,985 as a record of the old tree. The block moves whole and its body is not split.
+- **Root rewrites before the moves.** Inside the vector store block, `crate::store::ladybug::KnownIds::new` becomes `KnownIds::new`, and `alias_race_hook::pause_if_armed` becomes `pause_if_armed` with a root `#[cfg(test)] use self::alias_race_hook::pause_if_armed;`. They land in their own PR, never inside a move.
+- **Test-only imports.** A child file reaches a test-only root item through `#[cfg(test)] use super::…`; the item is declared in, or re-exported by, the root under `#[cfg(test)]`.
+- **Diagnostic changes (D-M4-7).** In moved code, `tracing` targets gain the module name, and the direct `std::panic::Location::caller()` call in `export_database` reports `vector_store.rs`. No `#[track_caller]` attribute moves. No existing test checks moved diagnostic output, so each PR lists its affected sites.
+- **What stays in the root for #886.** Everything the M4 plan's scope table does not name, notably the mixed `impl LadybugStore` blocks, `impl AsAny`, `zero_vector_str`, `materialize_stub_file_node`, `retire_replaced_stubs`, `READ_TURNS_BUSY` with its test lock, and the statics declared inside macros (`SEARCH_PAUSE`, `TURN_WAIT`, `LEXICAL_PUBLISH_AFTER_HYDRATION`, `BRIDGE_ENRICHMENT_TEST_ACTIVE`). The test-only types `FormScanCounts`, `FormScanClock` and `TestCleanupDir` belong to #885.
+
 ## Baseline artifacts
 
 Baseline artifacts live under `docs/superpowers/plans/`:
@@ -114,7 +126,7 @@ Each slice is one PR, independently green and revertible. Dependent slices rever
 
 Code acceptance per slice: normalized item hash equality (or approved map), compile-time API/visibility probe, test manifest parity, zero ignored tests, mutation-proven source guards, `cargo fmt --all` followed by `git diff --exit-code`, required CI checks, and `scripts/remediation-eval.sh` for affected suites.
 
-Refactor outcome after slices: root and module line/byte budgets, test file sizes, manifest coverage, guard mutation catch rate, changed files/lines per PR, and a fixed historical merge-conflict replay. These are measured against frozen baselines; thresholds cannot be edited after seeing results. Context-burden reduction remains unclaimed unless a later pre-registered measurement exists.
+Refactor outcome after slices: root and module line/byte budgets, test file sizes, manifest coverage, guard mutation catch rate, changed files/lines per PR, and a fixed historical merge-conflict replay. These are measured against frozen baselines; thresholds cannot be edited after seeing results, with one owner-approved exception recorded under Amendments (M4). Context-burden reduction remains unclaimed unless a later pre-registered measurement exists.
 
 Anti-gaming: baseline artifacts from clean base, immutable hashes, no threshold/name edits to pass, negative controls, root plus child scanning, no comment-only checks, and separate behavior-test verdicts from refactor metrics.
 

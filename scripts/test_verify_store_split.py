@@ -126,7 +126,10 @@ EXPECTED_EVAL_CONTRACT = {
     "layout": {
         "root_max_lines": 500,
         "module_max_lines": 2000,
-        "exceptions": {"src/store/ladybug/vector_store.rs": 4985},
+        "exceptions": {"src/store/ladybug/vector_store.rs": 5200},
+        "exception_amendments": [
+            "2026-12-24, owner approved (M4 decision D-M4-5): the vector_store.rs exception moved from 4985 to a fixed 5200 before any M4 move. The block measured 5084 lines; the growth predates M4."
+        ],
         "forbidden": ["include!", "src/store/ladybug/mod.rs"],
     },
     "code_acceptance": {
@@ -7815,12 +7818,12 @@ class LayoutGuardTests(unittest.TestCase):
     def test_layout_oversize_module_and_vector_store_exception(self) -> None:
         write(self.root, "src/store/ladybug.rs", "mod big;\nmod vector_store;\n")
         write_lines(self.root, "src/store/ladybug/big.rs", 2001)
-        write_lines(self.root, "src/store/ladybug/vector_store.rs", 4985)
+        write_lines(self.root, "src/store/ladybug/vector_store.rs", 5200)
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
         oversize = [v for v in doc["violations"] if v["rule"] == "oversize_module"]
         self.assertEqual([v["path"] for v in oversize], ["src/store/ladybug/big.rs"])
 
-        write_lines(self.root, "src/store/ladybug/vector_store.rs", 4986)
+        write_lines(self.root, "src/store/ladybug/vector_store.rs", 5201)
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
         oversize = [v for v in doc["violations"] if v["rule"] == "oversize_module"]
         self.assertEqual(
@@ -7830,10 +7833,67 @@ class LayoutGuardTests(unittest.TestCase):
 
         (self.root / "src/store/ladybug/big.rs").unlink()
         write(self.root, "src/store/ladybug.rs", "mod vector_store;\n")
-        write_lines(self.root, "src/store/ladybug/vector_store.rs", 4985)
+        write_lines(self.root, "src/store/ladybug/vector_store.rs", 5200)
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 0)
         self.assertEqual(doc["violations"], [])
         self.assertEqual(doc["counts"]["by_rule"]["oversize_module"], 0)
+
+    def test_only_checks_named_files_and_nothing_else(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "mod big;\n")
+        write_lines(self.root, "src/store/ladybug.rs", 600)
+        write_lines(self.root, "src/store/ladybug/big.rs", 2001)
+        write_lines(self.root, "src/store/ladybug/named.rs", 2000)
+        doc = self.parse_layout(
+            run_layout(self.root, "--only", "src/store/ladybug/named.rs"), 0
+        )
+        self.assertEqual(doc["violations"], [])
+        self.assertEqual(
+            [entry["path"] for entry in doc["files"]],
+            ["src/store/ladybug/named.rs"],
+        )
+        write_lines(self.root, "src/store/ladybug/named.rs", 2001)
+        doc = self.parse_layout(
+            run_layout(self.root, "--only", "src/store/ladybug/named.rs"), 1
+        )
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [("oversize_module", "src/store/ladybug/named.rs")],
+        )
+
+    def test_only_honours_the_vector_store_exception(self) -> None:
+        rel = "src/store/ladybug/vector_store.rs"
+        write_lines(self.root, rel, 5200)
+        self.parse_layout(run_layout(self.root, "--only", rel), 0)
+        write_lines(self.root, rel, 5201)
+        self.parse_layout(run_layout(self.root, "--only", rel), 1)
+
+    def test_only_skips_missing_files_unless_all_are_required(self) -> None:
+        rel = "src/store/ladybug/absent.rs"
+        doc = self.parse_layout(run_layout(self.root, "--only", rel), 0)
+        self.assertEqual(doc["files"], [])
+        result = run_layout(self.root, "--only", rel, "--require-all")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"missing required file: {rel}", result.stderr)
+
+    def test_only_refuses_bad_paths_and_flag_combinations(self) -> None:
+        rel = "src/store/ladybug/named.rs"
+        write_lines(self.root, rel, 1)
+        link = self.root / "src/store/ladybug/link.rs"
+        link.symlink_to(self.root / rel)
+        cases = {
+            "outside": (("--only", "src/store/other.rs"), "outside"),
+            "dotdot": (("--only", "src/store/ladybug/../ladybug/named.rs"), "invalid"),
+            "duplicate": (("--only", rel, rel), "duplicate"),
+            "symlink": (("--only", "src/store/ladybug/link.rs"), "symlink"),
+            "require-all alone": (("--require-all",), "needs --only"),
+            "with enforce": (("--only", rel, "--enforce"), "cannot be combined"),
+            "with cycles": (("--only", rel, "--enforce-cycles"), "cannot be combined"),
+        }
+        for name, (args, needle) in cases.items():
+            with self.subTest(name):
+                result = run_layout(self.root, *args)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(needle, result.stderr)
 
     def test_layout_config_overrides_budgets_and_exceptions(self) -> None:
         write(self.root, "src/store/ladybug.rs", "mod thing;\n")
@@ -9544,7 +9604,14 @@ class BaselineArtifactTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", scripts_job)
         self.assertIn("bash scripts/test-verify-store-split.sh", scripts_job)
         self.assertIn(
-            "python3 scripts/verify-store-split.py layout --root .", scripts_job
+            "python3 scripts/verify-store-split.py layout --root . --enforce-cycles\n",
+            scripts_job,
+        )
+        self.assertIn(
+            "python3 scripts/verify-store-split.py layout --root . --only "
+            "src/store/ladybug/{intake,graph_read,files,search,lexical,"
+            "vector_store}.rs\n",
+            scripts_job,
         )
         # Production moves are proven by the conservation gate. The pinned M1
         # approved-delta step was retired in M2a: any production move failed it.
