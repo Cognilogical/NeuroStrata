@@ -4285,6 +4285,22 @@ def _use_tree(
     return [(tuple(path), False)], i
 
 
+def _reaches_inside(path: tuple, child_bound: set[str]) -> bool:
+    """Whether a `use` leaf could name anything under ladybug."""
+    ladybug = ("crate",) + _CYCLE_ROOT
+    # `$crate`, or a fragment the macro's caller fills in.
+    if "$" in path or path[:1] in (("super",), ("self",)):
+        return True
+    if "store" in path and "ladybug" in path:
+        return True
+    if path[:1] != ("crate",):
+        return False
+    target = path[:-1] if path[-1] in ("*", "self") else path
+    return target in (ladybug[:1], ladybug[:2]) or (
+        path[:2] == ladybug[:2] and path[-1] in child_bound
+    )
+
+
 def find_import_edges(root_arg: str) -> tuple[list[str], dict[str, set[str]]]:
     """Refused import forms in the store's modules, and the edges the rest give.
 
@@ -4435,8 +4451,13 @@ def find_import_edges(root_arg: str) -> tuple[list[str], dict[str, set[str]]]:
                 refuse(item, line, word)
             elif word == "extern" and ahead[:1] == ["crate"]:
                 refuse(item, line, "extern crate")
-            elif word == "use" and ahead[:1] in (["super"], ["self"]):
-                refuse(item, line, f"{ahead[0]}:: outside a use")
+            elif word == "use":
+                # Only a module-level `use` may name another module, so a body's
+                # is read whole: braces can split any path.
+                for path, _ in _use_tree(words, i + 1, ())[0]:
+                    if path and _reaches_inside(path, from_children):
+                        shown = "::".join(path)
+                        refuse(item, line, f"import inside a body: {shown}")
             elif in_root and word in from_children and words[i - 1] != "::":
                 refuse(item, line, f"root macro names a child item: {word}")
 
