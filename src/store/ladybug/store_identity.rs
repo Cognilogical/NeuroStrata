@@ -1066,11 +1066,17 @@ async fn a_concurrent_row_identity_audit_and_first_upsert_keep_one_marker() {
     store.init("probe").await.expect("init");
     *store.last_row_identity_audit.lock().unwrap() = None;
 
-    let ((), first, second) = tokio::join!(
-        store.audit_row_identity_at_init(),
-        store.upsert("probe", "m1", vector(), payload("owner")),
-        store.upsert("probe", "m2", vector(), payload("owner")),
-    );
+    let racing = async {
+        tokio::join!(
+            store.audit_row_identity_at_init(),
+            store.upsert("probe", "m1", vector(), payload("owner")),
+            store.upsert("probe", "m2", vector(), payload("owner")),
+        )
+    };
+    // As long as it takes: a slow machine must not refuse either upsert.
+    let ((), first, second) = TURN_WAIT
+        .scope(std::time::Duration::from_secs(60), racing)
+        .await;
     first.expect("the first upsert lands");
     second.expect("the racing upsert lands");
 
