@@ -1,4 +1,4 @@
-//! Session lifecycle reports, served as `POST /session/event`.
+//! Session lifecycle reports, served by the MCP tool `neurostrata_session_report`.
 //!
 //! A harness plugin reports that a session started (perhaps replacing an
 //! earlier session in the same harness process, as `/clear` does), ended, or
@@ -58,7 +58,7 @@ const OCCURRED_AT_MAX_CEILING_SECS: i64 = 86_400;
 /// A reason is a short opaque label; a longer one is cut, not refused.
 const REASON_MAX_CHARS: usize = 64;
 /// The `skipped` reason of a report whose folder the namespace does not own;
-/// the route answers it with HTTP 403.
+/// the plugin reads it as a report to drop, not to retry.
 pub const FOLDER_NOT_AUTHORIZED: &str = "folder not authorized";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,7 +477,8 @@ async fn session_authorized_for_mutation(
         return Ok(false);
     }
     // Propagate scan failures so the caller returns a retryable store error
-    // (503) instead of a skipped 200 that would discard the report.
+    // (an `error` reply, which the plugin keeps) instead of a `skipped` reply
+    // that would discard the report.
     let rows = in_progress_tasks(store, namespace, now).await?;
     // The folder is already authorized for the namespace. Require that the
     // named session actually holds an in-progress claim in this namespace so
@@ -2217,7 +2218,7 @@ pub(crate) mod tests {
 
     /// A store that fails its writes or its listing on demand. With
     /// `fail_write_id` set, only that one task's write fails — the partial
-    /// landing a 503 mid-report produces (P2-12).
+    /// landing an `error` reply mid-report produces (P2-12).
     pub(crate) struct FlakyStore {
         pub(crate) inner: Arc<dyn VectorStore>,
         pub(crate) fail_writes: AtomicBool,
@@ -3435,7 +3436,7 @@ pub(crate) mod tests {
             .count()
     }
 
-    /// A report sent again (a lost answer, a 503 after part of it landed,
+    /// A report sent again (a lost answer, an `error` reply after part of it landed,
     /// two runners flushing one queue) writes its handoff once: for a
     /// compaction, which keeps the claim, and for the end of a claim that was
     /// already stale, which is noted but not ended.
@@ -5637,7 +5638,7 @@ pub(crate) mod tests {
     }
 
     /// P3-15: a start that races the predecessor's in-flight end applies
-    /// nothing, answers retryably (503), and hands over on replay.
+    /// nothing, answers with an `error` reply (kept and retried), and hands over on replay.
     #[tokio::test]
     async fn a_start_racing_an_in_flight_end_is_retried_not_lost() {
         let f = fixture().await;

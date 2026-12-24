@@ -2437,8 +2437,10 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                             }
                         }
                         // Plugin-only: dispatched here but never listed in
-                        // tools/list, so agents do not see it.
-                        SESSION_REPORT_TOOL => {
+                        // tools/list, so agents do not see it. The literal (equal to
+                        // SESSION_REPORT_TOOL) lets the release-reference and
+                        // capability checks find the tool from its arm.
+                        "neurostrata_session_report" => {
                             let reply = crate::task::session_events::handle_report(
                                 arguments.get("report").unwrap_or(&Value::Null),
                                 store.clone(),
@@ -3560,7 +3562,7 @@ async fn file_touch_plan(
             _ => {}
         }
         // A new epoch begins with the session's lifecycle report
-        // (POST /session/event); here the epoch is kept, or a session's
+        // (`neurostrata_session_report`); here the epoch is kept, or a session's
         // first one opened. A call with nothing to look up and nothing to
         // give back records nothing, so it must not open (and LRU-evict)
         // a scope either (F0386).

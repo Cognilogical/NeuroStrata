@@ -6090,7 +6090,7 @@ mod tests {
         }
     }
 
-    /// A lifecycle report through the daemon's route empties the very ledger
+    /// A lifecycle report through the `neurostrata_session_report` call empties the very ledger
     /// the /mcp file touch reads, for the session and its subagents, and
     /// leaves another session alone; a case variant of the stored namespace
     /// reaches the same scope.
