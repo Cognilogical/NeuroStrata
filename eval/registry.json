@@ -986,6 +986,24 @@
       "thresholds": {
         "ignored": 0
       }
+    },
+    "store-test-strength": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::identity_properties -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_identity::the_store_identity_marker_writer_is_idempotent_and_single_row -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_identity::a_concurrent_row_identity_audit_and_first_upsert_keep_one_marker -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::row_identity_audit_reinit_retries_on_the_schema_ready_path -- --exact --test-threads=1"
+      ],
+      "tests": [
+        "store::ladybug::identity_properties::classify_row_identity_matches_the_namespace_rules",
+        "store::ladybug::identity_properties::embedding_identity_refusal_between_survives_anyhow",
+        "store::ladybug::store_identity::the_store_identity_marker_writer_is_idempotent_and_single_row",
+        "store::ladybug::store_identity::a_concurrent_row_identity_audit_and_first_upsert_keep_one_marker",
+        "store::ladybug::tests::row_identity_audit_reinit_retries_on_the_schema_ready_path"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
     }
   }
 }
