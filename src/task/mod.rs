@@ -7565,7 +7565,13 @@ async fn build_task_graph_context_with_rules(
     ends.sort();
     ends.dedup();
     if !ends.is_empty() {
-        let hidden: Option<HashSet<String>> = match store.get_many(&[namespace], &ends).await {
+        // A metadata edge may name a `global` row, as a saved block does.
+        let edge_namespaces: Vec<&str> = if namespace == "global" {
+            vec![namespace]
+        } else {
+            vec![namespace, "global"]
+        };
+        let hidden: Option<HashSet<String>> = match store.get_many(&edge_namespaces, &ends).await {
             Ok(rows) => Some(
                 rows.into_iter()
                     .filter(|(_, row)| !row_is_visible(rules.visibility, row))
@@ -48416,7 +48422,7 @@ exit 0
                 vec![0.5f32; 4],
                 row(
                     "edge probe alpha",
-                    json!({ "governs": ["edge-secret", "src/open.rs"] }),
+                    json!({ "governs": ["edge-secret", "edge-global-secret", "src/open.rs"] }),
                 ),
             )
             .await
@@ -48427,6 +48433,16 @@ exit 0
                 "edge-secret",
                 vec![-0.5f32; 4],
                 row("unrelated zzz", json!({ "visible_to": ["alice"] })),
+            )
+            .await
+            .unwrap();
+        store.init("global").await.expect("init global");
+        store
+            .upsert(
+                "global",
+                "edge-global-secret",
+                vec![-0.5f32; 4],
+                row("unrelated yyy", json!({ "visible_to": ["alice"] })),
             )
             .await
             .unwrap();
@@ -48464,6 +48480,10 @@ exit 0
         let (bob, _) = for_principal("bob").await;
         assert!(targets(&bob).iter().any(|t| t == "src/open.rs"), "{bob}");
         assert!(!targets(&bob).iter().any(|t| t == "edge-secret"), "{bob}");
+        assert!(
+            !targets(&bob).iter().any(|t| t == "edge-global-secret"),
+            "{bob}"
+        );
         let (saved, _) = context_with_hit("edge-hit", || {
             build_task_graph_context_public(&store, "OnceNs", "task-1", &[0.5f32; 4], &task)
         })
