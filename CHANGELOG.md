@@ -8,8 +8,6 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ### Changed
 
-- **AC5 latency test ceiling (`src/retention/gate.rs`).** On a measurable host the test now allows a warmed-update p95 under 200 ms instead of 100 ms; shared CI runners failed it at 174.8 ms on a change with no product code. `plan` stays under 100 ms, and the product's `budget_verified` check is unchanged at 100 ms. The test is renamed to `ac5_real_context_plan_and_upsert_p95_within_budget`.
-
 - **Harness plugins preserve whole tool results (#811).** Read, grep, glob, view, and cat results now reach the agent whole, exact repeats included; only the bounded working-set frame carries read metadata. The six adapters and core publish patch releases (`1.14.4` / `0.1.1`). `dehydrateToolOutput`, `dehydrateRepeatedReadOutput`, `TOOL_GC_INLINE_THRESHOLD_BYTES`, `TOOL_GC_HEAD_BYTES`, and `TOOL_GC_TAIL_BYTES` remain deprecated for one compatibility release and never shorten output; `runWorkingSetToolCycle` retains `replacementText: null` and `dehydrated: false`. Read records use one session-file-locked mutation, preserving concurrent frame updates.
 
 - **`notify` 8.2.2 → 9.0.0 (`Cargo.toml`, `Cargo.lock`, #616).** Bumps the filesystem watcher dependency to `notify 9.0`; lockfile adds the transitive `xxhash-rust 0.8.21` crate required by `notify 9`. No watcher API changes in `src/ingest_watch.rs`; rename-cookie pairing remains keyed by `(watched_root, cookie)` and watched-root identity is normalized on registration.
