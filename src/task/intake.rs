@@ -840,12 +840,6 @@ mod tests {
         assert_eq!(got[0].title, "Fix login");
     }
 
-    /// End-to-end probe of the IntakeStore handlers against a real temp
-    /// `LadybugStore`: intake twice, then list receipts and candidates both
-    /// unpaged and paged (`limit: 1, offset: 1`), then resolve a candidate.
-    /// Guards the LIMIT syntax: `OFFSET` is not Ladybug Cypher, so any output
-    /// containing "parser exception" (or an ERROR from the underlying query)
-    /// fails here.
     /// Only the `disposition` filter is sent: a `review_state` filter would
     /// hide a listing that ignores the disposition.
     #[tokio::test]
@@ -909,6 +903,12 @@ mod tests {
         assert_eq!(pending["candidates"][0]["id"], json!(ids[1]), "{out}");
     }
 
+    /// End-to-end probe of the IntakeStore handlers against a real temp
+    /// `LadybugStore`: intake twice, then list receipts and candidates both
+    /// unpaged and paged (`limit: 1, offset: 1`), then resolve a candidate.
+    /// Guards the LIMIT syntax: `OFFSET` is not Ladybug Cypher, so any output
+    /// containing "parser exception" (or an ERROR from the underlying query)
+    /// fails here.
     #[tokio::test]
     async fn handle_intake_round_trips_receipts_candidates_and_pagination() {
         use serde_json::json;

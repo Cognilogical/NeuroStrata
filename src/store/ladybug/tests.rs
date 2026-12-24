@@ -24171,6 +24171,7 @@ async fn process_crash_during_non_cas_publication_recovers_old_or_committed_gene
             }
             if std::time::Instant::now() >= deadline {
                 let _ = child.kill();
+                let _ = child.wait();
                 panic!("the child did not reach the {phase} barrier within the deadline");
             }
             std::thread::sleep(std::time::Duration::from_millis(20));

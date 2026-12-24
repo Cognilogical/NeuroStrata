@@ -3445,6 +3445,7 @@ fn check_raw_distance_semantic_contract(
             return Err(format!("traits.rs must declare the contract name: {name}"));
         }
     }
+    check_exact_content_item(modules)?;
     Ok(())
 }
 
@@ -3481,14 +3482,14 @@ fn raw_distance_lane_source_carries_the_semantic_contract() {
     let traits = std::fs::read_to_string("src/traits.rs").expect("traits.rs readable");
     check_raw_distance_semantic_contract(&sources, &traits)
         .unwrap_or_else(|error| panic!("{error}"));
-    check_exact_content_item(&sources).unwrap_or_else(|error| panic!("{error}"));
 }
 
 fn valid_lane_source() -> &'static str {
     "const EXACT: &str = \"AND m.content = '{}'\";\n\
      const ORDER: &str = \"ORDER BY dist ASC, m.id ASC\";\n\
      const DIST: &str = \"array_distance(m.embedding, {})\";\n\
-     const DECIMAL: &str = \"0.0\";\n"
+     const DECIMAL: &str = \"0.0\";\n\
+     fn find_active_exact_content() { let q = \"AND m.content = '{}'\"; }\n"
 }
 
 fn valid_traits_source() -> &'static str {
