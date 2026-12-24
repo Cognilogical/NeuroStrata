@@ -10981,37 +10981,39 @@ describe('guard_validate cwd/worktree propagation + shell mutation exemption', (
     }
   })
 
-  it('Breath counter: read-only ls stays put, rm bumps it', async () => {
-    const { server, url } = await createMockDaemonServer()
-    try {
-      resetClientForTesting()
-      await initialize({
-        config: {
-          namespace: 'guard-breath-ns',
-          endpoint: url,
-          bearerToken: 'tok',
-          strictMode: true,
-          requestTimeoutMs: 2000
-        },
-        tool: { hook: async () => {} },
-        hooks: {}
-      })
-      const bash = (command) =>
-        handleHookEvent({
-          hook_event_name: 'PreToolUse',
-          tool_name: 'Bash',
-          tool_input: { command }
+  for (const strictMode of [true, false]) {
+    it(`Breath counter: read-only ls stays put, rm bumps it (strictMode ${strictMode})`, async () => {
+      const { server, url } = await createMockDaemonServer()
+      try {
+        resetClientForTesting()
+        await initialize({
+          config: {
+            namespace: 'guard-breath-ns',
+            endpoint: url,
+            bearerToken: 'tok',
+            strictMode,
+            requestTimeoutMs: 2000
+          },
+          tool: { hook: async () => {} },
+          hooks: {}
         })
-      const before = getTrackingState().mutationsSinceNote
-      await bash('ls -la')
-      assert.equal(getTrackingState().mutationsSinceNote, before)
-      await bash('rm x')
-      assert.equal(getTrackingState().mutationsSinceNote, before + 1)
-    } finally {
-      server.close()
-      resetModuleState()
-    }
-  })
+        const bash = (command) =>
+          handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Bash',
+            tool_input: { command }
+          })
+        const before = getTrackingState().mutationsSinceNote
+        await bash('ls -la')
+        assert.equal(getTrackingState().mutationsSinceNote, before)
+        await bash('rm x')
+        assert.equal(getTrackingState().mutationsSinceNote, before + 1)
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    })
+  }
 })
 
 // ──────────────────────────────────────────────────────────────────────
