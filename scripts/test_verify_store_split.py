@@ -7449,6 +7449,44 @@ class ModuleCycleTests(unittest.TestCase):
         )
         self.assertEqual(self.cycles(0), [])
 
+    def test_locally_defined_name_shadows_a_glob_import(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::b::g;\n",
+            a="use super::*;\npub fn g() {}\npub fn f() { g() }\n",
+            b="use super::a::f;\npub fn g() { f() }\n",
+        )
+        self.assertEqual(self.cycles(0), [])
+
+    def test_method_name_is_not_a_reference(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::b::g;\n",
+            a="use super::*;\npub struct S;\nimpl S { pub fn g(&self) {} }\npub fn f() {}\n",
+            b="use super::a::f;\npub fn g() { f() }\n",
+        )
+        self.assertEqual(self.cycles(0), [])
+
+    def test_test_gated_parts_of_a_production_item_are_ignored(self) -> None:
+        for part in (
+            "#[cfg(test)]\n    fn probe(&self) { super::b::g() }",
+            "pub fn run(&self) { #[cfg(test)]\n        { super::b::g(); } }",
+            "pub fn run(&self) { #[cfg(test)]\n        super::b::g(); }",
+        ):
+            with self.subTest(part=part):
+                self.tree(
+                    "mod a;\nmod b;\n",
+                    a=f"pub struct S;\nimpl S {{\n    {part}\n}}\npub fn f() {{}}\n",
+                    b="pub fn g() { super::a::f() }\n",
+                )
+                self.assertEqual(self.cycles(0), [])
+
+    def test_reference_after_a_test_gated_part_still_counts(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="pub fn f() {\n    #[cfg(test)]\n    let x = 1;\n    super::b::g()\n}\n",
+            b="pub fn g() { super::a::f() }\n",
+        )
+        self.assertEqual(len(self.cycles(1)), 1)
+
     def test_cfg_that_requires_test_is_ignored(self) -> None:
         for predicate in ("all(test, unix)", "any(test)", "any(all(unix, test), test)"):
             with self.subTest(predicate=predicate):

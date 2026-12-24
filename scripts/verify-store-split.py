@@ -4234,6 +4234,39 @@ def _is_test_only(tokens: list[Token]) -> bool:
     return False
 
 
+def _without_test_parts(tokens: list[Token]) -> list[Token]:
+    """*tokens* without the members and statements that only `test` compiles."""
+    kept: list[Token] = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i].text != "#" or [t.text for t in tokens[i + 1 : i + 2]] != ["["]:
+            kept.append(tokens[i])
+            i += 1
+            continue
+        end = match_delim(tokens, i + 1)
+        if not _is_test_only(tokens[i:end]):
+            kept.extend(tokens[i:end])
+            i = end
+            continue
+        # Drop what the attribute gates: up to its `;` or `,`, or past its block,
+        # and never past the delimiter that closes the enclosing item.
+        i = end
+        while i < len(tokens):
+            text = tokens[i].text
+            if text == "{":
+                i = match_delim(tokens, i)
+                break
+            if text in ("(", "["):
+                i = match_delim(tokens, i)
+                continue
+            if text in (")", "]", "}"):
+                break
+            i += 1
+            if text in (";", ","):
+                break
+    return kept
+
+
 def _use_leaves(texts: list[str], i: int, prefix: tuple) -> tuple[list, int]:
     """Leaves of one use tree as (path, bound name); a glob is bound to `*`."""
     path = list(prefix)
@@ -4319,7 +4352,7 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
         module = item["module"]
         texts = [
             t.text
-            for t in tokens_by_key[item["key"]]
+            for t in _without_test_parts(tokens_by_key[item["key"]])
             if t.kind not in ("doc", "doc_inner")
         ]
         if item["kind"] == "use":
@@ -4344,7 +4377,8 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
         for index, text in enumerate(texts):
             if text[:1].isalpha() or text[:1] == "_":
                 previous = texts[index - 1] if index else ""
-                if previous not in (".", "::"):
+                # A name after `fn`, `struct` and the like is being declared.
+                if previous not in (".", "::", *_CYCLE_DEF_KINDS):
                     bare.setdefault(module, set()).add(text)
             if text != "::" or index == 0:
                 continue
@@ -4404,7 +4438,9 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
         return current
 
     for module, source in globs:
-        for name in bare.get(module, ()):
+        # What the module declares or imports by name shadows what a glob brings.
+        local = defines.get(module, set()) | set(exports.get(module, {}))
+        for name in bare.get(module, set()) - local:
             if (
                 name in exports.get(source, {})
                 or name in defines.get(source, ())
@@ -4412,7 +4448,7 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
             ):
                 references.append((module, tuple(source.split("::")) + (name,)))
         for path in unresolved.get(module, ()):
-            if path and f"{source}::{path[0]}" in modules:
+            if path and path[0] not in local and f"{source}::{path[0]}" in modules:
                 references.append((module, tuple(source.split("::")) + path))
 
     root = "::".join(_CYCLE_ROOT)
