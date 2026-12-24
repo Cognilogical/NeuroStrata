@@ -9792,10 +9792,11 @@ async fn a_primary_key_rebuild_preserves_the_schema_rows_and_edge_properties() {
     );
 }
 
-/// M3b-3: `RenameLog::rollback` runs the reverse-order rename statements, so a
-/// failed swap restores the original tables and rows.
-#[test]
-fn rename_log_rollback_restores_every_applied_rename() {
+/// M3b-3: a swap that fails after its renames is undone by
+/// `RenameLog::rollback`. The raw database is read before any reopen, whose
+/// recovery would otherwise hide a missing rollback.
+#[tokio::test]
+async fn a_failed_rebuild_swap_restores_the_original_tables() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.lbug");
     seed(
@@ -9806,43 +9807,18 @@ fn rename_log_rollback_restores_every_applied_rename() {
             &insert_row("src/main.rs", Some("alpha"), "{}"),
         ],
     );
+
+    let store = open(&db);
+    let faults = FaultGuard::arm(&store, &[fault_injection::Fault::RebuildAfterSwap]);
+    store
+        .init("alpha")
+        .await
+        .expect_err("the injected swap failure fails the open");
+    drop(faults);
+    drop(store);
+
     let raw = Database::new(&db, seed_config()).expect("raw reopen");
     let conn = Connection::new(&raw).expect("connection");
-    let mut renames = RenameLog::new();
-    renames
-        .apply(&conn, "Memory", LEGACY_NODE_TABLE)
-        .expect("rename the Memory table aside");
-    renames
-        .apply(&conn, "RELATES_TO", &legacy_rel_table("RELATES_TO"))
-        .expect("rename the relationship table aside");
-    assert!(
-        conn.query("CALL table_info('Memory') RETURN *").is_err(),
-        "precondition: Memory is renamed aside"
-    );
-
-    renames.rollback(&conn);
-
-    assert!(
-        conn.query("CALL table_info('Memory') RETURN *").is_ok(),
-        "rollback restores the original Memory table name"
-    );
-    assert!(
-        conn.query("CALL table_info('RELATES_TO') RETURN *").is_ok(),
-        "rollback restores the original relationship table name"
-    );
-    assert!(
-        conn.query(&format!("CALL table_info('{LEGACY_NODE_TABLE}') RETURN *"))
-            .is_err(),
-        "rollback removes the Memory backup name"
-    );
-    assert!(
-        conn.query(&format!(
-            "CALL table_info('{}') RETURN *",
-            legacy_rel_table("RELATES_TO")
-        ))
-        .is_err(),
-        "rollback removes the relationship backup name"
-    );
     let mut pk_columns = Vec::new();
     for row in conn
         .query("CALL table_info('Memory') RETURN *")
@@ -9858,19 +9834,20 @@ fn rename_log_rollback_restores_every_applied_rename() {
     assert_eq!(
         pk_columns,
         vec!["name".to_string()],
-        "rollback preserves the original composite-key schema"
+        "the original composite-key table is back under its name"
     );
-    let mut rows = conn
-        .query("MATCH (m:Memory) RETURN count(m)")
-        .expect("restored row count query");
-    let count = rows
-        .next()
-        .map(|row| row.row_result())
-        .transpose()
-        .expect("row count result")
-        .and_then(|row| match row.first() {
-            Some(lbug::Value::Int64(count)) => Some(*count),
-            _ => None,
-        });
-    assert_eq!(count, Some(1), "the legacy row survives the rollback");
+    assert!(
+        conn.query("CALL table_info('RELATES_TO') RETURN *").is_ok(),
+        "the original relationship table is back under its name"
+    );
+    for backup in [
+        LEGACY_NODE_TABLE.to_string(),
+        legacy_rel_table("RELATES_TO"),
+    ] {
+        assert!(
+            conn.query(&format!("CALL table_info('{backup}') RETURN *"))
+                .is_err(),
+            "no backup name is left behind: {backup}"
+        );
+    }
 }

@@ -995,7 +995,7 @@
         "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::row_identity_audit_reinit_retries_on_the_schema_ready_path -- --exact --test-threads=1",
         "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::fresh_store_schema_matches_memory_table_ddl -- --exact --test-threads=1",
         "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::a_primary_key_rebuild_preserves_the_schema_rows_and_edge_properties -- --exact --test-threads=1",
-        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::rename_log_rollback_restores_every_applied_rename -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::a_failed_rebuild_swap_restores_the_original_tables -- --exact --test-threads=1",
         "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::a_failed_publication_restores_the_previous_generation -- --exact --test-threads=1"
       ],
       "tests": [
@@ -1006,7 +1006,7 @@
         "store::ladybug::tests::row_identity_audit_reinit_retries_on_the_schema_ready_path",
         "store::ladybug::store_migration::fresh_store_schema_matches_memory_table_ddl",
         "store::ladybug::store_migration::a_primary_key_rebuild_preserves_the_schema_rows_and_edge_properties",
-        "store::ladybug::store_migration::rename_log_rollback_restores_every_applied_rename",
+        "store::ladybug::store_migration::a_failed_rebuild_swap_restores_the_original_tables",
         "store::ladybug::store_migration::a_failed_publication_restores_the_previous_generation"
       ],
       "thresholds": {

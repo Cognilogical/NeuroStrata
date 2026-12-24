@@ -1,14 +1,10 @@
-diff --git a/src/store/ladybug.rs b/src/store/ladybug.rs
 --- a/src/store/ladybug.rs
 +++ b/src/store/ladybug.rs
-@@ -14348,9 +14348,7 @@
- 
-     fn rollback(&mut self, conn: &Connection) {
-         for (from, to) in self.0.drain(..).rev() {
--            if let Err(error) = conn.query(&format!("ALTER TABLE {to} RENAME TO {from}")) {
--                tracing::warn!("rollback rename {to} -> {from} failed: {error}");
--            }
-+            let _ = (from, to);
-         }
+@@ -14884,7 +14884,6 @@
+         Ok(())
+     })();
+     if let Err(error) = swap {
+-        renames.rollback(conn);
+         return Err(error);
      }
- }
+ 
