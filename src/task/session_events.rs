@@ -1954,7 +1954,7 @@ pub(crate) fn handoffs_for(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::guard::testkit::StubEmbedder;
     use crate::traits::{Embedder, MemoryPayload};
@@ -2233,11 +2233,11 @@ mod tests {
     /// A store that fails its writes or its listing on demand. With
     /// `fail_write_id` set, only that one task's write fails — the partial
     /// landing a 503 mid-report produces (P2-12).
-    struct FlakyStore {
-        inner: Arc<dyn VectorStore>,
-        fail_writes: AtomicBool,
-        fail_list: AtomicBool,
-        fail_write_id: std::sync::Mutex<Option<String>>,
+    pub(crate) struct FlakyStore {
+        pub(crate) inner: Arc<dyn VectorStore>,
+        pub(crate) fail_writes: AtomicBool,
+        pub(crate) fail_list: AtomicBool,
+        pub(crate) fail_write_id: std::sync::Mutex<Option<String>>,
     }
 
     impl crate::traits::AsAny for FlakyStore {
