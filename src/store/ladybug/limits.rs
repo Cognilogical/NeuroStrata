@@ -137,20 +137,34 @@ pub(super) fn resolve_store_limits(
 /// panics instead of silently falling back to defaults.
 fn configured_store_limits() -> (Option<u64>, Option<u64>) {
     match crate::config::Config::default_path() {
-        Ok(path) if !path.exists() => (None, None),
-        Ok(path) => {
-            let config = crate::config::Config::load().unwrap_or_else(|e| {
-                panic!(
-                    "could not read {} for store limits, refusing to open without the configured                      cap: {e}. Fix the config, or remove it to use the built-in defaults.",
-                    path.display()
-                )
-            });
-            (config.store.buffer_pool_bytes, config.store.max_db_bytes)
-        }
+        Ok(path) => store_limits_from(&path),
         Err(e) => panic!(
             "could not determine the config path for store limits, refusing to open uncapped: {e}"
         ),
     }
+}
+
+/// The byte limits in the config at `path`. One read decides: a file that is
+/// not there means defaults, and any other failure refuses. A separate exists
+/// check could see a file that is gone by the time it is read.
+pub(super) fn store_limits_from(path: &std::path::Path) -> (Option<u64>, Option<u64>) {
+    match crate::config::Config::load_from(path) {
+        Ok(config) => (config.store.buffer_pool_bytes, config.store.max_db_bytes),
+        Err(e) if is_not_found(&e) => (None, None),
+        Err(e) => panic!(
+            "could not read {} for store limits, refusing to open without the configured cap: {e}. Fix the config, or remove it to use the built-in defaults.",
+            path.display()
+        ),
+    }
+}
+
+/// Whether a config load failed only because the file does not exist.
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// Resolve the limits from config plus environment, recording the pool in use
@@ -313,22 +327,9 @@ pub(super) fn compute_cap_lock_deadline(timeout: std::time::Duration) -> std::ti
 /// Whether a lock error is contention (someone else holds the lock) rather
 /// than a real I/O failure. A permission error, a vanished directory or a full
 /// disk must surface as itself: reporting it as "busy" sends the caller to
-/// retry a condition retrying cannot fix.
+/// retry a condition retrying cannot fix. The rule is shared in `util`.
 fn is_lock_contention(error: &std::io::Error) -> bool {
-    if error.kind() == std::io::ErrorKind::WouldBlock {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        matches!(
-            error.raw_os_error(),
-            Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+    crate::util::is_lock_contention(error)
 }
 
 /// Acquire the cross-process cap lock before `deadline`. Uses a try-lock loop
