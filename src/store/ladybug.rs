@@ -20956,12 +20956,6 @@ impl VectorStore for LadybugStore {
                 // A failed journal rollback must not move the pointer or remove
                 // the marker: the store is left in a state startup recovery can
                 // complete forward from, and it reports both failures (#M1).
-                if let Err(rollback_error) = journal.rollback(conn) {
-                    return Err(anyhow::anyhow!(
-                        "{original}; publication rollback failed and the reconciling marker \
-                         and pointer were left for startup recovery: {rollback_error}"
-                    ));
-                }
                 if !flipped {
                     // The pointer never moved, so nothing durable needs undoing;
                     // the only residue is the phase marker. If even that cannot
