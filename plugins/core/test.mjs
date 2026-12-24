@@ -1840,6 +1840,110 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
       resetModuleState()
     }
   })
+
+  it('Code Mode note reset canonicalizes a child session to its parent for Breath threshold (#965 child)', async () => {
+    const worktreeA = canonicalTempDir('ns-breath-child-exec-')
+    const worktreeB = canonicalTempDir('ns-breath-child-hook-')
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-parent',
+          session_id: 'ses-parent',
+          status: 'in_progress',
+          subagent_prompt_injection: 'PARENT'
+        }
+      ]
+    })
+    try {
+      resetClientForTesting()
+      let beforeHandler
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: {
+          hook: async (name, cb) => {
+            if (name === 'execute.before') beforeHandler = cb
+          }
+        },
+        hooks: {}
+      })
+      recordSessionParent('ses-child-exec', 'ses-parent')
+      recordSessionParent('ses-child-hook', 'ses-parent')
+
+      await beforeHandler({
+        tool: 'bash',
+        input: { command: 'echo exec-1' },
+        session_id: 'ses-child-exec',
+        worktree: worktreeA
+      })
+      const execPrime = counters.guardArgs.at(-1)
+      assert.equal(execPrime.session_id, 'ses-parent')
+      assert.equal(execPrime.active_task_id, 'task-parent')
+      assert.equal(execPrime.mutations_since_note, 0)
+
+      await beforeHandler({
+        tool: 'execute',
+        input: {
+          code: 'neurostrata_task_update({ id: "task-parent", note: "Breath exec" })'
+        },
+        session_id: 'ses-child-exec',
+        worktree: worktreeA
+      })
+      await beforeHandler({
+        tool: 'bash',
+        input: { command: 'echo exec-2' },
+        session_id: 'ses-child-exec',
+        worktree: worktreeA
+      })
+      assert.equal(
+        counters.guardArgs.at(-1).mutations_since_note,
+        0,
+        'execute.before Code Mode note resets the parent Breath scope for a child session'
+      )
+
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'echo hook-1' },
+        session_id: 'ses-child-hook',
+        cwd: worktreeB
+      })
+      const hookPrime = counters.guardArgs.at(-1)
+      assert.equal(hookPrime.session_id, 'ses-parent')
+      assert.equal(hookPrime.active_task_id, 'task-parent')
+      assert.equal(hookPrime.mutations_since_note, 0)
+
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'execute',
+        tool_input: {
+          code: 'neurostrata_task_update({ id: "task-parent", note: "Breath hook" })'
+        },
+        session_id: 'ses-child-hook',
+        cwd: worktreeB
+      })
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'echo hook-2' },
+        session_id: 'ses-child-hook',
+        cwd: worktreeB
+      })
+      assert.equal(
+        counters.guardArgs.at(-1).mutations_since_note,
+        0,
+        'handleHookEvent Code Mode note resets the parent Breath scope for a child session'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
 })
 
 // ──────────────────────────────────────────────────────────────────────

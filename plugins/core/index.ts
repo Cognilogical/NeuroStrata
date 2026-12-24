@@ -12110,8 +12110,10 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       inspection.taskCompleted ||
       inspection.note !== undefined
     ) {
+      const resetSession =
+        inspection.sessionId ?? hostSessionId ?? activeSessionId
       resetMutationsSinceNote(
-        inspection.sessionId ?? hostSessionId ?? activeSessionId,
+        resetSession ? callerSession(resetSession).sessionId : resetSession,
         inspection.id ?? activeTaskId,
         asString(args.worktree) ??
           asString(args.cwd) ??
@@ -12654,8 +12656,10 @@ export async function handleHookEvent(
         inspection.taskCompleted ||
         inspection.note !== undefined
       ) {
+        const resetSession =
+          inspection.sessionId ?? eventSessionId ?? activeSessionId
         resetMutationsSinceNote(
-          inspection.sessionId ?? eventSessionId ?? activeSessionId,
+          resetSession ? callerSession(resetSession).sessionId : resetSession,
           inspection.id ?? activeTaskId,
           asString(toolInput.worktree) ??
             asString(toolInput.cwd) ??

@@ -9818,7 +9818,8 @@ const executeBeforeHandler = async (input) => {
         if (inspection.taskClaimed ||
             inspection.taskCompleted ||
             inspection.note !== undefined) {
-            resetMutationsSinceNote(inspection.sessionId ?? hostSessionId ?? activeSessionId, inspection.id ?? activeTaskId, asString(args.worktree) ??
+            const resetSession = inspection.sessionId ?? hostSessionId ?? activeSessionId;
+            resetMutationsSinceNote(resetSession ? callerSession(resetSession).sessionId : resetSession, inspection.id ?? activeTaskId, asString(args.worktree) ??
                 asString(args.cwd) ??
                 asString(args.workdir) ??
                 asString(input?.args?.worktree) ??
@@ -10241,7 +10242,8 @@ export async function handleHookEvent(event) {
             if (inspection.taskClaimed ||
                 inspection.taskCompleted ||
                 inspection.note !== undefined) {
-                resetMutationsSinceNote(inspection.sessionId ?? eventSessionId ?? activeSessionId, inspection.id ?? activeTaskId, asString(toolInput.worktree) ??
+                const resetSession = inspection.sessionId ?? eventSessionId ?? activeSessionId;
+                resetMutationsSinceNote(resetSession ? callerSession(resetSession).sessionId : resetSession, inspection.id ?? activeTaskId, asString(toolInput.worktree) ??
                     asString(toolInput.cwd) ??
                     asString(toolInput.workdir) ??
                     asString(event.cwd) ??
