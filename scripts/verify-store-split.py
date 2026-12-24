@@ -4829,6 +4829,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     lay.add_argument(
         "--only",
+        action="extend",
         nargs="+",
         default=None,
         metavar="PATH",

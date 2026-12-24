@@ -73,7 +73,7 @@
   },
   "anti_gaming": [
     "Freeze baseline artifacts and source/item hashes from the clean base commit; never regenerate them from a candidate branch.",
-    "Do not edit thresholds, expected test names, or frozen hashes after measurement or after seeing results.",
+    "Do not edit thresholds, expected test names, or frozen hashes after measurement or after seeing results. The only exception is the owner-approved one recorded in layout.exception_amendments.",
     "Include at least one failing negative control for every structural guard and source guard.",
     "Scan the module root plus all child module files under the declared allowlist; reject unscanned or unlisted files.",
     "Reject comment-only, empty, or zero-match results as passing evidence.",

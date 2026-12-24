@@ -174,7 +174,8 @@ EXPECTED_EVAL_CONTRACT = {
         "Freeze baseline artifacts and source/item hashes from the clean base "
         "commit; never regenerate them from a candidate branch.",
         "Do not edit thresholds, expected test names, or frozen hashes after "
-        "measurement or after seeing results.",
+        "measurement or after seeing results. The only exception is the "
+        "owner-approved one recorded in layout.exception_amendments.",
         "Include at least one failing negative control for every structural "
         "guard and source guard.",
         "Scan the module root plus all child module files under the declared "
@@ -7875,6 +7876,35 @@ class LayoutGuardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn(f"missing required file: {rel}", result.stderr)
 
+    def test_only_checks_every_named_file(self) -> None:
+        good = "src/store/ladybug/good.rs"
+        big = "src/store/ladybug/zz_big.rs"
+        absent = "src/store/ladybug/absent.rs"
+        write_lines(self.root, good, 1)
+        write_lines(self.root, big, 2001)
+        for name, args in {
+            "after a present file": ("--only", good, big),
+            "after a missing file": ("--only", absent, big),
+            "repeated flag": ("--only", big, "--only", good),
+        }.items():
+            with self.subTest(name):
+                doc = self.parse_layout(run_layout(self.root, *args), 1)
+                self.assertEqual([v["path"] for v in doc["violations"]], [big])
+
+    def test_only_require_all_passes_on_present_files_and_checks_each(self) -> None:
+        first = "src/store/ladybug/first.rs"
+        second = "src/store/ladybug/second.rs"
+        write_lines(self.root, first, 1)
+        write_lines(self.root, second, 1)
+        doc = self.parse_layout(
+            run_layout(self.root, "--only", first, second, "--require-all"), 0
+        )
+        self.assertEqual([f["path"] for f in doc["files"]], [first, second])
+        absent = "src/store/ladybug/zz_absent.rs"
+        result = run_layout(self.root, "--only", first, absent, "--require-all")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"missing required file: {absent}", result.stderr)
+
     def test_only_refuses_bad_paths_and_flag_combinations(self) -> None:
         rel = "src/store/ladybug/named.rs"
         write_lines(self.root, rel, 1)
@@ -7883,6 +7913,9 @@ class LayoutGuardTests(unittest.TestCase):
         cases = {
             "outside": (("--only", "src/store/other.rs"), "outside"),
             "dotdot": (("--only", "src/store/ladybug/../ladybug/named.rs"), "invalid"),
+            "root file": (("--only", "src/store/ladybug.rs"), "outside"),
+            "sibling prefix": (("--only", "src/store/ladybug_extra/x.rs"), "outside"),
+            "dot": (("--only", "src/store/ladybug/./named.rs"), "invalid"),
             "duplicate": (("--only", rel, rel), "duplicate"),
             "symlink": (("--only", "src/store/ladybug/link.rs"), "symlink"),
             "require-all alone": (("--require-all",), "needs --only"),
