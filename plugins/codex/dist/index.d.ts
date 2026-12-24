@@ -1342,13 +1342,13 @@ export declare function writeSessionHandoff(event: Record<string, unknown>, env?
  * reply, whose `handoffs` the start frame shows. Never throws.
  */
 export declare function reportSessionStart(event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<SessionEventResult | undefined>;
-export declare function openCodeSessionReport(event: unknown, folder: string, notOurs: Set<string>): SessionEventBody | undefined;
+export declare function openCodeSessionReport(event: unknown, folder: string, notOurs: Set<string>, sessionDir?: string): SessionEventBody | undefined;
 /**
  * Reads OpenCode's event stream (`ctx.event.subscribe()` returns an async
  * iterable) for the life of the plugin and reports each mapped event. A
  * stream that ends or fails stops the reports, never the plugin.
  */
-export declare function watchOpenCodeSessions(stream: unknown, folder: string): Promise<void>;
+export declare function watchOpenCodeSessions(stream: unknown, folder: string, sessionDir?: string): Promise<void>;
 /**
  * A hook runner's lifecycle step, the same on every runner: SessionEnd and
  * PreCompact report the handoff; SessionStart reports the start and returns

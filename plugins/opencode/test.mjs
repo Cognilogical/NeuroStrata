@@ -1579,6 +1579,67 @@ test('opencode reports compaction and deletion of a session it did not see start
   }
 })
 
+// OpenCode's `project.canonical` is the main checkout, while events name the
+// folder the session runs in: a linked worktree, or a folder in the checkout.
+for (const [where, sub] of [
+  ['a linked worktree', null],
+  ['a subfolder of the checkout', 'src']
+])
+  test(`opencode reports compaction and deletion of a session in ${where}`, async () => {
+    const daemon = await lifecycleDaemon()
+    const root = canonicalTempDir('ns-opencode-main-')
+    const directory = sub
+      ? join(root, sub)
+      : canonicalTempDir('ns-opencode-linked-')
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    if (sub) mkdirSync(directory)
+    try {
+      const compacted = (sessionID, dir) => ({
+        type: 'session.compaction.ended',
+        location: { directory: dir },
+        data: { sessionID, reason: 'manual' }
+      })
+      await plugin.setup({
+        location: { directory, project: { canonical: root } },
+        config: {
+          endpoint: daemon.endpoint,
+          namespace: 'LifecycleNs',
+          bearerToken: 't'
+        },
+        event: {
+          subscribe: () =>
+            stream([
+              compacted('ses_w', directory),
+              // The stream carries every folder's events. A session in the
+              // main checkout has its own plugin instance to report it.
+              compacted('ses_main', root),
+              compacted('ses_x', tmpdir()),
+              { type: 'session.deleted', data: { sessionID: 'ses_main' } },
+              { type: 'session.deleted', data: { sessionID: 'ses_w' } }
+            ])
+        }
+      })
+      await settle(daemon.reports, 4)
+      assert.deepEqual(
+        daemon.reports.map((r) => [r.kind, r.session_id, r.recall_only]),
+        [
+          ['compact', 'ses_w', undefined],
+          ['compact', 'ses_main', true],
+          ['compact', 'ses_x', true],
+          ['end', 'ses_w', undefined]
+        ]
+      )
+      // The session file with the claim's proof is in the main checkout.
+      assert.ok(daemon.reports.every((r) => r.folder === root))
+    } finally {
+      daemon.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+      if (!sub) rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
 // P2-15: a location-less compaction/deletion for a session never seen in
 // this folder is not reported under it (compaction still resets its
 // recall epoch); a session seen here keeps reporting location-less ends.

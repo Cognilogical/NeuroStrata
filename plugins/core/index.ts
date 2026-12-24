@@ -12238,9 +12238,14 @@ export async function initialize(ctx: any): Promise<void> {
       // hook reports compactions again.
       const stream = ctx.event.subscribe()
       openCodeSessionStream = true
-      void watchOpenCodeSessions(stream, projectRoot).finally(() => {
-        openCodeSessionStream = false
-      })
+      // Events name the folder a session runs in; `projectRoot` is the main
+      // checkout, so they differ in a linked worktree or a subfolder.
+      const sessionDir = asString(ctx?.location?.directory) ?? projectRoot
+      void watchOpenCodeSessions(stream, projectRoot, sessionDir).finally(
+        () => {
+          openCodeSessionStream = false
+        }
+      )
     } catch {
       // No stream: OpenCode claims age out.
     }
@@ -12996,7 +13001,9 @@ export async function reportSessionStart(
 
 /**
  * Maps one OpenCode event-stream event to a lifecycle report for `folder`,
- * or undefined. `session.created` in the folder reports a start that
+ * or undefined. `sessionDir` is the folder this plugin instance's sessions
+ * run in, matched exactly: the stream carries every folder's events, and
+ * each folder has its own instance. `session.created` there reports a start that
  * replaces nothing (`/new` opens a new session beside the old one); a
  * subagent's child session (`parentID`) is not reported; its parent is
  * recorded, so its calls count as the parent's ([callerSession]). `session.compaction.ended` reports `compact`;
@@ -13015,7 +13022,8 @@ const openCodeSessionsHere = new Set<string>()
 export function openCodeSessionReport(
   event: unknown,
   folder: string,
-  notOurs: Set<string>
+  notOurs: Set<string>,
+  sessionDir: string = folder
 ): SessionEventBody | undefined {
   const e = asRecord(event)
   const data = asRecord(e.data)
@@ -13024,7 +13032,7 @@ export function openCodeSessionReport(
   const where =
     asString(asRecord(data.location).directory) ??
     asString(asRecord(e.location).directory)
-  const elsewhere = where !== undefined && !sameFolder(where, folder)
+  const elsewhere = where !== undefined && !sameFolder(where, sessionDir)
   const base = { namespace: config.namespace, session_id: session, folder }
   switch (asString(e.type)) {
     case 'session.created': {
@@ -13101,7 +13109,8 @@ export function openCodeSessionReport(
  */
 export async function watchOpenCodeSessions(
   stream: unknown,
-  folder: string
+  folder: string,
+  sessionDir: string = folder
 ): Promise<void> {
   const events = stream as AsyncIterable<unknown> | undefined
   if (!events || typeof events[Symbol.asyncIterator] !== 'function') return
@@ -13113,7 +13122,7 @@ export async function watchOpenCodeSessions(
   let sending: Promise<unknown> = Promise.resolve()
   try {
     for await (const event of events) {
-      const body = openCodeSessionReport(event, folder, notOurs)
+      const body = openCodeSessionReport(event, folder, notOurs, sessionDir)
       const client = mcpClient
       if (!body || !client) continue
       sending = sending
