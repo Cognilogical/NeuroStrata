@@ -6657,7 +6657,7 @@ const DENIED_SHELL_TOKENS = [
     '-f',
     '-F',
     ':refs',
-    '-d',
+    '-d'
 ];
 function hasDeniedShellToken(segment) {
     return DENIED_SHELL_TOKENS.some((token) => segment.includes(token));
@@ -6828,7 +6828,17 @@ function isZeroActionExemptShellSegment(segment) {
     // Plainly read-only commands: they print and never write a file. They
     // still go through the guard when the segment holds a delete or force
     // token, so a rewritten command cannot slip a flag past the check.
-    const readOnly = ['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg', 'find'];
+    const readOnly = [
+        'cd',
+        'ls',
+        'cat',
+        'head',
+        'tail',
+        'wc',
+        'grep',
+        'rg',
+        'find'
+    ];
     if (readOnly.includes(bin) && hasDeniedShellToken(segment))
         return false;
     if (['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep'].includes(bin))
