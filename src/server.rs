@@ -127,6 +127,10 @@ impl JsonRpcResponse<Value> {
     }
 }
 
+/// The plugin-only MCP call that carries a session lifecycle report. Served by
+/// `tools/call` but absent from `tools/list`.
+pub(crate) const SESSION_REPORT_TOOL: &str = "neurostrata_session_report";
+
 tokio::task_local! {
     static REQUEST_AUTHENTICATED_PRINCIPAL: String;
 }
@@ -1887,8 +1891,13 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     let is_file_touch = name == "neurostrata_context_plan"
                         && arguments.get("trigger").and_then(Value::as_str) == Some("file_touch");
 
-                    crate::synaptic_mesh::attention::global_attention_filter()
-                        .record_mcp_tool_call(name, &arguments);
+                    // A session report is a plugin's lifecycle call, not agent
+                    // work: its top-level arguments never touch the working
+                    // set (the nested report names the session).
+                    if name != SESSION_REPORT_TOOL {
+                        crate::synaptic_mesh::attention::global_attention_filter()
+                            .record_mcp_tool_call(name, &arguments);
+                    }
 
                     // Logs the call if it left the daemon markedly larger
                     // (see procmem). Held until the handler below returns.
@@ -2427,6 +2436,18 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 );
                             }
                         }
+                        // Plugin-only: dispatched here but never listed in
+                        // tools/list, so agents do not see it.
+                        SESSION_REPORT_TOOL => {
+                            let reply = crate::task::session_events::handle_report(
+                                arguments.get("report").unwrap_or(&Value::Null),
+                                store.clone(),
+                                &delivered,
+                                &current_authenticated_principal(),
+                            )
+                            .await;
+                            result_text = reply.to_string();
+                        }
                         _ => {
                             result_text = format!("Unknown tool: {}", name);
                         }
@@ -2606,10 +2627,20 @@ async fn _with_watch_inner(call: McpCall) -> Value {
             if let Some(err) = error_response {
                 return err;
             }
+            // A session report takes no mesh notice: its reply must stay
+            // plain JSON for the plugin, and the notice stays for the next
+            // ordinary call.
+            let is_session_report = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                == Some(SESSION_REPORT_TOOL);
             let drained_notices = request
                 .params
                 .as_ref()
                 .and_then(|p| p.get("arguments"))
+                .filter(|_| !is_session_report)
                 .map(|args| {
                     crate::synaptic_mesh::attention::global_attention_filter()
                         .drain_notices_for_mcp_call(args)

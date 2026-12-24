@@ -3288,71 +3288,13 @@ async fn handle_http_session_event(
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
     let principal = request_authenticated_principal(&headers);
-    let event = crate::task::session_events::SessionEvent::from_json(&req);
-    let recall_only = req.get("recall_only").and_then(serde_json::Value::as_bool) == Some(true);
-    if recall_only {
-        // A session the plugin does not report on (a child, another folder):
-        // its recall epoch starts over and nothing else is applied. The
-        // folder check runs first: a report from a folder the namespace does
-        // not own neither resets an epoch nor is applied (F0374).
-        let reply = match crate::task::session_events::report_namespace_checked(
-            &event,
-            &state.vector_store,
-        )
-        .await
-        {
-            Ok(resolved_namespace) => {
-                // As the caller, like a tool call: both must reach the
-                // same scope. Resolved to the stored namespace id so the
-                // reset reaches the scope a file touch recorded (#666 V20).
-                crate::server::as_principal(&principal, || {
-                    crate::task::session_events::begin_recall_epoch(
-                        &event,
-                        &resolved_namespace,
-                        &state.delivered,
-                    )
-                });
-                serde_json::json!({"ok": true, "recall_only": true})
-            }
-            Err(reason) => serde_json::json!({
-                "ok": reason != crate::task::session_events::FOLDER_NOT_AUTHORIZED,
-                "did": [],
-                "skipped": reason,
-                "recall_only": true,
-            }),
-        };
-        let status =
-            axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
-                .unwrap_or(axum::http::StatusCode::OK);
-        return (status, axum::Json(reply));
-    }
-    let reply = crate::task::session_events::handle_session_event(
-        event.clone(),
+    let reply = crate::task::session_events::handle_report(
+        &req,
         state.vector_store.clone(),
+        &state.delivered,
         &principal,
     )
     .await;
-    // The reset runs only for a report the daemon did not refuse: a skipped
-    // report applies nothing, not even an epoch reset (F0374). Resolve to
-    // the stored namespace id so it reaches the scope a file touch recorded
-    // (#666 V20).
-    if reply.get("skipped").is_none_or(serde_json::Value::is_null) {
-        if let Some(namespace) = event
-            .namespace
-            .as_deref()
-            .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
-        {
-            let resolved_namespace =
-                crate::server::resolve_namespace(&state.vector_store, namespace).await;
-            crate::server::as_principal(&principal, || {
-                crate::task::session_events::begin_recall_epoch(
-                    &event,
-                    &resolved_namespace,
-                    &state.delivered,
-                )
-            });
-        }
-    }
     let status = axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
         .unwrap_or(axum::http::StatusCode::OK);
     (status, axum::Json(reply))
@@ -6460,6 +6402,294 @@ mod tests {
         routes.end(alice).await;
         assert_eq!(routes.touch(alice).await, ["rule:a"], "alice ended");
         assert!(routes.touch(bob).await.is_empty(), "bob stays live");
+    }
+
+    /// A store with namespace `ns` whose root is a scratch folder and one
+    /// task `t-1` held by session `ses-a`, behind a daemon whose base
+    /// principal is `admin`: the setup for session reports over POST /mcp.
+    struct ReportRig {
+        state: AppState,
+        store: Arc<dyn crate::traits::VectorStore>,
+        root: std::path::PathBuf,
+        _base: crate::test_support::BasePrincipal,
+    }
+
+    impl ReportRig {
+        async fn new(tag: &str) -> Self {
+            let root = scratch_root(tag);
+            std::fs::create_dir_all(&root).unwrap();
+            let root_s = root.to_string_lossy().into_owned();
+            let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+                crate::store::LadybugStore::for_testing(root.join("db"), 8)
+                    .expect("open the store"),
+            );
+            store.init("global").await.unwrap();
+            store.init("ns").await.unwrap();
+            let emb: Arc<dyn crate::traits::Embedder> = Arc::new(StubEmbedder { dimensions: 8 });
+            crate::registry::cache_project_root(&store, Some(&emb), "ns", &root_s).await;
+            let at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let mut task = serde_json::Map::new();
+            task.insert("status".into(), serde_json::json!("in_progress"));
+            task.insert("updated_at".into(), serde_json::json!(at));
+            let claim = crate::task::claim::Claim {
+                holder: crate::task::claim::Holder {
+                    session_id: "ses-a".into(),
+                    agent_id: None,
+                },
+                worktree: Some(root_s),
+                branch: None,
+                claimed_at: Some(at.clone()),
+                last_claimed_at: None,
+                earlier_claims: vec![],
+                seen_at: Some(at),
+                ended: None,
+                revived_at: None,
+                end_event_ids: vec![],
+                history: vec![],
+                legacy: false,
+                corrupt_downgraded: false,
+            };
+            crate::task::claim::write_claim(&mut task, &claim, Some("agent"));
+            store
+                .upsert(
+                    "ns",
+                    "t-1",
+                    emb.embed("t-1").await.unwrap(),
+                    crate::traits::MemoryPayload {
+                        content: "title of t-1".into(),
+                        user_id: "tester".into(),
+                        memory_type: "task".into(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({ "task": serde_json::Value::Object(task) }),
+                    },
+                )
+                .await
+                .unwrap();
+            let state = state_with_store(&root, vec![], store.clone()).await;
+            Self {
+                state,
+                store,
+                root,
+                _base: crate::test_support::base_principal("admin"),
+            }
+        }
+
+        /// A report of `kind` for `ses-a` from the project folder.
+        fn report(&self, kind: &str) -> serde_json::Value {
+            serde_json::json!({
+                "namespace": "ns", "session_id": "ses-a",
+                "folder": self.root.to_string_lossy(), "kind": kind, "reason": "manual"
+            })
+        }
+
+        fn scope(&self) -> crate::context::delivered::SessionScope {
+            crate::server::as_principal("admin", || {
+                crate::context::delivered::SessionScope::new("ns", "ses-a", None)
+            })
+        }
+
+        fn deliver(&self) {
+            self.state.delivered.begin_epoch(
+                &self.scope(),
+                crate::context::delivered::EpochStart::Resume,
+            );
+            self.state
+                .delivered
+                .mark_delivered(&self.scope(), &["m1#abc".to_string()]);
+        }
+
+        fn delivered(&self) -> bool {
+            self.state.delivered.is_delivered(&self.scope(), "m1#abc")
+        }
+
+        /// One `tools/call` over POST /mcp; the JSON-RPC reply.
+        async fn call(&self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+            self.rpc(serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }))
+            .await
+        }
+
+        async fn rpc(&self, request: serde_json::Value) -> serde_json::Value {
+            let reply = with_authenticated_admin_transport(handle_mcp(
+                State(self.state.clone()),
+                axum::http::HeaderMap::new(),
+                Json(request),
+            ))
+            .await;
+            let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        /// The first text block of a tool reply, parsed as JSON.
+        fn json_text(reply: &serde_json::Value) -> serde_json::Value {
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a tool reply: {reply}"));
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("JSON text ({e}): {text}"))
+        }
+    }
+
+    /// The report call is served by tools/call and absent from tools/list.
+    #[tokio::test]
+    async fn session_report_is_dispatched_but_not_listed() {
+        let rig = ReportRig::new("report-unlisted").await;
+        let listed = rig
+            .rpc(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .await;
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names.is_empty());
+        assert!(!names.contains(&crate::server::SESSION_REPORT_TOOL), "{names:?}");
+        let reply = rig
+            .call(crate::server::SESSION_REPORT_TOOL, serde_json::json!({"report": {}}))
+            .await;
+        assert_eq!(
+            ReportRig::json_text(&reply)["skipped"],
+            serde_json::json!("missing namespace")
+        );
+    }
+
+    /// A report that is missing or not an object is skipped, not an error,
+    /// and leaves the delivery ledger alone.
+    #[tokio::test]
+    async fn session_report_malformed_report_shapes_are_lenient() {
+        let rig = ReportRig::new("report-lenient").await;
+        rig.deliver();
+        let shapes = [
+            serde_json::json!({}),
+            serde_json::json!({"report": null}),
+            serde_json::json!({"report": 1}),
+            serde_json::json!({"report": "x"}),
+            serde_json::json!({"report": []}),
+        ];
+        for arguments in shapes {
+            let reply = rig
+                .call(crate::server::SESSION_REPORT_TOOL, arguments.clone())
+                .await;
+            assert_eq!(
+                ReportRig::json_text(&reply)["skipped"],
+                serde_json::json!("missing namespace"),
+                "{arguments}"
+            );
+            assert!(rig.delivered(), "{arguments}: the ledger changed");
+        }
+    }
+
+    /// A compaction over POST /mcp stores the handoff, keeps the claim and
+    /// clears the ledger the file touch reads.
+    #[tokio::test]
+    async fn session_report_accepted_compact_through_mcp() {
+        let rig = ReportRig::new("report-compact").await;
+        rig.deliver();
+        let reply = rig
+            .call(
+                crate::server::SESSION_REPORT_TOOL,
+                serde_json::json!({"report": rig.report("compact")}),
+            )
+            .await;
+        assert_eq!(ReportRig::json_text(&reply)["ok"], serde_json::json!(true));
+        let (_, payload) = rig.store.get("ns", "t-1").await.unwrap().unwrap();
+        let task = &payload.metadata["task"];
+        let last = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["note"].as_str())
+            .next_back()
+            .expect("a handoff note");
+        assert!(last.starts_with("handoff (manual, "), "{last}");
+        assert!(crate::task::claim::read_claim(task).unwrap().ended.is_none());
+        assert!(!rig.delivered());
+    }
+
+    /// A report call neither records its top-level arguments in the working
+    /// set nor takes the mesh notice waiting for them, whether the report is
+    /// accepted or refused; the next ordinary call takes the notice.
+    #[tokio::test]
+    async fn session_report_skips_attention_and_notices() {
+        use crate::synaptic_mesh::attention::{global_attention_filter, SessionWorkingSet};
+        use crate::synaptic_mesh::frame::{MeshFrame, MeshPayloadKind};
+        let rig = ReportRig::new("report-attention").await;
+        let (ns, session) = ("report-attn-ns", "report-attn-session");
+        let file = format!("src/report-attn-{}.rs", uuid::Uuid::new_v4());
+        let filter = global_attention_filter();
+        filter.register_or_update_session(SessionWorkingSet {
+            session_id: session.into(),
+            namespace: ns.into(),
+            twin_ids: std::collections::BTreeSet::from(["report-attn-twin".to_string()]),
+            ..Default::default()
+        });
+        let frame = MeshFrame {
+            mesh_id: "m1".into(),
+            epoch: 1,
+            origin_node_id: "did:key:z6Mkp99998f2a".into(),
+            seq: 1,
+            lamport_ts: 1,
+            timestamp_ms: 1000,
+            namespace: ns.into(),
+            visible_to: vec![],
+            kind: MeshPayloadKind::TwinDelta {
+                twin_id: "report-attn-twin".into(),
+                version: 2,
+                source: "sensor".into(),
+                rdf_patch: String::new(),
+                changed_variables: std::collections::BTreeMap::from([("p".to_string(), 1.0)]),
+            },
+            signature: "sig".into(),
+        };
+        assert_eq!(filter.evaluate_inbound_frame(&frame).len(), 1);
+        let refused = serde_json::json!({"namespace": "ns", "session_id": "ses-a",
+            "folder": "/not/the/project/folder", "kind": "compact"});
+        for report in [rig.report("compact"), refused] {
+            let reply = rig
+                .call(
+                    crate::server::SESSION_REPORT_TOOL,
+                    serde_json::json!({
+                        "namespace": ns, "session_id": session,
+                        "file_path": file, "report": report
+                    }),
+                )
+                .await;
+            ReportRig::json_text(&reply);
+            assert_eq!(reply["result"]["content"].as_array().unwrap().len(), 1);
+            let seen = filter.working_set(session).expect("registered");
+            assert!(!seen.file_targets.contains(&file), "{seen:?}");
+        }
+        let next = rig
+            .call(
+                "neurostrata_list_namespaces",
+                serde_json::json!({"namespace": ns, "session_id": session}),
+            )
+            .await;
+        let text = next["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("NeuroMesh"), "{next}");
+    }
+
+    /// An older daemon answers the report name as an unknown tool: a nested
+    /// report there is read by nothing, so nothing is recorded or drained.
+    #[tokio::test]
+    async fn unknown_tool_with_nested_report_takes_no_notice() {
+        let rig = ReportRig::new("report-unknown").await;
+        let name = format!("{}_x", crate::server::SESSION_REPORT_TOOL);
+        let reply = rig
+            .call(&name, serde_json::json!({"report": rig.report("end")}))
+            .await;
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Unknown tool"), "{text}");
+        assert_eq!(reply["result"]["content"].as_array().unwrap().len(), 1);
+        let (_, payload) = rig.store.get("ns", "t-1").await.unwrap().unwrap();
+        let held = crate::task::claim::read_claim(&payload.metadata["task"]).unwrap();
+        assert!(held.ended.is_none(), "the nested report was applied");
     }
 
     /// #766 P2-2: the route derives the principal from the transport only.
