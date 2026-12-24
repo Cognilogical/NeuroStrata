@@ -7508,6 +7508,20 @@ class ModuleCycleTests(unittest.TestCase):
         )
         self.assertEqual(self.cycles(0), [])
 
+    def test_use_inside_a_function_counts(self) -> None:
+        for body in (
+            "use super::*; g()",
+            "use super::{b}; b::g()",
+            "{ use super::b::*; g() }",
+        ):
+            with self.subTest(body=body):
+                self.tree(
+                    "mod a;\nmod b;\nuse self::b::g;\n",
+                    a=f"pub fn f() {{ {body} }}\n",
+                    b="pub fn g() { super::a::f() }\n",
+                )
+                self.assertEqual(len(self.cycles(1)), 1)
+
     def test_cfg_that_requires_test_is_ignored(self) -> None:
         for predicate in ("all(test, unix)", "any(test)", "any(all(unix, test), test)"):
             with self.subTest(predicate=predicate):

@@ -4372,6 +4372,18 @@ def find_module_cycles(root_arg: str) -> list[list[str]]:
                         reexports.setdefault(module, set()).add(name)
                     references.append((module, target))
             continue
+        # A `use` inside a body brings names into that body.
+        for position, text in enumerate(texts):
+            if text != "use":
+                continue
+            for path, name in _use_leaves(texts, position + 1, ())[0]:
+                target = absolute(path, module)
+                if target is None:
+                    unresolved.setdefault(module, set()).add(path)
+                elif name == "*":
+                    globs.append((module, "::".join(target)))
+                else:
+                    references.append((module, target))
         if item["kind"] in _CYCLE_DEF_KINDS:
             defines.setdefault(module, set()).add(item["key"].rsplit("::", 1)[-1])
         for index, text in enumerate(texts):
