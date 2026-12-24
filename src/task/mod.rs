@@ -44475,6 +44475,15 @@ exit 0
             !bob_prompt.lines().any(|l| l.contains("-> mem-via ->")),
             "{bob_prompt}"
         );
+        let (saved, saved_prompt) = context_with_hit("mem-file-b", || {
+            build_task_graph_context_public(&store, "probe", "task-1", &[0.0f32; 4], &task)
+        })
+        .await;
+        assert!(bridge_ids(&saved).is_empty(), "{saved}");
+        assert!(
+            !saved_prompt.lines().any(|l| l.contains("-> mem-via ->")),
+            "{saved_prompt}"
+        );
 
         // A Golden Rule left out of this reply for size is not quoted as a
         // bridge snippet either: rules arrive whole or not at all.
@@ -46926,7 +46935,10 @@ exit 0
 
     // The saved copy holds no restricted Golden Rule of any kind: a pinned
     // fact in a project, a `RULE:`, `RULE (` or `Project Rule:` fact in
-    // `global`. Public rows of the same kinds still come back as hits.
+    // `global`, and no restricted unpinned `RULE:` fact in a project either.
+    // A public `RULE:` fact in `global` arrives whole as a Golden Rule, not
+    // as a hit; a public unpinned one in a project is no Golden Rule there
+    // and stays a hit.
     #[tokio::test]
     async fn public_task_context_holds_back_every_restricted_golden_rule_kind() {
         let store = temp_store().await;
@@ -46940,7 +46952,7 @@ exit 0
             metadata,
         };
         let secret = json!({ "visible_to": ["alice"] });
-        let cases: [(&str, &str, &str, Value); 5] = [
+        let cases: [(&str, &str, &str, Value); 7] = [
             (
                 "OnceNs",
                 "secret-pinned",
@@ -46969,6 +46981,18 @@ exit 0
                 "global",
                 "public-rule-colon",
                 "RULE: public colon fact",
+                json!({}),
+            ),
+            (
+                "OnceNs",
+                "secret-project-colon",
+                "RULE: secret unpinned project fact",
+                json!({ "visible_to": ["alice"] }),
+            ),
+            (
+                "OnceNs",
+                "public-project-colon",
+                "RULE: public unpinned project fact",
                 json!({}),
             ),
         ];
@@ -47018,10 +47042,26 @@ exit 0
                     "{ns}: {case_ns}/{id} text leaked: {prompt}"
                 );
             }
+            let golden: Vec<String> = ctx["golden_rules"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            let hits = context_hit_ids(&ctx);
             if ns == "global" {
                 assert!(
-                    ids.iter().any(|i| i == "public-rule-colon"),
-                    "a public RULE: fact still comes back: {ctx}"
+                    golden.iter().any(|i| i == "public-rule-colon"),
+                    "a public RULE: fact in global arrives as a Golden Rule: {ctx}"
+                );
+                assert!(
+                    !hits.iter().any(|i| i == "public-rule-colon"),
+                    "a Golden Rule is never also a hit: {ctx}"
+                );
+            } else {
+                assert!(
+                    hits.iter().any(|i| i == "public-project-colon"),
+                    "a public unpinned RULE: fact in a project stays a hit: {ctx}"
                 );
             }
         }
