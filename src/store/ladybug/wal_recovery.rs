@@ -609,11 +609,10 @@ fn torn_tail_side(
     use crate::store::wal_accounting::WalTail;
     use crate::store::wal_header::HeaderRead;
 
-    let frozen = WalSide::Frozen.path(local_path).display().to_string();
-    let active = WalSide::Active.path(local_path).display().to_string();
-    let side = if err_msg.contains(&frozen) {
+    let names = |side: WalSide| crate::paths::text_names_path(err_msg, &side.path(local_path));
+    let side = if names(WalSide::Frozen) {
         WalSide::Frozen
-    } else if err_msg.contains(&active) {
+    } else if names(WalSide::Active) {
         WalSide::Active
     } else {
         return None;

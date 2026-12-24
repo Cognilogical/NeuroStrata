@@ -1,0 +1,39 @@
+{
+  "fn:store::ladybug::migration::catalog::inspect_memory_embedding_and_count": {
+    "inspect_memory_embedding_and_count": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::catalog::reconcile_empty_locked_unknown_width": {
+    "reconcile_empty_locked_unknown_width": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::catalog::reconcile_pristine_embedding_width": {
+    "reconcile_pristine_embedding_width": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::catalog::store_has_real_vector": {
+    "store_has_real_vector": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::schema::inspect_memory_columns": {
+    "inspect_memory_columns": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::schema::legacy_primary_key_error": {
+    "legacy_primary_key_error": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::schema::memory_table_ddl": {
+    "memory_table_ddl": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::schema::migration_report_needs_retry": {
+    "migration_report_needs_retry": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::schema::migration_value_string": {
+    "migration_value_string": "pub(in crate::store::ladybug)"
+  },
+  "impl:store::ladybug::migration::catalog::MemoryCatalogFacts::physical_width,row_count": {
+    "physical_width": "pub(in crate::store::ladybug)",
+    "row_count": "pub(in crate::store::ladybug)"
+  },
+  "impl:store::ladybug::migration::schema::LegacyPrimaryKeyMigrationError::new": {
+    "new": "pub(in crate::store::ladybug)"
+  },
+  "struct:store::ladybug::migration::catalog::MemoryCatalogFacts": {
+    "MemoryCatalogFacts": "pub(in crate::store::ladybug)"
+  }
+}
