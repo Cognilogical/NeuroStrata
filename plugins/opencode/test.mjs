@@ -1535,19 +1535,33 @@ test('opencode: the hook reports a compaction once the stream has closed, also w
               type: 'session.created',
               location: { directory: root },
               data: { sessionID: 'ses_c', location: { directory: root } }
+            },
+            {
+              type: 'session.created',
+              location: { directory: root },
+              data: { sessionID: 'ses_kid', parentID: 'ses_c' }
             }
           ])
       }
     })
     await settle(reports, 1)
     const compacting = sessionHooks.get('compaction')({ sessionID: 'ses_c' })
+    // The unanswered start is still queued, so the hook sends it again first,
+    // before the first one is answered.
     await settle(reports, 2)
+    assert.equal(reports.length, 2)
     held.forEach((send) => send())
     await compacting
-    // The unanswered start is still queued, so the hook sends it again first.
-    const kinds = reports.map((r) => r.kind)
-    assert.equal(kinds.filter((k) => k === 'compact').length, 1)
-    assert.equal(kinds.at(-1), 'compact')
+    await sessionHooks.get('compaction')({ sessionID: 'ses_kid' })
+    assert.deepEqual(
+      reports.map((r) => [r.kind, r.session_id, r.recall_only]),
+      [
+        ['start', 'ses_c', undefined],
+        ['start', 'ses_c', undefined],
+        ['compact', 'ses_c', undefined],
+        ['compact', 'ses_kid', true]
+      ]
+    )
   } finally {
     server.closeAllConnections()
     server.close()

@@ -9123,7 +9123,9 @@ export async function sessionCompactionHandler(event, config) {
             namespace: config.namespace,
             session_id: sessionId,
             folder,
-            kind: 'compact'
+            kind: 'compact',
+            // As the stream does: a subagent's compaction resets its recall only.
+            ...(sessionParents.has(sessionId) ? { recall_only: true } : {})
         }, folder)
             .catch(() => undefined);
     }
