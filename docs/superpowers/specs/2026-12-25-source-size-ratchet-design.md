@@ -22,6 +22,13 @@ shrink.
 - Invocation:
   - check: `python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"`
   - self-test: `python3 -I scripts/test_verify_source_size.py`
+- CI job: dedicated top-level `source-size-ratchet` job in `.github/workflows/ci.yml`
+  (promoted from `scripts (ubuntu)` steps; see
+  `docs/superpowers/specs/2026-12-25-ratchet-governance-and-pr-remediation-design.md` section 2).
+  The job uses `fetch-depth: 0` and a SHA-pinned `actions/checkout`, runs the self-test plus
+  the PR `ci` check and the push no-base check, and is wired into `test (ubuntu)` `needs:`
+  for zero-gap enforcement. The ruleset spec `scripts/main-ruleset.json` requires the
+  `source-size-ratchet` check context.
 - Exit codes: 0 pass, 1 size violation, 2 fail-closed error (usage, unreadable input, malformed
   baseline, git failure). Every violation line names the path and is sorted, so output is stable.
 
@@ -99,7 +106,8 @@ the baseline like any other source file if it grows past the ceiling.
 - `scripts/test_verify_source_size.py` (new, self-test with fixtures in temporary directories)
 - `docs/features-api/source-size-baseline.tsv` (new, seeded from the section 6 list)
 - `docs/superpowers/specs/2026-12-25-source-size-ratchet-design.md` (this document)
-- `.github/workflows/ci.yml` (one job step running the self-test, one running the check)
+- `.github/workflows/ci.yml` (dedicated top-level `source-size-ratchet` job; see the
+  governance spec `2026-12-25-ratchet-governance-and-pr-remediation-design.md`)
 
 No other file changes, including `scripts/verify-store-split.py` and its tests, which another
 change is editing.
@@ -117,3 +125,19 @@ Revert the pull request. The checker, its tests, the baseline file and the CI st
 together; no data is migrated and no other file depends on them.
 
 On a push there is no base to compare with, so CI runs the check without `ci` mode (rules 1-4).
+
+### `main`-red recovery (Baseline Steward playbook)
+
+If the ratchet fails on `main` after a merge (a listed file grew past its row, or a new
+oversize file landed), the recovery is:
+
+1. **Revert the offending merge** — the fastest path to green. The revert PR removes the
+   growth that tripped the ratchet.
+2. **Forward-fix shrink** — a follow-up PR shrinks the offending file below its baseline
+   row and lowers the row in the same PR (rule 7).
+3. **Never raise a baseline row in a PR.** Rule 6 blocks it in `ci` mode; a raised row
+   fails CI by design and lands only with maintainer approval (the layout document's
+   sanctioned exception, judged by reviewers, not by this check).
+
+See `docs/superpowers/specs/2026-12-25-ratchet-governance-and-pr-remediation-design.md`
+section 4 for the full playbook.

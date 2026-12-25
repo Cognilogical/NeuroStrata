@@ -422,5 +422,118 @@ class CheckerTestCase(unittest.TestCase):
         self.assertPass(self.check())
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+
+
+def _extract_job_block(text, job_id):
+    """Return the lines of the top-level `  <job_id>:` block in ci.yml."""
+    lines = text.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if line == f"  {job_id}:":
+            start = i
+            break
+    if start is None:
+        return ""
+    block = [lines[start]]
+    for line in lines[start + 1:]:
+        # Next top-level job starts at 2-space indent with a non-space char
+        if line.startswith("  ") and not line.startswith("    ") and line.strip():
+            break
+        block.append(line)
+    return "\n".join(block)
+
+
+class CiWorkflowWiringTestCase(unittest.TestCase):
+    """The dedicated source-size-ratchet job contract (governance spec section 2)."""
+
+    def setUp(self):
+        self.assertTrue(CI_YML.is_file(), f"ci.yml not found: {CI_YML}")
+        self.text = CI_YML.read_text(encoding="utf-8")
+
+    def test_ci_workflow_has_dedicated_source_size_ratchet_job(self):
+        # Top-level job exists
+        self.assertIn("\n  source-size-ratchet:", self.text,
+                      "no top-level 'source-size-ratchet:' job in ci.yml")
+        block = _extract_job_block(self.text, "source-size-ratchet")
+        self.assertTrue(block, "could not extract source-size-ratchet job block")
+
+        # Job name is exactly source-size-ratchet (becomes the ruleset context)
+        self.assertIn("name: source-size-ratchet", block,
+                      "job missing 'name: source-size-ratchet'")
+
+        # SHA-pinned checkout with fetch-depth: 0
+        self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", block,
+                      "job missing SHA-pinned actions/checkout")
+        self.assertIn("fetch-depth: 0", block,
+                      "job missing 'fetch-depth: 0'")
+
+        # Self-test step
+        self.assertIn("python3 -I scripts/test_verify_source_size.py", block,
+                      "job missing self-test step")
+
+        # PR ci check with base-ref
+        self.assertIn("verify-source-size.py ci --root . --baseline "
+                      "docs/features-api/source-size-baseline.tsv --base-ref", block,
+                      "job missing PR ci check")
+
+        # Push no-base check
+        self.assertRegex(block,
+                         r"verify-source-size\.py --root \. --baseline "
+                         r"docs/features-api/source-size-baseline\.tsv\s*$",
+                         "job missing push no-base check")
+
+        # No continue-on-error: true in this job
+        self.assertNotIn("continue-on-error: true", block,
+                         "source-size-ratchet job must not have continue-on-error: true")
+
+    def test_ci_workflow_ratchet_steps_removed_from_scripts_job(self):
+        block = _extract_job_block(self.text, "scripts")
+        self.assertTrue(block, "could not extract scripts: job block")
+        self.assertNotIn("Source size ratchet", block,
+                         "'Source size ratchet' steps must be removed from scripts: job")
+        self.assertNotIn("verify-source-size.py", block,
+                         "verify-source-size.py must not be invoked from scripts: job")
+        self.assertNotIn("test_verify_source_size.py", block,
+                         "test_verify_source_size.py must not be invoked from scripts: job")
+
+    def test_ci_workflow_test_job_needs_source_size_ratchet(self):
+        block = _extract_job_block(self.text, "test")
+        self.assertTrue(block, "could not extract test: job block")
+
+        # needs: includes source-size-ratchet
+        self.assertIn("source-size-ratchet", block,
+                      "test: job needs: missing source-size-ratchet")
+
+        # env var wired
+        self.assertIn("SOURCE_SIZE_RATCHET: ${{ needs['source-size-ratchet'].result }}", block,
+                      "test: job missing SOURCE_SIZE_RATCHET env var")
+
+        # loop entry wired
+        self.assertIn('"source-size-ratchet=$SOURCE_SIZE_RATCHET"', block,
+                      "test: job verification loop missing source-size-ratchet entry")
+
+    def test_ci_workflow_cache_and_continue_on_error_invariants(self):
+        # rust-cache pin count must stay at 5
+        rust_count = self.text.count(
+            "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"
+        )
+        self.assertEqual(rust_count, 5,
+                         f"expected 5 rust-cache pins, got {rust_count}")
+
+        # actions/cache pin count must stay at 5
+        cache_count = self.text.count(
+            "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+        )
+        self.assertEqual(cache_count, 5,
+                         f"expected 5 actions/cache pins, got {cache_count}")
+
+        # continue-on-error: true count must stay at 1 (platform_tests only)
+        coe_count = self.text.count("continue-on-error: true")
+        self.assertEqual(coe_count, 1,
+                         f"expected exactly 1 continue-on-error: true, got {coe_count}")
+
+
 if __name__ == "__main__":
     unittest.main()

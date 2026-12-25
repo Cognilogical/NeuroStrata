@@ -46,6 +46,10 @@ expect_fail "missing-gate-receipt-check" \
   '(.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks) |= map(select(.context != "gate-receipt"))' \
   "required_status_checks must require 'gate-receipt'"
 
+expect_fail "missing-source-size-ratchet-check" \
+  '(.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks) |= map(select(.context != "source-size-ratchet"))' \
+  "required_status_checks must require 'source-size-ratchet'"
+
 expect_fail "extra-bypass-actors" \
   '.bypass_actors += [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}]' \
   "bypass_actors must contain only the single OrganizationAdmin break-glass identity"

@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# Eval harness for the source-size-ratchet governance promotion
+# (docs/superpowers/specs/2026-12-25-ratchet-governance-and-pr-remediation-design.md).
+#
+# Checks the dedicated `source-size-ratchet` CI job contract, the ruleset spec,
+# and runs the full self-test suite. Exit 0 = all green, 1 = any failure.
+#
+# Usage:
+#   bash scripts/eval-ratchet-governance.sh [--with-classifier]
+
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+cd "$ROOT"
+
+WITH_CLASSIFIER=0
+for arg in "$@"; do
+  case "$arg" in
+    --with-classifier) WITH_CLASSIFIER=1 ;;
+    *) echo "error: unknown argument '$arg'" >&2; exit 2 ;;
+  esac
+done
+
+# Auto-detect the classifier if it exists and --with-classifier was not passed.
+if [ "$WITH_CLASSIFIER" -eq 0 ] && [ -f "$ROOT/scripts/classify-ratchet-prs.py" ]; then
+  WITH_CLASSIFIER=1
+fi
+
+FAILURES=()
+
+fail() {
+  FAILURES+=("$1")
+  echo "FAIL: $1" >&2
+}
+
+pass() {
+  echo "ok: $1"
+}
+
+WORKFLOW="$ROOT/.github/workflows/ci.yml"
+RULESET="$ROOT/scripts/main-ruleset.json"
+ENFORCER="$ROOT/scripts/enforce-main-ruleset.sh"
+
+# ---------------------------------------------------------------------------
+# 1. ci.yml: dedicated top-level source-size-ratchet job
+# ---------------------------------------------------------------------------
+
+if [ ! -f "$WORKFLOW" ]; then
+  fail "ci.yml not found at $WORKFLOW"
+else
+  # Top-level job block: `  source-size-ratchet:` at 2-space indent under `jobs:`
+  if ! grep -qE '^  source-size-ratchet:' "$WORKFLOW"; then
+    fail "ci.yml: no top-level 'source-size-ratchet:' job found"
+  else
+    pass "ci.yml: top-level source-size-ratchet: job exists"
+  fi
+
+  # Job name must be exactly `source-size-ratchet` (becomes the ruleset context)
+  if ! grep -qE '^    name: source-size-ratchet$' "$WORKFLOW"; then
+    fail "ci.yml: source-size-ratchet job missing 'name: source-size-ratchet'"
+  else
+    pass "ci.yml: job name is source-size-ratchet"
+  fi
+
+  # Extract the source-size-ratchet job block and check within it
+  ratchet_block=$(awk '/^  source-size-ratchet:/{found=1} found{print} found && /^  [a-z]/{if (!/source-size-ratchet/) exit}' "$WORKFLOW" | head -60)
+
+  # fetch-depth: 0 in the new job's checkout
+  if ! grep -q 'fetch-depth: 0' <<< "$ratchet_block"; then
+    fail "ci.yml: source-size-ratchet job missing 'fetch-depth: 0'"
+  else
+    pass "ci.yml: fetch-depth: 0 present in source-size-ratchet job"
+  fi
+
+  # SHA-pinned checkout
+  if ! grep -q 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' <<< "$ratchet_block"; then
+    fail "ci.yml: source-size-ratchet job missing SHA-pinned actions/checkout"
+  else
+    pass "ci.yml: SHA-pinned checkout in source-size-ratchet job"
+  fi
+
+  # Self-test step
+  if ! grep -q 'python3 -I scripts/test_verify_source_size.py' <<< "$ratchet_block"; then
+    fail "ci.yml: source-size-ratchet job missing self-test step"
+  else
+    pass "ci.yml: self-test step present"
+  fi
+
+  # PR ci check
+  if ! grep -q 'verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref' <<< "$ratchet_block"; then
+    fail "ci.yml: source-size-ratchet job missing PR ci check"
+  else
+    pass "ci.yml: PR ci check present"
+  fi
+
+  # Push no-base check
+  if ! grep -q 'verify-source-size.py --root . --baseline docs/features-api/source-size-baseline.tsv$' <<< "$ratchet_block"; then
+    fail "ci.yml: source-size-ratchet job missing push no-base check"
+  else
+    pass "ci.yml: push no-base check present"
+  fi
+
+  # No continue-on-error: true in the ratchet job
+  if grep -q 'continue-on-error: true' <<< "$ratchet_block"; then
+    fail "ci.yml: source-size-ratchet job must NOT have continue-on-error: true"
+  else
+    pass "ci.yml: no continue-on-error in source-size-ratchet job"
+  fi
+
+  # The 3 ratchet steps must NOT be inside the scripts: job
+  scripts_block=$(awk '/^  scripts:/{found=1} found{print} found && /^  [a-z]/{if (!/scripts:/) exit}' "$WORKFLOW")
+  if grep -q 'Source size ratchet' <<< "$scripts_block"; then
+    fail "ci.yml: 'Source size ratchet' steps still present inside scripts: job (must be removed)"
+  else
+    pass "ci.yml: ratchet steps removed from scripts: job"
+  fi
+
+  # test: job needs source-size-ratchet
+  test_block=$(awk '/^  test:/{found=1} found{print} found && /^  [a-z]/{if (!/test:/) exit}' "$WORKFLOW" | head -60)
+  if ! grep -q 'source-size-ratchet' <<< "$test_block"; then
+    fail "ci.yml: test: job missing source-size-ratchet in needs:"
+  else
+    pass "ci.yml: test: job needs source-size-ratchet"
+  fi
+
+  # test: job env has SOURCE_SIZE_RATCHET
+  if ! grep -qF "SOURCE_SIZE_RATCHET: \${{ needs['source-size-ratchet'].result }}" <<< "$test_block"; then
+    fail "ci.yml: test: job missing SOURCE_SIZE_RATCHET env var"
+  else
+    pass "ci.yml: SOURCE_SIZE_RATCHET env var present in test: job"
+  fi
+
+  # test: job loop has the entry
+  # shellcheck disable=SC2016  # literal YAML text contains $SOURCE_SIZE_RATCHET
+  if ! grep -qF '"source-size-ratchet=$SOURCE_SIZE_RATCHET"' <<< "$test_block"; then
+    fail "ci.yml: test: job verification loop missing source-size-ratchet entry"
+  else
+    pass "ci.yml: verification loop entry present in test: job"
+  fi
+
+  # Invariants: rust-cache count = 5, actions/cache count = 5, continue-on-error count = 1
+  rust_cache_count=$(grep -c 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0' "$WORKFLOW" || true)
+  if [ "$rust_cache_count" -ne 5 ]; then
+    fail "ci.yml: expected 5 rust-cache pins, got $rust_cache_count"
+  else
+    pass "ci.yml: rust-cache pin count = 5"
+  fi
+
+  actions_cache_count=$(grep -c 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9' "$WORKFLOW" || true)
+  if [ "$actions_cache_count" -ne 5 ]; then
+    fail "ci.yml: expected 5 actions/cache pins, got $actions_cache_count"
+  else
+    pass "ci.yml: actions/cache pin count = 5"
+  fi
+
+  coe_count=$(grep -c 'continue-on-error: true' "$WORKFLOW" || true)
+  if [ "$coe_count" -ne 1 ]; then
+    fail "ci.yml: expected exactly 1 continue-on-error: true, got $coe_count"
+  else
+    pass "ci.yml: continue-on-error: true count = 1"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 2. main-ruleset.json requires source-size-ratchet
+# ---------------------------------------------------------------------------
+
+if [ ! -f "$RULESET" ]; then
+  fail "main-ruleset.json not found at $RULESET"
+else
+  if ! jq -e '.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks[] | select(.context == "source-size-ratchet")' "$RULESET" >/dev/null 2>&1; then
+    fail "main-ruleset.json: required_status_checks missing 'source-size-ratchet' context"
+  else
+    pass "main-ruleset.json: requires source-size-ratchet"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 3. enforce-main-ruleset.sh --spec-check passes AND fails on temp copy without the context
+# ---------------------------------------------------------------------------
+
+if [ ! -f "$ENFORCER" ]; then
+  fail "enforce-main-ruleset.sh not found at $ENFORCER"
+else
+  # spec-check must pass
+  if bash "$ENFORCER" --spec-check >/dev/null 2>&1; then
+    pass "enforce-main-ruleset.sh --spec-check passes"
+  else
+    fail "enforce-main-ruleset.sh --spec-check FAILS (expected pass)"
+  fi
+
+  # temp copy without source-size-ratchet must fail
+  tmp_dir=$(mktemp -d)
+  trap 'rm -rf "$tmp_dir"' EXIT
+  jq '(.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks) |= map(select(.context != "source-size-ratchet"))' \
+    "$RULESET" > "$tmp_dir/no-ratchet.json"
+  if bash "$ENFORCER" --fixture "$tmp_dir/no-ratchet.json" >/dev/null 2>&1; then
+    fail "enforce-main-ruleset.sh --fixture should FAIL on ruleset missing source-size-ratchet, but passed"
+  else
+    pass "enforce-main-ruleset.sh --fixture correctly rejects ruleset missing source-size-ratchet"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 4. Run the full self-test suite
+# ---------------------------------------------------------------------------
+
+echo "--- running self-test suite ---"
+
+run_test() {
+  local name="$1"; shift
+  echo "--- $name ---"
+  if "$@"; then
+    pass "$name"
+  else
+    fail "$name (exit $?)"
+  fi
+}
+
+run_test "test_verify_source_size.py" python3 -I scripts/test_verify_source_size.py
+run_test "test-main-ruleset.sh" bash scripts/test-main-ruleset.sh
+run_test "test-staged-quality.sh" bash scripts/test-staged-quality.sh
+run_test "test-verify-store-split.sh" bash scripts/test-verify-store-split.sh
+run_test "verify-source-size.py ci (live)" \
+  python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref origin/main
+
+# ---------------------------------------------------------------------------
+# 5. Classifier (M3) — auto-detected or --with-classifier
+# ---------------------------------------------------------------------------
+
+if [ "$WITH_CLASSIFIER" -eq 1 ]; then
+  if [ -f "$ROOT/scripts/classify-ratchet-prs.py" ]; then
+    run_test "classify-ratchet-prs.py --self-test" \
+      python3 -I scripts/classify-ratchet-prs.py --self-test
+  else
+    fail "--with-classifier passed but scripts/classify-ratchet-prs.py not found"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+
+echo "==="
+if [ "${#FAILURES[@]}" -gt 0 ]; then
+  echo "eval-ratchet-governance: ${#FAILURES[@]} FAILURES"
+  for f in "${FAILURES[@]}"; do
+    echo "  - $f"
+  done
+  exit 1
+fi
+echo "eval-ratchet-governance: ALL CHECKS PASSED"
+exit 0
