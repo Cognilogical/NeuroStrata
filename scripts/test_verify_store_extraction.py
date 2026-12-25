@@ -96,7 +96,19 @@ def method(signature, body, doc=""):
 LIST_METHOD = method("async fn list(&self) -> Result<u32>", "{\n        Ok(1)\n    }\n")
 
 
-USES = """\
+def source(mods, *methods, uses=USES):
+    declarations = "".join(f"mod {name};\n" for name in mods)
+    if declarations:
+        declarations += "\n"
+    impl = "\n".join(methods)
+    return f"{uses}\n{declarations}#[async_trait]\nimpl VectorStore for LadybugStore {{\n{impl}}}\n"
+
+
+def child(uses, *methods):
+    return f"{uses}\nimpl LadybugStore {{\n" + "\n".join(methods) + "}\n"
+
+
+MUTATE_USES = """\
 #[cfg(test)]
 use crate::store::ladybug::pause_if_armed;
 use crate::store::ladybug::{escape, LadybugStore};
