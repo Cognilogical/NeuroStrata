@@ -6948,7 +6948,7 @@ function extractBalancedCallArgs(code, startAfterOpenParen) {
  * each matched call's own argument slice.
  */
 export function inspectCodeModeExecution(code) {
-    const result = { queriedFiles: [] };
+    const result = { queriedFiles: [], completedIds: [] };
     const callRe = /\b(neurostrata_(?:task_claim|task_update|task_complete|memories_for_file|locate|archive_memory|add_memory|supersede_memory|update_memory))\b(?:\s*["']\s*\])?\s*\(/g;
     let match;
     while ((match = callRe.exec(code)) !== null) {
@@ -6971,6 +6971,8 @@ export function inspectCodeModeExecution(code) {
         if (tool === 'neurostrata_task_claim') {
             if (idMatch)
                 result.id = idMatch[1];
+            else if (hasIdKey)
+                result.id = undefined;
             if (sessionMatch)
                 result.sessionId = sessionMatch[1];
             if ((idMatch || hasIdKey) && (sessionMatch || hasSessionKey)) {
@@ -6991,6 +6993,13 @@ export function inspectCodeModeExecution(code) {
         }
         else if (tool === 'neurostrata_task_complete') {
             result.taskCompleted = true;
+            if (idMatch) {
+                result.id = idMatch[1];
+                result.completedId = idMatch[1];
+                result.completedIds.push(idMatch[1]);
+            }
+            if (sessionMatch)
+                result.sessionId = sessionMatch[1];
         }
         else if (tool === 'neurostrata_memories_for_file' ||
             tool === 'neurostrata_locate') {
@@ -8210,7 +8219,14 @@ export async function resolveActiveTaskFromDaemon(namespace, preferredTaskId,
 withPromptInjection, 
 // The caller's session, when the event names one. Task selection is scoped
 // to it: a task owned by another session is never handed to this caller.
-sessionId) {
+sessionId, 
+// The caller's worktree, when the event names one; defaults to the plugin
+// project root. Scoped guard callers pass it so worktree ranking matches
+// the worktree they send to guard_validate.
+worktree, 
+// The pre-edit guard must not inherit the process-global activeTaskId from
+// another session or worktree when the scoped listing has no match (#965).
+fallbackToActiveTask = true) {
     // Only an explicit false is the lean listing. A caller that omits the flag
     // at runtime (a dynamic or un-upgraded call site TypeScript cannot see)
     // keeps the old default: the block is required, so a daemon that cannot
@@ -8221,9 +8237,10 @@ sessionId) {
     const session = sessionId ?? activeSessionId;
     if (sessionId)
         activeSessionId = sessionId;
+    const fallbackTaskId = fallbackToActiveTask ? activeTaskId : null;
     if (!mcpClient) {
         return {
-            taskId: activeTaskId,
+            taskId: fallbackTaskId,
             sessionId: session,
             promptInjection: null,
             promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
@@ -8246,7 +8263,7 @@ sessionId) {
         }
         catch {
             return {
-                taskId: activeTaskId,
+                taskId: fallbackTaskId,
                 sessionId: session,
                 promptInjection: null,
                 promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
@@ -8259,7 +8276,7 @@ sessionId) {
                 : null;
         if (tasks === null) {
             return {
-                taskId: activeTaskId,
+                taskId: fallbackTaskId,
                 sessionId: session,
                 promptInjection: null,
                 promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
@@ -8269,7 +8286,9 @@ sessionId) {
         // The daemon returns them beside the task rows so a session with no task
         // of its own still starts its subagent with the rules.
         const goldenRules = asString(body.golden_rules_prompt) ?? null;
-        const projectRoot = effectiveProjectRoot(config);
+        const projectRoot = worktree
+            ? mutationWorktreeRoot(worktree)
+            : effectiveProjectRoot(config);
         let target = null;
         let targetRank = 0;
         let firstInProgress = null;
@@ -8381,7 +8400,7 @@ sessionId) {
             };
         }
         return {
-            taskId: activeTaskId,
+            taskId: fallbackTaskId,
             sessionId: session,
             promptInjection: null,
             promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
@@ -8390,7 +8409,7 @@ sessionId) {
     catch {
         // fail-soft: daemon unreachable or "Unknown tool"
         return {
-            taskId: activeTaskId,
+            taskId: fallbackTaskId,
             sessionId: session,
             promptInjection: null,
             promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
@@ -8581,6 +8600,9 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
     const resetTaskId = taskId ?? activeTaskId;
     const resetWorktree = asString(payloadArgs.worktree) ??
         asString(outerInput?.worktree) ??
+        asString(payloadArgs.project_root) ??
+        asString(outerInput?.project_root) ??
+        asString(payloadArgs.cwd) ??
         asString(outerInput?.cwd) ??
         worktreeHint;
     if (toolName === 'neurostrata_task_claim' ||
@@ -8606,8 +8628,10 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
         return;
     }
     if (toolName === 'neurostrata_task_complete') {
-        if (activeTaskId)
-            cachedTaskInjection.delete(activeTaskId);
+        const completedTaskId = taskId ?? activeTaskId;
+        if (completedTaskId)
+            cachedTaskInjection.delete(completedTaskId);
+        forgetScopedActiveTask(resetSessionId, resetWorktree, completedTaskId);
         activeTaskId = null;
     }
     else if (taskId) {
@@ -8618,6 +8642,7 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
             if (activeTaskId)
                 cachedTaskInjection.delete(activeTaskId);
         }
+        cacheScopedActiveTask(resetSessionId, resetWorktree, taskId);
         activeTaskId = taskId;
     }
 }
@@ -8629,6 +8654,50 @@ export let mutationsSinceNote = 0;
  * in distinct worktrees or by distinct subagents do not share a scalar counter.
  */
 export const mutationsByScope = new Map();
+/**
+ * Cached active task id per (caller session, worktree) (#965). A long-lived
+ * host serves several sessions; one process-global activeTaskId lets session B's
+ * claim overwrite session A's resolution and makes A's Breath count restart
+ * under B's task. Only resolved task ids are kept; a null answer is re-resolved
+ * like the old `if (!activeTaskId)` guard.
+ */
+const scopedActiveTasks = new Map();
+function taskScopeKey(sessionId, worktree) {
+    return JSON.stringify([
+        (sessionId ?? '').trim() || '__default_session__',
+        mutationWorktreeRoot(worktree)
+    ]);
+}
+function cacheScopedActiveTask(sessionId, worktree, taskId) {
+    if (!taskId)
+        return;
+    scopedActiveTasks.set(taskScopeKey(sessionId, worktree), taskId);
+}
+function forgetScopedActiveTask(sessionId, worktree, taskId) {
+    if (sessionId || worktree)
+        scopedActiveTasks.delete(taskScopeKey(sessionId, worktree));
+    if (!taskId)
+        return;
+    for (const [key, value] of Array.from(scopedActiveTasks.entries())) {
+        if (value === taskId)
+            scopedActiveTasks.delete(key);
+    }
+}
+async function resolveScopedActiveTaskId(namespace, sessionId, worktree) {
+    const key = taskScopeKey(sessionId, worktree);
+    const cached = scopedActiveTasks.get(key);
+    if (cached)
+        return cached;
+    try {
+        const resolved = await resolveActiveTaskFromDaemon(namespace, null, false, sessionId ?? null, worktree, false);
+        if (resolved.taskId)
+            scopedActiveTasks.set(key, resolved.taskId);
+        return resolved.taskId;
+    }
+    catch {
+        return null;
+    }
+}
 function mutationWorktreeRoot(worktreeOrFile, fallbackWorktree) {
     const candidate = (worktreeOrFile ?? fallbackWorktree ?? '').trim();
     if (!candidate)
@@ -8681,6 +8750,7 @@ export function resetState() {
     activeTaskId = null;
     mutationsSinceNote = 0;
     mutationsByScope.clear();
+    scopedActiveTasks.clear();
     cachedTaskInjection.clear();
     clearPendingPrefetch();
     pendingPrefetchRefusals = 0;
@@ -9806,10 +9876,35 @@ const executeBeforeHandler = async (input) => {
             // stale id so the next check re-resolves it via activeSessionId.
             activeTaskId = null;
         }
+        const completedTaskIds = inspection.completedIds.length > 0
+            ? inspection.completedIds
+            : inspection.taskCompleted
+                ? [inspection.completedId ?? inspection.id ?? activeTaskId].filter((taskId) => Boolean(taskId))
+                : [];
+        if (inspection.taskClaimed || inspection.taskCompleted) {
+            // Code Mode claims/completions do not pass through the native task tool
+            // tracker, so drop any cached scoped task and let the guard re-resolve.
+            const scopeSession = hostSessionId
+                ? callerSession(hostSessionId).sessionId
+                : activeSessionId;
+            const scopeCwd = asString(args.cwd) ??
+                asString(args.workdir) ??
+                asString(input?.cwd) ??
+                asString(input?.directory) ??
+                asString(input?.worktree) ??
+                effectiveProjectRoot(config);
+            const scopeWorktree = mutationWorktreeRoot(asString(args.worktree) ?? asString(input?.worktree), scopeCwd);
+            forgetScopedActiveTask(scopeSession, scopeWorktree);
+            for (const taskId of completedTaskIds)
+                forgetScopedActiveTask(scopeSession, scopeWorktree, taskId);
+            if (inspection.taskClaimed && !inspection.taskCompleted && inspection.id)
+                cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id);
+        }
         if (inspection.taskClaimed ||
             inspection.taskCompleted ||
             inspection.note !== undefined) {
-            resetMutationsSinceNote(inspection.sessionId ?? hostSessionId ?? activeSessionId, inspection.id ?? activeTaskId, asString(args.worktree) ??
+            const resetSession = inspection.sessionId ?? hostSessionId ?? activeSessionId;
+            resetMutationsSinceNote(resetSession ? callerSession(resetSession).sessionId : resetSession, inspection.id ?? activeTaskId, asString(args.worktree) ??
                 asString(args.cwd) ??
                 asString(args.workdir) ??
                 asString(input?.args?.worktree) ??
@@ -9820,6 +9915,8 @@ const executeBeforeHandler = async (input) => {
                 effectiveProjectRoot(config));
         }
         if (inspection.taskCompleted) {
+            for (const taskId of completedTaskIds)
+                cachedTaskInjection.delete(taskId);
             if (activeTaskId)
                 cachedTaskInjection.delete(activeTaskId);
             activeTaskId = null;
@@ -9833,17 +9930,6 @@ const executeBeforeHandler = async (input) => {
     // Memory mutation tools (archive/add/update) invalidate all cached prompts and file recall.
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
-    }
-    // Enhancement 1: resolve active task from daemon before the mutating guard.
-    // A subagent launch resolves strictly in its own branch below: it needs the
-    // Golden Rules block, not just the task id.
-    if (!activeTaskId && isMutatingTool(toolName)) {
-        try {
-            await resolveActiveTaskFromDaemon(config.namespace, null, false);
-        }
-        catch {
-            // fail-soft
-        }
     }
     // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
     if (isSubagentTool(toolName)) {
@@ -9945,12 +10031,16 @@ const executeBeforeHandler = async (input) => {
             await resolveSessionParent(guardSessionId, projectRoot);
         const caller = guardSessionId ? callerSession(guardSessionId) : undefined;
         const session_id = caller?.sessionId;
-        const active_task_id = asString(args.active_task_id) ?? activeTaskId;
         const targetFilePath = extractFilePaths(args, altArgs, input?.input)[0];
         const resolvedTargetPath = targetFilePath
             ? absoluteToolPath(targetFilePath, cwd)
             : undefined;
         const worktree = mutationWorktreeRoot(asString(args.worktree) ?? resolvedTargetPath, cwd);
+        const scopedTaskId = await resolveScopedActiveTaskId(config.namespace, session_id, worktree);
+        const hostNamesSession = !!hostSessionId && hostSessionId !== 'unknown';
+        const active_task_id = hostNamesSession
+            ? scopedTaskId
+            : (asString(args.active_task_id) ?? scopedTaskId ?? activeTaskId);
         const scopedMutations = getMutationsSinceNote(session_id, active_task_id, worktree);
         if (config.strictMode) {
             if (!mcpClient) {
@@ -10153,10 +10243,14 @@ export async function handleHookEvent(event) {
     const toolNameRaw = canonicalToolName(asString(event.tool_name) ?? asString(event.toolName) ?? '');
     const toolInputRaw = event.tool_input ?? event.input ?? event.args ?? {};
     const toolInput = firstRecord(toolInputRaw);
-    // Every spelling a runner uses for the host session.
-    const eventSessionId = asString(event.session_id) ??
+    // Every spelling a runner uses for the host session. A placeholder
+    // "unknown" is not a session id (#965).
+    const rawEventSessionId = asString(event.session_id) ??
         asString(event.sessionID) ??
         asString(event.sessionId);
+    const eventSessionId = rawEventSessionId && rawEventSessionId !== 'unknown'
+        ? rawEventSessionId
+        : undefined;
     const touchSession = {
         sessionId: eventSessionId,
         agentId: asString(event.agent_id) ?? asString(event.agentId)
@@ -10217,16 +10311,45 @@ export async function handleHookEvent(event) {
                 // Variable id: let the next check re-resolve from activeSessionId.
                 activeTaskId = null;
             }
+            const completedTaskIds = inspection.completedIds.length > 0
+                ? inspection.completedIds
+                : inspection.taskCompleted
+                    ? [inspection.completedId ?? inspection.id ?? activeTaskId].filter((taskId) => Boolean(taskId))
+                    : [];
+            if (inspection.taskClaimed || inspection.taskCompleted) {
+                // Code Mode claims/completions do not pass through the native task tool
+                // tracker, so drop any cached scoped task and let the guard re-resolve.
+                const scopeSession = eventSessionId
+                    ? callerSession(eventSessionId).sessionId
+                    : activeSessionId;
+                const scopeCwd = asString(toolInput.cwd) ??
+                    asString(toolInput.workdir) ??
+                    asString(event.cwd) ??
+                    asString(event.directory) ??
+                    asString(event.worktree) ??
+                    effectiveProjectRoot(config);
+                const scopeWorktree = mutationWorktreeRoot(asString(toolInput.worktree), scopeCwd);
+                forgetScopedActiveTask(scopeSession, scopeWorktree);
+                for (const taskId of completedTaskIds)
+                    forgetScopedActiveTask(scopeSession, scopeWorktree, taskId);
+                if (inspection.taskClaimed &&
+                    !inspection.taskCompleted &&
+                    inspection.id)
+                    cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id);
+            }
             if (inspection.taskClaimed ||
                 inspection.taskCompleted ||
                 inspection.note !== undefined) {
-                resetMutationsSinceNote(inspection.sessionId ?? eventSessionId ?? activeSessionId, inspection.id ?? activeTaskId, asString(toolInput.worktree) ??
+                const resetSession = inspection.sessionId ?? eventSessionId ?? activeSessionId;
+                resetMutationsSinceNote(resetSession ? callerSession(resetSession).sessionId : resetSession, inspection.id ?? activeTaskId, asString(toolInput.worktree) ??
                     asString(toolInput.cwd) ??
                     asString(toolInput.workdir) ??
                     asString(event.cwd) ??
                     effectiveProjectRoot(config));
             }
             if (inspection.taskCompleted) {
+                for (const taskId of completedTaskIds)
+                    cachedTaskInjection.delete(taskId);
                 if (activeTaskId)
                     cachedTaskInjection.delete(activeTaskId);
                 activeTaskId = null;
@@ -10302,24 +10425,26 @@ export async function handleHookEvent(event) {
                 }
             };
         };
-        // Mutating tools: resolve active task from daemon if unset, run guard_validate,
-        // deny on reject or on guard-unavailable errors.
+        // Mutating tools: resolve the active task for this caller/worktree, run
+        // guard_validate, deny on reject or on guard-unavailable errors.
         if (isMutatingTool(toolNameRaw)) {
             const callArgs = firstRecord(toolInput);
-            const session_id = asString(callArgs.session_id) ??
-                eventSessionId ??
-                activeSessionId ??
-                undefined;
+            // The harness event's session is authoritative; the tool's own
+            // session_id is a fallback only when the event names none (#965).
+            const eventNamesSession = !!eventSessionId;
+            const rawGuardSession = eventNamesSession
+                ? eventSessionId
+                : (asString(callArgs.session_id) ?? activeSessionId ?? undefined);
             // In a process that handles one event, the guard resolves the event's
             // session's task itself, and the Breath count starts at zero whichever
-            // task keys it, so the listing would only add a daemon call. "unknown"
-            // is no session to the guard. A long-lived host keeps the listing: it
-            // recovers the session's task after a completion, and the Breath count
-            // is keyed by that task.
+            // task keys it, so the scoped listing would only add a daemon call.
+            // "unknown" is no session to the guard. A long-lived host keeps the
+            // scoped listing: it recovers the session's task after a completion,
+            // and the Breath count is keyed by that task.
             const guardResolvesTask = perEventProcess() &&
-                session_id !== undefined &&
-                session_id.trim() !== '' &&
-                session_id.trim() !== 'unknown';
+                rawGuardSession !== undefined &&
+                rawGuardSession.trim() !== '' &&
+                rawGuardSession.trim() !== 'unknown';
             if (!activeTaskId && guardResolvesTask) {
                 // The listing's call sent a queued handover before the guard's call
                 // retried it; keep that first attempt so one failed send does not
@@ -10329,14 +10454,6 @@ export async function handleHookEvent(event) {
                 }
                 catch {
                     // fail-soft: the guard's call tries again
-                }
-            }
-            else if (!activeTaskId) {
-                try {
-                    await resolveActiveTaskFromDaemon(config.namespace, null, false);
-                }
-                catch {
-                    // fail-soft
                 }
             }
             const payload = JSON.stringify(callArgs);
@@ -10354,7 +10471,16 @@ export async function handleHookEvent(event) {
                 asString(event.directory) ??
                 asString(event.worktree) ??
                 projectRoot;
-            const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId;
+            if (rawGuardSession &&
+                sessionParentLookupNeeded(rawGuardSession, projectRoot))
+                await resolveSessionParent(rawGuardSession, projectRoot);
+            const caller = rawGuardSession
+                ? callerSession(rawGuardSession, eventNamesSession
+                    ? (asString(event.agent_id) ?? asString(event.agentId))
+                    : undefined)
+                : undefined;
+            const session_id = caller?.sessionId ?? rawGuardSession;
+            const agentId = caller?.agentId;
             const targetFilePath = extractFilePaths(toolInput, undefined, toolInputRaw)[0];
             // A touched file resolves against the hook's cwd, as its recall did.
             const resolvedTargetPath = targetFilePath
@@ -10363,6 +10489,12 @@ export async function handleHookEvent(event) {
                     : cwd)
                 : undefined;
             const worktree = mutationWorktreeRoot(asString(callArgs.worktree) ?? resolvedTargetPath, cwd);
+            const scopedTaskId = !activeTaskId && guardResolvesTask
+                ? null
+                : await resolveScopedActiveTaskId(config.namespace, session_id, worktree);
+            const active_task_id = eventNamesSession
+                ? scopedTaskId
+                : (asString(callArgs.active_task_id) ?? scopedTaskId ?? activeTaskId);
             const scopedMutations = getMutationsSinceNote(session_id, active_task_id, worktree);
             if (config.strictMode) {
                 try {
@@ -10371,6 +10503,7 @@ export async function handleHookEvent(event) {
                     const text = await mcpClient.callTool('neurostrata_guard_validate', {
                         namespace: config.namespace,
                         session_id,
+                        ...(agentId ? { agent_id: agentId } : {}),
                         // Omitted, not null, when no task is known: the schema declares
                         // an optional string.
                         ...(active_task_id != null ? { active_task_id } : {}),
