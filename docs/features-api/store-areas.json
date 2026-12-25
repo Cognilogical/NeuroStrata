@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "module_root": "src/store/ladybug/tests.rs",
+  "root_test_modules": [
+    "tests",
+    "store_identity",
+    "identity_properties",
+    "store_limits_tests",
+    "checkpoint_latch_tests",
+    "valid_to_tests",
+    "turn_holder_tests",
+    "wal_zero_record",
+    "wal_semantic_loss",
+    "wal_preservation",
+    "fault_injection",
+    "alias_race_hook",
+    "managed_projection_probe",
+    "store_migration",
+    "ontology_projection_tx_tests"
+  ],
+  "areas": {
+    "action_batch": {
+      "test": "src/store/ladybug/tests/action_batch",
+      "production": ["src/store/ladybug.rs"]
+    },
+    "checkpoint": {
+      "test": "src/store/ladybug/tests/checkpoint.rs",
+      "production": ["src/store/ladybug/checkpoint.rs"],
+      "sibling_modules": ["checkpoint_latch_tests"]
+    },
+    "edges": {
+      "test": "src/store/ladybug/tests/edges",
+      "production": ["src/store/ladybug.rs"]
+    },
+    "export": {
+      "test": "src/store/ladybug/tests/export",
+      "production": [
+        "src/store/ladybug/vector_store/export.rs",
+        "src/store/ladybug/vector_store.rs"
+      ]
+    },
+    "files": {
+      "test": "src/store/ladybug/tests/files",
+      "production": ["src/store/ladybug/files.rs"]
+    },
+    "generations": {
+      "test": "src/store/ladybug/tests/generations",
+      "production": [
+        "src/store/ladybug/vector_store/generation.rs",
+        "src/store/ladybug/migration/publication.rs",
+        "src/store/ladybug/vector_store.rs"
+      ]
+    },
+    "graph_read": {
+      "test": "src/store/ladybug/tests/graph_read",
+      "production": ["src/store/ladybug/graph_read.rs"]
+    },
+    "hygiene": {
+      "test": "src/store/ladybug/tests/hygiene",
+      "production": ["src/store/ladybug.rs"]
+    },
+    "identity": {
+      "test": "src/store/ladybug/tests/identity",
+      "production": ["src/store/ladybug/identity.rs"],
+      "sibling_modules": ["store_identity", "identity_properties"]
+    },
+    "intake": {
+      "test": "src/store/ladybug/tests/intake.rs",
+      "production": ["src/store/ladybug/intake.rs"]
+    },
+    "lexical": {
+      "test": "src/store/ladybug/tests/lexical",
+      "production": ["src/store/ladybug/lexical.rs", "src/store/ladybug.rs"]
+    },
+    "limits": {
+      "test": "src/store/ladybug/tests/limits",
+      "production": ["src/store/ladybug/limits.rs"],
+      "sibling_modules": ["store_limits_tests"]
+    },
+    "migration": {
+      "test": "src/store/ladybug/tests/migration",
+      "production": [
+        "src/store/ladybug/migration.rs",
+        "src/store/ladybug/migration/catalog.rs",
+        "src/store/ladybug/migration/codec.rs",
+        "src/store/ladybug/migration/legacy_alias.rs",
+        "src/store/ladybug/migration/legacy_store.rs",
+        "src/store/ladybug/migration/namespace.rs",
+        "src/store/ladybug/migration/namespace_recovery.rs",
+        "src/store/ladybug/migration/publication.rs",
+        "src/store/ladybug/migration/rebuild.rs",
+        "src/store/ladybug/migration/schema.rs"
+      ]
+    },
+    "mutate": {
+      "test": "src/store/ladybug/tests/mutate.rs",
+      "production": [
+        "src/store/ladybug/vector_store/mutate.rs",
+        "src/store/ladybug/vector_store.rs"
+      ]
+    },
+    "ontology": {
+      "test": "src/store/ladybug/tests/ontology",
+      "production": ["src/store/ladybug.rs", "src/store/ontology_catalog.rs"]
+    },
+    "records": {
+      "test": "src/store/ladybug/tests/records",
+      "production": [
+        "src/store/ladybug.rs",
+        "src/store/ladybug/vector_store.rs"
+      ]
+    },
+    "relink": {
+      "test": "src/store/ladybug/tests/relink",
+      "production": ["src/store/ladybug/vector_store/relink.rs"]
+    },
+    "search": {
+      "test": "src/store/ladybug/tests/search",
+      "production": [
+        "src/store/ladybug/search.rs",
+        "src/store/ladybug/vector_store.rs"
+      ],
+      "sibling_modules": ["valid_to_tests"]
+    },
+    "source_guards": {
+      "test": "src/store/ladybug/tests/source_guards",
+      "production": []
+    },
+    "turn": {
+      "test": "src/store/ladybug/tests/turn",
+      "production": ["src/store/ladybug/turn.rs"],
+      "sibling_modules": ["turn_holder_tests"]
+    },
+    "upsert": {
+      "test": "src/store/ladybug/tests/upsert",
+      "production": [
+        "src/store/ladybug/vector_store/upsert.rs",
+        "src/store/ladybug/vector_store/init.rs",
+        "src/store/ladybug/vector_store.rs"
+      ]
+    },
+    "wal_recovery": {
+      "test": "src/store/ladybug/tests/wal_recovery",
+      "production": [
+        "src/store/ladybug/wal_recovery.rs",
+        "src/store/ladybug/wal_probe.rs"
+      ],
+      "sibling_modules": [
+        "wal_zero_record",
+        "wal_semantic_loss",
+        "wal_preservation"
+      ]
+    }
+  }
+}
