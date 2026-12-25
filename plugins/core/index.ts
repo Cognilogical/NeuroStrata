@@ -2609,7 +2609,8 @@ export function extractToolNames(result: unknown): string[] {
 
 export type SessionEventKind = 'start' | 'end' | 'compact'
 
-/** One lifecycle report for the daemon's `POST /session/event`. */
+/** One lifecycle report, sent to the daemon as the `report` argument of the
+ *  plugin-only MCP tool `neurostrata_session_report`. */
 export interface SessionEventBody {
   namespace: string
   session_id: string
@@ -2638,21 +2639,17 @@ export const SESSION_EVENT_PENDING_TTL_MS = 10 * 60 * 1000
  *  far-future stamp is not live, occupies no slot, and never pairs. */
 export const SESSION_EVENT_FUTURE_SKEW_MS = 60 * 1000
 
-/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
-export function sessionEventEndpoint(endpoint: string): string {
-  // A loop, not /\/+$/: that regex backtracks quadratically on many slashes.
-  let end = endpoint.length
-  while (end > 0 && endpoint[end - 1] === '/') end--
-  const base = endpoint.slice(0, end)
-  return base.endsWith('/mcp')
-    ? `${base.slice(0, -'/mcp'.length)}/session/event`
-    : `${base}/session/event`
-}
+/** The plugin-only MCP tool a lifecycle report is sent as; agents do not
+ *  see it in tools/list. */
+const SESSION_REPORT_TOOL = 'neurostrata_session_report'
+/** What a daemon without that tool answers, as a successful tool result. */
+const SESSION_REPORT_UNKNOWN = `Unknown tool: ${SESSION_REPORT_TOOL}`
 
 /**
  * Whether a report the daemon did not accept is worth sending again: only
- * when the daemon did not answer or failed. A 404 is an older daemon without
- * the route, and any other answer would be the same next time.
+ * when the daemon did not answer, failed, or is too old to know the tool
+ * (status 0 or 5xx; see postSessionEventOnce). Any other answer would be
+ * the same next time.
  */
 function sessionEventRetriable(status: number): boolean {
   return status === 0 || status >= 500
@@ -3026,6 +3023,64 @@ function pendingBody(e: PendingSessionEvent): SessionEventBody {
   return excerpt ? { ...body, excerpt } : body
 }
 
+/**
+ * Reads the daemon's answer to one `neurostrata_session_report` call (HTTP
+ * 2xx). In order: an envelope that is not a JSON-RPC 2.0 response with this
+ * id, a JSON-RPC error or `isError` is unread (200, dropped); the exact
+ * text of an older daemon without the tool, alone or with notices after a
+ * blank line, is 503 (kept); a first text content that is not a JSON
+ * object with a boolean `ok` is unread; `skipped: "folder not authorized"`
+ * is 403; a reply `error` that is present and not null is 503. Only the
+ * remaining case reads `ok`, and `handoffs` only when `ok` is true.
+ */
+function decodeSessionReportReply(
+  envelope: unknown,
+  id: number
+): SessionEventResult {
+  const unread: SessionEventResult = { ok: false, status: 200 }
+  if (typeof envelope !== 'object' || envelope === null) return unread
+  const rpc = envelope as Record<string, unknown>
+  if (rpc.jsonrpc !== '2.0' || rpc.id !== id) return unread
+  if (rpc.error !== undefined && rpc.error !== null) return unread
+  const result = rpc.result
+  if (typeof result !== 'object' || result === null || Array.isArray(result))
+    return unread
+  if ((result as McpToolResult).isError) return unread
+  const content = (result as McpToolResult).content
+  // Only the first content block, and only as text: a notice may follow it.
+  const first: unknown = Array.isArray(content) ? content[0] : undefined
+  if (typeof first !== 'object' || first === null) return unread
+  const block = first as { type?: unknown; text?: unknown }
+  if (block.type !== 'text' || typeof block.text !== 'string') return unread
+  const text = block.text
+  if (
+    text === SESSION_REPORT_UNKNOWN ||
+    text.startsWith(`${SESSION_REPORT_UNKNOWN}\n\n`)
+  )
+    return { ok: false, status: 503 }
+  let reply: unknown
+  try {
+    reply = JSON.parse(text)
+  } catch {
+    return unread
+  }
+  if (typeof reply !== 'object' || reply === null || Array.isArray(reply))
+    return unread
+  const fields = reply as Record<string, unknown>
+  if (typeof fields.ok !== 'boolean') return unread
+  if (fields.skipped === 'folder not authorized')
+    return { ok: false, status: 403 }
+  if (fields.error !== undefined && fields.error !== null)
+    return { ok: false, status: 503 }
+  if (fields.ok !== true) return { ok: false, status: 200 }
+  if (!Array.isArray(fields.handoffs)) return { ok: true, status: 200 }
+  const handoffs = fields.handoffs.filter(
+    (h): h is SessionHandoff =>
+      typeof h === 'object' && h !== null && !Array.isArray(h)
+  )
+  return { ok: true, status: 200, handoffs }
+}
+
 export class NeuroStrataMCPClient {
   private readonly endpoint: string
   private readonly token: string | null
@@ -3110,9 +3165,11 @@ export class NeuroStrataMCPClient {
   }
 
   /**
-   * POSTs one lifecycle report. Never throws: a daemon that is down or hung
-   * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
-   * older daemon without the route gives `{ok: false, status: 404}`.
+   * Sends one lifecycle report as a `neurostrata_session_report` tool call
+   * to the MCP endpoint. Never throws: a daemon that is down or hung gives
+   * `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS (per request),
+   * and an older daemon that does not know the tool gives
+   * `{ok: false, status: 503}`, so the report stays queued.
    */
   async postSessionEvent(body: SessionEventBody): Promise<SessionEventResult> {
     // Any report counts: which ones start a new epoch is the daemon's rule.
@@ -3155,40 +3212,38 @@ export class NeuroStrataMCPClient {
     }
   }
 
+  /** One report, one request: a JSON-RPC `tools/call` with the body under
+   *  `arguments.report`, posted to the endpoint every tool call uses. Not
+   *  through callTool, which flushes pending reports first. One abort
+   *  covers the headers and the body. */
   private async postSessionEventOnce(
     body: SessionEventBody
   ): Promise<SessionEventResult> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), SESSION_EVENT_TIMEOUT_MS)
+    const id = ++this.requestId
     try {
-      const response = await fetch(sessionEventEndpoint(this.endpoint), {
-        method: 'POST',
-        headers: buildHeaders(this.token),
-        body: JSON.stringify(body),
-        signal: controller.signal
-      })
-      let accepted = false
-      let handoffs: SessionHandoff[] | undefined
-      if (response.ok) {
-        try {
-          const reply = (await response.json()) as {
-            ok?: unknown
-            handoffs?: unknown
-          }
-          accepted = reply?.ok === true
-          if (Array.isArray(reply?.handoffs))
-            handoffs = reply.handoffs.filter(
-              (h): h is SessionHandoff => typeof h === 'object' && h !== null
-            )
-        } catch {
-          accepted = false
-        }
+      let response: Response
+      try {
+        response = await fetch(this.endpoint, {
+          method: 'POST',
+          headers: buildHeaders(this.token),
+          body: JSON.stringify(
+            buildToolCallRequest(id, SESSION_REPORT_TOOL, { report: body })
+          ),
+          signal: controller.signal
+        })
+      } catch {
+        return { ok: false, status: 0 }
       }
-      return handoffs
-        ? { ok: accepted, status: response.status, handoffs }
-        : { ok: accepted, status: response.status }
-    } catch {
-      return { ok: false, status: 0 }
+      if (!response.ok) return { ok: false, status: response.status }
+      let envelope: unknown
+      try {
+        envelope = await response.json()
+      } catch {
+        return { ok: false, status: 200 }
+      }
+      return decodeSessionReportReply(envelope, id)
     } finally {
       clearTimeout(timer)
     }
@@ -3199,8 +3254,10 @@ export class NeuroStrataMCPClient {
    * `projectRoot`, keeping order. The report is persisted before it is
    * posted so a hook killed mid-request leaves it in `pending_events` for
    * the next start to flush. Once the daemon answers, the exact queued
-   * entry is removed (including a non-retriable answer such as 404 from an
-   * older daemon); only a retriable failure keeps it queued. When the
+   * entry is removed (including a non-retriable answer such as a 401, 403
+   * or 404, or a 2xx the plugin cannot read); only a retriable failure
+   * keeps it queued (no answer, a 5xx, a reply `error`, or an older daemon
+   * that does not know the tool). When the
    * queue is at its cap, earlier reports go out first so persisting this
    * one cannot evict a report the daemon can take now. A queue still full
    * of reports bound to another endpoint or token lets this one sit over
@@ -3294,10 +3351,14 @@ export class NeuroStrataMCPClient {
 
   /**
    * Sends the reports pending for `projectRoot`, oldest first, removing each
-   * from the file once the daemon answers it. Returns false when the daemon
-   * is away; that report and the later ones stay. Two runners may send the
-   * same report: the daemon applies a replay as a no-op (an end finds the
-   * claim already ended, a start finds it already moved).
+   * from the file once the daemon answers it. Returns false when a report
+   * is still retriable (see sessionEventRetriable); that report and the
+   * later ones stay. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
+   * a flush of several reports can take longer. A report is not resent
+   * once the daemon answered it 2xx, except for a reply `error` or an older
+   * daemon, because the daemon may have applied it; but two runners can
+   * still send the same report, and a replay is not always a no-op (a
+   * repeated start, compact or clear starts the recall epoch over again).
    *
    * `excludeId` skips one entry that the caller is already sending, so the
    * same report is not posted twice in one call while still letting earlier

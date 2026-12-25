@@ -306,7 +306,8 @@ export declare function buildToolsListRequest(id: number): JsonRpcRequest;
 export declare function extractToolText(result: unknown): string;
 export declare function extractToolNames(result: unknown): string[];
 export type SessionEventKind = 'start' | 'end' | 'compact';
-/** One lifecycle report for the daemon's `POST /session/event`. */
+/** One lifecycle report, sent to the daemon as the `report` argument of the
+ *  plugin-only MCP tool `neurostrata_session_report`. */
 export interface SessionEventBody {
     namespace: string;
     session_id: string;
@@ -333,8 +334,6 @@ export declare const SESSION_EVENT_PENDING_TTL_MS: number;
  *  order, or a small clock step, must not drop a live report — but a
  *  far-future stamp is not live, occupies no slot, and never pairs. */
 export declare const SESSION_EVENT_FUTURE_SKEW_MS: number;
-/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
-export declare function sessionEventEndpoint(endpoint: string): string;
 /** A handoff note the daemon shows a starting session. */
 export interface SessionHandoff {
     task_id?: string;
@@ -395,9 +394,11 @@ export declare class NeuroStrataMCPClient {
     flushWatchedSessionEvents(): Promise<boolean>;
     callTool(name: string, args: unknown): Promise<string>;
     /**
-     * POSTs one lifecycle report. Never throws: a daemon that is down or hung
-     * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
-     * older daemon without the route gives `{ok: false, status: 404}`.
+     * Sends one lifecycle report as a `neurostrata_session_report` tool call
+     * to the MCP endpoint. Never throws: a daemon that is down or hung gives
+     * `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS (per request),
+     * and an older daemon that does not know the tool gives
+     * `{ok: false, status: 503}`, so the report stays queued.
      */
     postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
     /**
@@ -413,14 +414,20 @@ export declare class NeuroStrataMCPClient {
     knownContextEpoch(key: string): number | undefined;
     /** Adopts the daemon's epoch from a file-touch reply. */
     noteContextEpoch(key: string, epoch: unknown): void;
+    /** One report, one request: a JSON-RPC `tools/call` with the body under
+     *  `arguments.report`, posted to the endpoint every tool call uses. Not
+     *  through callTool, which flushes pending reports first. One abort
+     *  covers the headers and the body. */
     private postSessionEventOnce;
     /**
      * Sends a lifecycle report after any earlier ones still pending for
      * `projectRoot`, keeping order. The report is persisted before it is
      * posted so a hook killed mid-request leaves it in `pending_events` for
      * the next start to flush. Once the daemon answers, the exact queued
-     * entry is removed (including a non-retriable answer such as 404 from an
-     * older daemon); only a retriable failure keeps it queued. When the
+     * entry is removed (including a non-retriable answer such as a 401, 403
+     * or 404, or a 2xx the plugin cannot read); only a retriable failure
+     * keeps it queued (no answer, a 5xx, a reply `error`, or an older daemon
+     * that does not know the tool). When the
      * queue is at its cap, earlier reports go out first so persisting this
      * one cannot evict a report the daemon can take now. A queue still full
      * of reports bound to another endpoint or token lets this one sit over
@@ -431,10 +438,14 @@ export declare class NeuroStrataMCPClient {
     sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each
-     * from the file once the daemon answers it. Returns false when the daemon
-     * is away; that report and the later ones stay. Two runners may send the
-     * same report: the daemon applies a replay as a no-op (an end finds the
-     * claim already ended, a start finds it already moved).
+     * from the file once the daemon answers it. Returns false when a report
+     * is still retriable (see sessionEventRetriable); that report and the
+     * later ones stay. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
+     * a flush of several reports can take longer. A report is not resent
+     * once the daemon answered it 2xx, except for a reply `error` or an older
+     * daemon, because the daemon may have applied it; but two runners can
+     * still send the same report, and a replay is not always a no-op (a
+     * repeated start, compact or clear starts the recall epoch over again).
      *
      * `excludeId` skips one entry that the caller is already sending, so the
      * same report is not posted twice in one call while still letting earlier
