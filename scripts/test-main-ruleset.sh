@@ -27,7 +27,7 @@ expect_fail() {
     echo "FAIL ($name): expected non-zero exit code, got 0" >&2
     exit 1
   fi
-  if ! printf '%s\n' "$out" | grep -Fq "$expected_substr"; then
+  if ! grep -Fq -- "$expected_substr" <<<"$out"; then
     echo "FAIL ($name): output did not contain '$expected_substr': $out" >&2
     exit 1
   fi

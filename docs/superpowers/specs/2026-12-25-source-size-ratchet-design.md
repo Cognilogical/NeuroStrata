@@ -20,7 +20,10 @@ shrink.
   section 6 list, re-measured at the commit this change lands on (39 files; `vector_store.rs`
   already dropped below the ceiling in #1011).
 - Invocation:
-  - check: `python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"`
+  - check (PR, in the `source-size-ratchet` CI job): the step passes
+    `BASE_REF: ${{ github.event.pull_request.base.ref }}` via `env:`, then runs
+    `python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/$BASE_REF"`
+  - check (local / manual): `python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref origin/main`
   - self-test: `python3 -I scripts/test_verify_source_size.py`
 - CI job: dedicated top-level `source-size-ratchet` job in `.github/workflows/ci.yml`
   (promoted from `scripts (ubuntu)` steps; see

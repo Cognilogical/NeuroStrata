@@ -37,9 +37,41 @@ pass() {
   echo "ok: $1"
 }
 
+# Extract a step block from a job block by its exact `      - name: <step>` line.
+extract_step() {
+  local block="$1" step_name="$2"
+  awk -v target="      - name: $step_name" '
+    $0 == target {f=1; print; next}
+    f && /^      - name:/ {exit}
+    f {print}
+  ' <<< "$block"
+}
+
+# Assert the exact `if:` guard line exists in a step block and precedes the run line.
+assert_if_before_run() {
+  local step_block="$1" if_line="$2" run_substr="$3" label="$4"
+  if ! grep -qF "$if_line" <<< "$step_block"; then
+    fail "$label missing exact guard line: ${if_line#"${if_line%%[![:space:]]*}"}"
+    return
+  fi
+  local if_line_no run_line_no
+  if_line_no=$(grep -nF "$if_line" <<< "$step_block" | head -1 | cut -d: -f1)
+  run_line_no=$(grep -nF "$run_substr" <<< "$step_block" | head -1 | cut -d: -f1)
+  if [ -z "$run_line_no" ]; then
+    fail "$label missing run line containing: $run_substr"
+    return
+  fi
+  if [ "$if_line_no" -ge "$run_line_no" ]; then
+    fail "$label: if: guard must precede the run: line"
+    return
+  fi
+  pass "$label: exact if: guard precedes run: line"
+}
+
 WORKFLOW="$ROOT/.github/workflows/ci.yml"
 RULESET="$ROOT/scripts/main-ruleset.json"
 ENFORCER="$ROOT/scripts/enforce-main-ruleset.sh"
+BASE_REF="${MAIN_BASE_REF:-main}"
 
 # ---------------------------------------------------------------------------
 # 1. ci.yml: dedicated top-level source-size-ratchet job
@@ -86,18 +118,46 @@ else
     pass "ci.yml: self-test step present"
   fi
 
-  # PR ci check
-  if ! grep -q 'verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref' <<< "$ratchet_block"; then
-    fail "ci.yml: source-size-ratchet job missing PR ci check"
+  # PR ci check step: exact if: guard before run:, env BASE_REF, "origin/$BASE_REF"
+  pr_check_step=$(extract_step "$ratchet_block" "Source size ratchet check")
+  if [ -z "$pr_check_step" ]; then
+    fail "ci.yml: could not extract 'Source size ratchet check' step"
   else
-    pass "ci.yml: PR ci check present"
+    assert_if_before_run "$pr_check_step" \
+      "        if: github.event_name == 'pull_request'" \
+      "verify-source-size.py ci" \
+      "ci.yml: PR check step"
+
+    # shellcheck disable=SC2016  # literal YAML text contains ${{ ... }}
+    if ! grep -qF 'BASE_REF: ${{ github.event.pull_request.base.ref }}' <<< "$pr_check_step"; then
+      fail "ci.yml: PR check step missing BASE_REF env var"
+    else
+      pass "ci.yml: PR check step has BASE_REF env var"
+    fi
+
+    # shellcheck disable=SC2016  # literal YAML text contains $BASE_REF
+    if ! grep -qF -- '--base-ref "origin/$BASE_REF"' <<< "$pr_check_step"; then
+      fail "ci.yml: PR check step must use --base-ref \"origin/\$BASE_REF\""
+    else
+      pass "ci.yml: PR check step uses --base-ref \"origin/\$BASE_REF\""
+    fi
   fi
 
-  # Push no-base check
-  if ! grep -q 'verify-source-size.py --root . --baseline docs/features-api/source-size-baseline.tsv$' <<< "$ratchet_block"; then
-    fail "ci.yml: source-size-ratchet job missing push no-base check"
+  # Push no-base step: exact if: guard before run:, escaped-dot regex
+  no_base_step=$(extract_step "$ratchet_block" "Source size ratchet check (no base)")
+  if [ -z "$no_base_step" ]; then
+    fail "ci.yml: could not extract 'Source size ratchet check (no base)' step"
   else
-    pass "ci.yml: push no-base check present"
+    assert_if_before_run "$no_base_step" \
+      "        if: github.event_name != 'pull_request'" \
+      "verify-source-size.py --root" \
+      "ci.yml: no-base step"
+
+    if ! grep -q 'verify-source-size.py --root \. --baseline docs/features-api/source-size-baseline\.tsv$' <<< "$no_base_step"; then
+      fail "ci.yml: source-size-ratchet job missing push no-base check"
+    else
+      pass "ci.yml: push no-base check present"
+    fi
   fi
 
   # No continue-on-error: true in the ratchet job
@@ -115,12 +175,15 @@ else
     pass "ci.yml: ratchet steps removed from scripts: job"
   fi
 
-  # test: job needs source-size-ratchet
+  # test: job needs source-size-ratchet — must be inside the needs: [...] list specifically
   test_block=$(awk '/^  test:/{found=1} found{print} found && /^  [a-z]/{if (!/test:/) exit}' "$WORKFLOW" | head -60)
-  if ! grep -q 'source-size-ratchet' <<< "$test_block"; then
-    fail "ci.yml: test: job missing source-size-ratchet in needs:"
+  needs_block=$(awk '/^    needs:/{f=1} f{print} f && /^      \]/{exit}' <<< "$test_block")
+  if [ -z "$needs_block" ]; then
+    fail "ci.yml: test: job has no extractable needs: [...] block"
+  elif ! grep -q 'source-size-ratchet' <<< "$needs_block"; then
+    fail "ci.yml: test: job needs: [...] list missing source-size-ratchet"
   else
-    pass "ci.yml: test: job needs source-size-ratchet"
+    pass "ci.yml: test: job needs: [...] includes source-size-ratchet"
   fi
 
   # test: job env has SOURCE_SIZE_RATCHET
@@ -222,7 +285,7 @@ run_test "test-main-ruleset.sh" bash scripts/test-main-ruleset.sh
 run_test "test-staged-quality.sh" bash scripts/test-staged-quality.sh
 run_test "test-verify-store-split.sh" bash scripts/test-verify-store-split.sh
 run_test "verify-source-size.py ci (live)" \
-  python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref origin/main
+  python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/$BASE_REF"
 
 # ---------------------------------------------------------------------------
 # 5. Classifier (M3) — auto-detected or --with-classifier

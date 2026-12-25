@@ -38,7 +38,8 @@ context. The contract:
 - **Steps (exactly three, in order):**
   1. `Source size ratchet self-test` — `python3 -I scripts/test_verify_source_size.py`
   2. `Source size ratchet check` (PR only, `if: github.event_name == 'pull_request'`)
-     — `python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/${{ github.event.pull_request.base.ref }}"`
+     — passes `BASE_REF: ${{ github.event.pull_request.base.ref }}` via step `env:`, then
+     `python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/$BASE_REF"`
   3. `Source size ratchet check (no base)` (non-PR, `if: github.event_name != 'pull_request'`)
      — `python3 -I scripts/verify-source-size.py --root . --baseline docs/features-api/source-size-baseline.tsv`
 - **No `continue-on-error: true`** anywhere in the job. The ratchet is a hard gate.
@@ -111,7 +112,12 @@ detection; the extraction itself is a per-PR human decision.
 
 ## 6. Eval harness contract
 
-`scripts/eval-ratchet-governance.sh` is the executable spec. It checks:
+`scripts/eval-ratchet-governance.sh` is the executable spec. It is a manual,
+re-runnable acceptance harness — it is NOT auto-invoked by CI. CI enforces the
+contract through the dedicated `source-size-ratchet` job and the `test (ubuntu)`
+`needs:` wiring (section 2); this script is run by hand (or by a reviewer) to
+verify the full governance contract end-to-end, including the ruleset spec and
+the live `verify-source-size.py ci` check against `origin/main`. It checks:
 
 1. `.github/workflows/ci.yml` defines a top-level `source-size-ratchet:` job with
    `name: source-size-ratchet`, `fetch-depth: 0`, the self-test step, the PR `ci`

@@ -10,6 +10,7 @@ may and may not do, and every fail-closed path.
 Exit-code contract: 0 pass, 1 size violation, 2 fail-closed error.
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -445,6 +446,43 @@ def _extract_job_block(text, job_id):
     return "\n".join(block)
 
 
+def _extract_step_block(job_block, step_name):
+    """Return the lines of the `      - name: <step_name>` step in a job block."""
+    lines = job_block.splitlines()
+    target = f"      - name: {step_name}"
+    start = None
+    for i, line in enumerate(lines):
+        if line == target:
+            start = i
+            break
+    if start is None:
+        return ""
+    block = [lines[start]]
+    for line in lines[start + 1:]:
+        if line.startswith("      - name:"):
+            break
+        block.append(line)
+    return "\n".join(block)
+
+
+def _assert_if_before_run(testcase, step_block, if_line, run_substr, label):
+    """Assert the exact `if:` line exists in the step and precedes the run line."""
+    testcase.assertRegex(
+        step_block,
+        r"(?m)^" + re.escape(if_line) + r"$",
+        f"{label} missing exact guard line: {if_line.strip()}",
+    )
+    lines = step_block.splitlines()
+    if_idx = lines.index(if_line)
+    run_idx = next(
+        (i for i, l in enumerate(lines) if run_substr in l), None
+    )
+    testcase.assertIsNotNone(run_idx, f"{label} missing run line containing: {run_substr}")
+    testcase.assertLess(
+        if_idx, run_idx, f"{label}: if: guard must precede the run: line"
+    )
+
+
 class CiWorkflowWiringTestCase(unittest.TestCase):
     """The dedicated source-size-ratchet job contract (governance spec section 2)."""
 
@@ -460,8 +498,8 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
         self.assertTrue(block, "could not extract source-size-ratchet job block")
 
         # Job name is exactly source-size-ratchet (becomes the ruleset context)
-        self.assertIn("name: source-size-ratchet", block,
-                      "job missing 'name: source-size-ratchet'")
+        self.assertRegex(block, r"(?m)^    name: source-size-ratchet$",
+                         "job missing exact '    name: source-size-ratchet' line")
 
         # SHA-pinned checkout with fetch-depth: 0
         self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", block,
@@ -473,16 +511,35 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
         self.assertIn("python3 -I scripts/test_verify_source_size.py", block,
                       "job missing self-test step")
 
-        # PR ci check with base-ref
-        self.assertIn("verify-source-size.py ci --root . --baseline "
-                      "docs/features-api/source-size-baseline.tsv --base-ref", block,
-                      "job missing PR ci check")
+        # PR ci check step: exact if: guard before run:, env BASE_REF, "origin/$BASE_REF"
+        pr_step = _extract_step_block(block, "Source size ratchet check")
+        self.assertTrue(pr_step, "could not extract 'Source size ratchet check' step")
+        _assert_if_before_run(
+            self, pr_step,
+            "        if: github.event_name == 'pull_request'",
+            "verify-source-size.py ci",
+            "PR check step",
+        )
+        self.assertIn("          BASE_REF: ${{ github.event.pull_request.base.ref }}",
+                      pr_step,
+                      "PR check step missing 'BASE_REF: ${{ github.event.pull_request.base.ref }}' env")
+        self.assertIn('--base-ref "origin/$BASE_REF"', pr_step,
+                      "PR check step must pass --base-ref \"origin/$BASE_REF\"")
 
-        # Push no-base check
-        self.assertRegex(block,
+        # Push no-base step: exact if: guard before run:, escaped-dot regex
+        no_base_step = _extract_step_block(block, "Source size ratchet check (no base)")
+        self.assertTrue(no_base_step,
+                        "could not extract 'Source size ratchet check (no base)' step")
+        _assert_if_before_run(
+            self, no_base_step,
+            "        if: github.event_name != 'pull_request'",
+            "verify-source-size.py --root",
+            "no-base step",
+        )
+        self.assertRegex(no_base_step,
                          r"verify-source-size\.py --root \. --baseline "
                          r"docs/features-api/source-size-baseline\.tsv\s*$",
-                         "job missing push no-base check")
+                         "no-base step missing push no-base check")
 
         # No continue-on-error: true in this job
         self.assertNotIn("continue-on-error: true", block,
@@ -502,9 +559,9 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
         block = _extract_job_block(self.text, "test")
         self.assertTrue(block, "could not extract test: job block")
 
-        # needs: includes source-size-ratchet
-        self.assertIn("source-size-ratchet", block,
-                      "test: job needs: missing source-size-ratchet")
+        # needs: list specifically includes source-size-ratchet
+        self.assertRegex(block, r"needs:\s*\[[^\]]*\bsource-size-ratchet\b[^\]]*\]",
+                         "test: job needs: [...] list missing source-size-ratchet")
 
         # env var wired
         self.assertIn("SOURCE_SIZE_RATCHET: ${{ needs['source-size-ratchet'].result }}", block,
