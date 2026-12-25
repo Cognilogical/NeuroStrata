@@ -987,15 +987,17 @@ function gitOutput(args, cwd) {
   return { ok: true, out: r.stdout }
 }
 
-function resolveBase(root, baseArg) {
+export function resolveBase(root, baseArg) {
   if (baseArg) return baseArg
   const up = git(
     ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'],
     root
   )
   if (up.status === 0 && up.stdout.trim()) return up.stdout.trim()
-  const om = git(['rev-parse', '--verify', 'origin/main'], root)
-  if (om.status === 0) return 'origin/main'
+  for (const branch of ['main', 'master', 'develop']) {
+    const ref = `origin/${branch}`
+    if (git(['rev-parse', '--verify', ref], root).status === 0) return ref
+  }
   const prev = git(['rev-parse', '--verify', 'HEAD^'], root)
   if (prev.status === 0) return 'HEAD^'
   return 'HEAD'

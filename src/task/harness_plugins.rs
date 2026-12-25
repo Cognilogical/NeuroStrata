@@ -5994,6 +5994,42 @@ mod tests {
         assert!(CLI_HOOK_RUNNER_MJS.contains("HARNESS === \"codex\""));
     }
 
+    /// The daemon has no `/session/event` route (238a): every embedded
+    /// bundle and runner reports sessions through `/mcp`, so none may still
+    /// name the route, and each bundle names the MCP tool it uses instead.
+    #[test]
+    fn embedded_plugin_bundles_do_not_name_the_session_event_route() {
+        for (name, bundle) in [
+            ("core", CORE_INDEX_JS),
+            ("opencode", OPENCODE_INDEX_JS),
+            ("openclaw", OPENCLAW_INDEX_JS),
+            ("claude", CLAUDE_INDEX_JS),
+            ("hermes", HERMES_INDEX_JS),
+            ("codex", CODEX_INDEX_JS),
+            ("github-cli", GITHUB_CLI_INDEX_JS),
+        ] {
+            assert!(
+                !bundle.contains("/session/event"),
+                "{name} bundle still names /session/event"
+            );
+            assert!(
+                bundle.contains("neurostrata_session_report"),
+                "{name} bundle does not send neurostrata_session_report"
+            );
+        }
+        for (name, runner) in [
+            ("embedded", CLI_HOOK_RUNNER_MJS),
+            ("claude", CLAUDE_CLI_HOOK_RUNNER_MJS),
+            ("codex", CODEX_CLI_HOOK_RUNNER_MJS),
+            ("github-cli", GITHUB_CLI_CLI_HOOK_RUNNER_MJS),
+        ] {
+            assert!(
+                !runner.contains("/session/event"),
+                "{name} runner still names /session/event"
+            );
+        }
+    }
+
     /// F0416: execute the embedded runner against a fixture; fails if routing breaks.
     #[test]
     fn embedded_runner_executes_session_lifecycle_routing() {

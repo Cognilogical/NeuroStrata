@@ -1369,6 +1369,457 @@ class GateTest(GateCase):
         )
 
 
+REMOVAL_MOD = "mod:store::ladybug::x"
+REMOVAL_USE = "use:store::ladybug::x::import#1"
+
+# A test-only module emptied by a `removals` entry: the base declares
+# `#[cfg(test)] mod x;`, and head deletes the declaration and the file.
+REMOVAL_BASE = """\
+pub struct Alpha {
+    pub count: u32,
+}
+
+#[cfg(test)]
+mod x;
+"""
+
+REMOVAL_HEAD = """\
+pub struct Alpha {
+    pub count: u32,
+}
+"""
+
+REMOVAL_MODULE = """\
+use super::*;
+"""
+
+REMOVAL_TEST_MODULE = """\
+use super::*;
+
+#[test]
+fn probe() {}
+"""
+
+
+def load_move_module():
+    spec = importlib.util.spec_from_file_location("verify_store_move", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+MOVE = load_move_module()
+
+
+class RemovalTest(GateCase):
+    # -- R7: `removals` only empties a test-only module ---------------------
+    def make_root(self, name, main, children=None):
+        root = self.tmp / name
+        (root / "src" / "store").mkdir(parents=True)
+        (root / "src" / "store" / "ladybug.rs").write_text(main, encoding="utf-8")
+        for rel, text in (children or {}).items():
+            path = root / "src" / "store" / "ladybug" / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return root
+
+    def inventory(self, root):
+        items, _ = SPLIT._scan_root_with_tokens(str(root))
+        return {item["key"]: item for item in items}
+
+    def removal(self, base, key, from_hash=None):
+        return {
+            "key": key,
+            "from_hash": from_hash
+            if from_hash is not None
+            else self.inventory(base)[key]["hash"],
+            "reason": "the module is emptied",
+        }
+
+    def emptied(self, base_module=REMOVAL_BASE, child=REMOVAL_MODULE):
+        base = self.make_root("base", base_module, {"x.rs": child})
+        head = self.make_root("head", REMOVAL_HEAD)
+        return base, head
+
+    def test_emptied_test_module_and_its_use_are_removed(self):
+        base, head = self.emptied()
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": [],
+                "removals": [
+                    self.removal(base, REMOVAL_MOD),
+                    self.removal(base, REMOVAL_USE),
+                ],
+            },
+        )
+        self.assertEqual(code, 0, output)
+
+    def test_emptied_nested_module_is_removed(self):
+        base = self.make_root(
+            "base",
+            REMOVAL_BASE,
+            {"x.rs": "mod y;\n", "x/y.rs": "use super::*;\n"},
+        )
+        head = self.make_root("head", REMOVAL_BASE, {"x.rs": ""})
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": [],
+                "removals": [
+                    self.removal(base, "mod:store::ladybug::x::y"),
+                    self.removal(base, "use:store::ladybug::x::y::import#1"),
+                ],
+            },
+        )
+        self.assertEqual(code, 0, output)
+
+    def test_removing_a_module_does_not_drop_the_items_in_it(self):
+        base, head = self.emptied(child=REMOVAL_TEST_MODULE)
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": [],
+                "removals": [
+                    self.removal(base, REMOVAL_MOD),
+                    self.removal(base, REMOVAL_USE),
+                ],
+            },
+        )
+        self.assertFails((code, output), "missing item", "fn:store::ladybug::x::probe")
+
+    def test_module_is_removed_after_its_test_moves_out(self):
+        main = REMOVAL_BASE + "\n#[cfg(test)]\nmod tests;\n"
+        base = self.make_root("base", main, {"x.rs": REMOVAL_TEST_MODULE, "tests.rs": ""})
+        head = self.make_root(
+            "head",
+            main.replace("#[cfg(test)]\nmod x;\n\n", ""),
+            {"tests.rs": "mod area;\n", "tests/area.rs": "#[test]\nfn probe() {}\n"},
+        )
+        added = "mod:store::ladybug::tests::area"
+        code, output = self.gate(
+            base,
+            head,
+            {"fn:store::ladybug::x::probe": "fn:store::ladybug::tests::area::probe"},
+            {
+                "additions": [{"key": added, "hash": self.inventory(head)[added]["hash"]}],
+                "changes": [],
+                "removals": [
+                    self.removal(base, REMOVAL_MOD),
+                    self.removal(base, REMOVAL_USE),
+                ],
+            },
+        )
+        self.assertEqual(code, 0, output)
+
+    def test_deletion_without_a_removal_entry_still_fails(self):
+        base, head = self.emptied()
+        code, output = self.gate(
+            base, head, {}, {"additions": [], "changes": []}
+        )
+        self.assertFails((code, output), "missing item", REMOVAL_MOD)
+
+    def test_removal_of_a_non_test_module_fails(self):
+        base = self.make_root(
+            "base",
+            REMOVAL_BASE.replace("#[cfg(test)]\nmod x;", "mod prod;"),
+            {"prod.rs": "pub fn keep() -> u32 {\n    1\n}\n"},
+        )
+        head = self.make_root("head", REMOVAL_HEAD)
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": [],
+                "removals": [self.removal(base, "mod:store::ladybug::prod")],
+            },
+        )
+        self.assertFails(
+            (code, output), "test-only", "mod:store::ladybug::prod"
+        )
+
+    def test_removal_of_a_fn_item_fails(self):
+        base = self.make_root(
+            "base", REMOVAL_BASE, {"x.rs": "pub fn probe() -> u32 {\n    1\n}\n"}
+        )
+        head = self.make_root("head", REMOVAL_BASE, {"x.rs": ""})
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": [],
+                "removals": [
+                    self.removal(base, "fn:store::ladybug::x::probe")
+                ],
+            },
+        )
+        self.assertFails(
+            (code, output), "only 'mod' and 'use'", "fn:store::ladybug::x::probe"
+        )
+
+    def test_removal_of_a_use_from_a_module_that_still_holds_items_fails(self):
+        base = self.make_root(
+            "base",
+            REMOVAL_BASE,
+            {"x.rs": "use super::*;\n\npub fn probe() -> u32 {\n    1\n}\n"},
+        )
+        head = self.make_root(
+            "head", REMOVAL_BASE, {"x.rs": "pub fn probe() -> u32 {\n    1\n}\n"}
+        )
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": [],
+                "removals": [self.removal(base, REMOVAL_USE)],
+            },
+        )
+        self.assertFails((code, output), "populated", REMOVAL_USE)
+
+    def test_removal_of_a_root_test_use_fails(self):
+        main = "pub struct Alpha {\n    pub count: u32,\n}\n\n#[cfg(test)]\nuse std::fmt::Display;\n"
+        base = self.make_root("base", main)
+        head = self.make_root("head", main.replace("use std::fmt::Display;\n", ""))
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": [],
+                "removals": [self.removal(base, "use:store::ladybug::import#1")],
+            },
+        )
+        self.assertFails(
+            (code, output), "root", "use:store::ladybug::import#1"
+        )
+
+    def test_removal_of_a_key_still_present_at_head_fails(self):
+        base = self.make_root("base", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        head = self.make_root("head", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": [],
+                "removals": [self.removal(base, REMOVAL_MOD)],
+            },
+        )
+        self.assertFails((code, output), "still", REMOVAL_MOD)
+
+    def test_removal_of_a_module_whose_gate_changes_fails(self):
+        base = self.make_root(
+            "base", REMOVAL_BASE, {"x.rs": "pub fn probe() -> u32 {\n    1\n}\n"}
+        )
+        head = self.make_root(
+            "head", REMOVAL_BASE.replace("#[cfg(test)]\nmod x;", "mod x;"), {"x.rs": ""}
+        )
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": [],
+                "removals": [self.removal(base, REMOVAL_MOD)],
+            },
+        )
+        self.assertFails((code, output), "still present", REMOVAL_MOD)
+
+    def test_removal_plus_same_key_addition_fails(self):
+        base, head = self.emptied()
+        entry = self.removal(base, REMOVAL_MOD)
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [{"key": REMOVAL_MOD, "hash": entry["from_hash"]}],
+                "changes": [],
+                "removals": [entry],
+            },
+        )
+        self.assertFails((code, output), "removal", REMOVAL_MOD)
+
+    def test_removal_key_in_the_move_map_fails(self):
+        base, head = self.emptied()
+        code, output = self.gate(
+            base,
+            head,
+            {REMOVAL_MOD: REMOVAL_MOD},
+            {
+                "additions": [],
+                "changes": [],
+                "removals": [self.removal(base, REMOVAL_MOD)],
+            },
+        )
+        self.assertFails((code, output), "removal", REMOVAL_MOD)
+
+    def test_removal_key_in_the_changes_list_fails(self):
+        base, head = self.emptied()
+        change = {
+            "from_key": REMOVAL_MOD,
+            "to_key": REMOVAL_MOD,
+            "from_hash": self.inventory(base)[REMOVAL_MOD]["hash"],
+            "to_hash": self.inventory(base)[REMOVAL_MOD]["hash"],
+            "reason": "overlaps the removal",
+        }
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": [change],
+                "removals": [self.removal(base, REMOVAL_MOD)],
+            },
+        )
+        self.assertFails((code, output), "removal", REMOVAL_MOD)
+
+    def test_removal_from_hash_mismatch_fails(self):
+        base, head = self.emptied()
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": [],
+                "removals": [self.removal(base, REMOVAL_MOD, from_hash="f" * 64)],
+            },
+        )
+        self.assertFails((code, output), "from_hash", REMOVAL_MOD)
+
+    def test_unused_removal_entry_fails(self):
+        base, head = self.emptied()
+        removals = [
+            self.removal(base, REMOVAL_MOD),
+            self.removal(base, REMOVAL_USE),
+            self.removal(base, "mod:store::ladybug::ghost", from_hash="a" * 64),
+        ]
+        code, output = self.gate(
+            base, head, {}, {"additions": [], "changes": [], "removals": removals}
+        )
+        self.assertFails(
+            (code, output), "unused removal", "mod:store::ladybug::ghost"
+        )
+
+    def test_duplicate_removal_entries_fail(self):
+        base = self.make_root("base", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        head = self.make_root("head", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        entry = self.removal(base, REMOVAL_MOD)
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": [],
+                "removals": [entry, dict(entry)],
+            },
+        )
+        self.assertFails((code, output), "duplicate", REMOVAL_MOD)
+
+    def test_malformed_removal_entry_fails(self):
+        base = self.make_root("base", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        head = self.make_root("head", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        entry = self.removal(base, REMOVAL_MOD)
+        del entry["reason"]
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {"additions": [], "changes": [], "removals": [entry]},
+        )
+        self.assertFails((code, output), "malformed", REMOVAL_MOD)
+
+    def test_non_list_removals_section_fails(self):
+        base = self.make_root("base", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        head = self.make_root("head", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {"additions": [], "changes": [], "removals": {"key": REMOVAL_MOD}},
+        )
+        self.assertFails((code, output), "removals")
+
+    def test_misspelt_removals_section_fails(self):
+        base = self.make_root("base", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        head = self.make_root("head", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {"additions": [], "changes": [], "removel": []},
+        )
+        self.assertFails((code, output), "unknown")
+
+    def test_unknown_top_level_key_fails(self):
+        base = self.make_root("base", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        head = self.make_root("head", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "additions": [],
+                "changes": [],
+                "removals": [],
+                "notes": "an unknown section",
+            },
+        )
+        self.assertFails((code, output), "unknown", "notes")
+
+    def test_delta_metadata_keys_still_pass(self):
+        base = self.make_root("base", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        head = self.make_root("head", REMOVAL_BASE, {"x.rs": REMOVAL_MODULE})
+        code, output = self.gate(
+            base,
+            head,
+            {},
+            {
+                "schema_version": 1,
+                "issue": "885",
+                "milestone": "m5",
+                "base_commit": BASE_COMMIT,
+                "description": "the metadata a delta may carry",
+                "upstream": "owner/repository",
+                "additions": [],
+                "changes": [],
+                "removals": [],
+            },
+        )
+        self.assertEqual(code, 0, output)
+
+    def test_load_delta_refuses_an_unknown_section(self):
+        path = self.tmp / "d.json"
+        path.write_text(
+            json.dumps({"additions": [], "changes": [], "removel": []}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(MOVE.MoveError) as caught:
+            MOVE.load_delta(path)
+        self.assertIn("unknown", str(caught.exception))
+
+
 class RealTreeTest(GateCase):
     """Moves the three M2a spans of the real tree, cut at the base commit.
 

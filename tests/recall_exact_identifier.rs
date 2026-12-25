@@ -2725,6 +2725,7 @@ fn production_macro_invocation_end(
     Ok(Some((end, segments)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn strip_cfg_test_range(
     tokens: &[Tok],
     start: usize,
@@ -2881,7 +2882,14 @@ fn strip_cfg_test_range(
                 }
                 i = macro_end;
                 continue;
+            } else {
+                // Allowlisted macro invocation: preserve invocation tokens verbatim
+                // in both projections instead of descending into argument tokens that
+                // may contain #[cfg(test)] misinterpreted as real cfg attributes.
+                out.extend_from_slice(&tokens[i..macro_end]);
             }
+            i = macro_end;
+            continue;
         }
         let tok = &tokens[i];
         if tok.kind == TokKind::Ident {
@@ -3039,10 +3047,8 @@ fn strip_cfg_test_range(
                     };
                     delim_stack.push(CfgDelimFrame::new(child_kind));
                 }
-                ")" | "]" | "}" => {
-                    if delim_stack.len() > 1 {
-                        delim_stack.pop();
-                    }
+                ")" | "]" | "}" if delim_stack.len() > 1 => {
+                    delim_stack.pop();
                 }
                 _ => {}
             }
@@ -3093,6 +3099,7 @@ fn strip_cfg_test_modules_with_macro_mode(
     Ok((out, external))
 }
 
+#[allow(clippy::type_complexity)]
 fn strip_cfg_test_modules_with_macro_mode_and_prod(
     tokens: &[Tok],
     strip_opaque_macros: bool,
@@ -3343,6 +3350,40 @@ fn tokens_contain_top_level_pub_struct(tokens: &[Tok], name: &str) -> bool {
     false
 }
 
+/// The equality predicate must sit inside `find_active_exact_content` itself.
+/// The module tree holds a second `AND m.content = '{}'`, so a whole-tree
+/// search cannot tell which statement carries it.
+fn check_exact_content_item(modules: &[(&str, &str)]) -> Result<(), String> {
+    let mut bodies = 0;
+    for (rel, tokens) in production_tokens_from_modules(modules)? {
+        for start in 0..tokens.len().saturating_sub(1) {
+            if tokens[start].text != "fn" || tokens[start + 1].text != "find_active_exact_content" {
+                continue;
+            }
+            let end = find_item_block_or_semi_end(&tokens, start)
+                .ok_or_else(|| format!("{rel}: find_active_exact_content has no end"))?;
+            if tokens[end - 1].text != "}" {
+                continue;
+            }
+            bodies += 1;
+            let body = tokens[start..end]
+                .iter()
+                .map(|tok| tok.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !body.contains("AND m.content = '{}'") {
+                return Err(format!(
+                    "{rel}: find_active_exact_content must match content by equality"
+                ));
+            }
+        }
+    }
+    if bodies == 0 {
+        return Err("no find_active_exact_content body in the Ladybug modules".to_string());
+    }
+    Ok(())
+}
+
 fn check_raw_distance_semantic_contract(
     modules: &[(&str, &str)],
     traits: &str,
@@ -3447,6 +3488,7 @@ fn raw_distance_lane_source_carries_the_semantic_contract() {
     let traits = std::fs::read_to_string("src/traits.rs").expect("traits.rs readable");
     check_raw_distance_semantic_contract(&sources, &traits)
         .unwrap_or_else(|error| panic!("{error}"));
+    check_exact_content_item(&sources).unwrap_or_else(|error| panic!("{error}"));
 }
 
 fn valid_lane_source() -> &'static str {
@@ -3470,6 +3512,30 @@ fn mutated_raw_distance_contracts_are_rejected() {
     let traits = valid_traits_source();
     check_raw_distance_semantic_contract(&[("ladybug.rs", valid_lane_source())], traits)
         .expect("control fixture must pass");
+
+    // Item-level check: a second copy of the predicate elsewhere in the tree
+    // must not stand in for the one inside `find_active_exact_content`.
+    let good = "fn find_active_exact_content() { let q = \"AND m.content = '{}'\"; }\n";
+    check_exact_content_item(&[("ladybug.rs", good)]).expect("control item must pass");
+    let decoy = "fn find_active_exact_content() { let q = \"AND m.content CONTAINS '{}'\"; }\n\
+                 fn other() { let q = \"AND m.content = '{}'\"; }\n";
+    let error = check_exact_content_item(&[("ladybug.rs", decoy)])
+        .expect_err("a predicate outside the item must not satisfy it");
+    assert!(error.contains("must match content by equality"), "{error}");
+    let declaration_only = "trait T { fn find_active_exact_content(); }\n";
+    check_exact_content_item(&[("ladybug.rs", declaration_only)])
+        .expect_err("a declaration without a body must not satisfy the check");
+
+    // Text the compiler drops must not stand in for the predicate either.
+    for (label, body) in [
+        ("comment", "// AND m.content = '{}'\n let q = \"AND m.content CONTAINS '{}'\";"),
+        ("cfg(test)", "#[cfg(test)] let t = \"AND m.content = '{}'\"; let q = \"AND m.content CONTAINS '{}'\";"),
+    ] {
+        let source = format!("fn find_active_exact_content() {{ {body} }}\n");
+        check_exact_content_item(&[("ladybug.rs", source.as_str())])
+            .expect_err(&format!("a predicate in a {label} must not satisfy the check"));
+    }
+
     let cases: [(&str, &str, &str); 5] = [
         (
             "AND m.content = '{}'",
@@ -5763,6 +5829,30 @@ fn recall_negative_census_preserves_macro_arguments() {
     let error = check_raw_distance_semantic_contract(&[("ladybug.rs", &macro_rules_decoy)], traits)
         .expect_err("production macro_rules bodies remain in the negative recall census");
     assert!(error.contains("must never degrade to LIKE"), "{error}");
+}
+
+#[test]
+fn allowlisted_macro_arguments_stay_opaque_in_both_recall_projections() {
+    let source = format!(
+        "{}\nfn extra() {{ vec!(#[cfg(test)] fn hidden() {{}}); }}\n",
+        valid_lane_source()
+    );
+    for strip_opaque_macros in [true, false] {
+        let production = production_tokens_from_modules_with_macro_mode(
+            &[("ladybug.rs", source.as_str())],
+            strip_opaque_macros,
+        )
+        .expect("production scan");
+        let text = production
+            .iter()
+            .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("hidden"),
+            "allowlisted macro arguments must stay verbatim in both projections (strip_opaque_macros={strip_opaque_macros}): {text}"
+        );
+    }
 }
 
 #[test]

@@ -127,6 +127,10 @@ impl JsonRpcResponse<Value> {
     }
 }
 
+/// The plugin-only MCP call that carries a session lifecycle report. Served by
+/// `tools/call` but absent from `tools/list`.
+pub(crate) const SESSION_REPORT_TOOL: &str = "neurostrata_session_report";
+
 tokio::task_local! {
     static REQUEST_AUTHENTICATED_PRINCIPAL: String;
 }
@@ -1888,8 +1892,13 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     let is_file_touch = name == "neurostrata_context_plan"
                         && arguments.get("trigger").and_then(Value::as_str) == Some("file_touch");
 
-                    crate::synaptic_mesh::attention::global_attention_filter()
-                        .record_mcp_tool_call(name, &arguments);
+                    // A session report is a plugin's lifecycle call, not agent
+                    // work: its top-level arguments never touch the working
+                    // set (the nested report names the session).
+                    if name != SESSION_REPORT_TOOL {
+                        crate::synaptic_mesh::attention::global_attention_filter()
+                            .record_mcp_tool_call(name, &arguments);
+                    }
 
                     // Logs the call if it left the daemon markedly larger
                     // (see procmem). Held until the handler below returns.
@@ -2428,6 +2437,20 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 );
                             }
                         }
+                        // Plugin-only: dispatched here but never listed in
+                        // tools/list, so agents do not see it. The literal (equal to
+                        // SESSION_REPORT_TOOL) lets the release-reference and
+                        // capability checks find the tool from its arm.
+                        "neurostrata_session_report" => {
+                            let reply = crate::task::session_events::handle_report(
+                                arguments.get("report").unwrap_or(&Value::Null),
+                                store.clone(),
+                                &delivered,
+                                &current_authenticated_principal(),
+                            )
+                            .await;
+                            result_text = reply.to_string();
+                        }
                         _ => {
                             result_text = format!("Unknown tool: {}", name);
                         }
@@ -2625,10 +2648,20 @@ async fn _with_watch_inner(call: McpCall) -> Value {
             if let Some(err) = error_response {
                 return err;
             }
+            // A session report takes no mesh notice: its reply must stay
+            // plain JSON for the plugin, and the notice stays for the next
+            // ordinary call.
+            let is_session_report = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                == Some(SESSION_REPORT_TOOL);
             let drained_notices = request
                 .params
                 .as_ref()
                 .and_then(|p| p.get("arguments"))
+                .filter(|_| !is_session_report)
                 .map(|args| {
                     crate::synaptic_mesh::attention::global_attention_filter()
                         .drain_notices_for_mcp_call(args)
@@ -3548,7 +3581,7 @@ async fn file_touch_plan(
             _ => {}
         }
         // A new epoch begins with the session's lifecycle report
-        // (POST /session/event); here the epoch is kept, or a session's
+        // (`neurostrata_session_report`); here the epoch is kept, or a session's
         // first one opened. A call with nothing to look up and nothing to
         // give back records nothing, so it must not open (and LRU-evict)
         // a scope either (F0386).
@@ -8931,9 +8964,15 @@ async fn get_snapshot_reading_with_delivery(
         crate::task::snapshot_readiness::active_task_ids(&active_task_status_rows);
     // P1-8: snapshot readiness must read the SAME root the recorder writes.
     // Route the hint through the shared receipt_ledger_root policy (validated
-    // worktree marker -> registry -> directory rows -> daemon CWD).
-    let ledger_root =
-        crate::task::receipt_ledger_root(inferred_root.as_deref(), &store, namespace).await;
+    // worktree marker -> registry -> directory rows -> daemon CWD), resolving
+    // registry/directory rows as the snapshot caller's principal.
+    let ledger_root = crate::task::receipt_ledger_root_for_caller(
+        inferred_root.as_deref(),
+        &store,
+        namespace,
+        &snapshot_principal,
+    )
+    .await;
     let readiness_input = crate::task::snapshot_readiness::ReadinessInput {
         concepts: readiness_concepts,
         graph_tool_names: ledger_root
@@ -41008,6 +41047,138 @@ mod snapshot_narrow_read_tests {
             state["last_run_version"],
             json!("0.0.1"),
             "the version is not advanced either"
+        );
+    }
+
+    /// The doctor report gates the enrichment state on the caller's read
+    /// access to the registry row (#932): a restricted row must not leak its
+    /// state to a stranger, while the owner and admin still see it.
+    #[tokio::test]
+    async fn snapshot_doctor_enrichment_state_requires_readable_registry_row() {
+        for (principal, expected) in [("bob", false), ("kenton", true), ("admin", true)] {
+            let inner = test_store().await;
+            let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+            put_registry(&inner, 19, last_run_ts).await;
+            let rid = crate::registry::registry_row_id(NS);
+            let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("registry");
+            registry.user_id = "kenton".to_string();
+            registry.metadata["visible_to"] = json!(["alice"]);
+            registry.metadata["enrichment_state"] = json!({ "state": "failed" });
+            put(&inner, &rid, registry).await;
+            seed_mixed(&inner, 6).await;
+
+            let store = wrap_counting(inner);
+            let dyn_store: Arc<dyn VectorStore> = store.clone();
+            let reply = with_authenticated_principal(
+                principal,
+                handle_get_snapshot(json!({ "namespace": NS }), dyn_store),
+            )
+            .await
+            .expect("snapshot answers");
+
+            assert!(reply.contains("DOCTOR REPORT:"), "{principal}: {reply}");
+            assert_eq!(
+                reply.contains("enrichment state: failed"),
+                expected,
+                "{principal}: {reply}"
+            );
+        }
+    }
+
+    /// Snapshot readiness under authenticated admin + principal "bob" must
+    /// discover the ledger root as bob, not as admin, so a restricted root's
+    /// session ledger is never read to compute readiness counts.
+    #[tokio::test]
+    async fn snapshot_readiness_root_follows_delegated_principal() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let daemon_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(daemon_dir.path().join(".git")).unwrap();
+        let daemon_canon = std::fs::canonicalize(daemon_dir.path()).unwrap();
+        let _root = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_PROJECT_ROOT",
+            &daemon_canon.to_string_lossy(),
+        );
+
+        let project_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project_dir.path().join(".git")).unwrap();
+        let ledger_dir = project_dir.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ledger_dir).unwrap();
+        let ledger = json!({
+            "events": [
+                {
+                    "event_id": "f3-e1",
+                    "task_id": "task-1",
+                    "tool": "neurostrata_related",
+                    "status": "success"
+                },
+                {
+                    "event_id": "f3-e2",
+                    "task_id": "task-1",
+                    "tool": "neurostrata_search_memory",
+                    "status": "success"
+                }
+            ]
+        });
+        std::fs::write(ledger_dir.join("session_queries.json"), ledger.to_string()).unwrap();
+        let project_root = std::fs::canonicalize(project_dir.path()).unwrap();
+
+        async fn ready_store(project_root: &str) -> Arc<dyn VectorStore> {
+            let inner = test_store().await;
+            let now = chrono::Utc::now().timestamp();
+            put_registry(&inner, 1, now).await;
+            let rid = crate::registry::registry_row_id(NS);
+            let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("registry");
+            registry.user_id = "kenton".to_string();
+            registry.metadata["visible_to"] = json!(["alice"]);
+            registry.metadata["project_root"] = json!(project_root);
+            put(&inner, &rid, registry).await;
+            seed_mixed(&inner, 6).await;
+            put(
+                &inner,
+                "f3-concept",
+                row(
+                    "concept",
+                    "kenton",
+                    "f3 visible concept",
+                    json!({"concept": {
+                        "slug": "f3-concept",
+                        "pref_label": "F3",
+                        "definition": "a readiness repro concept"
+                    }}),
+                ),
+            )
+            .await;
+            Arc::new(inner)
+        }
+
+        let bob_store = ready_store(&project_root.to_string_lossy()).await;
+        let delegated_store = ready_store(&project_root.to_string_lossy()).await;
+        let args = json!({ "namespace": NS, "principal": "bob" });
+        let bob_reply =
+            with_authenticated_principal("bob", handle_get_snapshot(args.clone(), bob_store))
+                .await
+                .expect("bob snapshot");
+        let delegated_reply =
+            with_authenticated_principal("admin", handle_get_snapshot(args, delegated_store))
+                .await
+                .expect("admin-delegated bob snapshot");
+        let line = |text: &str, needle: &str| {
+            text.lines()
+                .find(|l| l.contains(needle))
+                .map(|l| l.trim().to_string())
+                .unwrap_or_else(|| format!("<missing {needle}>"))
+        };
+        let bob_div = line(&bob_reply, "active_task_graph_tool_diversity:");
+        let delegated_div = line(&delegated_reply, "active_task_graph_tool_diversity:");
+        let bob_reads = line(&bob_reply, "recommended_reads:");
+        let delegated_reads = line(&delegated_reply, "recommended_reads:");
+        assert_eq!(
+            delegated_div, bob_div,
+            "admin-delegated bob readiness must use bob's ledger root"
+        );
+        assert_eq!(
+            delegated_reads, bob_reads,
+            "admin-delegated bob recommended_reads must match bob's"
         );
     }
 
