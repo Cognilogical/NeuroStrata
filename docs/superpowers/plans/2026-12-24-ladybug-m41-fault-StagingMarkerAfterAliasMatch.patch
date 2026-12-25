@@ -1,0 +1,11 @@
+--- a/src/store/ladybug/vector_store.rs
++++ b/src/store/ladybug/vector_store.rs
+@@ -1209,7 +1209,7 @@
+             // pre-turn alias resolution but before this writer turn, so the
+             // inner staging check has to re-decide freshness itself.
+             #[cfg(test)]
+-            if fault_injected!(StagingMarkerAfterAliasMatch) {
++            if false {
+                 if let Some((scoped_namespace, generation, _)) =
+                     crate::parser::generation::split_scoped_id(&requested_id)
+                 {

@@ -1,0 +1,11 @@
+--- a/src/store/ladybug/vector_store.rs
++++ b/src/store/ladybug/vector_store.rs
+@@ -4065,7 +4065,7 @@
+                 // Only a committed rollback may clear the marker. If this fails
+                 // the `rolled_back` marker stays, which recovery only uses to
+                 // clean up — never to reconcile or advance this generation.
+-                if fault_injected!(MarkerClearAfterRollback) {
++                if false {
+                     return Err(anyhow::anyhow!(
+                         "{original}; publication rolled back to generation {previous} but its \
+                          marker could not be cleared: injected marker clear failure"

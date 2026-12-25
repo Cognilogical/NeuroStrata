@@ -1,0 +1,11 @@
+--- a/src/store/ladybug/vector_store.rs
++++ b/src/store/ladybug/vector_store.rs
+@@ -4035,7 +4035,7 @@
+                      g.publication_version = coalesce(g.publication_version, 0) + 1 \
+                      RETURN g.active_generation"
+                 );
+-                let restored = if fault_injected!(AtomicRollbackCommit) {
++                let restored = if false {
+                     Err(anyhow::anyhow!(
+                         "injected atomic rollback commit failure for generation {generation}"
+                     ))

@@ -1,0 +1,11 @@
+--- a/src/store/ladybug/vector_store.rs
++++ b/src/store/ladybug/vector_store.rs
+@@ -4171,8 +4171,6 @@
+             .write_with_deadline("conditionally publishing a generation", move |conn| {
+                 // Crash barriers live on the CAS path too: it is the path
+                 // production ingest uses, so the fixture must exercise it.
+-                #[cfg(test)]
+-                publication_phase_barrier("precommit", target);
+                 if let Some(row) = conn.query(&conditional)?.next().map(|r| r.row_result()).transpose()? {
+                     let version = publication_version_of(&row[1]);
+                     conn.query(&clear_staging)?;

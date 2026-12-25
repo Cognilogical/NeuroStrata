@@ -1,0 +1,11 @@
+--- a/src/store/ladybug/vector_store.rs
++++ b/src/store/ladybug/vector_store.rs
+@@ -786,8 +786,6 @@
+         // after the alias lookup above but before the write turn is what the
+         // `requested_id` reset inside the turn exists to survive. Tests arm
+         // this hook to pause exactly there; production builds compile it out.
+-        #[cfg(test)]
+-        pause_if_armed(&namespace);
+         // Parse shape warnings from the ORIGINAL payload before the write.
+         let mut payload = payload;
+         // AC3: canonicalize resolvable (unqualified) edge targets at write time,

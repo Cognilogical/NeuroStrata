@@ -1,0 +1,11 @@
+--- a/src/store/ladybug/vector_store.rs
++++ b/src/store/ladybug/vector_store.rs
+@@ -4208,8 +4208,6 @@
+             #[cfg(test)]
+             publication_phase_barrier("after-flip", target);
+             self.refresh_lexical_after_pointer_change(&refresh_ns).await;
+-            #[cfg(test)]
+-            publication_phase_barrier("postcommit", target);
+         }
+         Ok(displaced)
+     }

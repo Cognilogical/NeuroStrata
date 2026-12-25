@@ -1,0 +1,11 @@
+--- a/src/store/ladybug/vector_store.rs
++++ b/src/store/ladybug/vector_store.rs
+@@ -4123,8 +4123,6 @@
+     ) -> Result<Option<(u64, u64)>> {
+         reject_quarantine_namespace(namespace, "publishing a generation")?;
+         reject_embedded_namespace(namespace, "publishing a generation")?;
+-        #[cfg(test)]
+-        publication_phase_barrier("staged", target);
+         let namespace = namespace.to_string();
+         let source_key = source_key.to_string();
+         let refresh_ns = namespace.clone();
