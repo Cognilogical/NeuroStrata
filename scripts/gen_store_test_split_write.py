@@ -26,6 +26,7 @@ Standard library only; nothing here runs cargo.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -144,6 +145,20 @@ class Item:
         return self.text.count("\n") + 1
 
 
+# `{NAME}` and `{NAME:spec}` capture a name from scope; `{{` is a literal brace.
+_CAPTURE_RE = re.compile(r"(?<!\{)(?:\{\{)*\{([A-Za-z_]\w*)(?=[:}])")
+
+
+def _captured_names(tokens) -> set[str]:
+    """Names a format string captures, which no identifier token shows."""
+    return {
+        name
+        for tok in tokens
+        if tok.kind == "string"
+        for name in _CAPTURE_RE.findall(tok.text)
+    }
+
+
 def _split_sources(gen, info) -> list[str]:
     """The files this milestone splits: the module root and every source with a test.
 
@@ -200,7 +215,8 @@ def _collect_items(gen, info, root: Path) -> list[Item]:
                         gen._ATTRS.norm_ident(tok.text)
                         for tok in tokens
                         if tok.kind == "ident"
-                    },
+                    }
+                    | _captured_names(tokens),
                 )
             )
     return items
@@ -687,8 +703,9 @@ def _resolve_imports(items, files) -> dict[str, dict[str, list[str]]]:
             defs.setdefault(item.name, []).append(item)
     deps: dict[str, dict[str, set]] = {}
     for rel, body in files.items():
+        local = {item.name for item in body if item.kind in DECL_KINDS}
         for item in body:
-            for name in item.refs:
+            for name in item.refs - local:
                 candidates = [
                     other
                     for other in defs.get(name, ())

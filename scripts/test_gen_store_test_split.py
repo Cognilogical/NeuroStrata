@@ -715,6 +715,33 @@ class WriteLayout(WriteCase):
         self.assertIn("fn a_plain_test()", basics)
         self.assertIn("assert_eq!(seed_form_scan_fixture(), 1);", basics)
 
+    def test_a_const_named_only_in_a_format_string_is_imported(self):
+        tree_root = MODULE_ROOT_FILE.replace(
+            "#[test]\nfn a_plain_test() {",
+            "const CAPTURED: &str = \"x\";\n\n#[test]\nfn a_plain_test() {\n"
+            "    let _ = format!(\"<{CAPTURED}> {{NOT_ONE}}\");",
+        )
+        write(self.root, {MODULE_ROOT: tree_root})
+        self.assertWrote(self.write_run())
+        basics = self.text("src/store/ladybug/tests/turn/basics.rs")
+        self.assertRegex(basics, r"(?m)^use [^;]*\bCAPTURED\b")
+        self.assertNotRegex(basics, r"(?m)^use [^;]*\bNOT_ONE\b")
+
+    def test_a_file_never_imports_a_name_it_defines(self):
+        writer = generator()._load_write(SCRIPT.parent)
+        def item(key, name, target, refs):
+            return writer.Item(
+                key=key, kind="fn", name=name, file=key, target=target, refs=set(refs)
+            )
+        mine = item("a::twin", "twin", "common/a.rs", {"twin"})
+        caller = item("a::caller", "caller", "common/a.rs", {"twin"})
+        other = item("b::twin", "twin", "common/b.rs", {"twin"})
+        imports = writer._resolve_imports(
+            [mine, caller, other],
+            {"common/a.rs": [mine, caller], "common/b.rs": [other]},
+        )
+        self.assertEqual(imports, {})
+
     def test_the_area_module_file_declares_its_topics(self):
         self.assertWrote(self.write_run())
         area = self.text("src/store/ladybug/tests/turn.rs")
