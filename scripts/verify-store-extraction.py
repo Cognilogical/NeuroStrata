@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """Extraction gate for the VectorStore impl split (Refs #1009).
 
-A green run proves, for the trait impl named by an extraction map: (1) every
+A green run proves, for the trait impl named by an extraction map: (1) the map
+names only the eleven pinned methods, each in its pinned child file; (2) every
 listed method's trait body is exactly `self.<helper>(<params in order>).await`,
-under the doc comments, attributes and signature it had; (2) its helper is in
-the mapped child file, differs from the base signature only in name and
-`pub(super)`, carries the base `cfg` attributes and no others, and has the base
-body token for token with the same comments at the same places; (3) every
-method not listed is unchanged, comments included; (4) a helper name matches no
-trait method and no method already on `LadybugStore`; (5) otherwise only plain
-`mod` declarations of the mapped files and `use` items change in the store
-module, imports name what `vector_store.rs` already imported, and `tests/` is
-unchanged.
+under the doc comments, attributes and signature it had; (3) its helper differs
+from the base signature only in name and `pub(super)`, carries the base `cfg`
+attributes and no others, and has the base body token for token with the same
+comments at the same places; (4) every method not listed is unchanged, comments
+included; (5) a helper name matches no trait method and no method already on
+`LadybugStore`; (6) otherwise only plain `mod` declarations of the mapped files
+and `use` items change in the store module, a child file holds one bare
+`impl LadybugStore` plus imports of what `vector_store.rs` already imported, and
+`tests/` and `src/store/ladybug/tests*` are unchanged byte for byte.
 
-A method the base tree already extracted (an earlier stage) must keep its
-delegation and helper unchanged.
+The base is always the one tree M4.1 starts from: stages are judged against it
+with the cumulative map, never against the previous stage. `verify --partial`
+allows a map that does not yet name all eleven.
 
 `ci` mode is armed by adding or changing
 docs/superpowers/plans/*-extraction-map.json; deleting one fails.
@@ -41,6 +43,26 @@ SPLIT = MOVE.SPLIT
 GateError = MOVE.MoveError
 
 MAP_PATH = re.compile(r"^docs/superpowers/plans/[^/]+-extraction-map\.json$")
+MAP_NAME = "docs/superpowers/plans/2026-12-24-ladybug-m41-extraction-map.json"
+# The layout table of the spec: child file stem to the methods it receives.
+LAYOUT = {
+    "export": ("export_graph",),
+    "relink": ("relink_edges", "rebind_declared_edges"),
+    "generation": (
+        "begin_generation",
+        "publish_generation",
+        "publish_generation_cas_versioned",
+        "abort_generation",
+    ),
+    "mutate": ("delete", "relocate"),
+    "init": ("init",),
+    "upsert": ("upsert",),
+}
+PINNED = {
+    name: f"src/store/ladybug/vector_store/{stem}.rs"
+    for stem, names in LAYOUT.items()
+    for name in names
+}
 STORE_TYPE = "LadybugStore"
 SOURCE = "src/store/ladybug/vector_store.rs"
 IMPL = "VectorStore for LadybugStore"
@@ -52,7 +74,7 @@ IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
 # -- extraction map ------------------------------------------------------------
 
 
-def load_map(path):
+def load_map(path, partial=False):
     data = MOVE._read_json(path, "extraction map")
     if not isinstance(data, dict) or set(data) != {"source", "impl", "methods"}:
         raise GateError("extraction map must have exactly the keys source, impl, methods")
@@ -73,11 +95,13 @@ def load_map(path):
         if helper in helpers:
             raise GateError(f"extraction map names the helper {helper!r} twice")
         helpers.add(helper)
-        if not isinstance(file, str) or not CHILD_FILE.match(file):
-            raise GateError(
-                f"extraction map entry {name!r}: file must be a child of "
-                "src/store/ladybug/vector_store/"
-            )
+        if name not in PINNED:
+            raise GateError(f"extraction map method {name!r} is not in the spec's layout table")
+        if file != PINNED[name]:
+            raise GateError(f"extraction map entry {name!r}: file must be {PINNED[name]}")
+    missing = sorted(set(PINNED) - set(methods))
+    if missing and not partial:
+        raise GateError(f"extraction map must list all eleven methods; missing {missing}")
     return methods
 
 
@@ -543,13 +567,14 @@ def _store_failures(base_root, head_root, helper_files):
 
 
 def _test_tree(root):
-    top = Path(root) / "tests"
-    if not top.is_dir():
-        return {}
+    """Every test file by its bytes: the store item hashes ignore comments."""
+    root = Path(root)
+    store = root / SPLIT.LAYOUT_CHILD_DIR_REL
+    paths = list((root / "tests").rglob("*"))
+    for top in store.glob("tests*"):
+        paths += [top, *top.rglob("*")]
     return {
-        path.relative_to(root).as_posix(): path.read_bytes()
-        for path in top.rglob("*")
-        if path.is_file()
+        path.relative_to(root).as_posix(): path.read_bytes() for path in paths if path.is_file()
     }
 
 
@@ -566,7 +591,10 @@ def _helpers(root, file):
     if not (Path(root) / file).is_file():
         return {}, []
     methods, failures = {}, []
-    for impl in _top_impls(Source(root, file)):
+    impls = _top_impls(Source(root, file))
+    if len(impls) != 1:
+        failures.append(f"{file}: must hold exactly one `impl {STORE_TYPE}`")
+    for impl in impls:
         if impl.header != [STORE_TYPE] or any(
             not isinstance(element, str) for element in impl.preamble
         ):
@@ -639,14 +667,15 @@ def check(base_root, head_root, methods):
             f"the methods of the trait impl were added, removed or reordered: {changed}"
         )
 
-    base_helpers, head_helpers = {}, {}
+    head_helpers = {}
     for file in sorted(helper_files):
-        base_helpers[file], _ = _helpers(base_root, file)
+        if (Path(base_root) / file).exists():
+            failures.append(f"{file} already exists in the base; use the pre-M4.1 tree")
         head_helpers[file], problems = _helpers(head_root, file)
         failures.extend(problems)
 
-    trait_names = _declared_names(base_root)[0] | _declared_names(head_root)[0]
-    store_names = _declared_names(base_root)[1]
+    base_traits, store_names = _declared_names(base_root)
+    trait_names = base_traits | _declared_names(head_root)[0]
 
     for name, entry in methods.items():
         helper_name, file = entry["helper"], entry["file"]
@@ -654,22 +683,12 @@ def check(base_root, head_root, methods):
         if base is None or head is None:
             failures.append(f"{name}: not a method of `impl {IMPL}`")
             continue
-        helper = head_helpers[file].get(helper_name)
-        earlier = base_helpers[file].get(helper_name)
-        extracted_before = earlier is not None and _is_delegation(
-            base.body, helper_name, _parameters(base)
-        )
-        if helper_name in trait_names or (not extracted_before and helper_name in store_names):
+        if helper_name in trait_names or helper_name in store_names:
             failures.append(
                 f"{helper_name}: this name is already a method on a trait or on {STORE_TYPE}"
             )
-        if extracted_before:
-            if head.whole() != base.whole():
-                failures.append(f"{name}: an earlier extraction's delegation changed")
-            if helper is None or helper.whole() != earlier.whole():
-                failures.append(f"{name}: the earlier helper {helper_name} changed")
-        else:
-            failures.extend(_new_extraction_failures(name, helper_name, base, head, helper))
+        helper = head_helpers[file].get(helper_name)
+        failures.extend(_new_extraction_failures(name, helper_name, base, head, helper))
 
     for name, base in base_methods.items():
         head = head_methods.get(name)
@@ -680,8 +699,6 @@ def check(base_root, head_root, methods):
         listed = {e["helper"] for e in methods.values() if e["file"] == file}
         for name in sorted(set(head_helpers[file]) - listed):
             failures.append(f"{file}: method {name} is not a helper named by the map")
-        for name in sorted(set(base_helpers[file]) - set(head_helpers[file])):
-            failures.append(f"{file}: method {name} was removed")
 
     failures.extend(_store_failures(base_root, head_root, helper_files))
 
@@ -720,16 +737,17 @@ def run_ci(base_ref, root):
     if len(maps) > 1:
         raise GateError(f"more than one extraction map in this change: {sorted(maps)}")
     ((path, status),) = maps.items()
+    if path != MAP_NAME:
+        raise GateError(f"the extraction map must be {MAP_NAME}, not {path}")
+    if status != "A":
+        raise GateError(
+            f"{path} already exists at the merge base, which is therefore not the pre-M4.1 tree"
+        )
     with tempfile.TemporaryDirectory(prefix="store-extraction-ci-") as tmp:
         head_dir = MOVE._archive(root, "HEAD", Path(tmp) / "head")
         base_dir = MOVE._archive(root, merge_base, Path(tmp) / "base")
         methods = load_map(head_dir / path)
-        failures = []
-        if status != "A":
-            for name, entry in load_map(base_dir / path).items():
-                if methods.get(name) != entry:
-                    failures.append(f"{name}: its extraction map entry was removed or changed")
-        return report(failures + check(base_dir, head_dir, methods), methods)
+        return report(check(base_dir, head_dir, methods), methods)
 
 
 def main(argv=None):
@@ -740,16 +758,21 @@ def main(argv=None):
     parser.add_argument("--base", help="verify mode: base source root")
     parser.add_argument("--root", default=".", help="tree to verify (default: .)")
     parser.add_argument("--map", help="verify mode: extraction map JSON")
+    parser.add_argument(
+        "--partial", action="store_true", help="verify mode: a stage, not all eleven yet"
+    )
     parser.add_argument("--base-ref", dest="base_ref", help="ci mode: the ref to merge-base against")
     args = parser.parse_args(argv)
     try:
         if args.mode == "ci":
             if not args.base_ref:
                 parser.error("ci mode needs --base-ref")
+            if args.partial:
+                parser.error("ci mode requires all eleven methods")
             return run_ci(args.base_ref, args.root)
         if not args.base or not args.map:
             parser.error("verify mode needs --base and --map")
-        methods = load_map(args.map)
+        methods = load_map(args.map, args.partial)
         return report(check(args.base, args.root, methods), methods)
     except (
         GateError,
