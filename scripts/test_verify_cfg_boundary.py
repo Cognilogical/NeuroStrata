@@ -89,8 +89,6 @@ EXPECTED_ROOT_TEST_MODULES = (
     "fault_injection",
     "alias_race_hook",
     "managed_projection_probe",
-    "store_migration",
-    "ontology_projection_tx_tests",
 )
 
 

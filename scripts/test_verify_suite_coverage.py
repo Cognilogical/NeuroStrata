@@ -687,8 +687,11 @@ class RealRegistry(FixtureCase):
     def test_the_live_suite_still_holds_the_sixteen_tests_the_fixtures_split(self):
         suites = json.loads(REGISTRY.read_text(encoding="utf-8"))["suites"]
         live = suites[SUITE]
-        self.assertEqual(live["commands"], [BASE_BUSY])
-        self.assertEqual(set(live["tests"]), {old_path(leaf) for leaf in ALL_LEAVES})
+        for module in (BUSY_READS_MODULE, WRITE_DEADLINE_MODULE):
+            self.assertIn(f"{BIN} {module} -- --test-threads=1", live["commands"])
+        self.assertEqual({name.rsplit("::", 1)[1] for name in live["tests"]}, set(ALL_LEAVES))
+        for name in live["tests"]:
+            self.assertTrue(name.startswith("store::ladybug::tests::turn::"), name)
 
 
 class CommandGrammarLimits(FixtureCase):
