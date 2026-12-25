@@ -797,6 +797,15 @@ jobs:
         shell: bash
         run: python3 scripts/verify-store-split.py layout --root . --enforce-cycles
 
+      # The impl-span check bounds every top-level impl block in the store
+      # root (M5.0 prep, spec 4.7). It needs no build lane; the self-test
+      # rides in the same step.
+      - name: Store impl span check
+        shell: bash
+        run: |
+          python3 -I scripts/test_check_impl_spans.py
+          python3 -I scripts/check-impl-spans.py
+
       # Size budgets for the files milestone M4 created or grew. Every one is
       # required to exist.
       - name: Store split new-file size budgets
