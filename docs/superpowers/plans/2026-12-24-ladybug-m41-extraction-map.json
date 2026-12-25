@@ -41,6 +41,10 @@
     "init": {
       "helper": "init_body",
       "file": "src/store/ladybug/vector_store/init.rs"
+    },
+    "upsert": {
+      "helper": "upsert_body",
+      "file": "src/store/ladybug/vector_store/upsert.rs"
     }
   }
 }

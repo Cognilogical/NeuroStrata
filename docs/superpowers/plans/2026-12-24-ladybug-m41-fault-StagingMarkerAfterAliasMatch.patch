@@ -1,6 +1,8 @@
---- a/src/store/ladybug/vector_store.rs
-+++ b/src/store/ladybug/vector_store.rs
-@@ -1209,7 +1209,7 @@
+diff --git a/src/store/ladybug/vector_store/upsert.rs b/src/store/ladybug/vector_store/upsert.rs
+index e03aa249..41114748 100644
+--- a/src/store/ladybug/vector_store/upsert.rs
++++ b/src/store/ladybug/vector_store/upsert.rs
+@@ -576,7 +576,7 @@ impl LadybugStore {
              // pre-turn alias resolution but before this writer turn, so the
              // inner staging check has to re-decide freshness itself.
              #[cfg(test)]

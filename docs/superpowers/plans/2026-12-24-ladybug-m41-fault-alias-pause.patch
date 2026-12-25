@@ -1,6 +1,8 @@
---- a/src/store/ladybug/vector_store.rs
-+++ b/src/store/ladybug/vector_store.rs
-@@ -786,8 +786,6 @@
+diff --git a/src/store/ladybug/vector_store/upsert.rs b/src/store/ladybug/vector_store/upsert.rs
+index e03aa249..c4afb8e0 100644
+--- a/src/store/ladybug/vector_store/upsert.rs
++++ b/src/store/ladybug/vector_store/upsert.rs
+@@ -153,8 +153,6 @@ impl LadybugStore {
          // after the alias lookup above but before the write turn is what the
          // `requested_id` reset inside the turn exists to survive. Tests arm
          // this hook to pause exactly there; production builds compile it out.
