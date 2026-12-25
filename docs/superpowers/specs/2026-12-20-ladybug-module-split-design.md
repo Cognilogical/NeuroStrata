@@ -25,7 +25,7 @@ Source-reading checks and behavior-sensitive attributes are coupled to this layo
 ## Non-goals
 
 - No behavior, SQL, schema, error-text, diagnostic-location, cfg, feature, dependency, or test-outcome changes in mechanical moves, except the M4 diagnostic changes listed under Amendments (M4).
-- No split of `search_inner_with_prefilter` (lines 410-1,937, 1,528 lines) or `impl VectorStore for LadybugStore` (lines 20,555-25,539, 4,985 lines) in the first move program. `vector_store.rs` is an approved exception. Amended for M4: the `impl VectorStore` block moves whole into `vector_store.rs` and its body is not split; see Amendments (M4).
+- No split of `search_inner_with_prefilter` (lines 410-1,937, 1,528 lines) or `impl VectorStore for LadybugStore` (lines 20,555-25,539, 4,985 lines) in the first move program. `vector_store.rs` is an approved exception. Amended for M4: the `impl VectorStore` block moves whole into `vector_store.rs` and its body is not split; see Amendments (M4). M4.1 (#1009) later split the method bodies into `vector_store/` and removed the exception.
 - No `include!`-based splitting and no dual `ladybug.rs`/`ladybug/mod.rs` layout.
 - No compile-time improvement claim. Compile time is a regression guard only.
 - No context-burden reduction claim without a pre-registered measurement task set.

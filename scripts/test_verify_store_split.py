@@ -9647,6 +9647,9 @@ class BaselineArtifactTests(unittest.TestCase):
         # Production moves are proven by the conservation gate. The pinned M1
         # approved-delta step was retired in M2a: any production move failed it.
         self.assertIn("python3 -I scripts/verify-store-move.py ci", scripts_job)
+        # M4.1: the extraction gate and its own tests run beside the move gate.
+        self.assertIn("python3 -I scripts/test_verify_store_extraction.py\n", scripts_job)
+        self.assertIn("python3 -I scripts/verify-store-extraction.py ci --base-ref", scripts_job)
 
     def test_source_guard_validation_rejects_comment_only_reference(self) -> None:
         comment_only = (
