@@ -822,6 +822,20 @@ jobs:
           # In a stacked PR `github.base_ref` is the stack's base, not the parent branch.
           python3 -I scripts/verify-store-move.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
 
+      # VectorStore extraction gate. Adding or changing
+      # docs/superpowers/plans/*-extraction-map.json arms it: every listed
+      # method body must be unchanged in its child file and reached by a
+      # one-call delegation. Without such a change it prints
+      # "no store extraction in this change" and passes; a deleted map fails.
+      # Because the map is the only trigger, reviewers must require it on an
+      # extraction PR.
+      - name: Store extraction gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I scripts/test_verify_store_extraction.py
+          python3 -I scripts/verify-store-extraction.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
+
   # The staged-quality gate is a local pre-commit path. These tests keep the
   # gate honest, and a shell-only run exercises it server-side so `--no-verify`
   # cannot bypass shell syntax/lint checks.
