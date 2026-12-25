@@ -119,6 +119,8 @@ def _is_exact_cfg_test(body) -> bool:
 
 def _is_test_attribute(body) -> bool:
     """Whether *body* is a #[test] / #[tokio::test]-style attribute."""
+    if body and body[0].text == "::":
+        body = body[1:]
     if not body:
         return False
     first = body[0]

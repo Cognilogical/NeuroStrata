@@ -129,6 +129,23 @@ class CfgBoundaryTests(unittest.TestCase):
     def write_tree(self) -> None:
         write_cfg_boundary_tree(self.tree)
 
+    def test_a_test_in_a_production_file_fails_under_any_spelling(self):
+        for attribute in (
+            "#[test]",
+            "#[::tokio::test]",
+            '#[tokio::test(flavor = "current_thread")]',
+        ):
+            with self.subTest(attribute=attribute):
+                self.write_tree()
+                write(
+                    self.tree,
+                    "src/store/ladybug/turn.rs",
+                    f"{CFG_BOUNDARY_TURN}\n{attribute}\nasync fn stray() {{}}\n",
+                )
+                result = run_cfg_boundary(self.tree)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("test attribute in production file", result.stderr)
+
     def sites_doc(self, root: Path, name: str) -> dict:
         path = self.artifacts / name
         result = run_cfg_boundary(root, "--out", str(path))
