@@ -1015,5 +1015,223 @@ sys.exit(1)
         self.assertIn("| 1 | #5 md clean | clean | 0 | - | - |", out)
         # header present
         self.assertIn("| wave | PR | class | net listed growth | depends_on | notes |", out)
+
+    # -- Lane B-fix2: 5 surgical fixes from Re-check B3 -------------------
+
+    def test_stale_pr_rename_without_baseline_update_reports_stale_row(self):
+        # N1: git diff --name-only uses rename detection, so `git mv a.py b.py`
+        # omits a.py from `changed`, leaving a.py projected at base size so
+        # rule 4 (stale row) never fires => false "clean".
+        # Fix: pass --no-renames so both a.py and b.py appear in changed.
+        self.git("checkout", "-B", "main")
+        self.write("src/a.py", 500)
+        self.write_baseline([("src/a.py", 500)])
+        self.track("src/a.py", "baseline.tsv")
+        self.commit("base with a.py listed at 500")
+
+        # PR renames a.py -> b.py without updating the baseline
+        self.git("checkout", "-b", "pr-rename")
+        self.git("mv", "src/a.py", "src/b.py")
+        head = self.commit("rename a.py to b.py without baseline update")
+
+        # Main advances with an unrelated commit (forces needs_rebase path)
+        self.git("checkout", "main")
+        self.write("src/unrelated.py", 10)
+        self.track("src/unrelated.py")
+        self.commit("main advances with unrelated commit")
+
+        report = self.parse_json(
+            self.run_classifier(
+                [{"number": 500, "title": "rename", "head_ref": "pr-rename",
+                  "head_sha": head, "commits": [head]}]
+            )
+        )
+        pr = report["prs"][0]
+        self.assertEqual(pr["classification"], "policy-violation")
+        self.assertTrue(
+            any("stale baseline row" in v and "a.py" in v for v in pr.get("violations", [])),
+            f"expected stale baseline row violation naming a.py, got: {pr.get('violations')}",
+        )
+        self.assertNotEqual(pr["classification"], "clean")
+
+    def test_pr_head_equal_to_base_tip_is_not_a_dependency(self):
+        # N2: is_ancestor returns False for equal SHAs, so if PR #2's head ==
+        # base_sha and PR #3 sits on top, #3 gets a false depends_on: [2].
+        # Fix: also skip `a` when a.head == base_sha.
+        self.make_base()
+        base_sha = self.git("rev-parse", "HEAD").stdout.strip()
+
+        # PR #3: one commit on top of the base tip
+        self.git("checkout", "-b", "pr-3-on-top")
+        self.write("src/small.py", 99)
+        head_3 = self.commit_all("pr 3 on top of base tip")
+        self.git("checkout", "main")
+
+        report = self.parse_json(
+            self.run_classifier(
+                [
+                    {"number": 2, "title": "at base tip", "head_ref": "main",
+                     "head_sha": base_sha, "commits": [base_sha]},
+                    {"number": 3, "title": "on top", "head_ref": "pr-3-on-top",
+                     "head_sha": head_3, "commits": [base_sha, head_3]},
+                ]
+            )
+        )
+        by_num = {p["number"]: p for p in report["prs"]}
+        self.assertEqual(by_num[3]["depends_on"], [])
+
+    def test_live_mode_mixed_base_branches_fail_closed(self):
+        # N3: the elif re-assigns the value already set, so nothing fails closed
+        # when PRs target different base branches.
+        # Fix: collect all baseRefName values; raise FailClosed if > 1 distinct
+        # or if any differs from the pinned base branch name.
+        # This test uses in-process mocking so the ONLY failure mode is the
+        # mixed-base check itself (no git fetch or gh api involved).
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("classify_ratchet_prs", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        call_log = []
+
+        def fake_gh_json(args):
+            call_log.append(args)
+            if args[:2] == ["pr", "list"]:
+                return [
+                    {"number": 1, "title": "a", "headRefOid": "a" * 40, "headRefName": "fa",
+                     "isDraft": False, "mergeable": "MERGEABLE", "baseRefName": "main"},
+                    {"number": 2, "title": "b", "headRefOid": "b" * 40, "headRefName": "fb",
+                     "isDraft": False, "mergeable": "MERGEABLE", "baseRefName": "release"},
+                ]
+            if args[:2] == ["pr", "view"]:
+                num = args[2]
+                base = "main" if num == "1" else "release"
+                oid = ("a" if num == "1" else "b") * 40
+                return {"number": int(num), "title": num, "headRefOid": oid,
+                        "headRefName": f"f{num}", "isDraft": False,
+                        "mergeable": "MERGEABLE", "baseRefName": base, "commits": []}
+            raise AssertionError(f"unexpected gh call (should have failed before this): {args}")
+
+        old_gh = mod.gh_json
+        mod.gh_json = fake_gh_json
+        try:
+            with self.assertRaises(mod.FailClosed) as ctx:
+                mod.load_prs_live("Fake/Repo", self.repo, "origin/main")
+            err = str(ctx.exception).lower()
+            # The error must be about mixed/divergent base branches, not about
+            # fetch/api/gh failures. With the bug, no FailClosed is raised here
+            # at all — execution proceeds to fetch which raises AssertionError.
+            self.assertTrue(
+                "base" in err and ("mixed" in err or "differ" in err or "diverg" in err
+                                   or "multiple" in err or "match" in err),
+                f"expected mixed-base error, got: {ctx.exception}",
+            )
+            # Verify we never reached the fetch/api stage
+            self.assertFalse(any(a[:1] == ["api"] for a in call_log),
+                             "should fail before any gh api call")
+        finally:
+            mod.gh_json = old_gh
+
+    def test_classification_is_structural_not_substring_dependent(self):
+        # B2-P3: replace fragile substring checks ("grew to", "shrank to" +
+        # "lower the row", "new oversize file:") with structural classification
+        # computed from (measured, rows, ref_rows, violations).
+        # Each case mocks V.evaluate with DELIBERATELY MISLEADING wording that
+        # would cause the old substring-based code to misclassify.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("classify_ratchet_prs", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        original_evaluate = mod.V.evaluate
+        try:
+            self.make_base()
+            base_sha = self.git("rev-parse", "main").stdout.strip()
+
+            # Case 1: listed-growth. Mock returns a violation whose text does
+            # NOT contain "grew to" — old code keeps it in other_violations and
+            # misclassifies as "policy-violation". Structural code must ignore
+            # the message text and return "listed-growth".
+            self.git("checkout", "-b", "pr-slg")
+            self.write("src/big_a.py", 3205)
+            head_lg = self.commit_all("grow listed")
+            self.git("checkout", "main")
+
+            def mock_growth_opaque(measured, rows, ref_rows):
+                return ([("src/big_a.py", "xyz opaque wording no keyword match")], [])
+
+            mod.V.evaluate = mock_growth_opaque
+            r = mod.classify_pr(
+                self.repo, "baseline.tsv", "main", base_sha,
+                {"number": 901, "title": "t", "head_sha": head_lg, "commits": [head_lg]},
+            )
+            self.assertEqual(r["classification"], "listed-growth",
+                             f"case 1 (listed-growth): got {r['classification']}")
+
+            # Case 2: policy-violation (rule 6 row raise). Mock returns a
+            # violation whose text CONTAINS "grew to" — old code filters it out
+            # of other_violations and misclassifies as "listed-growth".
+            # Structural code must detect the row raise and return
+            # "policy-violation".
+            self.git("checkout", "-b", "pr-spv")
+            self.write("src/big_a.py", 3300)
+            self.write_baseline([("src/big_a.py", 3300), ("src/big_b.py", 3100)])
+            head_pv = self.commit_all("grow and raise row")
+            self.git("checkout", "main")
+
+            def mock_policy_disguised_as_growth(measured, rows, ref_rows):
+                return ([("src/big_a.py", "src/big_a.py grew to 3300 lines somehow")], [])
+
+            mod.V.evaluate = mock_policy_disguised_as_growth
+            r = mod.classify_pr(
+                self.repo, "baseline.tsv", "main", base_sha,
+                {"number": 902, "title": "t", "head_sha": head_pv, "commits": [head_pv]},
+            )
+            self.assertEqual(r["classification"], "policy-violation",
+                             f"case 2 (policy-violation): got {r['classification']}")
+
+            # Case 3: new-oversize. Mock returns opaque wording that does NOT
+            # start with "new oversize file:" — old code would keep it in
+            # other_violations, but new_oversize takes precedence anyway.
+            # The structural path must also return "new-oversize".
+            self.git("checkout", "-b", "pr-sno")
+            self.write("src/struct_huge.py", CEILING)
+            head_no = self.commit_all("add oversize")
+            self.git("checkout", "main")
+
+            mod.V.evaluate = lambda m, r_, rr: ([("zzz.py", "totally opaque")], [])
+            r = mod.classify_pr(
+                self.repo, "baseline.tsv", "main", base_sha,
+                {"number": 903, "title": "t", "head_sha": head_no, "commits": [head_no]},
+            )
+            self.assertEqual(r["classification"], "new-oversize",
+                             f"case 3 (new-oversize): got {r['classification']}")
+
+            # Case 4: unlowered-shrink. Mock returns a violation whose text
+            # contains "shrank to" but NOT "lower the row" — old code keeps it
+            # in other_violations and misclassifies as "policy-violation".
+            # Structural code must return "unlowered-shrink".
+            self.git("checkout", "-b", "pr-sus")
+            self.write("src/big_a.py", 3100)
+            head_us = self.commit_all("shrink no lower")
+            self.git("checkout", "main")
+
+            def mock_shrink_partial_match(measured, rows, ref_rows):
+                # Contains "shrank to" but not "lower the row" — old filter:
+                # `"shrank to" in t and "lower the row" in t` is False, so this
+                # stays in other_violations => old code says "policy-violation".
+                return ([("src/big_a.py", "src/big_a.py shrank to 3100 lines")], [])
+
+            mod.V.evaluate = mock_shrink_partial_match
+            r = mod.classify_pr(
+                self.repo, "baseline.tsv", "main", base_sha,
+                {"number": 904, "title": "t", "head_sha": head_us, "commits": [head_us]},
+            )
+            self.assertEqual(r["classification"], "unlowered-shrink",
+                             f"case 4 (unlowered-shrink): got {r['classification']}")
+
+        finally:
+            mod.V.evaluate = original_evaluate
+
 if __name__ == "__main__":
     unittest.main()

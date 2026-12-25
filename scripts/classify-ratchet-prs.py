@@ -248,8 +248,9 @@ def merge_base(root, base_sha, head_sha):
 
 
 def changed_paths(root, mb, head):
-    # files changed in mb..head
-    out = git_text(root, "diff", "--name-only", "-z", mb, head)
+    # files changed in mb..head; --no-renames so a renamed-away path still
+    # appears (otherwise it is projected at base size and rule 4 never fires)
+    out = git_text(root, "diff", "--name-only", "--no-renames", "-z", mb, head)
     paths = set()
     for p in out.split("\0"):
         if p:
@@ -382,14 +383,44 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
         {"path": p, "lines": n} for p, n in sorted(measured.items())
         if p not in rows and n >= CEILING
     ]
-    other_violations = [
-        t for _, t in violations
-        if not t.startswith("new oversize file:") and "grew to" not in t
-        and not ("shrank to" in t and "lower the row" in t)
-    ]
+
+    # Structural policy-violation detection (rules 4, 6, 8) computed directly
+    # from (measured, rows, ref_rows) — no substring matching on violation text.
+    # Rule 4: stale row — path listed in rows but no longer a measured file.
+    stale_row = any(path not in measured for path in rows)
+    # Rule 6: row raised above its ref_rows (merge-base) size.
+    raised_row = (
+        ref_rows is not None
+        and any(
+            path in ref_rows and size > ref_rows[path]
+            for path, size in rows.items()
+        )
+    )
+    # Rule 8: unauthorized new row — path in rows but not in ref_rows, and not
+    # a valid rename (a removed row of at least its size frees a slot).
+    unauthorized_new_row = False
+    if ref_rows is not None and not (stale_row or raised_row):
+        freed = sorted(
+            size
+            for path, size in ref_rows.items()
+            if path not in rows and path not in measured
+        )
+        added = sorted(
+            ((size, path) for path, size in rows.items() if path not in ref_rows),
+            reverse=True,
+        )
+        for size, path in added:
+            if measured.get(path) == size and freed and freed[-1] >= size:
+                freed.pop()
+            else:
+                unauthorized_new_row = True
+                break
+
+    has_policy_violation = stale_row or raised_row or unauthorized_new_row
+
     if new_oversize:
         classification = "new-oversize"
-    elif other_violations:
+    elif has_policy_violation:
         classification = "policy-violation"
     elif listed_growths:
         classification = "listed-growth"
@@ -472,6 +503,8 @@ def detect_dependencies(root, results, base_sha):
                 continue
             if a["head_sha"] == b["head_sha"]:
                 continue  # equal head SHAs: no dependency edge
+            if a["head_sha"] == base_sha:
+                continue  # head is exactly the base tip: already landed
             if is_ancestor(root, a["head_sha"], base_sha):
                 continue  # already landed on base
             if a["head_sha"] in b_commits or is_ancestor(root, a["head_sha"], b["head_sha"]):
@@ -566,14 +599,6 @@ def ensure_local_head(root, pr):
     if number is None or isinstance(number, bool) or not isinstance(number, int):
         raise FailClosed(f"PR number is not an integer: {number!r}")
     target_ref = f"refs/ratchet/pr/{number}"
-    # If we already have the exact object, verify it.
-    rc, out, _ = git_optional(root, "rev-parse", "--verify", "--end-of-options", target_ref + "^{commit}")
-    if rc == 0 and out.decode("utf-8", "replace").strip().lower().startswith(sha.lower()[:7]):
-        # verify exact
-        full = out.decode("utf-8", "replace").strip()
-        if full.lower() == sha.lower() or sha.lower().startswith(full.lower()) or full.lower().startswith(sha.lower()):
-            # ensure it's the full sha match
-            pass
     # Fetch only the pull ref
     cmd = ["git", "-C", str(root), "fetch", "-q", "origin",
            f"+refs/pull/{number}/head:{target_ref}"]
@@ -636,13 +661,30 @@ def load_prs_live(repo, root, base_ref="origin/main"):
         })
     # pin base ref to refs/ratchet/base and verify against API
     base_branch = base_branch_name_from_ref(base_ref) or "main"
-    # If PRs report a baseRefName, prefer the common one (but keep it simple)
-    base_names = {p.get("baseRefName") for p in out if p.get("baseRefName")}
-    if len(base_names) == 1:
-        base_branch = next(iter(base_names))
-    elif base_names and base_branch_name_from_ref(base_ref) in ("origin/main", "main"):
-        # mixed bases; pick the ref's implied name
-        base_branch = base_branch_name_from_ref(base_ref)
+    # Fail closed on mixed or missing PR base branches: every PR must target
+    # the same base branch, and it must match the pinned base ref's name.
+    base_names = set()
+    for p in out:
+        bn = p.get("baseRefName")
+        if not bn:
+            raise FailClosed(
+                f"PR #{p.get('number', '?')} has empty/missing baseRefName; "
+                "cannot verify all PRs target the same base branch"
+            )
+        base_names.add(bn)
+    if len(base_names) > 1:
+        raise FailClosed(
+            f"mixed PR base branches: {sorted(base_names)}; "
+            f"all PRs must target the same base branch ({base_branch!r})"
+        )
+    if base_names:
+        only_base = next(iter(base_names))
+        if only_base != base_branch:
+            raise FailClosed(
+                f"PR base branch {only_base!r} differs from pinned base "
+                f"branch {base_branch!r} (from --base-ref {base_ref!r})"
+            )
+        base_branch = only_base
 
     # Fetch base into refs/ratchet/base ONLY (never update refs/remotes/origin/*)
     fetch_cmd = ["git", "-C", str(root), "fetch", "-q", "origin",
