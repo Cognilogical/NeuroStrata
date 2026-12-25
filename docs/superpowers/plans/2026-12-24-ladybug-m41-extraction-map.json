@@ -29,6 +29,14 @@
     "abort_generation": {
       "helper": "abort_generation_body",
       "file": "src/store/ladybug/vector_store/generation.rs"
+    },
+    "delete": {
+      "helper": "delete_body",
+      "file": "src/store/ladybug/vector_store/mutate.rs"
+    },
+    "relocate": {
+      "helper": "relocate_body",
+      "file": "src/store/ladybug/vector_store/mutate.rs"
     }
   }
 }
