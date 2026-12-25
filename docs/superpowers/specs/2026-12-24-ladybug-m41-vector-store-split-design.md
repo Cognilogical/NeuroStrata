@@ -75,13 +75,51 @@ E2 must reject at least: two same-type arguments swapped in a delegation; one SQ
 
 Adding or changing a map arms the gate. Deleting one fails it.
 
+## Gate rules added after review
+
+These tighten R1 to R10 and take precedence where they differ.
+
+- The base is the single commit M4.1 starts from, never the previous stage. Stages are checked against it with the cumulative map.
+- R1: the shared tokenizer drops ordinary comments, so bodies are compared in a form that keeps them.
+- R7: the gate pins the eleven method names and their files from the layout table. A stage check may be partial; the CI check requires all eleven.
+- The map is `docs/superpowers/plans/2026-12-24-ladybug-m41-extraction-map.json`.
+- A new child file holds one `impl LadybugStore`, `mod` and `use` items only. A `use` starts with `crate::store::ladybug::` or an external crate; `super::`, globs and renames are refused.
+- R2 and R4: visibility is exactly `pub(super)`; the whole attribute and doc set is compared.
+- R6: a helper name matches no method of any trait or inherent impl of `LadybugStore`.
+- R5: no other store item changes, and nothing under `tests/` or `src/store/ladybug/tests*`. Gate scripts and the eval registry are outside R5.
+- R10: every reported location in a moved body moves with it, including `panic!`, `expect`, `bail!` and `tracing` sites. The PR lists them.
+- E3 runs with a layout config that sets `vector_store.rs` to 2,000; with the default exception it passes before any work.
+- E4 uses full test names with `--exact`, includes both `store::ladybug::tests::process_crash_during_publication_recovers_old_or_committed_generation` and `store::ladybug::tests::process_crash_during_non_cas_publication_recovers_old_or_committed_generation`, and sets `ignored` to 0.
+- E6 compares the uploaded test lists by hand in the receipt; CI does not compare them.
+
+## Hooks in the moved bodies
+
+Twelve sites, each with its own E5 patch. Lines are in `vector_store.rs` on the M4 head.
+
+| Method                             | Line             | Hook                           |
+| ---------------------------------- | ---------------- | ------------------------------ |
+| `upsert`                           | 790 (re-measure) | alias race pause               |
+| `upsert`                           | 1212             | `StagingMarkerAfterAliasMatch` |
+| `publish_generation`               | 3912             | `staged` barrier               |
+| `publish_generation`               | 4038             | `AtomicRollbackCommit`         |
+| `publish_generation`               | 4068             | `MarkerClearAfterRollback`     |
+| `publish_generation`               | 4093             | `postcommit` barrier           |
+| `publish_generation_cas_versioned` | 4127             | `staged` barrier               |
+| `publish_generation_cas_versioned` | 4175             | `precommit` barrier            |
+| `publish_generation_cas_versioned` | 4209             | `after-flip` barrier           |
+| `publish_generation_cas_versioned` | 4212             | `postcommit` barrier           |
+| `abort_generation`                 | 4384             | `AbortPointerRestore`          |
+| `abort_generation`                 | 4409             | `AbortCounterRecord`           |
+
+A barrier that no existing test fails on when removed is reported as a test gap and gets a test before its method moves.
+
 ## Acceptance
 
 M4.1 is accepted when E1 to E7 pass on the final head, an independent review has seen two gate faults of its own choosing rejected, the receipt is on #1009, and the owner has merged.
 
 ## Deviation from the issue text
 
-The issue says each stage starts from the merged previous one. M4.1 ships as one pull request with one commit per stage, so CI runs less often. Each stage is still gated against its parent commit.
+The issue says each stage starts from the merged previous one. M4.1 ships as one pull request with one commit per stage, so CI runs less often. Each stage is still checked by the gate, against the M4.1 base.
 
 ## Entry condition
 

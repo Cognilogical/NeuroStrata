@@ -24,21 +24,21 @@
   - `an_atomic_rollback_commit_failure_leaves_recovery_to_finish_forward`
   - `abort_restores_the_pointer_before_deleting_rows`
   - `an_abort_counter_failure_keeps_the_staging_marker_and_protects_live_rows`
-  - the publication crash tests that drive the phase barriers
+  - `process_crash_during_publication_recovers_old_or_committed_generation` and `process_crash_during_non_cas_publication_recovers_old_or_committed_generation` (register all eight by full path, `--exact`, `ignored: 0`)
 - [ ] Write one fault patch per hook (table below) and record each named test failing on the base.
 
 Exit: E2 and E4 green; every E5 patch proven.
 
 ## Stages 2 to 7: extractions
 
-| Stage     | Methods                                 | File            | Hooks to prove again                                                                                                                       |
-| --------- | --------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| 2 (pilot) | `export_graph`                          | `export.rs`     | none                                                                                                                                       |
-| 3         | `relink_edges`, `rebind_declared_edges` | `relink.rs`     | none; record the covering tests and one behaviour fault each                                                                               |
-| 4         | the four generation methods             | `generation.rs` | staged, precommit and postcommit barriers; `AtomicRollbackCommit`; `MarkerClearAfterRollback`; `AbortPointerRestore`; `AbortCounterRecord` |
-| 5         | `delete`, `relocate`                    | `mutate.rs`     | none; record the covering tests and one behaviour fault each                                                                               |
-| 6         | `init`                                  | `init.rs`       | none; one behaviour fault in schema setup                                                                                                  |
-| 7         | `upsert`                                | `upsert.rs`     | alias race pause; `StagingMarkerAfterAliasMatch`                                                                                           |
+| Stage     | Methods                                 | File            | Hooks to prove again                                                                                                                                                                |
+| --------- | --------------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2 (pilot) | `export_graph`                          | `export.rs`     | none                                                                                                                                                                                |
+| 3         | `relink_edges`, `rebind_declared_edges` | `relink.rs`     | none; record the covering tests and one behaviour fault each                                                                                                                        |
+| 4         | the four generation methods             | `generation.rs` | the six barrier sites (`staged` and `postcommit` twice, `precommit`, `after-flip`); `AtomicRollbackCommit`; `MarkerClearAfterRollback`; `AbortPointerRestore`; `AbortCounterRecord` |
+| 5         | `delete`, `relocate`                    | `mutate.rs`     | none; record the covering tests and one behaviour fault each                                                                                                                        |
+| 6         | `init`                                  | `init.rs`       | none; one behaviour fault in schema setup                                                                                                                                           |
+| 7         | `upsert`                                | `upsert.rs`     | alias race pause; `StagingMarkerAfterAliasMatch`                                                                                                                                    |
 
 Every stage, in this order:
 
@@ -53,6 +53,12 @@ Every stage, in this order:
 A red E1 after the move means the move is wrong. Do not edit the map to fit.
 
 Stage 7 also removes the 5,200-line exception from the spec, `verify-store-split.py`, its test and the CI size step, which gains the files under `vector_store/`.
+
+## Patches, commits and the exception removal
+
+- Fault patches are archived as `docs/superpowers/plans/2026-12-24-ladybug-m41-fault-<hook>.patch`. Each is proven on the base, then regenerated against the child file in the stage that moves its method.
+- Stage 1 ends with a commit; `remediation-eval.sh` refuses a dirty tree, so suite E4 runs on that commit.
+- Stage 7 edits together: both specs, `scripts/verify-store-split.py`, `scripts/test_verify_store_split.py` (exception and CI-command assertions), `docs/superpowers/plans/2026-12-20-ladybug-eval-contract.json` and `.github/workflows/ci.yml`; then run `bash scripts/test-verify-store-split.sh`.
 
 ## Close
 
