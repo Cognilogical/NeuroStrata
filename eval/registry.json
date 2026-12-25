@@ -1012,6 +1012,31 @@
       "thresholds": {
         "ignored": 0
       }
+    },
+    "vector-store-split": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::a_staging_marker_appearing_after_alias_resolution_keeps_the_scoped_id -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::a_fresh_staging_marker_keeps_the_generation_scoped_requested_id -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::a_marker_clear_failure_after_a_rolled_back_publication_recovers_cleanly -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::an_atomic_rollback_commit_failure_leaves_recovery_to_finish_forward -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::abort_restores_the_pointer_before_deleting_rows -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_migration::an_abort_counter_failure_keeps_the_staging_marker_and_protects_live_rows -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::process_crash_during_publication_recovers_old_or_committed_generation -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::process_crash_during_non_cas_publication_recovers_old_or_committed_generation -- --exact --test-threads=1"
+      ],
+      "tests": [
+        "store::ladybug::store_migration::a_staging_marker_appearing_after_alias_resolution_keeps_the_scoped_id",
+        "store::ladybug::store_migration::a_fresh_staging_marker_keeps_the_generation_scoped_requested_id",
+        "store::ladybug::store_migration::a_marker_clear_failure_after_a_rolled_back_publication_recovers_cleanly",
+        "store::ladybug::store_migration::an_atomic_rollback_commit_failure_leaves_recovery_to_finish_forward",
+        "store::ladybug::store_migration::abort_restores_the_pointer_before_deleting_rows",
+        "store::ladybug::store_migration::an_abort_counter_failure_keeps_the_staging_marker_and_protects_live_rows",
+        "store::ladybug::tests::process_crash_during_publication_recovers_old_or_committed_generation",
+        "store::ladybug::tests::process_crash_during_non_cas_publication_recovers_old_or_committed_generation"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
     }
   }
 }

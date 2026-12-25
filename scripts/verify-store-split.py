@@ -3715,7 +3715,7 @@ LAYOUT_RULES = (
 DEFAULT_LAYOUT_CONFIG = {
     "root_max_lines": 500,
     "module_max_lines": 2000,
-    "exceptions": {"src/store/ladybug/vector_store.rs": 4985},
+    "exceptions": {},
 }
 
 
@@ -4661,6 +4661,76 @@ def scan_layout(
     }
 
 
+def _only_layout_path(root: Path, raw: str) -> str:
+    # A backslash is a separator on Windows and would slip past the checks below.
+    if "\\" in raw or (
+        not raw.startswith("/")
+        and any(part in ("", ".", "..") for part in raw.split("/"))
+    ):
+        raise VerifierError(f"invalid --only path: {raw}")
+    if not raw.startswith(f"{LAYOUT_CHILD_DIR_REL}/"):
+        raise VerifierError(f"--only path is outside {LAYOUT_CHILD_DIR_REL}/: {raw}")
+    current = root
+    for part in raw.split("/"):
+        current = current / part
+        if current.is_symlink():
+            raise VerifierError(f"--only path goes through a symlink: {raw}")
+    return raw
+
+
+def scan_only(
+    root_arg: str, config: dict, names: list[str], require_all: bool
+) -> dict:
+    """Check the size budget of the named files and nothing else."""
+    root = Path(root_arg)
+    if root.is_symlink():
+        raise VerifierError(f"symlink is not followed: {root}")
+    if not root.is_dir():
+        raise VerifierError(f"root is not a directory: {root}")
+    rels: list[str] = []
+    for name in names:
+        rel = _only_layout_path(root, name)
+        if rel in rels:
+            raise VerifierError(f"duplicate --only path: {rel}")
+        rels.append(rel)
+    files: list[dict] = []
+    violations: list[dict] = []
+    for rel in sorted(rels):
+        path = root / rel
+        if not path.exists():
+            if require_all:
+                raise VerifierError(f"missing required file: {rel}")
+            continue
+        if not path.is_file():
+            raise VerifierError(f"--only path is not a file: {rel}")
+        entry, _ = _read_layout_file(root, path)
+        files.append(entry)
+        budget = config["exceptions"].get(rel, config["module_max_lines"])
+        if entry["lines"] > budget:
+            violations.append(
+                _layout_violation(
+                    "oversize_module",
+                    rel,
+                    f"{rel} has {entry['lines']} lines (budget {budget})",
+                )
+            )
+    by_rule = {rule: 0 for rule in LAYOUT_RULES}
+    for violation in violations:
+        by_rule[violation["rule"]] += 1
+    return {
+        "schema_version": 1,
+        "mode": "enforce",
+        "root": str(root),
+        "files": files,
+        "violations": violations,
+        "counts": {
+            "files": len(files),
+            "violations": len(violations),
+            "by_rule": by_rule,
+        },
+    }
+
+
 def write_layout_report(doc: dict, out_arg: str | None) -> None:
     payload = json.dumps(doc, indent=2) + "\n"
     if out_arg is not None:
@@ -4700,6 +4770,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 def cmd_layout(args: argparse.Namespace) -> int:
     config = load_layout_config(args.config)
+    if args.require_all and args.only is None:
+        raise VerifierError("--require-all needs --only")
+    if args.only is not None:
+        if args.enforce or args.enforce_cycles:
+            raise VerifierError(
+                "--only cannot be combined with --enforce or --enforce-cycles"
+            )
+        doc = scan_only(args.root, config, args.only, args.require_all)
+        write_layout_report(doc, args.out)
+        return 1 if doc["violations"] else 0
     doc = scan_layout(
         args.root,
         config,
@@ -4748,6 +4828,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--enforce-cycles",
         action="store_true",
         help="exit 1 only when child modules import each other in a cycle",
+    )
+    lay.add_argument(
+        "--only",
+        action="extend",
+        nargs="+",
+        default=None,
+        metavar="PATH",
+        help="check only the size of these store files; exit 1 on a violation",
+    )
+    lay.add_argument(
+        "--require-all",
+        action="store_true",
+        help="with --only, exit 1 when a named file does not exist",
     )
     lay.set_defaults(func=cmd_layout)
     return parser

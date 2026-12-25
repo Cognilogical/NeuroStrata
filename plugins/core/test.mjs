@@ -137,6 +137,10 @@ import {
   writeMarker
 } from '../../tests/fixtures/root-marker-layout.mjs'
 import {
+  sessionReportCall,
+  sessionReportReply
+} from '../../tests/fixtures/hook-runner-daemon.mjs'
+import {
   resolveConfig,
   findRootMarker,
   readHarnessConfig,
@@ -4432,7 +4436,7 @@ describe('file touch through context_plan', () => {
       let raw = ''
       req.on('data', (c) => (raw += c))
       req.on('end', () => {
-        if (req.url.endsWith('/session/event')) {
+        if (sessionReportCall(raw)) {
           res.writeHead(503)
           res.end()
           return
@@ -20053,13 +20057,15 @@ describe('opencode plugin package hygiene (#627)', () => {
 
 import {
   NeuroStrataMCPClient as LifecycleClient,
-  sessionEventEndpoint,
   SESSION_EVENT_TIMEOUT_MS
 } from './dist/index.js'
 
 describe('session lifecycle reports reach the daemon', () => {
-  /** A daemon stand-in: answers `/session/event` with `eventStatus` (or
-   *  never, for 'hang') and every MCP call with an empty tool result. */
+  /** A daemon stand-in: answers a session report with HTTP `eventStatus`
+   *  (or never, for 'hang'), a 200 carrying the reply in a JSON-RPC result,
+   *  and every other MCP call with an empty tool result. `seen` records
+   *  each request as `{ path, kind: 'report' | 'call', body }`, where a
+   *  report's body is the nested report. */
   function lifecycleDaemon(eventStatus = 200) {
     const seen = []
     const state = { eventStatus }
@@ -20067,21 +20073,38 @@ describe('session lifecycle reports reach the daemon', () => {
       let body = ''
       req.on('data', (c) => (body += c))
       req.on('end', () => {
-        seen.push({ path: req.url, body: body ? JSON.parse(body) : null })
-        if (req.url === '/session/event') {
+        const call = sessionReportCall(body)
+        if (call) {
+          seen.push({
+            path: req.url,
+            kind: 'report',
+            body: call.report,
+            rpc: JSON.parse(body),
+            auth: req.headers.authorization ?? null
+          })
           if (state.eventStatus === 'hang') return
+          const reply = {
+            ok: state.eventStatus === 200,
+            did: [],
+            skipped: null
+          }
           res.writeHead(state.eventStatus, {
             'Content-Type': 'application/json'
           })
           res.end(
-            JSON.stringify({
-              ok: state.eventStatus === 200,
-              did: [],
-              skipped: null
-            })
+            JSON.stringify(
+              state.eventStatus === 200
+                ? sessionReportReply(call.id, reply)
+                : reply
+            )
           )
           return
         }
+        seen.push({
+          path: req.url,
+          kind: 'call',
+          body: body ? JSON.parse(body) : null
+        })
         const id = JSON.parse(body).id
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
@@ -20108,15 +20131,7 @@ describe('session lifecycle reports reach the daemon', () => {
     kind
   })
 
-  it('posts to /session/event next to /mcp', async () => {
-    assert.equal(
-      sessionEventEndpoint('http://h:1/mcp'),
-      'http://h:1/session/event'
-    )
-    assert.equal(
-      sessionEventEndpoint('http://h:1/mcp/'),
-      'http://h:1/session/event'
-    )
+  it('posts a nested neurostrata_session_report tool call to the configured endpoint', async () => {
     const d = await lifecycleDaemon()
     try {
       const client = new LifecycleClient({
@@ -20126,14 +20141,52 @@ describe('session lifecycle reports reach the daemon', () => {
       })
       const result = await client.postSessionEvent(body())
       assert.deepEqual(result, { ok: true, status: 200 })
-      assert.equal(d.seen[0].path, '/session/event')
-      assert.deepEqual(d.seen[0].body, body())
+      assert.equal(d.seen.length, 1)
+      assert.equal(d.seen[0].path, '/mcp')
+      assert.equal(d.seen[0].auth, 'Bearer t')
+      const rpc = d.seen[0].rpc
+      assert.equal(typeof rpc.id, 'number')
+      assert.deepEqual(rpc, {
+        jsonrpc: '2.0',
+        id: rpc.id,
+        method: 'tools/call',
+        params: {
+          name: 'neurostrata_session_report',
+          arguments: { report: body() }
+        }
+      })
+      // A fresh id per request.
+      await client.postSessionEvent(body())
+      assert.notEqual(d.seen[1].rpc.id, rpc.id)
     } finally {
       d.server.close()
     }
   })
 
-  it('treats 404 as an older daemon', async () => {
+  it('posts to the endpoint as configured, path prefix included, as tool calls do', async () => {
+    const d = await lifecycleDaemon()
+    try {
+      const prefixed = d.endpoint.replace(/\/mcp$/, '/base/v1/mcp')
+      const client = new LifecycleClient({
+        endpoint: prefixed,
+        token: null,
+        timeoutMs: 5000
+      })
+      await client.postSessionEvent(body())
+      await client.callTool('neurostrata_task_list', {})
+      assert.deepEqual(
+        d.seen.map((s) => [s.kind, s.path]),
+        [
+          ['report', '/base/v1/mcp'],
+          ['call', '/base/v1/mcp']
+        ]
+      )
+    } finally {
+      d.server.close()
+    }
+  })
+
+  it('drops a report answered HTTP 404', async () => {
     const d = await lifecycleDaemon(404)
     const root = mkdtempSync(join(tmpdir(), 'ns-lifecycle-'))
     mkdirSync(join(root, '.git'))
@@ -20153,7 +20206,7 @@ describe('session lifecycle reports reach the daemon', () => {
       assert.deepEqual(
         state.pending_events,
         undefined,
-        'an older daemon is not asked again'
+        'a 404 is not asked again'
       )
     } finally {
       d.server.close()
@@ -20236,8 +20289,8 @@ describe('session lifecycle reports reach the daemon', () => {
         namespace: 'LifecycleNs'
       })
       assert.deepEqual(
-        d.seen.map((s) => s.path),
-        ['/session/event', '/mcp'],
+        d.seen.map((s) => s.kind),
+        ['report', 'call'],
         'the pending report goes first'
       )
       assert.equal(d.seen[0].body.kind, 'compact')
@@ -20270,9 +20323,12 @@ describe('session start, end and compaction reports', () => {
       let body = ''
       req.on('data', (c) => (body += c))
       req.on('end', () => {
-        if (req.url === '/session/event') reports.push(JSON.parse(body))
+        const call = sessionReportCall(body)
+        if (call) reports.push(call.report)
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(reply))
+        res.end(
+          JSON.stringify(call ? sessionReportReply(call.id, reply) : reply)
+        )
       })
     })
     return new Promise((done) =>
@@ -20366,20 +20422,24 @@ describe('session start, end and compaction reports', () => {
       let text = ''
       req.on('data', (c) => (text += c))
       req.on('end', () => {
-        if (req.url !== '/session/event') {
+        const call = sessionReportCall(text)
+        if (!call) {
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }))
           return
         }
-        const start = JSON.parse(text).kind === 'start'
+        const start = call.report.kind === 'start'
+        const reply = {
+          ok: state.status === 200,
+          did: [],
+          skipped: null,
+          handoffs: start ? [{ task_id: 'task-h', note }] : []
+        }
         res.writeHead(state.status, { 'Content-Type': 'application/json' })
         res.end(
-          JSON.stringify({
-            ok: state.status === 200,
-            did: [],
-            skipped: null,
-            handoffs: start ? [{ task_id: 'task-h', note }] : []
-          })
+          JSON.stringify(
+            state.status === 200 ? sessionReportReply(call.id, reply) : reply
+          )
         )
       })
     })
@@ -20441,8 +20501,9 @@ describe('session start, end and compaction reports', () => {
           res.writeHead(status, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify(value))
         }
-        if (req.url === '/session/event') {
-          const report = JSON.parse(text)
+        const call = sessionReportCall(text)
+        if (call) {
+          const report = call.report
           const entry = {
             kind: report.kind,
             session: report.session_id,
@@ -20464,7 +20525,15 @@ describe('session start, end and compaction reports', () => {
             state.ended
           )
             state.started = true
-          json(200, { ok: true, did: [], skipped: null, handoffs: [] })
+          json(
+            200,
+            sessionReportReply(call.id, {
+              ok: true,
+              did: [],
+              skipped: null,
+              handoffs: []
+            })
+          )
           return
         }
         const rpc = JSON.parse(text)
@@ -20772,16 +20841,20 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       let text = ''
       req.on('data', (c) => (text += c))
       req.on('end', () => {
-        if (req.url !== '/session/event') {
+        const call = sessionReportCall(text)
+        if (!call) {
           res.writeHead(503)
           res.end()
           return
         }
         if (state.status === 'hang') return
-        reports.push(JSON.parse(text))
+        reports.push(call.report)
+        const reply = { ok: state.status === 200, did: [], skipped: null }
         res.writeHead(state.status, { 'Content-Type': 'application/json' })
         res.end(
-          JSON.stringify({ ok: state.status === 200, did: [], skipped: null })
+          JSON.stringify(
+            state.status === 200 ? sessionReportReply(call.id, reply) : reply
+          )
         )
       })
     })
@@ -20849,7 +20922,8 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       let text = ''
       req.on('data', (c) => (text += c))
       req.on('end', () => {
-        if (req.url !== '/session/event') {
+        const call = sessionReportCall(text)
+        if (!call) {
           res.writeHead(503)
           res.end()
           return
@@ -20858,9 +20932,13 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
           state.mode = 'ok'
           return // never answer: simulates a hook killed mid-request
         }
-        reports.push(JSON.parse(text))
+        reports.push(call.report)
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+        res.end(
+          JSON.stringify(
+            sessionReportReply(call.id, { ok: true, did: [], skipped: null })
+          )
+        )
       })
     })
     await new Promise((done) => server.listen(0, '127.0.0.1', done))
@@ -21535,6 +21613,837 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
   })
 })
 
+import {
+  lifecycleHookStep,
+  SESSION_EVENT_PENDING_MAX,
+  SESSION_EVENT_PENDING_TTL_MS
+} from './dist/index.js'
+
+describe('session reports go to the daemon as an MCP tool call', () => {
+  // The envelope a daemon from before neurostrata_session_report (origin/main
+  // 02f53ca55) returns for
+  // tools/call {"name":"neurostrata_session_report","arguments":{"report":{}}}.
+  // Written from that commit's dispatch code (git show 02f53ca55:src/server.rs):
+  // - :2430-2432, the `_ =>` arm sets result_text = "Unknown tool: {name}";
+  // - :2606-2632, no notices drain for a nested report (the attention filter
+  //   reads only top-level session_id/namespace), so content is the one
+  //   block {"type":"text","text":result_text};
+  // - :2633-2645 with :79-86, JsonRpcResponse::success(id, {"content":..})
+  //   serializes jsonrpc, id, result in that order (serde_json has
+  //   preserve_order through indexmap in 02f53ca55's Cargo.lock) and omits
+  //   `error`; daemon.rs:2688 sends it as the HTTP 200 body.
+  // The fixture's id is 1; each answer here swaps in the request's own id.
+  const UNKNOWN_TOOL = JSON.parse(
+    readFileSync(
+      new URL('./fixtures/unknown-tool-session-report.json', import.meta.url),
+      'utf8'
+    )
+  )
+  const UNKNOWN_TOOL_TEXT = 'Unknown tool: neurostrata_session_report'
+  const ENVELOPE_LIMIT = 2 * 1024 * 1024
+  const NOTE = 'handoff (clear, 2026-12-24T10:00:00Z): status in_progress.'
+  const HANDOFFS = [{ task_id: 'task-h', note: NOTE }]
+
+  /** A daemon stand-in. `state.answer(call, res, text)` answers each
+   *  session report; any other MCP call gets `state.toolReply(rpc)`
+   *  (default `{}`) as its tool text. `log` records every request. */
+  function reportDaemon(answer) {
+    const log = []
+    const state = { answer, toolReply: () => ({}) }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        const call = sessionReportCall(text)
+        if (call) {
+          log.push({
+            kind: 'report',
+            path: req.url,
+            report: call.report,
+            bytes: Buffer.byteLength(text)
+          })
+          state.answer(call, res, text)
+          return
+        }
+        let rpc = {}
+        try {
+          rpc = JSON.parse(text)
+        } catch {
+          // recorded as sent
+        }
+        log.push({
+          kind: 'call',
+          path: req.url,
+          name: rpc.params?.name ?? rpc.method,
+          args: rpc.params?.arguments
+        })
+        const result =
+          rpc.method === 'tools/list'
+            ? { tools: [] }
+            : {
+                content: [
+                  { type: 'text', text: JSON.stringify(state.toolReply(rpc)) }
+                ]
+              }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }))
+      })
+    })
+    return new Promise((done) =>
+      server.listen(0, '127.0.0.1', () =>
+        done({
+          log,
+          state,
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          reports: () => log.filter((e) => e.kind === 'report'),
+          close() {
+            server.closeAllConnections?.()
+            server.close()
+          }
+        })
+      )
+    )
+  }
+
+  const raw = (status, text) => (_call, res) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' })
+    res.end(text)
+  }
+  const json = (status, value) => (call, res) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify(value(call)))
+  }
+  const replying = (reply) =>
+    json(200, (call) => sessionReportReply(call.id, reply))
+  const content = (blocks, extra = {}) =>
+    json(200, (call) => ({
+      jsonrpc: '2.0',
+      id: call.id,
+      result: { content: blocks, ...extra }
+    }))
+  const texted = (text, extra) => content([{ type: 'text', text }], extra)
+  const olderDaemon = json(200, (call) => ({ ...UNKNOWN_TOOL, id: call.id }))
+  const accepted = replying({ ok: true, did: [], skipped: null })
+  const OK_TEXT = JSON.stringify({ ok: true, did: [], skipped: null })
+
+  function folder() {
+    const root = mkdtempSync(join(tmpdir(), 'ns-report-mcp-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    return root
+  }
+  const statePath = (root) => join(root, '.NeuroStrata', 'active_session.json')
+  const pendingOf = (root) =>
+    existsSync(statePath(root))
+      ? (JSON.parse(readFileSync(statePath(root), 'utf8')).pending_events ?? [])
+      : []
+  /** Moves every queued report's stamp `ms` into the past. */
+  function ageQueue(root, ms) {
+    const state = JSON.parse(readFileSync(statePath(root), 'utf8'))
+    state.pending_events = state.pending_events.map((e) => ({
+      ...e,
+      at: e.at - ms
+    }))
+    writeFileSync(statePath(root), JSON.stringify(state, null, 2))
+  }
+  const report = (kind, session, extra = {}) => ({
+    namespace: 'LifecycleNs',
+    session_id: session,
+    folder: '/repo',
+    kind,
+    ...extra
+  })
+  const client = (endpoint, token = null) =>
+    new LifecycleClient({ endpoint, token, timeoutMs: 5000 })
+  const initFor = (endpoint, root, extra = {}) =>
+    lifecycleInitialize({
+      config: { endpoint, namespace: 'LifecycleNs', bearerToken: 't' },
+      projectDir: root,
+      ...extra
+    })
+
+  const DROP = { ok: false, status: 200, kept: false }
+  const half = (s) => s.slice(0, Math.floor(s.length / 2))
+  const bigPartialStart = JSON.stringify(
+    sessionReportReply(1, {
+      ok: true,
+      did: [],
+      skipped: null,
+      error: 'start failed after the handoffs were read',
+      handoffs: Array.from({ length: 20 }, (_, i) => ({
+        task_id: `task-${i}`,
+        note: `${NOTE} ${'x'.repeat(2000)}`
+      }))
+    })
+  )
+
+  // One row per answer in the design's Decision 4 table, in its order, then
+  // the reply-shape cases. `kept`: the report stays queued. `shown`: the
+  // start's handoffs reach the start frame. `notResent`: a later flush
+  // sends nothing more.
+  const rows = [
+    [
+      'a timeout before the response headers',
+      () => {},
+      { ok: false, status: 0, kept: true }
+    ],
+    [
+      'a body stall after 200 headers on a large partial start with twenty handoffs',
+      (_call, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.write(half(bigPartialStart))
+      },
+      DROP
+    ],
+    ['HTTP 401', raw(401, '{}'), { ok: false, status: 401, kept: false }],
+    ['HTTP 403', raw(403, '{}'), { ok: false, status: 403, kept: false }],
+    ['HTTP 500', raw(500, '{}'), { ok: false, status: 500, kept: true }],
+    ['a non-JSON body', raw(200, 'not json'), DROP],
+    [
+      'a mismatched id',
+      json(200, (call) =>
+        sessionReportReply(call.id + 1, { ok: true, handoffs: HANDOFFS })
+      ),
+      DROP
+    ],
+    [
+      'jsonrpc "1.0"',
+      json(200, (call) => ({
+        ...sessionReportReply(call.id, { ok: true, handoffs: HANDOFFS }),
+        jsonrpc: '1.0'
+      })),
+      DROP
+    ],
+    [
+      'a JSON-RPC error',
+      json(200, (call) => ({
+        jsonrpc: '2.0',
+        id: call.id,
+        error: { code: -32000, message: 'busy' }
+      })),
+      DROP
+    ],
+    [
+      'a JSON-RPC -32600 from the admission check',
+      // daemon.rs invalid_mcp_request_response: no id at all.
+      json(200, () => ({
+        jsonrpc: '2.0',
+        error: { code: -32600, message: 'Invalid Request' }
+      })),
+      DROP
+    ],
+    [
+      'isError',
+      texted(JSON.stringify({ ok: true, handoffs: HANDOFFS }), {
+        isError: true
+      }),
+      DROP
+    ],
+    [
+      "the older daemon's Unknown tool envelope (fixture)",
+      olderDaemon,
+      { ok: false, status: 503, kept: true }
+    ],
+    [
+      'the Unknown tool text with notices joined after \\n\\n',
+      texted(`${UNKNOWN_TOOL_TEXT}\n\n[SynapticMesh] a notice`),
+      { ok: false, status: 503, kept: true }
+    ],
+    ['near miss: a longer tool name', texted(`${UNKNOWN_TOOL_TEXT}s`), DROP],
+    [
+      'near miss: a single \\n before the notice',
+      texted(`${UNKNOWN_TOOL_TEXT}\n[SynapticMesh] a notice`),
+      DROP
+    ],
+    [
+      'near miss: the Unknown tool text inside isError',
+      texted(UNKNOWN_TOOL_TEXT, { isError: true }),
+      DROP
+    ],
+    ['a text that is not JSON', texted('done'), DROP],
+    ['a text that is a JSON array', texted('[{"ok":true}]'), DROP],
+    ['a text that is JSON null', texted('null'), DROP],
+    ['a string ok', texted('{"ok":"true","handoffs":[]}'), DROP],
+    ['no ok', texted('{"did":[]}'), DROP],
+    [
+      'skipped "folder not authorized"',
+      replying({
+        ok: false,
+        did: [],
+        skipped: 'folder not authorized',
+        handoffs: HANDOFFS
+      }),
+      { ok: false, status: 403, kept: false }
+    ],
+    [
+      'skipped "registry root ambiguous/unreadable" with ok true',
+      replying({
+        ok: true,
+        did: [],
+        skipped: 'registry root ambiguous/unreadable'
+      }),
+      { ok: true, status: 200, kept: false, notResent: true }
+    ],
+    [
+      'error omitted',
+      replying({ ok: true, did: [], skipped: null }),
+      { ok: true, status: 200, kept: false }
+    ],
+    [
+      'error null',
+      replying({ ok: true, did: [], skipped: null, error: null }),
+      { ok: true, status: 200, kept: false }
+    ],
+    [
+      'error set',
+      replying({ ok: false, did: [], skipped: null, error: 'store busy' }),
+      { ok: false, status: 503, kept: true }
+    ],
+    [
+      'error set with ok true and handoffs (a partial start)',
+      replying({
+        ok: true,
+        did: ['handoff'],
+        skipped: null,
+        error: 'second task failed',
+        handoffs: HANDOFFS
+      }),
+      { ok: false, status: 503, kept: true }
+    ],
+    [
+      'ok false with handoffs and no error',
+      replying({ ok: false, did: [], skipped: null, handoffs: HANDOFFS }),
+      { ok: false, status: 200, kept: false, notResent: true }
+    ],
+    [
+      'ok false with handoffs and a null error',
+      replying({
+        ok: false,
+        did: [],
+        skipped: null,
+        error: null,
+        handoffs: HANDOFFS
+      }),
+      { ok: false, status: 200, kept: false, notResent: true }
+    ],
+    [
+      'success with handoffs',
+      replying({ ok: true, did: [], skipped: null, handoffs: HANDOFFS }),
+      { ok: true, status: 200, kept: false, handoffs: HANDOFFS, shown: true }
+    ],
+    [
+      'handoffs that are an object',
+      replying({
+        ok: true,
+        did: [],
+        handoffs: { task_id: 'task-h', note: NOTE }
+      }),
+      { ok: true, status: 200, kept: false }
+    ],
+    [
+      'handoffs [null]',
+      replying({ ok: true, did: [], handoffs: [null] }),
+      { ok: true, status: 200, kept: false, handoffs: [] }
+    ],
+    [
+      'handoffs with valid and invalid entries',
+      replying({ ok: true, did: [], handoffs: [null, 3, 'x', HANDOFFS[0]] }),
+      { ok: true, status: 200, kept: false, handoffs: HANDOFFS, shown: true }
+    ],
+    [
+      'handoffs with an array entry',
+      replying({ ok: true, did: [], handoffs: [[], HANDOFFS[0]] }),
+      { ok: true, status: 200, kept: false, handoffs: HANDOFFS, shown: true }
+    ],
+    [
+      'several content blocks: only the first is read',
+      content([
+        { type: 'text', text: OK_TEXT },
+        { type: 'text', text: 'trailing notice' }
+      ]),
+      { ok: true, status: 200, kept: false }
+    ],
+    [
+      'a first block that is not text but carries text',
+      content([
+        { type: 'image', text: OK_TEXT },
+        { type: 'text', text: OK_TEXT }
+      ]),
+      DROP
+    ],
+    [
+      'an unreadable first block before a valid one',
+      content([
+        { type: 'text', text: 'notice first' },
+        { type: 'text', text: OK_TEXT }
+      ]),
+      DROP
+    ]
+  ]
+
+  for (const [name, answer, expect] of rows) {
+    it(`decodes ${name}`, async () => {
+      const d = await reportDaemon(answer)
+      const direct = folder()
+      const hooked = folder()
+      try {
+        const want = { ok: expect.ok, status: expect.status }
+        if (expect.handoffs) want.handoffs = expect.handoffs
+        const c = client(d.endpoint)
+        const result = await c.sendSessionEvent(
+          report('start', 'ses-x'),
+          direct
+        )
+        assert.deepEqual(result, want)
+        assert.equal(
+          pendingOf(direct).length,
+          expect.kept ? 1 : 0,
+          'queued after the answer'
+        )
+        if (expect.notResent) {
+          const before = d.reports().length
+          assert.equal(await c.flushSessionEvents(direct), true)
+          assert.equal(d.reports().length, before, 'not sent again')
+        }
+        // The same answer through the start frame: handoffs only from the
+        // last table row, and only when the reply's ok is true.
+        await initFor(d.endpoint, hooked)
+        const shown = await lifecycleHookStep(
+          'SessionStart',
+          { session_id: 'ses-y', source: 'startup' },
+          {}
+        )
+        if (expect.shown) assert.ok(shown.includes(NOTE), shown)
+        else assert.equal(shown, '')
+        assert.equal(pendingOf(hooked).length, expect.kept ? 1 : 0)
+      } finally {
+        d.close()
+        lifecycleReset()
+        rmSync(direct, { recursive: true, force: true })
+        rmSync(hooked, { recursive: true, force: true })
+      }
+    })
+  }
+
+  it('a reply error with ok true stays queued on replay too', async () => {
+    const d = await reportDaemon(
+      replying({ ok: true, did: [], skipped: null, error: 'store busy' })
+    )
+    const root = folder()
+    try {
+      queuePendingSessionEvent(root, report('end', 'ses-a'))
+      const c = client(d.endpoint)
+      assert.equal(await c.flushSessionEvents(root), false)
+      assert.equal(pendingOf(root).length, 1)
+      d.state.answer = accepted
+      assert.equal(await c.flushSessionEvents(root), true)
+      assert.equal(pendingOf(root).length, 0)
+      assert.equal(d.reports().length, 2)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a queued report too large once wrapped is dropped and the next one delivered (Review Focus 1)', async () => {
+    // As the daemon's body extractor does: an envelope over 2 MiB is refused
+    // with an HTTP 4xx before any JSON-RPC handling.
+    const d = await reportDaemon((call, res, text) =>
+      Buffer.byteLength(text) > ENVELOPE_LIMIT
+        ? raw(413, 'length limit exceeded')(call, res)
+        : accepted(call, res)
+    )
+    const root = folder()
+    try {
+      const at = '2026-12-24T10:00:00.000Z'
+      const base = report('end', 'ses-big', { occurred_at: at, reason: '' })
+      const pad = ENVELOPE_LIMIT - 10 - JSON.stringify(base).length
+      const big = { ...base, reason: 'r'.repeat(pad) }
+      assert.ok(JSON.stringify(big).length < ENVELOPE_LIMIT, 'fits bare')
+      const now = Date.now()
+      queuePendingSessionEvent(root, big, now)
+      queuePendingSessionEvent(root, report('end', 'ses-next'), now + 1)
+      assert.equal(await client(d.endpoint).flushSessionEvents(root), true)
+      const sent = d.reports()
+      assert.equal(sent.length, 2)
+      assert.ok(sent[0].bytes > ENVELOPE_LIMIT, 'over once wrapped')
+      assert.equal(sent[1].report.session_id, 'ses-next')
+      assert.equal(pendingOf(root).length, 0)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a queued report too deep for admission (-32600) is dropped and the next one delivered', async () => {
+    const depth = (v) =>
+      v !== null && typeof v === 'object'
+        ? 1 + Math.max(0, ...Object.values(v).map(depth))
+        : 0
+    const d = await reportDaemon((call, res, text) =>
+      depth(JSON.parse(text)) > 32
+        ? json(200, () => ({
+            jsonrpc: '2.0',
+            error: { code: -32600, message: 'Invalid Request' }
+          }))(call, res)
+        : accepted(call, res)
+    )
+    const root = folder()
+    try {
+      let deep = {}
+      for (let i = 0; i < 40; i++) deep = { deep }
+      const now = Date.now()
+      queuePendingSessionEvent(root, report('end', 'ses-deep', { deep }), now)
+      queuePendingSessionEvent(root, report('end', 'ses-next'), now + 1)
+      assert.equal(await client(d.endpoint).flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports().map((r) => r.report.session_id),
+        ['ses-deep', 'ses-next']
+      )
+      assert.equal(pendingOf(root).length, 0)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a queue file written before the upgrade replays as the nested report', async () => {
+    const d = await reportDaemon(accepted)
+    const root = folder()
+    try {
+      // The file a plugin from before this change leaves: the route's body
+      // under `body`, no binding (a tokenless client), stamped a minute ago.
+      const body = {
+        namespace: 'LifecycleNs',
+        session_id: 'ses-old',
+        folder: '/repo',
+        kind: 'end',
+        reason: 'clear',
+        occurred_at: new Date(Date.now() - 60_000).toISOString()
+      }
+      writeFileSync(
+        statePath(root),
+        JSON.stringify(
+          {
+            pending_events: [
+              { id: 'queued-old-1', at: Date.now() - 60_000, body }
+            ]
+          },
+          null,
+          2
+        )
+      )
+      assert.equal(await client(d.endpoint).flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports().map((r) => r.report),
+        [body]
+      )
+      assert.equal(pendingOf(root).length, 0)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('entry binding: bound entries go with their token, legacy unbound ones only tokenless', async () => {
+    const d = await reportDaemon(accepted)
+    const root = folder()
+    try {
+      const bound = sessionEventAuthBinding(d.endpoint, 'tok')
+      const now = Date.now()
+      queuePendingSessionEvent(
+        root,
+        report('end', 'ses-bound'),
+        now,
+        undefined,
+        bound
+      )
+      queuePendingSessionEvent(root, report('end', 'ses-legacy'), now + 1)
+      assert.equal(
+        await client(d.endpoint, 'tok').flushSessionEvents(root),
+        true
+      )
+      assert.deepEqual(
+        d.reports().map((r) => r.report.session_id),
+        ['ses-bound'],
+        'a tokened client sends only its own bound entry'
+      )
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.session_id),
+        ['ses-legacy']
+      )
+      assert.equal(await client(d.endpoint).flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports().map((r) => r.report.session_id),
+        ['ses-bound', 'ses-legacy'],
+        'a tokenless client sends the legacy entry'
+      )
+      assert.equal(pendingOf(root).length, 0)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a report posted to the removed /session/event path gets a 404 and is dropped (Review Focus 5)', async () => {
+    // A daemon without the route: /session/event is a plain 404. The queued
+    // entry is posted to the route path, as an older plugin flushes the
+    // shared queue, and the drop rule both plugins share removes it.
+    const router = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        res.writeHead(req.url === '/session/event' ? 404 : 200)
+        res.end()
+      })
+    })
+    await new Promise((done) => router.listen(0, '127.0.0.1', done))
+    const root = folder()
+    try {
+      const routeUrl = `http://127.0.0.1:${router.address().port}/session/event`
+      queuePendingSessionEvent(root, report('end', 'ses-a'))
+      const old = client(routeUrl)
+      assert.equal(await old.flushSessionEvents(root), true)
+      assert.equal(pendingOf(root).length, 0, 'the 404 drops it')
+      assert.deepEqual(await old.postSessionEvent(report('end', 'ses-b')), {
+        ok: false,
+        status: 404
+      })
+    } finally {
+      router.closeAllConnections?.()
+      router.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  describe('against an older daemon, then upgraded', () => {
+    it('a report is delivered within the TTL', async () => {
+      const d = await reportDaemon(olderDaemon)
+      const root = folder()
+      try {
+        const c = client(d.endpoint)
+        const first = await c.sendSessionEvent(report('compact', 'ses-a'), root)
+        assert.deepEqual(first, { ok: false, status: 503 })
+        assert.equal(pendingOf(root).length, 1)
+        ageQueue(root, SESSION_EVENT_PENDING_TTL_MS - 60_000)
+        d.state.answer = accepted
+        assert.equal(await c.flushSessionEvents(root), true)
+        assert.deepEqual(
+          d.reports().map((r) => r.report.session_id),
+          ['ses-a', 'ses-a']
+        )
+        assert.equal(pendingOf(root).length, 0)
+      } finally {
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('a report expires after the TTL', async () => {
+      const d = await reportDaemon(olderDaemon)
+      const root = folder()
+      try {
+        const c = client(d.endpoint)
+        await c.sendSessionEvent(report('compact', 'ses-a'), root)
+        assert.equal(pendingOf(root).length, 1)
+        ageQueue(root, SESSION_EVENT_PENDING_TTL_MS + 1000)
+        d.state.answer = accepted
+        const before = d.reports().length
+        assert.equal(await c.flushSessionEvents(root), true)
+        assert.equal(
+          d.reports().length,
+          before,
+          'an expired report is not sent'
+        )
+      } finally {
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('eleven independent reports evict the oldest', async () => {
+      const d = await reportDaemon(olderDaemon)
+      const root = folder()
+      try {
+        const c = client(d.endpoint)
+        for (let i = 0; i < 11; i++)
+          await c.sendSessionEvent(report('compact', `ses-${i}`), root)
+        assert.equal(pendingOf(root).length, SESSION_EVENT_PENDING_MAX)
+        d.state.answer = accepted
+        d.log.length = 0
+        assert.equal(await c.flushSessionEvents(root), true)
+        assert.deepEqual(
+          d.reports().map((r) => r.report.session_id),
+          Array.from({ length: 10 }, (_, i) => `ses-${i + 1}`)
+        )
+        assert.equal(pendingOf(root).length, 0)
+      } finally {
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('initialize alone sends nothing; a NeuroStrata tool call then delivers', async () => {
+      const d = await reportDaemon(olderDaemon)
+      const root = folder()
+      try {
+        const c = client(d.endpoint, 't')
+        await c.sendSessionEvent(report('end', 'ses-a'), root)
+        assert.equal(pendingOf(root).length, 1)
+        d.state.answer = accepted
+        d.log.length = 0
+        await initFor(d.endpoint, root)
+        await new Promise((r) => setTimeout(r, 200))
+        assert.deepEqual(d.reports(), [], 'initialize sends no report')
+        await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'mcp__neurostrata__neurostrata_search_memory',
+          session_id: 'ses-o',
+          tool_input: { namespace: 'LifecycleNs', query: 'parser' }
+        })
+        assert.deepEqual(
+          d.reports().map((r) => r.report.session_id),
+          ['ses-a']
+        )
+        assert.equal(pendingOf(root).length, 0)
+      } finally {
+        d.close()
+        lifecycleReset()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('the normal file-touch path tries a known pending report twice', async () => {
+      const d = await reportDaemon(olderDaemon)
+      d.state.toolReply = (rpc) =>
+        rpc.params?.name === 'neurostrata_context_plan'
+          ? {
+              files: (rpc.params.arguments?.files ?? []).map((path) => ({
+                path
+              }))
+            }
+          : {}
+      const root = folder()
+      const sequence = () =>
+        d.log.map((e) => (e.kind === 'report' ? 'report' : e.name))
+      try {
+        await initFor(d.endpoint, root)
+        await writeSessionHandoff({
+          hook_event_name: 'PreCompact',
+          session_id: 'ses-a'
+        })
+        assert.equal(pendingOf(root).length, 1)
+        d.log.length = 0
+        await prefetchMemoriesForFiles('LifecycleNs', ['src/a.ts'], {
+          sessionId: 'ses-a'
+        })
+        assert.deepEqual(
+          sequence(),
+          ['report', 'report', 'neurostrata_context_plan'],
+          'recallEpochUnsure flushes, then callTool flushes'
+        )
+        assert.equal(pendingOf(root).length, 1)
+        d.state.answer = accepted
+        d.log.length = 0
+        await prefetchMemoriesForFiles('LifecycleNs', ['src/b.ts'], {
+          sessionId: 'ses-a'
+        })
+        assert.deepEqual(
+          sequence(),
+          ['report', 'neurostrata_context_plan'],
+          'after the upgrade one request delivers it'
+        )
+        assert.equal(pendingOf(root).length, 0)
+      } finally {
+        d.close()
+        resetModuleState()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('a start replayed and then a compact leaves the stale handoffs cached, as today', async () => {
+      const d = await reportDaemon(olderDaemon)
+      const root = folder()
+      try {
+        await initFor(d.endpoint, root)
+        const started = await reportSessionStart(
+          { session_id: 'ses-b', source: 'startup' },
+          {}
+        )
+        assert.deepEqual(started, { ok: false, status: 503 })
+        d.state.answer = (call, res) =>
+          replying({
+            ok: true,
+            did: [],
+            skipped: null,
+            handoffs: call.report.kind === 'start' ? HANDOFFS : []
+          })(call, res)
+        await writeSessionHandoff({
+          hook_event_name: 'PreCompact',
+          session_id: 'ses-b'
+        })
+        assert.deepEqual(
+          d.reports().map((r) => r.report.kind),
+          ['start', 'start', 'compact']
+        )
+        assert.equal(pendingOf(root).length, 0)
+        const out = await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'mcp__neurostrata__neurostrata_search_memory',
+          session_id: 'ses-b',
+          tool_input: { namespace: 'LifecycleNs', query: 'parser' }
+        })
+        const shown = out.hookSpecificOutput?.additionalContext ?? ''
+        assert.ok(shown.includes(NOTE), 'the pre-compact handoffs still show')
+      } finally {
+        d.close()
+        lifecycleReset()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  })
+
+  it('a start replayed through a one-shot hook leaves the queue and its handoffs are not shown', async () => {
+    const d = await reportDaemon(raw(503, '{}'))
+    const root = folder()
+    const hookProcess = () =>
+      initFor(d.endpoint, root, { perEventProcess: true })
+    try {
+      await hookProcess()
+      const started = await lifecycleHookStep(
+        'SessionStart',
+        { session_id: 'ses-b', source: 'startup' },
+        {}
+      )
+      assert.equal(started, '')
+      assert.equal(pendingOf(root).length, 1)
+      lifecycleReset()
+      d.state.answer = (call, res) =>
+        replying({
+          ok: true,
+          did: [],
+          skipped: null,
+          handoffs: call.report.kind === 'start' ? HANDOFFS : []
+        })(call, res)
+      await hookProcess()
+      const ended = await lifecycleHookStep(
+        'SessionEnd',
+        { session_id: 'ses-b', reason: 'logout' },
+        {}
+      )
+      assert.equal(ended, '', 'a SessionEnd frame shows no handoffs')
+      assert.deepEqual(
+        d.reports().map((r) => r.report.kind),
+        ['start', 'start', 'end']
+      )
+      assert.equal(pendingOf(root).length, 0)
+    } finally {
+      d.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('a queued handoff keeps no transcript text in the checkout', () => {
   it('the excerpt is read again from the transcript when the report goes out', async () => {
     const reports = []
@@ -21543,9 +22452,17 @@ describe('a queued handoff keeps no transcript text in the checkout', () => {
       let text = ''
       req.on('data', (c) => (text += c))
       req.on('end', () => {
-        if (req.url === '/session/event') reports.push(JSON.parse(text))
+        const call = sessionReportCall(text)
+        if (call) reports.push(call.report)
+        const reply = { ok: state.status === 200, did: [] }
         res.writeHead(state.status, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: state.status === 200, did: [] }))
+        res.end(
+          JSON.stringify(
+            call && state.status === 200
+              ? sessionReportReply(call.id, reply)
+              : reply
+          )
+        )
       })
     })
     await new Promise((done) => server.listen(0, '127.0.0.1', done))
