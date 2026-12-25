@@ -845,6 +845,28 @@ jobs:
           python3 -I scripts/test_verify_store_extraction.py
           python3 -I scripts/verify-store-extraction.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
 
+      # Source-file size ratchet (#1012). The self-test runs first so a drifting
+      # checker fails here; the check then ratchets every tracked source file
+      # against docs/features-api/source-size-baseline.tsv. This job checks out
+      # with fetch-depth: 0, so the merge base with the base ref always exists.
+      # The pull request that introduces the baseline has no baseline file at
+      # its merge base, which the checker reads as empty (spec section 4).
+      - name: Source size ratchet self-test
+        shell: bash
+        run: python3 -I scripts/test_verify_source_size.py
+
+      # On a push the merge base is HEAD itself, so only a pull request has a
+      # base to compare against.
+      - name: Source size ratchet check
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/${{ github.event.pull_request.base.ref }}"
+
+      - name: Source size ratchet check (no base)
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: python3 -I scripts/verify-source-size.py --root . --baseline docs/features-api/source-size-baseline.tsv
+
   # The staged-quality gate is a local pre-commit path. These tests keep the
   # gate honest, and a shell-only run exercises it server-side so `--no-verify`
   # cannot bypass shell syntax/lint checks.
