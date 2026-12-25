@@ -242,6 +242,23 @@ class CheckerTestCase(unittest.TestCase):
         self.commit_all("rename and add")
         self.assertSizeViolation(self.check(mode="ci", base_ref="HEAD~1"))
 
+    def test_shrunk_row_removal_does_not_free_slot_for_new_oversize_file(self):
+        # A file that shrank below the ceiling is no longer a baseline row, but
+        # it is still a tracked source file: its removed row must not cover an
+        # unrelated new oversize file (review #1017, item 1).
+        self.write("src/big.rs", CEILING + 2000)
+        self.track("src/big.rs")
+        self.write_baseline([("src/big.rs", CEILING + 2000)])
+        self.commit_all("base")
+        self.write("src/big.rs", CEILING - 1000)
+        self.write("src/brandnew.rs", CEILING + 1999)
+        self.track("src/brandnew.rs")
+        self.write_baseline([("src/brandnew.rs", CEILING + 1999)])
+        self.commit_all("shrink old row away, add unrelated new file")
+        result = self.check(mode="ci", base_ref="HEAD~1")
+        self.assertSizeViolation(result)
+        self.assertIn("src/brandnew.rs", self.output(result))
+
     def test_unknown_base_ref_fails_closed(self):
         self.write("src/small.rs", 10)
         self.track("src/small.rs")

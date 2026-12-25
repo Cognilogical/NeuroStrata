@@ -58,8 +58,11 @@ For each measured file, with `B` its baseline size (absent means unlisted):
 7. A listed file smaller than its row: **fail**. The row is lowered, or removed once the file is under 3,000,
    in the same pull request, so a shrink leaves no headroom behind.
 8. A row that is not in the merge-base baseline: **fail**, unless it takes over a removed row of at least
-   the same size (a rename), and equals its file's current size. Each removed row covers one new row. So listing a new oversize file does not
-   get around rule 1. A `--base-ref` with no merge base is a git failure (section 5).
+   the same size, and equals its file's current size. A "removed row" counts only when its path is no
+   longer a measured source file (a rename or deletion); a row removed only because the file shrank
+   below the ceiling does not count, because the file is still measured. Each such removed row covers
+   one new row. So listing a new oversize file does not get around rule 1. A `--base-ref` with no merge
+   base is a git failure (section 5).
 
 What the check cannot enforce: rule 6 fails every raised row, including the layout document's
 sanctioned exception — "a fix that cannot reasonably live elsewhere", declared in the pull request.

@@ -212,9 +212,13 @@ def evaluate(measured, baseline, base_baseline):
                            f"once the file is under {CEILING}")
                 )
         # Rule 8: a new row only moves an old one (a rename); each removed
-        # row covers one new row no larger than itself.
+        # row covers one new row no larger than itself. A row removed because
+        # its file shrank below the ceiling is not a rename: the file is still
+        # measured, so it does not free a slot for an unrelated new file.
         freed = sorted(
-            size for path, size in base_baseline.items() if path not in baseline
+            size
+            for path, size in base_baseline.items()
+            if path not in baseline and path not in measured
         )
         added = sorted(
             ((size, path) for path, size in baseline.items() if path not in base_baseline),
