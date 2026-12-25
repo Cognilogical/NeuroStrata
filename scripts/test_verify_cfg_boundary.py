@@ -188,6 +188,19 @@ class CfgBoundaryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("test import in production file", result.stderr)
 
+    def test_a_nested_test_mod_does_not_make_a_production_import_a_test_import(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug.rs",
+            CFG_BOUNDARY_ROOT
+            + "mod search;\n\nmod outer {\n    #[cfg(test)]\n    mod turn {\n"
+            + "        pub fn seed() {}\n    }\n}\n",
+        )
+        write(self.tree, "src/store/ladybug/search.rs", "use super::turn::tick;\n")
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def sites_doc(self, root: Path, name: str) -> dict:
         path = self.artifacts / name
         result = run_cfg_boundary(root, "--out", str(path))
