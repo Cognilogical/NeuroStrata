@@ -368,5 +368,652 @@ class ClassifierTestCase(unittest.TestCase):
         self.assertFailClosed(result)
 
 
+
+    # -- stale-branch semantics (M3) --------------------------------------
+
+    def _advance_main_shrink_big_a(self, new_size=3150):
+        """Advance main: shrink big_a and lower its row (simulates landed cleanup)."""
+        self.git("checkout", "main")
+        self.write("src/big_a.py", new_size)
+        self.write_baseline([("src/big_a.py", new_size), ("src/big_b.py", 3100)])
+        sha = self.commit_all(f"main shrinks big_a to {new_size}")
+        return sha
+
+    def test_stale_pr_clean_when_main_shrunk_listed_file(self):
+        # main shrinks big.py 3200 -> 3150 and lowers its row; pre-ratchet PR
+        # touches only small.py => clean, no listed growths, needs_rebase: true.
+        self.make_base()
+        self.git("checkout", "-b", "pr-stale-clean")
+        self.write("src/small.py", 20)
+        head = self.commit_all("touch small only")
+        self._advance_main_shrink_big_a(3150)
+
+        report = self.parse_json(
+            self.run_classifier(
+                [{"number": 50, "title": "stale clean", "head_ref": "pr-stale-clean", "head_sha": head, "commits": [head]}]
+            )
+        )
+        pr = report["prs"][0]
+        self.assertEqual(pr["classification"], "clean")
+        self.assertEqual(pr["listed_growths"], [])
+        self.assertEqual(pr["net_listed_growth"], 0)
+        self.assertTrue(pr["needs_rebase"])
+
+    def test_stale_pr_listed_growth_uses_pr_authored_delta(self):
+        # Merge base big.py = 3200; PR adds +20 (3220); main shrinks big.py to
+        # 3150 => listed-growth, delta +20.
+        self.make_base()
+        self.git("checkout", "-b", "pr-stale-growth")
+        self.write("src/big_a.py", 3220)  # +20 over merge-base
+        head = self.commit_all("grow big_a")
+        self._advance_main_shrink_big_a(3150)
+
+        report = self.parse_json(
+            self.run_classifier(
+                [{"number": 51, "title": "stale growth", "head_ref": "pr-stale-growth", "head_sha": head, "commits": [head]}]
+            )
+        )
+        pr = report["prs"][0]
+        self.assertEqual(pr["classification"], "listed-growth")
+        self.assertTrue(pr["needs_rebase"])
+        self.assertEqual(pr["net_listed_growth"], 20)
+        growths = {g["path"]: g for g in pr["listed_growths"]}
+        self.assertEqual(growths["src/big_a.py"]["delta"], 20)
+
+    def test_stale_pr_byte_identical_on_main_is_clean(self):
+        # PR change is byte-identical on main => clean, delta 0.
+        self.make_base()
+        self.git("checkout", "-b", "pr-identical")
+        self.write("src/big_a.py", 3250)
+        head = self.commit_all("bump big_a")
+        # main lands the exact same change (same content) and updates baseline
+        self.git("checkout", "main")
+        self.write("src/big_a.py", 3250)
+        self.write_baseline([("src/big_a.py", 3250), ("src/big_b.py", 3100)])
+        self.commit_all("main lands same change")
+        report = self.parse_json(
+            self.run_classifier(
+                [{"number": 52, "title": "identical", "head_ref": "pr-identical", "head_sha": head, "commits": [head]}]
+            )
+        )
+        pr = report["prs"][0]
+        self.assertEqual(pr["classification"], "clean")
+        self.assertEqual(pr["net_listed_growth"], 0)
+        self.assertTrue(pr["needs_rebase"])
+
+    def test_stale_pr_row_absent_from_merge_base_and_head_no_stale_violation(self):
+        # Row on base absent from both merge base and head (e.g.
+        # scripts/smoke-test.mjs case) => no stale-row violation.
+        self.make_base()
+        self.git("checkout", "-b", "pr-old")
+        self.write("src/small.py", 21)
+        head = self.commit_all("touch small")
+        # main adds a new listed oversized file + row (did not exist at merge-base)
+        self.git("checkout", "main")
+        self.write("src/smoke-test.mjs", 3200)
+        self.write_baseline(
+            [("src/big_a.py", 3200), ("src/big_b.py", 3100), ("src/smoke-test.mjs", 3200)]
+        )
+        self.commit_all("main adds smoke-test")
+        report = self.parse_json(
+            self.run_classifier(
+                [{"number": 53, "title": "base-only row", "head_ref": "pr-old", "head_sha": head, "commits": [head]}]
+            )
+        )
+        pr = report["prs"][0]
+        self.assertEqual(pr["classification"], "clean")
+        self.assertFalse(any("stale" in v.lower() for v in pr.get("violations", [])))
+        self.assertTrue(pr["needs_rebase"])
+
+    def test_stale_pr_deleted_on_main_no_stale_row_false_positive(self):
+        # Repro: PR touches only other.py; main shrank big.py from 3200 to 2900
+        # and removed its row => clean (NOT new-oversize).
+        self.make_base()
+        self.git("checkout", "-b", "pr-pre-ratchet")
+        self.write("src/other.py", 5)
+        head = self.commit_all("touch other only")
+        # main shrinks big_a below ceiling and removes its row
+        self.git("checkout", "main")
+        self.write("src/big_a.py", 2900)
+        self.write_baseline([("src/big_b.py", 3100)])  # big_a row removed
+        self.commit_all("main shrinks big_a below ceiling and removes row")
+        report = self.parse_json(
+            self.run_classifier(
+                [{"number": 54, "title": "pre-ratchet", "head_ref": "pr-pre-ratchet", "head_sha": head, "commits": [head]}]
+            )
+        )
+        pr = report["prs"][0]
+        self.assertEqual(pr["classification"], "clean")
+        self.assertNotEqual(pr["classification"], "new-oversize")
+        self.assertFalse(any("stale" in v.lower() for v in pr.get("violations", [])))
+        self.assertTrue(pr["needs_rebase"])
+
+    # -- raised rows, ref resolution & live mode (M3) ----------------------
+
+    def test_up_to_date_raised_row_reports_policy_violation_and_net_growth(self):
+        # Up-to-date PR grows 3200 -> 3300 with a row raise => policy-violation
+        # and net growth 100 (computed against ref_rows, NOT raised row).
+        self.make_base()
+        self.git("checkout", "-b", "pr-raised")
+        self.write("src/big_a.py", 3300)
+        # raise the row to match the new size (illegal in ci)
+        self.write_baseline([("src/big_a.py", 3300), ("src/big_b.py", 3100)])
+        head = self.commit_all("grow and raise row")
+        self.git("checkout", "main")
+
+        report = self.parse_json(
+            self.run_classifier(
+                [{"number": 60, "title": "raised", "head_ref": "pr-raised", "head_sha": head, "commits": [head]}]
+            )
+        )
+        pr = report["prs"][0]
+        self.assertEqual(pr["classification"], "policy-violation")
+        self.assertFalse(pr.get("needs_rebase", False))
+        self.assertEqual(pr["net_listed_growth"], 100)
+
+    def test_head_sha_absent_same_named_local_branch_fails_closed(self):
+        # Head SHA absent, same-named local branch present => exit 2 (NO
+        # branch-name fallback!).
+        self.make_base()
+        self.git("checkout", "-b", "pr-name-only")
+        self.write("src/small.py", 15)
+        self.commit_all("local branch change")
+        self.git("checkout", "main")
+
+        # Pass head_ref that exists locally, but no head_sha.
+        result = self.run_classifier(
+            [{"number": 61, "title": "name only", "head_ref": "pr-name-only", "commits": []}]
+        )
+        self.assertFailClosed(result)
+        out = self.output(result)
+        self.assertIn("FAIL", out)
+
+    def _init_fake_origin_repo(self):
+        """Create a bare origin and a local clone with origin/main."""
+        origin = self.root / "origin.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True, capture_output=True)
+        local = self.root / "local"
+        subprocess.run(["git", "clone", "-q", str(origin), str(local)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(local), "config", "user.email", "fixture@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(local), "config", "user.name", "fixture"], check=True)
+        # seed main
+        (local / "src").mkdir(parents=True, exist_ok=True)
+        (local / "src" / "big_a.py").write_text("x\n" * 3200)
+        (local / "src" / "big_b.py").write_text("x\n" * 3100)
+        (local / "src" / "small.py").write_text("x\n" * 10)
+        (local / "baseline.tsv").write_text("src/big_a.py\t3200\nsrc/big_b.py\t3100\n")
+        subprocess.run(["git", "-C", str(local), "checkout", "-B", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(local), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(local), "commit", "-q", "-m", "base"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(local), "push", "-q", "-u", "origin", "main"], check=True, capture_output=True)
+        base_sha = subprocess.run(["git", "-C", str(local), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        return origin, local, base_sha
+
+    def _write_fake_gh(self, body):
+        bindir = self.root / "bin"
+        bindir.mkdir(exist_ok=True)
+        gh = bindir / "gh"
+        gh.write_text(body)
+        gh.chmod(0o755)
+        return bindir
+
+    def test_live_mode_fetches_pr_head_to_namespaced_ref_and_leaves_origin_main(self):
+        # Fake gh + bare origin repo where head exists only on origin => fetches
+        # to refs/ratchet/pr/N, classifies, and leaves refs/remotes/origin/main unchanged.
+        origin, local, base_sha = self._init_fake_origin_repo()
+        # create a PR head commit on a side clone and push only the commit object to origin
+        side = self.root / "side"
+        subprocess.run(["git", "clone", "-q", str(origin), str(side)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(side), "config", "user.email", "fixture@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(side), "config", "user.name", "fixture"], check=True)
+        (side / "src" / "small.py").write_text("x\n" * 20)
+        subprocess.run(["git", "-C", str(side), "checkout", "-B", "feature"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(side), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(side), "commit", "-q", "-m", "pr change"], check=True, capture_output=True)
+        head_sha = subprocess.run(["git", "-C", str(side), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        # push to a non-standard ref so it's fetchable by sha but not as a branch name on local
+        subprocess.run(["git", "-C", str(side), "push", "-q", "origin", f"HEAD:refs/pull/77/head"], check=True, capture_output=True)
+
+        origin_main_before = subprocess.run(
+            ["git", "-C", str(local), "rev-parse", "refs/remotes/origin/main"],
+            check=True, capture_output=True, text=True).stdout.strip()
+
+        gh = f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ['pr', 'list']:
+    print(json.dumps([{{"number": 77, "title": "live", "headRefOid": "{head_sha}", "headRefName": "feature", "isDraft": False, "mergeable": "MERGEABLE", "baseRefName": "main"}}]))
+    sys.exit(0)
+if args[:2] == ['pr', 'view']:
+    print(json.dumps({{"number": 77, "title": "live", "headRefOid": "{head_sha}", "headRefName": "feature", "isDraft": False, "mergeable": "MERGEABLE", "baseRefName": "main", "commits": [{{"oid": "{head_sha}"}}]}}))
+    sys.exit(0)
+if args[:1] == ['api'] and 'git/ref/heads/main' in args[1]:
+    print(json.dumps({{"object": {{"sha": "{base_sha}"}}}}))
+    sys.exit(0)
+print('unexpected', args, file=sys.stderr)
+sys.exit(1)
+"""
+        bindir = self._write_fake_gh(gh)
+        env = dict(__import__('os').environ)
+        env["PATH"] = str(bindir) + ":" + env.get("PATH", "")
+        result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--root", str(local),
+             "--baseline", "baseline.tsv", "--repo", "Fake/Repo", "--format", "json"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 0, f"expected exit 0, got:\n{result.stdout}\n{result.stderr}")
+        # ref was fetched
+        ref = subprocess.run(["git", "-C", str(local), "rev-parse", "refs/ratchet/pr/77"],
+                             capture_output=True, text=True)
+        self.assertEqual(ref.returncode, 0, f"missing refs/ratchet/pr/77:\n{ref.stderr}")
+        self.assertEqual(ref.stdout.strip(), head_sha)
+        # origin/main unchanged
+        origin_main_after = subprocess.run(
+            ["git", "-C", str(local), "rev-parse", "refs/remotes/origin/main"],
+            check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(origin_main_before, origin_main_after)
+
+    def test_live_mode_fails_closed_when_api_base_tip_differs(self):
+        # Live base tip from gh api repos/<r>/git/ref/heads/<base> != local ref => exit 2.
+        origin, local, base_sha = self._init_fake_origin_repo()
+        # local is at base_sha; report a different tip
+        other_sha = "0" * 40
+        gh = f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ['pr', 'list']:
+    print(json.dumps([]))
+    sys.exit(0)
+if args[:1] == ['api'] and 'git/ref/heads/main' in args[1]:
+    print(json.dumps({{"object": {{"sha": "1111111111111111111111111111111111111111"}}}}))
+    sys.exit(0)
+print('unexpected', args, file=sys.stderr)
+sys.exit(1)
+"""
+        bindir = self._write_fake_gh(gh)
+        env = dict(__import__('os').environ)
+        env["PATH"] = str(bindir) + ":" + env.get("PATH", "")
+        result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--root", str(local),
+             "--baseline", "baseline.tsv", "--repo", "Fake/Repo", "--format", "json"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 2, f"expected exit 2, got:\n{result.stdout}\n{result.stderr}")
+        self.assertIn("FAIL", result.stdout + result.stderr)
+
+    def test_live_mode_fails_closed_on_pr_list_truncation(self):
+        # gh pr list returns >= limit entries => exit 2 (no silent truncation!).
+        # We exercise this by patching the module constant in-process.
+        import importlib.util, os
+        spec = importlib.util.spec_from_file_location("classify_ratchet_prs", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        old_limit = getattr(mod, "PR_LIST_LIMIT", None)
+        mod.PR_LIST_LIMIT = 2
+        def fake_gh_json(args):
+            if args[:2] == ["pr", "list"]:
+                return [
+                    {"number": 1, "title": "a", "headRefOid": "a"*40, "headRefName": "a", "isDraft": False, "mergeable": "MERGEABLE", "baseRefName": "main"},
+                    {"number": 2, "title": "b", "headRefOid": "b"*40, "headRefName": "b", "isDraft": False, "mergeable": "MERGEABLE", "baseRefName": "main"},
+                ]
+            raise AssertionError(f"unexpected gh call: {args}")
+        old_gh = mod.gh_json
+        mod.gh_json = fake_gh_json
+        try:
+            with self.assertRaises(mod.FailClosed) as ctx:
+                mod.load_prs_live("Fake/Repo", self.repo)
+            self.assertRegex(str(ctx.exception).lower(), r"limit|truncat|>=|too many")
+        finally:
+            mod.gh_json = old_gh
+            if old_limit is None:
+                if hasattr(mod, "PR_LIST_LIMIT"):
+                    delattr(mod, "PR_LIST_LIMIT")
+            else:
+                mod.PR_LIST_LIMIT = old_limit
+
+    def test_gh_json_fails_closed_on_exit_1_and_invalid_json(self):
+        # gh exits 1, and gh returns invalid JSON => exit 2 each time.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("classify_ratchet_prs", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # exit 1
+        def fake_run_fail(cmd, capture_output=True, text=True):
+            class P:
+                returncode = 1
+                stdout = ""
+                stderr = "boom"
+            return P()
+        old_run = mod.subprocess.run
+        mod.subprocess.run = fake_run_fail
+        try:
+            with self.assertRaises(mod.FailClosed):
+                mod.gh_json(["pr", "list"])
+        finally:
+            mod.subprocess.run = old_run
+
+        # invalid JSON
+        def fake_run_badjson(cmd, capture_output=True, text=True):
+            class P:
+                returncode = 0
+                stdout = "{not json"
+                stderr = ""
+            return P()
+        mod.subprocess.run = fake_run_badjson
+        try:
+            with self.assertRaises(mod.FailClosed):
+                mod.gh_json(["pr", "list"])
+        finally:
+            mod.subprocess.run = old_run
+
+    # -- graph & ordering (M3) ---------------------------------------------
+
+    def test_duplicate_head_sha_no_dependency_and_duplicate_of_set(self):
+        # Two PRs with identical head SHA => exit 0, depends_on: [], duplicate_of set.
+        self.make_base()
+        self.git("checkout", "-b", "pr-dup")
+        self.write("src/small.py", 20)
+        head = self.commit_all("same change")
+        self.git("checkout", "main")
+
+        report = self.parse_json(
+            self.run_classifier(
+                [
+                    {"number": 70, "title": "first", "head_ref": "pr-dup", "head_sha": head, "commits": [head]},
+                    {"number": 71, "title": "second", "head_ref": "pr-dup", "head_sha": head, "commits": [head]},
+                ]
+            )
+        )
+        by_num = {p["number"]: p for p in report["prs"]}
+        self.assertEqual(by_num[70]["depends_on"], [])
+        self.assertEqual(by_num[71]["depends_on"], [])
+        # one of them (the later) should be marked duplicate_of
+        self.assertTrue(by_num[71].get("duplicate_of") == 70 or by_num[70].get("duplicate_of") == 71)
+        # and duplicate_of is set on at least the later PR
+        self.assertEqual(by_num[71].get("duplicate_of"), 70)
+
+    def test_duplicate_pr_number_fails_closed(self):
+        # Duplicate PR number: 7 => exit 2 naming #7.
+        self.make_base()
+        self.git("checkout", "-b", "pr-seven-a")
+        self.write("src/small.py", 21)
+        head_a = self.commit_all("a")
+        self.git("checkout", "main")
+        self.git("checkout", "-b", "pr-seven-b")
+        self.write("src/small.py", 22)
+        head_b = self.commit_all("b")
+        self.git("checkout", "main")
+
+        result = self.run_classifier(
+            [
+                {"number": 7, "title": "a", "head_ref": "pr-seven-a", "head_sha": head_a, "commits": [head_a]},
+                {"number": 7, "title": "b", "head_ref": "pr-seven-b", "head_sha": head_b, "commits": [head_b]},
+            ]
+        )
+        self.assertFailClosed(result)
+        self.assertIn("#7", self.output(result))
+
+    def test_wave_order_cycle_raises_fail_closed(self):
+        # Direct unit test: wave_order on synthetic cycle A <-> B raises FailClosed.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("classify_ratchet_prs", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        results = [
+            {"number": 1, "classification": "clean", "net_listed_growth": 0, "listed_growths": [], "depends_on": [2]},
+            {"number": 2, "classification": "clean", "net_listed_growth": 0, "listed_growths": [], "depends_on": [1]},
+        ]
+        with self.assertRaises(mod.FailClosed) as ctx:
+            mod.wave_order(results)
+        self.assertIn("cycle", str(ctx.exception).lower())
+
+    def test_ancestor_of_base_not_a_dependency(self):
+        # PR A's head is an ancestor of base (already landed) => B has depends_on: [].
+        self.make_base()
+        base_sha = self.git("rev-parse", "HEAD").stdout.strip()
+        # A is an old commit that is ancestor of base (use the base itself as "landed")
+        head_a = base_sha
+        # B is a normal PR on top of main
+        self.git("checkout", "-b", "pr-b-after-a")
+        self.write("src/small.py", 33)
+        head_b = self.commit_all("b")
+        # advance main so A is ancestor of base but B is based on old main (stale) — easier:
+        # make A be the original base commit, advance main, then B is from A
+        # Simpler setup:
+        self.git("checkout", "main")
+        # create a new commit on main so base moves forward
+        self.write("src/small.py", 5)
+        self.commit_all("main moves forward")
+        # Now A's head (base_sha) is ancestor of base (main tip). B was built on top of A.
+        report = self.parse_json(
+            self.run_classifier(
+                [
+                    {"number": 80, "title": "A landed", "head_ref": "main", "head_sha": head_a, "commits": [head_a]},
+                    {"number": 81, "title": "B", "head_ref": "pr-b-after-a", "head_sha": head_b, "commits": [head_a, head_b]},
+                ]
+            )
+        )
+        by_num = {p["number"]: p for p in report["prs"]}
+        self.assertEqual(by_num[81].get("depends_on", []), [])
+
+    def test_ancestry_detected_even_when_commit_list_omits_base_sha(self):
+        # B's head descends from A's head with A's SHA omitted from B's commits => depends_on: [A].
+        self.make_base()
+        self.git("checkout", "-b", "pr-a2")
+        self.write("src/small.py", 44)
+        head_a = self.commit_all("a2")
+        self.git("checkout", "-b", "pr-b2")
+        self.write("src/small.py", 45)
+        head_b = self.commit_all("b2")
+        self.git("checkout", "main")
+
+        report = self.parse_json(
+            self.run_classifier(
+                [
+                    {"number": 90, "title": "A2", "head_ref": "pr-a2", "head_sha": head_a, "commits": [head_a]},
+                    # commits list intentionally omits A's SHA
+                    {"number": 91, "title": "B2", "head_ref": "pr-b2", "head_sha": head_b, "commits": [head_b]},
+                ]
+            )
+        )
+        by_num = {p["number"]: p for p in report["prs"]}
+        self.assertIn(90, by_num[91]["depends_on"])
+
+    def test_wave_order_sorts_by_smallest_net_listed_growth(self):
+        # #1 net growth +20, #2 net growth +2 => wave order [2, 1].
+        self.make_base()
+        self.git("checkout", "-b", "pr-g20")
+        self.write("src/big_a.py", 3220)
+        head_20 = self.commit_all("g20")
+        self.git("checkout", "main")
+        self.git("checkout", "-b", "pr-g2")
+        self.write("src/big_b.py", 3102)
+        head_2 = self.commit_all("g2")
+        self.git("checkout", "main")
+
+        report = self.parse_json(
+            self.run_classifier(
+                [
+                    {"number": 1, "title": "big", "head_ref": "pr-g20", "head_sha": head_20, "commits": [head_20]},
+                    {"number": 2, "title": "small", "head_ref": "pr-g2", "head_sha": head_2, "commits": [head_2]},
+                ]
+            )
+        )
+        self.assertEqual([p["number"] for p in report["wave_order"]], [2, 1])
+
+    # -- exit contract & verifier parity (M3) ------------------------------
+
+    def test_malformed_field_types_fail_closed_not_typeerror(self):
+        # commits: 5 and head_sha: 123 => exit 2 with FAIL: on stderr (never TypeError exit 1).
+        self.make_base()
+        self.git("checkout", "-b", "pr-badtypes")
+        self.write("src/small.py", 11)
+        head = self.commit_all("ok")
+        self.git("checkout", "main")
+
+        result = self.run_classifier(
+            [{"number": 200, "title": "bad", "head_ref": "pr-badtypes", "head_sha": 123, "commits": 5}]
+        )
+        self.assertFailClosed(result)
+        self.assertIn("FAIL:", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_measure_ref_matches_verifier_for_symlink_crlf_and_no_final_newline(self):
+        # Fixture with symlink (120000), CRLF, and no final newline => measure_ref(HEAD)
+        # keys and sizes equal V.measure (symlink skipped, byte-level line count exact).
+        import importlib.util, os
+        self.make_base()
+        # add a CRLF file and a no-final-newline file (tracked source files)
+        p_crlf = self.repo / "src" / "crlf.py"
+        p_crlf.write_bytes(b"line1\r\nline2\r\n")  # 2 lines
+        p_nonl = self.repo / "src" / "nonl.py"
+        p_nonl.write_bytes(b"line1\nline2")  # 2 lines, no final newline
+        # symlink to a source file
+        link = self.repo / "src" / "link.py"
+        os.symlink("crlf.py", link)
+        self.git("add", "-A")
+        self.commit("add fixtures")
+        # load verifier and classifier
+        spec_v = importlib.util.spec_from_file_location("verify_source_size", Path(__file__).with_name("verify-source-size.py"))
+        vmod = importlib.util.module_from_spec(spec_v)
+        spec_v.loader.exec_module(vmod)
+        spec_c = importlib.util.spec_from_file_location("classify_ratchet_prs", SCRIPT)
+        cmod = importlib.util.module_from_spec(spec_c)
+        spec_c.loader.exec_module(cmod)
+
+        v_measured = vmod.measure(self.repo)
+        c_measured = cmod.measure_ref(self.repo, "HEAD")
+        # same keys
+        self.assertEqual(set(v_measured.keys()), set(c_measured.keys()))
+        # same sizes for all keys (esp. crlf and nonl)
+        for k in v_measured:
+            self.assertEqual(v_measured[k], c_measured[k], f"size mismatch for {k}")
+        # symlink must be absent
+        self.assertNotIn("src/link.py", c_measured)
+        # exact counts
+        self.assertEqual(c_measured["src/crlf.py"], 2)
+        self.assertEqual(c_measured["src/nonl.py"], 2)
+
+    def test_up_to_date_parity_with_verify_source_size_ci(self):
+        # Up-to-date fixtures covering rules 1,2,3,6,7,8 => violation sets equal
+        # verify-source-size.py ci (parity oracle).
+        import importlib.util
+        spec_v = importlib.util.spec_from_file_location("verify_source_size", Path(__file__).with_name("verify-source-size.py"))
+        vmod = importlib.util.module_from_spec(spec_v)
+        spec_v.loader.exec_module(vmod)
+
+        def run_verifier_ci(root, baseline, base_ref):
+            r = subprocess.run(
+                [sys.executable, "-I", str(Path(__file__).with_name("verify-source-size.py")),
+                 "ci", "--root", str(root), "--baseline", str(baseline), "--base-ref", base_ref],
+                capture_output=True, text=True,
+            )
+            return r
+
+        def classifier_violations(pr_entry):
+            res = self.run_classifier([pr_entry])
+            # classifier should report (may be ok/fail depending); parse json if ok, else none
+            if res.returncode == 0:
+                report = json.loads(res.stdout)
+                return report["prs"][0]
+            return None
+
+        # Rule 1: new oversize file
+        self.make_base()
+        self.git("checkout", "-b", "r1")
+        self.write("src/newbig.py", CEILING)
+        h1 = self.commit_all("new oversize")
+        self.git("checkout", "main")
+        v1 = run_verifier_ci(self.repo, self.baseline, "main")
+        # run verifier from the PR's perspective: check out PR branch content in a work context
+        # easier: run ci on a repo state where HEAD is the PR head and base-ref is main
+        self.git("checkout", "r1")
+        v1 = run_verifier_ci(self.repo, self.baseline, "main")
+        c1 = self.parse_json(self.run_classifier(
+            [{"number": 301, "title": "r1", "head_ref": "r1", "head_sha": h1, "commits": [h1]}]
+        ))["prs"][0]
+        self.git("checkout", "main")
+        self.assertEqual(c1["classification"], "new-oversize")
+        v1_texts = [line for line in (v1.stdout + v1.stderr).splitlines() if line.startswith("FAIL:")]
+        self.assertTrue(any("new oversize file: src/newbig.py" in t for t in v1_texts))
+        self.assertTrue(any(o["path"] == "src/newbig.py" for o in c1["new_oversize_files"]))
+
+        # Rule 2: listed file grew
+        self.git("checkout", "-b", "r2")
+        self.write("src/big_a.py", 3205)
+        h2 = self.commit_all("grow")
+        v2 = run_verifier_ci(self.repo, self.baseline, "main")
+        c2 = self.parse_json(self.run_classifier(
+            [{"number": 302, "title": "r2", "head_ref": "r2", "head_sha": h2, "commits": [h2]}]
+        ))["prs"][0]
+        self.git("checkout", "main")
+        self.assertEqual(c2["classification"], "listed-growth")
+        v2_texts = [line for line in (v2.stdout + v2.stderr).splitlines() if line.startswith("FAIL:")]
+        self.assertTrue(any("src/big_a.py grew to 3205" in t for t in v2_texts))
+        self.assertTrue(any(g["path"] == "src/big_a.py" and g["delta"] == 5 for g in c2["listed_growths"]))
+
+        # Rule 3/7: shrunk without lowering row
+        self.git("checkout", "-b", "r7")
+        self.write("src/big_a.py", 3100)
+        h7 = self.commit_all("shrink no lower")
+        v7 = run_verifier_ci(self.repo, self.baseline, "main")
+        c7 = self.parse_json(self.run_classifier(
+            [{"number": 307, "title": "r7", "head_ref": "r7", "head_sha": h7, "commits": [h7]}]
+        ))["prs"][0]
+        self.git("checkout", "main")
+        self.assertEqual(c7["classification"], "unlowered-shrink")
+        v7_out = v7.stdout + v7.stderr
+        self.assertIn("src/big_a.py shrank to 3100", v7_out)
+        self.assertIn("lower the row", v7_out)
+
+        # Rule 6: raised row
+        self.git("checkout", "-b", "r6")
+        self.write("src/big_a.py", 3300)
+        self.write_baseline([("src/big_a.py", 3300), ("src/big_b.py", 3100)])
+        h6 = self.commit_all("raise row")
+        v6 = run_verifier_ci(self.repo, self.baseline, "main")
+        c6 = self.parse_json(self.run_classifier(
+            [{"number": 306, "title": "r6", "head_ref": "r6", "head_sha": h6, "commits": [h6]}]
+        ))["prs"][0]
+        self.git("checkout", "main")
+        self.assertEqual(c6["classification"], "policy-violation")
+        v6_out = v6.stdout + v6.stderr
+        self.assertIn("raised from 3200 to 3300", v6_out)
+        self.assertTrue(any("raised from 3200 to 3300" in t for t in c6["violations"]))
+
+        # Rule 8: new row not a valid rename
+        self.git("checkout", "-b", "r8")
+        self.write("src/new_a.py", 3200)
+        self.write_baseline([("src/big_a.py", 3200), ("src/big_b.py", 3100), ("src/new_a.py", 3200)])
+        h8 = self.commit_all("bad new row")
+        v8 = run_verifier_ci(self.repo, self.baseline, "main")
+        c8 = self.parse_json(self.run_classifier(
+            [{"number": 308, "title": "r8", "head_ref": "r8", "head_sha": h8, "commits": [h8]}]
+        ))["prs"][0]
+        self.git("checkout", "main")
+        self.assertEqual(c8["classification"], "policy-violation")
+        v8_out = v8.stdout + v8.stderr
+        self.assertIn("new baseline row for src/new_a.py", v8_out)
+        self.assertTrue(any("new baseline row for src/new_a.py" in t for t in c8["violations"]))
+
+    def test_markdown_table_row_exact(self):
+        # Exact markdown table row assertion (not substring "#"/"5"/"|").
+        self.make_base()
+        self.git("checkout", "-b", "pr-exact")
+        self.write("src/small.py", 40)
+        head = self.commit_all("clean")
+        self.git("checkout", "main")
+
+        result = self.run_classifier(
+            [{"number": 5, "title": "md clean", "head_ref": "pr-exact", "head_sha": head, "commits": [head]}],
+            fmt="markdown",
+        )
+        self.assertOk(result)
+        out = result.stdout
+        # exact row present
+        self.assertIn("| 1 | #5 md clean | clean | 0 | - | - |", out)
+        # header present
+        self.assertIn("| wave | PR | class | net listed growth | depends_on | notes |", out)
 if __name__ == "__main__":
     unittest.main()

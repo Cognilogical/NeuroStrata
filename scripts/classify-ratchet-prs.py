@@ -12,7 +12,7 @@ import importlib.util
 import json
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 def load_verifier():
@@ -29,6 +29,7 @@ def load_verifier():
 V = load_verifier()
 FailClosed = V.FailClosed
 CEILING = V.CEILING
+PR_LIST_LIMIT = 1000
 
 
 def git(root, *args):
@@ -39,150 +40,70 @@ def git_text(root, *args):
     return git(root, *args).decode("utf-8", "surrogateescape")
 
 
-def ref_exists(root, ref):
+def git_optional(root, *args):
+    """Run git, returning (rc, stdout_bytes, stderr_text)."""
     try:
-        git(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
-        return True
-    except FailClosed:
-        return False
+        proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+    except FileNotFoundError:
+        raise FailClosed("git not found")
+    return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", "replace").strip()
+
+
+def ref_exists(root, ref):
+    rc, _, _ = git_optional(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+    return rc == 0
+
+
+def resolve_ref(root, ref, label):
+    try:
+        out = git_text(root, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").strip()
+    except FailClosed as exc:
+        raise FailClosed(f"{label}: {exc}")
+    if not out:
+        raise FailClosed(f"{label}: empty SHA")
+    return out
+
+
+def parse_hex_sha(value, label):
+    if not isinstance(value, str) or not value:
+        raise FailClosed(f"{label}: missing or not a string")
+    value = value.strip()
+    if len(value) < 7 or len(value) > 40 or any(c not in "0123456789abcdefABCDEF" for c in value):
+        raise FailClosed(f"{label}: not a hex SHA: {value!r}")
+    return value.lower()
 
 
 def resolve_head(root, pr):
-    sha = pr.get("head_sha") or pr.get("headRefOid") or ""
-    ref = pr.get("head_ref") or pr.get("headRefName") or ""
-    for candidate in (sha, ref):
-        if not candidate:
-            continue
-        try:
-            out = git_text(root, "rev-parse", "--verify", "--end-of-options",
-                           candidate + "^{commit}").strip()
-            if out:
-                return out
-        except FailClosed:
-            continue
-    label = sha or ref or "<missing>"
-    raise FailClosed(f"cannot resolve head for PR #{pr.get('number', '?')}: {label}")
-
-
-def measure_ref(root, ref):
-    listing = git_text(root, "ls-tree", "-r", "-z", "--name-only", ref)
-    measured = {}
-    for rel in listing.split("\0"):
-        if not rel or not V.is_measured(rel):
-            continue
-        try:
-            data = git(root, "show", f"{ref}:{rel}")
-        except FailClosed as exc:
-            raise FailClosed(f"cannot read {rel} at {ref}: {exc}")
-        measured[rel] = V.count_lines(data)
-    return measured
-
-
-def read_baseline_at_ref(root, ref, baseline_rel, fallback_ref=None):
-    refs_to_try = [ref] + ([fallback_ref] if fallback_ref else [])
-    raw = None
-    used = None
-    for r in refs_to_try:
-        try:
-            raw = git(root, "show", f"{r}:{baseline_rel}")
-            used = r
-            break
-        except FailClosed:
-            continue
-    if raw is None:
-        raise FailClosed(f"baseline {baseline_rel} not found at {ref}" + (f" or {fallback_ref}" if fallback_ref else ""))
+    # Only head SHA / headRefOid is accepted (no branch-name fallback).
+    raw = pr.get("head_sha") if pr.get("head_sha") not in (None, "") else pr.get("headRefOid")
+    sha = parse_hex_sha(raw, f"PR #{pr.get('number', '?')} head SHA")
+    # Resolve to a full commit SHA present locally.
     try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise FailClosed(f"baseline at {used}:{baseline_rel} is not UTF-8: {exc}")
-    return V.parse_baseline(text, f"{baseline_rel}@{used}")
-
-
-def load_base_baseline_for_head(root, baseline_rel, base_ref, head):
-    merge_base = git_text(root, "merge-base", base_ref, head).strip()
-    if not merge_base:
-        raise FailClosed(f"git merge-base {base_ref} {head} produced no output")
-    if not git(root, "ls-tree", merge_base, "--", baseline_rel).strip():
-        return None
-    raw = git(root, "show", f"{merge_base}:{baseline_rel}")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise FailClosed(f"baseline at {merge_base} is not UTF-8: {exc}")
-    return V.parse_baseline(text, f"baseline at merge base {merge_base}")
-
-
-def classify_pr(root, baseline_rel, base_ref, pr):
-    number = pr.get("number")
-    if number is None:
-        raise FailClosed("PR entry missing 'number'")
-    try:
-        number = int(number)
-    except (TypeError, ValueError):
-        raise FailClosed(f"PR number is not an integer: {number!r}")
-    head = resolve_head(root, pr)
-    measured = measure_ref(root, head)
-    head_baseline = read_baseline_at_ref(root, head, baseline_rel, fallback_ref=base_ref)
-    base_baseline = load_base_baseline_for_head(root, baseline_rel, base_ref, head)
-    violations, reminders = V.evaluate(measured, head_baseline, base_baseline)
-
-    listed_growths, unlowered_shrinks = [], []
-    for path, bsize in sorted(head_baseline.items()):
-        hsize = measured.get(path)
-        if hsize is None:
-            continue
-        delta = hsize - bsize
-        if delta > 0:
-            listed_growths.append({"path": path, "baseline": bsize, "head": hsize, "delta": delta})
-        elif delta < 0 and base_baseline is not None:
-            unlowered_shrinks.append({"path": path, "baseline": bsize, "head": hsize, "delta": delta})
-
-    new_oversize = [
-        {"path": p, "lines": n} for p, n in sorted(measured.items())
-        if p not in head_baseline and n >= CEILING
-    ]
-    other_violations = [
-        t for _, t in violations
-        if not t.startswith("new oversize file:") and "grew to" not in t
-        and not ("shrunk to" in t and "lower the row" in t)
-    ]
-    if new_oversize:
-        classification = "new-oversize"
-    elif listed_growths:
-        classification = "listed-growth"
-    elif unlowered_shrinks:
-        classification = "unlowered-shrink"
-    elif other_violations:
-        classification = "policy-violation"
-    else:
-        classification = "clean"
-
-    return {
-        "number": number, "title": str(pr.get("title") or ""),
-        "head_sha": head, "head_ref": pr.get("head_ref") or pr.get("headRefName") or "",
-        "classification": classification,
-        "net_listed_growth": sum(g["delta"] for g in listed_growths),
-        "listed_growths": listed_growths, "unlowered_shrinks": unlowered_shrinks,
-        "new_oversize_files": new_oversize,
-        "violations": [t for _, t in violations], "reminders": [t for _, t in reminders],
-        "depends_on": [], "commits": pr.get("commits") or [],
-        "is_draft": bool(pr.get("is_draft") or pr.get("isDraft") or False),
-        "mergeable": pr.get("mergeable") or pr.get("mergeable_state") or pr.get("mergeStateStatus") or "",
-    }
-
-
-def normalize_commits(pr):
-    out = []
-    for c in pr.get("commits") or []:
-        if isinstance(c, str):
-            out.append(c)
-        elif isinstance(c, dict):
-            sha = c.get("oid") or c.get("sha") or c.get("commit") or ""
-            if isinstance(sha, dict):
-                sha = sha.get("oid") or sha.get("sha") or ""
-            if sha:
-                out.append(str(sha))
+        out = git_text(root, "rev-parse", "--verify", "--end-of-options", sha + "^{commit}").strip()
+    except FailClosed as exc:
+        raise FailClosed(f"cannot resolve head for PR #{pr.get('number', '?')}: {sha}: {exc}")
+    if not out:
+        raise FailClosed(f"cannot resolve head for PR #{pr.get('number', '?')}: {sha}")
     return out
+
+
+def blob_oid(root, ref, path):
+    """Return blob OID for path at ref, or None if missing/non-blob."""
+    rc, out, _ = git_optional(root, "ls-tree", "-z", ref, "--", path)
+    if rc != 0 or not out:
+        return None
+    # format: "<mode> SP <type> SP <oid>\t<name>\0"
+    try:
+        meta, _name = out.split(b"\t", 1)
+        parts = meta.decode("utf-8", "replace").split()
+        if len(parts) != 3:
+            return None
+        _mode, typ, oid = parts
+        if typ != "blob":
+            return None
+        return oid
+    except Exception:
+        return None
 
 
 def is_ancestor(root, ancestor, descendant):
@@ -199,12 +120,360 @@ def is_ancestor(root, ancestor, descendant):
     raise FailClosed(f"git merge-base --is-ancestor failed: {proc.stderr.decode('utf-8','replace').strip()}")
 
 
-def detect_dependencies(root, results):
+def ls_tree_entries(root, ref):
+    """Return list of (mode, typ, oid, path) for all tracked files at ref."""
+    out = git(root, "ls-tree", "-r", "-z", ref)
+    entries = []
+    for chunk in out.split(b"\0"):
+        if not chunk:
+            continue
+        # "<mode> SP <type> SP <oid>\t<name>"
+        try:
+            meta, name = chunk.split(b"\t", 1)
+        except ValueError:
+            raise FailClosed(f"malformed ls-tree entry at {ref}")
+        parts = meta.decode("utf-8", "replace").split()
+        if len(parts) != 3:
+            raise FailClosed(f"malformed ls-tree metadata at {ref}: {meta!r}")
+        mode, typ, oid = parts
+        path = name.decode("utf-8", "surrogateescape")
+        entries.append((mode, typ, oid, path))
+    return entries
+
+
+def measure_ref(root, ref):
+    """{path: line_count} for measured source files at ref (parity with V.measure)."""
+    entries = ls_tree_entries(root, ref)
+    wanted = []  # (path, oid)
+    for mode, typ, oid, path in entries:
+        if not V.is_measured(path):
+            continue
+        if mode == "120000":
+            # symlink: skip (never followed; parity with V.measure)
+            continue
+        if mode == "160000" or typ == "commit":
+            raise FailClosed(f"gitlink/submodule at {ref}:{path} is not supported")
+        if typ != "blob":
+            raise FailClosed(f"unsupported tree entry type {typ!r} at {ref}:{path}")
+        wanted.append((path, oid))
+
+    measured = {}
+    if not wanted:
+        return measured
+
+    # Batch blob reads via git cat-file --batch
+    try:
+        proc = subprocess.Popen(
+            ["git", "-C", str(root), "cat-file", "--batch"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        raise FailClosed("git not found")
+
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        for path, oid in wanted:
+            proc.stdin.write((oid + "\n").encode("ascii"))
+        proc.stdin.close()
+        for path, oid in wanted:
+            header = proc.stdout.readline()
+            if not header:
+                raise FailClosed(f"unexpected EOF from git cat-file --batch for {path} at {ref}")
+            # "<oid> SP <type> SP <size>\n" or "<oid> missing\n"
+            header_str = header.decode("utf-8", "replace").rstrip("\n")
+            if header_str.endswith(" missing"):
+                raise FailClosed(f"missing blob {oid} for {path} at {ref}")
+            parts = header_str.split()
+            if len(parts) != 3:
+                raise FailClosed(f"malformed cat-file header for {path} at {ref}: {header_str!r}")
+            _oid2, typ2, size_s = parts
+            if typ2 != "blob":
+                raise FailClosed(f"unexpected object type {typ2!r} for {path} at {ref}")
+            try:
+                size = int(size_s)
+            except ValueError:
+                raise FailClosed(f"invalid blob size for {path} at {ref}: {size_s!r}")
+            data = proc.stdout.read(size)
+            if len(data) != size:
+                raise FailClosed(f"short read for {path} at {ref}")
+            nl = proc.stdout.read(1)
+            if nl != b"\n":
+                raise FailClosed(f"missing trailing newline after blob for {path} at {ref}")
+            measured[path] = V.count_lines(data)
+        remainder = proc.stdout.read()
+        if remainder:
+            raise FailClosed(f"unexpected trailing output from git cat-file --batch at {ref}")
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        stderr = proc.stderr.read().decode("utf-8", "replace").strip() if proc.stderr else ""
+        rc = proc.wait()
+        if proc.stderr:
+            proc.stderr.close()
+    if rc != 0:
+        raise FailClosed(f"git cat-file --batch failed at {ref}: {stderr}")
+    return measured
+
+
+def read_baseline_text_at_ref(root, ref, baseline_rel):
+    rc, out, _ = git_optional(root, "ls-tree", "-z", ref, "--", baseline_rel)
+    if rc != 0 or not out:
+        return None
+    try:
+        raw = git(root, "show", f"{ref}:{baseline_rel}")
+    except FailClosed:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FailClosed(f"baseline at {ref}:{baseline_rel} is not UTF-8: {exc}")
+
+
+def rows_at(root, ref, baseline_rel, required):
+    text = read_baseline_text_at_ref(root, ref, baseline_rel)
+    if text is None:
+        if required:
+            raise FailClosed(f"baseline {baseline_rel} not found at {ref}")
+        return None
+    return V.parse_baseline(text, f"{baseline_rel}@{ref}")
+
+
+def merge_base(root, base_sha, head_sha):
+    out = git_text(root, "merge-base", base_sha, head_sha).strip()
+    if not out:
+        raise FailClosed(f"git merge-base {base_sha} {head_sha} produced no output")
+    return out
+
+
+def changed_paths(root, mb, head):
+    # files changed in mb..head
+    out = git_text(root, "diff", "--name-only", "-z", mb, head)
+    paths = set()
+    for p in out.split("\0"):
+        if p:
+            paths.add(p)
+    return paths
+
+
+def base_changed_since_mb(root, mb, base_sha, path):
+    a = blob_oid(root, mb, path)
+    b = blob_oid(root, base_sha, path)
+    return a != b
+
+
+def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
+    number = pr.get("number")
+    if number is None:
+        raise FailClosed("PR entry missing 'number'")
+    if isinstance(number, bool) or not isinstance(number, int):
+        # allow numeric strings? spec says "validate JSON field types (str/int/list) raising FailClosed"
+        # but existing tests pass int. Be strict for non-int/bool.
+        raise FailClosed(f"PR number is not an integer: {number!r}")
+    title = pr.get("title")
+    if title is None:
+        title = ""
+    if not isinstance(title, str):
+        raise FailClosed(f"PR #{number} title is not a string")
+    commits_raw = pr.get("commits")
+    if commits_raw is None:
+        commits_raw = []
+    if not isinstance(commits_raw, list):
+        raise FailClosed(f"PR #{number} commits is not a list")
+
+    head = resolve_head(root, pr)
+    mb = merge_base(root, base_sha, head)
+    needs_rebase = (mb != base_sha)
+
+    if not needs_rebase:
+        measured = measure_ref(root, head)
+        rows = rows_at(root, head, baseline_rel, required=True)
+        ref_rows = rows_at(root, mb, baseline_rel, required=False)
+        approximate = []
+    else:
+        base_measured = measure_ref(root, base_sha)
+        head_measured = measure_ref(root, head)
+        mb_measured = measure_ref(root, mb)
+        changed = changed_paths(root, mb, head)
+
+        measured = {}
+        all_paths = set(base_measured.keys()) | set(head_measured.keys()) | set(mb_measured.keys())
+        # only keep measured source files (measure_ref already filtered) and exclude symlinks by virtue of measure_ref
+        for f in all_paths:
+            if not V.is_measured(f):
+                continue
+            if f not in changed or blob_oid(root, base_sha, f) == blob_oid(root, head, f):
+                size = base_measured.get(f, 0)
+            else:
+                size = base_measured.get(f, 0) + head_measured.get(f, 0) - mb_measured.get(f, 0)
+            if size > 0:
+                # ensure it's not a symlink at the source we took size from? measure_ref already skipped symlinks,
+                # but a file could be a symlink at one ref and regular at another; keep measured only when we
+                # can determine a real size. size comes from measured maps which exclude symlinks.
+                measured[f] = size
+
+        head_rows = rows_at(root, head, baseline_rel, required=False)
+        base_rows = rows_at(root, base_sha, baseline_rel, required=True)
+        mb_rows = rows_at(root, mb, baseline_rel, required=False)
+
+        if head_rows is None:
+            rows = dict(base_rows)
+        else:
+            rows = dict(base_rows)
+            # take head row where PR edited baseline (comparing head baseline vs mb baseline; else base row)
+            mb_rows_cmp = mb_rows if mb_rows is not None else {}
+            all_row_paths = set(head_rows.keys()) | set(mb_rows_cmp.keys())
+            for rp in all_row_paths:
+                head_val = head_rows.get(rp)
+                mb_val = mb_rows_cmp.get(rp)
+                if head_val != mb_val:
+                    # PR edited this baseline entry
+                    if head_val is None:
+                        # removed in PR: remove from rows unless base also removed? follow head's edit
+                        if rp in rows and base_rows.get(rp) == mb_val:
+                            # base didn't touch it, PR removed it
+                            rows.pop(rp, None)
+                        elif rp not in base_rows:
+                            rows.pop(rp, None)
+                        # if base changed it too, prefer base (touched by base) - but PR edited it;
+                        # "rows: take head row where PR edited baseline..." so head wins for PR-edited rows
+                        if rp in rows and base_rows.get(rp) is not None and base_rows.get(rp) != mb_val:
+                            # both touched; PR edited baseline entry - take head row
+                            if head_val is None:
+                                rows.pop(rp, None)
+                            else:
+                                rows[rp] = head_val
+                        else:
+                            if head_val is None:
+                                rows.pop(rp, None)
+                    else:
+                        rows[rp] = head_val
+        ref_rows = base_rows
+        approximate = sorted(f for f in changed if base_changed_since_mb(root, mb, base_sha, f))
+
+    # Validate baseline rows are well-formed (V.evaluate assumes parsed baseline dict)
+    # rows/ref_rows already parsed by V.parse_baseline.
+
+    violations, reminders = V.evaluate(measured, rows, ref_rows)
+
+    # Compute net listed growth against ref_rows (not raised rows) so a raised row cannot hide growth.
+    ref_for_growth = ref_rows if ref_rows is not None else {}
+    listed_growths = []
+    for path, bsize in sorted(ref_for_growth.items()):
+        hsize = measured.get(path)
+        if hsize is None:
+            continue
+        delta = hsize - bsize
+        if delta > 0:
+            listed_growths.append({"path": path, "baseline": bsize, "head": hsize, "delta": delta})
+
+    # Unlowered shrinks reported against the rows being enforced (rows)
+    unlowered_shrinks = []
+    for path, bsize in sorted(rows.items()):
+        hsize = measured.get(path)
+        if hsize is None:
+            continue
+        delta = hsize - bsize
+        if delta < 0 and ref_rows is not None:
+            unlowered_shrinks.append({"path": path, "baseline": bsize, "head": hsize, "delta": delta})
+
+    new_oversize = [
+        {"path": p, "lines": n} for p, n in sorted(measured.items())
+        if p not in rows and n >= CEILING
+    ]
+    other_violations = [
+        t for _, t in violations
+        if not t.startswith("new oversize file:") and "grew to" not in t
+        and not ("shrank to" in t and "lower the row" in t)
+    ]
+    if new_oversize:
+        classification = "new-oversize"
+    elif other_violations:
+        classification = "policy-violation"
+    elif listed_growths:
+        classification = "listed-growth"
+    elif unlowered_shrinks:
+        classification = "unlowered-shrink"
+    else:
+        classification = "clean"
+
+    return {
+        "number": number,
+        "title": title,
+        "head_sha": head,
+        "head_ref": str(pr.get("head_ref") or pr.get("headRefName") or ""),
+        "classification": classification,
+        "net_listed_growth": sum(g["delta"] for g in listed_growths),
+        "listed_growths": listed_growths,
+        "unlowered_shrinks": unlowered_shrinks,
+        "new_oversize_files": new_oversize,
+        "violations": [t for _, t in violations],
+        "reminders": [t for _, t in reminders],
+        "depends_on": [],
+        "commits": commits_raw,
+        "is_draft": bool(pr.get("is_draft") or pr.get("isDraft") or False),
+        "mergeable": pr.get("mergeable") or pr.get("mergeable_state") or pr.get("mergeStateStatus") or "",
+        "needs_rebase": needs_rebase,
+        "merge_base": mb,
+        "base_sha": base_sha,
+        "approximate": approximate,
+        "duplicate_of": None,
+    }
+
+
+def normalize_commits(pr):
+    raw = pr.get("commits")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise FailClosed(f"PR #{pr.get('number', '?')} commits must be a list")
+    out = []
+    for c in raw:
+        if isinstance(c, str):
+            if not c:
+                continue
+            out.append(c)
+        elif isinstance(c, dict):
+            sha = c.get("oid") or c.get("sha") or c.get("commit") or ""
+            if isinstance(sha, dict):
+                sha = sha.get("oid") or sha.get("sha") or ""
+            if sha:
+                if not isinstance(sha, str):
+                    raise FailClosed(f"PR #{pr.get('number', '?')} commit SHA is not a string")
+                out.append(sha)
+        else:
+            raise FailClosed(f"PR #{pr.get('number', '?')} commit entry has invalid type")
+    return out
+
+
+def detect_dependencies(root, results, base_sha):
+    # Validate duplicate PR numbers explicitly.
+    seen = set()
+    for r in results:
+        n = r["number"]
+        if n in seen:
+            raise FailClosed(f"duplicate PR number: #{n}")
+        seen.add(n)
+
+    # Mark duplicates by identical head SHA (no dependency edge; later gets duplicate_of).
+    by_sha = {}
+    for r in results:
+        sha = r["head_sha"]
+        if sha in by_sha:
+            r["duplicate_of"] = by_sha[sha]["number"]
+        else:
+            by_sha[sha] = r
+
     for b in results:
         b_commits = set(normalize_commits(b))
         for a in results:
             if a["number"] == b["number"]:
                 continue
+            if a["head_sha"] == b["head_sha"]:
+                continue  # equal head SHAs: no dependency edge
+            if is_ancestor(root, a["head_sha"], base_sha):
+                continue  # already landed on base
             if a["head_sha"] in b_commits or is_ancestor(root, a["head_sha"], b["head_sha"]):
                 if a["number"] not in b["depends_on"]:
                     b["depends_on"].append(a["number"])
@@ -213,7 +482,13 @@ def detect_dependencies(root, results):
 
 
 def category_rank(classification):
-    return {"clean": 0, "listed-growth": 1, "unlowered-shrink": 2, "new-oversize": 3, "policy-violation": 4}.get(classification, 9)
+    return {
+        "clean": 0,
+        "listed-growth": 1,
+        "unlowered-shrink": 2,
+        "new-oversize": 3,
+        "policy-violation": 4,
+    }.get(classification, 9)
 
 
 def blast_radius(pr):
@@ -230,9 +505,11 @@ def wave_order(results):
             rev[d].add(n)
     ready = [n for n, d in indeg.items() if d == 0]
     ordered = []
+
     def key(n):
         r = by_num[n]
         return (category_rank(r["classification"]), blast_radius(r), n)
+
     while ready:
         ready.sort(key=key)
         pick = ready.pop(0)
@@ -259,60 +536,94 @@ def load_prs_json(path):
         if "prs" not in data:
             raise FailClosed(f"PR JSON object must contain 'prs' list: {path}")
         data = data["prs"]
-    if not isinstance(data, list) or any(not isinstance(x, dict) for x in data):
+    if not isinstance(data, list):
         raise FailClosed(f"PR JSON must be a list of objects: {path}")
+    for i, x in enumerate(data):
+        if not isinstance(x, dict):
+            raise FailClosed(f"PR JSON entry {i} is not an object")
     return data
-
-
-def ensure_local_head(root, pr):
-    head_sha = pr.get("head_sha") or pr.get("headRefOid") or ""
-    head_ref = pr.get("head_ref") or pr.get("headRefName") or ""
-    for candidate in (head_sha, head_ref):
-        if candidate and ref_exists(root, candidate):
-            return
-    number = pr.get("number")
-    for cmd in (
-        ["git", "-C", str(root), "fetch", "-q", "origin", f"pull/{int(number)}/head"] if number is not None else None,
-        ["git", "-C", str(root), "fetch", "-q", "origin", head_ref] if head_ref else None,
-        ["git", "-C", str(root), "fetch", "-q", "origin", head_sha] if head_sha else None,
-    ):
-        if not cmd:
-            continue
-        proc = subprocess.run(cmd, capture_output=True)
-        if proc.returncode == 0:
-            for candidate in (head_sha, head_ref):
-                if candidate and ref_exists(root, candidate):
-                    return
-    raise FailClosed(f"cannot fetch head for PR #{number} (head_sha={head_sha!r}, head_ref={head_ref!r})")
 
 
 def gh_json(args):
     try:
-        proc = subprocess.run(["gh"] + args, capture_output=True, text=True)
+        proc = subprocess.run(["gh"] + list(args), capture_output=True, text=True)
     except FileNotFoundError:
         raise FailClosed("gh not found")
     if proc.returncode != 0:
-        raise FailClosed(f"gh {' '.join(args)} failed: {(proc.stderr or proc.stdout).strip()}")
+        msg = (proc.stderr or proc.stdout).strip()
+        raise FailClosed(f"gh {' '.join(args)} failed: {msg}")
     try:
         return json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise FailClosed(f"gh {' '.join(args)} returned invalid JSON: {exc}")
 
 
-def load_prs_live(repo, root):
-    prs = gh_json(["pr", "list", "--repo", repo, "--state", "open", "--limit", "200",
+def ensure_local_head(root, pr):
+    # Only fetch by PR head SHA to refs/ratchet/pr/<n>. Never by branch name.
+    number = pr.get("number")
+    raw = pr.get("head_sha") or pr.get("headRefOid") or ""
+    sha = parse_hex_sha(raw, f"PR #{number} head SHA")
+    if number is None or isinstance(number, bool) or not isinstance(number, int):
+        raise FailClosed(f"PR number is not an integer: {number!r}")
+    target_ref = f"refs/ratchet/pr/{number}"
+    # If we already have the exact object, verify it.
+    rc, out, _ = git_optional(root, "rev-parse", "--verify", "--end-of-options", target_ref + "^{commit}")
+    if rc == 0 and out.decode("utf-8", "replace").strip().lower().startswith(sha.lower()[:7]):
+        # verify exact
+        full = out.decode("utf-8", "replace").strip()
+        if full.lower() == sha.lower() or sha.lower().startswith(full.lower()) or full.lower().startswith(sha.lower()):
+            # ensure it's the full sha match
+            pass
+    # Fetch only the pull ref
+    cmd = ["git", "-C", str(root), "fetch", "-q", "origin",
+           f"+refs/pull/{number}/head:{target_ref}"]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise FailClosed(f"cannot fetch head for PR #{number} ({sha}): {(proc.stderr or proc.stdout).strip()}")
+    resolved = resolve_ref(root, target_ref, f"fetched head for PR #{number}")
+    # verify matches expected SHA (allow prefix match if short sha given, but must match)
+    if not resolved.lower().startswith(sha.lower()) and not sha.lower().startswith(resolved.lower()):
+        raise FailClosed(f"fetched head for PR #{number} does not match expected SHA {sha} (got {resolved})")
+    # also ensure the object is exactly the expected one when full SHA provided
+    if len(sha) == 40 and resolved.lower() != sha.lower():
+        raise FailClosed(f"fetched head for PR #{number} does not match expected SHA {sha} (got {resolved})")
+    return resolved
+
+
+def base_branch_name_from_ref(base_ref):
+    if base_ref.startswith("refs/remotes/origin/"):
+        return base_ref[len("refs/remotes/origin/"):]
+    if base_ref.startswith("origin/"):
+        return base_ref[len("origin/"):]
+    if base_ref.startswith("refs/heads/"):
+        return base_ref[len("refs/heads/"):]
+    return base_ref
+
+
+def load_prs_live(repo, root, base_ref="origin/main"):
+    prs = gh_json(["pr", "list", "--repo", repo, "--state", "open",
+                   "--limit", str(PR_LIST_LIMIT),
                    "--json", "number,title,headRefOid,headRefName,isDraft,mergeable,baseRefName"])
     if not isinstance(prs, list):
         raise FailClosed("gh pr list returned non-list")
+    if len(prs) >= PR_LIST_LIMIT:
+        raise FailClosed(f"gh pr list returned {len(prs)} PRs (>= limit {PR_LIST_LIMIT}); refusing to truncate")
     out = []
     for pr in prs:
         if not isinstance(pr, dict):
             raise FailClosed("gh pr list returned malformed entry")
         number = pr.get("number")
+        if isinstance(number, bool) or not isinstance(number, int):
+            raise FailClosed(f"gh pr list returned non-integer PR number: {number!r}")
         detail = gh_json(["pr", "view", str(number), "--repo", repo,
                           "--json", "number,title,headRefOid,headRefName,isDraft,mergeable,commits,baseRefName"])
         if not isinstance(detail, dict):
             raise FailClosed(f"gh pr view {number} returned malformed data")
+        commits = detail.get("commits")
+        if commits is None:
+            commits = []
+        if not isinstance(commits, list):
+            raise FailClosed(f"gh pr view {number} returned malformed commits")
         out.append({
             "number": detail.get("number", number),
             "title": detail.get("title") or pr.get("title") or "",
@@ -321,11 +632,42 @@ def load_prs_live(repo, root):
             "is_draft": detail.get("isDraft", pr.get("isDraft", False)),
             "mergeable": detail.get("mergeable", pr.get("mergeable", "")),
             "baseRefName": detail.get("baseRefName") or pr.get("baseRefName") or "",
-            "commits": normalize_commits(detail),
+            "commits": normalize_commits({"number": number, "commits": commits}),
         })
+    # pin base ref to refs/ratchet/base and verify against API
+    base_branch = base_branch_name_from_ref(base_ref) or "main"
+    # If PRs report a baseRefName, prefer the common one (but keep it simple)
+    base_names = {p.get("baseRefName") for p in out if p.get("baseRefName")}
+    if len(base_names) == 1:
+        base_branch = next(iter(base_names))
+    elif base_names and base_branch_name_from_ref(base_ref) in ("origin/main", "main"):
+        # mixed bases; pick the ref's implied name
+        base_branch = base_branch_name_from_ref(base_ref)
+
+    # Fetch base into refs/ratchet/base ONLY (never update refs/remotes/origin/*)
+    fetch_cmd = ["git", "-C", str(root), "fetch", "-q", "origin",
+                 f"+refs/heads/{base_branch}:refs/ratchet/base"]
+    proc = subprocess.run(fetch_cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise FailClosed(f"cannot fetch base {base_branch}: {(proc.stderr or proc.stdout).strip()}")
+    local_base = resolve_ref(root, "refs/ratchet/base", f"base ref refs/ratchet/base")
+
+    api = gh_json(["api", f"repos/{repo}/git/ref/heads/{base_branch}"])
+    if not isinstance(api, dict):
+        raise FailClosed(f"gh api base ref returned malformed data for {base_branch}")
+    obj = api.get("object")
+    if not isinstance(obj, dict) or not isinstance(obj.get("sha"), str):
+        raise FailClosed(f"gh api base ref missing object.sha for {base_branch}")
+    remote_tip = parse_hex_sha(obj["sha"], f"gh api base ref {base_branch}")
+    if local_base.lower() != remote_tip.lower():
+        raise FailClosed(
+            f"base ref {base_branch} tip mismatch: local refs/ratchet/base={local_base} remote={remote_tip}"
+        )
+
     for pr in out:
-        ensure_local_head(root, pr)
-    return out
+        resolved = ensure_local_head(root, pr)
+        pr["head_sha"] = resolved
+    return out, "refs/ratchet/base"
 
 
 def render_json(report):
@@ -340,6 +682,7 @@ def render_markdown(report):
     lines = [
         "# Source-Size Ratchet PR Classification", "",
         f"- base ref: `{report['base_ref']}`",
+        f"- base sha: `{report.get('base_sha', '')}`",
         f"- baseline: `{report['baseline']}`",
         f"- PRs classified: {len(report['prs'])}", "",
         "## Wave Order", "",
@@ -350,24 +693,38 @@ def render_markdown(report):
         notes = [f"{g['path']} +{g['delta']} ({g['baseline']}->{g['head']})" for g in pr.get("listed_growths") or []]
         notes += [f"unlowered {s['path']} ({s['baseline']}->{s['head']})" for s in pr.get("unlowered_shrinks") or []]
         notes += [f"new oversize {o['path']} ({o['lines']})" for o in pr.get("new_oversize_files") or []]
+        if pr.get("needs_rebase"):
+            notes.append("needs_rebase")
+        if pr.get("duplicate_of") is not None:
+            notes.append(f"duplicate_of #{pr['duplicate_of']}")
+        if pr.get("approximate"):
+            notes.append("approximate: " + ",".join(pr["approximate"]))
         dep = ",".join(f"#{n}" for n in pr.get("depends_on") or []) or "-"
-        lines.append(f"| {i} | #{pr['number']} {_esc(pr.get('title',''))} | {pr['classification']} | {pr.get('net_listed_growth',0)} | {dep} | {_esc('; '.join(notes) if notes else '-')} |")
+        lines.append(
+            f"| {i} | #{pr['number']} {_esc(pr.get('title',''))} | {pr['classification']} | {pr.get('net_listed_growth',0)} | {dep} | {_esc('; '.join(notes) if notes else '-')} |"
+        )
     lines += ["", "## Details", ""]
     for pr in report["prs"]:
         dep = ",".join(f"#{n}" for n in pr.get("depends_on") or []) or "(none)"
         lines += [f"### PR #{pr['number']} — {_esc(pr.get('title',''))}", "",
                   f"- classification: **{pr['classification']}**",
                   f"- head: `{pr.get('head_sha','')}`",
+                  f"- merge_base: `{pr.get('merge_base','')}`",
+                  f"- base_sha: `{pr.get('base_sha','')}`",
+                  f"- needs_rebase: {str(bool(pr.get('needs_rebase'))).lower()}",
+                  f"- duplicate_of: {('#' + str(pr['duplicate_of'])) if pr.get('duplicate_of') is not None else '(none)'}",
                   f"- net listed growth: {pr.get('net_listed_growth',0)}",
                   f"- depends_on: {dep}"]
+        if pr.get("approximate"):
+            lines.append(f"- approximate: {', '.join('`' + p + '`' for p in pr['approximate'])}")
         if pr.get("listed_growths"):
             lines.append("- listed growths:")
             for g in pr["listed_growths"]:
                 lines.append(f"  - `{g['path']}`: baseline {g['baseline']} -> head {g['head']} (delta +{g['delta']})")
         if pr.get("unlowered_shrinks"):
             lines.append("- unlowered shrinks:")
-            for s in pr["unlowered_shrinks"]:
-                lines.append(f"  - `{s['path']}`: baseline {s['baseline']} -> head {s['head']} (delta {s['delta']}; lower row to {s['head']})")
+            for s_ in pr["unlowered_shrinks"]:
+                lines.append(f"  - `{s_['path']}`: baseline {s_['baseline']} -> head {s_['head']} (delta {s_['delta']}; lower row to {s_['head']})")
         if pr.get("new_oversize_files"):
             lines.append("- new oversize files:")
             for o in pr["new_oversize_files"]:
@@ -389,23 +746,28 @@ def build_report(root, baseline_path, base_ref, prs):
         baseline_rel = baseline_path.relative_to(root).as_posix()
     except ValueError:
         raise FailClosed(f"--baseline {baseline_path} is outside --root {root}; cannot read it at PR heads")
-    try:
-        git(root, "rev-parse", "--verify", "--end-of-options", base_ref + "^{commit}")
-    except FailClosed as exc:
-        raise FailClosed(f"base ref not found: {base_ref}: {exc}")
+    base_sha = resolve_ref(root, base_ref, f"base ref not found: {base_ref}")
     V.load_baseline(baseline_path)  # fail-closed early on malformed baseline
 
-    results = [classify_pr(root, baseline_rel, base_ref, pr) for pr in prs]
-    detect_dependencies(root, results)
+    results = [classify_pr(root, baseline_rel, base_ref, base_sha, pr) for pr in prs]
+    detect_dependencies(root, results, base_sha)
     ordered = wave_order(results)
     pub = [{k: v for k, v in r.items() if k != "commits"} for r in results]
     pub_order = [{k: v for k, v in r.items() if k != "commits"} for r in ordered]
-    return {"base_ref": base_ref, "baseline": baseline_rel, "prs": pub, "wave_order": pub_order}
+    return {
+        "base_ref": base_ref,
+        "base_sha": base_sha,
+        "baseline": baseline_rel,
+        "prs": pub,
+        "wave_order": pub_order,
+    }
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="classify-ratchet-prs.py",
-                                     description="Classify PRs by source-size ratchet risk and emit merge waves.")
+    parser = argparse.ArgumentParser(
+        prog="classify-ratchet-prs.py",
+        description="Classify PRs by source-size ratchet risk and emit merge waves.",
+    )
     parser.add_argument("--root", default=".", help="repository root (git worktree)")
     parser.add_argument("--baseline", default="docs/features-api/source-size-baseline.tsv")
     parser.add_argument("--base-ref", default="origin/main")
@@ -422,13 +784,18 @@ def main(argv=None):
         if args.prs_json and args.repo:
             raise FailClosed("use either --prs-json (offline) or --repo (live), not both")
         if args.repo:
-            prs = load_prs_live(args.repo, root)
+            prs, pinned_base = load_prs_live(args.repo, root, args.base_ref)
+            base_ref = pinned_base
         elif args.prs_json:
             prs = load_prs_json(args.prs_json)
+            base_ref = args.base_ref
         else:
             raise FailClosed("provide --prs-json (offline mode) or --repo (live mode)")
-        report = build_report(root, baseline, args.base_ref, prs)
+        report = build_report(root, baseline, base_ref, prs)
     except FailClosed as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 2
     sys.stdout.write(render_markdown(report) if args.format == "markdown" else render_json(report))
