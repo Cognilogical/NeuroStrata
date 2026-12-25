@@ -390,7 +390,15 @@ def _declared_names(root):
                 continue
             brace = index + 1
             header = []
-            while brace < len(tokens) and tokens[brace].text not in ("{", ";", ")", ","):
+            angle = 0
+            while brace < len(tokens) and tokens[brace].text not in ("{", ";"):
+                text = tokens[brace].text
+                if angle <= 0 and text in (")", ","):
+                    break
+                if text == "<":
+                    angle += 1
+                elif text in (">", ">>") and tokens[brace - 1].text not in ("-", "="):
+                    angle -= len(text)
                 if tokens[brace].text in ("(", "["):
                     brace = SPLIT.match_delim(tokens, brace)
                     continue
@@ -476,6 +484,35 @@ def _child_import_allowed(binding, source_bindings):
     return path[0] not in ("", "crate", "super", "self") and binding in source_bindings
 
 
+def _names_outside_uses(root, rel):
+    """Every identifier in *rel* that is not part of a `use` item."""
+    names, in_use = set(), False
+    for token in Source(root, rel).tokens:
+        if token.kind == "ident" and token.text == "use":
+            in_use = True
+        elif in_use:
+            in_use = token.text != ";"
+        elif token.kind == "ident":
+            names.add(token.text)
+    return names
+
+
+def _outside_tree(root):
+    """The build inputs the extraction has no reason to touch."""
+    root = Path(root)
+    paths = [root / name for name in ("Cargo.toml", "Cargo.lock", "build.rs")]
+    paths += sorted(root.glob("rust-toolchain*"))
+    for folder in ("src", ".cargo"):
+        paths += sorted((root / folder).rglob("*"))
+    tree = {}
+    for path in paths:
+        rel = path.relative_to(root).as_posix()
+        in_store = rel == "src/store/ladybug.rs" or rel.startswith("src/store/ladybug/")
+        if path.is_file() and not in_store:
+            tree[rel] = path.read_bytes()
+    return tree
+
+
 # -- the store module ----------------------------------------------------------
 
 
@@ -521,6 +558,11 @@ def _store_failures(base_root, head_root, helper_files):
         elif file == SOURCE:
             for binding in sorted(head - base, key=repr):
                 failures.append(f"{file}: new or repointed use: {_show(binding)}")
+            # A removed name that is still written would resolve somewhere else.
+            named = _names_outside_uses(head_root, file)
+            for binding in sorted(base - head, key=repr):
+                if (binding[3] or binding[2][-1]) in named:
+                    failures.append(f"{file}: removed use of a name still written: {_show(binding)}")
         elif head != base:
             changed = sorted(head ^ base, key=repr)[0]
             failures.append(f"{file}: use items changed: {_show(changed)}")
@@ -683,6 +725,8 @@ def check(base_root, head_root, methods):
         if base is None or head is None:
             failures.append(f"{name}: not a method of `impl {IMPL}`")
             continue
+        if helper_name != f"{name}_body":
+            failures.append(f"{name}: the helper must be named {name}_body, not {helper_name}")
         if helper_name in trait_names or helper_name in store_names:
             failures.append(
                 f"{helper_name}: this name is already a method on a trait or on {STORE_TYPE}"
@@ -701,6 +745,11 @@ def check(base_root, head_root, methods):
             failures.append(f"{file}: method {name} is not a helper named by the map")
 
     failures.extend(_store_failures(base_root, head_root, helper_files))
+
+    base_outside, head_outside = _outside_tree(base_root), _outside_tree(head_root)
+    for path in sorted(set(base_outside) | set(head_outside)):
+        if base_outside.get(path) != head_outside.get(path):
+            failures.append(f"file changed outside the store: {path}")
 
     base_tests, head_tests = _test_tree(base_root), _test_tree(head_root)
     for path in sorted(set(base_tests) | set(head_tests)):
@@ -723,15 +772,16 @@ def run_ci(base_ref, root):
     merge_base = MOVE._git(root, "merge-base", base_ref, "HEAD").stdout.strip()
     if not merge_base:
         raise GateError(f"no merge base between {base_ref} and HEAD")
-    maps = {
-        path: status
-        for status, path in MOVE._name_status(root, merge_base)
-        if MAP_PATH.match(path)
-    }
+    changes = MOVE._name_status(root, merge_base)
+    maps = {path: status for status, path in changes if MAP_PATH.match(path)}
     deleted = sorted(path for path, status in maps.items() if status == "D")
     if deleted:
         raise GateError(f"extraction map was deleted: {deleted[0]}")
     if not maps:
+        children = {f"{SPLIT.LAYOUT_CHILD_DIR_REL}/vector_store/{stem}.rs" for stem in LAYOUT}
+        added = sorted(path for status, path in changes if status == "A" and path in children)
+        if added:
+            raise GateError(f"{added[0]} is new but the change has no extraction map")
         print("no store extraction in this change")
         return 0
     if len(maps) > 1:

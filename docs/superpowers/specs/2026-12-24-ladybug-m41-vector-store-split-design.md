@@ -124,3 +124,8 @@ The issue says each stage starts from the merged previous one. M4.1 ships as one
 ## Entry condition
 
 M4 has met its acceptance and eval requirements. If its pull request is not merged yet, M4.1 stacks on the M4 branch and is retargeted after the merge. #886 is not a prerequisite; removing the exception here leaves it less to do.
+
+- R5 covers the build inputs too: nothing under `src/` outside the store, `Cargo.toml`, `Cargo.lock`, `build.rs`, `rust-toolchain*` or `.cargo/` changes.
+- R6: the helper is named `<method>_body`, so it cannot take the name of a trait method from another crate.
+- A `use` removed from `vector_store.rs` must not bind a name the file still writes.
+- E1: a new child file from the layout table with no extraction map fails the CI check.

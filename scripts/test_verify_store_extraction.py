@@ -623,6 +623,35 @@ class MapTest(GateCase):
         self.assertFails(self.gate(map_text=extraction_map({})), "methods")
 
 
+class OutsideTheStoreTest(GateCase):
+    def test_changed_source_outside_the_store_fails(self):
+        self.assertFails(
+            self.gate({"src/traits.rs": TRAITS + "// later\n"}), "src/traits.rs", "outside the store"
+        )
+
+    def test_changed_manifest_fails(self):
+        self.assertFails(self.gate({"Cargo.toml": "[package]\n"}), "Cargo.toml")
+
+    def test_helper_not_named_after_its_method_fails(self):
+        head = self.mutate_with("fn relocate_body(", "fn clone(")
+        head.update(self.delegation_with("self.relocate_body", "self.clone"))
+        renamed = extraction_map({"relocate": {"helper": "clone", "file": MUTATE}})
+        self.assertFails(self.gate(head, renamed), "relocate_body")
+
+    def test_trait_with_two_generics_is_still_read(self):
+        clash = TRAITS + "trait Two<T, U> {\n    fn relocate_body(&self);\n}\n"
+        self.assertFails(
+            self.gate(base={"src/traits.rs": clash}), "relocate_body", "already"
+        )
+
+    def test_removing_a_use_that_is_still_named_fails(self):
+        changed = self.source_with()
+        self.assertIn("use anyhow::Result;\n", changed)
+        self.assertFails(
+            self.gate({SOURCE: changed.replace("use anyhow::Result;\n", "")}), "removed use"
+        )
+
+
 class CiModeTest(GateCase):
     def setUp(self):
         super().setUp()
@@ -656,6 +685,16 @@ class CiModeTest(GateCase):
         write(self.repo, {MUTATE: FULL[MUTATE].replace("m.ns = '{}'", "m.namespace = '{}'")})
         self.commit("later edit")
         self.assertPasses(self.ci(), "no store extraction in this change")
+
+    def test_new_child_file_without_a_map_fails(self):
+        write(self.repo, FULL)
+        self.commit("no map")
+        self.assertFails(self.ci(), "no extraction map")
+
+    def test_map_under_a_name_the_pattern_misses_fails(self):
+        write(self.repo, {**FULL, "docs/superpowers/plans/m41-map.json": FULL_MAP})
+        self.commit("renamed map")
+        self.assertFails(self.ci(), "no extraction map")
 
     def test_all_eleven_extracted_passes(self):
         write(self.repo, {**FULL, MAP: FULL_MAP})
