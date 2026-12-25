@@ -797,11 +797,11 @@ jobs:
         shell: bash
         run: python3 scripts/verify-store-split.py layout --root . --enforce-cycles
 
-      # Size budgets for the files milestone M4 creates or grows. A file that
-      # does not exist yet is skipped.
+      # Size budgets for the files milestone M4 created or grew. Every one is
+      # required to exist.
       - name: Store split new-file size budgets
         shell: bash
-        run: python3 scripts/verify-store-split.py layout --root . --only src/store/ladybug/{intake,graph_read,files,search,lexical,vector_store}.rs
+        run: python3 scripts/verify-store-split.py layout --root . --only src/store/ladybug/{intake,graph_read,files,search,lexical,vector_store}.rs --require-all
 
       # Store move conservation gate. A PR that adds or modifies
       # docs/superpowers/plans/*-move-map.json (with its siblings

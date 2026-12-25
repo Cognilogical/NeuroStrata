@@ -9644,7 +9644,7 @@ class BaselineArtifactTests(unittest.TestCase):
         self.assertIn(
             "python3 scripts/verify-store-split.py layout --root . --only "
             "src/store/ladybug/{intake,graph_read,files,search,lexical,"
-            "vector_store}.rs\n",
+            "vector_store}.rs --require-all\n",
             scripts_job,
         )
         # Production moves are proven by the conservation gate. The pinned M1
