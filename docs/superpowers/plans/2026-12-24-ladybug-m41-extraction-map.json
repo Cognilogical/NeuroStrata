@@ -5,6 +5,14 @@
     "export_graph": {
       "helper": "export_graph_body",
       "file": "src/store/ladybug/vector_store/export.rs"
+    },
+    "relink_edges": {
+      "helper": "relink_edges_body",
+      "file": "src/store/ladybug/vector_store/relink.rs"
+    },
+    "rebind_declared_edges": {
+      "helper": "rebind_declared_edges_body",
+      "file": "src/store/ladybug/vector_store/relink.rs"
     }
   }
 }
