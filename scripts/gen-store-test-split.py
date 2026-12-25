@@ -33,40 +33,63 @@ def _load_parser(script_dir: Path):
     return module
 
 
+def _is_test_path(words: list[str]) -> bool:
+    """Whether an attribute's path ends in `test`, whatever follows it:
+    `test`, `tokio::test(..)`, `::tokio::test`. A `cfg` gate is not a test."""
+    path: list[str] = []
+    separated = True
+    for word in words:
+        if word in ("::", ":"):
+            separated = True
+        elif separated and word.isidentifier():
+            path.append(word)
+            separated = False
+        else:
+            break
+    return bool(path) and path[0] not in ("cfg", "cfg_attr") and path[-1] == "test"
+
+
+def _attr_words(tokens, i: int) -> tuple[list[str], int]:
+    """The words inside the attribute opening at `tokens[i]`, and its closing index."""
+    depth = 0
+    j = i + 1
+    words: list[str] = []
+    while j < len(tokens):
+        text = tokens[j].text
+        if text == "[":
+            depth += 1
+        elif text == "]":
+            depth -= 1
+            if depth == 0:
+                break
+        else:
+            words.append(text)
+        j += 1
+    return words, j
+
+
+def _opens_attr(tokens, i: int) -> bool:
+    return tokens[i].text == "#" and i + 1 < len(tokens) and tokens[i + 1].text == "["
+
+
 def _count_test_attrs(tokens) -> int:
     """Every test attribute in a file, wherever it sits, macro bodies included."""
     return sum(
         1
-        for i, token in enumerate(tokens)
-        if token.text == "#" and _has_test_attr(tokens[i : i + 8])
+        for i in range(len(tokens))
+        if _opens_attr(tokens, i) and _is_test_path(_attr_words(tokens, i)[0])
     )
 
 
 def _has_test_attr(tokens) -> bool:
     """Whether the token list carries a #[test] or #[tokio::test] attribute."""
     i = 0
-    n = len(tokens)
-    while i < n:
-        if tokens[i].text == "#" and i + 1 < n and tokens[i + 1].text == "[":
-            depth = 0
-            j = i + 1
-            words: list[str] = []
-            while j < n:
-                text = tokens[j].text
-                if text == "[":
-                    depth += 1
-                elif text == "]":
-                    depth -= 1
-                    if depth == 0:
-                        break
-                else:
-                    words.append(text)
-                j += 1
-            if words and words[0] == "test":
+    while i < len(tokens):
+        if _opens_attr(tokens, i):
+            words, end = _attr_words(tokens, i)
+            if _is_test_path(words):
                 return True
-            if len(words) >= 3 and words[0] == "tokio" and words[1] == "::" and words[2] == "test":
-                return True
-            i = j + 1
+            i = end + 1
         else:
             i += 1
     return False

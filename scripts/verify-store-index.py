@@ -200,14 +200,25 @@ def _has_test_attribute(tokens: list[Token]) -> bool:
     return False
 
 
+def _is_test_path(words: list[str]) -> bool:
+    """Whether an attribute's path ends in `test`, whatever follows it:
+    `test`, `tokio::test(..)`, `::tokio::test`. A `cfg` gate is not a test."""
+    path: list[str] = []
+    separated = True
+    for word in words:
+        if word in ("::", ":"):
+            separated = True
+        elif separated and word.isidentifier():
+            path.append(word)
+            separated = False
+        else:
+            break
+    return bool(path) and path[0] not in ("cfg", "cfg_attr") and path[-1] == "test"
+
+
 def _is_test_attr_inner(inner: list[Token]) -> bool:
-    """Whether attribute inner tokens are `test` or `tokio::test`."""
-    texts = [t.text for t in inner]
-    if texts == ["test"]:
-        return True
-    if texts == ["tokio", "::", "test"]:
-        return True
-    return False
+    """Whether attribute inner tokens declare a test."""
+    return _is_test_path([t.text for t in inner])
 
 
 def _is_cfg_test_attr(tokens: list[Token], hash_idx: int) -> int | None:

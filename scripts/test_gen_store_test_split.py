@@ -390,6 +390,29 @@ class UnplaceableTests(FixtureCase):
         self.assertFails(self.check(), "unplaceable test", "tests.rs")
 
 
+class TestAttributeSpellings(FixtureCase):
+    def test_a_test_under_any_spelling_needs_a_row(self):
+        original = (self.root / MODULE_ROOT).read_text(encoding="utf-8")
+        for attribute in ('#[tokio::test(flavor = "current_thread")]', "#[::tokio::test]"):
+            with self.subTest(attribute=attribute):
+                write(
+                    self.root,
+                    {MODULE_ROOT: f"{original}\n{attribute}\nasync fn spelled() {{}}\n"},
+                )
+                self.assertFails(self.check(), "unassigned", "spelled")
+
+
+    def test_a_test_behind_another_attribute_is_counted_once(self):
+        original = (self.root / MODULE_ROOT).read_text(encoding="utf-8")
+        write(
+            self.root,
+            {MODULE_ROOT: f"{original}\n#[cfg(unix)]\n#[test]\nfn gated() {{}}\n"},
+        )
+        result = self.check()
+        self.assertFails(result, "unassigned", "gated")
+        self.assertNotIn("unplaceable test", result[1])
+
+
 class DestinationRules(FixtureCase):
     def test_a_destination_in_an_area_the_areas_file_does_not_list_is_refused(self):
         table = table_with()

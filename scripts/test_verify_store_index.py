@@ -304,6 +304,34 @@ class SharedAndModuleFiles(FixtureTree):
         self.assert_out_rule("unmapped test file")
 
 
+TEST_SPELLINGS = (
+    '#[tokio::test(flavor = "current_thread")]',
+    "#[::tokio::test]",
+)
+
+
+class TestAttributeSpellings(FixtureTree):
+    def test_an_area_holding_only_such_a_test_is_not_empty(self):
+        for attribute in TEST_SPELLINGS:
+            with self.subTest(attribute=attribute):
+                self.build_clean()
+                self.write(
+                    "src/store/ladybug/tests/turn/one.rs",
+                    text(attribute, "async fn turn_one() {}"),
+                )
+                self.assert_out_clean()
+
+    def test_such_a_test_in_a_shared_helper_fails(self):
+        for attribute in TEST_SPELLINGS:
+            with self.subTest(attribute=attribute):
+                self.build_clean()
+                self.write(
+                    "src/store/ladybug/tests/common.rs",
+                    text(attribute, "async fn hidden() {}"),
+                )
+                self.assert_out_rule("test in shared module")
+
+
 class Mapping(FixtureTree):
     """Every file under the store belongs to exactly one area."""
 
