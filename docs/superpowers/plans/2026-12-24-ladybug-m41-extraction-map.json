@@ -13,6 +13,22 @@
     "rebind_declared_edges": {
       "helper": "rebind_declared_edges_body",
       "file": "src/store/ladybug/vector_store/relink.rs"
+    },
+    "begin_generation": {
+      "helper": "begin_generation_body",
+      "file": "src/store/ladybug/vector_store/generation.rs"
+    },
+    "publish_generation": {
+      "helper": "publish_generation_body",
+      "file": "src/store/ladybug/vector_store/generation.rs"
+    },
+    "publish_generation_cas_versioned": {
+      "helper": "publish_generation_cas_versioned_body",
+      "file": "src/store/ladybug/vector_store/generation.rs"
+    },
+    "abort_generation": {
+      "helper": "abort_generation_body",
+      "file": "src/store/ladybug/vector_store/generation.rs"
     }
   }
 }
