@@ -417,6 +417,10 @@ def main(argv: list[str]) -> int:
     try:
         old_list = parse_list_file(Path(args.old_list))
         new_list = parse_list_file(Path(args.new_list))
+        # An empty capture selects nothing on both sides, so nothing could drop.
+        for path, names in ((args.old_list, old_list), (args.new_list, new_list)):
+            if not names:
+                raise UnusableInput(f"empty list: {path}")
         old_ignored = parse_list_file(Path(args.old_ignored))
         new_ignored = parse_list_file(Path(args.new_ignored))
         base_suites = load_registry(Path(args.base_registry), "base registry")

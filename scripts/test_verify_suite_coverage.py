@@ -594,6 +594,15 @@ class UnusableInput(FixtureCase):
         world = self.busy_world().absent("--old-list")
         self.assertExit(world.run(), 2)
 
+    def test_a_runnable_list_with_no_test_names_is_unusable(self):
+        for flag in ("--old-list", "--new-list"):
+            for captured in ("", "error[E0432]: unresolved import\n"):
+                with self.subTest(flag=flag, captured=captured):
+                    world = self.busy_world().corrupt(flag, captured)
+                    result = world.run()
+                    self.assertExit(result, 2)
+                    self.assertMentions(result, "empty list")
+
     def test_a_malformed_head_registry_is_unusable(self):
         world = self.busy_world().corrupt("--registry", '{"version": 1, "suites": {')
         self.assertExit(world.run(), 2)

@@ -222,8 +222,21 @@ def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
 
     # Load the assignment table.
     table_path = root / args.assignments
+    # JSON keeps the last of two equal keys, so a second row would pass unseen.
+    repeated_rows: list[str] = []
+
+    def keep_pairs(pairs):
+        seen: set[str] = set()
+        for key, _ in pairs:
+            if key in seen:
+                repeated_rows.append(key)
+            seen.add(key)
+        return dict(pairs)
+
     try:
-        table = json.loads(table_path.read_text(encoding="utf-8"))
+        table = json.loads(
+            table_path.read_text(encoding="utf-8"), object_pairs_hook=keep_pairs
+        )
     except (OSError, json.JSONDecodeError) as exc:
         print(f"error: cannot read assignments table {args.assignments}: {exc}", file=sys.stderr)
         return 2
@@ -347,8 +360,12 @@ def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
         is_single = area_shapes[area_name]
         if is_single and len(parts) != 1:
             errors.append(f"bad destination: {full_path} -> {dest}")
-        elif not is_single and len(parts) != 2:
+        elif not is_single and (len(parts) != 2 or not parts[1]):
             errors.append(f"bad destination: {full_path} -> {dest}")
+
+    # Rule: one row for each key.
+    for key in sorted(set(repeated_rows)):
+        errors.append(f"duplicate row: {key}")
 
     # Rule: every area receives a row.
     areas_with_rows: set[str] = set()

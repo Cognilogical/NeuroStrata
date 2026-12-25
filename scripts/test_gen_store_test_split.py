@@ -433,6 +433,22 @@ class DestinationRules(FixtureCase):
         self.assertFails(self.check(), "bad destination", PLAIN_TEST, "turn")
 
 
+    def test_an_empty_topic_under_a_folder_area_is_refused(self):
+        table = table_with()
+        table["tests"][PLAIN_TEST] = "turn/"
+        self.write_table(table)
+        self.assertFails(self.check(), "bad destination", PLAIN_TEST)
+
+    def test_a_second_row_for_the_same_test_is_refused(self):
+        table = table_with()
+        self.write_table(table)
+        path = self.root / TABLE
+        repeated = f'"tests": {{{json.dumps(PLAIN_TEST)}: "no-such-area", '
+        written = path.read_text(encoding="utf-8")
+        path.write_text(written.replace('"tests": {', repeated, 1), encoding="utf-8")
+        self.assertFails(self.check(), "duplicate row", PLAIN_TEST)
+
+
 class UnusableInput(FixtureCase):
     """Exit 2 for input that cannot be used; 4.5 pins the code, not the wording."""
 

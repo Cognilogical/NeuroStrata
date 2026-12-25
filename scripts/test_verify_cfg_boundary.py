@@ -133,6 +133,7 @@ class CfgBoundaryTests(unittest.TestCase):
         for attribute in (
             "#[test]",
             "#[::tokio::test]",
+            "#[::core::prelude::v1::test]",
             '#[tokio::test(flavor = "current_thread")]',
         ):
             with self.subTest(attribute=attribute):

@@ -100,7 +100,8 @@ Selection: positional tokens before `--` minus `cargo test --locked --bin neuros
 otherwise) and no skip value matches it the same way. Commands without `--bin neurostrata-mcp` are skipped, but one naming a store
 test module is exit 2. Per suite: mapped old runnable selection ⊆ new runnable selection (`drop:`); the excess must be
 declared in `supersets.suites[<suite>].tests` (`undeclared:`); a declared name that is not an excess is `stale
-superset:`; the same three rules apply to ignored names via `.ignored`. Supersets schema:
+superset:`; the same three rules apply to ignored names via `.ignored`. A runnable list (`--old-list`, `--new-list`)
+with no test name is exit 2; the ignored lists may be empty. Supersets schema:
 `{"schema_version":1,"suites":{"<suite>":{"tests":[…],"ignored":[…]}}}`; a suite absent from it is an error only when
 it has an excess. Every suite in the base registry must exist in the head registry
 (`suite removed: <name>`). Rewritten filters have no identity to pair on, so commands are checked two ways, each
@@ -238,9 +239,9 @@ python3 -I scripts/gen-store-test-split.py check-table --root . \
 ```
 
 `check-table` is read-only and is this commit's proof that the table is complete: every test in the three sources has
-exactly one row (795 today: 575 + 158 + 62); every row names a test that exists (`unknown test`); every destination is
+exactly one row (795 today: 575 + 158 + 62; a repeated key is `duplicate row`); every row names a test that exists (`unknown test`); every destination is
 an area of `docs/features-api/store-areas.json` of the right shape (`bad destination`: a topic under a single-file area, a bare
-name for a folder area); no two sources share a full path (`duplicate test name`); every area receives a row (`empty
+name or an empty topic for a folder area); no two sources share a full path (`duplicate test name`); every area receives a row (`empty
 area in table`); every helper pin names a helper (`unknown helper`). Output `table: 795 tests, 22 areas, 126 files`;
 exit 0/1/2. Rows come from `area-names.txt` at `675ca3eb` with `area-assign.py:210-229`'s six overrides and nine merges
 applied, plus one row the plan predates: `local_macro_pattern_allowlisted_vec_preserves_open` →
