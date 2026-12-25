@@ -13,6 +13,7 @@ import argparse
 import importlib.util
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -514,31 +515,45 @@ def _check_expect(sites: list[dict], expect_doc: dict) -> list[str]:
         errors.append("unsorted: expect file sites are not in canonical order")
         return errors
 
-    expected_set = set(expected_pairs)
-    current_set = set(current_pairs)
+    # Several items share one key (`impl` blocks with the same methods, a
+    # `cfg(test)`/`cfg(not(test))` twin), so sites are counted, not collected.
+    expected_count = Counter(expected_pairs)
+    current_count = Counter(current_pairs)
 
-    for pair in sorted(current_set - expected_set):
+    for pair in sorted((current_count - expected_count).elements()):
         errors.append(f"missing site: {pair[1]} (at {pair[0]})")
-    for pair in sorted(expected_set - current_set):
+    for pair in sorted((expected_count - current_count).elements()):
         errors.append(f"unexpected site: {pair[1]} (at {pair[0]})")
 
-    current_cfg = {(s["path"], s["item"]): s["cfg"] for s in sites}
-    for entry in expect_doc["sites"]:
-        pair = (entry["path"], entry["item"])
-        if pair in current_cfg and "cfg" in entry and entry["cfg"] != current_cfg[pair]:
+    current_cfg = _cfg_by_pair(sites)
+    for pair, texts in _cfg_by_pair(expect_doc["sites"]).items():
+        if expected_count[pair] != current_count[pair]:
+            continue
+        if texts != current_cfg[pair]:
             errors.append(f"cfg changed: {pair[1]} (at {pair[0]})")
     return errors
 
 
+def _cfg_by_pair(sites: list[dict]) -> dict[tuple[str, str], list[str]]:
+    """The cfg texts of each key, order ignored; an entry may omit its text."""
+    texts: dict[tuple[str, str], list[str]] = {}
+    for entry in sites:
+        if "cfg" in entry:
+            texts.setdefault((entry["path"], entry["item"]), []).append(entry["cfg"])
+    return {pair: sorted(values) for pair, values in texts.items()}
+
+
 def _compute_changes(base_doc: dict, sites: list[dict]) -> dict:
     """The additions/removals from base_doc's sites to the current sites."""
-    base_pairs = set(_site_pairs(base_doc))
-    current_pairs = {(s["path"], s["item"]) for s in sites}
+    base_count = Counter(_site_pairs(base_doc))
+    current_count = Counter((s["path"], s["item"]) for s in sites)
     additions = [
-        {"path": p, "item": i} for p, i in sorted(current_pairs - base_pairs)
+        {"path": p, "item": i}
+        for p, i in sorted((current_count - base_count).elements())
     ]
     removals = [
-        {"path": p, "item": i} for p, i in sorted(base_pairs - current_pairs)
+        {"path": p, "item": i}
+        for p, i in sorted((base_count - current_count).elements())
     ]
     return {"additions": additions, "removals": removals}
 

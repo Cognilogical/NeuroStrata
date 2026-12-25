@@ -368,6 +368,35 @@ class CfgBoundaryTests(unittest.TestCase):
         self.assertTrue(errors, result.stderr)
         self.assertTrue(any("changes" in line for line in errors), result.stderr)
 
+    # Two gated members of one `impl` are two sites under the block's key.
+    DUPLICATE_KEY_ITEMS = (
+        "\npub struct Twin;\n\nimpl Twin {\n"
+        "    #[cfg(test)]\n    pub fn probe() {}\n\n"
+        "    #[cfg(not(test))]\n    pub fn live() {}\n}\n"
+    )
+
+    def test_a_site_file_accepts_the_tree_that_wrote_it_when_keys_repeat(self) -> None:
+        self.write_tree()
+        write(self.tree, "src/store/ladybug/turn.rs", CFG_BOUNDARY_TURN + self.DUPLICATE_KEY_ITEMS)
+        doc = self.sites_doc(self.tree, "twins.json")
+        expect = self.write_site_file(doc, "twins-expect.json")
+        result = run_cfg_boundary(self.tree, "--expect", str(expect))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_losing_one_of_two_sites_with_the_same_key_fails(self) -> None:
+        self.write_tree()
+        turn = "src/store/ladybug/turn.rs"
+        write(self.tree, turn, CFG_BOUNDARY_TURN + self.DUPLICATE_KEY_ITEMS)
+        doc = self.sites_doc(self.tree, "twins.json")
+        doc["changes"] = {"additions": [], "removals": []}
+        expect = self.write_site_file(doc, "twins-expect.json")
+        write(self.tree, turn, CFG_BOUNDARY_TURN + self.DUPLICATE_KEY_ITEMS.replace("    #[cfg(test)]\n    pub fn probe", "    pub fn probe"))
+        for flag, needle in (("--expect", "unexpected site"), ("--base", "changes")):
+            with self.subTest(flag=flag):
+                result = run_cfg_boundary(self.tree, flag, str(expect))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(needle, result.stderr)
+
     def test_new_root_test_mod_fails(self) -> None:
         self.write_tree()
         write(
