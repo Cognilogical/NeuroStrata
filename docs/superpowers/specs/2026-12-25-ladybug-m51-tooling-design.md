@@ -53,7 +53,19 @@ neurostrata-mcp -- --list` and `… -- --list --ignored`; parse by stripping `: 
   `--test` binaries (suites `tracked-upgrades`, `recall-fanout`, `semantic-evaluation`) and select nothing from the
   `--bin neurostrata-mcp` list.
 - **Exit codes**: new scripts 0 pass, 1 a rule failed, 2 unusable input; `verify-cfg-boundary.py` keeps
-  its host's 0/1. **Determinism**: artifacts sorted, LF, no timestamps, byte-identical between runs.
+  its host's 0/1 except that a site file (`--expect`/`--base`) that is not valid UTF-8 or repeats an object key
+  is 2. **Strict JSON**: every JSON input (registries, rename map, supersets, areas file, site files) is
+  read as UTF-8 and refuses a repeated object key with exit 2 and no traceback; the generator's assignment
+  table is the one exception, where a repeated key stays `duplicate row` (exit 1). **Determinism**:
+  artifacts sorted, LF, no timestamps, byte-identical between runs.
+- **Shared attribute spellings**: `scripts/store_rust_attrs.py` (loaded by path, registered in
+  `sys.modules` before `exec_module`, like the parser) is the one copy of the attribute readers used by
+  `verify-cfg-boundary.py`, `verify-store-index.py` and `gen-store-test-split.py`: raw identifiers
+  (`r#test`, `r#cfg`) normalize to their plain spelling, and `cfg(test,)` counts as exactly `cfg(test)`.
+- **Root test modules** are `#[cfg(test)] mod name;` declarations at root scope of `ladybug.rs` only — a mod
+  nested inside another mod does not count, whatever its leaf name.
+- **Unscannable sources**: `include!` anywhere in the store tree is refused (the scanners cannot see past
+  it; `module_path!`/`file!`/`line!` stay allowed), as is `#[path]` in `verify-store-index.py`.
 
 ## 4. Items
 
@@ -68,11 +80,14 @@ python3 -I scripts/verify-test-rename.py \
 ```
 
 Inputs: four list files and one map; output `names: <n> mapped, <m> ignored` or one `error: <rule>: <detail>` per
-problem; nothing written. Rules: each old name has one entry; no entry names a test absent from the old list; no two
-olds share a target; every target is in the new list; every new name is some target; mapped old-ignored equals
-new-ignored. Exit 0 clean; 1 a rule failed; 2 unusable input (missing file, empty list, repeated name in one file,
-malformed map). Messages: `unmapped:`, `dropped: <old> -> <target>`, `added: <new>`, `duplicate: <target> from <a>
-and <b>`, `newly ignored:`, `no longer ignored:`, `stale map entry:`.
+problem; nothing written. Rules: each old name has one entry — runnable and old-ignored alike, so an
+old-ignored name with no map entry is `unmapped:` too; no entry names a test absent from the old list; no two
+olds share a target; every target is in the new list; every new name is some target — runnable and new-ignored
+alike, so a new-ignored name no entry targets is `added:` even when it is absent from the new runnable list;
+mapped old-ignored equals new-ignored. Exit 0 clean; 1 a rule failed; 2 unusable input (missing file, empty
+list, repeated name in one file, malformed map, non-UTF-8 input, repeated key in the map). Messages: `unmapped:`,
+`dropped: <old> -> <target>`, `added: <new>`, `duplicate: <target> from <a> and <b>`, `newly ignored:`,
+`no longer ignored:`, `stale map entry:`.
 
 **Red-first fixtures** (temp dir of four lists, a map, one run): 1. clean three renames → 0. 2. dropped target → 1
 `dropped`. 3. added name → 1 `added`. 4. two olds, one target → 1 `duplicate`. 5. old with no entry → 1 `unmapped`. 6. mapped target ignored only at head → 1 `newly ignored`; 7. its mirror → 1. 8. key absent from old list → 1 `stale
@@ -96,19 +111,25 @@ python3 -I scripts/verify-suite-coverage.py \
 ```
 
 A command is split into words as a shell splits it. One that uses shell syntax (expansion, chaining, redirection,
-globs, comments, an open quote) or does not start with `cargo test` is exit 2. Selection: positional tokens before `--` minus `cargo test --locked --bin neurostrata-mcp`, plus `--exact` and
+globs, comments, an open quote) or does not start with `cargo test` is exit 2. Selection: positional tokens before `--` minus `cargo test --locked --bin neurostrata-mcp` (the `--bin=neurostrata-mcp` spelling works too), plus `--exact` and
 `--skip NAME` after `--`; a name is selected when a positional filter matches it (equality under `--exact`, substring
-otherwise) and no skip value matches it the same way. Commands without `--bin neurostrata-mcp` are skipped, but one naming a store
+otherwise) and no skip value matches it the same way. **At most one positional filter before `--`** (cargo accepts one
+TESTNAME); more than one is exit 2. An `=` form is accepted only on options that take a value (`--bin=`, `--test=`,
+`--skip=`, `--test-threads=`); on a flag — `--exact=…`, `--locked=…`, `--nocapture=…` — it is exit 2. Commands without
+`--bin neurostrata-mcp` are skipped, but one naming a store
 test module is exit 2. Per suite: mapped old runnable selection ⊆ new runnable selection (`drop:`); the excess must be
 declared in `supersets.suites[<suite>].tests` (`undeclared:`); a declared name that is not an excess is `stale
-superset:`; the same three rules apply to ignored names via `.ignored`. A runnable list (`--old-list`, `--new-list`)
-with no test name is exit 2; the ignored lists may be empty. Supersets schema:
+superset:`; the same three rules apply to ignored names via `.ignored` (an ignored-side gain is `undeclared:`, a declared
+ignored name that is not a gain is `stale superset:`). A runnable list (`--old-list`, `--new-list`)
+with no test name is exit 2; the ignored lists may be empty. All JSON inputs are strict (a repeated key or non-UTF-8
+input is exit 2). Supersets schema:
 `{"schema_version":1,"suites":{"<suite>":{"tests":[…],"ignored":[…]}}}`; a suite absent from it is an error only when
 it has an excess. Every suite in the base registry must exist in the head registry
 (`suite removed: <name>`). Rewritten filters have no identity to pair on, so commands are checked two ways, each
 reported as `command removed: <suite>: <command>`: a head suite with fewer commands than its base suite reports every
 base command it no longer holds verbatim; a base command that does not target `--bin neurostrata-mcp` must be held
-verbatim whatever the counts. Exit 1. Selection follows the test harness: `--exact`
+verbatim whatever the counts, so dropping one at an equal head count is reported too. Exit 1. Selection follows the
+test harness: `--exact`
 applies to skips as to filters, no positional filter selects every name, and a command naming neither `--bin` nor
 `--test` runs the binary too. Output `coverage: 33 suites, 14 affected`; exit 0/1/2.
 
@@ -132,25 +153,34 @@ python3 -I scripts/verify-cfg-boundary.py --root . \
 ```
 
 Here a **test file** is one under `tests.rs` or `tests/**` (`:3997-4002`), or the file of a root `#[cfg(test)]`
-module (the list in 4.4); the sibling test files are therefore test files. The gate is exactly
-`cfg(test)`, and an inline module does not make `ladybug.rs` a test file.
+module (the list in 4.4); the sibling test files are therefore test files. A **root test module** is a
+`#[cfg(test)] mod name;` declared at root scope of `ladybug.rs` — one nested inside another mod does not count,
+whatever its leaf name. The gate is exactly
+`cfg(test)` (`cfg(test,)` included), and an inline module does not make `ladybug.rs` a test file.
 
 A **site** is `(path, item key)` for every item whose attributes carry a `cfg` predicate mentioning `test` at any
 depth, predicate whitespace-collapsed; keys come from the existing scan (`:936-968`), e.g.
 `mod:store::ladybug::tests`. Hard rules: the root `mod tests;` (`ladybug.rs:9696-9697`) carries exactly one
 `#[cfg(test)]`; no `#[test]`/`#[tokio::test]` in a non-test file; no `use` in a non-test file names a
-test module (`super::tests`, `crate::store::ladybug::tests`) — tests may import tests, production may not; every
-site's key resolves. Delta rules with `--expect`: the current set equals the file's `sites`
-as a set and in canonical `(path, item)` order; with `--base`, `changes` describes exactly the difference. Site file:
+test module (`super::tests`, `crate::store::ladybug::tests`) — tests may import tests, production may not — and the
+`use` is read wherever it sits, module level or inside a fn body, const block or other block, with `self::super::…`
+resolved and no trailing `::self` printed, exempting only code gated exactly `cfg(test)`, the use itself or an
+enclosing module; every
+site's key resolves. `include!` anywhere in the store tree is refused (exit 1). Delta rules with `--expect`: the current set equals the file's `sites`
+as a set and in canonical `(path, item)` order, and a site present on both sides must carry the same `cfg` text
+(`cfg changed: <item>`); with `--base`, `changes` describes exactly the difference. Site file:
 `{"schema_version":1,"pinned_base":"675ca3eb","sites":[{"path","item","cfg"}],"changes":{"additions":[{"path","item"}],"removals":[…]}}`,
 committed next commit as `docs/superpowers/plans/2026-12-25-ladybug-m51-cfg-delta.json`. Exit 0/1 with
-`error: <rule>`; a malformed `--expect`/`--base` is 1, the parser's own convention. The layout schema and the host
+`error: <rule>`; a malformed `--expect`/`--base` is 1, the parser's own convention, while a site file that is not
+valid UTF-8 or repeats an object key is 2. The layout schema and the host
 script do not change.
 
 **Red-first fixtures** (temp trees): 1. today's tree, no `--expect` → 0,
 recording 15 root `#[cfg(test)]` mods. 2. `#[cfg(test)]` removed from `mod tests;` → 1. 3. a `#[test]` fn in
 `turn.rs` → 1. 4. `use super::tests::X;` in `turn.rs` → 1. 5. `--expect` missing a site → 1 `missing site`. 6. an
-extra site → 1 `unexpected site`. 7. unsorted `sites` → 1 `unsorted`. 8. `--base` plus a mismatched `changes` → 1. 9. a new `#[cfg(test)] mod extra;` at the root → 1. 10. malformed `--expect` JSON → 1. **Files**:
+extra site → 1 `unexpected site`. 7. unsorted `sites` → 1 `unsorted`. 8. `--base` plus a mismatched `changes` → 1. 9. a new `#[cfg(test)] mod extra;` at the root → 1 — with its file present this needs
+`--expect` (the new site is then `missing site`); without `--expect`, or with the module file missing
+(`unresolved site`), it fails on its own. 10. malformed `--expect` JSON → 1. **Files**:
 `scripts/verify-cfg-boundary.py`, `scripts/test_verify_cfg_boundary.py`.
 
 ### 4.4 `scripts/verify-store-index.py` and `docs/features-api/store-areas.json` (E11)
@@ -194,15 +224,18 @@ python3 -I scripts/verify-store-index.py index --root . --areas docs/features-ap
   --out docs/features-api/store-index.md
 ```
 
-Rules, each one `error: <rule>: <detail>`: `module_root` exists, holds no test attribute, and is within 2,000 lines
+Rules, each one `error: <rule>: <detail>`: `module_root` exists, holds no test attribute (reported as `test in
+module root`, not `oversize`), and is within 2,000 lines
 and 120,000 UTF-8 bytes; every file under `tests/**` sits inside exactly one area's `test` subtree (`unmapped test
 file`, `two areas`); every other `.rs` under the store is in some area's `production` or `untested` (`unmapped
 production`); the files of the modules in `root_test_modules` are test files, claimed by that list and not by
 `production` or `untested`; every listed path exists (`missing path`); every test file is within 2,000 lines and 120,000 bytes
 (`oversize`, fixtures for `tests.rs` and a helper file); an area's `test` holds at least one test attribute (`empty
 area`); an `untested` entry is refused when any test file contains a whole-word identifier the file declares and no other
-production file does (`refused untested`; name-based, may miss calls); every root `#[cfg(test)] mod` is in
-`root_test_modules` (`unknown root test module`); `--check` regenerates and compares bytes with `docs/features-api/store-index.md`
+production file does (`refused untested`; the declared names include `macro_rules!` and `union` names; name-based, may miss calls); every root-scope `#[cfg(test)] mod` is in
+`root_test_modules` (`unknown root test module`), and every `root_test_modules` entry is such a root declaration
+(`root test module not declared`); `include!` or a `#[path]` attribute anywhere in the store tree is exit 2; the areas
+file is strict JSON (repeated key, non-UTF-8 → exit 2); `--check` regenerates and compares bytes with `docs/features-api/store-index.md`
 (`hand-edited index`, first differing line named). The index lists, per area sorted, the test path, production files,
 sibling modules, untested entries with reasons and the run filter `store::ladybug::tests::<area>` — no test names, no
 counts; it proves mapping and existence, not usage.
@@ -241,10 +274,14 @@ python3 -I scripts/gen-store-test-split.py check-table --root . \
 ```
 
 `check-table` is read-only and is this commit's proof that the table is complete: every test in the three sources has
-exactly one row (795 today: 575 + 158 + 62; a repeated key is `duplicate row`); every row names a test that exists (`unknown test`); every destination is
+exactly one row (795 today: 575 + 158 + 62; a repeated key is `duplicate row`, exit 1 — the table is the one JSON
+input that keeps that rule instead of exit 2); every row names a test that exists (`unknown test`); every destination is
 an area of `docs/features-api/store-areas.json` of the right shape (`bad destination`: a topic under a single-file area, a bare
 name or an empty topic for a folder area); no two sources share a full path (`duplicate test name`); every area receives a row (`empty
-area in table`); every helper pin names a helper (`unknown helper`). Output `table: 795 tests, 22 areas, 126 files`;
+area in table`); every helper pin names a helper (`unknown helper`); every `sibling_modules` entry is one of the areas
+file's `root_test_modules` (`sibling not a root test module`, exit 1); a missing `module_root` or `root_test_modules`
+in the areas file is exit 2, not a default; `include!` anywhere in the scanned store tree is exit 2; the areas file
+itself is strict JSON (repeated key, non-UTF-8 → exit 2). Output `table: 795 tests, 22 areas, 126 files`;
 exit 0/1/2. Rows come from `area-names.txt` at `675ca3eb` with `area-assign.py:210-229`'s six overrides and nine merges
 applied, plus one row the plan predates: `local_macro_pattern_allowlisted_vec_preserves_open` →
 `source_guards/wal_census` (it sits beside the wal-census negative tests and calls
@@ -258,9 +295,11 @@ via `verify-store-index.py --out`. It refuses to run when a destination exists, 
 `check-table` fails; two runs on one base are byte-identical.
 
 `unplaceable test`: a source holds more test attributes than test functions (one written inside a macro), so the split
-would drop it. The coverage check refuses `--skip` before `--` and filters after it (exit 2), since it would misread
-them. The boundary check exempts a `use` only when its gate is exactly `cfg(test)`, and reads `use` items alone: a
-production path to a test module without `use` is left to the compiler.
+would drop it. The coverage check refuses `--skip` before `--` and filters after it (exit 2), refuses more than one
+positional filter before `--`, and accepts an `=` form only on value options (`--bin=`, `--test=`, `--skip=`,
+`--test-threads=`), since it would misread the rest. The boundary check exempts a `use` only when its gate is exactly
+`cfg(test)` — the use itself or an enclosing item or module — and reads `use` wherever it sits, not only as a module-level
+item: a production path to a test module without `use` is left to the compiler.
 
 **Red-first fixtures** (temp fixture repo, two sources, one table): 1. complete → 0. 2. one test unassigned → 1
 `unassigned`. 3. stale row → 1. 4. unknown area → 1. 5. bad destination → 1. 6. duplicate name → 1. 7. empty area →

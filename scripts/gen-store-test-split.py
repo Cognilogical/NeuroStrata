@@ -33,66 +33,35 @@ def _load_parser(script_dir: Path):
     return module
 
 
+def _load_attrs(script_dir: Path):
+    """Import the shared store_rust_attrs.py, registered in sys.modules first."""
+    attrs_path = script_dir / "store_rust_attrs.py"
+    spec = importlib.util.spec_from_file_location("store_rust_attrs", attrs_path)
+    if spec is None or spec.loader is None:
+        raise FileNotFoundError(f"cannot import store_rust_attrs: {attrs_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["store_rust_attrs"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def _is_test_path(words: list[str]) -> bool:
     """Whether an attribute's path ends in `test`, whatever follows it:
-    `test`, `tokio::test(..)`, `::tokio::test`. A `cfg` gate is not a test."""
-    path: list[str] = []
-    separated = True
-    for word in words:
-        if word in ("::", ":"):
-            separated = True
-        elif separated and word.isidentifier():
-            path.append(word)
-            separated = False
-        else:
-            break
-    return bool(path) and path[0] not in ("cfg", "cfg_attr") and path[-1] == "test"
-
-
-def _attr_words(tokens, i: int) -> tuple[list[str], int]:
-    """The words inside the attribute opening at `tokens[i]`, and its closing index."""
-    depth = 0
-    j = i + 1
-    words: list[str] = []
-    while j < len(tokens):
-        text = tokens[j].text
-        if text == "[":
-            depth += 1
-        elif text == "]":
-            depth -= 1
-            if depth == 0:
-                break
-        else:
-            words.append(text)
-        j += 1
-    return words, j
-
-
-def _opens_attr(tokens, i: int) -> bool:
-    return tokens[i].text == "#" and i + 1 < len(tokens) and tokens[i + 1].text == "["
+    `test`, `r#test`, `tokio::test(..)`, `::tokio::test`. A `cfg` gate is not."""
+    return _ATTRS.is_test_path(words)
 
 
 def _count_test_attrs(tokens) -> int:
     """Every test attribute in a file, wherever it sits, macro bodies included."""
-    return sum(
-        1
-        for i in range(len(tokens))
-        if _opens_attr(tokens, i) and _is_test_path(_attr_words(tokens, i)[0])
-    )
+    return _ATTRS.count_test_attrs(tokens)
 
 
 def _has_test_attr(tokens) -> bool:
     """Whether the token list carries a #[test] or #[tokio::test] attribute."""
-    i = 0
-    while i < len(tokens):
-        if _opens_attr(tokens, i):
-            words, end = _attr_words(tokens, i)
-            if _is_test_path(words):
-                return True
-            i = end + 1
-        else:
-            i += 1
-    return False
+    return _ATTRS.has_test_attribute(tokens)
+
+
+_ATTRS = _load_attrs(Path(__file__).resolve().parent)
 
 
 def _module_path_for_rel(rel: str) -> list[str]:
@@ -155,6 +124,11 @@ def _scan_root_lenient(parser, root: Path):
             raise VerifierError(
                 f"unsupported #[path] attribute at {rel}:{path_attr_lines[0]}"
             )
+        include_lines = _ATTRS.find_include_macro_lines(tokens)
+        if include_lines:
+            raise VerifierError(
+                f"unsupported include! macro at {rel}:{include_lines[0]}"
+            )
         module = parser.module_path_for_file(root, path)
         file_entries.append((len(module), rel, tokens, module))
     file_entries.sort(key=lambda entry: (entry[0], entry[1]))
@@ -209,20 +183,35 @@ def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
     root = Path(args.root).resolve()
     parser = _load_parser(script_dir)
 
-    # Load the areas file.
+    # Load the areas file (strict JSON: a repeated key is exit 2).
     areas_path = root / args.areas
     try:
-        areas_data = json.loads(areas_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"error: cannot read areas file {args.areas}: {exc}", file=sys.stderr)
+        areas_data = _ATTRS.load_strict_json(areas_path, "areas file")
+    except _ATTRS.StrictJsonError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 2
     if not isinstance(areas_data, dict) or not isinstance(areas_data.get("areas"), dict):
         print(f"error: areas file {args.areas} is malformed", file=sys.stderr)
         return 2
+    module_root_rel = areas_data.get("module_root")
+    if not isinstance(module_root_rel, str) or not module_root_rel:
+        print(
+            f"error: areas file {args.areas} is missing module_root", file=sys.stderr
+        )
+        return 2
+    root_test_modules_list = areas_data.get("root_test_modules")
+    if not isinstance(root_test_modules_list, list) or not all(
+        isinstance(m, str) and m for m in root_test_modules_list
+    ):
+        print(
+            f"error: areas file {args.areas} is missing root_test_modules",
+            file=sys.stderr,
+        )
+        return 2
+    root_test_modules = set(root_test_modules_list)
 
-    # Load the assignment table.
+    # Load the assignment table. A repeated key stays `duplicate row` (exit 1).
     table_path = root / args.assignments
-    # JSON keeps the last of two equal keys, so a second row would pass unseen.
     repeated_rows: list[str] = []
 
     def keep_pairs(pairs):
@@ -234,10 +223,19 @@ def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
         return dict(pairs)
 
     try:
-        table = json.loads(
-            table_path.read_text(encoding="utf-8"), object_pairs_hook=keep_pairs
+        table_text = table_path.read_bytes().decode("utf-8")
+    except OSError as exc:
+        print(f"error: cannot read assignments table {args.assignments}: {exc}", file=sys.stderr)
+        return 2
+    except UnicodeDecodeError as exc:
+        print(
+            f"error: assignments table {args.assignments} is not valid UTF-8: {exc}",
+            file=sys.stderr,
         )
-    except (OSError, json.JSONDecodeError) as exc:
+        return 2
+    try:
+        table = json.loads(table_text, object_pairs_hook=keep_pairs)
+    except json.JSONDecodeError as exc:
         print(f"error: cannot read assignments table {args.assignments}: {exc}", file=sys.stderr)
         return 2
     if not isinstance(table, dict) or not isinstance(table.get("tests"), dict):
@@ -252,14 +250,16 @@ def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
         return 2
 
     areas = areas_data["areas"]
-    module_root_rel = areas_data.get("module_root", "src/store/ladybug/tests.rs")
-    root_test_modules = set(areas_data.get("root_test_modules", []))
 
     # Collect sibling modules claimed by any area.
     sibling_modules: set[str] = set()
     for area in areas.values():
         if isinstance(area, dict):
-            sibling_modules.update(area.get("sibling_modules", []))
+            siblings = area.get("sibling_modules", [])
+            if isinstance(siblings, list):
+                sibling_modules.update(
+                    s for s in siblings if isinstance(s, str)
+                )
 
     # Source modules: root test modules no area claims as a sibling.
     source_module_names = root_test_modules - sibling_modules
@@ -305,6 +305,10 @@ def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
                 duplicates.append(key[3:])
 
     errors: list[str] = []
+
+    # Rule: every sibling_modules entry is one of the root test modules.
+    for sibling in sorted(sibling_modules - root_test_modules):
+        errors.append(f"sibling not a root test module: {sibling}")
 
     # Rule: every test attribute in a source belongs to a test that was placed.
     # A test made by a macro is no `fn` item, so the split would drop it.

@@ -174,6 +174,20 @@ class CfgBoundaryTests(unittest.TestCase):
         )
         self.assert_stray_test_fails("src/store/ladybug.rs")
 
+    def test_a_precise_capture_bound_does_not_hide_the_body_after_it(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN
+            + "\npub fn capture<'a>(x: &'a u8) -> impl Sized + use<'a> {\n"
+            + "    use super::tests::seed;\n"
+            + "    x\n}\n",
+        )
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("test import in production file", result.stderr)
+
     def sites_doc(self, root: Path, name: str) -> dict:
         path = self.artifacts / name
         result = run_cfg_boundary(root, "--out", str(path))
@@ -402,6 +416,464 @@ class CfgBoundaryTests(unittest.TestCase):
             ("src/store/ladybug.rs", f"mod:store::ladybug::{CFG_BOUNDARY_SIBLING_MODULE}"),
             pairs,
         )
+
+
+# ---------------------------------------------------------------------------
+# Defect-family fixtures: shared attribute spellings (store_rust_attrs.py),
+# root-scope-only test modules, include! refusal, block-level `use` imports,
+# strict site-file JSON, `cfg changed:` under --expect.
+# ---------------------------------------------------------------------------
+
+
+class SharedAttrsModule(unittest.TestCase):
+    """scripts/store_rust_attrs.py, loaded by path: one shared spelling module."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+
+        path = Path(__file__).resolve().parent / "store_rust_attrs.py"
+        spec = importlib.util.spec_from_file_location("store_rust_attrs", path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["store_rust_attrs"] = module
+        spec.loader.exec_module(module)
+        cls.attrs = module
+        cls.parser = module.load_parser()
+
+    def bodies(self, text):
+        return list(self.attrs.iter_attr_bodies(self.parser.tokenize(text)))
+
+    def test_raw_identifiers_normalize(self):
+        self.assertEqual(self.attrs.norm_ident("r#test"), "test")
+        self.assertEqual(self.attrs.norm_ident("r#cfg"), "cfg")
+        self.assertEqual(self.attrs.norm_ident("test"), "test")
+
+    def test_cfg_test_spellings_are_exact(self):
+        for attr in (
+            "#[cfg(test)]",
+            "#[cfg(test,)]",
+            "#[cfg( test )]",
+            "#[r#cfg(test)]",
+            "#[cfg(r#test)]",
+            "#[cfg(r#test,)]",
+        ):
+            with self.subTest(attr=attr):
+                bodies = self.bodies(attr + "\nfn f() {}")
+                self.assertEqual(len(bodies), 1, attr)
+                self.assertTrue(self.attrs.is_exact_cfg_test(bodies[0]), attr)
+
+    def test_wider_gates_are_not_exact(self):
+        for attr in (
+            '#[cfg(any(test, feature = "x"))]',
+            "#[cfg(test, unix)]",
+            "#[cfg(not(test))]",
+            "#[cfg(test = 1)]",
+        ):
+            with self.subTest(attr=attr):
+                bodies = self.bodies(attr + "\nfn f() {}")
+                self.assertFalse(self.attrs.is_exact_cfg_test(bodies[0]), attr)
+
+    def test_test_attribute_spellings(self):
+        for attr in (
+            "#[test]",
+            "#[r#test]",
+            "#[tokio::test]",
+            "#[::tokio::test]",
+            '#[tokio::test(flavor = "current_thread")]',
+        ):
+            with self.subTest(attr=attr):
+                bodies = self.bodies(attr + "\nfn f() {}")
+                self.assertTrue(self.attrs.is_test_attribute(bodies[0]), attr)
+        for attr in ("#[cfg(test)]", "#[cfg_attr(test, test)]", "#[ignore]"):
+            with self.subTest(attr=attr):
+                bodies = self.bodies(attr + "\nfn f() {}")
+                self.assertFalse(self.attrs.is_test_attribute(bodies[0]), attr)
+
+    def test_include_macro_lines_skip_other_location_macros_and_strings(self):
+        tokens = self.parser.tokenize(
+            'include!("x.rs");\nmodule_path!();\nlet s = "include!(y)";\n'
+        )
+        self.assertEqual(self.attrs.find_include_macro_lines(tokens), [1])
+
+    def test_strict_json_rejects_duplicate_keys_and_bad_encoding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.json"
+            path.write_text('{"a": 1, "a": 2}\n', encoding="utf-8")
+            with self.assertRaises(self.attrs.StrictJsonError) as ctx:
+                self.attrs.load_strict_json(path, "fixture")
+            self.assertEqual(ctx.exception.kind, "duplicate", ctx.exception)
+            path.write_bytes(b'{"a": "\xff\xfe"}')
+            with self.assertRaises(self.attrs.StrictJsonError) as ctx:
+                self.attrs.load_strict_json(path, "fixture")
+            self.assertEqual(ctx.exception.kind, "encoding", ctx.exception)
+            path.write_text('{"a": 1}\n', encoding="utf-8")
+            doc = self.attrs.load_strict_json(path, "fixture")
+            self.assertEqual(doc, {"a": 1})
+
+
+class AttributeSpellingFixtures(unittest.TestCase):
+    """cfg(test,) and r# spellings through the CLI."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.tree = self.root / "repo"
+        self.artifacts = self.root / "artifacts"
+        self.artifacts.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write_tree(self) -> None:
+        write_cfg_boundary_tree(self.tree)
+
+    def test_a_root_mod_gated_cfg_test_comma_is_exactly_one_gate(self):
+        self.write_tree()
+        write(self.tree, "src/store/ladybug.rs", "mod turn;\n\n#[cfg(test,)]\nmod tests;\n")
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_raw_spellings_of_cfg_and_test_are_recognized(self):
+        for attr in ("#[r#cfg(test)]", "#[cfg(r#test)]", "#[cfg(r#test,)]"):
+            with self.subTest(attr=attr):
+                self.write_tree()
+                write(
+                    self.tree,
+                    "src/store/ladybug.rs",
+                    f"mod turn;\n\n{attr}\nmod tests;\n",
+                )
+                result = run_cfg_boundary(self.tree)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                out = self.artifacts / "sites.json"
+                doc_result = run_cfg_boundary(self.tree, "--out", str(out))
+                self.assertEqual(doc_result.returncode, 0, doc_result.stderr)
+                doc = json.loads(out.read_text(encoding="utf-8"))
+                self.assertIn(
+                    "mod:store::ladybug::tests", {s["item"] for s in doc["sites"]}
+                )
+
+    def test_a_raw_test_attribute_in_a_production_file_fails(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN + "\n#[r#test]\nfn stray() {}\n",
+        )
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("test attribute in production file", result.stderr)
+
+
+class RootModuleScope(unittest.TestCase):
+    """Only a mod declared at root scope of ladybug.rs is a root test module."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tree = Path(self._tmp.name) / "repo"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_a_nested_cfg_test_mod_does_not_exempt_the_same_leaf_production_file(self):
+        write_cfg_boundary_tree(self.tree)
+        write(
+            self.tree,
+            "src/store/ladybug.rs",
+            "mod turn;\n\n#[cfg(test)]\nmod tests;\n\nmod outer {\n"
+            "    #[cfg(test)]\n    mod turn;\n}\n",
+        )
+        write(self.tree, "src/store/ladybug/outer/turn.rs", "pub fn helper() {}\n")
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN + "\n#[test]\nfn stray() {}\n",
+        )
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(
+            "test attribute in production file: src/store/ladybug/turn.rs",
+            result.stderr,
+        )
+
+
+class IncludeMacroRefusal(unittest.TestCase):
+    """The scanners cannot see past include!: refuse it in the store tree."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tree = Path(self._tmp.name) / "repo"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_an_include_macro_at_module_level_is_refused(self):
+        write_cfg_boundary_tree(self.tree)
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN + '\ninclude!("generated.rs");\n',
+        )
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("include!", result.stderr)
+        self.assertIn("src/store/ladybug/turn.rs", result.stderr)
+
+    def test_an_include_macro_inside_a_fn_body_is_refused(self):
+        write_cfg_boundary_tree(self.tree)
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            "pub fn tick() -> i32 {\n    include!(\"generated.rs\");\n    1\n}\n",
+        )
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("include!", result.stderr)
+
+    def test_a_location_macro_that_is_not_include_is_allowed(self):
+        write_cfg_boundary_tree(self.tree)
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN + "\npub fn where_am_i() -> &'static str {\n    module_path!()\n}\n",
+        )
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class BlockLevelUseImports(unittest.TestCase):
+    """A `use` of a test module inside any block of a production file fails."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tree = Path(self._tmp.name) / "repo"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write_tree(self) -> None:
+        write_cfg_boundary_tree(self.tree)
+
+    def run_tree(self):
+        return run_cfg_boundary(self.tree)
+
+    def test_a_use_of_a_test_module_inside_a_fn_body_fails(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN
+            + "\npub fn uses_tests() -> i32 {\n    use super::tests::seed;\n    seed()\n}\n",
+        )
+        result = self.run_tree()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(
+            "test import in production file: src/store/ladybug/turn.rs", result.stderr
+        )
+        self.assertIn("super::tests", result.stderr)
+
+    def test_a_use_inside_a_const_block_fails(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN
+            + "\npub const SEED: i32 = {\n    use super::tests::seed;\n    seed()\n};\n",
+        )
+        result = self.run_tree()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("test import in production file", result.stderr)
+
+    def test_use_self_super_tests_resolves_to_the_test_module(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN
+            + "\npub fn uses_tests() -> i32 {\n    use self::super::tests::seed;\n    seed()\n}\n",
+        )
+        result = self.run_tree()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("test import in production file", result.stderr)
+        self.assertIn("self::super::tests", result.stderr)
+
+    def test_the_error_does_not_print_a_trailing_self(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN
+            + "\npub fn uses_tests() -> i32 {\n    use super::tests::{self, seed};\n    seed()\n}\n",
+        )
+        result = self.run_tree()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        import_lines = [
+            line for line in result.stderr.splitlines() if "test import" in line
+        ]
+        self.assertTrue(import_lines, result.stderr)
+        self.assertIn("super::tests", import_lines[0])
+        self.assertNotIn("::self", import_lines[0])
+
+    def test_a_cfg_test_gated_fn_body_is_exempt(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN
+            + "\n#[cfg(test)]\npub fn helper() -> i32 {\n    use super::tests::seed;\n    seed()\n}\n",
+        )
+        result = self.run_tree()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_an_enclosing_cfg_test_module_is_exempt(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN
+            + "\n#[cfg(test)]\nmod inner {\n    use crate::store::ladybug::tests::seed;\n}\n",
+        )
+        result = self.run_tree()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_an_ungated_enclosing_module_is_not_exempt(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN
+            + "\nmod inner {\n    use crate::store::ladybug::tests::seed;\n}\n",
+        )
+        result = self.run_tree()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("test import in production file", result.stderr)
+
+    def test_a_wider_gate_on_the_enclosing_module_is_not_exempt(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN
+            + '\n#[cfg(any(test, feature = "probe"))]\nmod inner {\n    use crate::store::ladybug::tests::seed;\n}\n',
+        )
+        result = self.run_tree()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("test import in production file", result.stderr)
+
+
+class StrictJsonSiteFiles(unittest.TestCase):
+    """A repeated key or non-UTF-8 site file is exit 2, without a traceback."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.tree = self.root / "repo"
+        self.artifacts = self.root / "artifacts"
+        self.artifacts.mkdir()
+        write_cfg_boundary_tree(self.tree)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_a_repeated_key_in_an_expect_file_is_exit_two(self):
+        broken = self.artifacts / "dup.json"
+        broken.write_text(
+            '{"schema_version": 1, "sites": [{"path": "p", "path": "q", "item": "i"}]}\n',
+            encoding="utf-8",
+        )
+        result = run_cfg_boundary(self.tree, "--expect", str(broken))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("repeated", result.stderr)
+
+    def test_a_non_utf8_base_file_is_exit_two_without_a_traceback(self):
+        broken = self.artifacts / "bad.json"
+        broken.write_bytes(b'{"schema_version": 1, "sites": [], "x": "\xff"}')
+        result = run_cfg_boundary(self.tree, "--base", str(broken))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_malformed_json_stays_exit_one(self):
+        broken = self.artifacts / "broken.json"
+        broken.write_text('{"schema_version": 1, "sites": [\n', encoding="utf-8")
+        result = run_cfg_boundary(self.tree, "--expect", str(broken))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+
+class ExpectCfgText(unittest.TestCase):
+    """--expect also compares each site's cfg text."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.tree = self.root / "repo"
+        self.artifacts = self.root / "artifacts"
+        self.artifacts.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_a_site_whose_cfg_text_differs_is_reported_as_cfg_changed(self):
+        write_cfg_boundary_tree(self.tree)
+        out = self.artifacts / "sites.json"
+        result = run_cfg_boundary(self.tree, "--out", str(out))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        doc = json.loads(out.read_text(encoding="utf-8"))
+        changed = None
+        for site in doc["sites"]:
+            if site["item"] == "fn:store::ladybug::turn::read_attempts":
+                changed = site
+        self.assertIsNotNone(changed, doc)
+        changed["cfg"] = 'any(test, feature = "probe")'
+        expect = self.artifacts / "expect.json"
+        expect.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        result = run_cfg_boundary(self.tree, "--expect", str(expect))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"cfg changed: {changed['item']}", result.stderr)
+
+
+class RootTestModCountAndExpect(unittest.TestCase):
+    """Untested rules: two gates on the root mod; a new root mod under --expect."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.artifacts = self.root / "artifacts"
+        self.artifacts.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_two_cfg_test_attributes_on_the_root_test_mod_fail(self):
+        tree = self.root / "repo"
+        write_cfg_boundary_tree(tree)
+        write(tree, "src/store/ladybug.rs", "mod turn;\n\n#[cfg(test)]\n#[cfg(test)]\nmod tests;\n")
+        result = run_cfg_boundary(tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("mod tests", result.stderr)
+
+    def test_a_new_root_test_mod_with_its_file_fails_under_expect(self):
+        base_tree = self.root / "base"
+        head_tree = self.root / "head"
+        write_cfg_boundary_tree(base_tree)
+        write_cfg_boundary_tree(head_tree)
+        out = self.artifacts / "base-sites.json"
+        result = run_cfg_boundary(base_tree, "--out", str(out))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expect = self.artifacts / "expect.json"
+        expect.write_text(out.read_text(encoding="utf-8"), encoding="utf-8")
+        write(
+            head_tree,
+            "src/store/ladybug.rs",
+            CFG_BOUNDARY_ROOT + "\n#[cfg(test)]\nmod extra;\n",
+        )
+        write(head_tree, "src/store/ladybug/extra.rs", "#[test]\nfn extra_one() {}\n")
+        # Without --expect the new root test module and its file pass.
+        plain = run_cfg_boundary(head_tree)
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        result = run_cfg_boundary(head_tree, "--expect", str(expect))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("missing site: mod:store::ladybug::extra", result.stderr)
 
 
 if __name__ == "__main__":
