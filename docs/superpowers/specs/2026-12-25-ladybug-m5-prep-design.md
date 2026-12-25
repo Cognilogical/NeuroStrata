@@ -47,9 +47,11 @@ hash, no current item has that key (so it cannot return as a same-key addition),
 The base item must be kind `mod`, test-only at base through itself or an enclosing module
 (`_test_only`, `:633-652`) with no current item in that module or below it, or kind `use`, whose
 enclosing module is test-only at base and holds no current item in it or below. Any other kind is
-refused, as is a root `#[cfg(test)] use`, because the root is never emptied. Every top-level key other
-than `additions`, `changes` and `removals` is refused too; all eleven committed deltas carry only the
-first two, so none breaks.
+refused, as is a root `#[cfg(test)] use`, because the root is never emptied. Every top-level key other than
+`additions`, `changes`, `removals` and the descriptive keys committed deltas carry (`schema_version`,
+`issue`, `milestone`, `base_commit`, `description`, `upstream`) is refused. A removal entry covers its own
+item only; everything else a removed module held is still accounted for by a rename or a change. A module gated only by an
+`#![cfg(test)]` inside its own file cannot be removed; the gate fails closed on it.
 
 **Red first.** Part A, runs now: add a fixture to `scripts/test_verify_store_move.py` — base with
 `#[cfg(test)] mod x;` holding one test, head deleting the declaration and the file, a delta listing the
@@ -256,7 +258,7 @@ blank line, then the header passes `rustfmt --check`; the `}` after the blank li
 **Files.** `scripts/check-impl-spans.py` (new), `scripts/test_check_impl_spans.py` (new),
 `.github/workflows/ci.yml` (one step), `src/store/ladybug.rs`.
 **Acceptance.** `python3 -I scripts/check-impl-spans.py` exits 0; `git diff --numstat --
-src/store/ladybug.rs` shows `4 0`, and `git diff -U0` two hunks of two added lines each; the formatter
+src/store/ladybug.rs` shows `4 0`, and `git diff -U0` four one-line additions; the formatter
 check is clean; governed lane: `cargo check --all-targets --locked` passes and the `--list` output is
 identical to the base's. **Rollback.** Revert; four lines.
 
