@@ -131,7 +131,8 @@ python3 -I scripts/verify-cfg-boundary.py --root . \
 ```
 
 Here a **test file** is one under `tests.rs` or `tests/**` (`:3997-4002`), or the file of a root `#[cfg(test)]`
-module (the list in 4.4); the sibling test files are therefore test files.
+module (the list in 4.4); the sibling test files are therefore test files. The gate is exactly
+`cfg(test)`, and an inline module does not make `ladybug.rs` a test file.
 
 A **site** is `(path, item key)` for every item whose attributes carry a `cfg` predicate mentioning `test` at any
 depth, predicate whitespace-collapsed; keys come from the existing scan (`:936-968`), e.g.

@@ -182,10 +182,8 @@ def _root_test_modules(verifier, items, tokens_by_key) -> set[str]:
             continue
         tokens = tokens_by_key[item["key"]]
         for body in _iter_attr_bodies(verifier, tokens):
-            pred = _cfg_predicate_tokens(body)
-            if pred is None:
-                continue
-            if not _predicate_mentions_test(verifier, pred):
+            # A wider gate such as any(test, ..) also builds in production.
+            if not _is_exact_cfg_test(body):
                 continue
             name = item["key"].rsplit("::", 1)[-1]
             result.add(f"{ROOT_MODULE}::{name}")
@@ -203,7 +201,8 @@ def _test_file_set(verifier, items, tokens_by_key) -> set[str]:
             test_files.add(item["file"])
     # Files of root #[cfg(test)] modules.
     for mod_path in _root_test_modules(verifier, items, tokens_by_key):
-        test_files.update(module_files.get(mod_path, set()))
+        # An inline module's items sit in the root file, which stays production.
+        test_files.update(module_files.get(mod_path, set()) - {ROOT_REL})
     return test_files
 
 

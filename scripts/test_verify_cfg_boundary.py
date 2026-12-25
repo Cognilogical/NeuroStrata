@@ -147,6 +147,33 @@ class CfgBoundaryTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("test attribute in production file", result.stderr)
 
+    def assert_stray_test_fails(self, rel: str) -> None:
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"test attribute in production file: {rel}", result.stderr)
+
+    def test_a_root_module_that_also_builds_outside_tests_is_not_a_test_file(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug.rs",
+            CFG_BOUNDARY_ROOT
+            + '\n#[cfg(any(test, feature = "probe"))]\nmod probe;\n',
+        )
+        write(self.tree, "src/store/ladybug/probe.rs", "#[test]\nfn stray() {}\n")
+        self.assert_stray_test_fails("src/store/ladybug/probe.rs")
+
+    def test_an_inline_test_module_does_not_exempt_the_file_around_it(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug.rs",
+            CFG_BOUNDARY_ROOT
+            + "\n#[cfg(test)]\nmod helpers {\n    pub fn seed() {}\n}\n"
+            + "\n#[test]\nfn stray() {}\n",
+        )
+        self.assert_stray_test_fails("src/store/ladybug.rs")
+
     def sites_doc(self, root: Path, name: str) -> dict:
         path = self.artifacts / name
         result = run_cfg_boundary(root, "--out", str(path))
