@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
-import json
 import re
 import sys
 from pathlib import Path
@@ -32,6 +31,16 @@ if _spec is None or _spec.loader is None:
 _verify = importlib.util.module_from_spec(_spec)
 sys.modules["verify_store_split"] = _verify
 _spec.loader.exec_module(_verify)
+
+# The shared attribute spellings (r# idents, cfg(test,)), also by path.
+_attrs_spec = importlib.util.spec_from_file_location(
+    "store_rust_attrs", SCRIPT_DIR / "store_rust_attrs.py"
+)
+if _attrs_spec is None or _attrs_spec.loader is None:
+    raise SystemExit("cannot import store_rust_attrs.py")
+_attrs = importlib.util.module_from_spec(_attrs_spec)
+sys.modules["store_rust_attrs"] = _attrs
+_attrs_spec.loader.exec_module(_attrs)
 
 Token = _verify.Token
 VerifierError = _verify.VerifierError
@@ -74,9 +83,9 @@ def load_areas(path: Path) -> dict:
     if not path.is_file():
         raise UnusableInput(f"missing areas file: {path}")
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise UnusableInput(f"malformed areas file {path}: {exc}") from exc
+        doc = _attrs.load_strict_json(path, "areas file")
+    except _attrs.StrictJsonError as exc:
+        raise UnusableInput(str(exc)) from exc
     if not isinstance(doc, dict):
         raise UnusableInput(f"malformed areas file {path}: top level must be an object")
     if doc.get("schema_version") != 1:
@@ -182,65 +191,32 @@ def _file_byte_count(path: Path) -> int:
 
 def _has_test_attribute(tokens: list[Token]) -> bool:
     """Whether the token stream contains #[test] or #[tokio::test]."""
-    i = 0
-    n = len(tokens)
-    while i < n:
-        if tokens[i].text == "#" and i + 1 < n and tokens[i + 1].text == "[":
-            try:
-                close = match_delim(tokens, i + 1)
-            except VerifierError:
-                i += 1
-                continue
-            inner = tokens[i + 2 : close - 1]
-            if _is_test_attr_inner(inner):
-                return True
-            i = close
-            continue
-        i += 1
-    return False
+    return _attrs.has_test_attribute(tokens)
 
 
 def _is_test_path(words: list[str]) -> bool:
     """Whether an attribute's path ends in `test`, whatever follows it:
-    `test`, `tokio::test(..)`, `::tokio::test`. A `cfg` gate is not a test."""
-    path: list[str] = []
-    separated = True
-    for word in words:
-        if word in ("::", ":"):
-            separated = True
-        elif separated and word.isidentifier():
-            path.append(word)
-            separated = False
-        else:
-            break
-    return bool(path) and path[0] not in ("cfg", "cfg_attr") and path[-1] == "test"
+    `test`, `r#test`, `tokio::test(..)`, `::tokio::test`. A `cfg` gate is not."""
+    return _attrs.is_test_path(words)
 
 
 def _is_test_attr_inner(inner: list[Token]) -> bool:
     """Whether attribute inner tokens declare a test."""
-    return _is_test_path([t.text for t in inner])
+    return _attrs.is_test_attribute(inner)
 
 
 def _is_cfg_test_attr(tokens: list[Token], hash_idx: int) -> int | None:
-    """If tokens[hash_idx] starts #[cfg(test)], return the index after the
-    closing bracket; otherwise None."""
-    n = len(tokens)
-    if hash_idx + 1 >= n or tokens[hash_idx + 1].text != "[":
-        return None
-    try:
-        close = match_delim(tokens, hash_idx + 1)
-    except VerifierError:
-        return None
-    inner = tokens[hash_idx + 2 : close - 1]
-    texts = [t.text for t in inner]
-    # cfg(test) or cfg( test )
-    if texts == ["cfg", "(", "test", ")"]:
-        return close
-    return None
+    """If tokens[hash_idx] starts exactly #[cfg(test)] (cfg(test,) included),
+    return the index after the closing bracket; otherwise None."""
+    return _attrs.is_cfg_test_attr_at(tokens, hash_idx)
 
 
 def find_root_cfg_test_mods(root: Path) -> list[str]:
-    """Find all root-level #[cfg(test)] mod declarations in ladybug.rs."""
+    """Find all ROOT-scope #[cfg(test)] mod declarations in ladybug.rs.
+
+    Only declarations at brace depth 0 count: a `#[cfg(test)] mod x;` nested
+    inside another mod is not a root test module.
+    """
     ladybug_path = root / STORE_ROOT_REL
     if not ladybug_path.is_file():
         return []
@@ -249,8 +225,18 @@ def find_root_cfg_test_mods(root: Path) -> list[str]:
     mods: list[str] = []
     i = 0
     n = len(tokens)
+    depth = 0
     while i < n:
-        if tokens[i].text == "#":
+        tok = tokens[i]
+        if tok.text == "{":
+            depth += 1
+            i += 1
+            continue
+        if tok.text == "}":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and tok.text == "#":
             after = _is_cfg_test_attr(tokens, i)
             if after is not None:
                 # Skip visibility modifiers between the attribute and `mod`
@@ -289,15 +275,15 @@ def find_root_cfg_test_mods(root: Path) -> list[str]:
 
 def _declared_idents(tokens: list[Token]) -> set[str]:
     """Collect identifiers declared by items in the token stream:
-    fn, struct, enum, trait, type, const, static, mod names, and method
-    names inside impl blocks."""
+    fn, struct, enum, union, trait, type, const, static, mod names,
+    macro_rules! names, and method names inside impl blocks."""
     idents: set[str] = set()
     i = 0
     n = len(tokens)
     while i < n:
         tok = tokens[i]
         text = tok.text
-        if text in ("fn", "struct", "enum", "trait", "type", "const", "static", "mod"):
+        if text in ("fn", "struct", "enum", "union", "trait", "type", "const", "static", "mod"):
             j = i + 1
             # Skip `mut` after `static`
             if text == "static" and j < n and tokens[j].text == "mut":
@@ -311,6 +297,13 @@ def _declared_idents(tokens: list[Token]) -> set[str]:
                 j += 1
             if j < n and tokens[j].kind == "ident":
                 idents.add(_normalized_ident_text(tokens[j].text))
+        if (
+            _normalized_ident_text(text) == "macro_rules"
+            and i + 2 < n
+            and tokens[i + 1].text == "!"
+            and tokens[i + 2].kind == "ident"
+        ):
+            idents.add(_normalized_ident_text(tokens[i + 2].text))
         i += 1
     # Also collect method names inside impl blocks
     idents.update(_impl_method_names(tokens))
@@ -378,7 +371,11 @@ def _all_idents_in_file(path: Path) -> set[str]:
 
 
 def check_rules(root: Path, areas_doc: dict) -> list[RuleFailure]:
-    """Run all rules. Returns a list of failures (empty means pass)."""
+    """Run all rules. Returns a list of failures (empty means pass).
+
+    Raises UnusableInput when the store tree carries source the scanners
+    cannot see (`include!` or a `#[path]` attribute).
+    """
     failures: list[RuleFailure] = []
     module_root_rel = areas_doc["module_root"]
     root_test_modules = set(areas_doc["root_test_modules"])
@@ -424,18 +421,41 @@ def check_rules(root: Path, areas_doc: dict) -> list[RuleFailure]:
             if _has_test_attribute(tokens):
                 failures.append(
                     RuleFailure(
-                        "oversize",
+                        "test in module root",
                         f"{module_root_rel} holds a test attribute (module_root must hold none)",
                     )
                 )
         except (UnicodeDecodeError, VerifierError) as exc:
             failures.append(
-                RuleFailure("oversize", f"{module_root_rel} cannot be parsed: {exc}")
+                RuleFailure(
+                    "module root cannot be parsed",
+                    f"{module_root_rel}: {exc}",
+                )
             )
 
     # -- Scan the store tree -------------------------------------------------
     rs_files = _collect_rs_files(root)
     rel_files = {_rel(root, p): p for p in rs_files}
+
+    # The scanners cannot see past include! or #[path]: refuse both.
+    for rel in sorted(rel_files):
+        path = rel_files[rel]
+        try:
+            tokens = tokenize(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as exc:
+            raise UnusableInput(f"cannot read store file {rel}: {exc}") from exc
+        except VerifierError as exc:
+            raise UnusableInput(f"cannot parse store file {rel}: {exc}") from exc
+        path_attr_lines = _verify._find_path_attributes(tokens)
+        if path_attr_lines:
+            raise UnusableInput(
+                f"unsupported #[path] attribute at {rel}:{path_attr_lines[0]}"
+            )
+        include_lines = _attrs.find_include_macro_lines(tokens)
+        if include_lines:
+            raise UnusableInput(
+                f"unsupported include! macro at {rel}:{include_lines[0]}"
+            )
 
     # Classify each file
     root_test_module_files: dict[str, str] = {}  # module name -> rel path
@@ -631,10 +651,13 @@ def check_rules(root: Path, areas_doc: dict) -> list[RuleFailure]:
                     )
                     break
 
-    # -- Rule: every root #[cfg(test)] mod is in root_test_modules ----------
+    # -- Rule: every root #[cfg(test)] mod is in root_test_modules, and every
+    #    listed root_test_modules entry IS an actual root #[cfg(test)] mod ----
     actual_root_mods = set(find_root_cfg_test_mods(root))
     for mod_name in sorted(actual_root_mods - root_test_modules):
         failures.append(RuleFailure("unknown root test module", mod_name))
+    for mod_name in sorted(root_test_modules - actual_root_mods):
+        failures.append(RuleFailure("root test module not declared", mod_name))
 
     return failures
 
@@ -705,11 +728,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         areas_doc = load_areas(areas_path)
+        failures = check_rules(root, areas_doc)
     except UnusableInput as exc:
         print(str(exc), file=sys.stderr)
         return 2
-
-    failures = check_rules(root, areas_doc)
     if failures:
         for f in failures:
             print(str(f))

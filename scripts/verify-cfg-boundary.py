@@ -2,8 +2,10 @@
 """Verify the cfg(test) boundary of the ladybug store (spec section 4.3).
 
 Imports the tokenizer, module tree, item scan and test-file predicate from
-verify-store-split.py by path; writes no second parser. Exit 0 pass, 1 a rule
-failed or the input is unusable.
+verify-store-split.py by path; the attribute spellings come from the shared
+store_rust_attrs.py, also by path; writes no second parser. Exit 0 pass,
+1 a rule failed or the input is unusable in the host's sense, 2 a site file is
+not valid UTF-8 or repeats an object key.
 """
 from __future__ import annotations
 
@@ -15,12 +17,15 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 VERIFIER_PATH = SCRIPT_DIR / "verify-store-split.py"
+ATTRS_PATH = SCRIPT_DIR / "store_rust_attrs.py"
 PINNED_BASE = "675ca3eb"
 ROOT_REL = "src/store/ladybug.rs"
+CHILD_DIR_REL = "src/store/ladybug"
 ROOT_MODULE = "store::ladybug"
 TESTS_MODULE = "store::ladybug::tests"
 
 _verifier = None
+_attrs = None
 
 
 def load_verifier():
@@ -40,98 +45,73 @@ def load_verifier():
     return module
 
 
+def load_attrs():
+    """Import the shared store_rust_attrs.py, registered before exec_module."""
+    global _attrs
+    if _attrs is not None:
+        return _attrs
+    if not ATTRS_PATH.is_file():
+        raise FileNotFoundError(f"missing shared attribute module: {ATTRS_PATH}")
+    spec = importlib.util.spec_from_file_location("store_rust_attrs", ATTRS_PATH)
+    if spec is None or spec.loader is None:
+        raise FileNotFoundError(f"cannot import store_rust_attrs: {ATTRS_PATH}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["store_rust_attrs"] = module
+    spec.loader.exec_module(module)
+    _attrs = module
+    return module
+
+
 class BoundaryError(Exception):
-    """A deterministic, user-facing boundary failure."""
+    """A deterministic, user-facing boundary failure (exit 1)."""
+
+
+class UnusableSiteInput(Exception):
+    """A site file is not valid UTF-8 or repeats an object key (exit 2)."""
 
 
 def _norm(verifier, text: str) -> str:
-    return verifier._normalized_ident_text(text)
+    return load_attrs().norm_ident(text)
 
 
 # ---------------------------------------------------------------------------
-# Attribute parsing over item tokens
+# Attribute parsing over item tokens (shared spellings in store_rust_attrs)
 # ---------------------------------------------------------------------------
 
 
 def _iter_attr_bodies(verifier, tokens):
     """Yield the token list inside each #[...] attribute in *tokens*."""
-    i = 0
-    n = len(tokens)
-    while i < n:
-        if (
-            tokens[i].text == "#"
-            and i + 1 < n
-            and tokens[i + 1].text == "["
-        ):
-            close = verifier.match_delim(tokens, i + 1)
-            yield tokens[i + 2 : close - 1]
-            i = close
-        else:
-            i += 1
+    yield from load_attrs().iter_attr_bodies(tokens)
 
 
 def _attr_path_idents(body) -> list[str]:
     """Idents forming the attribute path, e.g. ['tokio', 'test']."""
-    idents: list[str] = []
-    expect_ident = True
-    for tok in body:
-        if tok.kind == "ident":
-            if expect_ident:
-                idents.append(tok.text)
-                expect_ident = False
-        elif tok.text == "::":
-            expect_ident = True
-        else:
-            break
-    return idents
+    return load_attrs().attr_path_idents(body)
 
 
 def _cfg_predicate_tokens(body):
     """Token list inside cfg(...) if *body* is a cfg attribute, else None."""
-    if not body or body[0].kind != "ident" or body[0].text != "cfg":
-        return None
-    if len(body) < 2 or body[1].text != "(":
-        return None
-    # body[-1] is the closing ')'
-    return body[2:-1]
+    return load_attrs().cfg_predicate_tokens(body)
 
 
 def _predicate_mentions_test(verifier, pred_tokens) -> bool:
     """Whether the cfg predicate mentions the ident `test` at any depth."""
-    for tok in pred_tokens:
-        if tok.kind == "ident" and _norm(verifier, tok.text) == "test":
-            return True
-    return False
+    return load_attrs().predicate_mentions_test(pred_tokens)
 
 
 def _collapse_pred(pred_tokens) -> str:
-    """Whitespace-collapsed predicate text."""
-    return "".join(tok.text for tok in pred_tokens)
+    """Whitespace-collapsed predicate text, raw identifiers normalized."""
+    return load_attrs().collapse_pred(pred_tokens)
 
 
 def _is_exact_cfg_test(body) -> bool:
-    """Whether *body* is exactly cfg(test)."""
-    pred = _cfg_predicate_tokens(body)
-    if pred is None or len(pred) != 1:
-        return False
-    return pred[0].kind == "ident" and pred[0].text == "test"
+    """Whether *body* is exactly cfg(test) — `cfg(test,)` included."""
+    return load_attrs().is_exact_cfg_test(body)
 
 
 def _is_test_attribute(body) -> bool:
     """Whether *body* is a #[test] / #[tokio::test]-style attribute."""
-    if body and body[0].text == "::":
-        body = body[1:]
-    if not body:
-        return False
-    first = body[0]
-    if first.kind != "ident":
-        return False
-    if first.text in ("cfg", "cfg_attr"):
-        return False
-    idents = _attr_path_idents(body)
-    if not idents:
-        return False
-    return idents[-1] == "test"
+    return load_attrs().is_test_attribute(body)
 
 
 # ---------------------------------------------------------------------------
@@ -175,17 +155,22 @@ def _build_module_files(items) -> dict[str, set[str]]:
 
 
 def _root_test_modules(verifier, items, tokens_by_key) -> set[str]:
-    """Module paths of root #[cfg(test)] mod declarations in ladybug.rs."""
+    """Module paths of #[cfg(test)] mod declarations at ROOT scope of
+    ladybug.rs. A mod nested inside another mod (module deeper than
+    store::ladybug) does not count: its leaf name must not exempt the
+    unrelated production file of the same name."""
     result: set[str] = set()
     for item in items:
         if item["kind"] != "mod" or item["file"] != ROOT_REL:
+            continue
+        if item["module"] != ROOT_MODULE:
             continue
         tokens = tokens_by_key[item["key"]]
         for body in _iter_attr_bodies(verifier, tokens):
             # A wider gate such as any(test, ..) also builds in production.
             if not _is_exact_cfg_test(body):
                 continue
-            name = item["key"].rsplit("::", 1)[-1]
+            name = _norm(verifier, item["key"].rsplit("::", 1)[-1])
             result.add(f"{ROOT_MODULE}::{name}")
             break
     return result
@@ -264,60 +249,184 @@ def _check_test_attributes(verifier, items, tokens_by_key, test_files) -> list[s
     return errors
 
 
+def _store_rs_files(root_arg) -> list[Path]:
+    """ladybug.rs plus every .rs under src/store/ladybug/."""
+    root = Path(root_arg)
+    files = [root / ROOT_REL]
+    child = root / CHILD_DIR_REL
+    if child.is_dir():
+        files.extend(sorted(child.rglob("*.rs")))
+    return [path for path in files if path.is_file()]
+
+
+def _check_no_include_macros(verifier, root_arg) -> list[str]:
+    """`include!` hides source from the scanners: refuse it in the store tree."""
+    attrs = load_attrs()
+    errors: list[str] = []
+    root = Path(root_arg)
+    for path in _store_rs_files(root_arg):
+        rel = path.relative_to(root).as_posix()
+        try:
+            tokens = verifier.tokenize(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, verifier.VerifierError):
+            continue  # the item scan reports unreadable files itself
+        for line in attrs.find_include_macro_lines(tokens):
+            errors.append(f"unsupported include! macro at {rel}:{line}")
+    return errors
+
+
 def _resolve_use_path(module: str, path: tuple[str, ...]) -> str | None:
-    """Resolve a use path against *module*; None if unresolvable."""
-    if not path:
+    """Resolve a use path against *module*; None if unresolvable.
+
+    Leading `self` is the current module, each `super` pops one segment,
+    `crate` resets to the root, and a bare ident path is relative to the
+    current module. A trailing `self` or `*` segment is dropped.
+    """
+    attrs = load_attrs()
+    parts = [attrs.norm_ident(part) for part in path]
+    if parts and parts[-1] in ("self", "*"):
+        parts = parts[:-1]
+    if not parts:
         return None
-    parts = list(path)
-    head = parts[0]
-    if head == "crate":
-        return "::".join(parts[1:])
-    if head == "self":
-        return "::".join([module] + parts[1:]) if len(parts) > 1 else module
-    if head == "super":
+    if parts[0] == "crate":
+        current: list[str] = []
+        rest = parts[1:]
+    else:
         current = module.split("::") if module else []
-        idx = 0
-        while idx < len(parts) and parts[idx] == "super":
+        rest = parts
+    for part in rest:
+        if part == "super":
             if not current:
                 return None
             current.pop()
-            idx += 1
-        return "::".join(current + parts[idx:])
-    # A bare ident path: relative to the current module.
-    return "::".join([module] + parts)
+        elif part == "self":
+            continue
+        elif part == "crate":
+            current = []
+        else:
+            current.append(part)
+    return "::".join(current)
 
 
-def _check_use_imports(verifier, items, tokens_by_key, test_files, prefixes) -> list[str]:
-    """No unconditional use in a non-test file names a test module."""
+def _shown_use_path(path: tuple[str, ...]) -> str:
+    """The use path as written, without a trailing `::self` or `::*`."""
+    attrs = load_attrs()
+    parts = [attrs.norm_ident(part) for part in path]
+    if parts and parts[-1] in ("self", "*"):
+        parts = parts[:-1]
+    return "::".join(parts)
+
+
+def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes) -> list[str]:
+    """Every `use` in the file — module level and inside any block — that
+    names a test module, unless the use or an enclosing item is gated exactly
+    cfg(test)."""
     errors: list[str] = []
-    for item in items:
-        if item["kind"] != "use" or item["file"] in test_files:
+    frames: list[list] = []  # [gate_exact_cfg_test, mod_name_or_None]
+    pending: list = []  # attribute bodies seen since the last item
+    pending_mod: str | None = None
+    modstack = list(base_module)
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok.text == "#" and i + 1 < n and tokens[i + 1].text == "[":
+            close = verifier.match_delim(tokens, i + 1)
+            pending.append(tokens[i + 2 : close - 1])
+            i = close
             continue
-        tokens = tokens_by_key[item["key"]]
-        # A use that is itself cfg(test)-gated is test code, not production.
-        if any(_is_exact_cfg_test(body) for body in _iter_attr_bodies(verifier, tokens)):
+        if tok.text == "{":
+            gate = any(_is_exact_cfg_test(body) for body in pending)
+            frames.append([gate, pending_mod])
+            if pending_mod is not None:
+                modstack.append(pending_mod)
+            pending = []
+            pending_mod = None
+            i += 1
             continue
-        pairs = verifier._import_words(tokens)
-        words = [word for word, _ in pairs]
-        if "use" not in words:
+        if tok.text == "}":
+            if frames:
+                _gate, name = frames.pop()
+                if name is not None and modstack and modstack[-1] == name:
+                    modstack.pop()
+            pending = []
+            pending_mod = None
+            i += 1
             continue
-        line = pairs[words.index("use")][1]
-        try:
-            leaves, _ = verifier._use_tree(words, words.index("use") + 1, ())
-        except Exception:
-            continue
-        for path, _renamed in leaves:
-            if not path or path[-1] == "*":
-                path = path[:-1] if path and path[-1] == "*" else path
-            resolved = _resolve_use_path(item["module"], tuple(path))
-            if resolved is None:
+        if (
+            tok.text == "mod"
+            and i + 1 < n
+            and tokens[i + 1].kind == "ident"
+        ):
+            name = _norm(verifier, tokens[i + 1].text)
+            j = i + 2
+            while j < n and (tokens[j].text == "#" or tokens[j].kind == "doc"):
+                if tokens[j].text == "#" and j + 1 < n and tokens[j + 1].text == "[":
+                    j = verifier.match_delim(tokens, j + 1)
+                else:
+                    j += 1
+            if j < n and tokens[j].text == "{":
+                pending_mod = name
+                i = j  # the `{` branch pushes the frame
                 continue
-            if _module_is_test(resolved, prefixes):
-                shown = "::".join(path)
-                errors.append(
-                    f"test import in production file: {item['file']}:{line}: "
-                    f"use {shown} names test module {resolved}"
+            i += 2
+            continue
+        # `use<..>` is a capture bound on a return type, not an import.
+        if tok.text == "use" and i + 1 < n and tokens[i + 1].text != "<":
+            j = i + 1
+            while j < n and tokens[j].text != ";":
+                j += 1
+            pairs = verifier._import_words(tokens[i : j + 1])
+            words = [word for word, _line in pairs]
+            if "use" in words:
+                try:
+                    leaves, _ = verifier._use_tree(words, words.index("use") + 1, ())
+                except Exception:
+                    leaves = []
+                exempt = any(_is_exact_cfg_test(body) for body in pending) or any(
+                    frame[0] for frame in frames
                 )
+                module = "::".join(modstack)
+                for path, _renamed in leaves:
+                    resolved = _resolve_use_path(module, tuple(path))
+                    if (
+                        resolved is not None
+                        and not exempt
+                        and _module_is_test(resolved, prefixes)
+                    ):
+                        errors.append(
+                            f"test import in production file: {rel}:{tok.line}: "
+                            f"use {_shown_use_path(tuple(path))} names test module "
+                            f"{resolved}"
+                        )
+            pending = []
+            i = j + 1
+            continue
+        if tok.text == ";":
+            pending = []
+            i += 1
+            continue
+        i += 1
+    return errors
+
+
+def _check_use_imports(verifier, root_arg, test_files, prefixes) -> list[str]:
+    """No use in a non-test file names a test module — module level or inside
+    a fn body, const block or other block."""
+    errors: list[str] = []
+    root = Path(root_arg)
+    for path in _store_rs_files(root_arg):
+        rel = path.relative_to(root).as_posix()
+        if rel in test_files:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"cannot read {rel}: {exc}")
+            continue
+        tokens = verifier.tokenize(text)
+        base_module = verifier.module_path_for_file(root, path)
+        errors.extend(_walk_file_uses(verifier, rel, base_module, tokens, prefixes))
     return errors
 
 
@@ -346,28 +455,26 @@ def _check_sites_resolve(verifier, items, tokens_by_key, sites) -> list[str]:
 
 
 def _load_site_file(path_arg: str) -> dict:
-    path = Path(path_arg)
+    attrs = load_attrs()
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise BoundaryError(f"cannot read {path}: {exc}") from exc
-    try:
-        doc = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise BoundaryError(f"malformed JSON in {path}: {exc}") from exc
+        doc = attrs.load_strict_json(path_arg, "site file")
+    except attrs.StrictJsonError as exc:
+        if exc.kind in ("encoding", "duplicate"):
+            raise UnusableSiteInput(str(exc)) from exc
+        raise BoundaryError(str(exc)) from exc
     if not isinstance(doc, dict):
-        raise BoundaryError(f"malformed site file {path}: not a JSON object")
+        raise BoundaryError(f"malformed site file {path_arg}: not a JSON object")
     if doc.get("schema_version") != 1:
         raise BoundaryError(
-            f"malformed site file {path}: schema_version must be 1"
+            f"malformed site file {path_arg}: schema_version must be 1"
         )
     sites = doc.get("sites")
     if not isinstance(sites, list):
-        raise BoundaryError(f"malformed site file {path}: missing sites list")
+        raise BoundaryError(f"malformed site file {path_arg}: missing sites list")
     for entry in sites:
         if not isinstance(entry, dict) or "path" not in entry or "item" not in entry:
             raise BoundaryError(
-                f"malformed site file {path}: bad site entry {entry!r}"
+                f"malformed site file {path_arg}: bad site entry {entry!r}"
             )
     return doc
 
@@ -397,7 +504,8 @@ def _write_site_file(
 
 
 def _check_expect(sites: list[dict], expect_doc: dict) -> list[str]:
-    """Current sites must equal the expect file's sites, in order."""
+    """Current sites must equal the expect file's sites, in order, and a site
+    present on both sides must carry the same cfg text."""
     errors: list[str] = []
     expected_pairs = _site_pairs(expect_doc)
     current_pairs = [(s["path"], s["item"]) for s in sites]
@@ -413,6 +521,12 @@ def _check_expect(sites: list[dict], expect_doc: dict) -> list[str]:
         errors.append(f"missing site: {pair[1]} (at {pair[0]})")
     for pair in sorted(expected_set - current_set):
         errors.append(f"unexpected site: {pair[1]} (at {pair[0]})")
+
+    current_cfg = {(s["path"], s["item"]): s["cfg"] for s in sites}
+    for entry in expect_doc["sites"]:
+        pair = (entry["path"], entry["item"])
+        if pair in current_cfg and "cfg" in entry and entry["cfg"] != current_cfg[pair]:
+            errors.append(f"cfg changed: {pair[1]} (at {pair[0]})")
     return errors
 
 
@@ -477,15 +591,17 @@ def run(root_arg: str, out_arg: str | None, expect_arg: str | None, base_arg: st
     errors: list[str] = []
     errors.extend(_check_root_tests_mod(verifier, items, tokens_by_key))
     errors.extend(_check_test_attributes(verifier, items, tokens_by_key, test_files))
-    errors.extend(
-        _check_use_imports(verifier, items, tokens_by_key, test_files, prefixes)
-    )
+    errors.extend(_check_use_imports(verifier, root_arg, test_files, prefixes))
     errors.extend(_check_sites_resolve(verifier, items, tokens_by_key, sites))
+    errors.extend(_check_no_include_macros(verifier, root_arg))
 
     expect_doc = None
     if expect_arg is not None:
         try:
             expect_doc = _load_site_file(expect_arg)
+        except UnusableSiteInput as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         except BoundaryError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
@@ -495,6 +611,9 @@ def run(root_arg: str, out_arg: str | None, expect_arg: str | None, base_arg: st
     if base_arg is not None:
         try:
             base_doc = _load_site_file(base_arg)
+        except UnusableSiteInput as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         except BoundaryError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
@@ -529,6 +648,9 @@ def main(argv: list[str] | None = None) -> int:
     except BoundaryError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    except UnusableSiteInput as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

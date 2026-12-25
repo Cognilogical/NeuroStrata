@@ -314,6 +314,12 @@ class FixtureCase(unittest.TestCase):
         for detail in details:
             self.assertIn(detail, output)
 
+    def assertUnusable(self, result):
+        code, output = result
+        self.assertEqual(code, 2, output)
+        self.assertNotIn("Traceback", output)
+        self.assertIn("error", output)
+
 
 class CompleteTable(FixtureCase):
     def test_a_complete_table_passes_and_counts_tests_and_areas(self):
@@ -452,12 +458,6 @@ class DestinationRules(FixtureCase):
 class UnusableInput(FixtureCase):
     """Exit 2 for input that cannot be used; 4.5 pins the code, not the wording."""
 
-    def assertUnusable(self, result):
-        code, output = result
-        self.assertEqual(code, 2, output)
-        self.assertNotIn("Traceback", output)
-        self.assertIn("error", output)
-
     def test_a_missing_table_is_exit_two(self):
         self.assertUnusable(
             self.check(assignments="docs/superpowers/plans/absent-assignments.json")
@@ -473,6 +473,83 @@ class UnusableInput(FixtureCase):
     def test_an_areas_file_that_is_not_json_is_exit_two(self):
         write(self.root, {AREAS: "["})
         self.assertUnusable(self.check())
+
+
+class RootModuleAndSiblingRules(FixtureCase):
+    """sibling_modules must sit in root_test_modules; both keys are required."""
+
+    def areas_doc(self):
+        return json.loads(json.dumps(AREAS_FILE))
+
+    def test_a_sibling_module_outside_root_test_modules_fails(self):
+        areas = self.areas_doc()
+        areas["areas"]["turn"]["sibling_modules"] = ["not_a_root_module"]
+        self.write_areas(areas)
+        self.assertFails(self.check(), "sibling", "not_a_root_module", code=1)
+
+    def test_a_sibling_module_in_root_test_modules_passes(self):
+        areas = self.areas_doc()
+        areas["root_test_modules"].append("extra_sibling")
+        areas["areas"]["turn"]["sibling_modules"] = ["extra_sibling"]
+        self.write_areas(areas)
+        self.assertPasses(self.check())
+
+    def test_a_missing_root_test_modules_is_exit_two(self):
+        areas = self.areas_doc()
+        del areas["root_test_modules"]
+        self.write_areas(areas)
+        self.assertUnusable(self.check())
+
+    def test_a_missing_module_root_is_exit_two(self):
+        areas = self.areas_doc()
+        del areas["module_root"]
+        self.write_areas(areas)
+        self.assertUnusable(self.check())
+
+
+class UnscannableSources(FixtureCase):
+    """include! hides source from the scan: exit 2."""
+
+    def test_an_include_macro_in_a_source_is_exit_two(self):
+        write(self.root, {SIBLING_SOURCE: SIBLING_FILE + '\ninclude!("gen.rs");\n'})
+        self.assertUnusable(self.check())
+
+    def test_an_include_macro_inside_a_fn_body_is_exit_two(self):
+        write(
+            self.root,
+            {
+                SIBLING_SOURCE: SIBLING_FILE
+                + '\npub fn with_include() -> i32 {\n    include!("gen.rs");\n    1\n}\n'
+            },
+        )
+        self.assertUnusable(self.check())
+
+
+class StrictJsonInputs(FixtureCase):
+    """Dup keys and non-UTF-8 are exit 2; the table keeps `duplicate row`."""
+
+    def test_a_repeated_key_in_the_areas_file_is_exit_two(self):
+        text = (self.root / AREAS).read_text(encoding="utf-8")
+        write(
+            self.root,
+            {AREAS: text.replace('"schema_version": 1', '"schema_version": 1, "schema_version": 2', 1)},
+        )
+        self.assertUnusable(self.check())
+
+    def test_a_non_utf8_areas_file_is_exit_two(self):
+        (self.root / AREAS).write_bytes(b'{"schema_version": 1, "areas": {}, "m": "\xff"}')
+        self.assertUnusable(self.check())
+
+    def test_a_non_utf8_table_is_exit_two(self):
+        (self.root / TABLE).write_bytes(b'{"schema_version": 1, "tests": {"a": "\xff"}}')
+        self.assertUnusable(self.check())
+
+
+class RawAttributeSpellings(FixtureCase):
+    def test_a_raw_test_attribute_needs_a_row(self):
+        original = (self.root / MODULE_ROOT).read_text(encoding="utf-8")
+        write(self.root, {MODULE_ROOT: f"{original}\n#[r#test]\nfn raw_spelled() {{}}\n"})
+        self.assertFails(self.check(), "unassigned", "raw_spelled")
 
 
 if __name__ == "__main__":

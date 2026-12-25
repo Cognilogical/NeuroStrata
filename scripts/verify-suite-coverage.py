@@ -61,10 +61,29 @@ Rename map schema:
 from __future__ import annotations
 
 import argparse
-import json
+import importlib.util
 import shlex
 import sys
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def _load_attrs():
+    """The shared strict-JSON loader, imported by path (python3 -I scripts/..)."""
+    module = sys.modules.get("store_rust_attrs")
+    if module is not None:
+        return module
+    spec = importlib.util.spec_from_file_location(
+        "store_rust_attrs", SCRIPT_DIR / "store_rust_attrs.py"
+    )
+    if spec is None or spec.loader is None:
+        raise FileNotFoundError(f"cannot import store_rust_attrs: {SCRIPT_DIR}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["store_rust_attrs"] = module
+    spec.loader.exec_module(module)
+    return module
+
 
 BIN_TARGET = "neurostrata-mcp"
 # Characters that make a shell do more than split words.
@@ -106,9 +125,13 @@ class UnusableInput(Exception):
 def parse_list_file(path: Path) -> list[str]:
     """Read a captured `--list` file; keep the names on lines ending ': test'."""
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
+        raw = path.read_bytes()
+    except OSError as exc:
         raise UnusableInput(f"cannot read list {path}: {exc}") from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise UnusableInput(f"list {path} is not valid UTF-8: {exc}") from exc
     names = []
     for line in text.splitlines():
         if line.endswith(TEST_SUFFIX):
@@ -117,14 +140,11 @@ def parse_list_file(path: Path) -> list[str]:
 
 
 def load_json(path: Path, what: str):
+    """Strict JSON: a repeated object key anywhere is unusable input."""
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise UnusableInput(f"cannot read {what} {path}: {exc}") from exc
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise UnusableInput(f"malformed {what} {path}: {exc}") from exc
+        return _load_attrs().load_strict_json(path, what)
+    except _load_attrs().StrictJsonError as exc:
+        raise UnusableInput(str(exc)) from exc
 
 
 def _require_dict(value, what: str) -> dict:
@@ -189,8 +209,12 @@ def parse_command(command: str) -> tuple[bool, list[str], bool, list[str]]:
     """Split a registry command into (targets_bin, filters, exact, skips).
 
     Filters are the positional tokens before `--` once the `cargo test`
-    prefix and its options are removed. `--exact` and `--skip NAME` are read
-    after `--`; a skip matches the way a filter does.
+    prefix and its options are removed; cargo accepts at most one TESTNAME,
+    so more than one is unusable input. `--exact` and `--skip NAME` are read
+    after `--`; a skip matches the way a filter does. An `=` form is accepted
+    only on options that take a value (`--bin=`, `--test=`, `--skip=`,
+    `--test-threads=`); on a flag such as `--exact=`, `--locked=` or
+    `--nocapture=` it is unusable input.
     """
     tokens = split_command(command)
     try:
@@ -200,10 +224,18 @@ def parse_command(command: str) -> tuple[bool, list[str], bool, list[str]]:
     cargo_side = tokens[:sep]
     harness_side = tokens[sep + 1 :] if sep < len(tokens) else []
 
+    value_options = CARGO_VALUE_OPTIONS | HARNESS_VALUE_OPTIONS
     for side, allowed in ((cargo_side, CARGO_OPTIONS), (harness_side, HARNESS_OPTIONS)):
         for tok in side:
-            if tok.startswith("-") and tok.split("=")[0] not in allowed:
+            if not tok.startswith("-"):
+                continue
+            name = tok.split("=")[0]
+            if name not in allowed:
                 raise UnusableInput(f"unsupported option {tok}: {command}")
+            if "=" in tok and name not in value_options:
+                raise UnusableInput(
+                    f"option {name} takes no value, so {tok} is not supported: {command}"
+                )
 
     targets_bin = False
     filters: list[str] = []
@@ -230,6 +262,12 @@ def parse_command(command: str) -> tuple[bool, list[str], bool, list[str]]:
             continue
         filters.append(tok)
         i += 1
+
+    if len(filters) > 1:
+        raise UnusableInput(
+            f"more than one positional filter before `--` (cargo accepts one "
+            f"TESTNAME): {command}"
+        )
 
     exact = False
     skips: list[str] = []
