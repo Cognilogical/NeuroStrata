@@ -12574,8 +12574,7 @@ mod topology {
         let (_, warnings) = parse_edge_specs(&p);
         assert!(
             warnings.is_empty(),
-            "the field is declared on a fact alone, and an undeclared metadata \
-                 key is accepted unchanged: {warnings:?}"
+            "the field is declared on a fact alone, and an undeclared metadata key is accepted unchanged: {warnings:?}"
         );
     }
 
@@ -26977,9 +26976,8 @@ mod store_busy {
         let mut ids: Vec<String> = (0..=LEXICAL_ROWS_PER_TURN)
             .map(|n| format!("row-{n}"))
             .collect();
-        ids.extend(
-            ["probe::src/a.rs", "probe::src/gone.rs", "gone", "elsewhere"].map(String::from),
-        );
+        let extra = ["probe::src/a.rs", "probe::src/gone.rs", "gone", "elsewhere"];
+        ids.extend(extra.map(String::from));
         let mut rows = lexical_rows(&store, "probe", ids.iter().map(String::as_str))
             .await
             .unwrap();
@@ -27297,12 +27295,8 @@ mod store_busy {
     #[tokio::test]
     async fn exact_names_skip_the_types_a_search_never_returns() {
         let (_dir, store) = searchable_store().await;
-        for memory_type in STRUCTURAL_MEMORY_TYPES.iter().copied().chain([
-            "task",
-            "code_ast",
-            "doc_section",
-            "fact",
-        ]) {
+        let skipped = ["task", "code_ast", "doc_section", "fact"];
+        for memory_type in STRUCTURAL_MEMORY_TYPES.iter().copied().chain(skipped) {
             store
                 .upsert(
                     "probe",
@@ -27763,13 +27757,10 @@ mod store_busy {
             .read("probe read", || {
                 let held = Arc::clone(&held);
                 let store = Arc::clone(&store);
+                let read = |_: &lbug::Connection<'_>| Ok(42u64);
                 async move {
                     let result = store
-                        .read_with_turn_within(
-                            "reading a memory",
-                            Duration::from_millis(20),
-                            |_| Ok(42u64),
-                        )
+                        .read_with_turn_within("reading a memory", Duration::from_millis(20), read)
                         .await;
                     if result.as_ref().is_err_and(is_store_busy_pre_dispatch) {
                         drop(held.lock().expect("held turn lock").take());
@@ -27802,13 +27793,10 @@ mod store_busy {
         let err = BusyRetry::with_window(Duration::from_secs(3600))
             .read("probe read", || {
                 let store = Arc::clone(&store);
+                let read = |_: &lbug::Connection<'_>| Ok(42u64);
                 async move {
                     store
-                        .read_with_turn_within(
-                            "reading a memory",
-                            Duration::from_millis(20),
-                            |_| Ok(42u64),
-                        )
+                        .read_with_turn_within("reading a memory", Duration::from_millis(20), read)
                         .await
                 }
             })
