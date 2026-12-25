@@ -102,8 +102,11 @@ test module is exit 2. Per suite: mapped old runnable selection ⊆ new runnable
 declared in `supersets.suites[<suite>].tests` (`undeclared:`); a declared name that is not an excess is `stale
 superset:`; the same three rules apply to ignored names via `.ignored`. Supersets schema:
 `{"schema_version":1,"suites":{"<suite>":{"tests":[…],"ignored":[…]}}}`; a suite absent from it is an error only when
-it has an excess. Every suite, and every command in it, in the base registry must exist in the head registry after the
-rewrite: `suite removed: <name>` / `command removed: <suite>: <command>`, exit 1. `--skip` matches by substring, as
+it has an excess. Every suite in the base registry must exist in the head registry
+(`suite removed: <name>`). Rewritten filters have no identity to pair on, so commands are checked two ways, each
+reported as `command removed: <suite>: <command>`: a head suite with fewer commands than its base suite reports every
+base command it no longer holds verbatim; a base command that does not target `--bin neurostrata-mcp` must be held
+verbatim whatever the counts. Exit 1. `--skip` matches by substring, as
 cargo does. Output `coverage: 33 suites, 14 affected`; exit 0/1/2.
 
 **Red-first fixtures**: 1. identity tree → 0. 2. `store-write-turn` rewritten to both filters → 0. 3. the same with
