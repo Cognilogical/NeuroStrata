@@ -62,6 +62,9 @@ def load_checker():
         )
     spec = importlib.util.spec_from_file_location("check_impl_spans", SCRIPT)
     module = importlib.util.module_from_spec(spec)
+    # Before 3.15, a dataclass with postponed annotations looks its module
+    # up in sys.modules while the module is still executing.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
