@@ -13,7 +13,24 @@ SCRIPT = Path(__file__).with_name("verify-store-extraction.py")
 SOURCE = "src/store/ladybug/vector_store.rs"
 MUTATE = "src/store/ladybug/vector_store/mutate.rs"
 INIT = "src/store/ladybug/vector_store/init.rs"
-MAP = "docs/superpowers/plans/2026-12-24-ladybug-test-extraction-map.json"
+MAP = "docs/superpowers/plans/2026-12-24-ladybug-m41-extraction-map.json"
+OTHER_MAP = "docs/superpowers/plans/2026-12-24-ladybug-other-extraction-map.json"
+
+# The spec's layout table.
+LAYOUT = {
+    "export": ("export_graph",),
+    "relink": ("relink_edges", "rebind_declared_edges"),
+    "generation": (
+        "begin_generation",
+        "publish_generation",
+        "publish_generation_cas_versioned",
+        "abort_generation",
+    ),
+    "mutate": ("delete", "relocate"),
+    "init": ("init",),
+    "upsert": ("upsert",),
+}
+PINNED = [name for names in LAYOUT.values() for name in names]
 
 ROOT = """\
 pub struct LadybugStore {
@@ -28,19 +45,20 @@ fn escape(value: &str) -> String {
     value.to_string()
 }
 
+const LIMIT: usize = 4;
+
+impl Intake for LadybugStore {
+    fn intake_now(&self) {}
+}
+
 mod vector_store;
 """
 
-TRAITS = """\
-pub trait VectorStore {
-    async fn init(&self, namespace: &str) -> Result<()>;
-    async fn relocate(&self, id: &str, from: &str, to: &str) -> Result<u32>;
-    async fn list(&self) -> Result<u32>;
-    fn is_dirty(&self) -> bool {
-        false
-    }
-}
-"""
+TRAITS = (
+    "pub trait VectorStore {\n"
+    + "".join(f"    async fn {name}(&self);\n" for name in [*PINNED, "list"])
+    + "    fn is_dirty(&self) -> bool {\n        false\n    }\n}\n"
+)
 
 USES = """\
 #[cfg(test)]
@@ -75,42 +93,17 @@ def method(signature, body, doc=""):
     return f"{doc}    {signature} {body.lstrip()}"
 
 
-INIT_METHOD = method(INIT_SIG, INIT_BODY, "    /// Prepare the schema.\n")
-RELOCATE_METHOD = method(RELOCATE_SIG, RELOCATE_BODY, "    /// Move one row.\n")
 LIST_METHOD = method("async fn list(&self) -> Result<u32>", "{\n        Ok(1)\n    }\n")
 
-INIT_DELEGATION = method(
-    INIT_SIG,
-    "{\n        self.init_body(namespace).await\n    }\n",
-    "    /// Prepare the schema.\n",
-)
-RELOCATE_DELEGATION = method(
-    RELOCATE_SIG,
-    "{\n        self.relocate_body(id, from, to).await\n    }\n",
-    "    /// Move one row.\n",
-)
 
-
-def source(mods, *methods, uses=USES):
-    declarations = "".join(f"mod {name};\n" for name in mods)
-    if declarations:
-        declarations += "\n"
-    impl = "\n".join(methods)
-    return f"{uses}\n{declarations}#[async_trait]\nimpl VectorStore for LadybugStore {{\n{impl}}}\n"
-
-
-def child(uses, *methods):
-    return f"{uses}\nimpl LadybugStore {{\n" + "\n".join(methods) + "}\n"
-
-
-MUTATE_USES = """\
+USES = """\
 #[cfg(test)]
 use crate::store::ladybug::pause_if_armed;
 use crate::store::ladybug::{escape, LadybugStore};
 use anyhow::Result;
 """
 
-INIT_USES = """\
+PLAIN_USES = """\
 use crate::store::ladybug::LadybugStore;
 use anyhow::Result;
 """
@@ -122,12 +115,57 @@ def helper(signature, body, name, visibility="pub(super) "):
     return method(visibility + renamed, body)
 
 
+def plain_signature(name):
+    return f"async fn {name}(&self, namespace: &str) -> Result<()>"
+
+
+def plain_body(name):
+    return f'{{\n        let _ = ("{name}", namespace);\n        Ok(())\n    }}\n'
+
+
+SIGNATURES = {name: plain_signature(name) for name in PINNED}
+BODIES = {name: plain_body(name) for name in PINNED}
+DOCS = {name: "" for name in PINNED}
+SIGNATURES.update(init=INIT_SIG, relocate=RELOCATE_SIG)
+BODIES.update(init=INIT_BODY, relocate=RELOCATE_BODY)
+DOCS.update(init="    /// Prepare the schema.\n", relocate="    /// Move one row.\n")
+PARAMETERS = {name: "namespace" for name in PINNED}
+PARAMETERS["relocate"] = "id, from, to"
+
+
+def original(name):
+    return method(SIGNATURES[name], BODIES[name], DOCS[name])
+
+
+def delegation(name):
+    call = f"{{\n        self.{name}_body({PARAMETERS[name]}).await\n    }}\n"
+    return method(SIGNATURES[name], call, DOCS[name])
+
+
+RELOCATE_DELEGATION = delegation("relocate")
 RELOCATE_HELPER = helper(RELOCATE_SIG, RELOCATE_BODY, "relocate_body")
-INIT_HELPER = helper(INIT_SIG, INIT_BODY, "init_body")
 
 
-def entry(name, file):
-    return {name: {"helper": f"{name}_body", "file": file}}
+def child_path(stem):
+    return f"src/store/ladybug/vector_store/{stem}.rs"
+
+
+def extracted(*names):
+    """The source and child files after extracting *names*."""
+    mods = [stem for stem, members in LAYOUT.items() if set(members) & set(names)]
+    methods = [delegation(n) if n in names else original(n) for n in PINNED]
+    files = {SOURCE: source(mods, *methods, LIST_METHOD)}
+    for stem in mods:
+        members = [n for n in LAYOUT[stem] if n in names]
+        uses = MUTATE_USES if "relocate" in members else PLAIN_USES
+        helpers = [helper(SIGNATURES[n], BODIES[n], f"{n}_body") for n in members]
+        files[child_path(stem)] = child(uses, *helpers)
+    return files
+
+
+def entry(name, stem=None):
+    stem = stem or next(s for s, members in LAYOUT.items() if name in members)
+    return {name: {"helper": f"{name}_body", "file": child_path(stem)}}
 
 
 def extraction_map(methods):
@@ -137,25 +175,28 @@ def extraction_map(methods):
     )
 
 
-RELOCATE_MAP = extraction_map(entry("relocate", MUTATE))
-BOTH_MAP = extraction_map({**entry("relocate", MUTATE), **entry("init", INIT)})
+def map_of(*names):
+    methods = {}
+    for name in names:
+        methods.update(entry(name))
+    return extraction_map(methods)
+
+
+RELOCATE_MAP = map_of("relocate")
+BOTH_MAP = map_of("relocate", "init")
+FULL_MAP = map_of(*PINNED)
 
 BASE = {
     "src/store/ladybug.rs": ROOT,
+    "src/store/ladybug/tests.rs": "#[test]\nfn inner() {}\n",
     "src/traits.rs": TRAITS,
     "tests/smoke.rs": "#[test]\nfn smoke() {}\n",
-    SOURCE: source([], INIT_METHOD, RELOCATE_METHOD, LIST_METHOD),
+    SOURCE: source([], *[original(n) for n in PINNED], LIST_METHOD),
 }
 
-STAGE_ONE = {
-    SOURCE: source(["mutate"], INIT_METHOD, RELOCATE_DELEGATION, LIST_METHOD),
-    MUTATE: child(MUTATE_USES, RELOCATE_HELPER),
-}
-
-STAGE_TWO = {
-    SOURCE: source(["init", "mutate"], INIT_DELEGATION, RELOCATE_DELEGATION, LIST_METHOD),
-    INIT: child(INIT_USES, INIT_HELPER),
-}
+STAGE_ONE = extracted("relocate")
+STAGE_TWO = extracted("relocate", "init")
+FULL = extracted(*PINNED)
 
 
 def write(root, files):
@@ -202,10 +243,10 @@ class GateCase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="store-extraction-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def gate(self, head=None, map_text=RELOCATE_MAP, base=None):
+    def gate(self, head=None, map_text=RELOCATE_MAP, base=None, partial=True, stage=None):
         """`verify` over a base tree and a head tree that overlays it."""
         base_files = {**BASE, **(base or {})}
-        head_files = {**base_files, **STAGE_ONE, **(head or {})}
+        head_files = {**base_files, **(STAGE_ONE if stage is None else stage), **(head or {})}
         for name, files in (("base", base_files), ("head", head_files)):
             root = self.tmp / name
             shutil.rmtree(root, True)
@@ -221,6 +262,7 @@ class GateCase(unittest.TestCase):
                 str(self.tmp / "head"),
                 "--map",
                 str(map_path),
+                *(["--partial"] if partial else []),
             ]
         )
 
@@ -238,7 +280,8 @@ class GateCase(unittest.TestCase):
             self.assertIn(needle, output)
 
     def source_with(self, delegation=RELOCATE_DELEGATION, list_method=LIST_METHOD, **kwargs):
-        return source(["mutate"], INIT_METHOD, delegation, list_method, **kwargs)
+        methods = [delegation if n == "relocate" else original(n) for n in PINNED]
+        return source(["mutate"], *methods, list_method, **kwargs)
 
     def mutate_with(self, old, new):
         text = STAGE_ONE[MUTATE]
@@ -267,11 +310,11 @@ class PassingTest(GateCase):
         )
         self.assertPasses(self.gate(wrapped))
 
-    def test_next_stage_over_an_extracted_parent_passes(self):
-        self.assertPasses(self.gate(STAGE_TWO, BOTH_MAP, base=STAGE_ONE))
+    def test_cumulative_stage_over_the_original_base_passes(self):
+        self.assertPasses(self.gate(map_text=BOTH_MAP, stage=STAGE_TWO))
 
-    def test_two_stages_over_the_original_base_pass(self):
-        self.assertPasses(self.gate(STAGE_TWO, BOTH_MAP))
+    def test_all_eleven_pass_without_partial(self):
+        self.assertPasses(self.gate(map_text=FULL_MAP, stage=FULL, partial=False), "11 listed")
 
     def test_cfg_on_the_method_is_carried_by_the_helper(self):
         gated = "    /// Move one row.\n", "    /// Move one row.\n    #[cfg(unix)]\n"
@@ -298,6 +341,11 @@ class BodyTest(GateCase):
     def test_changed_line_comment_fails(self):
         self.assertFails(
             self.gate(self.mutate_with("// trailing note", "// another note")), "body"
+        )
+
+    def test_added_comment_fails(self):
+        self.assertFails(
+            self.gate(self.mutate_with("        Ok((", "        // new\n        Ok((")), "body"
         )
 
     def test_dropped_block_comment_fails(self):
@@ -408,17 +456,24 @@ class CompletenessTest(GateCase):
         self.assertFails(self.gate(map_text=BOTH_MAP), "init")
 
     def test_method_removed_from_the_impl_fails(self):
+        dropped = self.source_with(list_method="")
+        self.assertFails(self.gate({SOURCE: dropped}), "list", "removed")
+
+    def test_partial_map_without_partial_fails(self):
+        self.assertFails(self.gate(partial=False), "all eleven", "upsert")
+
+    def test_unknown_method_fails(self):
+        both = extraction_map({**entry("relocate"), **entry("list", "mutate")})
+        self.assertFails(self.gate(map_text=both), "list", "layout")
+
+    def test_wrong_target_file_fails(self):
+        moved = extraction_map(entry("relocate", "init"))
+        self.assertFails(self.gate(map_text=moved), "relocate", "mutate.rs")
+
+    def test_parent_stage_as_base_fails(self):
         self.assertFails(
-            self.gate({SOURCE: source(["mutate"], INIT_METHOD, RELOCATE_DELEGATION)}), "list"
+            self.gate(map_text=BOTH_MAP, base=STAGE_ONE, stage=STAGE_TWO), "pre-M4.1"
         )
-
-    def test_listed_name_outside_the_trait_fails(self):
-        both = extraction_map({**entry("relocate", MUTATE), **entry("vanish", MUTATE)})
-        self.assertFails(self.gate(map_text=both), "vanish")
-
-    def test_extracted_helper_edited_in_a_later_stage_fails(self):
-        head = {**STAGE_TWO, **self.mutate_with("m.ns = '{}'", "m.namespace = '{}'")}
-        self.assertFails(self.gate(head, BOTH_MAP, base=STAGE_ONE), "relocate")
 
 
 class NameTest(GateCase):
@@ -434,6 +489,9 @@ class NameTest(GateCase):
 
     def test_helper_reusing_a_default_trait_method_name_fails(self):
         self.assertFails(self.renamed("is_dirty"), "is_dirty", "already")
+
+    def test_helper_reusing_another_trait_impl_method_name_fails(self):
+        self.assertFails(self.renamed("intake_now"), "intake_now", "already")
 
     def test_helper_reusing_an_inherent_method_name_fails(self):
         self.assertFails(self.renamed("check"), "check", "already")
@@ -453,6 +511,38 @@ class NothingElseTest(GateCase):
     def test_changed_root_item_fails(self):
         changed = ROOT.replace("value.to_string()", "value.replace('\\'', \"\")")
         self.assertFails(self.gate({"src/store/ladybug.rs": changed}), "escape")
+
+    def test_changed_const_fails(self):
+        changed = ROOT.replace("usize = 4", "usize = 5")
+        self.assertFails(self.gate({"src/store/ladybug.rs": changed}), "LIMIT")
+
+    def test_changed_other_impl_fails(self):
+        changed = ROOT.replace("fn check(&self) {}", "fn check(&self) { loop {} }")
+        self.assertFails(self.gate({"src/store/ladybug.rs": changed}), "LadybugStore")
+
+    def test_comment_change_in_store_tests_fails(self):
+        changed = "// weakened\n#[test]\nfn inner() {}\n"
+        self.assertFails(
+            self.gate({"src/store/ladybug/tests.rs": changed}), "src/store/ladybug/tests.rs"
+        )
+
+    def test_second_impl_in_a_child_file_fails(self):
+        second = STAGE_ONE[MUTATE] + "\nimpl LadybugStore {}\n"
+        self.assertFails(self.gate({MUTATE: second}), "one", "impl")
+
+    def test_local_const_in_a_child_file_fails(self):
+        shadow = STAGE_ONE[MUTATE] + "\nconst LIMIT: usize = 9;\n"
+        self.assertFails(self.gate({MUTATE: shadow}), "LIMIT")
+
+    def test_module_in_a_child_file_fails(self):
+        nested = STAGE_ONE[MUTATE] + "\nmod escape {}\n"
+        self.assertFails(self.gate({MUTATE: nested}), "escape")
+
+    def test_gated_super_import_in_a_child_file_fails(self):
+        relative = self.mutate_with(
+            "use crate::store::ladybug::pause_if_armed;", "use super::super::pause_if_armed;"
+        )
+        self.assertFails(self.gate(relative), "use")
 
     def test_changed_test_file_fails(self):
         self.assertFails(
@@ -514,7 +604,7 @@ class MapTest(GateCase):
         self.assertFails(self.gate(map_text=json.dumps(extra)), "map")
 
     def test_helper_file_outside_the_child_directory_fails(self):
-        elsewhere = extraction_map(entry("relocate", "src/store/ladybug/mutate.rs"))
+        elsewhere = RELOCATE_MAP.replace("vector_store/mutate.rs", "mutate.rs")
         self.assertFails(self.gate(map_text=elsewhere), "file")
 
     def test_empty_methods_fails(self):
@@ -550,32 +640,36 @@ class CiModeTest(GateCase):
         self.assertPasses(self.ci(), "no store extraction in this change")
 
     def test_unchanged_map_is_a_no_op(self):
-        self.land_on_main({**STAGE_ONE, MAP: RELOCATE_MAP})
-        write(self.repo, self.mutate_with("m.ns = '{}'", "m.namespace = '{}'"))
+        self.land_on_main({**FULL, MAP: FULL_MAP})
+        write(self.repo, {MUTATE: FULL[MUTATE].replace("m.ns = '{}'", "m.namespace = '{}'")})
         self.commit("later edit")
         self.assertPasses(self.ci(), "no store extraction in this change")
 
-    def test_added_map_with_a_correct_extraction_passes(self):
-        write(self.repo, {**STAGE_ONE, MAP: RELOCATE_MAP})
-        self.commit("stage one")
+    def test_all_eleven_extracted_passes(self):
+        write(self.repo, {**FULL, MAP: FULL_MAP})
+        self.commit("all stages")
         self.assertPasses(self.ci())
+
+    def test_partial_map_fails(self):
+        write(self.repo, {**STAGE_ONE, MAP: RELOCATE_MAP})
+        self.commit("one stage")
+        self.assertFails(self.ci(), "all eleven")
 
     def test_added_map_with_no_helper_fails(self):
-        write(self.repo, {MAP: RELOCATE_MAP})
+        write(self.repo, {MAP: FULL_MAP})
         self.commit("map first")
-        self.assertFails(self.ci(), "relocate")
+        self.assertFails(self.ci(), "relocate_body does not exist")
 
-    def test_changed_map_with_a_correct_next_stage_passes(self):
+    def test_map_already_at_the_base_fails(self):
         self.land_on_main({**STAGE_ONE, MAP: RELOCATE_MAP})
-        write(self.repo, {**STAGE_TWO, MAP: BOTH_MAP})
-        self.commit("stage two")
-        self.assertPasses(self.ci())
+        write(self.repo, {**FULL, MAP: FULL_MAP})
+        self.commit("rest")
+        self.assertFails(self.ci(), "pre-M4.1")
 
-    def test_entry_removed_from_the_map_fails(self):
-        self.land_on_main({**STAGE_ONE, MAP: RELOCATE_MAP})
-        write(self.repo, {**STAGE_TWO, MAP: extraction_map(entry("init", INIT))})
-        self.commit("forget relocate")
-        self.assertFails(self.ci(), "relocate", "removed")
+    def test_map_under_another_name_fails(self):
+        write(self.repo, {**FULL, OTHER_MAP: FULL_MAP})
+        self.commit("misnamed")
+        self.assertFails(self.ci(), "m41-extraction-map.json")
 
     def test_deleted_map_fails(self):
         self.land_on_main({**STAGE_ONE, MAP: RELOCATE_MAP})
@@ -585,19 +679,19 @@ class CiModeTest(GateCase):
 
     def test_renamed_map_fails(self):
         self.land_on_main({**STAGE_ONE, MAP: RELOCATE_MAP})
-        git(self.repo, "mv", MAP, MAP.replace("-test-", "-other-"))
+        git(self.repo, "mv", MAP, OTHER_MAP)
         self.commit("rename the map")
         self.assertFails(self.ci(), "deleted")
 
     def test_two_changed_maps_fail(self):
-        write(self.repo, {**STAGE_ONE, MAP: RELOCATE_MAP, MAP.replace("-test-", "-b-"): RELOCATE_MAP})
+        write(self.repo, {**FULL, MAP: FULL_MAP, OTHER_MAP: FULL_MAP})
         self.commit("two maps")
         self.assertFails(self.ci(), "more than one")
 
     def test_the_committed_tree_is_judged_not_the_worktree(self):
-        write(self.repo, {**STAGE_ONE, MAP: RELOCATE_MAP})
-        self.commit("stage one")
-        write(self.repo, self.mutate_with("m.ns = '{}'", "m.namespace = '{}'"))
+        write(self.repo, {**FULL, MAP: FULL_MAP})
+        self.commit("all stages")
+        write(self.repo, {MUTATE: FULL[MUTATE].replace("m.ns = '{}'", "m.namespace = '{}'")})
         self.assertPasses(self.ci())
 
     def test_unknown_base_ref_fails(self):
