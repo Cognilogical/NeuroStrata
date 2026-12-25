@@ -1028,9 +1028,9 @@ pub(crate) enum HooksCommands {
         namespace: Option<String>,
     },
 
-    /// Write the pre-commit hook into the directory git runs hooks from
-    /// (core.hooksPath honored): warns on a staged file with no recorded lookup in
-    /// session_queries.json; runs check-staged-quality.sh first when present. Optional — git repos only.
+    /// Write the pre-commit hook (core.hooksPath honored): warns on a staged file
+    /// with no recorded lookup in session_queries.json; runs check-staged-quality.sh
+    /// first when present (nonzero exit blocks the commit). Optional; git repos only.
     InstallPreCommit,
 }
 

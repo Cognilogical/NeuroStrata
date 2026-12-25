@@ -1,3 +1,5 @@
+//! File-touch and memories_for_file lookup handler tests.
+
 use super::super::*;
 use super::{payload, recording_bus, store_with_one_rule, StubEmbedder};
 
