@@ -1176,7 +1176,9 @@ impl LadybugStore {
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
+}
 
+impl LadybugStore {
     /// Bind (or replace) the serving descriptor after construction,
     /// for processes that build their embedder only after the store
     /// exists — the fallback CLI arms — and must
@@ -2013,7 +2015,9 @@ impl LadybugStore {
         registry.insert(namespace.to_string(), desc.clone());
         Ok(())
     }
+}
 
+impl LadybugStore {
     /// Compatibility entry point for the store-busy contract from main: same
     /// bounded turn and dirty-on-dispatch semantics, with no byte-cap estimate.
     /// New growing writes must use [`Self::write_with_deadline_within_cap`].

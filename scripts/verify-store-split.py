@@ -3994,6 +3994,14 @@ LOCATION_DEPENDENT_MACROS = (
     "column",
 )
 
+TEST_MODULE_FILE_REL = f"{LAYOUT_CHILD_DIR_REL}/tests.rs"
+TEST_MODULE_DIR_REL = f"{LAYOUT_CHILD_DIR_REL}/tests/"
+
+
+def _is_test_module_file(rel: str) -> bool:
+    """Whether *rel* is the test module file or sits under its directory."""
+    return rel == TEST_MODULE_FILE_REL or rel.startswith(TEST_MODULE_DIR_REL)
+
 
 def _find_location_macro_invocations(tokens: list[Token]) -> list[tuple[int, str]]:
     found: list[tuple[int, str]] = []
@@ -4607,6 +4615,8 @@ def scan_layout(
                 )
             )
         for line, name in _find_location_macro_invocations(tokens_by_rel[rel]):
+            if name == "module_path" and _is_test_module_file(rel):
+                continue
             violations.append(
                 _layout_violation(
                     "include_macro",

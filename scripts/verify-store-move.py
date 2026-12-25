@@ -83,8 +83,15 @@ SIBLING = re.compile(
 )
 STORE_MODULE = "store::ladybug"
 ADDED_KINDS = ("mod", "use")
+REMOVABLE_KINDS = ("mod", "use")
 GATE_IDENTS = frozenset({"cfg", "cfg_attr", "path"})
 CHANGE_FIELDS = {"from_key", "to_key", "from_hash", "to_hash", "reason"}
+REMOVAL_FIELDS = {"key", "from_hash", "reason"}
+DELTA_SECTION_KEYS = frozenset({"additions", "changes", "removals"})
+# Descriptive keys that committed deltas already carry.
+DELTA_METADATA_KEYS = frozenset(
+    {"schema_version", "issue", "milestone", "base_commit", "description", "upstream"}
+)
 VISIBILITY = re.compile(r"^(?:pub|pub\(.+\))?$")
 # The only identifiers that turn `pub (..)` into a restriction on a visibility.
 RESTRICTIONS = frozenset({"crate", "in", "self", "super"})
@@ -162,10 +169,16 @@ def load_delta(path):
     doc = _read_json(path, "delta")
     if not isinstance(doc, dict):
         raise MoveError("malformed delta: top level must be a JSON object")
+    unknown = sorted(set(doc) - DELTA_SECTION_KEYS - DELTA_METADATA_KEYS)
+    if unknown:
+        raise MoveError(f"unknown delta section: {unknown[0]}")
     for section in ("additions", "changes"):
         if not isinstance(doc.get(section), list):
             raise MoveError(f"malformed delta: {section} must be a list")
-    additions, changes = {}, {}
+    removals_doc = doc.get("removals", [])
+    if not isinstance(removals_doc, list):
+        raise MoveError("malformed delta: removals must be a list")
+    additions, changes, removals = {}, {}, {}
     for index, entry in enumerate(doc["additions"]):
         if not isinstance(entry, dict) or set(entry) != {"key", "hash"}:
             raise MoveError(f"malformed delta addition {index}: expected key and hash")
@@ -184,7 +197,22 @@ def load_delta(path):
         if entry["from_key"] in changes:
             raise MoveError(f"duplicate delta change: {entry['from_key']}")
         changes[entry["from_key"]] = entry
-    return additions, changes
+    for index, entry in enumerate(removals_doc):
+        key_label = (
+            entry.get("key", f"#{index}") if isinstance(entry, dict) else f"#{index}"
+        )
+        if not isinstance(entry, dict) or set(entry) != REMOVAL_FIELDS:
+            raise MoveError(
+                f"malformed delta removal {key_label}: expected {sorted(REMOVAL_FIELDS)}"
+            )
+        if not all(isinstance(entry[field], str) and entry[field] for field in REMOVAL_FIELDS):
+            raise MoveError(f"malformed delta removal {key_label}: empty field")
+        if not _is_hash(entry["from_hash"]):
+            raise MoveError(f"malformed delta removal {key_label}: invalid hash")
+        if entry["key"] in removals:
+            raise MoveError(f"duplicate delta removal: {entry['key']}")
+        removals[entry["key"]] = entry
+    return additions, changes, removals
 
 
 def load_visibility(path):
@@ -826,7 +854,98 @@ def _declaration_failures(dest, current, base_keys, tokens, inline):
     return failures
 
 
-def verify(base_path, root, renames, additions, changes, visibility):
+def _removal_failures(removals, renames, additions, changes, base, base_tokens, current, current_items, current_tokens):
+    """Validate each `removals` entry; return (failures, covered base keys).
+
+    An entry covers its own item only: whatever else a removed module held
+    still has to be accounted for by a rename or a change.
+
+    An entry is refused unless it names a base item of kind `mod` or `use`, is
+    in neither `renames` nor `changes` nor `additions`, its `from_hash` matches
+    the base item, and no current item has that key. A `mod` entry additionally
+    requires the module to be test-only at base with no current item in it or
+    below. A `use` entry
+    requires its enclosing module to be test-only at base and empty at head; the
+    root is never emptied, so a root `use` is refused.
+    """
+    failures, covered = [], set()
+    for key in sorted(removals):
+        entry = removals[key]
+        item = base.get(key)
+        if item is None:
+            failures.append(f"unused removal: {key} (not a base item)")
+            continue
+        valid = True
+        if key in renames:
+            failures.append(f"removal {key} is also in the move-map; a removed item cannot be renamed")
+            valid = False
+        if key in changes:
+            failures.append(f"removal {key} is also in the changes list; a removed item cannot be changed")
+            valid = False
+        if key in additions:
+            failures.append(f"removal {key} conflicts with a same-key addition")
+            valid = False
+        if entry["from_hash"] != item["hash"]:
+            failures.append(
+                f"removal {key}: from_hash {entry['from_hash']} does not match "
+                f"the base item hash {item['hash']}"
+            )
+            valid = False
+        if key in current:
+            failures.append(f"removal {key}: item is still present at head")
+            valid = False
+        if item["kind"] not in REMOVABLE_KINDS:
+            failures.append(
+                f"removal {key} has kind '{item['kind']}'; only 'mod' and 'use' items may be removed"
+            )
+            valid = False
+        elif item["kind"] == "mod":
+            leaf = key.rsplit("::", 1)[-1]
+            module = f"{item['module']}::{leaf}" if item["module"] else leaf
+            if not _test_only(item, base, base_tokens):
+                failures.append(f"removal {key}: module {module} is not test-only at base")
+                valid = False
+            prefix = module + "::"
+            if any(
+                c["module"] == module or c["module"].startswith(prefix)
+                for c in current_items
+            ):
+                failures.append(
+                    f"removal {key}: module {module} is populated at head; "
+                    "only an emptied test-only module may be removed"
+                )
+                valid = False
+        else:  # kind == "use"
+            module = item["module"]
+            if module == STORE_MODULE:
+                failures.append(
+                    f"removal {key}: a root use cannot be removed; the root is never emptied"
+                )
+                valid = False
+            else:
+                parent, _, leaf = module.rpartition("::")
+                mod_key = f"mod:{parent}::{leaf}"
+                mod_item = base.get(mod_key)
+                if mod_item is None or not _test_only(mod_item, base, base_tokens):
+                    failures.append(
+                        f"removal {key}: enclosing module {module} is not test-only at base"
+                    )
+                    valid = False
+                prefix = module + "::"
+                if any(
+                    c["module"] == module or c["module"].startswith(prefix)
+                    for c in current_items
+                ):
+                    failures.append(
+                        f"removal {key}: enclosing module {module} is populated at head"
+                    )
+                    valid = False
+        if valid:
+            covered.add(key)
+    return failures, covered
+
+
+def verify(base_path, root, renames, additions, changes, removals, visibility):
     base_items, base_tokens = load_base(base_path)
     current_items, current_tokens = _scan(root)
     base = {item["key"]: item for item in base_items}
@@ -836,7 +955,15 @@ def verify(base_path, root, renames, additions, changes, visibility):
     base_modules = {item["module"] for item in base_items}
     failures, claimed, used, destinations = _mod_rs_failures(root), {}, set(), set()
 
+    removal_failures, covered = _removal_failures(
+        removals, renames, additions, changes,
+        base, base_tokens, current, current_items, current_tokens,
+    )
+    failures.extend(removal_failures)
+
     for item in sorted(base_items, key=lambda entry: entry["key"]):
+        if item["key"] in covered:
+            continue
         old_key = item["key"]
         new_key = renames.get(old_key, old_key)
         change = changes.get(old_key)
@@ -1203,11 +1330,14 @@ def run_ci(base_ref, root):
             raise MoveError(f"move-map marker {marker} has no sibling {delta_rel}")
         if not (head_dir / visibility_rel).is_file():
             raise MoveError(f"move-map marker {marker} has no sibling {visibility_rel}")
+        additions, changes, removals = load_delta(head_dir / delta_rel)
         return verify(
             base_dir,
             head_dir,
             load_move_map(head_dir / marker),
-            *load_delta(head_dir / delta_rel),
+            additions,
+            changes,
+            removals,
             visibility=load_visibility(head_dir / visibility_rel),
         )
 
@@ -1232,11 +1362,14 @@ def main(argv=None):
         ]
         if missing:
             parser.error(f"missing --{' --'.join(missing)}")
+        additions, changes, removals = load_delta(args.delta)
         return verify(
             args.base,
             args.root,
             load_move_map(args.move_map),
-            *load_delta(args.delta),
+            additions,
+            changes,
+            removals,
             visibility=load_visibility(args.visibility),
         )
     except (MoveError, SPLIT.VerifierError, subprocess.CalledProcessError) as exc:
