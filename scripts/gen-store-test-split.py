@@ -45,6 +45,18 @@ def _load_attrs(script_dir: Path):
     return module
 
 
+def _load_write(script_dir: Path):
+    """Import the write half of the generator by path, registered first."""
+    path = script_dir / "gen_store_test_split_write.py"
+    spec = importlib.util.spec_from_file_location("gen_store_test_split_write", path)
+    if spec is None or spec.loader is None:
+        raise FileNotFoundError(f"cannot import gen_store_test_split_write: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def _is_test_path(words: list[str]) -> bool:
     """Whether an attribute's path ends in `test`, whatever follows it:
     `test`, `r#test`, `tokio::test(..)`, `::tokio::test`. A `cfg` gate is not."""
@@ -179,39 +191,52 @@ def _scan_root_lenient(parser, root: Path):
     return items, tokens_by_key, duplicate_keys
 
 
-def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
-    root = Path(args.root).resolve()
+def analyse(root: Path, script_dir: Path, assignments: str, areas: str):
+    """Validate the table against the tree.
+
+    Returns ``(code, info)``: code 0 pass, 1 a rule failed, 2 unusable input;
+    ``info`` carries the parsed areas file, table, scanned items and the
+    source/tests/helpers maps so ``write`` can reuse one scan.
+    """
     parser = _load_parser(script_dir)
+    info: dict = {"errors": [], "areas": None, "table": None, "items": []}
 
     # Load the areas file (strict JSON: a repeated key is exit 2).
-    areas_path = root / args.areas
+    areas_path = root / areas
     try:
         areas_data = _ATTRS.load_strict_json(areas_path, "areas file")
     except _ATTRS.StrictJsonError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return 2, {"errors": [f"error: {exc}"], "areas": None, "table": None, "items": []}
     if not isinstance(areas_data, dict) or not isinstance(areas_data.get("areas"), dict):
-        print(f"error: areas file {args.areas} is malformed", file=sys.stderr)
-        return 2
+        return 2, {
+            "errors": [f"error: areas file {areas} is malformed"],
+            "areas": None,
+            "table": None,
+            "items": [],
+        }
     module_root_rel = areas_data.get("module_root")
     if not isinstance(module_root_rel, str) or not module_root_rel:
-        print(
-            f"error: areas file {args.areas} is missing module_root", file=sys.stderr
-        )
-        return 2
+        return 2, {
+            "errors": [f"error: areas file {areas} is missing module_root"],
+            "areas": None,
+            "table": None,
+            "items": [],
+        }
     root_test_modules_list = areas_data.get("root_test_modules")
     if not isinstance(root_test_modules_list, list) or not all(
         isinstance(m, str) and m for m in root_test_modules_list
     ):
-        print(
-            f"error: areas file {args.areas} is missing root_test_modules",
-            file=sys.stderr,
-        )
-        return 2
+        return 2, {
+            "errors": [f"error: areas file {areas} is missing root_test_modules"],
+            "areas": None,
+            "table": None,
+            "items": [],
+        }
     root_test_modules = set(root_test_modules_list)
+    info["areas"] = areas_data
 
     # Load the assignment table. A repeated key stays `duplicate row` (exit 1).
-    table_path = root / args.assignments
+    table_path = root / assignments
     repeated_rows: list[str] = []
 
     def keep_pairs(pairs):
@@ -225,29 +250,26 @@ def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
     try:
         table_text = table_path.read_bytes().decode("utf-8")
     except OSError as exc:
-        print(f"error: cannot read assignments table {args.assignments}: {exc}", file=sys.stderr)
-        return 2
+        return 2, _failed(f"error: cannot read assignments table {assignments}: {exc}")
     except UnicodeDecodeError as exc:
-        print(
-            f"error: assignments table {args.assignments} is not valid UTF-8: {exc}",
-            file=sys.stderr,
+        return 2, _failed(
+            f"error: assignments table {assignments} is not valid UTF-8: {exc}"
         )
-        return 2
     try:
         table = json.loads(table_text, object_pairs_hook=keep_pairs)
     except json.JSONDecodeError as exc:
-        print(f"error: cannot read assignments table {args.assignments}: {exc}", file=sys.stderr)
-        return 2
+        return 2, _failed(f"error: cannot read assignments table {assignments}: {exc}")
     if not isinstance(table, dict) or not isinstance(table.get("tests"), dict):
-        print(f"error: assignments table {args.assignments} is malformed", file=sys.stderr)
-        return 2
+        return 2, _failed(f"error: assignments table {assignments} is malformed")
+    info["table"] = table
 
     # Scan the tree with the host parser (lenient: per-file seen dicts).
     try:
         items, tokens_by_key, duplicate_keys = _scan_root_lenient(parser, root)
     except parser.VerifierError as exc:
-        print(f"error: cannot scan tree: {exc}", file=sys.stderr)
-        return 2
+        return 2, _failed(f"error: cannot scan tree: {exc}")
+    info["items"] = items
+    info["tokens_by_key"] = tokens_by_key
 
     areas = areas_data["areas"]
 
@@ -278,6 +300,10 @@ def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
         if len(parts) == 3 and parts[0] == "store" and parts[1] == "ladybug":
             if parts[2] in source_module_names:
                 source_files.add(rel)
+    info["source_files"] = source_files
+    info["module_root"] = module_root_rel
+    info["root_test_modules"] = root_test_modules
+    info["sibling_modules"] = sibling_modules
 
     # Collect tests and helpers from source files.
     tests: dict[str, str] = {}  # full_path -> file
@@ -297,6 +323,8 @@ def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
                 tests[full_path] = item["file"]
         else:
             helpers[item["key"]] = item["file"]
+    info["tests"] = tests
+    info["helpers"] = helpers
 
     # Also check the parser-level duplicate keys for fn items in source files.
     for key in duplicate_keys:
@@ -350,6 +378,7 @@ def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
             continue
         test_path = area.get("test", "")
         area_shapes[name] = test_path.endswith(".rs")
+    info["area_shapes"] = area_shapes
 
     for full_path in sorted(table_tests):
         dest = table_tests[full_path]
@@ -379,16 +408,17 @@ def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
     for name in sorted(areas):
         if name not in areas_with_rows:
             errors.append(f"empty area in table: {name}")
+    info["areas_with_rows"] = areas_with_rows
 
     # Rule: every helper pin names a helper.
     for helper_key in sorted(table_helpers):
         if helper_key not in helpers:
             errors.append(f"unknown helper: {helper_key}")
 
+    for err in errors:
+        info["errors"].append(err)
     if errors:
-        for err in errors:
-            print(err, file=sys.stderr)
-        return 1
+        return 1, info
 
     # Count destination files: distinct test destinations.
     dest_files = set()
@@ -396,11 +426,42 @@ def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
         if isinstance(dest, str):
             dest_files.add(dest)
 
-    n_tests = len(table_tests)
-    n_areas = len(areas_with_rows)
-    n_files = len(dest_files)
+    info["summary"] = (
+        len(table_tests),
+        len(areas_with_rows),
+        len(dest_files),
+    )
+    return 0, info
+
+
+def _failed(message: str) -> dict:
+    """An unusable-input result with one diagnostic."""
+    return {"errors": [message], "areas": None, "table": None, "items": []}
+
+
+def cmd_check_table(args: argparse.Namespace, script_dir: Path) -> int:
+    code, info = analyse(
+        Path(args.root).resolve(), script_dir, args.assignments, args.areas
+    )
+    for err in info["errors"]:
+        print(err, file=sys.stderr)
+    if code != 0:
+        return code
+    n_tests, n_areas, n_files = info["summary"]
     print(f"table: {n_tests} tests, {n_areas} areas, {n_files} files")
     return 0
+
+
+def cmd_write(args: argparse.Namespace, script_dir: Path) -> int:
+    write_module = _load_write(script_dir)
+    return write_module.run(
+        module=sys.modules[__name__],
+        root=Path(args.root).resolve(),
+        script_dir=script_dir,
+        assignments=args.assignments,
+        areas=args.areas,
+        rustfmt=args.rustfmt,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -413,9 +474,25 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--assignments", required=True, help="assignment table path (relative to root)")
     check.add_argument("--areas", required=True, help="areas file path (relative to root)")
 
+    write_cmd = subparsers.add_parser("write", help="perform the split")
+    write_cmd.add_argument("--root", required=True, help="repository root")
+    write_cmd.add_argument(
+        "--assignments", required=True, help="assignment table path (relative to root)"
+    )
+    write_cmd.add_argument(
+        "--areas", required=True, help="areas file path (relative to root)"
+    )
+    write_cmd.add_argument(
+        "--rustfmt",
+        default="rustfmt",
+        help="rustfmt program to run on every generated or edited file",
+    )
+
     args = parser.parse_args(argv)
     if args.command == "check-table":
         return cmd_check_table(args, script_dir)
+    if args.command == "write":
+        return cmd_write(args, script_dir)
     return 2
 
 

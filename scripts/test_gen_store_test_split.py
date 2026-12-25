@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Self-test for scripts/gen-store-test-split.py check-table (TDD red-first).
+"""Self-test for scripts/gen-store-test-split.py (TDD red-first).
+
+Two halves: `check-table`, the read-only proof that the assignment table is
+complete, and `write`, the split itself. The `write` cases at the end pin the
+order 4.5 fixes (emit, delete, rustfmt, then the artifacts), the refusal rules
+(an existing destination, a failing table, rustfmt absent or failing), byte
+identity between two runs, and the four artifacts: the rename map, the registry
+rewrite with its supersets file, the areas-file edit and the generated index.
+The move-gate marker triplet is explicitly *not* written here.
 
 The generator ships in the same commit as this file, so loading it fails until it
 exists: that is the red. What the checks below pin, from
@@ -104,6 +112,7 @@ mod store_migration;
 
 MODULE_ROOT_FILE = """\
 use super::*;
+use serde_json::json;
 
 fn seed_form_scan_fixture() -> u32 {
     1
@@ -156,7 +165,7 @@ AREAS_FILE = {
     "areas": {
         "turn": {
             "test": "src/store/ladybug/tests/turn",
-            "production": ["src/store/ladybug/turn.rs"],
+            "production": ["src/store/ladybug.rs", "src/store/ladybug/turn.rs"],
             "sibling_modules": [],
             "untested": [],
         },
@@ -550,6 +559,378 @@ class RawAttributeSpellings(FixtureCase):
         original = (self.root / MODULE_ROOT).read_text(encoding="utf-8")
         write(self.root, {MODULE_ROOT: f"{original}\n#[r#test]\nfn raw_spelled() {{}}\n"})
         self.assertFails(self.check(), "unassigned", "raw_spelled")
+
+
+# ---------------------------------------------------------------------------
+# write
+# ---------------------------------------------------------------------------
+
+REGISTRY = "eval/registry.json"
+RENAME_MAP = "docs/superpowers/plans/2026-12-20-ladybug-test-rename-map.json"
+SUPERSETS = "docs/superpowers/plans/2026-12-25-ladybug-m51-suite-supersets.json"
+INDEX = "docs/features-api/store-index.md"
+
+PLAIN_NEW = "store::ladybug::tests::turn::basics::a_plain_test"
+NESTED_NEW = (
+    "store::ladybug::tests::turn::busy_reads"
+    "::a_read_behind_a_held_turn_reports_busy_not_empty"
+)
+SIBLING_NEW = "store::ladybug::tests::checkpoint::migrates_legacy_rows"
+
+BUSY_COMMAND = (
+    "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::store_busy"
+    " -- --test-threads=1"
+)
+EXACT_COMMAND = (
+    "cargo test --locked --bin neurostrata-mcp "
+    "store::ladybug::store_migration::migrates_legacy_rows -- --exact --test-threads=1"
+)
+BROAD_COMMAND = (
+    "cargo test --locked --bin neurostrata-mcp store::ladybug::tests -- --test-threads=1"
+)
+
+REGISTRY_FILE = {
+    "version": 1,
+    "suites": {
+        "turn-suite": {"commands": [BUSY_COMMAND, EXACT_COMMAND, BROAD_COMMAND]},
+        "broad-suite": {"commands": [BROAD_COMMAND]},
+    },
+}
+
+WRITE_TREE = dict(TREE)
+WRITE_TREE[REGISTRY] = json.dumps(REGISTRY_FILE, indent=2) + "\n"
+
+
+class WriteCase(unittest.TestCase):
+    """A throwaway repository that `write` can split."""
+
+    def setUp(self):
+        generator()
+        self.root = Path(tempfile.mkdtemp(prefix="gen-store-write-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        write(self.root, WRITE_TREE)
+        lists = Path(tempfile.mkdtemp(prefix="gen-store-lists-"))
+        self.addCleanup(shutil.rmtree, lists, True)
+        self.old_list = lists / "old.txt"
+        self.new_list = lists / "new.txt"
+        self.empty_list = lists / "empty.txt"
+        self.old_list.write_text(
+            "".join(f"{name}: test\n" for name in (PLAIN_TEST, NESTED_TEST, SIBLING_TEST)),
+            encoding="utf-8",
+        )
+        self.new_list.write_text(
+            "".join(f"{name}: test\n" for name in (PLAIN_NEW, NESTED_NEW, SIBLING_NEW)),
+            encoding="utf-8",
+        )
+        self.empty_list.write_text("", encoding="utf-8")
+        self.base_registry = lists / "base-registry.json"
+        self.base_registry.write_text(
+            (self.root / REGISTRY).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+
+    def files(self):
+        return {
+            str(path.relative_to(self.root)): path.read_bytes()
+            for path in sorted(self.root.rglob("*"))
+            if path.is_file()
+        }
+
+    def write_run(self, *extra):
+        return run(
+            self.root,
+            "write",
+            "--root",
+            ".",
+            "--assignments",
+            TABLE,
+            "--areas",
+            AREAS,
+            *extra,
+        )
+
+    def assertWrote(self, result):
+        code, output = result
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("Traceback", output)
+        self.assertRegex(output, r"(?m)^write: \d+ test files")
+
+    def text(self, rel):
+        return (self.root / rel).read_text(encoding="utf-8")
+
+    def json(self, rel):
+        return json.loads(self.text(rel))
+
+
+class WriteLayout(WriteCase):
+    def test_write_emits_the_area_files_topics_and_common(self):
+        self.assertWrote(self.write_run())
+        for rel in (
+            "src/store/ladybug/tests/turn.rs",
+            "src/store/ladybug/tests/turn/basics.rs",
+            "src/store/ladybug/tests/turn/busy_reads.rs",
+            "src/store/ladybug/tests/checkpoint.rs",
+            "src/store/ladybug/tests/common.rs",
+        ):
+            self.assertTrue((self.root / rel).is_file(), rel)
+
+    def test_the_module_root_keeps_its_imports_and_holds_no_test(self):
+        self.assertWrote(self.write_run())
+        root = self.text(MODULE_ROOT)
+        self.assertIn("use super::*;", root)
+        self.assertIn("use serde_json::json;", root)
+        for line in ("mod checkpoint;", "mod common;", "mod turn;"):
+            self.assertIn(line, root)
+        self.assertNotIn("#[test]", root)
+        self.assertNotIn("#[tokio::test]", root)
+
+    def test_write_deletes_the_two_sources_and_their_root_mod_lines(self):
+        self.assertWrote(self.write_run())
+        self.assertFalse((self.root / SIBLING_SOURCE).exists())
+        self.assertFalse(
+            (self.root / "src/store/ladybug/ontology_projection_tx_tests.rs").exists()
+        )
+        ladybug = self.text(ROOT_SOURCE)
+        self.assertNotIn("mod store_migration;", ladybug)
+        self.assertIn("mod tests;", ladybug)
+
+    def test_a_test_leaving_an_inline_module_is_de_indented(self):
+        self.assertWrote(self.write_run())
+        busy = self.text("src/store/ladybug/tests/turn/busy_reads.rs")
+        self.assertIn(
+            "\nasync fn a_read_behind_a_held_turn_reports_busy_not_empty()", busy
+        )
+        self.assertNotIn("\n    async fn a_read_behind", busy)
+        self.assertIn("use super::*;", busy)
+
+    def test_a_common_helper_is_visible_to_every_area(self):
+        self.assertWrote(self.write_run())
+        common = self.text("src/store/ladybug/tests/common.rs")
+        self.assertIn(
+            "pub(in crate::store::ladybug::tests) fn seed_form_scan_fixture", common
+        )
+
+    def test_a_test_moves_with_the_item_text_it_had(self):
+        self.assertWrote(self.write_run())
+        basics = self.text("src/store/ladybug/tests/turn/basics.rs")
+        self.assertIn("fn a_plain_test()", basics)
+        self.assertIn("assert_eq!(seed_form_scan_fixture(), 1);", basics)
+
+    def test_the_area_module_file_declares_its_topics(self):
+        self.assertWrote(self.write_run())
+        area = self.text("src/store/ladybug/tests/turn.rs")
+        self.assertIn("mod basics;", area)
+        self.assertIn("mod busy_reads;", area)
+        self.assertNotIn("#[test]", area)
+
+
+class WriteArtifacts(WriteCase):
+    def test_write_records_the_old_to_new_test_names(self):
+        self.assertWrote(self.write_run())
+        document = self.json(RENAME_MAP)
+        self.assertEqual(document["schema_version"], 1)
+        self.assertEqual(
+            document["renames"],
+            {
+                PLAIN_TEST: PLAIN_NEW,
+                NESTED_TEST: NESTED_NEW,
+                SIBLING_TEST: SIBLING_NEW,
+            },
+        )
+
+    def test_write_rewrites_every_suite_filter_and_declares_supersets(self):
+        self.assertWrote(self.write_run())
+        registry = self.json(REGISTRY)
+        commands = registry["suites"]["turn-suite"]["commands"]
+        self.assertIn(
+            "cargo test --locked --bin neurostrata-mcp "
+            "store::ladybug::tests::turn::busy_reads -- --test-threads=1",
+            commands,
+        )
+        self.assertIn(
+            "cargo test --locked --bin neurostrata-mcp "
+            "store::ladybug::tests::checkpoint::migrates_legacy_rows -- --exact --test-threads=1",
+            commands,
+        )
+        self.assertIn(BROAD_COMMAND, commands)
+        # `turn-suite` selects the moved test through its exact command, so the
+        # broad filter gains nothing there; `broad-suite` has only the broad
+        # filter and must declare the test the split moved into its reach.
+        supersets = self.json(SUPERSETS)
+        self.assertEqual(supersets["schema_version"], 1)
+        self.assertEqual(
+            supersets["suites"],
+            {"broad-suite": {"tests": [SIBLING_NEW], "ignored": []}},
+        )
+
+    def test_the_rewritten_registry_keeps_every_mapped_selection(self):
+        self.assertWrote(self.write_run())
+        check = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(Path(__file__).with_name("verify-suite-coverage.py")),
+                "--old-list",
+                str(self.old_list),
+                "--new-list",
+                str(self.new_list),
+                "--old-ignored",
+                str(self.empty_list),
+                "--new-ignored",
+                str(self.empty_list),
+                "--base-registry",
+                str(self.base_registry),
+                "--registry",
+                str(self.root / REGISTRY),
+                "--map",
+                str(self.root / RENAME_MAP),
+                "--supersets",
+                str(self.root / SUPERSETS),
+            ],
+            cwd=str(self.root),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
+    def test_write_drops_the_deleted_root_modules_from_the_areas_file(self):
+        self.assertWrote(self.write_run())
+        areas = self.json(AREAS)
+        self.assertEqual(areas["root_test_modules"], ["tests"])
+
+    def test_write_generates_the_index_the_check_accepts(self):
+        self.assertWrote(self.write_run())
+        self.assertTrue((self.root / INDEX).is_file())
+        index = self.text(INDEX)
+        self.assertIn("store::ladybug::tests::turn", index)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(Path(__file__).with_name("verify-store-index.py")),
+                "index",
+                "--root",
+                ".",
+                "--areas",
+                AREAS,
+                "--check",
+            ],
+            cwd=str(self.root),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_write_leaves_no_move_gate_marker(self):
+        self.assertWrote(self.write_run())
+        markers = [
+            rel
+            for rel in self.files()
+            if "move-map" in rel or "move-delta" in rel or "move-visibility" in rel
+        ]
+        self.assertEqual(markers, [])
+
+
+class WriteDeterminism(WriteCase):
+    def test_two_runs_on_the_same_base_are_byte_identical(self):
+        first = Path(tempfile.mkdtemp(prefix="gen-store-write-a-"))
+        second = Path(tempfile.mkdtemp(prefix="gen-store-write-b-"))
+        self.addCleanup(shutil.rmtree, first, True)
+        self.addCleanup(shutil.rmtree, second, True)
+        write(first, WRITE_TREE)
+        write(second, WRITE_TREE)
+        for root in (first, second):
+            code, output = run(
+                root,
+                "write",
+                "--root",
+                ".",
+                "--assignments",
+                TABLE,
+                "--areas",
+                AREAS,
+            )
+            self.assertEqual(code, 0, output)
+
+        def snapshot(root):
+            return {
+                str(path.relative_to(root)): path.read_bytes()
+                for path in sorted(root.rglob("*"))
+                if path.is_file()
+            }
+
+        self.assertEqual(snapshot(first), snapshot(second))
+
+    def test_a_second_run_on_the_written_tree_refuses(self):
+        self.assertWrote(self.write_run())
+        after_first = self.files()
+        code, output = self.write_run()
+        self.assertEqual(code, 1, output)
+        self.assertIn("destination exists", output)
+        self.assertEqual(after_first, self.files())
+
+
+class WriteRefusals(WriteCase):
+    def test_an_existing_destination_is_refused_before_anything_is_written(self):
+        write(
+            self.root,
+            {"src/store/ladybug/tests/turn/busy_reads.rs": "// taken\n"},
+        )
+        before = self.files()
+        code, output = self.write_run()
+        self.assertEqual(code, 1, output)
+        self.assertIn("destination exists", output)
+        self.assertEqual(before, self.files())
+
+    def test_a_table_that_fails_check_table_is_refused(self):
+        table = json.loads((self.root / TABLE).read_text(encoding="utf-8"))
+        del table["tests"][NESTED_TEST]
+        write(self.root, {TABLE: json.dumps(table, indent=2) + "\n"})
+        before = self.files()
+        code, output = self.write_run()
+        self.assertEqual(code, 1, output)
+        self.assertIn("unassigned", output)
+        self.assertEqual(before, self.files())
+
+    def test_a_missing_rustfmt_is_unusable_input(self):
+        before = self.files()
+        code, output = self.write_run("--rustfmt", "no-such-rustfmt-binary")
+        self.assertEqual(code, 2, output)
+        self.assertIn("rustfmt", output)
+        self.assertEqual(before, self.files())
+
+    def test_a_rustfmt_that_fails_is_refused(self):
+        before = self.files()
+        code, output = self.write_run("--rustfmt", "false")
+        self.assertEqual(code, 1, output)
+        self.assertIn("rustfmt", output)
+        self.assertEqual(before, self.files())
+
+
+class WriteFormatting(WriteCase):
+    def test_every_rust_file_is_left_rustfmt_clean(self):
+        write(
+            self.root,
+            {
+                MODULE_ROOT: MODULE_ROOT_FILE.replace(
+                    "#[test]\nfn a_plain_test() {",
+                    "#[test]\nfn   a_plain_test ( ) {",
+                )
+            },
+        )
+        self.assertWrote(self.write_run())
+        basics = self.text("src/store/ladybug/tests/turn/basics.rs")
+        self.assertIn("fn a_plain_test()", basics)
+        self.assertNotIn("fn   a_plain_test", basics)
+        for rel in self.files():
+            if not rel.endswith(".rs"):
+                continue
+            check = subprocess.run(
+                ["rustfmt", "--edition", "2021", "--check", rel],
+                cwd=str(self.root),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(check.returncode, 0, f"{rel}: {check.stdout}{check.stderr}")
 
 
 if __name__ == "__main__":
