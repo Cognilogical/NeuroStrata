@@ -2927,6 +2927,7 @@ fn production_macro_invocation_end(
     Ok(Some((end, segments)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn strip_cfg_test_range(
     tokens: &[Tok],
     start: usize,
@@ -3058,6 +3059,13 @@ fn strip_cfg_test_range(
         }
         if let Some((macro_end, segments)) = production_macro_invocation_end(tokens, i)? {
             if !is_validated_macro_path(&segments) {
+                i = macro_end;
+                continue;
+            } else {
+                // Allowlisted macro invocation: preserve invocation tokens verbatim
+                // in both projections instead of descending into argument tokens that
+                // may contain #[cfg(test)] misinterpreted as real cfg attributes.
+                out.extend_from_slice(&tokens[i..macro_end]);
                 i = macro_end;
                 continue;
             }
@@ -3218,10 +3226,8 @@ fn strip_cfg_test_range(
                     };
                     delim_stack.push(CfgDelimFrame::new(child_kind));
                 }
-                ")" | "]" | "}" => {
-                    if delim_stack.len() > 1 {
-                        delim_stack.pop();
-                    }
+                ")" | "]" | "}" if delim_stack.len() > 1 => {
+                    delim_stack.pop();
                 }
                 _ => {}
             }
@@ -3259,6 +3265,7 @@ fn resolve_test_only_external_modules(
     Ok(resolved)
 }
 
+#[allow(clippy::type_complexity)]
 fn strip_cfg_test_modules_with_prod_external(
     tokens: &[Tok],
 ) -> Result<(Vec<Tok>, Vec<String>, Vec<String>), String> {
@@ -4835,6 +4842,22 @@ fn raw_module_identifiers_are_normalized_for_cfg_test_exclusion() {
     ];
     check_contract_overrides(&production_sources)
         .expect("production child under raw-ident module must remain evidence");
+}
+
+#[test]
+fn allowlisted_macro_arguments_stay_opaque_in_raw_distance_scan() {
+    let source = "fn extra() { vec!(#[cfg(test)] fn hidden() {}); }\n";
+    let production =
+        production_tokens_from_modules(&[("ladybug.rs", source)]).expect("production scan");
+    let text = production
+        .iter()
+        .flat_map(|(_, tokens)| tokens.iter().map(|tok| tok.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("hidden"),
+        "allowlisted macro arguments must stay verbatim, not stripped as cfg(test): {text}"
+    );
 }
 
 #[test]

@@ -30,6 +30,70 @@ pub fn lock_or_err<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>, LockPoisoned> {
     m.lock().map_err(|_| LockPoisoned)
 }
 
+/// The user's home folder. Call this, not `dirs::home_dir()`, so tests can
+/// isolate it.
+pub(crate) fn home_dir() -> Option<std::path::PathBuf> {
+    // On Windows `dirs` asks the system and ignores the variables a test sets,
+    // so a test would read the real home folder.
+    #[cfg(all(test, windows))]
+    if let Some(home) = std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()) {
+        return Some(std::path::PathBuf::from(home));
+    }
+    dirs::home_dir()
+}
+
+/// Cut an open file to `len` bytes, also when it was opened only for appending.
+#[cfg(not(windows))]
+pub(crate) fn truncate_open_file(file: &std::fs::File, len: u64) -> std::io::Result<()> {
+    file.set_len(len)
+}
+
+/// Cut an open file to `len` bytes, also when it was opened only for appending.
+/// Windows refuses that through an append-only handle, so the same file is
+/// reopened for writing.
+#[cfg(windows)]
+pub(crate) fn truncate_open_file(file: &std::fs::File, len: u64) -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const SHARE_READ_WRITE_DELETE: u32 = 0x7;
+    // SAFETY: `file` keeps the handle open for the whole call.
+    let reopened = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            GENERIC_WRITE,
+            SHARE_READ_WRITE_DELETE,
+            0,
+        )
+    };
+    if reopened as isize == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, and nothing else owns the new handle.
+    let writable = unsafe { std::fs::File::from_raw_handle(reopened) };
+    writable.set_len(len)
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn ReOpenFile(
+        original: *mut std::ffi::c_void,
+        desired_access: u32,
+        share_mode: u32,
+        flags_and_attributes: u32,
+    ) -> *mut std::ffi::c_void;
+}
+
+/// Whether a file-lock error is contention (someone else holds the lock)
+/// rather than a real I/O failure. A permission error, a vanished directory or
+/// a full disk must surface as itself: reporting it as "busy" sends the caller
+/// to retry a condition retrying cannot fix. Windows reports a held lock as
+/// error 33, which has no `WouldBlock` kind.
+pub(crate) fn is_lock_contention(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
 /// Collects the log lines written while a test runs, so a test can tell a
 /// logged event from a silent one. Install [`CapturedLogs::warn_dispatch`]
 /// with `tracing::dispatcher::with_default` or `set_default`, then read
@@ -81,6 +145,24 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mesh outbox undoes a failed append this way. The file stays append-only:
+    /// the next write lands at the new end.
+    #[test]
+    fn an_append_only_file_can_be_cut_and_then_appended_to() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        std::fs::write(&path, b"kept\n").unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"half a li").unwrap();
+        truncate_open_file(&file, 5).expect("the file is cut back");
+        file.write_all(b"next\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept\nnext\n");
+    }
 
     #[test]
     fn helper_locks_a_healthy_mutex() {

@@ -1,0 +1,11 @@
+--- a/src/store/ladybug.rs
++++ b/src/store/ladybug.rs
+@@ -19966,7 +19966,7 @@
+
+             // Build WHERE clause for filters
+             let mut where_clauses = vec![format!("c.namespace = '{}'", safe_ns)];
+-            if let Some(rs) = review_state_filter {
++            if let Some(rs) = review_state_filter.filter(|_| false) {
+                 where_clauses.push(format!("c.review_state = '{}'", escape_ladybug_string(&format!("{:?}", rs).to_lowercase())));
+             }
+             if let Some(d) = disposition_filter {
