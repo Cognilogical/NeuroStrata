@@ -37,6 +37,10 @@
     "relocate": {
       "helper": "relocate_body",
       "file": "src/store/ladybug/vector_store/mutate.rs"
+    },
+    "init": {
+      "helper": "init_body",
+      "file": "src/store/ladybug/vector_store/init.rs"
     }
   }
 }
