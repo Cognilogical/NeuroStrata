@@ -505,6 +505,40 @@ class ExecutionFlags(FixtureCase):
                 self.assertExit(world.run(), 2)
 
 
+class HarnessSelection(FixtureCase):
+    """What the test harness runs, for the three cases easy to read wrong."""
+
+    def lost(self, base_command, head_command):
+        world = write_world(
+            self,
+            base_registry=registry({SUITE: suite([base_command], ["m::alpha_two"])}),
+            head_registry=registry({SUITE: suite([head_command], ["m::alpha_two"])}),
+            old=["m::alpha", "m::alpha_two"],
+            new=["m::alpha", "m::alpha_two"],
+        )
+        result = world.run()
+        self.assertExit(result, 1)
+        self.assertMentions(result, "drop:", "m::alpha_two")
+
+    def test_under_exact_a_skip_is_exact_too(self):
+        self.lost(
+            f"{BIN} -- --exact --skip m::alpha --test-threads=1",
+            f"{BIN} no_such_test -- --test-threads=1",
+        )
+
+    def test_a_command_without_a_filter_selects_every_test(self):
+        self.lost(
+            f"{BIN} -- --test-threads=1",
+            f"{BIN} no_such_test -- --test-threads=1",
+        )
+
+    def test_a_command_naming_no_target_runs_the_binary_too(self):
+        self.lost(
+            "cargo test --locked -- --test-threads=1",
+            "cargo test --locked no_such_test -- --test-threads=1",
+        )
+
+
 class RegistryShape(FixtureCase):
     def test_a_suite_missing_from_the_head_registry_is_reported(self):
         world = self.busy_world(head_suite="store-turn")

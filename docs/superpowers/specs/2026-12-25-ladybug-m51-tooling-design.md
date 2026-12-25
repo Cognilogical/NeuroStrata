@@ -97,7 +97,7 @@ python3 -I scripts/verify-suite-coverage.py \
 
 Selection: positional tokens before `--` minus `cargo test --locked --bin neurostrata-mcp`, plus `--exact` and
 `--skip NAME` after `--`; a name is selected when a positional filter matches it (equality under `--exact`, substring
-otherwise) and no skip value matches. Commands without `--bin neurostrata-mcp` are skipped, but one naming a store
+otherwise) and no skip value matches it the same way. Commands without `--bin neurostrata-mcp` are skipped, but one naming a store
 test module is exit 2. Per suite: mapped old runnable selection ⊆ new runnable selection (`drop:`); the excess must be
 declared in `supersets.suites[<suite>].tests` (`undeclared:`); a declared name that is not an excess is `stale
 superset:`; the same three rules apply to ignored names via `.ignored`. Supersets schema:
@@ -106,8 +106,9 @@ it has an excess. Every suite in the base registry must exist in the head regist
 (`suite removed: <name>`). Rewritten filters have no identity to pair on, so commands are checked two ways, each
 reported as `command removed: <suite>: <command>`: a head suite with fewer commands than its base suite reports every
 base command it no longer holds verbatim; a base command that does not target `--bin neurostrata-mcp` must be held
-verbatim whatever the counts. Exit 1. `--skip` matches by substring, as
-cargo does. Output `coverage: 33 suites, 14 affected`; exit 0/1/2.
+verbatim whatever the counts. Exit 1. Selection follows the test harness: `--exact`
+applies to skips as to filters, no positional filter selects every name, and a command naming neither `--bin` nor
+`--test` runs the binary too. Output `coverage: 33 suites, 14 affected`; exit 0/1/2.
 
 **Red-first fixtures**: 1. identity tree → 0. 2. `store-write-turn` rewritten to both filters → 0. 3. the same with
 `turn/write_deadline` omitted → 1 `drop`, naming its six tests. 4. a broad filter that gains a test → 1 `undeclared`,

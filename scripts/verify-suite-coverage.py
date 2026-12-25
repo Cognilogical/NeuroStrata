@@ -24,8 +24,9 @@ Command grammar. A command's positional tokens before `--` (after the
 `cargo test` prefix and its options such as `--locked`, `--bin NAME`,
 `--test NAME`) are its filters. `--exact` and `--skip NAME` are read after
 `--`. A name is selected when a filter matches it (equality under `--exact`,
-substring otherwise) and no skip value matches it as a substring, as cargo
-does. A command without `--bin neurostrata-mcp` selects nothing and is
+substring otherwise) and no skip value matches it the same way; with no filter
+every name is selected. A command naming neither --bin nor --test runs the binary
+too. A command without `--bin neurostrata-mcp` selects nothing and is
 skipped, except that one naming a store test module is unusable input: the
 `--test` binaries hold no store tests, so such a command selects nothing by
 accident rather than by design.
@@ -169,7 +170,7 @@ def parse_command(command: str) -> tuple[bool, list[str], bool, list[str]]:
 
     Filters are the positional tokens before `--` once the `cargo test`
     prefix and its options are removed. `--exact` and `--skip NAME` are read
-    after `--`; a skip matches by substring, as cargo does.
+    after `--`; a skip matches the way a filter does.
     """
     tokens = command.split()
     try:
@@ -237,6 +238,10 @@ def parse_command(command: str) -> tuple[bool, list[str], bool, list[str]]:
             raise UnusableInput(f"a filter after `--` is not supported: {command}")
         j += 1
 
+    # With neither target named, cargo runs every target, the binary included.
+    if not any(tok.split("=")[0] in ("--bin", "--test") for tok in cargo_side):
+        targets_bin = True
+
     return targets_bin, filters, exact, skips
 
 
@@ -251,16 +256,17 @@ def names_store_module(filters: list[str]) -> bool:
 def select(
     names: list[str], filters: list[str], exact: bool, skips: list[str]
 ) -> set[str]:
-    """The names a command selects: a filter matches, no skip hides the name."""
+    """The names the test harness runs: every name when there is no filter,
+    then none that a skip matches. `--exact` applies to filters and skips alike."""
     chosen: set[str] = set()
     for name in names:
-        if any(skip in name for skip in skips):
+        def matches(pattern: str) -> bool:
+            return name == pattern if exact else pattern in name
+
+        if any(matches(skip) for skip in skips):
             continue
-        for filt in filters:
-            matched = name == filt if exact else filt in name
-            if matched:
-                chosen.add(name)
-                break
+        if not filters or any(matches(filt) for filt in filters):
+            chosen.add(name)
     return chosen
 
 
