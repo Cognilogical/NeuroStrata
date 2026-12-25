@@ -486,14 +486,16 @@ def _child_import_allowed(binding, source_bindings):
 
 def _names_outside_uses(root, rel):
     """Every identifier in *rel* that is not part of a `use` item."""
-    names, in_use = set(), False
+    names, in_use, previous = set(), False, ""
     for token in Source(root, rel).tokens:
         if token.kind == "ident" and token.text == "use":
             in_use = True
         elif in_use:
             in_use = token.text != ";"
-        elif token.kind == "ident":
+        elif token.kind == "ident" and previous not in ("::", "."):
+            # `a::Name` and `x.name` do not resolve through an import.
             names.add(token.text)
+        previous = token.text
     return names
 
 

@@ -652,6 +652,13 @@ class OutsideTheStoreTest(GateCase):
         )
 
 
+    def test_removing_a_use_only_written_as_a_full_path_passes(self):
+        full = LIST_METHOD.replace("Ok(1)", "std::sync::Arc::new(1);\n        Ok(1)")
+        head = self.source_with(list_method=full)
+        base = source([], *[original(n) for n in PINNED], full, uses=USES + "use std::sync::Arc;\n")
+        self.assertPasses(self.gate({SOURCE: head}, base={SOURCE: base}))
+
+
 class CiModeTest(GateCase):
     def setUp(self):
         super().setUp()
