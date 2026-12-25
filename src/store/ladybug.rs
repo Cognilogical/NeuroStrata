@@ -12773,6 +12773,3 @@ mod store_identity;
 
 #[cfg(test)]
 mod ontology_projection_tx_tests;
-
-#[cfg(test)]
-mod link_origin_tests;

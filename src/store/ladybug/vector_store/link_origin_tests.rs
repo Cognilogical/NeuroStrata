@@ -6,7 +6,7 @@
 //! column already read inconsistently. These tests pin that each writer sets
 //! both columns at creation, the same values the start-up backfill uses.
 
-use super::*;
+use super::super::*;
 use serde_json::{json, Value};
 
 async fn origin_test_store() -> LadybugStore {
