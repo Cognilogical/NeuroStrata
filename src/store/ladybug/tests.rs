@@ -23911,8 +23911,6 @@ async fn a_stale_rollback_cannot_win_after_a_generation_aba() {
     );
 }
 
-const CRASH_TEST_NAME: &str =
-    "store::ladybug::tests::process_crash_during_publication_recovers_old_or_committed_generation";
 const CRASH_CHILD_VAR: &str = "NEUROSTRATA_TEST_PUBLICATION_CHILD";
 const CRASH_PHASE_VAR: &str = "NEUROSTRATA_TEST_PUBLICATION_PHASE";
 const CRASH_GENERATION_VAR: &str = "NEUROSTRATA_TEST_PUBLICATION_GENERATION";
@@ -23998,6 +23996,26 @@ async fn process_crash_during_publication_recovers_old_or_committed_generation()
     }
 
     let exe = std::env::current_exe().expect("the test binary has a path");
+    // The child is selected by name, derived here where the test is written:
+    // `module_path!` resolves in this file, so nesting the test one module
+    // deeper needs no edit here. Printed names carry no crate prefix.
+    let test_name = format!(
+        "{}::{}",
+        module_path!()
+            .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+            .expect("the module path starts with the crate name"),
+        stringify!(process_crash_during_publication_recovers_old_or_committed_generation)
+    );
+    let listed = std::process::Command::new(&exe)
+        .arg("--list")
+        .output()
+        .expect("list the tests in the binary");
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    let want = format!("{test_name}: test");
+    assert!(
+        stdout.lines().any(|line| line == want),
+        "the derived name {test_name} must appear in the --list output"
+    );
     for phase in [
         "staged",
         "after-delete",
@@ -24011,7 +24029,7 @@ async fn process_crash_during_publication_recovers_old_or_committed_generation()
         let marker = root.path().join(format!("reached-{phase}"));
         let mut child = std::process::Command::new(&exe)
             .arg("--exact")
-            .arg(CRASH_TEST_NAME)
+            .arg(&test_name)
             .arg("--nocapture")
             .env(CRASH_CHILD_VAR, "1")
             .env(CRASH_PHASE_VAR, phase)
@@ -24103,9 +24121,6 @@ async fn process_crash_during_publication_recovers_old_or_committed_generation()
     }
 }
 
-const NON_CAS_CRASH_TEST_NAME: &str =
-    "store::ladybug::tests::process_crash_during_non_cas_publication_recovers_old_or_committed_generation";
-
 /// Child half of the non-CAS crash fixture: publish generation 1, stage
 /// generation 2, then publish it with `publish_generation` while a phase
 /// barrier is armed for generation 2.
@@ -24146,13 +24161,33 @@ async fn process_crash_during_non_cas_publication_recovers_old_or_committed_gene
     }
 
     let exe = std::env::current_exe().expect("the test binary has a path");
+    // The child is selected by name, derived here where the test is written:
+    // `module_path!` resolves in this file, so nesting the test one module
+    // deeper needs no edit here. Printed names carry no crate prefix.
+    let test_name = format!(
+        "{}::{}",
+        module_path!()
+            .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+            .expect("the module path starts with the crate name"),
+        stringify!(process_crash_during_non_cas_publication_recovers_old_or_committed_generation)
+    );
+    let listed = std::process::Command::new(&exe)
+        .arg("--list")
+        .output()
+        .expect("list the tests in the binary");
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    let want = format!("{test_name}: test");
+    assert!(
+        stdout.lines().any(|line| line == want),
+        "the derived name {test_name} must appear in the --list output"
+    );
     for (phase, expected, expected_nodes) in [("staged", 1, 1), ("postcommit", 2, 2)] {
         let root = tempfile::tempdir().expect("create the crash fixture directory");
         let db = root.path().join("crash.lbug");
         let marker = root.path().join(format!("reached-{phase}"));
         let mut child = std::process::Command::new(&exe)
             .arg("--exact")
-            .arg(NON_CAS_CRASH_TEST_NAME)
+            .arg(&test_name)
             .arg("--nocapture")
             .env(CRASH_CHILD_VAR, "1")
             .env(CRASH_PHASE_VAR, phase)
