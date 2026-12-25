@@ -30,8 +30,8 @@ refuses `mod.rs` (`:4607-4615`), so `tests.rs` stays the module root; its report
 size. `verify-store-move.py` is marker-driven (`:80`), hashes items, and has no module tree, so
 it cannot host E3. `remediation-eval.sh --check-names` re-runs each command with `--list` (`:157-166`) and only asks
 that expected names appear (`:168-202`): a filter that narrows still passes. `test_verify_store_split.py:47-54` pins
-the list command and parse rule, `check-impl-spans.py:13-17` the house exit-code shape. No `docs/store-areas.json`,
-`docs/store-index.md` or rename map exists.
+the list command and parse rule, `check-impl-spans.py:13-17` the house exit-code shape. No `docs/features-api/store-areas.json`,
+`docs/features-api/store-index.md` or rename map exists.
 
 **Count drift since `675ca3eb`**, from `area-assign.py` re-run in a temp copy with this worktree as argument: it
 aborts with `AssertionError: ('tests', [575], [])`, because `tests.rs` holds 575 tests and 37,236 lines, not 574 and
@@ -149,9 +149,9 @@ recording 15 root `#[cfg(test)]` mods. 2. `#[cfg(test)]` removed from `mod tests
 extra site → 1 `unexpected site`. 7. unsorted `sites` → 1 `unsorted`. 8. `--base` plus a mismatched `changes` → 1. 9. a new `#[cfg(test)] mod extra;` at the root → 1. 10. malformed `--expect` JSON → 1. **Files**:
 `scripts/verify-cfg-boundary.py`, `scripts/test_verify_cfg_boundary.py`.
 
-### 4.4 `scripts/verify-store-index.py` and `docs/store-areas.json` (E11)
+### 4.4 `scripts/verify-store-index.py` and `docs/features-api/store-areas.json` (E11)
 
-`docs/store-areas.json`, hand-written for the 22 areas: `test` is a file for a single-file area (`checkpoint`,
+`docs/features-api/store-areas.json`, hand-written for the 22 areas: `test` is a file for a single-file area (`checkpoint`,
 `intake`, `mutate`) and a directory otherwise; `production` is many-to-many, starting from the plan's area table (section 5, "Area index"); `untested` carries a reason per file.
 
 ```json
@@ -185,9 +185,9 @@ extra site → 1 `unexpected site`. 7. unsorted `sites` → 1 `unsorted`. 8. `--
 ```
 
 ```
-python3 -I scripts/verify-store-index.py index --root . --areas docs/store-areas.json --check
-python3 -I scripts/verify-store-index.py index --root . --areas docs/store-areas.json \
-  --out docs/store-index.md
+python3 -I scripts/verify-store-index.py index --root . --areas docs/features-api/store-areas.json --check
+python3 -I scripts/verify-store-index.py index --root . --areas docs/features-api/store-areas.json \
+  --out docs/features-api/store-index.md
 ```
 
 Rules, each one `error: <rule>: <detail>`: `module_root` exists, holds no test attribute, and is within 2,000 lines
@@ -198,14 +198,14 @@ production`); the files of the modules in `root_test_modules` are test files, cl
 (`oversize`, fixtures for `tests.rs` and a helper file); an area's `test` holds at least one test attribute (`empty
 area`); an `untested` entry is refused when any test file contains a whole-word identifier the file declares and no other
 production file does (`refused untested`; name-based, may miss calls); every root `#[cfg(test)] mod` is in
-`root_test_modules` (`unknown root test module`); `--check` regenerates and compares bytes with `docs/store-index.md`
+`root_test_modules` (`unknown root test module`); `--check` regenerates and compares bytes with `docs/features-api/store-index.md`
 (`hand-edited index`, first differing line named). The index lists, per area sorted, the test path, production files,
 sibling modules, untested entries with reasons and the run filter `store::ladybug::tests::<area>` — no test names, no
 counts; it proves mapping and existence, not usage.
 
 **Red-first fixtures** (temp trees): 1. clean → 0. 2. `tests.rs` over 2,000 lines → 1. 3. a helper file over 120,000
 bytes → 1. 4. unclaimed test or production file → 1 (two fixtures). 5. missing path → 1. 6. area with no tests → 1. 7. file in two areas → 1. 8. one edited byte in the index → 1. 9. refused `untested` entry → 1, accepted one → 0. 10. new root `#[cfg(test)] mod` → 1. 11. missing or malformed areas file → 2. **Files**: the script,
-`scripts/test_verify_store_index.py`, `docs/store-areas.json`; `docs/store-index.md` follows next commit.
+`scripts/test_verify_store_index.py`, `docs/features-api/store-areas.json`; `docs/features-api/store-index.md` follows next commit.
 
 ### 4.5 `scripts/gen-store-test-split.py` and the assignment table
 
@@ -226,12 +226,12 @@ The table is keyed by the full old test path; `helpers` is an optional override 
 ```
 python3 -I scripts/gen-store-test-split.py check-table --root . \
   --assignments docs/superpowers/plans/2026-12-25-ladybug-m51-test-assignments.json \
-  --areas docs/store-areas.json
+  --areas docs/features-api/store-areas.json
 ```
 
 `check-table` is read-only and is this commit's proof that the table is complete: every test in the three sources has
 exactly one row (795 today: 575 + 158 + 62); every row names a test that exists (`unknown test`); every destination is
-an area of `docs/store-areas.json` of the right shape (`bad destination`: a topic under a single-file area, a bare
+an area of `docs/features-api/store-areas.json` of the right shape (`bad destination`: a topic under a single-file area, a bare
 name for a folder area); no two sources share a full path (`duplicate test name`); every area receives a row (`empty
 area in table`); every helper pin names a helper (`unknown helper`). Output `table: 795 tests, 22 areas, 126 files`;
 exit 0/1/2. Rows come from `area-names.txt` at `675ca3eb` with `area-assign.py:210-229`'s six overrides and nine merges
@@ -246,6 +246,11 @@ files and the `mod` lines in `tests.rs`; delete the two source files and their r
 via `verify-store-index.py --out`. It refuses to run when a destination exists, `rustfmt` is absent or fails, or
 `check-table` fails; two runs on one base are byte-identical.
 
+`unplaceable test`: a source holds more test attributes than test functions (one written inside a macro), so the split
+would drop it. The coverage check refuses `--skip` before `--` and filters after it (exit 2), since it would misread
+them. The boundary check exempts a `use` only when its gate is exactly `cfg(test)`, and reads `use` items alone: a
+production path to a test module without `use` is left to the compiler.
+
 **Red-first fixtures** (temp fixture repo, two sources, one table): 1. complete → 0. 2. one test unassigned → 1
 `unassigned`. 3. stale row → 1. 4. unknown area → 1. 5. bad destination → 1. 6. duplicate name → 1. 7. empty area →
 
@@ -256,15 +261,15 @@ via `verify-store-index.py --out`. It refuses to run when a destination exists, 
 
 Five pieces with disjoint file sets. All of them are new files.
 
-| Piece     | Owns                                                                           | Depends on      |
-| --------- | ------------------------------------------------------------------------------ | --------------- |
-| P1, E2    | `verify-test-rename.py`, `test_verify_test_rename.py`                          | §3 grammar      |
-| P2, C1    | `verify-suite-coverage.py`, `test_verify_suite_coverage.py`                    | §3 grammar      |
-| P3, E3    | `verify-cfg-boundary.py`, `test_verify_cfg_boundary.py`                        | —               |
-| P4, E11   | `verify-store-index.py`, `test_verify_store_index.py`, `docs/store-areas.json` | —               |
-| P5, table | `gen-store-test-split.py`, `test_gen_store_test_split.py`, the table           | P4's area names |
+| Piece     | Owns                                                                                        | Depends on      |
+| --------- | ------------------------------------------------------------------------------------------- | --------------- |
+| P1, E2    | `verify-test-rename.py`, `test_verify_test_rename.py`                                       | §3 grammar      |
+| P2, C1    | `verify-suite-coverage.py`, `test_verify_suite_coverage.py`                                 | §3 grammar      |
+| P3, E3    | `verify-cfg-boundary.py`, `test_verify_cfg_boundary.py`                                     | —               |
+| P4, E11   | `verify-store-index.py`, `test_verify_store_index.py`, `docs/features-api/store-areas.json` | —               |
+| P5, table | `gen-store-test-split.py`, `test_gen_store_test_split.py`, the table                        | P4's area names |
 
-P5 reads `docs/store-areas.json` only in `check-table`; while P4 is in flight it uses a fixture copy of the §4.4
+P5 reads `docs/features-api/store-areas.json` only in `check-table`; while P4 is in flight it uses a fixture copy of the §4.4
 schema, and the last step switches to the real file. No file has two owners, and no CI file changes here: the
 artifact-backed runs (real lists and map, `--expect` delta, `--out` index, generator `write`) cannot pass until the
 next commit creates the files they name, so their wiring belongs there. Local acceptance: green
@@ -274,7 +279,7 @@ next commit creates the files they name, so their wiring belongs there. Local ac
 
 - `tests.rs` stays the module root (`mod.rs` is refused, `verify-store-split.py:4607-4615`) and is exempt from the
   area rule as `module_root`; after the split it holds `mod` lines and imports only.
-- `verify-store-index.py` is the only writer of `docs/store-index.md`; CI's `--check` is that script.
+- `verify-store-index.py` is the only writer of `docs/features-api/store-index.md`; CI's `--check` is that script.
 - The `use` rule is one-way: production may not import tests. Sibling test modules import `super::tests`.
 - The cfg-boundary script keeps the parser's exit codes (0 and 1).
 - Entry state: M5.0 is merged; the size ratchet (R) is open as a pull request, so the split itself waits for it.

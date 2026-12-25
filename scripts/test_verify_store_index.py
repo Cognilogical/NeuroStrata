@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""Self-test for scripts/verify-store-index.py (TDD red-first, spec item 4.4).
+
+The script ships in the same commit as this file, so running this file fails
+until the script exists: that is the red. What the assertions pin, from
+docs/superpowers/specs/2026-12-25-ladybug-m51-tooling-design.md 4.4 - "the
+index lists, per area sorted, the test path, production files, sibling modules,
+untested entries with reasons and the run filter `store::ladybug::tests::<area>`
+- no test names, no counts" - is:
+
+    python3 -I scripts/verify-store-index.py index --root ROOT \\
+        --areas AREAS [--check | --out FILE]
+
+    ROOT       repository root that AREAS and the areas file's own paths are
+               relative to.
+    AREAS      the area table, `docs/features-api/store-areas.json` in the repository.
+    Exit 0     every rule holds.
+    Exit 1     a rule failed: one `error: <rule>: <detail>` line per problem,
+               with <rule> one of `oversize`, `unmapped test file`,
+               `unmapped production`, `two areas`, `missing path`,
+               `empty area`, `refused untested`, `unknown root test module`,
+               `hand-edited index`.
+    Exit 2     unusable input: the areas file is missing or malformed.
+
+    --out      writes the index; two runs on one tree are byte-identical.
+    --check    regenerates the index and compares it byte for byte with
+               ROOT/docs/features-api/store-index.md, naming the first differing line.
+
+Both forms run the rules, so the red fixtures below drive `--out` to a path of
+the test's own choosing and need no committed index.
+
+Every fixture is a throwaway tree: one clean two-area tree - `module_root`
+`src/store/ladybug/tests.rs`, areas `store` and `turn`, root test modules
+`tests` and `store_identity` - then one mutation per rule. The tree mirrors the
+repository shape the rules name: a store module root file that declares
+`#[cfg(test)] mod tests;` and `#[cfg(test)] mod store_identity;`, the test
+subtree under `tests/`, and production files beside it. No fixture reads the
+repository's own store.
+"""
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).with_name("verify-store-index.py")
+
+AREAS = "docs/features-api/store-areas.json"
+INDEX = "docs/features-api/store-index.md"
+STORE_ROOT = "src/store/ladybug.rs"
+MODULE_ROOT = "src/store/ladybug/tests.rs"
+LINE_LIMIT = 2000
+BYTE_LIMIT = 120_000
+
+
+def text(*lines):
+    """A fixture whose line numbers are the order of its arguments."""
+    return "\n".join(lines) + "\n"
+
+
+def clean_areas():
+    """The area table of the clean fixture tree."""
+    return {
+        "schema_version": 1,
+        "module_root": MODULE_ROOT,
+        "root_test_modules": ["tests", "store_identity"],
+        "areas": {
+            "store": {
+                "test": "src/store/ladybug/tests/store",
+                "production": [STORE_ROOT],
+            },
+            "turn": {
+                "test": "src/store/ladybug/tests/turn",
+                "production": ["src/store/ladybug/turn.rs"],
+                "sibling_modules": ["store_identity"],
+            },
+        },
+    }
+
+
+def run_cli(*args, cwd=None, timeout=30):
+    if not SCRIPT.is_file():
+        raise FileNotFoundError(
+            f"{SCRIPT} is missing: item 4.4 ships it with this self-test, and "
+            "the self-test ships before the script"
+        )
+    return subprocess.run(
+        [sys.executable, "-I", str(SCRIPT), *args],
+        cwd=str(cwd) if cwd is not None else None,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+class FixtureTree(unittest.TestCase):
+    """A throwaway repository root, plus a directory outside it to run from."""
+
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp(prefix="verify-store-index-")
+        self.addCleanup(shutil.rmtree, self._tmp, ignore_errors=True)
+        base = Path(self._tmp)
+        self.root = base / "tree"
+        self.elsewhere = base / "elsewhere"
+        self.root.mkdir()
+        self.elsewhere.mkdir()
+
+    @property
+    def areas_path(self):
+        return self.root / AREAS
+
+    @property
+    def index_path(self):
+        return self.root / INDEX
+
+    def write(self, rel, content):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def remove(self, rel):
+        (self.root / rel).unlink()
+
+    def write_areas(self, doc):
+        return self.write(AREAS, json.dumps(doc, indent=2) + "\n")
+
+    def build_clean(self, doc=None):
+        self.write(
+            STORE_ROOT,
+            text(
+                "mod tests;",
+                "mod turn;",
+                "",
+                "#[cfg(test)]",
+                "mod store_identity;",
+            ),
+        )
+        self.write(MODULE_ROOT, text("mod store;", "mod turn;"))
+        self.write(
+            "src/store/ladybug/tests/store/one.rs",
+            text("#[test]", "fn store_one_marks_the_area() {}"),
+        )
+        self.write(
+            "src/store/ladybug/tests/turn/one.rs",
+            text("#[test]", "fn turn_one_marks_the_area() {}"),
+        )
+        self.write(
+            "src/store/ladybug/store_identity.rs",
+            text("#[test]", "fn identity_one_marks_the_root_module() {}"),
+        )
+        self.write("src/store/ladybug/turn.rs", text("pub fn turn_open() {}"))
+        return self.write_areas(clean_areas() if doc is None else doc)
+
+    def index(self, *args):
+        return run_cli(
+            "index",
+            "--root",
+            str(self.root),
+            "--areas",
+            str(self.areas_path),
+            *args,
+            cwd=self.elsewhere,
+        )
+
+    def run_out(self, name="generated.md"):
+        return self.index("--out", str(self.elsewhere / name))
+
+    def run_check(self):
+        return self.index("--check")
+
+    def clean_out(self):
+        """Generate the index beside the tree; asserts the tree is clean."""
+        result = self.index("--out", str(self.index_path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return self.index_path
+
+    def assert_rule(self, result, code, rule):
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, code, output)
+        self.assertIn(f"error: {rule}: ", output, output)
+
+    def assert_out_rule(self, rule):
+        self.assert_rule(self.run_out(), 1, rule)
+
+    def assert_out_clean(self):
+        result = self.run_out()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class CleanTree(FixtureTree):
+    """The whole tree passes, through both command forms."""
+
+    def test_the_out_form_writes_the_index_and_exits_zero(self):
+        self.build_clean()
+        target = self.elsewhere / "store-index.md"
+        result = self.index("--out", str(target))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(target.is_file(), result.stdout + result.stderr)
+        self.assertTrue(target.read_bytes().endswith(b"\n"))
+
+    def test_the_check_form_passes_once_the_index_is_written(self):
+        self.build_clean()
+        written = self.clean_out()
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(written.is_file())
+
+    def test_two_out_runs_are_byte_identical(self):
+        self.build_clean()
+        first = self.elsewhere / "one.md"
+        second = self.elsewhere / "two.md"
+        for target in (first, second):
+            result = self.index("--out", str(target))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertGreater(len(first.read_bytes()), 0)
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        self.assertNotIn(b"\r", first.read_bytes())
+
+    def test_the_index_names_each_area_filter_and_no_test(self):
+        self.build_clean()
+        content = self.clean_out().read_text(encoding="utf-8")
+        self.assertIn("store::ladybug::tests::store", content)
+        self.assertIn("store::ladybug::tests::turn", content)
+        self.assertIn("src/store/ladybug/tests/turn", content)
+        self.assertIn("src/store/ladybug/turn.rs", content)
+        self.assertIn("store_identity", content)
+        self.assertNotIn("turn_one_marks_the_area", content)
+        self.assertNotIn("store_one_marks_the_area", content)
+        self.assertLess(
+            content.index("store::ladybug::tests::store"),
+            content.index("store::ladybug::tests::turn"),
+        )
+
+
+class SizeLimits(FixtureTree):
+    """2,000 lines and 120,000 bytes, on the module root and on a helper."""
+
+    def padded_module_root(self, total_lines):
+        return text(
+            "mod store;",
+            "mod turn;",
+            *(["// padding"] * (total_lines - 2)),
+        )
+
+    def test_a_module_root_at_the_line_limit_passes(self):
+        self.build_clean()
+        self.write(MODULE_ROOT, self.padded_module_root(LINE_LIMIT))
+        self.assert_out_clean()
+
+    def test_a_module_root_one_line_over_the_limit_fails(self):
+        self.build_clean()
+        self.write(MODULE_ROOT, self.padded_module_root(LINE_LIMIT + 1))
+        self.assert_out_rule("oversize")
+
+    def test_a_helper_file_at_the_byte_limit_passes(self):
+        self.build_clean()
+        self.write(
+            "src/store/ladybug/tests/turn/support.rs",
+            "x" * (BYTE_LIMIT - 1) + "\n",
+        )
+        self.assert_out_clean()
+
+    def test_a_helper_file_over_the_byte_limit_fails(self):
+        self.build_clean()
+        self.write(
+            "src/store/ladybug/tests/turn/support.rs",
+            "x" * BYTE_LIMIT + "\n",
+        )
+        self.assert_out_rule("oversize")
+
+
+class Mapping(FixtureTree):
+    """Every file under the store belongs to exactly one area."""
+
+    def test_an_unclaimed_test_file_fails(self):
+        self.build_clean()
+        self.write(
+            "src/store/ladybug/tests/orphan/one.rs",
+            text("#[test]", "fn orphan_one_marks_nothing() {}"),
+        )
+        self.assert_out_rule("unmapped test file")
+
+    def test_an_unclaimed_production_file_fails(self):
+        self.build_clean()
+        self.write("src/store/ladybug/extra.rs", text("pub fn extra_reader() {}"))
+        self.assert_out_rule("unmapped production")
+
+    def test_a_test_subtree_in_two_areas_fails(self):
+        self.build_clean()
+        self.remove("src/store/ladybug/tests/store/one.rs")
+        self.write(MODULE_ROOT, text("mod turn;"))
+        doc = clean_areas()
+        doc["areas"]["store"]["test"] = "src/store/ladybug/tests/turn"
+        self.write_areas(doc)
+        self.assert_out_rule("two areas")
+
+    def test_a_listed_path_that_does_not_exist_fails(self):
+        self.build_clean()
+        doc = clean_areas()
+        doc["areas"]["turn"]["production"].append("src/store/ladybug/absent.rs")
+        self.write_areas(doc)
+        self.assert_out_rule("missing path")
+
+    def test_an_area_holding_no_test_fails(self):
+        self.build_clean()
+        self.write(
+            "src/store/ladybug/tests/store/one.rs",
+            text("pub fn store_one_is_not_a_test() {}"),
+        )
+        self.assert_out_rule("empty area")
+
+    def test_a_new_root_test_module_fails(self):
+        self.build_clean()
+        self.write(
+            STORE_ROOT,
+            text(
+                "mod tests;",
+                "mod turn;",
+                "",
+                "#[cfg(test)]",
+                "mod store_identity;",
+                "",
+                "#[cfg(test)]",
+                "mod extra_probe;",
+            ),
+        )
+        self.write(
+            "src/store/ladybug/extra_probe.rs",
+            text("#[test]", "fn extra_probe_one() {}"),
+        )
+        self.assert_out_rule("unknown root test module")
+
+
+class UntestedEntries(FixtureTree):
+    """An `untested` reason is refused while a test still names the file."""
+
+    def untested_tree(self, test_source):
+        self.build_clean()
+        self.write(
+            "src/store/ladybug/legacy.rs", text("pub fn legacy_marker() {}")
+        )
+        self.write("src/store/ladybug/tests/turn/one.rs", test_source)
+        doc = clean_areas()
+        doc["areas"]["turn"]["untested"] = [
+            {"path": "src/store/ladybug/legacy.rs", "reason": "no test names it"}
+        ]
+        self.write_areas(doc)
+
+    def test_an_untested_entry_a_test_names_is_refused(self):
+        self.untested_tree(
+            text(
+                "#[test]",
+                "fn turn_one_marks_the_area() {",
+                "    legacy_marker();",
+                "}",
+            )
+        )
+        self.assert_out_rule("refused untested")
+
+    def test_an_untested_entry_no_test_names_is_accepted(self):
+        self.untested_tree(
+            text("#[test]", "fn turn_one_marks_the_area() {", "}")
+        )
+        self.assert_out_clean()
+
+
+class IndexBytes(FixtureTree):
+    """`--check` compares the committed index byte for byte."""
+
+    def test_one_edited_byte_in_the_index_fails(self):
+        self.build_clean()
+        written = self.clean_out()
+        content = written.read_text(encoding="utf-8")
+        self.assertGreater(len(content), 0)
+        written.write_text(content.replace("store", "st0re", 1), encoding="utf-8")
+        self.assert_rule(self.run_check(), 1, "hand-edited index")
+
+
+class UnusableInput(FixtureTree):
+    """Exit 2 for an areas file the run cannot read."""
+
+    def test_a_missing_areas_file_is_unusable_input(self):
+        self.build_clean()
+        self.areas_path.unlink()
+        result = self.run_out()
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, output)
+        self.assertIn(str(self.areas_path), output)
+
+    def test_a_malformed_areas_file_is_unusable_input(self):
+        self.write(AREAS, '{ "schema_version": 1, "areas": }\n')
+        result = self.run_out()
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, output)
+        self.assertTrue(output.strip(), "exit 2 must say why")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Suite coverage gate for the M5.1 test split (spec item 4.2, Refs #885 #858).
+
+`remediation-eval.sh --check-names` re-runs each registry command with `--list`
+and only asks that expected names appear, so a filter that narrows still
+passes. This gate compares what each suite's commands selected at the base
+registry against what the head registry's commands select, through the rename
+map, and fails when a test falls out of every filter.
+
+    python3 -I scripts/verify-suite-coverage.py \
+      --old-list OLD --new-list NEW --old-ignored OLD_IGNORED --new-ignored NEW_IGNORED \
+      --base-registry BASE_REG.json --registry eval/registry.json \
+      --map MAP.json --supersets SUPERSETS.json [--suite NAME ...]
+
+All eight inputs are required and are read, never written. `--suite` narrows
+the run to the named suites; a name absent from the base registry is unusable
+input.
+
+List files are captured `cargo test --list` output: one `<full path>: test`
+per line. Lines not ending in `: test` are ignored; the suffix is stripped to
+give the test name. Checks never run cargo.
+
+Command grammar. A command's positional tokens before `--` (after the
+`cargo test` prefix and its options such as `--locked`, `--bin NAME`,
+`--test NAME`) are its filters. `--exact` and `--skip NAME` are read after
+`--`. A name is selected when a filter matches it (equality under `--exact`,
+substring otherwise) and no skip value matches it as a substring, as cargo
+does. A command without `--bin neurostrata-mcp` selects nothing and is
+skipped, except that one naming a store test module is unusable input: the
+`--test` binaries hold no store tests, so such a command selects nothing by
+accident rather than by design.
+
+Rules, per suite in the base registry. The old runnable selection, mapped
+through the rename map, must be a subset of the new runnable selection
+(`drop:` per name). Anything the new selection gains on the mapped old one
+must be declared in `supersets.suites[<suite>].tests` (`undeclared:`); a
+declared name that is not a gain is `stale superset:`. The same three rules
+apply to ignored names via `.ignored`, selected from the ignored lists with
+the same grammar. A suite absent from the supersets file is an error only
+when it has a gain. Independently of selection, every suite of the base
+registry must exist in the head registry (`suite removed: <name>`), and
+commands are checked two ways, each reported as
+`command removed: <suite>: <command>`: a head suite with fewer commands than
+its base suite reports every base command it no longer holds verbatim, and a
+base command that does not target `--bin neurostrata-mcp` must be held
+verbatim whatever the counts.
+
+Exit 0 clean, 1 a rule failed, 2 unusable input (an unknown `--suite`, a
+missing or malformed input file, a non-bin command naming a store test
+module, a required flag left off). The run ends with
+`coverage: <n> suites, <m> affected`, where `<m>` counts the suites whose
+commands or selections changed between base and head.
+
+Supersets schema:
+`{"schema_version":1,"suites":{"<suite>":{"tests":[...],"ignored":[...]}}}}`.
+Rename map schema:
+`{"schema_version":1,"base_commit":"<sha>","renames":{"<old>":"<new>"}}`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+BIN_TARGET = "neurostrata-mcp"
+STORE_MODULE_PREFIX = "store::ladybug"
+TEST_SUFFIX = ": test"
+
+# Cargo-side options that consume the following token as their value.
+CARGO_VALUE_OPTIONS = frozenset(
+    {
+        "--bin",
+        "--test",
+        "--package",
+        "--profile",
+        "--target",
+        "--features",
+        "--jobs",
+        "--manifest-path",
+        "--config",
+        "--message-format",
+        "--target-dir",
+        "--exclude",
+    }
+)
+
+# Test-harness-side options that consume the following token as their value.
+HARNESS_VALUE_OPTIONS = frozenset(
+    {"--skip", "--test-threads", "--format", "--logfile", "--shard"}
+)
+
+
+class UnusableInput(Exception):
+    """The run cannot proceed: an input is missing, malformed or contradictory."""
+
+
+def parse_list_file(path: Path) -> list[str]:
+    """Read a captured `--list` file; keep the names on lines ending ': test'."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise UnusableInput(f"cannot read list {path}: {exc}") from exc
+    names = []
+    for line in text.splitlines():
+        if line.endswith(TEST_SUFFIX):
+            names.append(line[: -len(TEST_SUFFIX)])
+    return names
+
+
+def load_json(path: Path, what: str):
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise UnusableInput(f"cannot read {what} {path}: {exc}") from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise UnusableInput(f"malformed {what} {path}: {exc}") from exc
+
+
+def _require_dict(value, what: str) -> dict:
+    if not isinstance(value, dict):
+        raise UnusableInput(f"malformed {what}: expected an object")
+    return value
+
+
+def _require_str_list(value, what: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise UnusableInput(f"malformed {what}: expected a list of strings")
+    return value
+
+
+def load_registry(path: Path, what: str) -> dict:
+    """Return the suite map of a registry file."""
+    payload = _require_dict(load_json(path, what), what)
+    suites = _require_dict(payload.get("suites"), f"{what} 'suites'")
+    for name, suite in suites.items():
+        entry = _require_dict(suite, f"{what} suite {name!r}")
+        _require_str_list(entry.get("commands", []), f"{what} suite {name!r} commands")
+    return suites
+
+
+def load_renames(path: Path) -> dict:
+    payload = _require_dict(load_json(path, "rename map"), "rename map")
+    renames = _require_dict(payload.get("renames"), "rename map 'renames'")
+    for old, new in renames.items():
+        if not isinstance(old, str) or not isinstance(new, str):
+            raise UnusableInput("malformed rename map: keys and values must be strings")
+    return renames
+
+
+def load_supersets(path: Path) -> dict:
+    payload = _require_dict(load_json(path, "supersets"), "supersets")
+    suites = _require_dict(payload.get("suites"), "supersets 'suites'")
+    for name, entry in suites.items():
+        entry = _require_dict(entry, f"supersets suite {name!r}")
+        _require_str_list(entry.get("tests", []), f"supersets suite {name!r} tests")
+        _require_str_list(entry.get("ignored", []), f"supersets suite {name!r} ignored")
+    return suites
+
+
+def parse_command(command: str) -> tuple[bool, list[str], bool, list[str]]:
+    """Split a registry command into (targets_bin, filters, exact, skips).
+
+    Filters are the positional tokens before `--` once the `cargo test`
+    prefix and its options are removed. `--exact` and `--skip NAME` are read
+    after `--`; a skip matches by substring, as cargo does.
+    """
+    tokens = command.split()
+    try:
+        sep = tokens.index("--")
+    except ValueError:
+        sep = len(tokens)
+    cargo_side = tokens[:sep]
+    harness_side = tokens[sep + 1 :] if sep < len(tokens) else []
+
+    targets_bin = False
+    filters: list[str] = []
+    i = 0
+    if cargo_side[:2] == ["cargo", "test"]:
+        i = 2
+    while i < len(cargo_side):
+        tok = cargo_side[i]
+        if tok == "--bin":
+            if i + 1 < len(cargo_side) and cargo_side[i + 1] == BIN_TARGET:
+                targets_bin = True
+            i += 2
+            continue
+        if tok.startswith("--bin="):
+            if tok[len("--bin=") :] == BIN_TARGET:
+                targets_bin = True
+            i += 1
+            continue
+        if tok == "--skip" or tok.startswith("--skip="):
+            raise UnusableInput(f"--skip before `--` is not supported: {command}")
+        if tok in CARGO_VALUE_OPTIONS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        filters.append(tok)
+        i += 1
+
+    exact = False
+    skips: list[str] = []
+    j = 0
+    while j < len(harness_side):
+        tok = harness_side[j]
+        if tok == "--exact":
+            exact = True
+            j += 1
+            continue
+        if tok == "--skip":
+            if j + 1 < len(harness_side):
+                skips.append(harness_side[j + 1])
+            j += 2
+            continue
+        if tok.startswith("--skip="):
+            skips.append(tok[len("--skip=") :])
+            j += 1
+            continue
+        if tok in HARNESS_VALUE_OPTIONS:
+            j += 2
+            continue
+        if not tok.startswith("-"):
+            raise UnusableInput(f"a filter after `--` is not supported: {command}")
+        j += 1
+
+    return targets_bin, filters, exact, skips
+
+
+def names_store_module(filters: list[str]) -> bool:
+    """Whether a filter names a module of the store test tree."""
+    return any(
+        f == STORE_MODULE_PREFIX or f.startswith(STORE_MODULE_PREFIX + "::")
+        for f in filters
+    )
+
+
+def select(
+    names: list[str], filters: list[str], exact: bool, skips: list[str]
+) -> set[str]:
+    """The names a command selects: a filter matches, no skip hides the name."""
+    chosen: set[str] = set()
+    for name in names:
+        if any(skip in name for skip in skips):
+            continue
+        for filt in filters:
+            matched = name == filt if exact else filt in name
+            if matched:
+                chosen.add(name)
+                break
+    return chosen
+
+
+def parse_suite_commands(
+    suite_name: str, commands: list[str], side: str
+) -> list[tuple[str, bool, list[str], bool, list[str]]]:
+    """Parse every command of one suite, refusing a non-bin store-module command."""
+    parsed = []
+    for command in commands:
+        targets_bin, filters, exact, skips = parse_command(command)
+        if not targets_bin and names_store_module(filters):
+            raise UnusableInput(
+                f"{side} suite {suite_name!r}: command without "
+                f"'--bin {BIN_TARGET}' names a store test module: {command}"
+            )
+        parsed.append((command, targets_bin, filters, exact, skips))
+    return parsed
+
+
+def selection_of(
+    parsed: list[tuple[str, bool, list[str], bool, list[str]]], names: list[str]
+) -> set[str]:
+    """Union of the selections of the bin-targeting commands over `names`."""
+    chosen: set[str] = set()
+    for _command, targets_bin, filters, exact, skips in parsed:
+        if targets_bin:
+            chosen |= select(names, filters, exact, skips)
+    return chosen
+
+
+def run_checks(
+    *,
+    base_suites: dict,
+    head_suites: dict,
+    renames: dict,
+    superset_suites: dict,
+    old_list: list[str],
+    new_list: list[str],
+    old_ignored: list[str],
+    new_ignored: list[str],
+    suite_filter: list[str],
+) -> tuple[list[str], int, int]:
+    """Return (problems, suites_checked, suites_affected)."""
+    if suite_filter:
+        for name in suite_filter:
+            if name not in base_suites:
+                raise UnusableInput(f"unknown suite: {name}")
+        selected = suite_filter
+    else:
+        selected = list(base_suites.keys())
+
+    problems: list[str] = []
+    affected = 0
+
+    for suite_name in selected:
+        base_suite = base_suites[suite_name]
+        if suite_name not in head_suites:
+            problems.append(f"suite removed: {suite_name}")
+            affected += 1
+            continue
+        head_suite = head_suites[suite_name]
+
+        base_commands = base_suite.get("commands", [])
+        head_commands = head_suite.get("commands", [])
+        base_parsed = parse_suite_commands(suite_name, base_commands, "base")
+        head_parsed = parse_suite_commands(suite_name, head_commands, "head")
+
+        suite_problems: list[str] = []
+        head_command_set = set(head_commands)
+
+        # Command retention, two ways: a shortened suite reports every base
+        # command it no longer holds verbatim, and a non-bin command must be
+        # held verbatim whatever the counts.
+        reported: set[str] = set()
+        if len(head_commands) < len(base_commands):
+            for command in base_commands:
+                if command not in head_command_set and command not in reported:
+                    reported.add(command)
+                    suite_problems.append(
+                        f"command removed: {suite_name}: {command}"
+                    )
+        for command, targets_bin, _f, _e, _s in base_parsed:
+            if (
+                not targets_bin
+                and command not in head_command_set
+                and command not in reported
+            ):
+                reported.add(command)
+                suite_problems.append(f"command removed: {suite_name}: {command}")
+
+        # Selection, runnable and ignored, each mapped through the renames.
+        old_sel = selection_of(base_parsed, old_list)
+        new_sel = selection_of(head_parsed, new_list)
+        old_ign_sel = selection_of(base_parsed, old_ignored)
+        new_ign_sel = selection_of(head_parsed, new_ignored)
+
+        mapped_old = {renames.get(n, n) for n in old_sel}
+        mapped_old_ign = {renames.get(n, n) for n in old_ign_sel}
+
+        for name in sorted(mapped_old - new_sel):
+            suite_problems.append(f"drop: {name}")
+        for name in sorted(mapped_old_ign - new_ign_sel):
+            suite_problems.append(f"drop ignored: {name}")
+
+        entry = superset_suites.get(suite_name)
+        declared_tests = set(entry.get("tests", [])) if entry else set()
+        declared_ignored = set(entry.get("ignored", [])) if entry else set()
+
+        excess = new_sel - mapped_old
+        for name in sorted(excess - declared_tests):
+            suite_problems.append(f"undeclared: {name}")
+        for name in sorted(declared_tests - excess):
+            suite_problems.append(f"stale superset: {name}")
+
+        excess_ign = new_ign_sel - mapped_old_ign
+        for name in sorted(excess_ign - declared_ignored):
+            suite_problems.append(f"undeclared: {name}")
+        for name in sorted(declared_ignored - excess_ign):
+            suite_problems.append(f"stale superset: {name}")
+
+        if (
+            set(base_commands) != set(head_commands)
+            or mapped_old != new_sel
+            or mapped_old_ign != new_ign_sel
+        ):
+            affected += 1
+
+        problems.extend(suite_problems)
+
+    return problems, len(selected), affected
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Verify suite coverage across the M5.1 test split."
+    )
+    parser.add_argument("--old-list", required=True)
+    parser.add_argument("--new-list", required=True)
+    parser.add_argument("--old-ignored", required=True)
+    parser.add_argument("--new-ignored", required=True)
+    parser.add_argument("--base-registry", required=True)
+    parser.add_argument("--registry", required=True)
+    parser.add_argument("--map", required=True)
+    parser.add_argument("--supersets", required=True)
+    parser.add_argument("--suite", action="append", default=[])
+    args = parser.parse_args(argv)
+
+    try:
+        old_list = parse_list_file(Path(args.old_list))
+        new_list = parse_list_file(Path(args.new_list))
+        old_ignored = parse_list_file(Path(args.old_ignored))
+        new_ignored = parse_list_file(Path(args.new_ignored))
+        base_suites = load_registry(Path(args.base_registry), "base registry")
+        head_suites = load_registry(Path(args.registry), "registry")
+        renames = load_renames(Path(args.map))
+        superset_suites = load_supersets(Path(args.supersets))
+        problems, checked, affected = run_checks(
+            base_suites=base_suites,
+            head_suites=head_suites,
+            renames=renames,
+            superset_suites=superset_suites,
+            old_list=old_list,
+            new_list=new_list,
+            old_ignored=old_ignored,
+            new_ignored=new_ignored,
+            suite_filter=args.suite,
+        )
+    except UnusableInput as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    for problem in problems:
+        print(problem)
+    print(f"coverage: {checked} suites, {affected} affected")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
