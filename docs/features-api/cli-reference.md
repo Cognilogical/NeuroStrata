@@ -224,7 +224,7 @@ The pre-push hook gates the project's configured namespace (see `namespace resol
 
 ### `hooks install-pre-commit`
 
-Installs only the pre-commit hook, in the folder git runs hooks from (`core.hooksPath` is honored). The hook warns when a staged file has no recorded lookup in `.NeuroStrata/session_queries.json`. When the project has `scripts/check-staged-quality.sh`, the hook runs it first, and a nonzero exit blocks the commit. It writes no task row.
+Installs only the pre-commit hook in the folder git runs hooks from (`core.hooksPath` is honored). The hook warns when a staged file has no recorded lookup in `.NeuroStrata/session_queries.json`. When the project has `scripts/check-staged-quality.sh`, the hook runs it first, and a nonzero exit blocks the commit. It writes no task row.
 
 ```bash
 neurostrata-mcp hooks install-pre-commit

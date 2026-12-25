@@ -1029,10 +1029,8 @@ pub(crate) enum HooksCommands {
     },
 
     /// Write the pre-commit hook into the directory git runs hooks from
-    /// (core.hooksPath honored): it warns when a staged file has no recorded lookup
-    /// in session_queries.json. When scripts/check-staged-quality.sh exists, the
-    /// hook runs it first and a nonzero exit blocks the commit. Optional — only
-    /// run on git repos.
+    /// (core.hooksPath honored): warns on a staged file with no recorded lookup in
+    /// session_queries.json; runs check-staged-quality.sh first when present. Optional — git repos only.
     InstallPreCommit,
 }
 

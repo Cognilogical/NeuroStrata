@@ -1793,8 +1793,7 @@ const SESSION_SCOPED_TOOLS = [
  * The NeuroStrata tools that carry the harness session id: every task-scoped
  * call (actions change task status too; scenarios take it for compatibility)
  * plus the graph-first
- * lookups, whose receipt (and, for a file lookup, ledger row) it attributes
- * and whose receipt can renew the caller's claim. The id is
+ * lookups, whose receipt (and file-lookup ledger row) it records; receipt can renew a claim. The id is
  * the host's own, never a caller-supplied label (#517, #433 point 2).
  */
 const SESSION_STAMPED_TOOLS = [
@@ -1862,8 +1861,7 @@ export function addSessionWorktree(toolName, args, projectDir) {
  * Stamp the harness's own session id on every task-scoped call and graph-first
  * lookup (#433 point 2). A claim records the id, an update carries it even when
  * the agent passed none (a holderless update becomes the caller's claim), a
- * completion attributes its receipt, and a lookup attributes its receipt (and, for a
- * file lookup, its ledger row), and its receipt can renew the caller's claim.
+ * completion attributes its receipt; a lookup records its ledger row and its receipt can renew a claim.
  * A subagent's call also gets the harness's `agent_id` (the daemon's holder
  * check counts it as its session's); without one the call is the session's
  * own, so an agent_id the agent made up is dropped. An OpenCode subagent runs
