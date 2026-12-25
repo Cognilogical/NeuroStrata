@@ -1,6 +1,8 @@
---- a/src/store/ladybug/vector_store.rs
-+++ b/src/store/ladybug/vector_store.rs
-@@ -4089,8 +4089,6 @@
+diff --git a/src/store/ladybug/vector_store/generation.rs b/src/store/ladybug/vector_store/generation.rs
+index ba8b9413..81baedfe 100644
+--- a/src/store/ladybug/vector_store/generation.rs
++++ b/src/store/ladybug/vector_store/generation.rs
+@@ -298,8 +298,6 @@ impl LadybugStore {
          self.refresh_lexical_after_pointer_change(&refresh_ns).await;
          // Crash-fixture barrier: publication is complete, including the
          // lexical refresh.
@@ -8,4 +10,4 @@
 -        publication_phase_barrier("postcommit", generation);
          Ok(())
      }
-
+ 

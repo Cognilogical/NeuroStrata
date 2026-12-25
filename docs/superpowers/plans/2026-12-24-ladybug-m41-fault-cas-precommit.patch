@@ -1,6 +1,8 @@
---- a/src/store/ladybug/vector_store.rs
-+++ b/src/store/ladybug/vector_store.rs
-@@ -4171,8 +4171,6 @@
+diff --git a/src/store/ladybug/vector_store/generation.rs b/src/store/ladybug/vector_store/generation.rs
+index ba8b9413..6b72aca6 100644
+--- a/src/store/ladybug/vector_store/generation.rs
++++ b/src/store/ladybug/vector_store/generation.rs
+@@ -362,8 +362,6 @@ impl LadybugStore {
              .write_with_deadline("conditionally publishing a generation", move |conn| {
                  // Crash barriers live on the CAS path too: it is the path
                  // production ingest uses, so the fixture must exercise it.

@@ -1,6 +1,8 @@
---- a/src/store/ladybug/vector_store.rs
-+++ b/src/store/ladybug/vector_store.rs
-@@ -4035,7 +4035,7 @@
+diff --git a/src/store/ladybug/vector_store/generation.rs b/src/store/ladybug/vector_store/generation.rs
+index ba8b9413..2fc20897 100644
+--- a/src/store/ladybug/vector_store/generation.rs
++++ b/src/store/ladybug/vector_store/generation.rs
+@@ -244,7 +244,7 @@ impl LadybugStore {
                       g.publication_version = coalesce(g.publication_version, 0) + 1 \
                       RETURN g.active_generation"
                  );

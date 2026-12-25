@@ -1,6 +1,8 @@
---- a/src/store/ladybug/vector_store.rs
-+++ b/src/store/ladybug/vector_store.rs
-@@ -3908,8 +3908,6 @@
+diff --git a/src/store/ladybug/vector_store/generation.rs b/src/store/ladybug/vector_store/generation.rs
+index ba8b9413..926ff6bd 100644
+--- a/src/store/ladybug/vector_store/generation.rs
++++ b/src/store/ladybug/vector_store/generation.rs
+@@ -117,8 +117,6 @@ impl LadybugStore {
      ) -> Result<()> {
          reject_quarantine_namespace(namespace, "publishing a generation")?;
          reject_embedded_namespace(namespace, "publishing a generation")?;

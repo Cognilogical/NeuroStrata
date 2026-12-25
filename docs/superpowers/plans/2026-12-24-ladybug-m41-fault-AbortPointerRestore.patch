@@ -1,6 +1,8 @@
---- a/src/store/ladybug/vector_store.rs
-+++ b/src/store/ladybug/vector_store.rs
-@@ -4381,7 +4381,7 @@
+diff --git a/src/store/ladybug/vector_store/generation.rs b/src/store/ladybug/vector_store/generation.rs
+index ba8b9413..f9026725 100644
+--- a/src/store/ladybug/vector_store/generation.rs
++++ b/src/store/ladybug/vector_store/generation.rs
+@@ -449,7 +449,7 @@ impl LadybugStore {
              // would hide the previous generation (#1). This runs BEFORE any row
              // is deleted: a pointer restore that fails must not leave an empty
              // generation active (#M1).
