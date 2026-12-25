@@ -1377,6 +1377,15 @@ describe('inspectCodeModeExecution', () => {
     assert.equal(out.completedId, 'task-7')
   })
 
+  it('records every completed id on multiple task_complete calls', () => {
+    const out = inspectCodeModeExecution(
+      'neurostrata_task_complete({ id: "task-1", session_id: "sess-9" });\nneurostrata_task_complete({ id: "task-2", session_id: "sess-9" })'
+    )
+    assert.equal(out.taskCompleted, true)
+    assert.equal(out.completedId, 'task-2')
+    assert.deepEqual(out.completedIds, ['task-1', 'task-2'])
+  })
+
   it('keeps a completed id separate from a subsequent variable claim', () => {
     const out = inspectCodeModeExecution(
       'neurostrata_task_complete({ id: "task-A", session_id: "ses-1" });\nneurostrata_task_claim({ id: nextTask.id, session_id: "ses-1" });'
@@ -2040,7 +2049,10 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
       await handleHookEvent({
         hook_event_name: 'PreToolUse',
         tool_name: 'Bash',
-        tool_input: { command: 'echo hook-after-claim', worktree: worktreeHook },
+        tool_input: {
+          command: 'echo hook-after-claim',
+          worktree: worktreeHook
+        },
         session_id: 'ses-owner',
         cwd: worktreeHook
       })
@@ -2097,7 +2109,9 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
         })
       }
     }
-    const { server, url, counters } = await createMockDaemonServer({ returnTask })
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask
+    })
     try {
       resetClientForTesting()
       let beforeHandler
@@ -2170,7 +2184,10 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
           await handleHookEvent({
             hook_event_name: 'PreToolUse',
             tool_name: 'Bash',
-            tool_input: { command: 'echo after-claim-hook', worktree: c.worktree },
+            tool_input: {
+              command: 'echo after-claim-hook',
+              worktree: c.worktree
+            },
             session_id: 'ses-owner',
             cwd: c.worktree
           })
@@ -21848,4 +21865,122 @@ describe('bounded give-back bookkeeping (F0377/F0382)', () => {
     assert.equal(d.size(), 0)
     d.reset()
   })
+})
+
+// ──────────────────────────────────────────────────────────────────────
+// PR #985: multi-complete Code Mode eviction regression
+// ──────────────────────────────────────────────────────────────────────
+describe('PR #985: multi-complete Code Mode eviction', () => {
+  // Regression: a Code Mode block completing two tasks must evict both ids,
+  // not only the last one. Prime both worktree scopes with task-A (daemon
+  // resolves task-A into both scopes), complete task-A + task-B in one Code
+  // Mode block, then verify neither scope still serves a cached (completed)
+  // task. Without the fix only the last id (task-B) is evicted, so task-A
+  // would still be served from the cached scope.
+  for (const kind of ['before', 'hook']) {
+    it(`a Code Mode block completing two tasks evicts both ids (${kind})`, async () => {
+      const worktree1 = canonicalTempDir(
+        `ns-multi-complete-${kind}-1-${performance.now()}`
+      )
+      const worktree2 = canonicalTempDir(
+        `ns-multi-complete-${kind}-2-${performance.now()}`
+      )
+      const returnTask = [
+        { id: 'task-A', session_id: 'ses-owner', status: 'in_progress' },
+        { id: 'task-B', session_id: 'ses-owner', status: 'in_progress' }
+      ]
+      const { server, url, counters } = await createMockDaemonServer({
+        returnTask
+      })
+      try {
+        resetClientForTesting()
+        let beforeHandler
+        await initialize({
+          config: {
+            namespace: 'multi-complete-ns',
+            endpoint: url,
+            bearerToken: 'tok',
+            strictMode: true,
+            requestTimeoutMs: 2000
+          },
+          tool: {
+            hook: async (name, cb) => {
+              if (name === 'execute.before') beforeHandler = cb
+            }
+          },
+          hooks: {}
+        })
+        const edit = async (worktree) => {
+          if (kind === 'before') {
+            await beforeHandler({
+              tool: 'bash',
+              input: { command: 'echo multi-complete-scope' },
+              session_id: 'ses-owner',
+              worktree
+            })
+          } else {
+            await handleHookEvent({
+              hook_event_name: 'PreToolUse',
+              tool_name: 'Bash',
+              tool_input: { command: 'echo multi-complete-scope', worktree },
+              session_id: 'ses-owner',
+              cwd: worktree
+            })
+          }
+        }
+        // Prime both scopes with task-A (daemon-resolved).
+        await edit(worktree1)
+        assert.equal(
+          counters.guardArgs.at(-1).active_task_id,
+          'task-A',
+          `${kind}: first edit caches task-A`
+        )
+        await edit(worktree2)
+        assert.equal(
+          counters.guardArgs.at(-1).active_task_id,
+          'task-A',
+          `${kind}: second edit caches task-A`
+        )
+
+        // One Code Mode block completes BOTH tasks.
+        const code =
+          'neurostrata_task_complete({ id: "task-A", session_id: "ses-owner" });\nneurostrata_task_complete({ id: "task-B", session_id: "ses-owner" })'
+        if (kind === 'before') {
+          await beforeHandler({
+            tool: 'execute',
+            input: { code },
+            session_id: 'ses-owner',
+            worktree: worktree1
+          })
+        } else {
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'execute',
+            tool_input: { code },
+            session_id: 'ses-owner',
+            cwd: worktree1
+          })
+        }
+        returnTask.splice(0, returnTask.length)
+
+        // Both completed ids must be evicted: editing re-resolves from an
+        // empty daemon list so neither cached task survives.
+        await edit(worktree1)
+        assert.notEqual(
+          counters.guardArgs.at(-1).active_task_id,
+          'task-A',
+          `${kind}: task-A evicted from worktree1 scope`
+        )
+        await edit(worktree2)
+        assert.notEqual(
+          counters.guardArgs.at(-1).active_task_id,
+          'task-A',
+          `${kind}: task-A evicted from worktree2 scope`
+        )
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    })
+  }
 })

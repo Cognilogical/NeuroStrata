@@ -948,6 +948,7 @@ export declare function isZeroActionExemptShellPayload(actionType: string, paylo
 export interface CodeModeInspection {
     id?: string;
     completedId?: string;
+    completedIds: string[];
     sessionId?: string;
     note?: string;
     taskClaimed?: boolean;

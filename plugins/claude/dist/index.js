@@ -6884,7 +6884,7 @@ function extractBalancedCallArgs(code, startAfterOpenParen) {
  * each matched call's own argument slice.
  */
 export function inspectCodeModeExecution(code) {
-    const result = { queriedFiles: [] };
+    const result = { queriedFiles: [], completedIds: [] };
     const callRe = /\b(neurostrata_(?:task_claim|task_update|task_complete|memories_for_file|locate|archive_memory|add_memory|supersede_memory|update_memory))\b(?:\s*["']\s*\])?\s*\(/g;
     let match;
     while ((match = callRe.exec(code)) !== null) {
@@ -6932,6 +6932,7 @@ export function inspectCodeModeExecution(code) {
             if (idMatch) {
                 result.id = idMatch[1];
                 result.completedId = idMatch[1];
+                result.completedIds.push(idMatch[1]);
             }
             if (sessionMatch)
                 result.sessionId = sessionMatch[1];
@@ -9824,14 +9825,14 @@ const executeBeforeHandler = async (input) => {
                 asString(input?.worktree) ??
                 effectiveProjectRoot(config);
             const scopeWorktree = mutationWorktreeRoot(asString(args.worktree) ?? asString(input?.worktree), scopeCwd);
-            const completedTaskId = inspection.completedId ??
-                (inspection.taskCompleted
-                    ? (inspection.id ?? activeTaskId)
-                    : undefined);
-            forgetScopedActiveTask(scopeSession, scopeWorktree, completedTaskId);
-            if (inspection.taskClaimed &&
-                !inspection.taskCompleted &&
-                inspection.id)
+            const completedTaskIds = inspection.completedIds.length > 0
+                ? inspection.completedIds
+                : inspection.taskCompleted
+                    ? [inspection.completedId ?? inspection.id ?? activeTaskId].filter(Boolean)
+                    : [];
+            for (const taskId of completedTaskIds)
+                forgetScopedActiveTask(scopeSession, scopeWorktree, taskId);
+            if (inspection.taskClaimed && !inspection.taskCompleted && inspection.id)
                 cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id);
         }
         if (inspection.taskClaimed ||
@@ -10256,11 +10257,15 @@ export async function handleHookEvent(event) {
                     asString(event.worktree) ??
                     effectiveProjectRoot(config);
                 const scopeWorktree = mutationWorktreeRoot(asString(toolInput.worktree), scopeCwd);
-                const completedTaskId = inspection.completedId ??
-                    (inspection.taskCompleted
-                        ? (inspection.id ?? activeTaskId)
-                        : undefined);
-                forgetScopedActiveTask(scopeSession, scopeWorktree, completedTaskId);
+                const completedTaskIds = inspection.completedIds.length > 0
+                    ? inspection.completedIds
+                    : inspection.taskCompleted
+                        ? [
+                            inspection.completedId ?? inspection.id ?? activeTaskId
+                        ].filter(Boolean)
+                        : [];
+                for (const taskId of completedTaskIds)
+                    forgetScopedActiveTask(scopeSession, scopeWorktree, taskId);
                 if (inspection.taskClaimed &&
                     !inspection.taskCompleted &&
                     inspection.id)

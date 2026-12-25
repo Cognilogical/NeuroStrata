@@ -8530,6 +8530,7 @@ export function isZeroActionExemptShellPayload(
 export interface CodeModeInspection {
   id?: string
   completedId?: string
+  completedIds: string[]
   sessionId?: string
   note?: string
   taskClaimed?: boolean
@@ -8577,7 +8578,7 @@ function extractBalancedCallArgs(
  * each matched call's own argument slice.
  */
 export function inspectCodeModeExecution(code: string): CodeModeInspection {
-  const result: CodeModeInspection = { queriedFiles: [] }
+  const result: CodeModeInspection = { queriedFiles: [], completedIds: [] }
   const callRe =
     /\b(neurostrata_(?:task_claim|task_update|task_complete|memories_for_file|locate|archive_memory|add_memory|supersede_memory|update_memory))\b(?:\s*["']\s*\])?\s*\(/g
   let match: RegExpExecArray | null
@@ -8634,6 +8635,7 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
       if (idMatch) {
         result.id = idMatch[1]
         result.completedId = idMatch[1]
+        result.completedIds.push(idMatch[1])
       }
       if (sessionMatch) result.sessionId = sessionMatch[1]
     } else if (
@@ -12113,17 +12115,17 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         asString(args.worktree) ?? asString(input?.worktree),
         scopeCwd
       )
-      const completedTaskId =
-        inspection.completedId ??
-        (inspection.taskCompleted
-          ? (inspection.id ?? activeTaskId)
-          : undefined)
-      forgetScopedActiveTask(scopeSession, scopeWorktree, completedTaskId)
-      if (
-        inspection.taskClaimed &&
-        !inspection.taskCompleted &&
-        inspection.id
-      )
+      const completedTaskIds =
+        inspection.completedIds.length > 0
+          ? inspection.completedIds
+          : inspection.taskCompleted
+            ? [inspection.completedId ?? inspection.id ?? activeTaskId].filter(
+                Boolean
+              )
+            : []
+      for (const taskId of completedTaskIds)
+        forgetScopedActiveTask(scopeSession, scopeWorktree, taskId)
+      if (inspection.taskClaimed && !inspection.taskCompleted && inspection.id)
         cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id)
     }
     if (
@@ -12670,12 +12672,16 @@ export async function handleHookEvent(
           asString(toolInput.worktree),
           scopeCwd
         )
-        const completedTaskId =
-          inspection.completedId ??
-          (inspection.taskCompleted
-            ? (inspection.id ?? activeTaskId)
-            : undefined)
-        forgetScopedActiveTask(scopeSession, scopeWorktree, completedTaskId)
+        const completedTaskIds =
+          inspection.completedIds.length > 0
+            ? inspection.completedIds
+            : inspection.taskCompleted
+              ? [
+                  inspection.completedId ?? inspection.id ?? activeTaskId
+                ].filter(Boolean)
+              : []
+        for (const taskId of completedTaskIds)
+          forgetScopedActiveTask(scopeSession, scopeWorktree, taskId)
         if (
           inspection.taskClaimed &&
           !inspection.taskCompleted &&
