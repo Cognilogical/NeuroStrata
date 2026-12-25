@@ -1,0 +1,13 @@
+diff --git a/src/store/ladybug/vector_store/generation.rs b/src/store/ladybug/vector_store/generation.rs
+index ba8b9413..14a9f59c 100644
+--- a/src/store/ladybug/vector_store/generation.rs
++++ b/src/store/ladybug/vector_store/generation.rs
+@@ -274,7 +274,7 @@ impl LadybugStore {
+                 // Only a committed rollback may clear the marker. If this fails
+                 // the `rolled_back` marker stays, which recovery only uses to
+                 // clean up — never to reconcile or advance this generation.
+-                if fault_injected!(MarkerClearAfterRollback) {
++                if false {
+                     return Err(anyhow::anyhow!(
+                         "{original}; publication rolled back to generation {previous} but its \
+                          marker could not be cleared: injected marker clear failure"

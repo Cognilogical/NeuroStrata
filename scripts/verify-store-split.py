@@ -3715,7 +3715,7 @@ LAYOUT_RULES = (
 DEFAULT_LAYOUT_CONFIG = {
     "root_max_lines": 500,
     "module_max_lines": 2000,
-    "exceptions": {"src/store/ladybug/vector_store.rs": 5200},
+    "exceptions": {},
 }
 
 
