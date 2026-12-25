@@ -742,6 +742,29 @@ class WriteLayout(WriteCase):
         )
         self.assertEqual(imports, {})
 
+    def test_a_recorded_unused_import_is_dropped_and_no_other(self):
+        writer = generator()._load_write(SCRIPT.parent)
+        lines = ["use super::*;", "use a::b;", "use c::{d, e::{f, g}, h};", "use i::{j};"]
+        self.assertEqual(
+            writer._drop_imports("x.rs", lines, {"super::*", "d", "h", "i::j"}, set()),
+            ["use a::b;", "use c::{e::{f, g}};"],
+        )
+
+    def test_a_one_name_group_matches_its_formatted_path(self):
+        writer = generator()._load_write(SCRIPT.parent)
+        self.assertEqual(writer._drop_imports("x.rs", ["use a::{b};"], {"a::b"}, set()), [])
+
+    def test_an_unused_entry_that_matches_no_import_is_refused(self):
+        writer = generator()._load_write(SCRIPT.parent)
+        with self.assertRaises(writer.Refusal):
+            writer._drop_imports("x.rs", ["use a::b;"], {"zzz"}, set())
+
+    def test_a_referenced_name_in_a_platform_gated_file_is_kept(self):
+        writer = generator()._load_write(SCRIPT.parent)
+        self.assertEqual(
+            writer._drop_imports("x.rs", ["use a::b;"], {"a::b"}, {"b"}), ["use a::b;"]
+        )
+
     def test_the_area_module_file_declares_its_topics(self):
         self.assertWrote(self.write_run())
         area = self.text("src/store/ladybug/tests/turn.rs")

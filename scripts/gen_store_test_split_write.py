@@ -544,6 +544,65 @@ def _is_prefix_dir_of(rel: str, parent: str) -> bool:
     return "/" not in rel[len(parent) + 1 :]
 
 
+_PLATFORM_RE = re.compile(r"cfg(?:_attr)?\([^\]]*\b(?:unix|windows|target_\w+)\b")
+
+
+def _split_group(body: str) -> list[str]:
+    """The members of a `{..}` use group, nested groups kept whole."""
+    parts, depth, current = [], 0, ""
+    for char in body:
+        depth += {"{": 1, "}": -1}.get(char, 0)
+        if char == "," and depth == 0:
+            parts.append(current.strip())
+            current = ""
+        else:
+            current += char
+    parts.append(current.strip())
+    return [part for part in parts if part]
+
+
+def _drop_imports(rel: str, lines: list[str], unused: set, keep: set) -> list[str]:
+    """*lines* without the imports the compiler reported unused in *rel*.
+
+    A compiler run sees one platform, so a name in *keep* (referenced by a file
+    with a platform gate) stays. An entry matching no import means the record
+    is stale and is refused.
+    """
+    matched: set[str] = set()
+    result = []
+    for line in lines:
+        # rustfmt writes a one-name group as a plain path, which is what the
+        # compiler reports.
+        path = re.sub(r"\{(\w+)\}$", r"\1", line[len("use ") : -1].strip())
+        if path in unused:
+            matched.add(path)
+            if path.rsplit("::", 1)[-1] not in keep:
+                continue
+        elif path.endswith("}"):
+            prefix, group = path.split("{", 1)
+            members = _split_group(group[:-1])
+            matched.update(unused.intersection(members))
+            kept = [m for m in members if m not in unused or m in keep]
+            if not kept:
+                continue
+            if kept != members:
+                line = f"use {prefix}{{{', '.join(kept)}}};"
+        result.append(line)
+    stale = sorted(unused - matched)
+    if stale:
+        raise Refusal(f"unused-import record matches nothing in {rel}: {stale}")
+    return result
+
+
+def _pruned(info, rel: str, header: list[str], body: list[Item]) -> list[str]:
+    unused = set(info.get("unused_imports", {}).get(rel, ()))
+    if not unused:
+        return header
+    gated = (item.refs for item in body if _PLATFORM_RE.search(item.text))
+    keep: set[str] = set().union(*gated)
+    return _drop_imports(rel, header, unused, keep)
+
+
 def _render(gen, info, items: list[Item]) -> dict[str, str]:
     # `use` lines travel with the module they were written in: a name an inline
     # module imported is no longer in scope once its item sits in a new file,
@@ -585,7 +644,8 @@ def _render(gen, info, items: list[Item]) -> dict[str, str]:
                     header.append(line)
         for target, names in sorted(deps.get(rel, {}).items()):
             header.append(f"use {_module_path(target)}::{{{', '.join(names)}}};")
-        chunks = ["\n".join(header)]
+        header = _pruned(info, rel, header, body)
+        chunks = ["\n".join(header)] if header else []
         mods = _child_modules(rel, files, info)
         if mods:
             # A branch of the tree is imported from another branch (`common/`
@@ -657,6 +717,7 @@ def _render_module_root(info, items: list[Item], files: dict) -> str:
         }
     )
     header.sort(key=lambda line: (line != "use super::*;", line))
+    header = _pruned(info, info["module_root"], header, [])
     areas = sorted(
         rel[len(TESTS_DIR) + 1 : -len(".rs")]
         for rel in files
@@ -874,7 +935,7 @@ def _rewrite_registry(gen, root: Path, info, items, renames):
 # ---------------------------------------------------------------------------
 
 
-def run(module, root: Path, script_dir: Path, assignments: str, areas: str, rustfmt: str) -> int:
+def run(module, root: Path, script_dir: Path, assignments: str, areas: str, rustfmt: str, unused: str | None = None) -> int:
     _install_parser(module._load_parser(script_dir))
     taken = sorted(
         rel
@@ -892,6 +953,16 @@ def run(module, root: Path, script_dir: Path, assignments: str, areas: str, rust
     if code != 0:
         return code
 
+    try:
+        info["unused_imports"] = (
+            json.loads((root / unused).read_text(encoding="utf-8"))["unused"]
+            if unused
+            else {}
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"error: unreadable unused-import record: {exc}", file=sys.stderr)
+        return 2
+
     formatter = shutil.which(rustfmt)
     if formatter is None:
         print(f"error: rustfmt is missing: {rustfmt}", file=sys.stderr)
@@ -908,6 +979,9 @@ def _write(module, root, script_dir, info, areas, formatter) -> int:
     items = _collect_items(module, info, root)
     _place(info, items)
     files = _render(module, info, items)
+    absent = sorted(set(info["unused_imports"]) - set(files))
+    if absent:
+        raise Refusal(f"unused-import record names no generated file: {absent}")
     deleted = sorted(
         rel for rel in _split_sources(module, info) if rel != info["module_root"]
     )

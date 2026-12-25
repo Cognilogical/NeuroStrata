@@ -461,6 +461,7 @@ def cmd_write(args: argparse.Namespace, script_dir: Path) -> int:
         assignments=args.assignments,
         areas=args.areas,
         rustfmt=args.rustfmt,
+        unused=args.unused_imports,
     )
 
 
@@ -481,6 +482,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     write_cmd.add_argument(
         "--areas", required=True, help="areas file path (relative to root)"
+    )
+    write_cmd.add_argument(
+        "--unused-imports",
+        help="compiler-reported unused imports to drop (path relative to root)",
     )
     write_cmd.add_argument(
         "--rustfmt",
