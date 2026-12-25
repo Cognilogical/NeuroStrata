@@ -328,6 +328,14 @@
       "std::path::Path"
     ],
     "src/store/ladybug/tests/mutate.rs": ["crate::traits::memory_vocabulary"],
+    "src/store/ladybug/tests/ontology.rs": [
+      "ONTOLOGY_MEMORY_TYPE",
+      "managed_source_graphs",
+      "namespace_projection_scope",
+      "ontology_projection_document",
+      "serde_json::json",
+      "tempfile::TempDir"
+    ],
     "src/store/ladybug/tests/ontology/batch_projection.rs": [
       "ONTOLOGY_MEMORY_TYPE",
       "managed_source_graphs",
@@ -553,7 +561,10 @@
     ],
     "src/store/ladybug/tests/turn/busy_retry.rs": [
       "AtomicBool",
+      "SCAN_FORM_A",
+      "SCAN_FORM_B",
       "crate::traits::memory_vocabulary",
+      "seed_form_scan_fixture",
       "serde_json::json",
       "std::sync::mpsc"
     ],
