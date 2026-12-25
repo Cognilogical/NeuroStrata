@@ -230,11 +230,12 @@ async fn a_relinked_link_gets_origin_and_confidence() {
     }
 }
 
-/// Give every link leaving `from` a provenance no writer would set, so a
-/// re-merge that rewrote it would show.
+/// Give every link leaving `from` a provenance no writer would set, and a
+/// `valid_from` of 7, so a re-merge that rewrote the provenance would show, and
+/// one that did not run at all would leave `valid_from` at 7.
 async fn mark_links_from(store: &LadybugStore, from: &str) {
     let query = format!(
-        "MATCH (a:Memory {{id: '{}'}})-[r]->(b:Memory) SET r.origin = 'imported', r.confidence = 0.4",
+        "MATCH (a:Memory {{id: '{}'}})-[r]->(b:Memory) SET r.origin = 'imported', r.confidence = 0.4, r.valid_from = 7",
         escape_ladybug_string(from)
     );
     store
@@ -246,18 +247,37 @@ async fn mark_links_from(store: &LadybugStore, from: &str) {
         .expect("mark the links");
 }
 
-fn assert_kept(links: &[(String, String, f64)]) {
-    assert_eq!(links.len(), 1, "one link, not a second: {links:?}");
-    for (e, origin, confidence) in links {
-        assert_eq!(
-            origin, "imported",
-            "'{e}' link origin was rewritten: {links:?}"
-        );
-        assert_eq!(
-            *confidence, 0.4,
-            "'{e}' link confidence was rewritten: {links:?}"
-        );
-    }
+/// The one `rel` link leaving `from` was merged again (its ON MATCH moved
+/// `valid_from`) and kept its marked origin and confidence.
+async fn assert_kept(store: &LadybugStore, from: &str, rel: &str) {
+    let query = format!(
+        "MATCH (a:Memory {{id: '{}'}})-[r:{}]->(b:Memory) RETURN r.origin, r.confidence, r.valid_from",
+        escape_ladybug_string(from),
+        rel
+    );
+    let links: Vec<String> = store
+        .with_conn(move |conn| {
+            let mut out = Vec::new();
+            for row in conn.query(&query)? {
+                let row = row.row_result()?;
+                out.push(format!("{} {} {}", row[0], row[1], row[2]));
+            }
+            Ok(out)
+        })
+        .await
+        .expect("read the links");
+    assert_eq!(links.len(), 1, "one {rel} link, not a second: {links:?}");
+    let fields: Vec<&str> = links[0].split(' ').collect();
+    assert_eq!(
+        fields[0], "imported",
+        "{rel} origin was rewritten: {links:?}"
+    );
+    assert_eq!(
+        fields[1].parse::<f64>().ok(),
+        Some(0.4),
+        "{rel} confidence was rewritten: {links:?}"
+    );
+    assert_ne!(fields[2], "7", "{rel} link was not merged again: {links:?}");
 }
 
 /// Re-merging a link that already exists leaves its origin and confidence as
@@ -296,7 +316,7 @@ async fn a_re_merged_link_keeps_its_origin_and_confidence() {
         .upsert("probe", "rule-again", vec![0.0; 4], updated)
         .await
         .unwrap();
-    assert_kept(&links_from(&store, "rule-again", "GOVERNS").await);
+    assert_kept(&store, "rule-again", "GOVERNS").await;
 
     // Action writers.
     let source = || payload("fact", "agent", json!({ "related_to": ["probe::target"] }));
@@ -362,6 +382,6 @@ async fn a_re_merged_link_keeps_its_origin_and_confidence() {
         )
         .await
         .expect("re-merge through the action batch");
-    assert_kept(&links_from(&store, "probe::source", "RELATES_TO").await);
-    assert_kept(&links_from(&store, "probe::source", "GOVERNS").await);
+    assert_kept(&store, "probe::source", "RELATES_TO").await;
+    assert_kept(&store, "probe::source", "GOVERNS").await;
 }
