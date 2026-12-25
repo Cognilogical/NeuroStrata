@@ -1,0 +1,11 @@
+--- a/src/store/ladybug.rs
++++ b/src/store/ladybug.rs
+@@ -19969,7 +19969,7 @@
+             if let Some(rs) = review_state_filter {
+                 where_clauses.push(format!("c.review_state = '{}'", escape_ladybug_string(&format!("{:?}", rs).to_lowercase())));
+             }
+-            if let Some(d) = disposition_filter {
++            if let Some(d) = disposition_filter.filter(|_| false) {
+                 where_clauses.push(format!("c.disposition = '{}'", escape_ladybug_string(&format!("{:?}", d).to_lowercase())));
+             }
+             let where_clause = where_clauses.join(" AND ");
