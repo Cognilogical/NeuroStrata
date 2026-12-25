@@ -21942,6 +21942,9 @@ describe('PR #985: multi-complete Code Mode eviction', () => {
           `${kind}: second edit caches task-A`
         )
 
+        cachedTaskInjection.set('task-A', 'block-A')
+        cachedTaskInjection.set('task-B', 'block-B')
+
         // One Code Mode block completes BOTH tasks.
         const code =
           'neurostrata_task_complete({ id: "task-A", session_id: "ses-owner" });\nneurostrata_task_complete({ id: "task-B", session_id: "ses-owner" })'
@@ -21961,6 +21964,16 @@ describe('PR #985: multi-complete Code Mode eviction', () => {
             cwd: worktree1
           })
         }
+        assert.equal(
+          cachedTaskInjection.has('task-A'),
+          false,
+          `${kind}: first completed task injection evicted`
+        )
+        assert.equal(
+          cachedTaskInjection.has('task-B'),
+          false,
+          `${kind}: second completed task injection evicted`
+        )
         returnTask.splice(0, returnTask.length)
 
         // Both completed ids must be evicted: editing re-resolves from an
@@ -21976,6 +21989,93 @@ describe('PR #985: multi-complete Code Mode eviction', () => {
           counters.guardArgs.at(-1).active_task_id,
           'task-A',
           `${kind}: task-A evicted from worktree2 scope`
+        )
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    })
+  }
+
+  for (const kind of ['before', 'hook']) {
+    it(`variable-id completion clears the current scope with no global task cached (${kind})`, async () => {
+      const worktree = canonicalTempDir(
+        `ns-variable-complete-${kind}-${performance.now()}`
+      )
+      const returnTask = [
+        { id: 'task-A', session_id: 'ses-owner', status: 'in_progress' }
+      ]
+      const { server, url, counters } = await createMockDaemonServer({
+        returnTask
+      })
+      try {
+        resetClientForTesting()
+        let beforeHandler
+        await initialize({
+          config: {
+            namespace: 'variable-complete-ns',
+            endpoint: url,
+            bearerToken: 'tok',
+            strictMode: true,
+            requestTimeoutMs: 2000
+          },
+          tool: {
+            hook: async (name, cb) => {
+              if (name === 'execute.before') beforeHandler = cb
+            }
+          },
+          hooks: {}
+        })
+        const edit = async () => {
+          if (kind === 'before') {
+            await beforeHandler({
+              tool: 'bash',
+              input: { command: 'echo variable-complete-scope' },
+              session_id: 'ses-owner',
+              worktree
+            })
+          } else {
+            await handleHookEvent({
+              hook_event_name: 'PreToolUse',
+              tool_name: 'Bash',
+              tool_input: { command: 'echo variable-complete-scope', worktree },
+              session_id: 'ses-owner',
+              cwd: worktree
+            })
+          }
+        }
+        await edit()
+        assert.equal(counters.guardArgs.at(-1).active_task_id, 'task-A')
+
+        const code =
+          'neurostrata_task_complete({ id: nextTask.id, session_id: "ses-owner" })'
+        if (kind === 'before') {
+          await beforeHandler({
+            tool: 'execute',
+            input: { code },
+            session_id: 'ses-owner',
+            worktree
+          })
+        } else {
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'execute',
+            tool_input: { code },
+            session_id: 'ses-owner',
+            cwd: worktree
+          })
+        }
+        returnTask.splice(0, returnTask.length, {
+          id: 'task-C',
+          session_id: 'ses-owner',
+          status: 'in_progress'
+        })
+
+        await edit()
+        assert.equal(
+          counters.guardArgs.at(-1).active_task_id,
+          'task-C',
+          `${kind}: variable-id completion cleared the scoped task-A cache`
         )
       } finally {
         server.close()

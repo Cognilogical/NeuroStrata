@@ -12098,6 +12098,14 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       // stale id so the next check re-resolves it via activeSessionId.
       activeTaskId = null
     }
+    const completedTaskIds =
+      inspection.completedIds.length > 0
+        ? inspection.completedIds
+        : inspection.taskCompleted
+          ? [inspection.completedId ?? inspection.id ?? activeTaskId].filter(
+              (taskId): taskId is string => Boolean(taskId)
+            )
+          : []
     if (inspection.taskClaimed || inspection.taskCompleted) {
       // Code Mode claims/completions do not pass through the native task tool
       // tracker, so drop any cached scoped task and let the guard re-resolve.
@@ -12115,14 +12123,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         asString(args.worktree) ?? asString(input?.worktree),
         scopeCwd
       )
-      const completedTaskIds =
-        inspection.completedIds.length > 0
-          ? inspection.completedIds
-          : inspection.taskCompleted
-            ? [inspection.completedId ?? inspection.id ?? activeTaskId].filter(
-                Boolean
-              )
-            : []
+      forgetScopedActiveTask(scopeSession, scopeWorktree)
       for (const taskId of completedTaskIds)
         forgetScopedActiveTask(scopeSession, scopeWorktree, taskId)
       if (inspection.taskClaimed && !inspection.taskCompleted && inspection.id)
@@ -12150,6 +12151,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       )
     }
     if (inspection.taskCompleted) {
+      for (const taskId of completedTaskIds) cachedTaskInjection.delete(taskId)
       if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
       activeTaskId = null
     }
@@ -12655,6 +12657,14 @@ export async function handleHookEvent(
         // Variable id: let the next check re-resolve from activeSessionId.
         activeTaskId = null
       }
+      const completedTaskIds =
+        inspection.completedIds.length > 0
+          ? inspection.completedIds
+          : inspection.taskCompleted
+            ? [inspection.completedId ?? inspection.id ?? activeTaskId].filter(
+                (taskId): taskId is string => Boolean(taskId)
+              )
+            : []
       if (inspection.taskClaimed || inspection.taskCompleted) {
         // Code Mode claims/completions do not pass through the native task tool
         // tracker, so drop any cached scoped task and let the guard re-resolve.
@@ -12672,14 +12682,7 @@ export async function handleHookEvent(
           asString(toolInput.worktree),
           scopeCwd
         )
-        const completedTaskIds =
-          inspection.completedIds.length > 0
-            ? inspection.completedIds
-            : inspection.taskCompleted
-              ? [
-                  inspection.completedId ?? inspection.id ?? activeTaskId
-                ].filter(Boolean)
-              : []
+        forgetScopedActiveTask(scopeSession, scopeWorktree)
         for (const taskId of completedTaskIds)
           forgetScopedActiveTask(scopeSession, scopeWorktree, taskId)
         if (
@@ -12707,6 +12710,8 @@ export async function handleHookEvent(
         )
       }
       if (inspection.taskCompleted) {
+        for (const taskId of completedTaskIds)
+          cachedTaskInjection.delete(taskId)
         if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
         activeTaskId = null
       }
