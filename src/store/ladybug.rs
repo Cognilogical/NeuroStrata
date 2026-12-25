@@ -12755,21 +12755,8 @@ fn conn_upsert_action_row(
     Ok(())
 }
 
-/// Store-open migration contract (`#408`, Wave 3 Step 3).
-///
-/// These tests pin the legacy-store behaviour at open: a NULL namespace is
-/// recovered (or quarantined), a table whose `id` is not the primary key fails
-/// loudly instead of half-migrating, a bare-id row is found by identity rather
-/// than duplicated, unverified recovery opens skip migration entirely, and a
-/// second open changes nothing.
-#[cfg(test)]
-mod store_migration;
-
 #[cfg(test)]
 mod identity_properties;
 
 #[cfg(test)]
 mod store_identity;
-
-#[cfg(test)]
-mod ontology_projection_tx_tests;

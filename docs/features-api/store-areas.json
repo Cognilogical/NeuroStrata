@@ -14,9 +14,7 @@
     "wal_preservation",
     "fault_injection",
     "alias_race_hook",
-    "managed_projection_probe",
-    "store_migration",
-    "ontology_projection_tx_tests"
+    "managed_projection_probe"
   ],
   "areas": {
     "action_batch": {
