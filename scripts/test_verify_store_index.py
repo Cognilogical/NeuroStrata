@@ -272,6 +272,38 @@ class SizeLimits(FixtureTree):
         self.assert_out_rule("oversize")
 
 
+class SharedAndModuleFiles(FixtureTree):
+    """The planned layout: `tests/common/` and one module file per area."""
+
+    def build_layout(self):
+        self.build_clean()
+        self.write("src/store/ladybug/tests/common.rs", text("mod seed;"))
+        self.write("src/store/ladybug/tests/common/seed.rs", text("pub fn seed() {}"))
+        self.write("src/store/ladybug/tests/turn.rs", text("mod one;"))
+
+    def test_shared_helpers_and_area_module_files_are_accepted(self):
+        self.build_layout()
+        self.assert_out_clean()
+
+    def test_a_test_in_a_shared_helper_fails(self):
+        self.build_layout()
+        self.write(
+            "src/store/ladybug/tests/common/seed.rs",
+            text("#[test]", "fn hidden_in_common() {}"),
+        )
+        self.assert_out_rule("test in shared module")
+
+    def test_an_oversize_shared_helper_fails(self):
+        self.build_layout()
+        self.write("src/store/ladybug/tests/common/seed.rs", "// x\n" * 2001)
+        self.assert_out_rule("oversize")
+
+    def test_a_module_file_for_no_area_still_fails(self):
+        self.build_layout()
+        self.write("src/store/ladybug/tests/orphan.rs", text("mod one;"))
+        self.assert_out_rule("unmapped test file")
+
+
 class Mapping(FixtureTree):
     """Every file under the store belongs to exactly one area."""
 

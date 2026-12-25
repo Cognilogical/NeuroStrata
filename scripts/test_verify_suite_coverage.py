@@ -492,6 +492,19 @@ class DivergentSpellings(FixtureCase):
         self.assertExit(world.run(), 2)
 
 
+class ExecutionFlags(FixtureCase):
+    def test_a_flag_that_changes_what_runs_is_unusable(self):
+        commands = {
+            "--ignored": f"{HEAD_BUSY_READS} --ignored",
+            "--include-ignored": f"{HEAD_BUSY_READS} --include-ignored",
+            "--no-run": f"{BIN} --no-run {OLD_MODULE} -- --test-threads=1",
+        }
+        for flag, command in commands.items():
+            with self.subTest(flag=flag):
+                world = self.busy_world(head_commands=(command, HEAD_WRITE_DEADLINE))
+                self.assertExit(world.run(), 2)
+
+
 class RegistryShape(FixtureCase):
     def test_a_suite_missing_from_the_head_registry_is_reported(self):
         world = self.busy_world(head_suite="store-turn")

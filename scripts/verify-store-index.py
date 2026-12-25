@@ -457,11 +457,29 @@ def check_rules(root: Path, areas_doc: dict) -> list[RuleFailure]:
         if not test_path.endswith("/") and (root / test_path).is_file():
             matched = [rel for rel in test_files_under_tests if rel == test_path]
         else:
-            matched = [rel for rel in test_files_under_tests if rel.startswith(prefix)]
+            # The directory, and the area's own module file beside it.
+            module_file = test_path.rstrip("/") + ".rs"
+            matched = [
+                rel
+                for rel in test_files_under_tests
+                if rel.startswith(prefix) or rel == module_file
+            ]
         area_test_subtrees[name] = matched
 
     # Check each test file under tests/ is in exactly one area
+    shared_file = f"{module_root_rel[:-len('.rs')]}/common.rs"
+    shared_prefix = shared_file[: -len(".rs")] + "/"
     for rel in test_files_under_tests:
+        # Helpers two or more areas use belong to none and hold no tests.
+        if rel == shared_file or rel.startswith(shared_prefix):
+            try:
+                tokens = tokenize((root / rel).read_text(encoding="utf-8"))
+            except (UnicodeDecodeError, VerifierError) as exc:
+                failures.append(RuleFailure("test in shared module", f"{rel} cannot be parsed: {exc}"))
+                continue
+            if _has_test_attribute(tokens):
+                failures.append(RuleFailure("test in shared module", rel))
+            continue
         claiming_areas = [
             name for name, matched in area_test_subtrees.items() if rel in matched
         ]

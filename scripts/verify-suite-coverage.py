@@ -87,9 +87,12 @@ CARGO_VALUE_OPTIONS = frozenset(
 )
 
 # Test-harness-side options that consume the following token as their value.
-HARNESS_VALUE_OPTIONS = frozenset(
-    {"--skip", "--test-threads", "--format", "--logfile", "--shard"}
-)
+HARNESS_VALUE_OPTIONS = frozenset({"--skip", "--test-threads"})
+
+# The only options understood. Any other may change which tests execute
+# (`--ignored`, `--no-run`), so a command carrying one cannot be judged.
+CARGO_OPTIONS = frozenset({"--locked", "--bin", "--test"})
+HARNESS_OPTIONS = frozenset({"--exact", "--skip", "--test-threads", "--nocapture"})
 
 
 class UnusableInput(Exception):
@@ -175,6 +178,11 @@ def parse_command(command: str) -> tuple[bool, list[str], bool, list[str]]:
         sep = len(tokens)
     cargo_side = tokens[:sep]
     harness_side = tokens[sep + 1 :] if sep < len(tokens) else []
+
+    for side, allowed in ((cargo_side, CARGO_OPTIONS), (harness_side, HARNESS_OPTIONS)):
+        for tok in side:
+            if tok.startswith("-") and tok.split("=")[0] not in allowed:
+                raise UnusableInput(f"unsupported option {tok}: {command}")
 
     targets_bin = False
     filters: list[str] = []

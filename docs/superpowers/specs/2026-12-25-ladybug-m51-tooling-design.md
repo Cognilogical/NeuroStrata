@@ -203,6 +203,13 @@ production file does (`refused untested`; name-based, may miss calls); every roo
 sibling modules, untested entries with reasons and the run filter `store::ladybug::tests::<area>` — no test names, no
 counts; it proves mapping and existence, not usage.
 
+Two kinds of file sit outside every area's directory and are still accepted: `tests/<area>.rs`, the module file of a
+directory area, which belongs to that area; and `tests/common.rs` with `tests/common/**`, helpers that two or more areas
+use, which are size-checked and hold no test (`test in shared module`).
+
+The coverage check (4.2) accepts only `--locked`, `--bin` and `--test` before `--`, and `--exact`, `--skip`,
+`--test-threads` and `--nocapture` after it. Any other option may change which tests run, so it is exit 2.
+
 **Red-first fixtures** (temp trees): 1. clean → 0. 2. `tests.rs` over 2,000 lines → 1. 3. a helper file over 120,000
 bytes → 1. 4. unclaimed test or production file → 1 (two fixtures). 5. missing path → 1. 6. area with no tests → 1. 7. file in two areas → 1. 8. one edited byte in the index → 1. 9. refused `untested` entry → 1, accepted one → 0. 10. new root `#[cfg(test)] mod` → 1. 11. missing or malformed areas file → 2. **Files**: the script,
 `scripts/test_verify_store_index.py`, `docs/features-api/store-areas.json`; `docs/features-api/store-index.md` follows next commit.
