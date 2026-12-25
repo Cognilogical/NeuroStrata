@@ -229,3 +229,139 @@ async fn a_relinked_link_gets_origin_and_confidence() {
         assert_eq!(*confidence, 1.0, "'{e}' link confidence: {links:?}");
     }
 }
+
+/// Give every link leaving `from` a provenance no writer would set, so a
+/// re-merge that rewrote it would show.
+async fn mark_links_from(store: &LadybugStore, from: &str) {
+    let query = format!(
+        "MATCH (a:Memory {{id: '{}'}})-[r]->(b:Memory) SET r.origin = 'imported', r.confidence = 0.4",
+        escape_ladybug_string(from)
+    );
+    store
+        .with_conn(move |conn| {
+            conn.query(&query)?;
+            Ok(())
+        })
+        .await
+        .expect("mark the links");
+}
+
+fn assert_kept(links: &[(String, String, f64)]) {
+    assert_eq!(links.len(), 1, "one link, not a second: {links:?}");
+    for (e, origin, confidence) in links {
+        assert_eq!(
+            origin, "imported",
+            "'{e}' link origin was rewritten: {links:?}"
+        );
+        assert_eq!(
+            *confidence, 0.4,
+            "'{e}' link confidence was rewritten: {links:?}"
+        );
+    }
+}
+
+/// Re-merging a link that already exists leaves its origin and confidence as
+/// they were: only creation stamps them. Covers the three MERGE writers: the
+/// upsert declared-link writer, and the action row and edge-delta writers.
+#[tokio::test]
+async fn a_re_merged_link_keeps_its_origin_and_confidence() {
+    use crate::rdf::action::{
+        ActionWriteSet, EdgeDelta, EdgeMutationOp, ExpectedHead, StagedMemoryWrite,
+    };
+
+    let store = origin_test_store().await;
+
+    // Upsert writer.
+    let file = "probe::src/a.rs";
+    let rule = || payload("rule", "agent", json!({ "governs": [file] }));
+    store
+        .upsert(
+            "probe",
+            file,
+            vec![0.0; 4],
+            payload("file", "auto-ingestor", json!({})),
+        )
+        .await
+        .unwrap();
+    store
+        .upsert("probe", "rule-again", vec![0.0; 4], rule())
+        .await
+        .unwrap();
+    mark_links_from(&store, "rule-again").await;
+    // Changed content, so the second write is a real update that runs the
+    // link writer again.
+    let mut updated = rule();
+    updated.content = "the rule, reworded".to_string();
+    store
+        .upsert("probe", "rule-again", vec![0.0; 4], updated)
+        .await
+        .unwrap();
+    assert_kept(&links_from(&store, "rule-again", "GOVERNS").await);
+
+    // Action writers.
+    let source = || payload("fact", "agent", json!({ "related_to": ["probe::target"] }));
+    let delta = || EdgeDelta {
+        source: "probe::source".to_string(),
+        relation: "GOVERNS".to_string(),
+        target: "probe::target".to_string(),
+        existed_before: false,
+        op: EdgeMutationOp::EnsurePresent,
+    };
+    store
+        .commit_action_batch(
+            "probe",
+            ActionWriteSet {
+                expected_heads: vec![
+                    ExpectedHead::AbsentOrInactive {
+                        row_id: "probe::target".to_string(),
+                    },
+                    ExpectedHead::AbsentOrInactive {
+                        row_id: "probe::source".to_string(),
+                    },
+                ],
+                writes: vec![
+                    StagedMemoryWrite {
+                        id: "probe::target".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: payload("fact", "agent", json!({})),
+                    },
+                    StagedMemoryWrite {
+                        id: "probe::source".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: source(),
+                    },
+                ],
+                edge_deltas: vec![delta()],
+            },
+        )
+        .await
+        .expect("create through the action batch");
+    mark_links_from(&store, "probe::source").await;
+
+    let (_, live) = store.get("probe", "probe::source").await.unwrap().unwrap();
+    let now_ts = crate::rdf::action::current_action_timestamp();
+    let fingerprint = crate::rdf::scenario::fingerprint_live_row(Some(&live), now_ts);
+    store
+        .commit_action_batch(
+            "probe",
+            ActionWriteSet {
+                expected_heads: vec![ExpectedHead::RowFingerprint {
+                    row_id: "probe::source".to_string(),
+                    expected_fingerprint: fingerprint,
+                }],
+                writes: vec![StagedMemoryWrite {
+                    id: "probe::source".to_string(),
+                    vector: vec![0.1; 4],
+                    payload: source(),
+                }],
+                edge_deltas: vec![EdgeDelta {
+                    existed_before: true,
+                    ..delta()
+                }],
+            },
+        )
+        .await
+        .expect("re-merge through the action batch");
+    assert_kept(&links_from(&store, "probe::source", "RELATES_TO").await);
+    assert_kept(&links_from(&store, "probe::source", "GOVERNS").await);
+}
