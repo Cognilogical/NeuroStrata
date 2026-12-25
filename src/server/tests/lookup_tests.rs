@@ -5,6 +5,7 @@ use super::{payload, recording_bus, store_with_one_rule, StubEmbedder};
 /// queries[] row (the pre-commit Graph-First check reads only queries[]).
 /// The post-dispatch events[] receipt keeps digests only, so it cannot
 /// substitute for it. The lookup leaves the active task row unchanged.
+#[cfg(test)]
 #[tokio::test]
 async fn memories_for_file_records_query_row_and_leaves_the_task_unchanged() {
     let (store, _rule_id) = store_with_one_rule("probe").await;
@@ -71,6 +72,7 @@ async fn memories_for_file_records_query_row_and_leaves_the_task_unchanged() {
 /// A file touch records each looked-up file in the session ledger, one row
 /// per file, as memories_for_file does, and adds nothing to the task's
 /// lookup count; a control call with no files records nothing.
+#[cfg(test)]
 #[tokio::test]
 async fn file_touch_records_each_file_in_the_ledger_and_counts_nothing() {
     let (store, _rule_id) = store_with_one_rule("probe").await;
@@ -145,6 +147,7 @@ const LOOKUP_TASKS: [&str; 3] = ["task-0-bystander", "task-a-older", "task-b-new
 /// probe namespace's project root, so a relative lookup with no
 /// `project_root` writes its ledger row there, never to the checkout
 /// running the tests.
+#[cfg(test)]
 async fn seed_lookup_claims(
     store: &Arc<dyn VectorStore>,
     a: &std::path::Path,
@@ -212,6 +215,7 @@ async fn seed_lookup_claims(
 }
 
 /// The `queries[]` rows in `root`'s session ledger.
+#[cfg(test)]
 fn ledger_queries_in(root: &std::path::Path) -> Vec<Value> {
     let Ok(text) = std::fs::read_to_string(root.join(".NeuroStrata/session_queries.json")) else {
         return Vec::new();
@@ -227,6 +231,7 @@ fn ledger_queries_in(root: &std::path::Path) -> Vec<Value> {
 /// claim in the stdio proxy's `cwd`, to which the `events[]` receipt is
 /// attributed. The ledger row goes to `project_root`, else the registered
 /// root. Every task row the receipt does not renew is left as it was.
+#[cfg(test)]
 #[tokio::test]
 async fn file_lookup_receipt_renews_the_project_root_or_caller_folder_claims() {
     const MFF: &str = "neurostrata_memories_for_file";
@@ -379,6 +384,7 @@ async fn file_lookup_receipt_renews_the_project_root_or_caller_folder_claims() {
 /// task listing brought back would fail here. Control: a counting lookup
 /// lists the tasks and counts on one, and when that listing fails it still
 /// writes its ledger row.
+#[cfg(test)]
 #[tokio::test]
 async fn file_lookup_recorder_lists_no_tasks_and_leaves_a_due_claim_to_the_receipt() {
     use crate::guard::testkit::{ListFailure, MockStore};
