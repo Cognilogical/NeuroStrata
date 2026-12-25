@@ -1,10 +1,6 @@
 {
   "schema_version": 1,
   "unused": {
-    "src/store/ladybug/tests.rs": [
-      "crate::traits::memory_vocabulary",
-      "serde_json::json"
-    ],
     "src/store/ladybug/tests/action_batch/identity.rs": [
       "crate::traits::memory_vocabulary"
     ],

@@ -5,9 +5,17 @@ Two halves: `check-table`, the read-only proof that the assignment table is
 complete, and `write`, the split itself. The `write` cases at the end pin the
 order 4.5 fixes (emit, delete, rustfmt, then the artifacts), the refusal rules
 (an existing destination, a failing table, rustfmt absent or failing), byte
-identity between two runs, and the four artifacts: the rename map, the registry
-rewrite with its supersets file, the areas-file edit and the generated index.
-The move-gate marker triplet is explicitly *not* written here.
+identity between two runs, and the artifacts: the rename map, the registry
+rewrite with its supersets file, the areas-file edit, the generated index and
+the move-gate marker triplet.
+
+Five defects the move gate and the coverage check caught are pinned here, each
+one red before it was fixed: a `mod` line carries no visibility, and a path
+through a private module is refused or handed up instead; a moved body keeps
+every token it had, so a `super::NAME` path is bound in the parent module; a
+tuple struct's positional field gets `pub(crate)` so rustfmt keeps the list on
+one line; the module root is never pruned; and a suite command whose filter also
+reaches a test outside the store tree keeps that command.
 
 The generator ships in the same commit as this file, so loading it fails until it
 exists: that is the red. What the checks below pin, from
@@ -123,7 +131,6 @@ fn a_plain_test() {
     assert_eq!(seed_form_scan_fixture(), 1);
 }
 
-#[cfg(test)]
 mod store_busy {
     use super::*;
 
@@ -135,7 +142,6 @@ mod store_busy {
 """
 
 SHARED_MODULE_ROOT_FILE = MODULE_ROOT_FILE + """
-#[cfg(test)]
 mod shared {
     use super::*;
 
@@ -566,6 +572,10 @@ class RawAttributeSpellings(FixtureCase):
 # ---------------------------------------------------------------------------
 
 REGISTRY = "eval/registry.json"
+MARKER_STEM = "docs/superpowers/plans/2026-12-25-ladybug-m51-test-split"
+MOVE_MAP = f"{MARKER_STEM}-move-map.json"
+MOVE_DELTA = f"{MARKER_STEM}-move-delta.json"
+MOVE_VISIBILITY = f"{MARKER_STEM}-move-visibility.json"
 RENAME_MAP = "docs/superpowers/plans/2026-12-20-ladybug-test-rename-map.json"
 SUPERSETS = "docs/superpowers/plans/2026-12-25-ladybug-m51-suite-supersets.json"
 INDEX = "docs/features-api/store-index.md"
@@ -718,6 +728,108 @@ class WriteLayout(WriteCase):
         self.assertIn("fn a_plain_test()", basics)
         self.assertIn("assert_eq!(seed_form_scan_fixture(), 1);", basics)
 
+    def test_every_mod_line_is_plain(self):
+        """A `pub` on a `mod` line is hashed into every item it declares."""
+        self.assertWrote(self.write_run())
+        declaration = re.compile(
+            r"(?P<vis>pub(?:\([^)]*\))?\s+)?mod (?P<name>[A-Za-z_][A-Za-z0-9_]*);"
+        )
+        seen = 0
+        for rel in sorted(self.files()):
+            if not rel.endswith(".rs") or "tests" not in rel:
+                continue
+            for number, line in enumerate(self.text(rel).split("\n"), start=1):
+                match = declaration.fullmatch(line.strip())
+                if match is None:
+                    continue
+                seen += 1
+                self.assertIsNone(
+                    match.group("vis"), f"{rel}:{number}: {line.strip()}"
+                )
+        self.assertGreater(seen, 1)
+
+    def test_every_generated_import_is_written_from_inside_the_module_it_crosses(self):
+        """Every `mod` line is private, so a path may only cross its own branch."""
+        self.assertWrote(self.write_run())
+        writer = generator()._load_write(SCRIPT.parent)
+        module_of = {
+            rel: writer._module_parts(rel)
+            for rel in self.files()
+            if rel.endswith(".rs") and "tests" in rel
+        }
+        module_of[MODULE_ROOT] = writer._module_parts(MODULE_ROOT)
+        pattern = re.compile(r"^use (crate::store::ladybug::tests(?:::\w+)+)::", re.M)
+        for rel, module in sorted(module_of.items()):
+            for target in pattern.findall(self.text(rel)):
+                crossed = tuple(target.split("::")[3:-1])
+                self.assertTrue(
+                    writer._reaches(module, ("store", "ladybug", "tests", *crossed)),
+                    f"{rel} crosses a private module to reach {target}",
+                )
+
+    def test_a_private_link_is_not_nameable_from_another_branch(self):
+        writer = generator()._load_write(SCRIPT.parent)
+        tests = ("store", "ladybug", "tests")
+        self.assertTrue(writer._reaches(tests + ("common",), tests + ("common",)))
+        self.assertTrue(
+            writer._reaches(tests + ("turn", "basics"), tests + ("turn",))
+        )
+        self.assertFalse(
+            writer._reaches(
+                tests + ("files", "support"), tests + ("common", "store_migration")
+            )
+        )
+        self.assertFalse(
+            writer._reaches(
+                tests + ("source_guards", "attributes"),
+                tests + ("source_guards", "support", "part2"),
+            )
+        )
+
+    def test_a_path_through_a_private_module_is_refused(self):
+        writer = generator()._load_write(SCRIPT.parent)
+        files = {
+            "src/store/ladybug/tests/common.rs": [],
+            "src/store/ladybug/tests/common/store_migration.rs": [],
+            "src/store/ladybug/tests/files/support.rs": [],
+        }
+        deps = {
+            "src/store/ladybug/tests/files/support.rs": {
+                "src/store/ladybug/tests/common/store_migration.rs": ["open"]
+            }
+        }
+        with self.assertRaises(writer.Refusal) as refusal:
+            writer._check_reach(files, deps, {}, {})
+        self.assertIn("private path", str(refusal.exception))
+
+    def test_a_cross_branch_name_is_handed_up_to_the_top_of_the_tree(self):
+        writer = generator()._load_write(SCRIPT.parent)
+        files = {
+            "src/store/ladybug/tests/common.rs": [],
+            "src/store/ladybug/tests/common/store_migration.rs": [],
+            "src/store/ladybug/tests/files/support.rs": [],
+        }
+        deps = {
+            "src/store/ladybug/tests/files/support.rs": {
+                "src/store/ladybug/tests/common/store_migration.rs": ["open"]
+            }
+        }
+        routed_deps, routed = writer._route_imports(files, deps)
+        # `open` is handed one level up, out of the bucket into `common`, and the
+        # importer is pointed at `common` instead of at the bucket.
+        self.assertEqual(
+            routed,
+            {"src/store/ladybug/tests/common.rs": {"store_migration": ["open"]}},
+        )
+        self.assertEqual(
+            routed_deps,
+            {
+                "src/store/ladybug/tests/files/support.rs": {
+                    "src/store/ladybug/tests/common.rs": ["open"]
+                }
+            },
+        )
+
     def test_a_const_named_only_in_a_format_string_is_imported(self):
         tree_root = MODULE_ROOT_FILE.replace(
             "#[test]\nfn a_plain_test() {",
@@ -745,6 +857,65 @@ class WriteLayout(WriteCase):
         )
         self.assertEqual(imports, {})
 
+    def test_two_definitions_of_one_name_are_told_apart_by_placement(self):
+        """A name two declarations share cannot both be handed up to one module."""
+        writer = generator()._load_write(SCRIPT.parent)
+
+        def item(key, kind, name, target, refs):
+            return writer.Item(
+                key=key,
+                kind=kind,
+                name=name,
+                file=key.split("::")[0],
+                target=target,
+                refs=set(refs),
+            )
+
+        def in_area(prefix, ends):
+            return [
+                f"src/store/ladybug/tests/{prefix}/{end}.rs" for end in ends
+            ]
+
+        rels = (
+            ["src/store/ladybug/tests/ontology.rs", "src/store/ladybug/tests/common.rs"]
+            + in_area("ontology", ["batch_projection", "upsert_projection"])
+            + in_area("migration", ["legacy_alias_cache"])
+            + in_area("generations", ["staging"])
+            + [
+                "src/store/ladybug/tests/common/ontology_projection.rs",
+                "src/store/ladybug/tests/common/store_migration.rs",
+            ]
+        )
+        guard = item(
+            "oa::FaultGuard", "struct", "FaultGuard",
+            "src/store/ladybug/tests/common/ontology_projection.rs", [],
+        )
+        twin = item(
+            "sm::FaultGuard", "struct", "FaultGuard",
+            "src/store/ladybug/tests/common/store_migration.rs", [],
+        )
+        callers = [
+            item("oa::one", "fn", "one", in_area("ontology", ["batch_projection"])[0], ["FaultGuard"]),
+            item("oa::two", "fn", "two", in_area("ontology", ["upsert_projection"])[0], ["FaultGuard"]),
+            item("sm::one", "fn", "one", in_area("migration", ["legacy_alias_cache"])[0], ["FaultGuard"]),
+            item("sm::two", "fn", "two", in_area("generations", ["staging"])[0], ["FaultGuard"]),
+        ]
+        files = {rel: [] for rel in rels}
+        for entry in [guard, twin, *callers]:
+            files[entry.target].append(entry)
+        writer._settle_imports([guard, twin, *callers], files)
+        # The ontology declarations' importers all sit under `ontology`, so that
+        # one moves there; the twin is left where it is and handed up through
+        # `common`, which is what keeps the two of them nameable.
+        self.assertIn(guard, files["src/store/ladybug/tests/ontology.rs"])
+        self.assertIn(twin, files["src/store/ladybug/tests/common/store_migration.rs"])
+        holders = [
+            rel
+            for rel, body in files.items()
+            if sum(1 for entry in body if entry.name == "FaultGuard") > 1
+        ]
+        self.assertEqual(holders, [])
+
     def test_a_recorded_unused_import_is_dropped_and_no_other(self):
         writer = generator()._load_write(SCRIPT.parent)
         lines = ["use super::*;", "use a::b;", "use c::{d, e::{f, g}, h};", "use i::{j};"]
@@ -767,6 +938,47 @@ class WriteLayout(WriteCase):
         self.assertEqual(
             writer._drop_imports("x.rs", ["use a::b;"], {"a::b"}, {"b"}), ["use a::b;"]
         )
+
+    def test_a_moved_body_keeps_its_super_path_and_the_parent_binds_it(self):
+        """A body is copied token for token; the parent module gains the `use`."""
+        write(
+            self.root,
+            {
+                SIBLING_SOURCE: (
+                    "use super::*;\n\n"
+                    "#[test]\n"
+                    "fn migrates_legacy_rows() {\n"
+                    "    let _ = super::LadybugStore::count(&super::LadybugStore { count: 1 });\n"
+                    "}\n"
+                )
+            },
+        )
+        self.assertWrote(self.write_run())
+        moved = self.text("src/store/ladybug/tests/checkpoint.rs")
+        self.assertIn("super::LadybugStore::count(&super::LadybugStore", moved)
+        root = self.text(MODULE_ROOT)
+        self.assertIn("use crate::store::ladybug::LadybugStore;", root)
+
+    def test_a_tuple_struct_field_gets_crate_visibility_on_one_line(self):
+        """The longer visibility makes rustfmt wrap the list and add a comma."""
+        write(
+            self.root,
+            {
+                MODULE_ROOT: MODULE_ROOT_FILE.replace(
+                    "#[test]\nfn a_plain_test() {",
+                    "struct PlainGuard(usize);\n\n"
+                    "#[test]\nfn a_plain_test() {\n"
+                    "    let _ = PlainGuard(1);",
+                )
+            },
+        )
+        self.assertWrote(self.write_run())
+        turn = self.text("src/store/ladybug/tests/turn.rs")
+        self.assertIn(
+            "pub(in crate::store::ladybug::tests) struct PlainGuard(pub(crate) usize);",
+            turn,
+        )
+        self.assertNotIn("pub(in crate::store::ladybug::tests) usize", turn)
 
     def test_the_area_module_file_declares_its_topics(self):
         self.assertWrote(self.write_run())
@@ -814,6 +1026,78 @@ class WriteArtifacts(WriteCase):
             supersets["suites"],
             {"broad-suite": {"tests": [SIBLING_NEW], "ignored": []}},
         )
+
+    def test_a_command_that_also_selects_a_test_outside_the_store_is_kept(self):
+        """A `tests::` filter reaches the binary's own tests, which never move."""
+        outside = "tests::store_busy_probe"
+        registry = json.loads(json.dumps(REGISTRY_FILE))
+        registry["suites"]["probe-suite"] = {
+            "commands": [
+                "cargo test --locked --bin neurostrata-mcp tests::store_busy"
+                " -- --test-threads=1"
+            ]
+        }
+        document = json.dumps(registry, indent=2) + "\n"
+        write(self.root, {REGISTRY: document})
+        self.base_registry.write_text(document, encoding="utf-8")
+        listed = Path(tempfile.mkdtemp(prefix="gen-store-lists-"))
+        self.addCleanup(shutil.rmtree, listed, True)
+        old_list = listed / "old.txt"
+        new_list = listed / "new.txt"
+        old_list.write_text(
+            "".join(
+                f"{name}: test\n"
+                for name in (PLAIN_TEST, NESTED_TEST, SIBLING_TEST, outside)
+            ),
+            encoding="utf-8",
+        )
+        new_list.write_text(
+            "".join(
+                f"{name}: test\n"
+                for name in (PLAIN_NEW, NESTED_NEW, SIBLING_NEW, outside)
+            ),
+            encoding="utf-8",
+        )
+        self.assertWrote(self.write_run())
+        commands = self.json(REGISTRY)["suites"]["probe-suite"]["commands"]
+        self.assertEqual(
+            commands[0],
+            "cargo test --locked --bin neurostrata-mcp tests::store_busy"
+            " -- --test-threads=1",
+        )
+        self.assertIn(
+            "cargo test --locked --bin neurostrata-mcp "
+            "store::ladybug::tests::turn::busy_reads -- --test-threads=1",
+            commands,
+        )
+        check = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(Path(__file__).with_name("verify-suite-coverage.py")),
+                "--old-list",
+                str(old_list),
+                "--new-list",
+                str(new_list),
+                "--old-ignored",
+                str(self.empty_list),
+                "--new-ignored",
+                str(self.empty_list),
+                "--base-registry",
+                str(self.base_registry),
+                "--registry",
+                str(self.root / REGISTRY),
+                "--map",
+                str(self.root / RENAME_MAP),
+                "--supersets",
+                str(self.root / SUPERSETS),
+            ],
+            cwd=str(self.root),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertNotIn("drop:", check.stdout + check.stderr)
 
     def test_write_renames_the_tests_each_suite_expects(self):
         self.assertWrote(self.write_run())
@@ -880,14 +1164,100 @@ class WriteArtifacts(WriteCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_write_leaves_no_move_gate_marker(self):
+    def test_write_writes_the_move_gate_marker_triplet(self):
+        base = Path(tempfile.mkdtemp(prefix="gen-store-base-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        write(base, WRITE_TREE)
         self.assertWrote(self.write_run())
-        markers = [
-            rel
-            for rel in self.files()
-            if "move-map" in rel or "move-delta" in rel or "move-visibility" in rel
-        ]
-        self.assertEqual(markers, [])
+        for rel in (MOVE_MAP, MOVE_DELTA, MOVE_VISIBILITY):
+            self.assertTrue((self.root / rel).is_file(), rel)
+        renames = self.json(MOVE_MAP)["renames"]
+        for old_name, new_name in (
+            (PLAIN_TEST, PLAIN_NEW),
+            (NESTED_TEST, NESTED_NEW),
+            (SIBLING_TEST, SIBLING_NEW),
+        ):
+            self.assertEqual(renames[f"fn:{old_name}"], f"fn:{new_name}")
+        delta = self.json(MOVE_DELTA)
+        self.assertEqual(sorted(delta), ["additions", "changes", "removals"])
+        removed = {entry["key"] for entry in delta["removals"]}
+        self.assertIn("mod:store::ladybug::tests::store_busy", removed)
+        self.assertIn("mod:store::ladybug::store_migration", removed)
+        self.assertEqual(
+            self.json(MOVE_VISIBILITY)[
+                "fn:store::ladybug::tests::common::seed_form_scan_fixture"
+            ],
+            {"seed_form_scan_fixture": "pub(incrate::store::ladybug::tests)"},
+        )
+
+    def test_the_marker_triplet_conserves_the_move(self):
+        """The gate reads the triplet off the two trees; it must accept it."""
+        base = Path(tempfile.mkdtemp(prefix="gen-store-base-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        write(base, WRITE_TREE)
+        self.assertWrote(self.write_run())
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(Path(__file__).with_name("verify-store-move.py")),
+                "verify",
+                "--base",
+                str(base),
+                "--root",
+                ".",
+                "--move-map",
+                MOVE_MAP,
+                "--delta",
+                MOVE_DELTA,
+                "--visibility",
+                MOVE_VISIBILITY,
+            ],
+            cwd=str(self.root),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("verify-store-move: OK", result.stdout)
+
+    def test_a_changed_assertion_makes_the_triplet_fail(self):
+        """A moved body is conserved token for token, so an edit is refused."""
+        base = Path(tempfile.mkdtemp(prefix="gen-store-base-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        write(base, WRITE_TREE)
+        self.assertWrote(self.write_run())
+        moved = self.root / "src/store/ladybug/tests/turn/busy_reads.rs"
+        original = moved.read_text(encoding="utf-8")
+        moved.write_text(
+            original.replace(
+                "assert_eq!(seed_form_scan_fixture(), 1);",
+                "assert_eq!(seed_form_scan_fixture(), 2);",
+            ),
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(Path(__file__).with_name("verify-store-move.py")),
+                "verify",
+                "--base",
+                str(base),
+                "--root",
+                ".",
+                "--move-map",
+                MOVE_MAP,
+                "--delta",
+                MOVE_DELTA,
+                "--visibility",
+                MOVE_VISIBILITY,
+            ],
+            cwd=str(self.root),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("FAIL", result.stderr)
 
 
 class WriteDeterminism(WriteCase):
@@ -949,6 +1319,25 @@ class WriteRefusals(WriteCase):
         code, output = self.write_run()
         self.assertEqual(code, 1, output)
         self.assertIn("unassigned", output)
+        self.assertEqual(before, self.files())
+
+    def test_an_unused_import_record_for_the_module_root_is_refused(self):
+        """The root keeps its imports: the gate cannot conserve a pruned one."""
+        record = "docs/superpowers/plans/2026-12-25-ladybug-m51-unused-imports.json"
+        write(
+            self.root,
+            {
+                record: json.dumps(
+                    {"schema_version": 1, "unused": {MODULE_ROOT: ["serde_json::json"]}},
+                    indent=2,
+                )
+                + "\n"
+            },
+        )
+        before = self.files()
+        code, output = self.write_run("--unused-imports", record)
+        self.assertEqual(code, 1, output)
+        self.assertIn("never pruned", output)
         self.assertEqual(before, self.files())
 
     def test_a_missing_rustfmt_is_unusable_input(self):

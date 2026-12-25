@@ -6,7 +6,8 @@ ladybug store into area folders, in the order 4.5 fixes: emit the area files,
 the area module files, `common/`, the support files and the `mod` lines; delete
 the two extra sources and their root `mod` lines; run `rustfmt --edition 2021`
 on every generated or edited file; then write the rename map, the registry
-rewrite, the supersets file, the areas file and the index.
+rewrite, the supersets file, the areas file, the index and the move-gate marker
+triplet.
 
 The split is planned and rendered in memory, formatted in a staged tree, and
 only then copied into the repository, so a refusal leaves the tree untouched.
@@ -15,16 +16,33 @@ Two runs on the same base are byte-identical.
 Item text is copied, never edited except where the move forces it:
 
 * a test or helper leaving an inline `mod` is de-indented;
-* a `super::NAME` path becomes the bare `NAME`, which the `use super::*` chain
-  from `tests.rs` resolves (the path now sits two or three levels deeper);
 * an item placed in `common/`, in a support file or in an area module file gets
-  `pub(in crate::store::ladybug::tests)`; the wire back to the sibling modules
-  outside `tests/` is `tests.rs`'s `pub(crate) use ...::{...}`.
+  `pub(in crate::store::ladybug::tests)`; a tuple struct's positional fields get
+  `pub(crate)`, because the longer visibility makes rustfmt wrap the list and
+  add a comma the base item does not carry; the wire back to the sibling
+  modules outside `tests/` is `tests.rs`'s `pub(crate) use ...::{...}`.
+
+A body keeps every token it had. A `super::NAME` path in a moved body still
+names what it named before, because the parent module of the destination file
+gains a `use` for it; the path itself is never rewritten.
+
+Every `mod` line is plain. A private module is visible inside its own subtree
+only, so a `use` may only cross a link its file sits inside of: `_check_reach`
+refuses any path that does not, and `_place` keeps a name a cross-branch import
+needs behind a module every branch can name.
+
+The marker triplet is read off the two trees, never off the plan: the map is
+the pairs the scans explain, the delta lists what only one tree holds, and the
+visibility file lists the names whose `pub` a match changed. The derived
+triplet is checked with the gate's own `verify` before anything is written.
 
 Standard library only; nothing here runs cargo.
 """
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import re
 import shutil
@@ -45,6 +63,12 @@ RENAME_MAP_REL = "docs/superpowers/plans/2026-12-20-ladybug-test-rename-map.json
 SUPERSETS_REL = "docs/superpowers/plans/2026-12-25-ladybug-m51-suite-supersets.json"
 REGISTRY_REL = "eval/registry.json"
 INDEX_REL = "docs/features-api/store-index.md"
+# The move gate arms on a new `*-move-map.json` and reads its two siblings.
+MARKER_STEM = "docs/superpowers/plans/2026-12-25-ladybug-m51-test-split"
+MOVE_MAP_REL = f"{MARKER_STEM}-move-map.json"
+MOVE_DELTA_REL = f"{MARKER_STEM}-move-delta.json"
+MOVE_VISIBILITY_REL = f"{MARKER_STEM}-move-visibility.json"
+TUPLE_FIELD_VIS = "pub(crate)"
 
 # Items `tests.rs` must hand on to the four sibling modules that import them
 # from `super::tests` (plan section 5, "Rules for the move").
@@ -256,8 +280,8 @@ def _reach(items: list[Item], table: dict) -> dict[str, set[str]]:
     for item in items:
         if item.is_test:
             reach[item.key].add(table["tests"][item.full_path].split("/")[0])
-    changed = True
-    while changed:
+
+    def propagate() -> bool:
         changed = False
         for item in items:
             areas = reach[item.key]
@@ -269,6 +293,32 @@ def _reach(items: list[Item], table: dict) -> dict[str, set[str]]:
                         continue
                     reach[target.key] |= areas
                     changed = True
+        return changed
+
+    def adopt() -> bool:
+        """Give an unreached item the areas of what it names.
+
+        A test always carries the area its row names, so only a helper, an
+        `impl` or a type behind one is placed this way. It lands beside the code
+        it names instead of in `common/`, where the name it calls could sit
+        behind a private module its new parent cannot import through.
+        """
+        changed = False
+        for item in items:
+            if reach[item.key]:
+                continue
+            adopted: set[str] = set()
+            for name in item.refs:
+                for target in by_name.get(name, ()):
+                    if target.key != item.key:
+                        adopted |= reach[target.key]
+            if adopted:
+                reach[item.key] = adopted
+                changed = True
+        return changed
+
+    while propagate() or adopt():
+        pass
     return reach
 
 
@@ -278,7 +328,9 @@ def _place(info, items: list[Item]) -> None:
     A helper used by exactly one area lands in that area's module file when the
     area's helpers fit under 100 lines together and in `<area>/support.rs`
     otherwise; two or more areas reach `common/` (plan section 5, "Rules for
-    the move").
+    the move"). A lock and the helpers `tests.rs` re-exports to the sibling
+    modules go to `common/`: that re-export is written at the top of `tests`,
+    so the name has to sit in a module every branch of `tests` can name.
     """
     table = info["table"]
     pins = table.get("helpers", {})
@@ -289,7 +341,7 @@ def _place(info, items: list[Item]) -> None:
         if item.is_test:
             item.target = _test_file(info, table["tests"][item.full_path])
             continue
-        if item.name in FORCED_COMMON:
+        if item.name in FORCED_COMMON or item.name in REEXPORTED_HELPERS:
             item.target = _common_file(item.file, info["module_root"])
             continue
         pin = pins.get(item.key)
@@ -415,13 +467,16 @@ def _struct_field_edits(tokens, first, end, start, edits) -> None:
     if i >= end:
         return
     if tokens[i].text == "(":
-        # A tuple struct's positional fields need the same reach.
+        # A tuple struct's positional fields need the same reach. They get
+        # `pub(crate)` and not the longer subtree visibility: rustfmt wraps a
+        # field list that the wider `pub(in ..)` pushes past the line budget and
+        # adds a trailing comma, which the move gate reads as a changed token.
         close = _match_delim(tokens, i)
         j = i + 1
         while j < close - 1:
             k = _decl_start(tokens, j, close - 1)
             if k < close - 1 and tokens[k].text != "pub":
-                edits.append((tokens[k].start - start, 0, f"{VIS} "))
+                edits.append((tokens[k].start - start, 0, f"{TUPLE_FIELD_VIS} "))
             while j < close - 1 and tokens[j].text != ",":
                 j = _skip_group(tokens, j, close - 1)
             j += 1
@@ -469,28 +524,25 @@ def _impl_method_edits(tokens, first, end, start, edits) -> None:
             break
 
 
-def _super_edits(tokens, start: int) -> list[tuple[int, int, str]]:
-    """`super::NAME` -> `NAME` for code tokens, which `use super::*` resolves.
+def _super_names(tokens) -> set[str]:
+    """The names a body reaches as `super::NAME`.
 
-    A `super` behind another `::` belongs to a longer path and is left alone;
-    string literals are single tokens, so fixture text is never touched.
+    `super::super::X`, which names the grandparent, and a `super` behind another
+    `::` belong to a longer path and are left to the reader.
     """
-    edits: list[tuple[int, int, str]] = []
-    i = 0
-    while i + 2 < len(tokens):
-        tok = tokens[i]
+    names: set[str] = set()
+    for index in range(len(tokens) - 2):
+        tok = tokens[index]
         if (
             tok.kind == "ident"
             and tok.text == "super"
-            and tokens[i + 1].text == "::"
-            and tokens[i + 2].kind == "ident"
-            and (i == 0 or tokens[i - 1].text != "::")
+            and tokens[index + 1].text == "::"
+            and tokens[index + 2].kind == "ident"
+            and tokens[index + 2].text != "super"
+            and (index == 0 or tokens[index - 1].text != "::")
         ):
-            edits.append((tok.start - start, tokens[i + 2].start - tok.start, ""))
-            i += 3
-            continue
-        i += 1
-    return edits
+            names.add(tokens[index + 2].text)
+    return names
 
 
 def _de_indent(text: str, indent: int) -> str:
@@ -515,7 +567,7 @@ def _item_visibility(item: Item) -> str:
 
 
 def _render_item(item: Item, visible: bool) -> str:
-    edits = _super_edits(item.tokens, item.start)
+    edits = []
     if visible:
         edits += _visibility_edits(item.tokens, item.start, item, _item_visibility(item))
     return _de_indent(_apply_edits(item.text, edits), item.indent)
@@ -531,6 +583,28 @@ def _module_path(rel: str) -> str:
     if parts[:1] == ["src"]:
         parts = parts[1:]
     return "::".join(["crate"] + parts)
+
+
+def _module_path_parts(parts: tuple[str, ...]) -> str:
+    return "::".join(["crate", *parts])
+
+
+def _reexported_modules(info, items: list[Item]) -> dict[str, list[str]]:
+    """{destination file: names} `tests.rs` hands on to the sibling modules."""
+    reexports: dict[str, set[str]] = {}
+    for item in items:
+        if item.kind == "use" or item.name not in REEXPORTED_HELPERS:
+            continue
+        reexports.setdefault(item.target, set()).add(item.name)
+    return {rel: sorted(names) for rel, names in reexports.items()}
+
+
+def _module_parts(rel: str) -> tuple[str, ...]:
+    """The module a file declares, as path segments without `crate`."""
+    parts = rel[: -len(".rs")].split("/")
+    if parts[:1] == ["src"]:
+        parts = parts[1:]
+    return tuple(parts)
 
 
 def _prefix(name: str) -> str:
@@ -564,30 +638,45 @@ def _split_group(body: str) -> list[str]:
 def _drop_imports(rel: str, lines: list[str], unused: set, keep: set) -> list[str]:
     """*lines* without the imports the compiler reported unused in *rel*.
 
-    A compiler run sees one platform, so a name in *keep* (referenced by a file
-    with a platform gate) stays. An entry matching no import means the record
-    is stale and is refused.
+    An entry is the path the compiler saw. A cross-branch path is written
+    against the module the generator hands the name up to, so an entry also
+    matches the line that binds its name: the name is the part of the record the
+    compiler's finding is about. A compiler run sees one platform, so a name in
+    *keep* (referenced by a file with a platform gate) stays. An entry matching
+    no import means the record is stale and is refused.
     """
     matched: set[str] = set()
+    by_name: dict[str, set[str]] = {}
+    for entry in sorted(unused):
+        by_name.setdefault(entry.rsplit("::", 1)[-1], set()).add(entry)
+
+    def pinned(path: str, name: str) -> bool:
+        found = ({path} & unused) | by_name.get(name, set())
+        matched.update(found)
+        return bool(found)
+
     result = []
     for line in lines:
         # rustfmt writes a one-name group as a plain path, which is what the
         # compiler reports.
         path = re.sub(r"\{(\w+)\}$", r"\1", line[len("use ") : -1].strip())
-        if path in unused:
-            matched.add(path)
-            if path.rsplit("::", 1)[-1] not in keep:
+        if not path.endswith("}"):
+            name = path.rsplit("::", 1)[-1]
+            if pinned(path, name) and name not in keep:
                 continue
-        elif path.endswith("}"):
-            prefix, group = path.split("{", 1)
-            members = _split_group(group[:-1])
-            matched.update(unused.intersection(members))
-            kept = [m for m in members if m not in unused or m in keep]
-            if not kept:
+            result.append(line)
+            continue
+        prefix, group = path.split("{", 1)
+        members = _split_group(group[:-1])
+        kept = []
+        for member in members:
+            found = pinned(prefix + member, member.rsplit("::", 1)[-1])
+            if found and member not in keep:
                 continue
-            if kept != members:
-                line = f"use {prefix}{{{', '.join(kept)}}};"
-        result.append(line)
+            kept.append(member)
+        if not kept:
+            continue
+        result.append(line if kept == members else f"use {prefix}{{{', '.join(kept)}}};")
     stale = sorted(unused - matched)
     if stale:
         raise Refusal(f"unused-import record matches nothing in {rel}: {stale}")
@@ -595,11 +684,19 @@ def _drop_imports(rel: str, lines: list[str], unused: set, keep: set) -> list[st
 
 
 def _pruned(info, rel: str, header: list[str], body: list[Item]) -> list[str]:
+    """`header` without the imports the compiler found unused in *rel*.
+
+    The record describes the file the split first planned. A file that took an
+    item from another source file holds code the record never saw, so its
+    `use super::*;` - the one line whose users no scan can list - stays.
+    """
     unused = set(info.get("unused_imports", {}).get(rel, ()))
     if not unused:
         return header
     gated = (item.refs for item in body if _PLATFORM_RE.search(item.text))
     keep: set[str] = set().union(*gated)
+    if len({item.file for item in body}) > 1:
+        keep.add("*")
     return _drop_imports(rel, header, unused, keep)
 
 
@@ -630,9 +727,14 @@ def _render(gen, info, items: list[Item]) -> dict[str, str]:
         if rel.startswith(f"{TESTS_DIR}/common/"):
             files.setdefault(f"{TESTS_DIR}/common.rs", [])
 
+    _settle_imports(items, files)
     _chunk_oversized(files)
     _check_name_clashes(files)
     deps = _resolve_imports(items, files)
+    deps, routed = _route_imports(files, deps)
+    _check_handed_names(files, routed)
+    super_imports = _super_imports(info, items, files)
+    _check_reach(files, deps, super_imports, _reexported_modules(info, items))
 
     rendered: dict[str, str] = {}
     for rel in sorted(files):
@@ -644,23 +746,24 @@ def _render(gen, info, items: list[Item]) -> dict[str, str]:
                     header.append(line)
         for target, names in sorted(deps.get(rel, {}).items()):
             header.append(f"use {_module_path(target)}::{{{', '.join(names)}}};")
+        for source, names in sorted(routed.get(rel, {}).items()):
+            header.append(f"{VIS} use {source}::{{{', '.join(names)}}};")
+        for home, names in sorted(super_imports.get(rel, {}).items()):
+            header.append(f"use {_module_path_parts(home)}::{{{', '.join(names)}}};")
         header = _pruned(info, rel, header, body)
         chunks = ["\n".join(header)] if header else []
         mods = _child_modules(rel, files, info)
         if mods:
-            # A branch of the tree is imported from another branch (`common/`
-            # reaching an area's support chunks) and `tests.rs` re-exports a few
-            # names to the sibling modules, so no child module is private to its
-            # own parent.
-            chunks.append(
-                "\n".join(f"{VIS} mod {name};" for name in mods)
-            )
+            # A plain `mod` is private to the module that declares it, so a
+            # name another branch needs is placed where that branch can name it
+            # and a path that cannot be written is refused, not widened.
+            chunks.append("\n".join(f"mod {name};" for name in mods))
         if body:
             chunks.append(
                 "\n\n".join(_render_item(item, not item.is_test) for item in body)
             )
         rendered[rel] = "\n\n".join(chunks) + "\n"
-    rendered[MODULE_ROOT_REL] = _render_module_root(info, items, files)
+    rendered[MODULE_ROOT_REL] = _render_module_root(info, items, files, super_imports)
     return rendered
 
 
@@ -707,7 +810,7 @@ def _child_modules(rel: str, files: dict, info) -> list[str]:
     )
 
 
-def _render_module_root(info, items: list[Item], files: dict) -> str:
+def _render_module_root(info, items: list[Item], files: dict, super_imports: dict) -> str:
     origin = [item for item in items if item.file == info["module_root"]]
     header = sorted(
         {
@@ -717,7 +820,11 @@ def _render_module_root(info, items: list[Item], files: dict) -> str:
         }
     )
     header.sort(key=lambda line: (line != "use super::*;", line))
-    header = _pruned(info, info["module_root"], header, [])
+    # The root is never pruned: the gate conserves every base item it holds, and
+    # a root `use` cannot be listed as a removal, so an unused-import record for
+    # this file is refused before a run starts.
+    for home, names in sorted(super_imports.get(MODULE_ROOT_REL, {}).items()):
+        header.append(f"use {_module_path_parts(home)}::{{{', '.join(names)}}};")
     areas = sorted(
         rel[len(TESTS_DIR) + 1 : -len(".rs")]
         for rel in files
@@ -725,17 +832,13 @@ def _render_module_root(info, items: list[Item], files: dict) -> str:
     )
     chunks = ["\n".join(header)]
     if areas:
-        chunks.append("\n".join(f"{VIS} mod {name};" for name in areas))
-    reexports: dict[str, set[str]] = {}
-    for item in items:
-        if item.kind == "use" or item.name not in REEXPORTED_HELPERS:
-            continue
-        reexports.setdefault(_module_path(item.target), set()).add(item.name)
+        chunks.append("\n".join(f"mod {name};" for name in areas))
+    reexports = _reexported_modules(info, items)
     if reexports:
         chunks.append(
             "\n".join(
-                f"pub(crate) use {module}::{{{', '.join(sorted(names))}}};"
-                for module, names in sorted(reexports.items())
+                f"pub(crate) use {_module_path(rel)}::{{{', '.join(names)}}};"
+                for rel, names in sorted(reexports.items())
             )
         )
     return "\n\n".join(chunks) + "\n"
@@ -781,6 +884,282 @@ def _resolve_imports(items, files) -> dict[str, dict[str, list[str]]]:
         rel: {target: sorted(names) for target, names in targets.items()}
         for rel, targets in deps.items()
     }
+
+
+def _common_prefix(parts: list[tuple[str, ...]]) -> tuple[str, ...]:
+    """The deepest module path every entry starts with."""
+    prefix = list(parts[0])
+    for other in parts[1:]:
+        cut = 0
+        while cut < len(prefix) and cut < len(other) and prefix[cut] == other[cut]:
+            cut += 1
+        prefix = prefix[:cut]
+    return tuple(prefix)
+
+
+def _settle_imports(items: list[Item], files: dict[str, list[Item]]) -> None:
+    """Keep every name two declarations share out of one handed-up module.
+
+    A cross-branch import is served by handing the name up to the module at the
+    top of `tests` (see `_route_imports`), and only one definition of a name can
+    sit there. When two would meet, the definition whose importers share the
+    deepest module moves there instead: apart from `tests/common.rs`, that is
+    the only place where both definitions stay nameable without widening a `mod`
+    line.
+
+    The importer set is read off the resolved imports, not off the names, since
+    the plan's reach analysis cannot tell two `FaultGuard`s apart.
+    """
+    for _ in range(8):
+        module_of = {rel: _module_parts(rel) for rel in files}
+        owner = {parts: rel for rel, parts in module_of.items()}
+        declared = {
+            rel: {item.name for item in body if item.kind in DECL_KINDS}
+            for rel, body in files.items()
+        }
+        deps = _resolve_imports(items, files)
+        wanted: dict[str, list[tuple[str, set[str]]]] = {}
+        for rel, targets in sorted(deps.items()):
+            for target, names in sorted(targets.items()):
+                if _reaches(module_of[rel], module_of[target]):
+                    continue
+                for name in names:
+                    entries = wanted.setdefault(name, [])
+                    for seen, importers in entries:
+                        if seen == target:
+                            importers.add(rel)
+                            break
+                    else:
+                        entries.append((target, {rel}))
+        if not wanted:
+            return
+        blocked = False
+        for name in sorted(wanted):
+            entries = wanted[name]
+            holders = {module_of[target][:4] for target, _ in entries}
+            contested = len(entries) > 1 or any(
+                owner.get(holder) not in (None, target)
+                and name in declared.get(owner[holder], ())
+                for target, _ in entries
+                for holder in holders
+            )
+            if not contested:
+                continue
+            blocked = True
+            choices = sorted(
+                entries,
+                key=lambda entry: (
+                    -len(_common_prefix([module_of[rel] for rel in sorted(entry[1])])),
+                    entry[0],
+                ),
+            )
+            target, importers = choices[0]
+            shared = _common_prefix([module_of[rel] for rel in sorted(importers)])
+            destination = None
+            for cut in range(len(shared), 3, -1):
+                destination = owner.get(shared[:cut])
+                if destination is not None:
+                    break
+            if destination is None:
+                destination = f"{TESTS_DIR}/common.rs"
+                files.setdefault(destination, [])
+            moved = [
+                item
+                for item in files[target]
+                if item.name == name and item.kind in DECL_KINDS
+            ]
+            if not moved:
+                raise Refusal(
+                    f"two definitions named {name} would meet in one module, and "
+                    f"{target} holds neither"
+                )
+            if destination != target and any(
+                item.name == name and item.kind in DECL_KINDS
+                for item in files[destination]
+            ):
+                raise Refusal(
+                    f"{destination} would hold two definitions named {name}: "
+                    "neither one is nameable from every importer"
+                )
+            if destination == target:
+                raise Refusal(
+                    f"two definitions named {name} cannot be told apart; "
+                    f"{target} holds one of them"
+                )
+            files[target] = [item for item in files[target] if item not in moved]
+            for item in moved:
+                item.target = destination
+                files[destination].append(item)
+            break
+        if not blocked:
+            return
+    raise Refusal("cannot settle the shared names of the split")
+
+
+def _reaches(importer: tuple[str, ...], target: tuple[str, ...]) -> bool:
+    """Whether *importer* may name *target* through the plain `mod` links.
+
+    A `mod child;` written in a module is private to that module, which makes
+    the link visible inside that module's own subtree only. A path crosses one
+    link per segment past its first, so it may only be written from inside the
+    module that declares each of them.
+    """
+    if not target:
+        return True
+    for cut in range(1, len(target)):
+        if importer[:cut] != target[:cut]:
+            return False
+    return True
+
+
+def _super_imports(info, items: list[Item], files: dict) -> dict[str, dict]:
+    """For each file, the `use` lines that keep a body's `super::NAME` working.
+
+    A body is copied verbatim, so `super::NAME` still names the parent of the
+    module the item sat in at base. That parent's name comes back as a binding
+    in the parent module of the destination file: two or three levels deeper,
+    the parent the body now sees would otherwise be the wrong one.
+    """
+    homes: dict[tuple[str, str], tuple[str, ...]] = {}
+    for item in items:
+        homes[(item.module, item.name)] = _module_parts(item.target)
+    for raw in info["items"]:
+        if raw["kind"] not in DECL_KINDS and raw["kind"] != "mod":
+            continue
+        key = (raw["module"], raw["key"].rsplit("::", 1)[-1])
+        homes.setdefault(key, tuple(raw["module"].split("::")))
+    owner = {_module_parts(rel): rel for rel in files}
+    owner[_module_parts(MODULE_ROOT_REL)] = MODULE_ROOT_REL
+    needed: dict[str, dict[tuple[str, ...], set[str]]] = {}
+    for item in items:
+        names = _super_names(item.tokens)
+        if not names:
+            continue
+        base_parent = item.module.rpartition("::")[0]
+        dest_parent = _module_parts(item.target)[:-1]
+        parent_file = owner.get(dest_parent)
+        if parent_file is None:
+            raise Refusal(
+                f"cannot bind {', '.join(sorted(names))} for {item.key}: "
+                f"{'::'.join(dest_parent)} is not a generated file"
+            )
+        for name in sorted(names):
+            home = homes.get((base_parent, name))
+            if home is None:
+                raise Refusal(
+                    f"cannot resolve {base_parent}::{name}, which {item.key} "
+                    "reaches as a super path"
+                )
+            if home == dest_parent:
+                continue
+            needed.setdefault(parent_file, {}).setdefault(home, set()).add(name)
+    return {
+        rel: {home: sorted(names) for home, names in homes_wanted.items()}
+        for rel, homes_wanted in needed.items()
+    }
+
+
+def _route_imports(files: dict, deps: dict) -> tuple[dict, dict]:
+    """Point every cross-branch import at a module any branch can name.
+
+    A name behind a private `mod` link is handed up one level at a time with a
+    `pub(in crate::store::ladybug::tests) use` line, until it sits in the
+    depth-one module of `tests` that every branch can traverse; the importer is
+    then written against that module. A file that both needs a name and hands
+    it up keeps only the hand-up line, which binds the name locally as well.
+    """
+    module_of = {rel: _module_parts(rel) for rel in files}
+    owner = {parts: rel for rel, parts in module_of.items()}
+    routed: dict[str, dict[str, set[str]]] = {}
+    kept: dict[str, dict[str, set[str]]] = {}
+    for rel in sorted(deps):
+        for target in sorted(deps[rel]):
+            names = set(deps[rel][target])
+            if _reaches(module_of[rel], module_of[target]):
+                kept.setdefault(rel, {}).setdefault(target, set()).update(names)
+                continue
+            parts = module_of[target]
+            for cut in range(len(parts) - 1, 3, -1):
+                holder = owner.get(parts[:cut])
+                if holder is None:
+                    raise Refusal(
+                        f"cannot hand {', '.join(sorted(names))} up from {target}: "
+                        f"{'::'.join(parts[:cut])} is not a generated file"
+                    )
+                routed.setdefault(holder, {}).setdefault(parts[cut], set()).update(names)
+            branch = owner.get(parts[:4])
+            if branch is None:
+                raise Refusal(
+                    f"cannot reach {target} from {rel}: "
+                    f"{'::'.join(parts[:4])} is not a generated file"
+                )
+            kept.setdefault(rel, {}).setdefault(branch, set()).update(names)
+    for rel, sources in routed.items():
+        local = {name for names in sources.values() for name in names}
+        for target in list(kept.get(rel, ())):
+            remaining = kept[rel][target] - local
+            if remaining:
+                kept[rel][target] = remaining
+            else:
+                del kept[rel][target]
+    return (
+        {rel: {target: sorted(names) for target, names in targets.items()} for rel, targets in kept.items()},
+        {rel: {source: sorted(names) for source, names in sources.items()} for rel, sources in routed.items()},
+    )
+
+
+def _check_handed_names(files: dict, routed: dict) -> None:
+    """Refuse a name handed up into a module that already holds it."""
+    for rel, sources in sorted(routed.items()):
+        declared = {item.name for item in files[rel]}
+        seen: dict[str, str] = {}
+        for source, names in sorted(sources.items()):
+            for name in names:
+                if name in declared:
+                    raise Refusal(
+                        f"{rel} declares {name}, so it cannot also hand it up "
+                        f"from {source}"
+                    )
+                if name in seen:
+                    raise Refusal(
+                        f"{rel} would hold {name} from both {seen[name]} and "
+                        f"{source}; a handed-up name cannot arrive twice"
+                    )
+                seen[name] = source
+
+
+def _check_reach(files: dict, deps: dict, super_imports: dict, reexports: dict) -> None:
+    """Refuse a `use` whose path crosses a module the writer cannot see.
+
+    Every `mod` line the generator writes is plain, so each link it crosses is
+    private to the module that declares it. This is the guard that keeps the
+    import graph legal without widening a `mod` line.
+    """
+    module_of = {rel: _module_parts(rel) for rel in files}
+    module_of[MODULE_ROOT_REL] = _module_parts(MODULE_ROOT_REL)
+    for rel, targets in sorted(deps.items()):
+        for target, names in sorted(targets.items()):
+            if not _reaches(module_of[rel], module_of[target]):
+                raise Refusal(
+                    f"private path: {rel} cannot reach {target} for "
+                    f"{', '.join(names)}; a plain `mod` link is visible only "
+                    "inside the module that declares it"
+                )
+    for rel, homes in sorted(super_imports.items()):
+        for home, names in sorted(homes.items()):
+            if not _reaches(module_of[rel], home):
+                raise Refusal(
+                    f"private path: {rel} cannot bind {', '.join(names)} from "
+                    f"{'::'.join(home)} for a moved body's super path"
+                )
+    root = module_of[MODULE_ROOT_REL]
+    for target, names in sorted(reexports.items()):
+        if not _reaches(root, module_of[target]):
+            raise Refusal(
+                f"private path: {MODULE_ROOT_REL} cannot re-export "
+                f"{', '.join(names)} from {target}; the sibling modules outside "
+                "`tests/` reach it through this re-export"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -881,6 +1260,18 @@ def _rebuild_command(tokens: list[str], filters: list[str]) -> str:
     return " ".join(kept + filters + harness)
 
 
+def _store_filters(coverage, filters: list[str]) -> bool:
+    """Whether every filter names a module of the store test tree.
+
+    Only such a filter is safe to replace: a name it selects lives in the tree
+    the split rewrites, while any other filter can reach a test that stays.
+    """
+    if not filters:
+        return True
+    prefix = coverage.STORE_MODULE_PREFIX
+    return all(f == prefix or f.startswith(prefix + "::") for f in filters)
+
+
 def _rewrite_registry(gen, root: Path, info, items, renames):
     """(the rewritten registry document, the supersets document)."""
     coverage = gen._ATTRS.load_tool("verify_suite_coverage", "verify-suite-coverage.py")
@@ -902,9 +1293,8 @@ def _rewrite_registry(gen, root: Path, info, items, renames):
             if not targets_bin:
                 replaced.append(command)
                 continue
-            targets = {
-                renames.get(n, n) for n in coverage.select(old_names, filters, exact, skips)
-            }
+            picked = coverage.select(old_names, filters, exact, skips)
+            targets = {renames.get(n, n) for n in picked}
             mapped |= targets
             if targets <= coverage.select(new_names, filters, exact, skips):
                 replaced.append(command)
@@ -915,6 +1305,15 @@ def _rewrite_registry(gen, root: Path, info, items, renames):
                 replaced.append(_rebuild_command(command.split(), narrowed))
                 selected |= coverage.select(new_names, narrowed, True, skips)
                 continue
+            # A filter that does not sit inside the store tree can also select
+            # a test the split leaves where it is - `tests::` reaches the
+            # binary's own tests - and those names never move, so replacing the
+            # filter would stop selecting them. The command is kept beside the
+            # new ones, and whatever it still selects at head is a gain the
+            # supersets file declares.
+            if not _store_filters(coverage, filters):
+                replaced.append(command)
+                selected |= coverage.select(new_names, filters, exact, skips)
             destinations = sorted({dest_of_new[n] for n in targets if n in dest_of_new})
             for destination in destinations:
                 new_filter = _topic_filter(info, destination)
@@ -981,6 +1380,11 @@ def _write(module, root, script_dir, info, areas, formatter) -> int:
     items = _collect_items(module, info, root)
     _place(info, items)
     files = _render(module, info, items)
+    if MODULE_ROOT_REL in info["unused_imports"]:
+        raise Refusal(
+            f"the unused-import record names {MODULE_ROOT_REL}: the module root is "
+            "never pruned, so the move gate could not conserve its imports"
+        )
     absent = sorted(set(info["unused_imports"]) - set(files))
     if absent:
         raise Refusal(f"unused-import record names no generated file: {absent}")
@@ -1020,6 +1424,9 @@ def _write(module, root, script_dir, info, areas, formatter) -> int:
         }
         store_root = (stage / STORE_ROOT_REL).read_text(encoding="utf-8")
         _check_sizes(stage, touched)
+        # The base tree is still on disk, so the triplet is read off the two
+        # scans and checked against the gate before the repository is touched.
+        triplet = _derive_triplet(script_dir, root, stage)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
@@ -1043,6 +1450,8 @@ def _write(module, root, script_dir, info, areas, formatter) -> int:
         },
     )
     _write_json(root / SUPERSETS_REL, supersets)
+    for rel, document in triplet:
+        _write_json(root / rel, document)
 
     result = subprocess.run(
         [
@@ -1067,6 +1476,202 @@ def _write(module, root, script_dir, info, areas, formatter) -> int:
 
     _report(root, formatted, renames)
     return 0
+
+
+def _load_gate(script_dir: Path):
+    """Import verify-store-move.py by path, for its scans and its token rulings."""
+    path = script_dir / "verify-store-move.py"
+    spec = importlib.util.spec_from_file_location("verify_store_move", path)
+    if spec is None or spec.loader is None:
+        raise Refusal(f"cannot import verify-store-move: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _theme_stem(rel: str) -> str:
+    """The theme a generated file is named for: its own stem, or the chunk's."""
+    parts = rel[:-len(".rs")].split("/")
+    leaf = parts[-1]
+    if re.fullmatch(r"part\d+", leaf) and len(parts) > 1:
+        leaf = parts[-2]
+    for suffix in ("_tx_tests", "_tests", "_tx", "_helpers"):
+        if leaf.endswith(suffix):
+            return leaf[: -len(suffix)]
+    return leaf
+
+
+def _pair_items(gate, base, base_tokens, head, head_tokens):
+    """{base key: head key} for every item the two scans explain.
+
+    An item keeps its key unless its module moved. A moved declaration is found
+    by its kind and the tail of its key, on the same hash and then on the same
+    tokens once visibility is stripped.
+
+    A `mod` or a `use` is paired only inside its own module: its key numbers the
+    line's position, so an added import renumbers the lines below it, and a
+    `use super::*;` in one file says nothing about the copy in another. An
+    identical line that merely moved down is paired by its tokens.
+
+    Two candidates that both fit are told apart by the theme their files are
+    named for - `common/ontology_projection.rs` keeps the items of
+    `ontology_projection_tx_tests.rs` - and otherwise by key, so the map is
+    deterministic. Two blocks that are identical either way conserve the same
+    thing.
+    """
+
+    def bare(tokens):
+        return tuple(gate.strip_visibility(tokens))
+
+    matched: dict[str, str] = {key: key for key in head if key in base}
+    for key in sorted(base):
+        twin = matched.get(key)
+        if twin is None or base[key]["hash"] == head[twin]["hash"]:
+            continue
+        item = base[key]
+        if item["kind"] not in gate.ADDED_KINDS:
+            continue
+        same_line = [
+            other
+            for other in sorted(head)
+            if other not in base
+            and head[other]["kind"] == item["kind"]
+            and head[other]["module"] == item["module"]
+            and bare(head_tokens[other]) == bare(base_tokens[key])
+        ]
+        if len(same_line) == 1:
+            matched[key] = same_line[0]
+
+    taken = set(matched.values())
+    buckets: dict[tuple[str, str], list[str]] = {}
+    for key in sorted(base):
+        if key in matched or base[key]["kind"] in gate.ADDED_KINDS:
+            continue
+        item = base[key]
+        buckets.setdefault((item["kind"], gate._key_tail(item)), []).append(key)
+
+    unmatched: list[str] = []
+    for key in sorted(head):
+        if key in taken:
+            continue
+        item = head[key]
+        free = [
+            candidate
+            for candidate in buckets.get((item["kind"], gate._key_tail(item)), ())
+            if candidate not in matched
+        ]
+        same = [c for c in free if base[c]["hash"] == item["hash"]]
+        if not same:
+            same = [c for c in free if bare(base_tokens[c]) == bare(head_tokens[key])]
+        if same:
+            theme = _theme_stem(item["file"])
+            same.sort(key=lambda c: (_theme_stem(base[c]["file"]) != theme, c))
+            matched[same[0]] = key
+            taken.add(key)
+            continue
+        unmatched.append(key)
+    return matched, unmatched
+
+
+def _derive_triplet(script_dir: Path, base_root: Path, head_root: Path):
+    """The map, delta and visibility documents, derived from the two trees.
+
+    Nothing here reads the plan. A pair is what the scans explain; what no pair
+    explains is an addition or a removal, and a pair whose hash differs is a
+    change that may only move `pub` tokens, with the names that changed listed.
+    The documents are then handed to the gate's own `verify`, so a triplet that
+    does not conserve the move is refused instead of written.
+    """
+    gate = _load_gate(script_dir)
+    try:
+        base_items, base_tokens = gate.load_base(base_root)
+        head_items, head_tokens = gate._scan(head_root)
+    except gate.MoveError as exc:
+        raise Refusal(f"cannot scan the two trees for the marker triplet: {exc}")
+    base = {item["key"]: item for item in base_items}
+    head = {item["key"]: item for item in head_items}
+    if len(base) != len(base_items) or len(head) != len(head_items):
+        raise Refusal("duplicate item key in a tree scanned for the marker triplet")
+
+    matched, unmatched = _pair_items(gate, base, base_tokens, head, head_tokens)
+
+    renames = {old: new for old, new in matched.items() if old != new}
+    additions, changes, removals, visibility = [], [], [], {}
+    for old in sorted(matched):
+        new = matched[old]
+        if base[old]["hash"] != head[new]["hash"]:
+            if tuple(gate.strip_visibility(base_tokens[old])) != tuple(
+                gate.strip_visibility(head_tokens[new])
+            ):
+                raise Refusal(
+                    f"the two trees differ beyond visibility tokens: {old} -> {new}"
+                )
+            changes.append(
+                {
+                    "from_key": old,
+                    "to_key": new,
+                    "from_hash": base[old]["hash"],
+                    "to_hash": head[new]["hash"],
+                    "reason": "visibility",
+                }
+            )
+        before = gate._visibility_records(base_tokens[old])
+        after = gate._visibility_records(head_tokens[new])
+        listed = {}
+        for name in sorted({name for _, name, _ in before} | {name for _, name, _ in after}):
+            old_values = [value for _, declared, value in before if declared == name]
+            new_values = [value for _, declared, value in after if declared == name]
+            if old_values != new_values:
+                listed[name] = new_values[-1] if new_values else ""
+        if listed:
+            visibility[new] = listed
+
+    for key in sorted(unmatched):
+        if head[key]["kind"] not in gate.ADDED_KINDS:
+            raise Refusal(
+                f"the triplet cannot explain {key}: a new item may only be a `mod` "
+                "or a `use`"
+            )
+        additions.append({"key": key, "hash": head[key]["hash"]})
+    for key in sorted(base):
+        if key in matched:
+            continue
+        if base[key]["kind"] not in gate.ADDED_KINDS:
+            raise Refusal(f"the triplet cannot explain the loss of {key}")
+        removals.append(
+            {
+                "key": key,
+                "from_hash": base[key]["hash"],
+                "reason": "absent from the split tree",
+            }
+        )
+
+    delta = {"additions": additions, "changes": changes}
+    if removals:
+        delta["removals"] = removals
+    documents = [
+        (MOVE_MAP_REL, {"renames": dict(sorted(renames.items()))}),
+        (MOVE_DELTA_REL, delta),
+        (MOVE_VISIBILITY_REL, dict(sorted(visibility.items()))),
+    ]
+
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = gate.verify(
+            str(base_root),
+            str(head_root),
+            renames,
+            {entry["key"]: entry["hash"] for entry in additions},
+            {entry["from_key"]: entry for entry in changes},
+            {entry["key"]: entry for entry in removals},
+            visibility,
+        )
+    if code != 0:
+        raise Refusal(
+            "the derived marker triplet does not verify:\n" + err.getvalue().strip()
+        )
+    return documents
 
 
 def _format(stage: Path, rels: list[str], formatter: str) -> None:
