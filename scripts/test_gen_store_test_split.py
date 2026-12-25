@@ -592,7 +592,10 @@ BROAD_COMMAND = (
 REGISTRY_FILE = {
     "version": 1,
     "suites": {
-        "turn-suite": {"commands": [BUSY_COMMAND, EXACT_COMMAND, BROAD_COMMAND]},
+        "turn-suite": {
+            "commands": [BUSY_COMMAND, EXACT_COMMAND, BROAD_COMMAND],
+            "tests": [NESTED_TEST, "not::a::renamed_test"],
+        },
         "broad-suite": {"commands": [BROAD_COMMAND]},
     },
 }
@@ -810,6 +813,13 @@ class WriteArtifacts(WriteCase):
         self.assertEqual(
             supersets["suites"],
             {"broad-suite": {"tests": [SIBLING_NEW], "ignored": []}},
+        )
+
+    def test_write_renames_the_tests_each_suite_expects(self):
+        self.assertWrote(self.write_run())
+        self.assertEqual(
+            self.json(REGISTRY)["suites"]["turn-suite"]["tests"],
+            [NESTED_NEW, "not::a::renamed_test"],
         )
 
     def test_the_rewritten_registry_keeps_every_mapped_selection(self):

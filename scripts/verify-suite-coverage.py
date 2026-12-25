@@ -443,6 +443,12 @@ def run_checks(
         for name in sorted(declared_ignored - excess_ign):
             suite_problems.append(f"stale superset: {name}")
 
+        # The runner requires each expected name in its output, so a suite that
+        # still lists a renamed test can never pass.
+        for name in head_suite.get("tests", []):
+            if renames.get(name, name) != name:
+                suite_problems.append(f"stale expected test: {suite_name}: {name}")
+
         if (
             set(base_commands) != set(head_commands)
             or mapped_old != new_sel

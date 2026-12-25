@@ -924,6 +924,8 @@ def _rewrite_registry(gen, root: Path, info, items, renames):
         # shrinking: the coverage check reports every base command a shorter
         # suite no longer holds verbatim, so a repeat beats a lost command.
         suite["commands"] = replaced
+        if "tests" in suite:
+            suite["tests"] = [renames.get(n, n) for n in suite["tests"]]
         extra = sorted(selected - mapped)
         if extra:
             supersets[name] = {"tests": extra, "ignored": []}

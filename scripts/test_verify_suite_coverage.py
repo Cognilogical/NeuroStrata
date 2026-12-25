@@ -421,6 +421,27 @@ class Drops(FixtureCase):
         self.assertEqual(len(messages(result, "drop:")), 16, output_of(result))
 
 
+class ExpectedTests(FixtureCase):
+    def test_a_suite_still_expecting_an_old_name_fails(self):
+        old = [old_path(leaf) for leaf in BUSY_READS_LEAVES]
+        new = [new_path(leaf) for leaf in BUSY_READS_LEAVES]
+        head = f"{BIN} {BUSY_READS_MODULE} -- --test-threads=1"
+        world = write_world(
+            self,
+            base_registry=registry({SUITE: suite([BASE_BUSY], old)}),
+            head_registry=registry({SUITE: suite([head], old[:1] + new[1:])}),
+            old=old,
+            new=new,
+            old_ignored=[],
+            new_ignored=[],
+            renames=busy_renames(),
+            supersets=None,
+        )
+        result = world.run()
+        self.assertExit(result, 1)
+        self.assertMentions(result, "stale expected test:", old[0])
+
+
 class Supersets(FixtureCase):
     def test_a_broad_filter_that_gains_a_test_is_undeclared(self):
         world = self.gain_world()
