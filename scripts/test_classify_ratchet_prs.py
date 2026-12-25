@@ -1233,5 +1233,190 @@ sys.exit(1)
         finally:
             mod.V.evaluate = original_evaluate
 
+    # -- Re-check B4: fail-closed violation backstop & baseRefName guard ----
+
+    def test_over_lowered_row_below_actual_reports_policy_violation(self):
+        # Repro S1: base lists big_a.rs at 3200; the PR lowers the row to 3100
+        # while the file is 3150 (<= ref_rows 3200, > rows 3100). The verifier
+        # rejects the tree (rule 2: file above its lowered row); the classifier
+        # must report policy-violation, never "clean".
+        self.git("checkout", "-B", "main")
+        self.write("big_a.rs", 3200)
+        self.write("small.rs", 10)
+        self.write_baseline([("big_a.rs", 3200)])
+        self.track("big_a.rs", "small.rs", "baseline.tsv")
+        self.commit("base lists big_a.rs at 3200")
+
+        self.git("checkout", "-b", "pr-over-lowered")
+        self.write("big_a.rs", 3150)
+        self.write_baseline([("big_a.rs", 3100)])  # row lowered below actual size
+        head = self.commit_all("shrink to 3150 and lower row to 3100")
+
+        # Evidence: the verifier rejects this tree (exit 1).
+        verifier = Path(__file__).with_name("verify-source-size.py")
+        v = subprocess.run(
+            [sys.executable, "-I", str(verifier), "ci", "--root", str(self.repo),
+             "--baseline", str(self.baseline), "--base-ref", "main"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(
+            v.returncode, 1,
+            f"verifier should reject the S1 tree:\n{v.stdout}\n{v.stderr}",
+        )
+        self.git("checkout", "main")
+
+        report = self.parse_json(
+            self.run_classifier(
+                [{"number": 930, "title": "over-lowered", "head_ref": "pr-over-lowered",
+                  "head_sha": head, "commits": [head]}]
+            )
+        )
+        pr = report["prs"][0]
+        self.assertEqual(
+            pr["classification"], "policy-violation",
+            f"S1 must not classify clean; got {pr['classification']!r}",
+        )
+        self.assertNotEqual(pr["classification"], "clean")
+        self.assertTrue(pr["violations"], "expected non-empty violations for S1")
+
+    def test_ratchet_introducing_pr_exceeding_own_row_reports_policy_violation(self):
+        # Repro S2: the merge base has no baseline (ref_rows is None) — this PR
+        # introduces the ratchet — but its new row big_a.rs=3200 sits below the
+        # file's actual 3205 lines. The verifier rejects (rule 2); the
+        # classifier must report policy-violation, never "clean".
+        self.git("checkout", "-B", "main")
+        self.write("big_a.rs", 3205)
+        self.write("small.rs", 10)
+        self.track("big_a.rs", "small.rs")
+        self.commit("pre-ratchet base (no baseline)")
+
+        self.git("checkout", "-b", "pr-introduces-ratchet")
+        self.write_baseline([("big_a.rs", 3200)])  # row below actual 3205
+        self.track("baseline.tsv")
+        head = self.commit("introduce ratchet with row under file size")
+
+        # Evidence: the verifier rejects this tree (exit 1; the merge base has
+        # no baseline, so rules 1-5 apply and rule 2 fires: 3205 > row 3200).
+        verifier = Path(__file__).with_name("verify-source-size.py")
+        v = subprocess.run(
+            [sys.executable, "-I", str(verifier), "ci", "--root", str(self.repo),
+             "--baseline", str(self.baseline), "--base-ref", "main"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(
+            v.returncode, 1,
+            f"verifier should reject the S2 tree:\n{v.stdout}\n{v.stderr}",
+        )
+
+        # Stay on the PR branch: the working-tree baseline copy must exist for
+        # the classifier's early load_baseline validation (main has none).
+        report = self.parse_json(
+            self.run_classifier(
+                [{"number": 931, "title": "introduce ratchet",
+                  "head_ref": "pr-introduces-ratchet",
+                  "head_sha": head, "commits": [head]}]
+            )
+        )
+        pr = report["prs"][0]
+        self.assertEqual(
+            pr["classification"], "policy-violation",
+            f"S2 must not classify clean; got {pr['classification']!r}",
+        )
+        self.assertNotEqual(pr["classification"], "clean")
+        self.assertTrue(pr["violations"], "expected non-empty violations for S2")
+
+    def test_opaque_verifier_violation_fail_closed_backstop(self):
+        # B4-P1 backstop: any V.evaluate violation beyond the structurally
+        # explained categories (listed growth / unlowered shrink / new
+        # oversize) forces policy-violation — never "clean" — with zero
+        # substring coupling to violation text.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("classify_ratchet_prs", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        original_evaluate = mod.V.evaluate
+        try:
+            self.git("checkout", "-B", "main")
+            self.write("big_a.rs", 3200)
+            self.write("small.rs", 10)
+            self.write_baseline([("big_a.rs", 3200)])
+            self.track("big_a.rs", "small.rs", "baseline.tsv")
+            base_sha = self.commit("base lists big_a.rs at 3200")
+
+            with self.subTest(case="A: opaque violation on structurally clean tree"):
+                self.git("checkout", "-b", "pr-opaque-clean")
+                self.write("small.rs", 20)
+                head_a = self.commit_all("clean touch")
+                self.git("checkout", "main")
+
+                mod.V.evaluate = lambda m, r_, rr: (
+                    [("src/foo.rs", "opaque future verifier rule")], []
+                )
+                r = mod.classify_pr(
+                    self.repo, "baseline.tsv", "main", base_sha,
+                    {"number": 940, "title": "t", "head_sha": head_a, "commits": [head_a]},
+                )
+                self.assertEqual(
+                    r["classification"], "policy-violation",
+                    f"case A: got {r['classification']!r}",
+                )
+                self.assertNotEqual(r["classification"], "clean")
+
+            with self.subTest(case="B: two opaque violations vs one explained growth"):
+                self.git("checkout", "-b", "pr-opaque-growth")
+                self.write("big_a.rs", 3250)  # listed growth 3200 -> 3250
+                head_b = self.commit_all("grow listed")
+                self.git("checkout", "main")
+
+                mod.V.evaluate = lambda m, r_, rr: (
+                    [("big_a.rs", "opaque growth"),
+                     ("big_a.rs", "opaque extra violation")], []
+                )
+                r = mod.classify_pr(
+                    self.repo, "baseline.tsv", "main", base_sha,
+                    {"number": 941, "title": "t", "head_sha": head_b, "commits": [head_b]},
+                )
+                self.assertEqual(
+                    r["classification"], "policy-violation",
+                    f"case B (2 actual vs 1 explained on big_a.rs): "
+                    f"got {r['classification']!r}",
+                )
+        finally:
+            mod.V.evaluate = original_evaluate
+
+    def test_live_mode_non_string_base_ref_name_raises_fail_closed(self):
+        # B4-P3: non-string baseRefName from gh JSON must raise FailClosed
+        # naming baseRefName — never TypeError (unhashable list) and never a
+        # misleading "differs from pinned base" error.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("classify_ratchet_prs", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        for bad in (["main"], 123):
+            with self.subTest(baseRefName=bad):
+                def fake_gh_json(args, _bad=bad):
+                    if args[:2] == ["pr", "list"]:
+                        return [{"number": 1, "title": "a", "headRefOid": "a" * 40,
+                                 "headRefName": "fa", "isDraft": False,
+                                 "mergeable": "MERGEABLE", "baseRefName": _bad}]
+                    if args[:2] == ["pr", "view"]:
+                        return {"number": 1, "title": "a", "headRefOid": "a" * 40,
+                                "headRefName": "fa", "isDraft": False,
+                                "mergeable": "MERGEABLE", "baseRefName": _bad,
+                                "commits": []}
+                    raise AssertionError(f"unexpected gh call: {args}")
+
+                old_gh = mod.gh_json
+                mod.gh_json = fake_gh_json
+                try:
+                    with self.assertRaises(mod.FailClosed) as ctx:
+                        mod.load_prs_live("Fake/Repo", self.repo, "origin/main")
+                    self.assertNotIsInstance(ctx.exception, TypeError)
+                    self.assertIn("baseRefName", str(ctx.exception))
+                finally:
+                    mod.gh_json = old_gh
+
 if __name__ == "__main__":
     unittest.main()

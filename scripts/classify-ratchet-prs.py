@@ -418,6 +418,29 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
 
     has_policy_violation = stale_row or raised_row or unauthorized_new_row
 
+    # Fail-closed backstop: per path, compare actual V.evaluate violations
+    # against structurally explained non-policy categories. Any path with more
+    # actual violations than explained entries means the verifier rejected
+    # something the structural rules did not account for — never classify
+    # that "clean". No substring coupling to violation text.
+    explained_counts: dict[str, int] = {}
+    for g in listed_growths:
+        explained_counts[g["path"]] = explained_counts.get(g["path"], 0) + 1
+    for u in unlowered_shrinks:
+        explained_counts[u["path"]] = explained_counts.get(u["path"], 0) + 1
+    for n in new_oversize:
+        explained_counts[n["path"]] = explained_counts.get(n["path"], 0) + 1
+
+    violation_counts: dict[str, int] = {}
+    for vpath, _ in violations:
+        violation_counts[vpath] = violation_counts.get(vpath, 0) + 1
+
+    if any(
+        count > explained_counts.get(vpath, 0)
+        for vpath, count in violation_counts.items()
+    ):
+        has_policy_violation = True
+
     if new_oversize:
         classification = "new-oversize"
     elif has_policy_violation:
@@ -666,10 +689,11 @@ def load_prs_live(repo, root, base_ref="origin/main"):
     base_names = set()
     for p in out:
         bn = p.get("baseRefName")
-        if not bn:
+        if not isinstance(bn, str) or not bn:
             raise FailClosed(
-                f"PR #{p.get('number', '?')} has empty/missing baseRefName; "
-                "cannot verify all PRs target the same base branch"
+                f"PR #{p.get('number', '?')} has empty/missing or non-string "
+                f"baseRefName ({bn!r}); cannot verify all PRs target the same "
+                "base branch"
             )
         base_names.add(bn)
     if len(base_names) > 1:
