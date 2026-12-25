@@ -95,7 +95,8 @@ python3 -I scripts/verify-suite-coverage.py \
   --map MAP.json --supersets SUPERSETS.json [--suite NAME ...]
 ```
 
-Selection: positional tokens before `--` minus `cargo test --locked --bin neurostrata-mcp`, plus `--exact` and
+A command is split into words as a shell splits it. One that uses shell syntax (expansion, chaining, redirection,
+globs, comments, an open quote) or does not start with `cargo test` is exit 2. Selection: positional tokens before `--` minus `cargo test --locked --bin neurostrata-mcp`, plus `--exact` and
 `--skip NAME` after `--`; a name is selected when a positional filter matches it (equality under `--exact`, substring
 otherwise) and no skip value matches it the same way. Commands without `--bin neurostrata-mcp` are skipped, but one naming a store
 test module is exit 2. Per suite: mapped old runnable selection ⊆ new runnable selection (`drop:`); the excess must be

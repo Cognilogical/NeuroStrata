@@ -480,6 +480,48 @@ class CommandGrammar(FixtureCase):
         self.assertExit(world.run(), 2)
 
 
+class ShellSyntax(FixtureCase):
+    def test_a_quoted_argument_reads_as_the_shell_reads_it(self):
+        leaf = BUSY_READS_LEAVES[0]
+        for quoted in (f"'{leaf}'", f'"{leaf}"'):
+            with self.subTest(quoted=quoted):
+                world = self.busy_world(
+                    head_commands=(
+                        f"{HEAD_BUSY_READS} --skip {quoted}",
+                        HEAD_WRITE_DEADLINE,
+                    )
+                )
+                result = world.run()
+                self.assertExit(result, 1)
+                self.assertMentions(result, "drop:", leaf)
+
+    def test_syntax_the_shell_would_expand_or_chain_is_unusable(self):
+        for tail, reason in (
+            ("--skip $NAME", "shell syntax"),
+            ("--skip `name`", "shell syntax"),
+            ("&& true", "shell syntax"),
+            ("; true", "shell syntax"),
+            ("| cat", "shell syntax"),
+            ("> log", "shell syntax"),
+            ("# note", "shell syntax"),
+            ("--skip store::*", "shell syntax"),
+            ("--skip 'open", "cannot split command"),
+        ):
+            with self.subTest(tail=tail):
+                command = f"{HEAD_BUSY_READS} {tail}"
+                world = self.busy_world(head_commands=(command, HEAD_WRITE_DEADLINE))
+                result = world.run()
+                self.assertExit(result, 2)
+                self.assertMentions(result, reason)
+
+    def test_a_command_that_does_not_start_with_cargo_test_is_unusable(self):
+        command = f"FILTER=x {HEAD_BUSY_READS}"
+        world = self.busy_world(head_commands=(command, HEAD_WRITE_DEADLINE))
+        result = world.run()
+        self.assertExit(result, 2)
+        self.assertMentions(result, "not a `cargo test` command")
+
+
 class DivergentSpellings(FixtureCase):
     def test_a_cargo_side_skip_is_unusable_rather_than_read_as_a_filter(self):
         world = self.busy_world(

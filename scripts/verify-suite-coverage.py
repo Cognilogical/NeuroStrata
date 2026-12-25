@@ -62,10 +62,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 
 BIN_TARGET = "neurostrata-mcp"
+# Characters that make a shell do more than split words.
+SHELL_SYNTAX = frozenset(";&|<>$`(){}[]*?~#\n")
 STORE_MODULE_PREFIX = "store::ladybug"
 TEST_SUFFIX = ": test"
 
@@ -165,6 +168,23 @@ def load_supersets(path: Path) -> dict:
     return suites
 
 
+def split_command(command: str) -> list[str]:
+    """The words a shell would pass on, for a plain `cargo test` command.
+
+    Anything the shell would expand, chain or redirect is refused, since the
+    tests it selects cannot be read off the text.
+    """
+    if SHELL_SYNTAX.intersection(command):
+        raise UnusableInput(f"shell syntax is not supported: {command}")
+    try:
+        tokens = shlex.split(command)
+    except ValueError as exc:
+        raise UnusableInput(f"cannot split command ({exc}): {command}") from exc
+    if tokens[:2] != ["cargo", "test"]:
+        raise UnusableInput(f"not a `cargo test` command: {command}")
+    return tokens
+
+
 def parse_command(command: str) -> tuple[bool, list[str], bool, list[str]]:
     """Split a registry command into (targets_bin, filters, exact, skips).
 
@@ -172,7 +192,7 @@ def parse_command(command: str) -> tuple[bool, list[str], bool, list[str]]:
     prefix and its options are removed. `--exact` and `--skip NAME` are read
     after `--`; a skip matches the way a filter does.
     """
-    tokens = command.split()
+    tokens = split_command(command)
     try:
         sep = tokens.index("--")
     except ValueError:
@@ -187,9 +207,7 @@ def parse_command(command: str) -> tuple[bool, list[str], bool, list[str]]:
 
     targets_bin = False
     filters: list[str] = []
-    i = 0
-    if cargo_side[:2] == ["cargo", "test"]:
-        i = 2
+    i = 2
     while i < len(cargo_side):
         tok = cargo_side[i]
         if tok == "--bin":
