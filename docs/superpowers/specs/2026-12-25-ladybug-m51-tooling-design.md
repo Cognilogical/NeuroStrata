@@ -13,7 +13,7 @@ test fell out of a filter, that the test/production boundary survived, or that n
 
 | In                                                                     | Out                                                                 |
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| E2 rename check, E3 `cfg-boundary`, C1 suite coverage, E11 index check | The split, the registry rewrite, the marker triplet                 |
+| E2 rename check, E3 boundary check, C1 suite coverage, E11 index check | The split, the registry rewrite, the marker triplet                 |
 | Generator and committed assignment table, validated only               | Running the generator, any test file                                |
 | Five self-tests, run by hand                                           | CI edits (they land with the artifacts); R's ratchet; M5.0 (merged) |
 
@@ -52,7 +52,7 @@ neurostrata-mcp -- --list` and `… -- --list --ignored`; parse by stripping `: 
 - **Command grammar**: all 162 commands carry one positional filter; `--exact` and `--skip` follow `--`; three target
   `--test` binaries (suites `tracked-upgrades`, `recall-fanout`, `semantic-evaluation`) and select nothing from the
   `--bin neurostrata-mcp` list.
-- **Exit codes**: new scripts 0 pass, 1 a rule failed, 2 unusable input; the `verify-store-split.py` subcommand keeps
+- **Exit codes**: new scripts 0 pass, 1 a rule failed, 2 unusable input; `verify-cfg-boundary.py` keeps
   its host's 0/1. **Determinism**: artifacts sorted, LF, no timestamps, byte-identical between runs.
 
 ## 4. Items
@@ -116,14 +116,15 @@ hiding a matched name → selected on neither side. 8. unknown `--suite`, missin
 list missing a renamed test → 1. 10. base registry with `store-write-turn`, head without it → 1 `suite removed`;
 head with one of its commands dropped → 1 `command removed`. **Files**: the script, `scripts/test_verify_suite_coverage.py`.
 
-### 4.3 `cfg-boundary` in `scripts/verify-store-split.py` (E3)
+### 4.3 `scripts/verify-cfg-boundary.py` (E3)
 
-It extends `verify-store-split.py`, which already holds the tokenizer, the module tree, the test-file predicate and a
-subcommand dispatcher, and whose self-test is in CI (`test-verify-store-split.sh:5-11`, `ci.yml:794`). The move gate
-is rejected: no tree, marker-coupled.
+A new script. It imports the tokenizer, module tree, item scan and test-file predicate from `verify-store-split.py`
+by path, as `verify_m1_test_extraction.py:60-84` does, and writes no second parser. Neither that script nor its
+self-test may grow: both are over the 3,000-line ceiling and on the size ratchet's list. The move gate is rejected as
+host: no module tree, marker-coupled.
 
 ```
-python3 -I scripts/verify-store-split.py cfg-boundary --root . \
+python3 -I scripts/verify-cfg-boundary.py --root . \
   [--out SITES.json] [--expect CFG_DELTA.json] [--base SITES.json]
 ```
 
@@ -139,14 +140,14 @@ site's key resolves. Delta rules with `--expect`: the current set equals the fil
 as a set and in canonical `(path, item)` order; with `--base`, `changes` describes exactly the difference. Site file:
 `{"schema_version":1,"pinned_base":"675ca3eb","sites":[{"path","item","cfg"}],"changes":{"additions":[{"path","item"}],"removals":[…]}}`,
 committed next commit as `docs/superpowers/plans/2026-12-25-ladybug-m51-cfg-delta.json`. Exit 0/1 with
-`error: <rule>`; a malformed `--expect`/`--base` is 1, as in the host script. The layout schema must not change —
-`LAYOUT_RULES` (`:3702-3714`) is serialized in `counts.by_rule` — so the subcommand uses its own rule names.
+`error: <rule>`; a malformed `--expect`/`--base` is 1, the parser's own convention. The layout schema and the host
+script do not change.
 
-**Red-first fixtures** (appended to `test_verify_store_split.py`, via `run_cli`): 1. today's tree, no `--expect` → 0,
+**Red-first fixtures** (temp trees): 1. today's tree, no `--expect` → 0,
 recording 15 root `#[cfg(test)]` mods. 2. `#[cfg(test)]` removed from `mod tests;` → 1. 3. a `#[test]` fn in
 `turn.rs` → 1. 4. `use super::tests::X;` in `turn.rs` → 1. 5. `--expect` missing a site → 1 `missing site`. 6. an
 extra site → 1 `unexpected site`. 7. unsorted `sites` → 1 `unsorted`. 8. `--base` plus a mismatched `changes` → 1. 9. a new `#[cfg(test)] mod extra;` at the root → 1. 10. malformed `--expect` JSON → 1. **Files**:
-`scripts/verify-store-split.py`, `scripts/test_verify_store_split.py`.
+`scripts/verify-cfg-boundary.py`, `scripts/test_verify_cfg_boundary.py`.
 
 ### 4.4 `scripts/verify-store-index.py` and `docs/store-areas.json` (E11)
 
@@ -253,13 +254,13 @@ via `verify-store-index.py --out`. It refuses to run when a destination exists, 
 
 ## 5. Implementation order
 
-Five pieces with disjoint file sets. P3 touches the largest existing file: start it first.
+Five pieces with disjoint file sets. All of them are new files.
 
 | Piece     | Owns                                                                           | Depends on      |
 | --------- | ------------------------------------------------------------------------------ | --------------- |
 | P1, E2    | `verify-test-rename.py`, `test_verify_test_rename.py`                          | §3 grammar      |
 | P2, C1    | `verify-suite-coverage.py`, `test_verify_suite_coverage.py`                    | §3 grammar      |
-| P3, E3    | `verify-store-split.py`, `test_verify_store_split.py`                          | —               |
+| P3, E3    | `verify-cfg-boundary.py`, `test_verify_cfg_boundary.py`                        | —               |
 | P4, E11   | `verify-store-index.py`, `test_verify_store_index.py`, `docs/store-areas.json` | —               |
 | P5, table | `gen-store-test-split.py`, `test_gen_store_test_split.py`, the table           | P4's area names |
 
@@ -267,8 +268,7 @@ P5 reads `docs/store-areas.json` only in `check-table`; while P4 is in flight it
 schema, and the last step switches to the real file. No file has two owners, and no CI file changes here: the
 artifact-backed runs (real lists and map, `--expect` delta, `--out` index, generator `write`) cannot pass until the
 next commit creates the files they name, so their wiring belongs there. Local acceptance: green
-`scripts/test_verify_test_rename.py`, `scripts/test_verify_suite_coverage.py`, `scripts/test_verify_store_split.py`,
-`scripts/test_verify_store_index.py`, `scripts/test_gen_store_test_split.py`.
+`scripts/test_verify_test_rename.py`, `scripts/test_verify_suite_coverage.py`, `scripts/test_verify_cfg_boundary.py`, `scripts/test_verify_store_index.py`, `scripts/test_gen_store_test_split.py`.
 
 ## 6. Settled and carried over
 
@@ -276,7 +276,7 @@ next commit creates the files they name, so their wiring belongs there. Local ac
   area rule as `module_root`; after the split it holds `mod` lines and imports only.
 - `verify-store-index.py` is the only writer of `docs/store-index.md`; CI's `--check` is that script.
 - The `use` rule is one-way: production may not import tests. Sibling test modules import `super::tests`.
-- The new subcommand keeps its host's exit codes (0 and 1).
+- The cfg-boundary script keeps the parser's exit codes (0 and 1).
 - Entry state: M5.0 is merged; the size ratchet (R) is open as a pull request, so the split itself waits for it.
 - Not measured here: the 58 source-reading tests, the body-review reassignments in `upsert` and `f0549_…`, whether
   the pinned toolchain names tests by module path, and helper ownership (`area-assign.json` predates #985).
