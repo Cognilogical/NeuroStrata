@@ -89,11 +89,13 @@ the daemon/store and does not report these fields.
 | `checkpoints_stopped` | `true` when this process has latched and is not checkpointing. `false` once a checkpoint succeeds again, or after a restart. |
 | `checkpoint_skips` | How many checkpoint requests the latch skipped, for the life of the process. Skips are counted **separately** from `checkpoint_failures`: a skip is not an attempt, so it never moves the failure count. |
 
-`checkpoint_failures` counts checkpoints that failed, including one that could
-not get the store in time; a skip never moves it. It is kept in the store's
-state file, so it is a total across restarts, not only this process. A store
-showing one new failure and a large `checkpoint_skips` is latched after a
-single failed attempt, not repeatedly failing.
+`checkpoint_failures` counts periodic and explicit checkpoints that failed,
+including one that could not get the store in time; a skip never moves it.
+When the store has a state file, each failure is also saved there, so the
+count is normally a total across restarts, not only this process. If that save
+fails, only this process's count moves. A store showing one new failure and a
+large `checkpoint_skips` is latched after a single failed attempt, not
+repeatedly failing.
 
 Both fields are optional in the JSON (serde defaults): an older client sees them
 absent, and a status payload written before they existed still parses.

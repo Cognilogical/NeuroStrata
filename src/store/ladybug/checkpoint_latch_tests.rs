@@ -265,6 +265,47 @@ async fn a_latched_checkpoint_behind_a_held_turn_is_a_skip() {
     );
 }
 
+/// The early skip leaves an armed probe alone: behind a held turn, the one
+/// standalone retry after a post-commit pool failure waits for the turn and
+/// stays armed, instead of being skipped (#211).
+#[tokio::test]
+async fn an_armed_probe_behind_a_held_turn_is_not_skipped() {
+    use crate::traits::VectorStore;
+    let _guard = counter_lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let cfg = crate::storage::StorageHygieneConfig::default();
+    let latch = store.checkpoints.clone();
+    store
+        .with_conn(move |conn| {
+            stop_checkpoints_after_failure(conn, &latch, &post_commit_pool_error(), false);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(store.checkpoints.is_stopped(), "the latch must be set");
+    let before = crate::storage::compute_storage_status(&path, &cfg);
+
+    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let err = store
+        .checkpoint()
+        .await
+        .expect_err("the turn is held, so the probe cannot run");
+    drop(held);
+
+    assert!(!super::checkpoint::is_checkpoint_skip(&err), "{err}");
+    let after = crate::storage::compute_storage_status(&path, &cfg);
+    assert_eq!(after.checkpoint_skips, before.checkpoint_skips);
+    assert!(
+        store
+            .checkpoints
+            .probe
+            .load(std::sync::atomic::Ordering::Acquire),
+        "the probe must still be armed for the next checkpoint"
+    );
+}
+
 /// #211: a checkpoint that fits while the latch is set puts the engine's
 /// checkpointing back and clears the latch.
 #[tokio::test]
