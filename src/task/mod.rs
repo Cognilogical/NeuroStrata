@@ -2321,11 +2321,6 @@ async fn task_decisions(
                 || names_task(r.payload.metadata.get("extracted_from"))
         })
         .filter(|r| is_live_memory(&r.payload, now))
-        // Quoted whole in the reply, so held to the caller's read access when scoped.
-        .filter(|r| match principal {
-            Some(p) => rule_hit_is_visible(RuleHitVisibility::Principal(p), &r.payload),
-            None => true,
-        })
         // An unresolved mesh variant is disputed, not a decision; search
         // leaves it out too.
         .filter(|r| !crate::synaptic_mesh::conflict::is_conflicting(&r.payload))
