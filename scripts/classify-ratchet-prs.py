@@ -235,13 +235,14 @@ def measure_ref(root, ref):
 
 
 def read_baseline_text_at_ref(root, ref, baseline_rel):
-    rc, out, _ = git_optional(root, "ls-tree", "-z", ref, "--", baseline_rel)
-    if rc != 0 or not out:
+    rc, out, err = git_optional(root, "ls-tree", "-z", ref, "--", baseline_rel)
+    if rc != 0:
+        raise FailClosed(
+            f"git ls-tree failed reading baseline {baseline_rel} at {ref}: {err.strip()}"
+        )
+    if not out:
         return None
-    try:
-        raw = git(root, "show", f"{ref}:{baseline_rel}")
-    except FailClosed:
-        return None
+    raw = git(root, "show", f"{ref}:{baseline_rel}")
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -345,7 +346,12 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
             rows = dict(base_rows)
         else:
             rows = dict(base_rows)
-            # take head row where PR edited baseline (comparing head baseline vs mb baseline; else base row)
+            # Take head row where PR edited baseline (comparing head baseline
+            # vs mb baseline; else base row). When both main and the PR
+            # independently changed a listed file, project the row linearly
+            # (base + head - merge_base) to match the measured projection —
+            # copying the head row verbatim would falsely report a raised row
+            # and an unlowered shrink.
             mb_rows_cmp = mb_rows if mb_rows is not None else {}
             all_row_paths = set(head_rows.keys()) | set(mb_rows_cmp.keys())
             for rp in all_row_paths:
@@ -354,25 +360,29 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
                 if head_val != mb_val:
                     # PR edited this baseline entry
                     if head_val is None:
-                        # removed in PR: remove from rows unless base also removed? follow head's edit
-                        if rp in rows and base_rows.get(rp) == mb_val:
-                            # base didn't touch it, PR removed it
-                            rows.pop(rp, None)
-                        elif rp not in base_rows:
-                            rows.pop(rp, None)
-                        # if base changed it too, prefer base (touched by base) - but PR edited it;
-                        # "rows: take head row where PR edited baseline..." so head wins for PR-edited rows
-                        if rp in rows and base_rows.get(rp) is not None and base_rows.get(rp) != mb_val:
-                            # both touched; PR edited baseline entry - take head row
-                            if head_val is None:
-                                rows.pop(rp, None)
-                            else:
-                                rows[rp] = head_val
-                        else:
-                            if head_val is None:
-                                rows.pop(rp, None)
+                        rows.pop(rp, None)
                     else:
-                        rows[rp] = head_val
+                        base_val = base_rows.get(rp)
+                        if blob_oid(root, base_sha, rp) == blob_oid(root, head, rp):
+                            # Byte-identical file to base: do NOT double-subtract
+                            # the shrink (base + head - mb would undercount).
+                            rows[rp] = head_val
+                        elif base_val is not None and mb_val is not None:
+                            # Linear projection matching measured.
+                            rows[rp] = max(1, base_val + head_val - mb_val)
+                        elif (
+                            mb_val is not None
+                            and base_val is None
+                            and head_val <= mb_val
+                            and (rp not in measured or measured[rp] < CEILING)
+                        ):
+                            # main already removed the row (file below ceiling
+                            # or deleted) and the PR only lowered it: leave the
+                            # row omitted (rp is already absent from rows since
+                            # base_val is None).
+                            rows.pop(rp, None)
+                        else:
+                            rows[rp] = head_val
         ref_rows = base_rows
         approximate = sorted(f for f in changed if base_changed_since_mb(root, mb, base_sha, f))
 
@@ -863,8 +873,16 @@ def main(argv=None):
     parser.add_argument("--prs-json", help="offline mode: PR metadata JSON file")
     parser.add_argument("--repo", help="live mode: GitHub OWNER/NAME")
     parser.add_argument("--format", choices=["json", "markdown"], default="json")
+    parser.add_argument("--self-test", action="store_true",
+                        help="run the test suite and exit with its return code")
     args = parser.parse_args(argv)
     try:
+        if args.self_test:
+            test_file = Path(__file__).resolve().parent / "test_classify_ratchet_prs.py"
+            if not test_file.is_file():
+                raise FailClosed(f"--self-test: test file not found: {test_file}")
+            proc = subprocess.run([sys.executable, "-I", str(test_file)])
+            return proc.returncode
         root = Path(args.root).resolve()
         if not (root / ".git").exists():
             git(root, "rev-parse", "--git-dir")  # validates git repo (worktree .git file ok)

@@ -1606,6 +1606,190 @@ sys.exit(1)
         (side / "src" / "small.py").write_text("x\n" * 20)
         self.assertTrue((side / "src" / "small.py").is_file())
 
+    # -- Fleet review findings (TDD red-first) ------------------------------
+
+    def test_self_test_flag_invokes_test_suite_and_fails_closed_if_missing(self):
+        # Fleet P2 #A: #1022's eval-ratchet-governance.sh runs
+        # `python3 -I scripts/classify-ratchet-prs.py --self-test`, which
+        # currently exits 2 (unrecognized arguments). Add a --self-test flag
+        # that invokes the test suite via subprocess and propagates its exit
+        # code; fail closed (exit 2) if the test file is missing.
+        import importlib.util
+        import io
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("classify_ratchet_prs", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        expected_cmd = [sys.executable, "-I",
+                        str(SCRIPT.resolve().parent / "test_classify_ratchet_prs.py")]
+
+        # Case 1: subprocess returns 0 -> main returns 0
+        with mock.patch.object(mod.subprocess, "run") as mock_run:
+            mock_run.return_value = mock.Mock(returncode=0)
+            rc = mod.main(["--self-test"])
+            self.assertEqual(rc, 0, "expected exit 0 when test suite passes")
+            mock_run.assert_called_once_with(expected_cmd)
+
+        # Case 2: subprocess returns 1 -> main returns 1 (propagated)
+        with mock.patch.object(mod.subprocess, "run") as mock_run:
+            mock_run.return_value = mock.Mock(returncode=1)
+            rc = mod.main(["--self-test"])
+            self.assertEqual(rc, 1, "expected exit 1 propagated from test suite")
+            mock_run.assert_called_once_with(expected_cmd)
+
+        # Case 3: test file missing -> fail closed exit 2 with FAIL on stderr
+        stderr_buf = io.StringIO()
+        with mock.patch.object(Path, "is_file", return_value=False):
+            with mock.patch("sys.stderr", stderr_buf):
+                rc = mod.main(["--self-test"])
+        self.assertEqual(rc, 2, "expected fail-closed exit 2 when test file missing")
+        self.assertIn("FAIL", stderr_buf.getvalue())
+
+    def test_stale_pr_independent_shrinks_project_row_and_stay_clean(self):
+        # Fleet P2 #B: when both main and a stale PR independently shrink the
+        # same listed file, the row projection must match the measured
+        # projection (base + head - merge_base) instead of copying the head
+        # row verbatim, which falsely reports policy-violation.
+
+        with self.subTest(case="A: independent shrinks project row linearly"):
+            # big.rs 4000 (row 4000); main shrinks to 3800 (row 3800);
+            # stale PR shrinks to 3900 (row 3900).
+            # measured projects to 3800 + 3900 - 4000 = 3700.
+            # rows must project to 3800 + 3900 - 4000 = 3700 (not head's 3900).
+            self.git("checkout", "-B", "main")
+            self.write("src/big.rs", 4000)
+            self.write_baseline([("src/big.rs", 4000)])
+            self.track("src/big.rs", "baseline.tsv")
+            self.commit("base: big.rs at 4000, row 4000")
+
+            self.git("checkout", "-b", "pr-shrink-3900")
+            self.write("src/big.rs", 3900)
+            self.write_baseline([("src/big.rs", 3900)])
+            head = self.commit_all("PR shrinks big.rs to 3900, row 3900")
+
+            self.git("checkout", "main")
+            self.write("src/big.rs", 3800)
+            self.write_baseline([("src/big.rs", 3800)])
+            self.commit_all("main shrinks big.rs to 3800, row 3800")
+
+            report = self.parse_json(
+                self.run_classifier(
+                    [{"number": 960, "title": "stale independent shrink",
+                      "head_ref": "pr-shrink-3900", "head_sha": head,
+                      "commits": [head]}]
+                )
+            )
+            pr = report["prs"][0]
+            self.assertTrue(pr["needs_rebase"])
+            self.assertEqual(
+                pr["classification"], "clean",
+                f"independent shrinks must project row linearly; "
+                f"got {pr['classification']!r} violations={pr['violations']}",
+            )
+            self.assertIn("src/big.rs", pr["approximate"])
+
+        with self.subTest(case="B: byte-identical shrink on both sides"):
+            # big.rs 4000 -> both main and PR shrink to identical 3800
+            # content (row 3800). The row must NOT be double-subtracted
+            # (3800 + 3800 - 4000 = 3600 would be wrong).
+            self.git("checkout", "-B", "main")
+            self.write("src/big.rs", 4000)
+            self.write_baseline([("src/big.rs", 4000)])
+            self.track("src/big.rs", "baseline.tsv")
+            self.commit("base: big.rs at 4000, row 4000")
+
+            self.git("checkout", "-b", "pr-shrink-identical")
+            self.write("src/big.rs", 3800)
+            self.write_baseline([("src/big.rs", 3800)])
+            head = self.commit_all("PR shrinks to 3800")
+
+            self.git("checkout", "main")
+            self.write("src/big.rs", 3800)  # identical content
+            self.write_baseline([("src/big.rs", 3800)])
+            self.commit_all("main shrinks to identical 3800")
+
+            report = self.parse_json(
+                self.run_classifier(
+                    [{"number": 961, "title": "byte-identical shrink",
+                      "head_ref": "pr-shrink-identical", "head_sha": head,
+                      "commits": [head]}]
+                )
+            )
+            pr = report["prs"][0]
+            self.assertTrue(pr["needs_rebase"])
+            self.assertEqual(
+                pr["classification"], "clean",
+                f"byte-identical shrink must not double-subtract; "
+                f"got {pr['classification']!r} violations={pr['violations']}",
+            )
+
+        with self.subTest(case="C: PR raises row while main shrinks"):
+            # big.rs 4000 -> main shrinks to 3800 (row 3800);
+            # PR grows to 4050 and raises row to 4050.
+            # Rule 6 must still catch the raised row => policy-violation.
+            self.git("checkout", "-B", "main")
+            self.write("src/big.rs", 4000)
+            self.write_baseline([("src/big.rs", 4000)])
+            self.track("src/big.rs", "baseline.tsv")
+            self.commit("base: big.rs at 4000, row 4000")
+
+            self.git("checkout", "-b", "pr-grow-4050")
+            self.write("src/big.rs", 4050)
+            self.write_baseline([("src/big.rs", 4050)])
+            head = self.commit_all("PR grows to 4050, raises row to 4050")
+
+            self.git("checkout", "main")
+            self.write("src/big.rs", 3800)
+            self.write_baseline([("src/big.rs", 3800)])
+            self.commit_all("main shrinks to 3800, row 3800")
+
+            report = self.parse_json(
+                self.run_classifier(
+                    [{"number": 962, "title": "PR raises row while main shrinks",
+                      "head_ref": "pr-grow-4050", "head_sha": head,
+                      "commits": [head]}]
+                )
+            )
+            pr = report["prs"][0]
+            self.assertTrue(pr["needs_rebase"])
+            self.assertEqual(
+                pr["classification"], "policy-violation",
+                f"Rule 6 must still catch raised row; "
+                f"got {pr['classification']!r}",
+            )
+
+    def test_read_baseline_text_at_ref_fails_closed_on_git_error(self):
+        # Fleet P3 #C: read_baseline_text_at_ref currently swallows real git
+        # errors (rc != 0 from ls-tree, or FailClosed from git show) and
+        # returns None, silently disabling rules 6-8. It must fail closed.
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("classify_ratchet_prs", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with self.subTest(case="A: git ls-tree fails (rc != 0)"):
+            with mock.patch.object(
+                mod, "git_optional",
+                return_value=(128, b"", "fatal: bad object"),
+            ):
+                with self.assertRaises(mod.FailClosed) as ctx:
+                    mod.read_baseline_text_at_ref(self.repo, "abc123", "baseline.tsv")
+                self.assertIn("ls-tree", str(ctx.exception).lower())
+
+        with self.subTest(case="B: ls-tree ok but git show fails"):
+            with mock.patch.object(
+                mod, "git_optional",
+                return_value=(0, b"100644 blob deadbeef\tbaseline.tsv\0", ""),
+            ):
+                with mock.patch.object(
+                    mod, "git",
+                    side_effect=mod.FailClosed("corrupt blob"),
+                ):
+                    with self.assertRaises(mod.FailClosed):
+                        mod.read_baseline_text_at_ref(self.repo, "abc123", "baseline.tsv")
+
 
 if __name__ == "__main__":
     unittest.main()

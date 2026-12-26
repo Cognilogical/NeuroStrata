@@ -41,25 +41,24 @@ hard ceiling (rules 1-3 of the taxonomy).
 
 ## 3. Path B — owner-only raise-and-approve exception (spec §4)
 
-Path B is rare and **owner-approved only**. It follows the design spec §4
-raise-and-approve exception (red-by-design until maintainer approval is
-recorded).
-
-Allowed only when an unavoidable delta cannot reasonably live elsewhere (e.g. a
-correctness/security fix that must land in the over-ceiling file and cannot be
-extracted safely in the same change).
+Path B is the rare, owner-approved raise-and-approve exception. It applies when
+an unavoidable delta in a listed file cannot reasonably be extracted in the
+same PR (e.g. a correctness/security fix that must land in the over-ceiling
+file and cannot be safely split out). The PR raises the baseline row, which
+**fails Rule 6 in CI by design** (red until reviewed), documents the
+justification and follow-up extraction issue, and lands only with explicit
+maintainer/owner approval recorded in the PR. Never raise a row informally to
+get a green check.
 
 Requirements:
-- The PR description states **why** the delta cannot live elsewhere and names the
-  follow-up extraction issue.
+- The PR description states **why** the delta cannot be extracted in the same PR
+  and names the follow-up extraction issue.
 - A maintainer/owner explicitly approves the exception (recorded in the PR).
-- The file must **not** grow past its existing baseline row. Rule 2 still holds:
-  a listed file may not grow. If the fix would grow it, extract/split first.
-- The PR is **red by design** only when an owner-approved, audited exception is
-  recorded; never "just raise the baseline". Baseline rows are never raised in a
-  PR (rule 6) and never hand-raised to make a PR green. A row raise is a
-  policy-violation that requires the governed exception path, not an ordinary
-  merge.
+- The row raise is visible in CI as a Rule 6 failure — this is intentional and
+  is the signal that the exception path is being used. Reviewers must confirm
+  the approval is recorded before merging.
+- Never raise a row outside this governed path. An informal row raise to make a
+  PR green is a policy-violation, not an exception.
 
 ## 4. `main`-red recovery playbook
 
@@ -67,6 +66,10 @@ When `main` is red because a ratchet violation merged:
 
 1. **Revert the offending merge (fastest, preferred).** Reverting restores the
    previous measured sizes / baseline rows; confirm with the ratchet CI gate.
+   **Rule 6 nuance for reverts:** if the offending merge also lowered a baseline
+   row, a plain `git revert` raises that row back up and trips Rule 6 in CI.
+   Either keep the lowered row (if the file stayed below it after the revert)
+   or land the revert with maintainer approval / a forward-fix shrink.
 2. **Forward-fix shrink (only when revert is unsafe).** Land a minimal PR that
    shrinks the grown file back to <= its baseline row and/or restores the
    baseline row to its merge-base value. The forward fix must still satisfy rule 2
@@ -149,7 +152,13 @@ current base), not the stale head snapshot:
   for unchanged/byte-identical files, use the base size (avoids double-counting).
   Rows take the head row where the PR edited the baseline (vs merge-base), else
   the base row; if head has no baseline file, rows = base rows. `ref_rows` are
-  the base rows (required).
+  the base rows (required). **Linear row projection:** when the PR edited a
+  baseline row for a file whose blobs differ between base and head, the row is
+  projected linearly as `base + head - merge_base` (matching the measured
+  projection) rather than copied verbatim from the head — this prevents false
+  policy-violations when both main and the PR independently shrink the same
+  file. Byte-identical files (same blob on base and head) keep the head row
+  directly (no double-subtraction).
 - `approximate` lists changed files whose base also changed since merge-base
   (projection is approximate for those files).
 - **Pre-ratchet rebase-projection note:** rules 6–8 apply as they would after
@@ -194,6 +203,11 @@ not match the live base tip from
 `gh api repos/<owner>/<name>/git/ref/heads/<base>`. Fails closed (exit 2) on
 missing/malformed data.
 
+**Single-base-branch constraint:** live mode fails closed with exit 2
+(`mixed PR base branches`) if any open PR targets a base branch other than the
+pinned `--base-ref` branch (e.g. a stacked PR whose GitHub base is another
+feature branch). Use `--prs-json` when classifying non-`main`-targeted stacks.
+
 ### Exit codes
 
 - `0` — valid report emitted (json or markdown). **This is a report, not a merge gate.**
@@ -221,4 +235,5 @@ missing/malformed data.
 
 ```sh
 python3 -I scripts/test_classify_ratchet_prs.py
+python3 -I scripts/classify-ratchet-prs.py --self-test
 ```
