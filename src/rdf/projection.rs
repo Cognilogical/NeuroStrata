@@ -1646,10 +1646,11 @@ mod tests {
                 "provenanceExtractor"
             ]
         );
-        assert!(qs
-            .iter()
-            .any(|q| q.predicate.as_str().ends_with("#provenanceSource")
-                && matches!(&q.object, Term::Literal(l) if l.value() == "owner")));
+        assert!(
+            qs.iter()
+                .any(|q| q.predicate.as_str().ends_with("#provenanceSource")
+                    && matches!(&q.object, Term::Literal(l) if l.value() == "owner"))
+        );
     }
 
     #[test]
@@ -1662,9 +1663,10 @@ mod tests {
             None,
         )];
         let qs = rows_to_quads(&rows, "ns", Tier::Domain, 0, &edges);
-        assert!(qs
-            .iter()
-            .any(|q| q.predicate.as_str().ends_with("#governs")));
+        assert!(
+            qs.iter()
+                .any(|q| q.predicate.as_str().ends_with("#governs"))
+        );
     }
 
     #[test]
@@ -2128,9 +2130,9 @@ mod tests {
 
     #[test]
     fn shareable_action_type_round_trips_but_receipt_is_rejected_everywhere() {
-        use crate::synaptic_mesh::import::{validate_record, Candidate};
+        use crate::synaptic_mesh::import::{Candidate, validate_record};
         use crate::synaptic_mesh::outbox::{
-            is_shareable_memory_type, outbox_dir_for, Outbox, OutboxEntry, OP_CREATED,
+            OP_CREATED, Outbox, OutboxEntry, is_shareable_memory_type, outbox_dir_for,
         };
         use crate::synaptic_mesh::storage::MeshStorage;
         use crate::synaptic_mesh::worker::drain_once;

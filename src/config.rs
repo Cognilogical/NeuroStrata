@@ -378,7 +378,7 @@ impl Config {
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!("Could not inspect config permissions at {}", path.display())
-                })
+                });
             }
         };
         let result = (|| -> Result<()> {
@@ -541,7 +541,7 @@ impl ConfigLock {
                     std::thread::sleep(CONFIG_LOCK_POLL);
                 }
                 Err(e) => {
-                    return Err(e).with_context(|| format!("Could not create {}", path.display()))
+                    return Err(e).with_context(|| format!("Could not create {}", path.display()));
                 }
             }
         }
@@ -907,9 +907,11 @@ mod tests {
 
         assert!(config.bind_project_context("", &marker).is_err());
         assert!(config.bind_project_context("  \t", &marker).is_err());
-        assert!(config
-            .bind_project_context("missing", &root.join("absent/.NeuroStrata"))
-            .is_err());
+        assert!(
+            config
+                .bind_project_context("missing", &root.join("absent/.NeuroStrata"))
+                .is_err()
+        );
         assert!(config.bind_project_context("file", &regular_file).is_err());
         assert!(config.bind_project_context("wrong-name", &root).is_err());
     }

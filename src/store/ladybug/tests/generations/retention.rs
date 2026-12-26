@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    capped_test_store, generation_payload, publish_fixture_generation, PROBE_SOURCE,
+    PROBE_SOURCE, capped_test_store, generation_payload, publish_fixture_generation,
 };
 use serde_json::json;
 
@@ -377,14 +377,16 @@ async fn prune_backfills_previous_for_upgraded_stores() {
         deleted, 0,
         "the fallback retains source A's rollback target (generation {a1})"
     );
-    assert!(store
-        .get(
-            "gen",
-            &crate::parser::ingest::generation_scoped_id("gen", a1, "src/a.rs")
-        )
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        store
+            .get(
+                "gen",
+                &crate::parser::ingest::generation_scoped_id("gen", a1, "src/a.rs")
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// PR #453 re-review: recording recovered rollback targets is itself a

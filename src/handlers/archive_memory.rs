@@ -149,7 +149,7 @@ pub async fn archive_memory(
             Ok(Some((effective, vector, payload))) => (effective, vector, payload),
             Ok(None) => return ArchiveOutcome::NotFound { namespace, id },
             Err(e) => {
-                return ArchiveOutcome::Failed(format!("Failed to read memory {}: {}", id, e))
+                return ArchiveOutcome::Failed(format!("Failed to read memory {}: {}", id, e));
             }
         };
     // A row that carries an access list is writable only by a principal the

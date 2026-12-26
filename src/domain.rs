@@ -18,11 +18,7 @@ pub fn normalize_domain_slug(raw: &str) -> Option<String> {
             separator_pending = true;
         }
     }
-    if slug.is_empty() {
-        None
-    } else {
-        Some(slug)
-    }
+    if slug.is_empty() { None } else { Some(slug) }
 }
 
 /// The normalized slug of a metadata object's `domain` field.
@@ -1053,9 +1049,11 @@ mod tests {
         let mut meta = serde_json::json!({"enforcement": "ENFORCED"});
         materialize_facets_bitemporal("rule", &mut meta, 100);
         let facets = meta.get("facets").unwrap().as_array().unwrap();
-        assert!(facets
-            .iter()
-            .any(|v| v.as_str().unwrap() == "enforced-rule"));
+        assert!(
+            facets
+                .iter()
+                .any(|v| v.as_str().unwrap() == "enforced-rule")
+        );
         let bt = meta.get("facets_bitemporal").unwrap().as_array().unwrap();
         assert!(bt.len() == 1);
         let entry: serde_json::Value = bt[0].clone();
@@ -1075,9 +1073,11 @@ mod tests {
         let entry2: serde_json::Value = bt2[0].clone();
         assert_eq!(entry2.get("valid_to").unwrap().as_i64().unwrap(), 110);
         let facets2 = meta.get("facets").unwrap().as_array().unwrap();
-        assert!(!facets2
-            .iter()
-            .any(|v| v.as_str().unwrap() == "enforced-rule"));
+        assert!(
+            !facets2
+                .iter()
+                .any(|v| v.as_str().unwrap() == "enforced-rule")
+        );
 
         // Manual facets should remain
         meta.as_object_mut().unwrap().insert(
@@ -1097,9 +1097,10 @@ mod tests {
         materialize_facets_bitemporal("rule", &mut meta, 125);
         retract_inferred_facets(&mut meta, 130);
         let bt3 = meta.get("facets_bitemporal").unwrap().as_array().unwrap();
-        assert!(bt3
-            .iter()
-            .all(|v| v.get("valid_to").unwrap().as_i64().is_some()));
+        assert!(
+            bt3.iter()
+                .all(|v| v.get("valid_to").unwrap().as_i64().is_some())
+        );
         assert_eq!(
             bt3.last().unwrap().get("valid_to").unwrap().as_i64(),
             Some(130)

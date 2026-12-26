@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    alias_target, query_count, row_payload, seed_legacy_row, stored_int, stored_metadata,
-    stored_namespace, FaultGuard, DIMS,
+    DIMS, FaultGuard, alias_target, query_count, row_payload, seed_legacy_row, stored_int,
+    stored_metadata, stored_namespace,
 };
 
 /// #10: replaying a stale publication marker must never roll the pointer

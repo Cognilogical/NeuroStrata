@@ -104,7 +104,7 @@ impl ContextService {
     where
         R: AsRef<ContextRequest>,
     {
-        use super::model::{NotShown, QueryMatch, FETCH_TOOL};
+        use super::model::{FETCH_TOOL, NotShown, QueryMatch};
         use super::plan::{Offer, Selection};
 
         let mut plan = self.plan(&request);

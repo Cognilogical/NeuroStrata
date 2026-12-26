@@ -308,8 +308,8 @@ pub(in crate::store::ladybug::tests) fn strip_cfg_test_range(
                     let (item_end, external_modules) =
                         parse_cfg_test_item(bytes, cursor, decl_context)?.ok_or_else(|| {
                             format!(
-                            "malformed #[cfg(test)] item after attributes at byte {chain_start}"
-                        )
+                                "malformed #[cfg(test)] item after attributes at byte {chain_start}"
+                            )
                         })?;
                     if item_end > end {
                         return Err(format!(

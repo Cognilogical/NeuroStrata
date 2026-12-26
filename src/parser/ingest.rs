@@ -22,8 +22,8 @@ use crate::traits::{Embedder, MemoryPayload, VectorStore};
 use ignore::WalkBuilder;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 use tree_sitter::{Parser, Query, StreamingIterator};
 
@@ -32,10 +32,10 @@ use tree_sitter::{Parser, Query, StreamingIterator};
 // target. These re-exports keep `ingest.rs` and the store naming the same
 // functions through the path they already use.
 pub use crate::parser::generation::{
-    exact_target_match, exact_target_match_fallible, exact_target_spellings, generation_key,
-    generation_scoped_id, ingest_version, is_stored_plain_target, is_unpinned_own_target,
-    logical_path_of, own_namespace_path, sha256_hex, split_scoped_id, symbol_id, unpinned_target,
-    NAMESPACE_SEPARATOR,
+    NAMESPACE_SEPARATOR, exact_target_match, exact_target_match_fallible, exact_target_spellings,
+    generation_key, generation_scoped_id, ingest_version, is_stored_plain_target,
+    is_unpinned_own_target, logical_path_of, own_namespace_path, sha256_hex, split_scoped_id,
+    symbol_id, unpinned_target,
 };
 
 /// Directory names the ingest walk never descends into. Shared with the
@@ -2186,10 +2186,11 @@ pub async fn ingest_directory(
         match vector_store.generation_summary(namespace, prev_gen).await {
             Ok(rows) => {
                 for r in rows {
-                    let (_ns, generation_no, tail) = match crate::parser::ingest::split_scoped_id(&r.id) {
-                        Some(x) => x,
-                        None => continue,
-                    };
+                    let (_ns, generation_no, tail) =
+                        match crate::parser::ingest::split_scoped_id(&r.id) {
+                            Some(x) => x,
+                            None => continue,
+                        };
                     if generation_no != prev_gen {
                         continue;
                     }
@@ -2204,7 +2205,9 @@ pub async fn ingest_directory(
             }
             Err(e) => {
                 summary_failed = true;
-                tracing::warn!("vector_store.generation_summary failed while building prev_file_map for '{namespace}': {e}; forcing a full re-parse");
+                tracing::warn!(
+                    "vector_store.generation_summary failed while building prev_file_map for '{namespace}': {e}; forcing a full re-parse"
+                );
             }
         }
     }
@@ -5289,7 +5292,8 @@ mod tests {
             .expect("list")
             .into_iter()
             .filter(|r| {
-                crate::parser::ingest::split_scoped_id(&r.id).is_some_and(|(_, g, _)| g == generation_no)
+                crate::parser::ingest::split_scoped_id(&r.id)
+                    .is_some_and(|(_, g, _)| g == generation_no)
             })
             .map(|r| GenerationRow::from_payload(r.id, &r.payload))
             .collect();
@@ -5399,7 +5403,8 @@ mod tests {
                 .expect("list")
                 .into_iter()
                 .filter(|r| {
-                    crate::parser::ingest::split_scoped_id(&r.id).is_some_and(|(_, g, _)| g == generation_no)
+                    crate::parser::ingest::split_scoped_id(&r.id)
+                        .is_some_and(|(_, g, _)| g == generation_no)
                 })
                 .map(|r| GenerationRow::from_payload(r.id, &r.payload))
                 .collect();
@@ -6467,11 +6472,13 @@ use super::x;"#;
             "a never-indexed skipped fixture must not force a new generation"
         );
         let skipped_row = generation_scoped_id("test-ns", 1, "skip.rs");
-        assert!(store
-            .get("test-ns", &skipped_row)
-            .await
-            .expect("read")
-            .is_none());
+        assert!(
+            store
+                .get("test-ns", &skipped_row)
+                .await
+                .expect("read")
+                .is_none()
+        );
         std::fs::remove_dir_all(&tmp).ok();
         std::fs::remove_dir_all(&db).ok();
     }
@@ -9111,7 +9118,7 @@ pub async fn resolve_cross_file_calls_for_generation(
     staged_symbols: &[StagedSymbolInfo],
     dependency_map: &std::collections::HashMap<String, Vec<String>>,
 ) -> usize {
-    use crate::formal_kernel::{resolve_cross_file_call, CrossFileResolution};
+    use crate::formal_kernel::{CrossFileResolution, resolve_cross_file_call};
 
     let mut by_file_and_name: std::collections::HashMap<(String, String), Vec<String>> =
         std::collections::HashMap::new();

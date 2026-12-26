@@ -13,11 +13,11 @@
 //! nothing about the harness that sent them.
 
 use super::claim::{self, EndReason, Holder};
-use super::machine::{annotate, Ctx, Status, Task};
+use super::machine::{Ctx, Status, Task, annotate};
 use super::{claim_lock, gate, is_admin_or_owner, load_task, redact_into, save_task, task_obj_mut};
-use crate::formal_kernel::{handover_allowed, KernelClaimState};
+use crate::formal_kernel::{KernelClaimState, handover_allowed};
 use crate::traits::{SearchResult, VectorStore};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1416,11 +1416,7 @@ async fn in_progress_tasks(
 /// place, so reporting `ended` for it would claim a release that did not
 /// happen.
 fn handoff_action(end: bool, ended: bool) -> &'static str {
-    if end && ended {
-        "ended"
-    } else {
-        "handoff"
-    }
+    if end && ended { "ended" } else { "handoff" }
 }
 
 /// The write context shared by the session lifecycle handlers: the store,
@@ -3033,8 +3029,10 @@ pub(crate) mod tests {
         assert!(moved.ended.is_none());
         assert_eq!(moved.history[0].holder.session_id, "ses-a");
         assert_eq!(moved.history[0].ended.reason, EndReason::HandedOver);
-        assert!(notes(&task_of(&f.store, "t-a").await)
-            .contains(&"session ses-a replaced by ses-c (clear)".to_string()));
+        assert!(
+            notes(&task_of(&f.store, "t-a").await)
+                .contains(&"session ses-a replaced by ses-c (clear)".to_string())
+        );
         assert_eq!(claim_of(&f.store, "t-b").await.holder.session_id, "ses-b");
         // The replaced session's claim in another folder moves too.
         assert_eq!(
@@ -3532,9 +3530,11 @@ pub(crate) mod tests {
         );
         let newer = task_of(&f.store, "t-new").await;
         let older = task_of(&f.store, "t-old").await;
-        assert!(notes(&newer)
-            .iter()
-            .any(|n| n.starts_with("handoff (compact, ")));
+        assert!(
+            notes(&newer)
+                .iter()
+                .any(|n| n.starts_with("handoff (compact, "))
+        );
         assert!(!notes(&older).iter().any(|n| n.starts_with("handoff (")));
 
         let reply = send(&f, "admin", event("end", "ses-a", &f.root()), NOW + 10).await;
@@ -3660,10 +3660,12 @@ pub(crate) mod tests {
         late["occurred_at"] = json!(utc(NOW + 15));
         let reply = send(&f, "admin", late, NOW + 25).await;
         assert_eq!(reply["did"], json!([]), "{reply}");
-        assert!(notes(&task_of(&f.store, "t-1").await)
-            .pop()
-            .unwrap()
-            .contains("Wrote the parser"));
+        assert!(
+            notes(&task_of(&f.store, "t-1").await)
+                .pop()
+                .unwrap()
+                .contains("Wrote the parser")
+        );
     }
 
     #[tokio::test]
@@ -3849,14 +3851,18 @@ pub(crate) mod tests {
         );
         let live_task = task_of(&f.store, "t-live").await;
         assert_eq!(live_task["updated_at"], json!(utc(live)));
-        assert!(notes(&live_task)
-            .iter()
-            .any(|n| n.starts_with("handoff (compact, ")));
+        assert!(
+            notes(&live_task)
+                .iter()
+                .any(|n| n.starts_with("handoff (compact, "))
+        );
         let stale_task = task_of(&f.store, "t-stale").await;
         assert_eq!(stale_task["updated_at"], json!(utc(stale)));
-        assert!(!notes(&stale_task)
-            .iter()
-            .any(|n| n.starts_with("handoff (")));
+        assert!(
+            !notes(&stale_task)
+                .iter()
+                .any(|n| n.starts_with("handoff ("))
+        );
         assert_eq!(
             legacy_state(&f.store, "t-live", now).await,
             KernelClaimState::Live
@@ -5033,29 +5039,33 @@ pub(crate) mod tests {
         )
         .unwrap();
         // A snapshot that saw an attested file still authorizes.
-        assert!(session_authorized_for_mutation(
-            &f.store,
-            NS,
-            SessionFileEvidence::Evidenced,
-            "ses-a",
-            "anonymous",
-            NOW,
-        )
-        .await
-        .unwrap());
+        assert!(
+            session_authorized_for_mutation(
+                &f.store,
+                NS,
+                SessionFileEvidence::Evidenced,
+                "ses-a",
+                "anonymous",
+                NOW,
+            )
+            .await
+            .unwrap()
+        );
         // The disk file now changes to attested, but a snapshot that saw it
         // unusable keeps refusing: no second read flips the answer.
         write_attested_session_file(&f.root(), NS, "ses-a");
-        assert!(!session_authorized_for_mutation(
-            &f.store,
-            NS,
-            SessionFileEvidence::Unusable,
-            "ses-a",
-            "anonymous",
-            NOW,
-        )
-        .await
-        .unwrap());
+        assert!(
+            !session_authorized_for_mutation(
+                &f.store,
+                NS,
+                SessionFileEvidence::Unusable,
+                "ses-a",
+                "anonymous",
+                NOW,
+            )
+            .await
+            .unwrap()
+        );
     }
 
     /// #723 P1: an unrelated session id is still refused for a

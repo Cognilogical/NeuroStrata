@@ -51,12 +51,14 @@ async fn task_block_drops_entries_whose_row_is_restricted() {
     let current = task_payload_without_retired_entries(&store, "probe", &task).await;
     assert_eq!(
         current.metadata["task"]["subagent_prompt_injection"],
-        json!([
-            TASK_BLOCK_ENTRIES_HEADER,
-            "  - [fact] `fact-public` (memory): Anyone may read this.",
-            "- Mandatory Graph-First Lookup Rule: ...",
-        ]
-        .join("\n"))
+        json!(
+            [
+                TASK_BLOCK_ENTRIES_HEADER,
+                "  - [fact] `fact-public` (memory): Anyone may read this.",
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n")
+        )
     );
 }
 
@@ -139,16 +141,18 @@ async fn task_block_drops_a_cached_preview_of_a_row_that_became_a_rule() {
     let current = task_payload_without_retired_entries(&store, "probe", &task).await;
     assert_eq!(
         current.metadata["task"]["subagent_prompt_injection"],
-        json!([
-            "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
-            TASK_BLOCK_ENTRIES_HEADER,
-            "  - [fact] `fact-plain` (memory): The script lives in tools.",
-            "  - [fact] `fact-rule-prefixed-here` (memory): RULE: local note.",
-            TASK_BLOCK_BRIDGES_HEADER,
-            "  - fact-plain -> src/a.rs -> fact-rule-prefixed-here",
-            "- Mandatory Graph-First Lookup Rule: ...",
-        ]
-        .join("\n")),
+        json!(
+            [
+                "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+                TASK_BLOCK_ENTRIES_HEADER,
+                "  - [fact] `fact-plain` (memory): The script lives in tools.",
+                "  - [fact] `fact-rule-prefixed-here` (memory): RULE: local note.",
+                TASK_BLOCK_BRIDGES_HEADER,
+                "  - fact-plain -> src/a.rs -> fact-rule-prefixed-here",
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n")
+        ),
         "a row that became a rule leaves the entries and the bridges"
     );
 
@@ -158,14 +162,16 @@ async fn task_block_drops_a_cached_preview_of_a_row_that_became_a_rule() {
     let current = task_payload_without_retired_entries(&store, "probe", &task).await;
     assert_eq!(
         current.metadata["task"]["subagent_prompt_injection"],
-        json!([
-            "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
-            TASK_BLOCK_ENTRIES_HEADER,
-            TASK_BLOCK_UNCHECKED_LINE,
-            "  - [fact] `fact-plain` (memory): The script lives in tools.",
-            "- Mandatory Graph-First Lookup Rule: ...",
-        ]
-        .join("\n")),
+        json!(
+            [
+                "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+                TASK_BLOCK_ENTRIES_HEADER,
+                TASK_BLOCK_UNCHECKED_LINE,
+                "  - [fact] `fact-plain` (memory): The script lives in tools.",
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n")
+        ),
         "a failed global check keeps no preview it could not clear, and says so"
     );
 
@@ -174,13 +180,15 @@ async fn task_block_drops_a_cached_preview_of_a_row_that_became_a_rule() {
     let current = task_payload_without_retired_entries(&store, "probe", &task).await;
     assert_eq!(
         current.metadata["task"]["subagent_prompt_injection"],
-        json!([
-            "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
-            TASK_BLOCK_ENTRIES_HEADER,
-            TASK_BLOCK_UNCHECKED_LINE,
-            "- Mandatory Graph-First Lookup Rule: ...",
-        ]
-        .join("\n")),
+        json!(
+            [
+                "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+                TASK_BLOCK_ENTRIES_HEADER,
+                TASK_BLOCK_UNCHECKED_LINE,
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n")
+        ),
         "a failed first read keeps no cached preview"
     );
 }
@@ -462,8 +470,8 @@ async fn conceptual_bridges_leave_out_rows_the_caller_may_not_read() {
             ("RELATES_TO", "mem-via", "mem-rule-m2"),
         ] {
             let q = format!(
-                    "MERGE (a:Memory {{id: '{a}'}}), (b:Memory {{id: '{b}'}}) MERGE (a)-[r:{rel} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
-                );
+                "MERGE (a:Memory {{id: '{a}'}}), (b:Memory {{id: '{b}'}}) MERGE (a)-[r:{rel} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
+            );
             ladybug
                 .with_conn(move |conn| {
                     conn.query(&q)?;
@@ -811,8 +819,8 @@ async fn restricted_bridge_target_does_not_leak_to_non_readers() {
 
     let edge = |rel: &str, a: &str, b: &str| {
         format!(
-                "MERGE (a:Memory {{id: '{a}'}}), (b:Memory {{id: '{b}'}}) MERGE (a)-[r:{rel} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
-            )
+            "MERGE (a:Memory {{id: '{a}'}}), (b:Memory {{id: '{b}'}}) MERGE (a)-[r:{rel} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
+        )
     };
     let ladybug = VectorStore::as_any(&*store)
         .downcast_ref::<LadybugStore>()

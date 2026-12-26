@@ -187,10 +187,12 @@ fn gate_rejects_insufficient_ndcg_and_recall_lift() {
     arm4.recall_at_5 = arm3.recall_at_5 + 0.02;
     let report = gate_ok(&arm3, &arm4);
     assert_eq!(report.verdict, GateVerdict::Fail);
-    assert!(report
-        .violations
-        .iter()
-        .any(|v| v.code == "insufficient_lift"));
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.code == "insufficient_lift")
+    );
 }
 
 #[test]
@@ -201,10 +203,12 @@ fn gate_rejects_insufficient_ontology_subset_lift() {
     arm4.queries[1].recall_at_5 = 0.45;
     let report = gate_ok(&arm3, &arm4);
     assert_eq!(report.verdict, GateVerdict::Fail);
-    assert!(report
-        .violations
-        .iter()
-        .any(|v| v.code == "insufficient_ontology_subset_lift"));
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.code == "insufficient_ontology_subset_lift")
+    );
 }
 
 #[test]
@@ -213,10 +217,12 @@ fn gate_rejects_insufficient_ontology_targeted_lift() {
     arm4.ontology_recall_at_5 = arm3.ontology_recall_at_5 + 0.05;
     let report = gate_ok(&arm3, &arm4);
     assert_eq!(report.verdict, GateVerdict::Fail);
-    assert!(report
-        .violations
-        .iter()
-        .any(|v| v.code == "insufficient_ontology_targeted_lift"));
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.code == "insufficient_ontology_targeted_lift")
+    );
 }
 
 #[test]
@@ -225,10 +231,12 @@ fn gate_rejects_precision_drop_over_two_points() {
     arm4.precision_at_5 = arm3.precision_at_5 - 0.03;
     let report = gate_ok(&arm3, &arm4);
     assert_eq!(report.verdict, GateVerdict::Fail);
-    assert!(report
-        .violations
-        .iter()
-        .any(|v| v.code == "precision_drop_exceeded"));
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.code == "precision_drop_exceeded")
+    );
 }
 
 #[test]
@@ -236,10 +244,12 @@ fn gate_allows_exactly_two_point_precision_drop() {
     let (arm3, mut arm4) = qualifying_arms();
     arm4.precision_at_5 = arm3.precision_at_5 - 0.02;
     let report = gate_ok(&arm3, &arm4);
-    assert!(!report
-        .violations
-        .iter()
-        .any(|v| v.code == "precision_drop_exceeded"));
+    assert!(
+        !report
+            .violations
+            .iter()
+            .any(|v| v.code == "precision_drop_exceeded")
+    );
 }
 
 #[test]
@@ -248,10 +258,12 @@ fn gate_rejects_forbidden_identity_hit_in_arm4() {
     arm4.queries[0].forbidden_hits = vec!["foreign-project-doc".to_string()];
     let report = gate_ok(&arm3, &arm4);
     assert_eq!(report.verdict, GateVerdict::Fail);
-    assert!(report
-        .violations
-        .iter()
-        .any(|v| v.code == "forbidden_identity_hit"));
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.code == "forbidden_identity_hit")
+    );
 }
 
 #[test]
@@ -261,10 +273,12 @@ fn gate_rejects_p95_overhead_above_25ms_even_with_low_relative() {
     arm4.p95_ms = 430.0; // 30ms absolute overhead, 7.5% relative
     let report = gate_ok(&arm3, &arm4);
     assert_eq!(report.verdict, GateVerdict::Fail);
-    assert!(report
-        .violations
-        .iter()
-        .any(|v| v.code == "p95_overhead_exceeded"));
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.code == "p95_overhead_exceeded")
+    );
 }
 
 #[test]
@@ -274,10 +288,12 @@ fn gate_rejects_p95_overhead_above_10_percent() {
     arm4.p95_ms = 112.0; // 12ms absolute, 12% relative
     let report = gate_ok(&arm3, &arm4);
     assert_eq!(report.verdict, GateVerdict::Fail);
-    assert!(report
-        .violations
-        .iter()
-        .any(|v| v.code == "p95_overhead_exceeded"));
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.code == "p95_overhead_exceeded")
+    );
 }
 
 #[test]
@@ -286,16 +302,19 @@ fn gate_zero_p95_baseline_fails_only_above_25ms_absolute() {
     arm3.p95_ms = 0.0;
     arm4.p95_ms = 20.0;
     let pass = gate_ok(&arm3, &arm4);
-    assert!(!pass
-        .violations
-        .iter()
-        .any(|v| v.code == "p95_overhead_exceeded"));
+    assert!(
+        !pass
+            .violations
+            .iter()
+            .any(|v| v.code == "p95_overhead_exceeded")
+    );
     arm4.p95_ms = 30.0;
     let fail = gate_ok(&arm3, &arm4);
-    assert!(fail
-        .violations
-        .iter()
-        .any(|v| v.code == "p95_overhead_exceeded"));
+    assert!(
+        fail.violations
+            .iter()
+            .any(|v| v.code == "p95_overhead_exceeded")
+    );
 }
 
 #[test]
@@ -303,15 +322,18 @@ fn gate_rejects_excessive_derived_storage() {
     let (arm3, arm4) = qualifying_arms();
     let report = evaluate_thresholds(&arm3, &arm4, 5, 100, true, &[]); // exactly 5%, not below
     assert_eq!(report.verdict, GateVerdict::Fail);
-    assert!(report
-        .violations
-        .iter()
-        .any(|v| v.code == "derived_storage_exceeded"));
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.code == "derived_storage_exceeded")
+    );
     let ok = evaluate_thresholds(&arm3, &arm4, 4, 100, true, &[]);
-    assert!(!ok
-        .violations
-        .iter()
-        .any(|v| v.code == "derived_storage_exceeded"));
+    assert!(
+        !ok.violations
+            .iter()
+            .any(|v| v.code == "derived_storage_exceeded")
+    );
 }
 
 #[test]
@@ -329,10 +351,12 @@ fn gate_reports_non_finite_metrics_as_violations() {
     arm4.ndcg_at_10 = f64::NAN;
     let report = gate_ok(&arm3, &arm4);
     assert_eq!(report.verdict, GateVerdict::Fail);
-    assert!(report
-        .violations
-        .iter()
-        .any(|v| v.code == "non_finite_metric"));
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.code == "non_finite_metric")
+    );
 }
 
 #[test]
@@ -407,10 +431,12 @@ fn gate_rejects_zero_fixture_payload_byte_count_as_invalid() {
     let (arm3, arm4) = qualifying_arms();
     let report = evaluate_thresholds(&arm3, &arm4, 0, 0, true, &[]);
     assert_eq!(report.verdict, GateVerdict::Fail);
-    assert!(report
-        .violations
-        .iter()
-        .any(|v| v.code == "invalid_byte_counts"));
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.code == "invalid_byte_counts")
+    );
 }
 
 #[test]

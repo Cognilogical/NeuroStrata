@@ -1,3 +1,11 @@
+use super::LadybugStore;
+use super::MemoryPayload;
+use super::ONTOLOGY_MEMORY_TYPE;
+use super::QUARANTINE_NAMESPACE;
+use super::Result;
+use super::RowResult;
+use super::TRUSTED_VAULT_IMPORT_MARKER;
+use super::Value;
 use super::cypher_float_array;
 use super::escape_ladybug_string;
 use super::estimate_memory_write_bytes;
@@ -6,14 +14,6 @@ use super::metadata_claims_vault_provenance;
 use super::parse_metadata_or_warn;
 use super::reject_embedded_namespace;
 use super::strip_vault_provenance;
-use super::LadybugStore;
-use super::MemoryPayload;
-use super::Result;
-use super::RowResult;
-use super::Value;
-use super::ONTOLOGY_MEMORY_TYPE;
-use super::QUARANTINE_NAMESPACE;
-use super::TRUSTED_VAULT_IMPORT_MARKER;
 use lbug::Connection;
 
 impl LadybugStore {

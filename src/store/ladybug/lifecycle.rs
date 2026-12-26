@@ -1,3 +1,21 @@
+use super::ALIAS_MIGRATION_STATE_TABLE;
+use super::Arc;
+use super::ArmRequest;
+use super::CheckpointLatch;
+use super::Dirty;
+use super::HashMap;
+use super::LadybugStore;
+use super::LegacyPrimaryKeyMigrationError;
+use super::MigrationReport;
+use super::OpenProvenance;
+use super::PathBuf;
+use super::RecoveryArmId;
+use super::Result;
+use super::RowResult;
+use super::STAGING_TTL_SECS;
+use super::StoreLimits;
+use super::SystemConfig;
+use super::WalSide;
 use super::alias_migration_complete;
 use super::db_alias_state;
 use super::escape_ladybug_string;
@@ -20,24 +38,6 @@ use super::run_recovery_arm;
 use super::store_fault_key;
 use super::table_exists_checked;
 use super::verifying_config_for;
-use super::Arc;
-use super::ArmRequest;
-use super::CheckpointLatch;
-use super::Dirty;
-use super::HashMap;
-use super::LadybugStore;
-use super::LegacyPrimaryKeyMigrationError;
-use super::MigrationReport;
-use super::OpenProvenance;
-use super::PathBuf;
-use super::RecoveryArmId;
-use super::Result;
-use super::RowResult;
-use super::StoreLimits;
-use super::SystemConfig;
-use super::WalSide;
-use super::ALIAS_MIGRATION_STATE_TABLE;
-use super::STAGING_TTL_SECS;
 
 impl LadybugStore {
     /// The configured embedding dimension for this store.

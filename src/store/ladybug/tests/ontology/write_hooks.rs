@@ -1,9 +1,9 @@
 use super::*;
-use crate::store::ladybug::tests::ontology::support::{
-    graph_state, ontology_metadata, ontology_payload, ordinary_payload, project_ontology,
-    project_registry, schema_entry, seed_row, test_store, OWL,
-};
 use crate::store::ladybug::tests::ontology::FaultGuard;
+use crate::store::ladybug::tests::ontology::support::{
+    OWL, graph_state, ontology_metadata, ontology_payload, ordinary_payload, project_ontology,
+    project_registry, schema_entry, seed_row, test_store,
+};
 use crate::store::ontology_catalog::{managed_source_graphs, namespace_projection_scope};
 use serde_json::json;
 
@@ -346,11 +346,13 @@ async fn registry_row_imported_by_an_ontology_delete_or_relocate_is_refused_with
             .is_some(),
         "the refused relocate leaves the registry row in its namespace"
     );
-    assert!(store
-        .get("other", &registry_id)
-        .await
-        .expect("read dest")
-        .is_none());
+    assert!(
+        store
+            .get("other", &registry_id)
+            .await
+            .expect("read dest")
+            .is_none()
+    );
     assert_eq!(
         graph_state(&store, "probe", registry_graph.graph_iri()).await,
         registry_before
@@ -511,9 +513,11 @@ fn managed_source_graphs_tracks_registry_namespace_and_ontology_id() {
         location_lines: String::new(),
         metadata: json!({}),
     };
-    assert!(managed_source_graphs("probe", "probe::fact", &ordinary)
-        .expect("ordinary row")
-        .is_empty());
+    assert!(
+        managed_source_graphs("probe", "probe::fact", &ordinary)
+            .expect("ordinary row")
+            .is_empty()
+    );
     let mut marked_relocated = ordinary.clone();
     marked_relocated.metadata = crate::registry::registry_metadata(&["auth".to_string()]);
     assert_eq!(

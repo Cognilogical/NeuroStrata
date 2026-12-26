@@ -1440,11 +1440,7 @@ pub fn enforce(
     payload: &crate::traits::MemoryPayload,
 ) -> std::result::Result<(), Vec<ShaclViolation>> {
     let v = validate_memory(payload);
-    if v.is_empty() {
-        Ok(())
-    } else {
-        Err(v)
-    }
+    if v.is_empty() { Ok(()) } else { Err(v) }
 }
 
 /// Infer a minimal shape report from a payload (field presence).

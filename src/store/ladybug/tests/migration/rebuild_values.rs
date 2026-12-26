@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    insert_row, memory_ddl, open, rel_table_ddl, seed, seed_config, FaultGuard, DIMS,
+    DIMS, FaultGuard, insert_row, memory_ddl, open, rel_table_ddl, seed, seed_config,
 };
 use crate::store::ladybug::tests::migration::support::{
     assert_fresh_store_schema, expected_rebuilt_memory_schema, expected_rel_table_schema,
@@ -14,26 +14,26 @@ async fn null_list_entries_survive_the_primary_key_rebuild() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.lbug");
     let ddl = format!(
-            "CREATE NODE TABLE Memory (id STRING, namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{DIMS}], name STRING, tags STRING[], PRIMARY KEY(name))"
-        );
+        "CREATE NODE TABLE Memory (id STRING, namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{DIMS}], name STRING, tags STRING[], PRIMARY KEY(name))"
+    );
     let row = |id: &str, name: &str, tags: &str| {
         format!(
-                "CREATE (:Memory {{id: '{}', namespace: 'alpha', content: 'c', user_id: 'u', memory_type: 'file', agent_name: 'x', location: 'a', location_lines: '', metadata: '{{}}', embedding: [0.0,0.0,0.0,0.0], name: '{}', tags: {}}})",
-                escape_ladybug_string(id),
-                escape_ladybug_string(name),
-                tags
-            )
+            "CREATE (:Memory {{id: '{}', namespace: 'alpha', content: 'c', user_id: 'u', memory_type: 'file', agent_name: 'x', location: 'a', location_lines: '', metadata: '{{}}', embedding: [0.0,0.0,0.0,0.0], name: '{}', tags: {}}})",
+            escape_ladybug_string(id),
+            escape_ladybug_string(name),
+            tags
+        )
     };
     seed(
-            &db,
-            &ddl,
-            &[
-                "CREATE REL TABLE RELATES_TO (FROM Memory TO Memory, source STRING, tags STRING[])",
-                &row("a", "n-a", "['keep', NULL, 'tail']"),
-                &row("b", "n-b", "['only']"),
-                "MATCH (a:Memory {name: 'n-a'}), (b:Memory {name: 'n-b'}) CREATE (a)-[:RELATES_TO {source: 'alpha', tags: ['edge', NULL]}]->(b)",
-            ],
-        );
+        &db,
+        &ddl,
+        &[
+            "CREATE REL TABLE RELATES_TO (FROM Memory TO Memory, source STRING, tags STRING[])",
+            &row("a", "n-a", "['keep', NULL, 'tail']"),
+            &row("b", "n-b", "['only']"),
+            "MATCH (a:Memory {name: 'n-a'}), (b:Memory {name: 'n-b'}) CREATE (a)-[:RELATES_TO {source: 'alpha', tags: ['edge', NULL]}]->(b)",
+        ],
+    );
 
     let store = open(&db);
     store.init("alpha").await.expect("legacy store opens");
@@ -105,16 +105,16 @@ async fn fixed_width_and_nested_list_nulls_survive_the_rebuild() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.lbug");
     let ddl = format!(
-            "CREATE NODE TABLE Memory (id STRING, namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{DIMS}], name STRING, matrix STRING[][], PRIMARY KEY(name))"
-        );
+        "CREATE NODE TABLE Memory (id STRING, namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{DIMS}], name STRING, matrix STRING[][], PRIMARY KEY(name))"
+    );
     seed(
-            &db,
-            &ddl,
-            &[
-                "CREATE (:Memory {id: 'a', namespace: 'alpha', content: 'c', user_id: 'u', memory_type: 'file', agent_name: 'x', location: 'a', location_lines: '', metadata: '{}', embedding: [1.0, NULL, 3.0, 4.0], name: 'n-a', matrix: [['x', NULL], ['y']]})",
-                "CREATE (:Memory {id: 'b', namespace: 'alpha', content: 'c2', user_id: 'u', memory_type: 'file', agent_name: 'x', location: 'b', location_lines: '', metadata: '{}', embedding: [5.0, 6.0, 7.0, 8.0], name: 'n-b', matrix: [['z']]})",
-            ],
-        );
+        &db,
+        &ddl,
+        &[
+            "CREATE (:Memory {id: 'a', namespace: 'alpha', content: 'c', user_id: 'u', memory_type: 'file', agent_name: 'x', location: 'a', location_lines: '', metadata: '{}', embedding: [1.0, NULL, 3.0, 4.0], name: 'n-a', matrix: [['x', NULL], ['y']]})",
+            "CREATE (:Memory {id: 'b', namespace: 'alpha', content: 'c2', user_id: 'u', memory_type: 'file', agent_name: 'x', location: 'b', location_lines: '', metadata: '{}', embedding: [5.0, 6.0, 7.0, 8.0], name: 'n-b', matrix: [['z']]})",
+        ],
+    );
     let store = open(&db);
     store.init("alpha").await.expect("legacy store opens");
 

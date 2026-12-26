@@ -1,4 +1,7 @@
 use crate::parser::ingest::split_scoped_id;
+use crate::store::ladybug::NamespaceRecoveryEvidence;
+use crate::store::ladybug::QUARANTINE_NAMESPACE;
+use crate::store::ladybug::RowResult;
 use crate::store::ladybug::escape_ladybug_string;
 #[cfg(test)]
 use crate::store::ladybug::fault_injection;
@@ -8,9 +11,6 @@ use crate::store::ladybug::migration_value_string;
 use crate::store::ladybug::namespace_recovery_evidence;
 use crate::store::ladybug::set_namespace_recovery_state;
 use crate::store::ladybug::table_exists_checked;
-use crate::store::ladybug::NamespaceRecoveryEvidence;
-use crate::store::ladybug::RowResult;
-use crate::store::ladybug::QUARANTINE_NAMESPACE;
 use anyhow::Result;
 use lbug::Connection;
 use serde_json::Value;

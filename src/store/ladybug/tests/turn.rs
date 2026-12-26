@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::ladybug::tests::common::{seed_form_scan_fixture, SCAN_FORM_A, SCAN_FORM_B};
+use crate::store::ladybug::tests::common::{SCAN_FORM_A, SCAN_FORM_B, seed_form_scan_fixture};
 pub(in crate::store::ladybug::tests) use support::{
     alias_count, cancel_after_dispatch, expected_busy_message, wait_until,
 };

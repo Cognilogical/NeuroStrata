@@ -23,11 +23,11 @@
 //! day-cadence trigger gets a real `next_due`.
 
 use crate::formal_kernel::{
-    evaluate_procedure_fire, procedure_is_lapsed, procedure_is_untrusted,
-    KernelProcedureFireOutcome, KernelProcedureTrust,
+    KernelProcedureFireOutcome, KernelProcedureTrust, evaluate_procedure_fire, procedure_is_lapsed,
+    procedure_is_untrusted,
 };
 use crate::traits::{SearchResult, VectorStore};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// Mirrors `crate::buffer::ROLLOVER_BYTES`, which is private to that module.
@@ -362,7 +362,7 @@ pub async fn handle_procedure_perform(arguments: Value, store: Arc<dyn VectorSto
                 0,
                 None,
                 "missing 'id': procedure_perform needs the procedure's memory id",
-            )
+            );
         }
     };
 
@@ -406,7 +406,7 @@ pub async fn handle_procedure_perform(arguments: Value, store: Arc<dyn VectorSto
                     0,
                     None,
                     &format!("store error: {e}"),
-                )
+                );
             }
         };
         namespaces.sort();

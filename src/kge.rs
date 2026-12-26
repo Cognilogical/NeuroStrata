@@ -445,11 +445,7 @@ impl KgeModel {
                 distances.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let idx = ((distances.len() as f32 - 1.0) * 0.95).round() as usize;
                 let p95 = distances[idx];
-                if p95 > 1e-6 {
-                    p95
-                } else {
-                    1.0
-                }
+                if p95 > 1e-6 { p95 } else { 1.0 }
             }
         };
 
@@ -672,7 +668,11 @@ pub fn cli_train(
     }
 
     if entity_ids.len() < 2 {
-        tracing::warn!("namespace '{}' has fewer than 2 entities ({}); KGE training using minimal bootstrap pair", scope, entity_ids.len());
+        tracing::warn!(
+            "namespace '{}' has fewer than 2 entities ({}); KGE training using minimal bootstrap pair",
+            scope,
+            entity_ids.len()
+        );
         entity_ids = vec!["entity1".to_string(), "entity2".to_string()];
         edges = vec![];
     }
@@ -894,11 +894,17 @@ mod tests {
     // Argon review checkpoints: env parsing + artifact path (not hidden stubs).
     #[test]
     fn kge_env_parsing_and_artifact_paths() {
-        unsafe { std::env::set_var("NEUROSTRATA_KGE_WEIGHT", "0.25"); }
+        unsafe {
+            std::env::set_var("NEUROSTRATA_KGE_WEIGHT", "0.25");
+        }
         assert!(kge_weight_from_env() - 0.25 < 1e-6);
-        unsafe { std::env::set_var("NEUROSTRATA_KGE_WEIGHT", "0.99"); }
+        unsafe {
+            std::env::set_var("NEUROSTRATA_KGE_WEIGHT", "0.99");
+        }
         assert!(kge_weight_from_env() <= 0.3 + 1e-6);
-        unsafe { std::env::remove_var("NEUROSTRATA_KGE_WEIGHT"); }
+        unsafe {
+            std::env::remove_var("NEUROSTRATA_KGE_WEIGHT");
+        }
         assert!(kge_weight_from_env() - DEFAULT_KGE_WEIGHT < 1e-6);
 
         let (model_path, meta_path) =
@@ -963,7 +969,11 @@ mod tests {
             scope_dir.join("meta.json").exists(),
             "meta.json should exist"
         );
-        unsafe { std::env::remove_var("NEUROSTRATA_KGE_DIR"); }
-        unsafe { std::env::remove_var("NEUROSTRATA_KGE_GRAPH_DIR"); }
+        unsafe {
+            std::env::remove_var("NEUROSTRATA_KGE_DIR");
+        }
+        unsafe {
+            std::env::remove_var("NEUROSTRATA_KGE_GRAPH_DIR");
+        }
     }
 }

@@ -177,11 +177,13 @@ async fn upsert_updates_an_existing_legacy_tilde_taxonomy_row_in_place() {
         .await
         .expect_err("a new tilde taxonomy id must stay refused");
     assert!(err.to_string().starts_with("ERROR [ID]"), "{err}");
-    assert!(store
-        .get("probe", "thesis-team~2eproj--v2")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        store
+            .get("probe", "thesis-team~2eproj--v2")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

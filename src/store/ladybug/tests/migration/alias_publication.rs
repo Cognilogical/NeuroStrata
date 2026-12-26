@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    alias_target, count_memory, insert_row, memory_ddl, open, row_payload, seed, seed_legacy_row,
-    FaultGuard, DIMS,
+    DIMS, FaultGuard, alias_target, count_memory, insert_row, memory_ddl, open, row_payload, seed,
+    seed_legacy_row,
 };
 
 /// Fix 1 (`#408`): a staged generation's upsert keeps its generation-scoped

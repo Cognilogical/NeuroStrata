@@ -21,8 +21,8 @@
 mod generation;
 
 use generation::{
-    generation_key, generation_scoped_id, logical_path_of, sha256_hex, split_scoped_id, symbol_id,
-    NAMESPACE_SEPARATOR,
+    NAMESPACE_SEPARATOR, generation_key, generation_scoped_id, logical_path_of, sha256_hex,
+    split_scoped_id, symbol_id,
 };
 
 /// The physical id is three segments: namespace, generation, logical path.
@@ -77,9 +77,11 @@ fn hashes_are_lowercase_hex_sha256() {
         sha256_hex(b""),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     );
-    assert!(sha256_hex(b"fn main() {}")
-        .chars()
-        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert!(
+        sha256_hex(b"fn main() {}")
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
 }
 
 /// Symbol identity is the body hash, not the start line: moving a definition

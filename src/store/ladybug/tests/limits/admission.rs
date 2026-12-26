@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    capped_test_store, episode_sibling_test_store, retired_test_payload, PROBE_SOURCE,
+    PROBE_SOURCE, capped_test_store, episode_sibling_test_store, retired_test_payload,
 };
 use serde_json::json;
 
@@ -186,9 +186,9 @@ async fn capped_writes_serialize_admission_while_a_write_is_detached() {
         "the second admission must not run while the writer turn is held by the first admission",
     );
     assert!(
-            is_store_busy(&err),
-            "the second admission must report store-busy while queued, not refuse from a stale pre-flight measurement: {err:#}"
-        );
+        is_store_busy(&err),
+        "the second admission must report store-busy while queued, not refuse from a stale pre-flight measurement: {err:#}"
+    );
     assert!(
         !err.to_string().contains("STORE_FULL"),
         "queue wait must not be misreported as store-full: {err:#}"
@@ -328,7 +328,7 @@ async fn the_engine_thread_has_an_alternate_stack_the_handler_can_run_on() {
         .await
         .expect("the engine call finishes");
     assert!(
-            observed >= required,
-            "the engine thread must have an alternate stack of at least {required} bytes, got {observed}"
-        );
+        observed >= required,
+        "the engine thread must have an alternate stack of at least {required} bytes, got {observed}"
+    );
 }

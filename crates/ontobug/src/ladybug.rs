@@ -15,7 +15,7 @@
 //! ```
 
 use crate::error::{Error, Result};
-use crate::registry::{SchemaGraph, SchemaRole, RDF_TYPE};
+use crate::registry::{RDF_TYPE, SchemaGraph, SchemaRole};
 use lbug::{Connection, Database, LogicalType, SystemConfig, Value};
 use oxrdf::{GraphName, GraphNameRef, NamedNode};
 use std::collections::BTreeSet;
@@ -3492,11 +3492,12 @@ mod tests {
         let back = store.load_entries().unwrap();
         assert_eq!(back.len(), 3);
         assert!(back.contains(&entries[0]));
-        assert!(back
-            .iter()
-            .any(|e| e.graph.to_string() == "<https://ex.org/shapes>"
-                && e.role == SchemaRole::Shacl
-                && e.applies_to.is_empty()));
+        assert!(
+            back.iter()
+                .any(|e| e.graph.to_string() == "<https://ex.org/shapes>"
+                    && e.role == SchemaRole::Shacl
+                    && e.applies_to.is_empty())
+        );
         // The default graph round-trips through its label.
         let mut d = SchemaGraph::new(GraphName::DefaultGraph, SchemaRole::Ontology);
         d.applies_to = vec![GraphName::DefaultGraph];
@@ -3553,7 +3554,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let old = std::env::var_os("TMPDIR");
-        unsafe { std::env::set_var("TMPDIR", &root); }
+        unsafe {
+            std::env::set_var("TMPDIR", &root);
+        }
         let result = {
             let g = "<https://ex.org/g>".to_owned();
             let t = oxrdf::Triple {
@@ -3564,9 +3567,13 @@ mod tests {
             store.ingest_quads(&[(g, t)])
         };
         if let Some(v) = old {
-            unsafe { std::env::set_var("TMPDIR", v); }
+            unsafe {
+                std::env::set_var("TMPDIR", v);
+            }
         } else {
-            unsafe { std::env::remove_var("TMPDIR"); }
+            unsafe {
+                std::env::remove_var("TMPDIR");
+            }
         }
         result.unwrap();
         let _ = std::fs::remove_dir_all(&root);
@@ -3616,12 +3623,18 @@ mod tests {
         std::os::unix::fs::symlink(&target, &planted).unwrap();
 
         let old = std::env::var_os("TMPDIR");
-        unsafe { std::env::set_var("TMPDIR", &root); }
+        unsafe {
+            std::env::set_var("TMPDIR", &root);
+        }
         let (dir, path) = LadybugSchemaStore::write_copy_csv(&["h"], &[vec!["v".into()]]).unwrap();
         if let Some(v) = old {
-            unsafe { std::env::set_var("TMPDIR", v); }
+            unsafe {
+                std::env::set_var("TMPDIR", v);
+            }
         } else {
-            unsafe { std::env::remove_var("TMPDIR"); }
+            unsafe {
+                std::env::remove_var("TMPDIR");
+            }
         }
 
         assert_ne!(dir.path(), planted.as_path());

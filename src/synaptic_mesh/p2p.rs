@@ -10,13 +10,13 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use openssl::symm::{decrypt_aead, encrypt_aead, Cipher};
+use openssl::symm::{Cipher, decrypt_aead, encrypt_aead};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
 use crate::synaptic_mesh::frame::{
-    validate_wire_envelope, MeshFrame, SyncHello, TaskLease, MAX_MESH_FRAME_BYTES,
+    MAX_MESH_FRAME_BYTES, MeshFrame, SyncHello, TaskLease, validate_wire_envelope,
 };
 use crate::synaptic_mesh::outbox::Outbox;
 use crate::synaptic_mesh::transport::{

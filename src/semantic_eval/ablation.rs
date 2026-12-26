@@ -10,16 +10,16 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::bench::BenchEmbedder;
 use crate::semantic_eval::metrics::{
+    ArmMetrics, GateReport, QueryCategory, QueryMetrics, RelevanceLabel, RetrievalArm,
     arm_p95_from_query_medians, evaluate_thresholds, ndcg_at, per_query_p95_medians, precision_at,
-    recall_at, relative_gain, summarize_arm, validate_arm_metrics, ArmMetrics, GateReport,
-    QueryCategory, QueryMetrics, RelevanceLabel, RetrievalArm,
+    recall_at, relative_gain, summarize_arm, validate_arm_metrics,
 };
 
 use crate::store::LadybugStore;
@@ -774,7 +774,7 @@ pub async fn run_ablation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     fn bundled_path() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("eval/semantic/retrieval.json")
@@ -824,10 +824,12 @@ mod tests {
             fixture.flat_aliases.get("chekpoint").map(String::as_str),
             Some("checkpoint")
         );
-        assert!(fixture
-            .domains
-            .iter()
-            .any(|d| d.parent.as_deref() == Some("storage")));
+        assert!(
+            fixture
+                .domains
+                .iter()
+                .any(|d| d.parent.as_deref() == Some("storage"))
+        );
         validate_fixture(&fixture).expect("bundled corpus is valid");
         assert_eq!(
             bytes,
@@ -1082,11 +1084,12 @@ mod tests {
                 arm.latency.per_query_medians_ms.len(),
                 fixture.queries.len()
             );
-            assert!(arm
-                .latency
-                .per_query_medians_ms
-                .iter()
-                .all(|v| v.is_finite() && *v >= 0.0));
+            assert!(
+                arm.latency
+                    .per_query_medians_ms
+                    .iter()
+                    .all(|v| v.is_finite() && *v >= 0.0)
+            );
             assert_eq!(
                 arm.latency.arm_p95_ms,
                 crate::semantic_eval::metrics::arm_p95_from_query_medians(
@@ -1132,10 +1135,12 @@ mod tests {
         a4.queries[1].recall_at_5 = 0.65;
         let report = evaluate_thresholds(&a3, &a4, 10, 1000, true, &[]);
         assert_eq!(report.verdict, GateVerdict::Fail);
-        assert!(report
-            .violations
-            .iter()
-            .any(|v| v.code == "p95_overhead_exceeded"));
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.code == "p95_overhead_exceeded")
+        );
         assert_eq!(
             relative_gain(0.0, 0.6),
             0.0,

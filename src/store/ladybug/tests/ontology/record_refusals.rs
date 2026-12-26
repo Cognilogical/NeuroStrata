@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ladybug::tests::ontology::support::{
-    ontology_metadata, ontology_payload, ordinary_payload, test_store, OWL,
+    OWL, ontology_metadata, ontology_payload, ordinary_payload, test_store,
 };
 use crate::store::ontology_catalog::{managed_source_graphs, namespace_projection_scope};
 use serde_json::json;

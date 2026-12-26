@@ -1,3 +1,19 @@
+use super::Arc;
+use super::Connection;
+use super::GraphName;
+use super::KnownIds;
+use super::LadybugStore;
+use super::ManagedBatchAccumulator;
+use super::MemoryPayload;
+use super::ONTOLOGY_MEMORY_TYPE;
+use super::OntologyLoad;
+#[cfg(test)]
+use super::PathBuf;
+use super::QUARANTINE_NAMESPACE;
+use super::Result;
+use super::RowResult;
+use super::Value;
+use super::VectorStore;
 use super::active_index_row;
 use super::active_registry_row_in_conn;
 use super::add_managed_ontology_graph_on_conn;
@@ -23,22 +39,6 @@ use super::rollback_or_report_action;
 use super::strip_vault_provenance;
 use super::table_exists_checked;
 use super::validate_managed_payload;
-use super::Arc;
-use super::Connection;
-use super::GraphName;
-use super::KnownIds;
-use super::LadybugStore;
-use super::ManagedBatchAccumulator;
-use super::MemoryPayload;
-use super::OntologyLoad;
-#[cfg(test)]
-use super::PathBuf;
-use super::Result;
-use super::RowResult;
-use super::Value;
-use super::VectorStore;
-use super::ONTOLOGY_MEMORY_TYPE;
-use super::QUARANTINE_NAMESPACE;
 
 /// One row address as the caller spelled it and the exact spelling its owning
 /// namespace gives it. The action transaction resolves which spelling names a
@@ -1847,7 +1847,16 @@ pub(super) fn conn_upsert_action_row(
         // authoritative, so no unscoped MERGE can relocate it.
         let update_query = format!(
             "MATCH (m:Memory {{id: '{}', namespace: '{}'}}) SET m.content = '{}', m.user_id = '{}', m.memory_type = '{}', m.agent_name = '{}', m.location = '{}', m.location_lines = '{}', m.metadata = '{}', m.embedding = {}",
-            safe_id, safe_ns, safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata, vec_str
+            safe_id,
+            safe_ns,
+            safe_content,
+            safe_user_id,
+            safe_memory_type,
+            safe_agent_name,
+            safe_location,
+            safe_location_lines,
+            safe_metadata,
+            vec_str
         );
         conn.query(&update_query)?;
     } else {
@@ -1855,7 +1864,16 @@ pub(super) fn conn_upsert_action_row(
         // owner), so a plain CREATE lands exactly one row here.
         let insert_query = format!(
             "CREATE (m:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '{}', location: '{}', location_lines: '{}', metadata: '{}', embedding: {}}})",
-            safe_id, safe_ns, safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata, vec_str
+            safe_id,
+            safe_ns,
+            safe_content,
+            safe_user_id,
+            safe_memory_type,
+            safe_agent_name,
+            safe_location,
+            safe_location_lines,
+            safe_metadata,
+            vec_str
         );
         conn.query(&insert_query)?;
     }
@@ -1879,7 +1897,13 @@ pub(super) fn conn_upsert_action_row(
                 to,
                 non_quarantine_predicate("a"),
                 non_quarantine_predicate("b"),
-                edge.rel_type, safe_ns, edge_now, safe_id, safe_ns, edge_now, safe_id
+                edge.rel_type,
+                safe_ns,
+                edge_now,
+                safe_id,
+                safe_ns,
+                edge_now,
+                safe_id
             );
             conn.query(&edge_query)?;
         }

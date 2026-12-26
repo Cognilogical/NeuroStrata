@@ -329,11 +329,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
         4 | 6 | 9 | 11 => 30,
         2 => {
             let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-            if leap {
-                29
-            } else {
-                28
-            }
+            if leap { 29 } else { 28 }
         }
         _ => 0,
     }
@@ -1197,12 +1193,16 @@ mod tests {
             .expect("emitted turtle parses");
         assert_eq!(parsed.len(), 2);
         let rdf_type = oxrdf::vocab::rdf::TYPE;
-        assert!(parsed
-            .iter()
-            .any(|t| t.predicate.as_str() == rdf_type.as_str()));
-        assert!(parsed
-            .iter()
-            .any(|t| t.predicate.as_str() == format!("{NS}hasType")));
+        assert!(
+            parsed
+                .iter()
+                .any(|t| t.predicate.as_str() == rdf_type.as_str())
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|t| t.predicate.as_str() == format!("{NS}hasType"))
+        );
 
         let payload = &batch.memory_payload;
         assert_eq!(payload.memory_type, "fact");

@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::ladybug::tests::common::{restore_wal_env, WAL_ENV_LOCK};
+use crate::store::ladybug::tests::common::{WAL_ENV_LOCK, restore_wal_env};
 use crate::store::ladybug::tests::wal_recovery::checksums_off_scan_with_commit;
 
 /// `#207` V3b: the wiring seam cannot mark the active side consumed.
@@ -10,7 +10,7 @@ use crate::store::ladybug::tests::wal_recovery::checksums_off_scan_with_commit;
 #[test]
 fn an_emptied_active_side_still_refuses_through_the_wiring() {
     use crate::store::wal_accounting::{
-        classify_pair, consumed_sides, SideObservation, SideSet, WalAccounting, WalPairBytes,
+        SideObservation, SideSet, WalAccounting, WalPairBytes, classify_pair, consumed_sides,
     };
 
     let active = SideObservation {
@@ -164,8 +164,12 @@ async fn storage_status_and_no_open_backup_succeed_on_strict_wal_refused_store()
         std::env::var("NEUROSTRATA_STRICT_WAL").ok(),
         std::env::var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL").ok(),
     );
-    unsafe { std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL"); }
-    unsafe { std::env::set_var("NEUROSTRATA_STRICT_WAL", "1"); }
+    unsafe {
+        std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL");
+    }
+    unsafe {
+        std::env::set_var("NEUROSTRATA_STRICT_WAL", "1");
+    }
 
     assert!(
         LadybugStore::with_system_config(&db, 8, verifying_config()).is_err(),

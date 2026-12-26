@@ -1743,10 +1743,12 @@ mod tests {
         );
         // The memory_type summary is what tools/list shows an agent, so it has
         // to name the new type.
-        assert!(v["tool_summaries"]["memory_type"]
-            .as_str()
-            .unwrap()
-            .contains("procedure"));
+        assert!(
+            v["tool_summaries"]["memory_type"]
+                .as_str()
+                .unwrap()
+                .contains("procedure")
+        );
     }
 
     /// v5 access topology: a fact declares the access path it describes, so a

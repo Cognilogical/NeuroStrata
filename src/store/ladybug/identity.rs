@@ -1,9 +1,9 @@
+use super::RowResult;
 use super::escape_ladybug_string;
 use super::inspect_memory_embedding_and_count;
 use super::reconcile_empty_locked_unknown_width;
 use super::split_scoped_id;
 use super::store_has_real_vector;
-use super::RowResult;
 use anyhow::Result;
 use lbug::Connection;
 use std::path::PathBuf;

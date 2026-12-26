@@ -90,11 +90,13 @@ async fn append_record_never_overwrites_or_moves_a_row() {
         .unwrap()
         .expect("the row is still in ns-a");
     assert_eq!(kept.content, "the original row");
-    assert!(store
-        .get("ns-b", "ns-a::guard_event::taken")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        store
+            .get("ns-b", "ns-a::guard_event::taken")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Edges, topology and domain are what `upsert` resolves before writing;

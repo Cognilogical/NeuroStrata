@@ -26,8 +26,8 @@
 use super::outbox::EventOutbox;
 use super::outbox::{MeshCapture, OutboxEntry};
 use super::{
-    with_delivery, BackpressureEvent, BusMetrics, DurableDelivery, EventClass, EventOutboxError,
-    MemorySubscriber, RecursionToken, SubscriberContext, ThalamicPulse,
+    BackpressureEvent, BusMetrics, DurableDelivery, EventClass, EventOutboxError, MemorySubscriber,
+    RecursionToken, SubscriberContext, ThalamicPulse, with_delivery,
 };
 use crate::traits::{MemoryPayload, RelocateOutcome, SearchResult, VectorStore};
 use crate::util::lock_or_err;
@@ -40,7 +40,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::{oneshot, watch, Notify};
+use tokio::sync::{Notify, oneshot, watch};
 
 /// Durable delivery key: `(generation, sequence)`.
 type DeliveryKey = (u64, u64);
@@ -284,7 +284,9 @@ impl Queue {
                     .poison_stranded
                     .fetch_add(stranded, Ordering::Relaxed);
             }
-            tracing::error!("{site}: queue mutex is poisoned; further poison errors from this queue are suppressed: {error}");
+            tracing::error!(
+                "{site}: queue mutex is poisoned; further poison errors from this queue are suppressed: {error}"
+            );
         }
     }
 
@@ -712,7 +714,7 @@ impl ThalamicBus {
                         seq,
                         generation: outbox.generation(),
                         capture,
-                    }))
+                    }));
                 }
                 Err(err) => match class {
                     EventClass::Audit => {

@@ -8,4 +8,4 @@ pub(crate) mod wal_header;
 #[cfg(test)]
 mod ladybug_api_probe;
 
-pub use self::ladybug::{reserve_normative_and_expansion_slots, LadybugStore};
+pub use self::ladybug::{LadybugStore, reserve_normative_and_expansion_slots};

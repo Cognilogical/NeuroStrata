@@ -529,11 +529,7 @@ fn identity_components(path: &Path, fold_case: bool) -> Vec<String> {
     path.components()
         .map(|component| {
             let part = component.as_os_str().to_string_lossy().into_owned();
-            if fold_case {
-                part.to_lowercase()
-            } else {
-                part
-            }
+            if fold_case { part.to_lowercase() } else { part }
         })
         .collect()
 }
@@ -926,7 +922,9 @@ async fn run_child_with_timeout_named(
                 Err(_) => {
                     stdout_task.abort();
                     stderr_task.abort();
-                    warn!("Sandbox: output drains exceeded shared {PIPE_DRAIN_TIMEOUT:?} after child exit; abandoning captured output");
+                    warn!(
+                        "Sandbox: output drains exceeded shared {PIPE_DRAIN_TIMEOUT:?} after child exit; abandoning captured output"
+                    );
                     ((Vec::new(), None), (Vec::new(), None))
                 }
             };
@@ -979,7 +977,9 @@ async fn run_child_with_timeout_named(
                             warn!("Sandbox timeout: {reason}");
                             cleanup_failure = Some(reason);
                         } else if outcome.timed_out {
-                            warn!("Sandbox timeout: container cleanup for {name} exceeded its deadline; killed and reaped the cleanup child");
+                            warn!(
+                                "Sandbox timeout: container cleanup for {name} exceeded its deadline; killed and reaped the cleanup child"
+                            );
                         }
                     }
                     Err(e) => {
@@ -1018,7 +1018,9 @@ async fn reap_after_kill(child: &mut tokio::process::Child, post_wait: Duration)
                     false
                 }
                 Err(_) => {
-                    warn!("Sandbox timeout: child still unreaped after bounded escalation; returning verdict");
+                    warn!(
+                        "Sandbox timeout: child still unreaped after bounded escalation; returning verdict"
+                    );
                     false
                 }
             }
@@ -1139,7 +1141,9 @@ fn remove_container_sync(engine: &str, name: &str, limit: Duration) -> std::io::
                             std::thread::sleep(Duration::from_millis(20));
                         }
                         None => {
-                            warn!("Sandbox cleanup: cleanup child {name} still unreaped after bounded wait");
+                            warn!(
+                                "Sandbox cleanup: cleanup child {name} still unreaped after bounded wait"
+                            );
                             break;
                         }
                     }
@@ -1790,12 +1794,14 @@ mod tests {
                 .as_deref(),
             Some("/Users/alice")
         );
-        assert!(working_directory_refusal_with_home_and_case(
-            "/USERS/ALICE/.SSH/id_ed25519",
-            Some(home),
-            true,
-        )
-        .is_some());
+        assert!(
+            working_directory_refusal_with_home_and_case(
+                "/USERS/ALICE/.SSH/id_ed25519",
+                Some(home),
+                true,
+            )
+            .is_some()
+        );
         assert_eq!(
             working_directory_refusal_with_home_and_case("/Users/alice/project", Some(home), true),
             None
@@ -1826,9 +1832,11 @@ mod tests {
             "queueing must be bounded by the deadline"
         );
         drop(held);
-        assert!(acquire_sandbox_permit(Duration::from_millis(50))
-            .await
-            .is_ok());
+        assert!(
+            acquire_sandbox_permit(Duration::from_millis(50))
+                .await
+                .is_ok()
+        );
     }
 
     #[cfg(unix)]
@@ -2029,13 +2037,17 @@ mod tests {
     #[test]
     fn sync_removal_failure_is_a_cleanup_failure() {
         assert!(sync_cleanup_failure(Ok(true), "c").is_none());
-        assert!(sync_cleanup_failure(Ok(false), "c")
-            .expect("an unsuccessful removal is a failure")
-            .contains("unsuccessful"));
+        assert!(
+            sync_cleanup_failure(Ok(false), "c")
+                .expect("an unsuccessful removal is a failure")
+                .contains("unsuccessful")
+        );
         let err = std::io::Error::other("boom");
-        assert!(sync_cleanup_failure(Err(err), "c")
-            .expect("a spawn failure is a cleanup failure")
-            .contains("boom"));
+        assert!(
+            sync_cleanup_failure(Err(err), "c")
+                .expect("a spawn failure is a cleanup failure")
+                .contains("boom")
+        );
     }
 
     #[cfg(unix)]
@@ -2236,9 +2248,10 @@ mod tests {
         }
         let (data, err) = read_pipe(Some(FailingReader { sent: false })).await;
         assert_eq!(data, b"partial", "bytes read before the error are kept");
-        assert!(err
-            .expect("a pipe read error must be returned")
-            .contains("pipe broke"));
+        assert!(
+            err.expect("a pipe read error must be returned")
+                .contains("pipe broke")
+        );
     }
 
     #[test]

@@ -43,11 +43,11 @@
 #[cfg(test)]
 mod tests {
     use super::super::import::{apply_changed, contains_counter_key, cursor_file};
-    use super::super::outbox::{outbox_dir_for, Outbox, OutboxEntry, OP_ARCHIVED, OP_CREATED};
+    use super::super::outbox::{OP_ARCHIVED, OP_CREATED, Outbox, OutboxEntry, outbox_dir_for};
     use super::super::storage::MeshStorage;
     use crate::store::LadybugStore;
     use crate::traits::{Embedder, MemoryPayload, VectorStore};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;

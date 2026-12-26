@@ -1352,7 +1352,7 @@ pub async fn handle_intake_resolve(
         Some("linked") => Disposition::Linked,
         Some("dismissed") => Disposition::Dismissed,
         _ => {
-            return "ERROR: 'disposition' must be 'created', 'linked', or 'dismissed'.".to_string()
+            return "ERROR: 'disposition' must be 'created', 'linked', or 'dismissed'.".to_string();
         }
     };
 

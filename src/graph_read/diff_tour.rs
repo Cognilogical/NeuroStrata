@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unidiff::PatchSet;
 
-use crate::formal_kernel::{classify_tour_stop, TourStopCategory};
+use crate::formal_kernel::{TourStopCategory, classify_tour_stop};
 use crate::graph_read::locate::{LocateFailedAttempt, LocateRuleSummary, RULE_SUMMARY_MAX_CHARS};
 use crate::rebac::{can_read_memory, resolve_principal};
 use crate::traits::{SearchResult, VectorStore};
@@ -1633,12 +1633,16 @@ mod tests {
         let core_item = &resp.stops[1].items[0];
         assert_eq!(core_item.path, "src/store/ladybug.rs");
         assert_eq!(core_item.symbol.as_deref(), Some("execute_store_query"));
-        assert!(core_item
-            .unchanged_callers
-            .contains(&"src/a.rs::caller".to_string()));
-        assert!(core_item
-            .governing_rule_ids
-            .contains(&"rule-store-safety".to_string()));
+        assert!(
+            core_item
+                .unchanged_callers
+                .contains(&"src/a.rs::caller".to_string())
+        );
+        assert!(
+            core_item
+                .governing_rule_ids
+                .contains(&"rule-store-safety".to_string())
+        );
 
         assert_eq!(resp.stops[2].stop_number, 3);
         assert_eq!(resp.stops[2].category, "surface_and_callers");
@@ -1648,21 +1652,25 @@ mod tests {
         assert_eq!(resp.stops[3].category, "tests_and_docs");
         assert_eq!(resp.stops[3].items[0].path, "tests/integration_test.rs");
 
-        assert!(resp
-            .governing_rules
-            .iter()
-            .any(|r| r.id == "rule-store-safety"));
+        assert!(
+            resp.governing_rules
+                .iter()
+                .any(|r| r.id == "rule-store-safety")
+        );
         assert_eq!(resp.failed_attempts.len(), 1);
         assert_eq!(resp.failed_attempts[0].id, "attempt-store-lock");
 
         // handle_request is tested by test_handle_request in Stop 4, whereas execute_store_query
         // has no direct test caller in Stop 4.
-        assert!(resp
-            .untested_modified_symbols
-            .contains(&"src/store/ladybug.rs::execute_store_query".to_string()));
-        assert!(!resp
-            .untested_modified_symbols
-            .contains(&"src/server.rs::handle_request".to_string()));
+        assert!(
+            resp.untested_modified_symbols
+                .contains(&"src/store/ladybug.rs::execute_store_query".to_string())
+        );
+        assert!(
+            !resp
+                .untested_modified_symbols
+                .contains(&"src/server.rs::handle_request".to_string())
+        );
     }
 
     /// §2.7: a non-admin authenticated caller cannot become admin by putting
@@ -1723,8 +1731,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn diff_tour_resolves_absolute_spans_preserves_display_paths_and_records_canonical_ledger_path(
-    ) {
+    async fn diff_tour_resolves_absolute_spans_preserves_display_paths_and_records_canonical_ledger_path()
+     {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store: Arc<dyn VectorStore> =
             Arc::new(LadybugStore::for_testing(tmp.path().join("db"), 4).expect("store init"));
@@ -1800,10 +1808,12 @@ mod tests {
 
         assert!(response.uningested_files.is_empty());
         assert_eq!(response.total_symbols_touched, 1);
-        assert!(response
-            .governing_rules
-            .iter()
-            .any(|r| r.id == "rule:alpha"));
+        assert!(
+            response
+                .governing_rules
+                .iter()
+                .any(|r| r.id == "rule:alpha")
+        );
 
         let expected_display = crate::parser::ingest::normalize_node_path(&abs_path);
         let touched: Vec<&TourItem> = response
@@ -1813,16 +1823,20 @@ mod tests {
             .filter(|item| item.path == expected_display)
             .collect();
         assert_eq!(touched.len(), 1);
-        assert!(touched[0]
-            .governing_rule_ids
-            .contains(&"rule:alpha".to_string()));
+        assert!(
+            touched[0]
+                .governing_rule_ids
+                .contains(&"rule:alpha".to_string())
+        );
 
         let ledger = crate::task::recorded_graph_queries_for_tests();
         assert!(ledger.iter().any(|(ns, tool, path)| {
             ns == "ns" && tool == "neurostrata_diff_tour" && path == "src/lib.rs"
         }));
-        assert!(!ledger
-            .iter()
-            .any(|(_, tool, path)| { tool == "neurostrata_diff_tour" && path == &abs_path }));
+        assert!(
+            !ledger
+                .iter()
+                .any(|(_, tool, path)| { tool == "neurostrata_diff_tour" && path == &abs_path })
+        );
     }
 }

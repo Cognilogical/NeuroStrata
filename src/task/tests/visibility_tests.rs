@@ -50,12 +50,14 @@ async fn task_block_drops_entries_whose_row_is_restricted() {
     let current = task_payload_without_retired_entries(&store, "probe", &task).await;
     assert_eq!(
         current.metadata["task"]["subagent_prompt_injection"],
-        json!([
-            TASK_BLOCK_ENTRIES_HEADER,
-            "  - [fact] `fact-public` (memory): Anyone may read this.",
-            "- Mandatory Graph-First Lookup Rule: ...",
-        ]
-        .join("\n"))
+        json!(
+            [
+                TASK_BLOCK_ENTRIES_HEADER,
+                "  - [fact] `fact-public` (memory): Anyone may read this.",
+                "- Mandatory Graph-First Lookup Rule: ...",
+            ]
+            .join("\n")
+        )
     );
 }
 
@@ -184,8 +186,8 @@ async fn conceptual_bridges_leave_out_rows_the_caller_may_not_read() {
             ("RELATES_TO", "mem-via", "mem-rule-m2"),
         ] {
             let q = format!(
-                    "MERGE (a:Memory {{id: '{a}'}}), (b:Memory {{id: '{b}'}}) MERGE (a)-[r:{rel} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
-                );
+                "MERGE (a:Memory {{id: '{a}'}}), (b:Memory {{id: '{b}'}}) MERGE (a)-[r:{rel} {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
+            );
             ladybug
                 .with_conn(move |conn| {
                     conn.query(&q)?;

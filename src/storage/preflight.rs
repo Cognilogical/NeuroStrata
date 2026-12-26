@@ -1,7 +1,7 @@
 //! Upgrade preflight: a v3 reparse stages a second copy of the store before it
 //! publishes, so a low-disk host must fail before the walk, not halfway through.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 /// Bytes the staging generation can need while the previous generation is

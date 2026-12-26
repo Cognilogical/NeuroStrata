@@ -401,7 +401,7 @@ pub fn validate_domain_entries(entries: &[Value]) -> Result<(), String> {
                 return Err(format!(
                     "entry {} concept_iri must be a string or null",
                     idx
-                ))
+                ));
             }
         }
 
@@ -544,7 +544,7 @@ pub async fn check_domain(
             return Err(format!(
                 "ERROR [DOMAIN]: {}. Nothing was written.",
                 registry_error_message(namespace, &e)
-            ))
+            ));
         }
     };
 
@@ -747,7 +747,7 @@ pub(crate) async fn write_registry_locked(
             return Some(format!(
                 "ERROR [DOMAIN]: {}. Nothing was written.",
                 registry_error_message(namespace, &e)
-            ))
+            ));
         }
     };
     let mut registry_id = found
@@ -888,7 +888,7 @@ pub(crate) async fn write_registry_locked(
             Ok(None) => {
                 return Some(
                     "the registry row did not stick: it is absent after the write".to_string(),
-                )
+                );
             }
             Err(e) => return Some(format!("the registry row could not be re-read: {}", e)),
         }
@@ -1027,7 +1027,7 @@ pub async fn cache_project_root_unless_marked(
             if cached.is_dir() {
                 match crate::root_marker::find_root_marker(cached) {
                     Ok(Some(found)) if found.config.namespace.eq_ignore_ascii_case(namespace) => {
-                        return
+                        return;
                     }
                     Err((path, reason)) => {
                         tracing::warn!(

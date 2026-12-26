@@ -6,7 +6,7 @@
 //! additive to `task_validate`; nothing computed here is ever copied into a
 //! gate `violations` array.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const W_GRAPH_NO_EXPANSION: &str = "W_GRAPH_NO_EXPANSION";
@@ -612,28 +612,36 @@ mod tests {
         };
 
         let advise = report_for(&mk("advise"));
-        assert!(advise["recommendations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|w| w != W_ONTOLOGY_STRATEGIC_MISS));
-        assert!(advise["unresolved_trigger_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|t| t != T_STRATEGIC));
+        assert!(
+            advise["recommendations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|w| w != W_ONTOLOGY_STRATEGIC_MISS)
+        );
+        assert!(
+            advise["unresolved_trigger_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t != T_STRATEGIC)
+        );
 
         let tree = report_for(&mk("tree"));
-        assert!(tree["recommendations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w == W_ONTOLOGY_STRATEGIC_MISS));
-        assert!(tree["unresolved_trigger_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t == T_STRATEGIC));
+        assert!(
+            tree["recommendations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w == W_ONTOLOGY_STRATEGIC_MISS)
+        );
+        assert!(
+            tree["unresolved_trigger_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t == T_STRATEGIC)
+        );
     }
 
     // Task 13 P1-2: a prescribing receipt never resolves its own prescription.
@@ -820,14 +828,16 @@ mod tests {
             "hops >= 2 must normalize to the prescribed two-hop args"
         );
         assert_eq!(related.ids, vec!["seed".to_string()]);
-        assert!(dispatch_proof(
-            HIGH_BLAST_TOOL,
-            Some("related"),
-            Some(&json!({ "namespace": "NS", "id": "seed", "max_hops": 1 })),
-            Some(T_HIGH_BLAST),
-            "NS"
-        )
-        .is_none());
+        assert!(
+            dispatch_proof(
+                HIGH_BLAST_TOOL,
+                Some("related"),
+                Some(&json!({ "namespace": "NS", "id": "seed", "max_hops": 1 })),
+                Some(T_HIGH_BLAST),
+                "NS"
+            )
+            .is_none()
+        );
         assert!(
             dispatch_proof(
                 DIFF_TOOL,

@@ -24,42 +24,41 @@
 
 // M2 re-exports: the store-turn helpers and the recovery copy helper.
 use crate::store::ladybug::{
-    as_current_caller, copy_regular_file_create_new_0600, current_store_caller, in_background,
-    is_store_busy, is_store_busy_pre_dispatch, store_busy_error_for_test, store_busy_message,
-    with_store_caller, BusyRetry, StoreBusy, BUSY_READ_ATTEMPTS,
+    BUSY_READ_ATTEMPTS, BusyRetry, StoreBusy, as_current_caller, copy_regular_file_create_new_0600,
+    current_store_caller, in_background, is_store_busy, is_store_busy_pre_dispatch,
+    store_busy_error_for_test, store_busy_message, with_store_caller,
 };
 
 // Every other path that was `pub` or `pub(crate)` at the root before M2.
 use crate::store::ladybug::{
-    recovery_arm, ArmRequest, RecoveryArm, RecoveryArmId, StoreCaller, StoreLimits,
-    WriteTimeoutEnvGuard, BUSY_RETRY_WINDOW, DEFAULT_BUFFER_POOL_BYTES, MIN_BUFFER_POOL_BYTES,
-    RECOVERY_ARMS,
+    ArmRequest, BUSY_RETRY_WINDOW, DEFAULT_BUFFER_POOL_BYTES, MIN_BUFFER_POOL_BYTES, RECOVERY_ARMS,
+    RecoveryArm, RecoveryArmId, StoreCaller, StoreLimits, WriteTimeoutEnvGuard, recovery_arm,
 };
 
 // The rest of the root paths that were `pub` or `pub(crate)` at 45b91cbd and
 // still resolve at the root today.
 use crate::store::ladybug::{
+    ActiveGenerations, CallerScope, ENGINE_CALLS_FINISHED, ENGINE_CALLS_STARTED, EdgeSpec,
+    HybridDomainSearchRequest, KnownIds, LadybugStore, MultiFormMemoryRetrieval,
+    OntobugCatalogOnConn, OpenProvenance, QUARANTINE_NAMESPACE, READ_TURNS_BUSY,
+    READ_TURNS_BUSY_TEST_LOCK, STAGING_TTL_SECS, SearchPage, SearchVisibility,
+    TantivyLexicalRequest, VAULT_IMPORTER_AGENT, WRITE_COLLISIONS, WRITES_ABANDONED,
     active_generations_by_source_of, bridge_enrichment_counter_for_tests, edge_specs,
     effective_valid_to, engine_in_flight, engine_stats, escape_ladybug_string, exact_dot_scores,
     extract_row_updated_at_epoch, has_exact_edge_targets, has_foreign_mesh_origin,
     is_active_scoped_row, is_retired_at, managed_projection_probe, parse_valid_to_epoch,
     parse_valid_to_value, reserve_normative_and_expansion_slots,
     reset_bridge_enrichment_counter_for_tests, revalidate_lexical_snapshot_page, row_source_key,
-    search_lexical_paged, set_bridge_enrichment_test_active, ActiveGenerations, CallerScope,
-    EdgeSpec, HybridDomainSearchRequest, KnownIds, LadybugStore, MultiFormMemoryRetrieval,
-    OntobugCatalogOnConn, OpenProvenance, SearchPage, SearchVisibility, TantivyLexicalRequest,
-    ENGINE_CALLS_FINISHED, ENGINE_CALLS_STARTED, QUARANTINE_NAMESPACE, READ_TURNS_BUSY,
-    READ_TURNS_BUSY_TEST_LOCK, STAGING_TTL_SECS, VAULT_IMPORTER_AGENT, WRITES_ABANDONED,
-    WRITE_COLLISIONS,
+    search_lexical_paged, set_bridge_enrichment_test_active,
 };
 
 // M3 re-exports: section 2 of the identity/migration plan, `pub` after the move.
 use crate::store::ladybug::{
-    embedding_identity_refusal_message, needs_primary_key_rebuild, restart_to_apply_message,
     ColumnInfo, EmbeddingIdentityRefusal, LegacyPrimaryKeyMigrationError, MigrationReport,
+    ROW_IDENTITY_AUDIT_BUDGET, ROW_IDENTITY_AUDIT_LOG_SAMPLE, ROW_IDENTITY_AUDIT_PAGE_SIZE,
     RestartToApplyError, RowIdentityAudit, RowIdentityMismatch, RowIdentityMismatchKind,
-    StoreIdentityMarker, ROW_IDENTITY_AUDIT_BUDGET, ROW_IDENTITY_AUDIT_LOG_SAMPLE,
-    ROW_IDENTITY_AUDIT_PAGE_SIZE, STORE_IDENTITY_ID, STORE_IDENTITY_MARKER_VERSION,
+    STORE_IDENTITY_ID, STORE_IDENTITY_MARKER_VERSION, StoreIdentityMarker,
+    embedding_identity_refusal_message, needs_primary_key_rebuild, restart_to_apply_message,
 };
 
 /// The M2 surface: the busy-turn helpers, their caller scope and the

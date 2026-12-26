@@ -1,9 +1,9 @@
 use super::*;
 use crate::store::ladybug::tests::common::registry_payload;
 use crate::store::ladybug::tests::ontology::support::{
-    authoritative_rows, drop_projection, graph_state, ontology_metadata, ontology_payload,
+    OWL, authoritative_rows, drop_projection, graph_state, ontology_metadata, ontology_payload,
     project_registry, registered_graphs_with_prefix, schema_entry_fields, seed_row,
-    store_state_fingerprint, test_store, OWL,
+    store_state_fingerprint, test_store,
 };
 
 #[tokio::test]
@@ -16,8 +16,8 @@ async fn reopen_reconcile_repairs_missing_or_stale_projection_without_mutating_a
     store.init(namespace).await.expect("create schema");
     let memory_id = "probe::onto-repair";
     let ontology = format!(
-            "@prefix owl: <{OWL}> .\n<http://example.org/onto/repair> a owl:Ontology .\n<http://example.org/onto/repair#Class> a owl:Class .\n"
-        );
+        "@prefix owl: <{OWL}> .\n<http://example.org/onto/repair> a owl:Ontology .\n<http://example.org/onto/repair#Class> a owl:Class .\n"
+    );
     store
         .upsert(
             namespace,
@@ -53,8 +53,8 @@ async fn reopen_reconcile_repairs_missing_or_stale_projection_without_mutating_a
 
     // Stale: the authoritative source changed without its projection.
     let changed = format!(
-            "@prefix owl: <{OWL}> .\n<http://example.org/onto/repair> a owl:Ontology .\n<http://example.org/onto/repair#Class> a owl:Class .\n<http://example.org/onto/repair#Other> a owl:Class .\n"
-        );
+        "@prefix owl: <{OWL}> .\n<http://example.org/onto/repair> a owl:Ontology .\n<http://example.org/onto/repair#Class> a owl:Class .\n<http://example.org/onto/repair#Other> a owl:Class .\n"
+    );
     let content = changed.clone();
     store
         .with_conn(move |conn| {

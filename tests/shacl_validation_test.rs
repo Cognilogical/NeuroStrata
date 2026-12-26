@@ -59,11 +59,7 @@ pub mod domain {
                 separator_pending = true;
             }
         }
-        if slug.is_empty() {
-            None
-        } else {
-            Some(slug)
-        }
+        if slug.is_empty() { None } else { Some(slug) }
     }
 }
 
@@ -146,7 +142,7 @@ pub mod store {
                                 format!(
                                     "unsupported ontology schema_role '{other}'; supported: ontology, shacl"
                                 ),
-                            ))
+                            ));
                         }
                     }
                 }
@@ -588,9 +584,11 @@ fn test_memory_shacl_memory_type_validation() {
         .iter()
         .find(|v| v.field == "memory_type")
         .expect("Should have memory_type violation");
-    assert!(memory_type_violation
-        .why
-        .contains("memory_type must be non-empty"));
+    assert!(
+        memory_type_violation
+            .why
+            .contains("memory_type must be non-empty")
+    );
 }
 
 #[test]
@@ -616,9 +614,11 @@ fn test_memory_shacl_metadata_object_validation() {
         .iter()
         .find(|v| v.field == "metadata")
         .expect("Should have metadata violation");
-    assert!(metadata_violation
-        .why
-        .contains("metadata must be an object or null"));
+    assert!(
+        metadata_violation
+            .why
+            .contains("metadata must be an object or null")
+    );
 }
 
 #[test]
@@ -636,9 +636,11 @@ fn test_memory_shacl_rule_source_validation() {
         .iter()
         .find(|v| v.field == "metadata.source")
         .expect("Should have source violation");
-    assert!(source_violation
-        .why
-        .contains("source is required for a rule"));
+    assert!(
+        source_violation
+            .why
+            .contains("source is required for a rule")
+    );
 }
 
 #[test]

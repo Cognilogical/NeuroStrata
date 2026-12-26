@@ -90,7 +90,7 @@
 //! This module is pure: it never touches the filesystem. Callers measure bytes
 //! and scan bytes, then ask [`classify_pair`].
 
-use crate::store::wal_header::{read_header, HeaderRead};
+use crate::store::wal_header::{HeaderRead, read_header};
 
 /// `WALRecordType::BEGIN_TRANSACTION_RECORD` (`wal_record_base.h:21`).
 pub const BEGIN_TRANSACTION_RECORD_TYPE: u8 = 1;
@@ -956,7 +956,7 @@ fn classify_side_with(
         None => {
             return SideVerdict::Unknown {
                 reason: UnknownReason::CommitEvidenceUnreadable,
-            }
+            };
         }
     };
     // A scan of zero bytes cannot account for `pre > 0`: the caller must scan
@@ -2881,7 +2881,7 @@ mod tests {
             None => {
                 return SideVerdict::Unknown {
                     reason: UnknownReason::CommitEvidenceUnreadable,
-                }
+                };
             }
         };
         if foreign && !matches!(evidence, CommitEvidence::Unknown) {

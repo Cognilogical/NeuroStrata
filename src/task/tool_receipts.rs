@@ -8,7 +8,7 @@
 //! SHA-256 digests are written.
 
 use fs2::FileExt as _;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 #[cfg(unix)]

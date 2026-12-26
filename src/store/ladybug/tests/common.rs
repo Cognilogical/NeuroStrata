@@ -5,9 +5,9 @@ pub(in crate::store::ladybug::tests) use ontology_projection::{
 use serde_json::json;
 use std::time::Duration;
 pub(in crate::store::ladybug::tests) use store_migration::{
-    alias_target, count_memory, insert_row, insert_row_with_location, memory_ddl, open,
-    publication_fixture, query_count, rel_table_ddl, row_location, row_payload, seed, seed_config,
-    seed_legacy_row, stored_int, stored_metadata, stored_namespace, FaultGuard, DIMS,
+    DIMS, FaultGuard, alias_target, count_memory, insert_row, insert_row_with_location, memory_ddl,
+    open, publication_fixture, query_count, rel_table_ddl, row_location, row_payload, seed,
+    seed_config, seed_legacy_row, stored_int, stored_metadata, stored_namespace,
 };
 
 mod ontology_projection;
@@ -162,14 +162,14 @@ pub(in crate::store::ladybug::tests) async fn seed_foreign_prefixed_row(
     payload: &MemoryPayload,
 ) {
     let query = format!(
-            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
-            escape_ladybug_string(id),
-            escape_ladybug_string(namespace),
-            escape_ladybug_string(&payload.content),
-            escape_ladybug_string(&payload.user_id),
-            escape_ladybug_string(&payload.memory_type),
-            escape_ladybug_string(&payload.metadata.to_string()),
-        );
+        "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+        escape_ladybug_string(id),
+        escape_ladybug_string(namespace),
+        escape_ladybug_string(&payload.content),
+        escape_ladybug_string(&payload.user_id),
+        escape_ladybug_string(&payload.memory_type),
+        escape_ladybug_string(&payload.metadata.to_string()),
+    );
     store
         .with_conn(move |conn| {
             conn.query(&query)?;
@@ -545,7 +545,9 @@ pub(in crate::store::ladybug::tests) fn read_sidecar(db: &std::path::Path) -> se
 /// file-based tests pin it out of the way and restore it after.
 pub(crate) fn without_model_env() -> Option<String> {
     let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-    unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
+    unsafe {
+        std::env::remove_var("NEUROSTRATA_MODEL");
+    }
     previous
 }
 
@@ -744,8 +746,12 @@ pub(crate) fn allow_unverified_wal_recovery() -> (Option<String>, Option<String>
         std::env::var("NEUROSTRATA_STRICT_WAL").ok(),
         std::env::var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL").ok(),
     );
-    unsafe { std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL"); }
-    unsafe { std::env::set_var("NEUROSTRATA_STRICT_WAL", "0"); }
+    unsafe {
+        std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL");
+    }
+    unsafe {
+        std::env::set_var("NEUROSTRATA_STRICT_WAL", "0");
+    }
     previous
 }
 
@@ -849,8 +855,8 @@ pub(in crate::store::ladybug::tests) async fn searchable_store() -> (tempfile::T
 }
 
 /// `seed` matches the query vector and `linked` hangs off it.
-pub(in crate::store::ladybug::tests) async fn store_with_a_linked_row(
-) -> (tempfile::TempDir, LadybugStore) {
+pub(in crate::store::ladybug::tests) async fn store_with_a_linked_row()
+-> (tempfile::TempDir, LadybugStore) {
     let (dir, store) = fresh_store().await;
     store.init("probe").await.unwrap();
     for (id, vector, metadata) in [

@@ -12,8 +12,8 @@ use openssl::pkey::{PKey, Private};
 use crate::synaptic_mesh::attention::AttentionFilter;
 use crate::synaptic_mesh::conflict::{self, ConflictKind};
 use crate::synaptic_mesh::frame::{
-    strip_procedure_runtime_counters, validate_egress_candidate, validate_ingress_frame, MeshFrame,
-    MeshPayloadKind, SovereigntyGateError, SyncHello, TaskMeshAction,
+    MeshFrame, MeshPayloadKind, SovereigntyGateError, SyncHello, TaskMeshAction,
+    strip_procedure_runtime_counters, validate_egress_candidate, validate_ingress_frame,
 };
 use crate::synaptic_mesh::outbox::Outbox;
 use crate::synaptic_mesh::record::MeshRecord;
@@ -686,7 +686,7 @@ mod tests {
     use crate::synaptic_mesh::outbox::Outbox;
     use crate::synaptic_mesh::p2p::P2pMeshTransport;
     use crate::synaptic_mesh::record::{
-        Lifecycle, LifecycleState, MeshRecord, MESH_RECORD_SCHEMA_VERSION,
+        Lifecycle, LifecycleState, MESH_RECORD_SCHEMA_VERSION, MeshRecord,
     };
     use chrono::Utc;
     use std::collections::BTreeMap;
@@ -1093,15 +1093,17 @@ mod tests {
         );
 
         // 5. handle_sync_hello rejects wrong mesh_id or epoch
-        assert!(reactor_a
-            .handle_sync_hello(&SyncHello {
-                node_id: did_b,
-                mesh_id: "wrong-mesh".into(),
-                epoch: 1,
-                peer_cursors: BTreeMap::new(),
-                endpoint: None,
-            })
-            .is_err());
+        assert!(
+            reactor_a
+                .handle_sync_hello(&SyncHello {
+                    node_id: did_b,
+                    mesh_id: "wrong-mesh".into(),
+                    epoch: 1,
+                    peer_cursors: BTreeMap::new(),
+                    endpoint: None,
+                })
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1480,16 +1482,20 @@ mod tests {
                         && r.content == serde_json::json!("supersede rule v1")
                 })
                 .expect("losing edit preserved as a new Active record");
-            assert!(preserved
-                .relationships
-                .iter()
-                .any(|r| { r.kind == "references" && r.target == sw_id }));
+            assert!(
+                preserved
+                    .relationships
+                    .iter()
+                    .any(|r| { r.kind == "references" && r.target == sw_id })
+            );
         }
         let overlay = crate::synaptic_mesh::conflict::load_overlay(&conflicts_b);
-        assert!(overlay
-            .conflicts
-            .iter()
-            .any(|e| e.id == sw_id.to_string() && e.kind == ConflictKind::Preserved));
+        assert!(
+            overlay
+                .conflicts
+                .iter()
+                .any(|e| e.id == sw_id.to_string() && e.kind == ConflictKind::Preserved)
+        );
         assert_eq!(
             overlay
                 .conflicts

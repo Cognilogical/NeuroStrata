@@ -17,7 +17,7 @@ pub mod render;
 pub mod service;
 pub mod source;
 
-pub use self::model::{ContextItem, CONTEXT_PLAN_SCHEMA_VERSION};
+pub use self::model::{CONTEXT_PLAN_SCHEMA_VERSION, ContextItem};
 #[cfg(test)]
 pub use self::model::{ContextRequest, EgressPolicy, SourceIdentity};
 pub use self::plan::Budget;

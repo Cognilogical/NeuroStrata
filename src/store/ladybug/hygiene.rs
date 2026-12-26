@@ -22,16 +22,16 @@ pub(crate) fn hygiene_meta_archived_inner(meta_str: &str) -> bool {
         .unwrap_or(false)
 }
 
+use super::Connection;
+use super::HashMap;
+use super::HashSet;
+use super::QUARANTINE_NAMESPACE;
+use super::Result;
+use super::RowResult;
 use super::escape_ladybug_string;
 use super::exact_target_exists;
 use super::hygiene_meta_archived;
 use super::resolve_target_on_write;
-use super::Connection;
-use super::HashMap;
-use super::HashSet;
-use super::Result;
-use super::RowResult;
-use super::QUARANTINE_NAMESPACE;
 
 impl<'a, 'db> LiveView<'a, 'db> {
     pub(super) fn new(conn: &'a Connection<'db>, namespace: &'a str) -> Self {

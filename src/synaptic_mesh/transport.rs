@@ -75,7 +75,7 @@ pub trait MeshTransport: Send + Sync {
 
     /// Request missing frames from peers or local outbox based on `hello.peer_cursors`.
     async fn request_catchup(&self, hello: SyncHello)
-        -> Result<Vec<MeshFrame>, MeshTransportError>;
+    -> Result<Vec<MeshFrame>, MeshTransportError>;
 
     /// Deterministically arbitrate or renew a distributed Central Executive task lease.
     async fn acquire_or_renew_lease(

@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1318,9 +1318,10 @@ mod tests {
         let err = rt
             .block_on(c.resolve_slice("jp", "/etc/passwd", 0, 10, 1024))
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("must be relative to workspace root"));
+        assert!(
+            err.to_string()
+                .contains("must be relative to workspace root")
+        );
         let req = ExternalEffectRequest {
             pointer_id: "../outside.json".into(),
             operation: "append".into(),

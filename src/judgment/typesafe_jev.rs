@@ -255,7 +255,9 @@ mod tests {
     /// sent when the egress opt-in and api_key requirements are unmet.
     #[tokio::test]
     async fn remote_base_url_fails_closed_without_egress_authorization() {
-        unsafe { std::env::set_var("NEUROSTRATA_ALLOW_REMOTE_EGRESS", "0"); }
+        unsafe {
+            std::env::set_var("NEUROSTRATA_ALLOW_REMOTE_EGRESS", "0");
+        }
         let provider = remote_provider();
 
         let err = provider

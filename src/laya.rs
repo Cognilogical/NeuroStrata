@@ -2,7 +2,7 @@
 //! `laya_pair_v1` feature schema, hand-rolled ONNX graph encoding/validation,
 //! and active-manifest lookup. Keeping it outside both modules avoids a
 //! judgment↔learning dependency and single-sources the feature names.
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::path::{Path, PathBuf};
 
 /// Canonical name of the 6-feature pairwise schema. A calibration file that

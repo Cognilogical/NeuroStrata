@@ -4,12 +4,12 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 use crate::judgment::laya_onnx::{LocalTrainingRuntime, ModelVersion};
 use crate::laya::{
-    build_calibrated_linear_onnx, LAYA_PAIR_FEATURE_NAMES, LAYA_PAIR_FEATURE_SCHEMA_V1,
+    LAYA_PAIR_FEATURE_NAMES, LAYA_PAIR_FEATURE_SCHEMA_V1, build_calibrated_linear_onnx,
 };
 
 /// Every `laya_pair_v1` feature is a similarity or ratio in [0, 1]. Out-of-range
@@ -1179,15 +1179,17 @@ mod tests {
                 .unwrap(),
             TrainingJobState::ProxyShadow
         );
-        assert!(t
-            .transition(&TrainingJobState::Promoted, TrainingJobState::Training)
-            .is_err()); // terminal
-        assert!(t
-            .transition(
+        assert!(
+            t.transition(&TrainingJobState::Promoted, TrainingJobState::Training)
+                .is_err()
+        ); // terminal
+        assert!(
+            t.transition(
                 &TrainingJobState::WaitingForData,
                 TrainingJobState::Promoted
             )
-            .is_err()); // invalid
+            .is_err()
+        ); // invalid
     }
 
     #[test]
@@ -1263,8 +1265,8 @@ mod tests {
 
     #[tokio::test]
     async fn builtin_train_candidate_produces_valid_onnx_bundle() {
-        use crate::judgment::laya_onnx::LayaOnnxProvider;
         use crate::judgment::JudgmentProvider;
+        use crate::judgment::laya_onnx::LayaOnnxProvider;
         let tmp_dir = tempfile::tempdir().unwrap();
         let t = Trainer::new(Arc::new(LocalTrainingRuntime {
             python: PathBuf::from("python"),
@@ -1307,10 +1309,11 @@ mod tests {
         };
         let judgments = provider.judge_duplicates(&mem, &[cand]).await.unwrap();
         assert!(!judgments.is_empty());
-        assert!(judgments.iter().any(|j| j
-            .reason
-            .as_ref()
-            .is_some_and(|r| r.contains("laya-onnx-model-logit"))));
+        assert!(judgments.iter().any(|j| {
+            j.reason
+                .as_ref()
+                .is_some_and(|r| r.contains("laya-onnx-model-logit"))
+        }));
     }
 
     #[test]

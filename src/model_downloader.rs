@@ -6,7 +6,7 @@
 ///
 /// Designed to be reused by any judgment provider (Laya ONNX, future onnx
 /// weights, custom inference binaries) without per-provider logic.
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -347,12 +347,14 @@ mod tests {
         std::fs::write(&src, b"model-bytes").unwrap();
         let out = tmp.join("out.bin");
         let url = format!("file://{}", src.display());
-        assert!(fetch_model(
-            &url,
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            &out
-        )
-        .is_err());
+        assert!(
+            fetch_model(
+                &url,
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                &out
+            )
+            .is_err()
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -371,8 +373,8 @@ mod tests {
 
     #[test]
     fn fetch_from_registry_extracts_local_archive() {
-        use flate2::write::GzEncoder;
         use flate2::Compression;
+        use flate2::write::GzEncoder;
         use sha2::{Digest, Sha256};
         use tar::Builder;
 
@@ -422,8 +424,8 @@ mod tests {
 
     #[test]
     fn extract_tar_gz_writes_member() {
-        use flate2::write::GzEncoder;
         use flate2::Compression;
+        use flate2::write::GzEncoder;
 
         use tar::Builder;
 
@@ -454,8 +456,8 @@ mod tests {
 
     #[test]
     fn extract_tar_gz_rejects_symlink() {
-        use flate2::write::GzEncoder;
         use flate2::Compression;
+        use flate2::write::GzEncoder;
         use tar::Builder;
 
         let tmp = std::env::temp_dir().join("ns-tar-symlink");

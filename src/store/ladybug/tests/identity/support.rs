@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    read_sidecar, serving_descriptor_for, store_state_fixture, store_state_payload,
-    StoreStateFixture,
+    StoreStateFixture, read_sidecar, serving_descriptor_for, store_state_fixture,
+    store_state_payload,
 };
 
 /// A remote embedders.json entry at the fixture width: base_url
@@ -139,19 +139,21 @@ pub(in crate::store::ladybug::tests) fn attestation_node_ddl(width: usize) -> St
     // Mirrors `memory_table_ddl`: the recreation DDL names the
     // serving width, so the drop/recreate leg exercised here is
     // the production one.
-    format!("CREATE NODE TABLE Memory (id STRING, namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{width}], PRIMARY KEY (id))")
+    format!(
+        "CREATE NODE TABLE Memory (id STRING, namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{width}], PRIMARY KEY (id))"
+    )
 }
 
 /// All five production rel tables (#83, #88): the attestation
 /// fixture mirrors the schema `memory_table_ddl` creates, so the
 /// drop/recreate leg exercised here is the production one.
 pub(in crate::store::ladybug::tests) const ATTESTATION_REL_DDLS: [&str; 5] = [
-        "CREATE REL TABLE RELATES_TO (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)",
-        "CREATE REL TABLE CONTAINS (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)",
-        "CREATE REL TABLE GOVERNS (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)",
-        "CREATE REL TABLE EXTRACTED_FROM (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)",
-        "CREATE REL TABLE DEPENDS_ON (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)",
-    ];
+    "CREATE REL TABLE RELATES_TO (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)",
+    "CREATE REL TABLE CONTAINS (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)",
+    "CREATE REL TABLE GOVERNS (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)",
+    "CREATE REL TABLE EXTRACTED_FROM (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)",
+    "CREATE REL TABLE DEPENDS_ON (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)",
+];
 
 /// The physical width of `Memory.embedding` as the engine's
 /// catalog reports it for an already-open store.

@@ -40,12 +40,12 @@ pub mod registry;
 pub mod validate;
 
 pub use catalog::{
-    default_registry_path, format_of, parse_graph, parse_targets, sha256_hex, AddOnRequest,
-    AddOptions, Catalog, Drift, ValidateOptions, Validation,
+    AddOnRequest, AddOptions, Catalog, Drift, ValidateOptions, Validation, default_registry_path,
+    format_of, parse_graph, parse_targets, sha256_hex,
 };
 pub use diff::{
-    diff_ontologies, generate_cypher_ddl, OntologyClassDiff, OntologyDiff, OntologyEdgeDiff,
-    OntologyPropertyDiff,
+    OntologyClassDiff, OntologyDiff, OntologyEdgeDiff, OntologyPropertyDiff, diff_ontologies,
+    generate_cypher_ddl,
 };
 pub use error::{Error, Result};
 pub use ladybug::{LadybugSchemaStore, NamespaceInfo, Projected, TripleRow};
@@ -54,15 +54,15 @@ pub use registry::{SchemaGraph, SchemaRole};
 pub use oxigraph;
 
 pub use validate::{
-    extract_shacl_shapes, shacl_turtle, ExtractedShaclProperty, ExtractedShaclShape, Finding, Mode,
-    Report, ShexResult,
+    ExtractedShaclProperty, ExtractedShaclShape, Finding, Mode, Report, ShexResult,
+    extract_shacl_shapes, shacl_turtle,
 };
 
 #[cfg(test)]
 mod diff_export_tests {
     use crate::{
-        diff_ontologies, generate_cypher_ddl, OntologyClassDiff, OntologyDiff, OntologyEdgeDiff,
-        OntologyPropertyDiff,
+        OntologyClassDiff, OntologyDiff, OntologyEdgeDiff, OntologyPropertyDiff, diff_ontologies,
+        generate_cypher_ddl,
     };
 
     /// Diff value types must be reachable at the crate root, not only inside the

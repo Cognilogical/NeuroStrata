@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    generation_payload, publish_fixture_generation, result_ids, retired_test_payload,
-    retired_test_store, PROBE_SOURCE,
+    PROBE_SOURCE, generation_payload, publish_fixture_generation, result_ids, retired_test_payload,
+    retired_test_store,
 };
 use crate::store::ladybug::tests::lexical::support::tantivy_exclusion_payload;
 use serde_json::json;

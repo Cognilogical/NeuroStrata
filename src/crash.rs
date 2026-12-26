@@ -445,11 +445,7 @@ mod unix_impl {
     fn epoch_seconds() -> u64 {
         // SAFETY: a null pointer asks for the time only.
         let now = unsafe { libc::time(std::ptr::null_mut()) };
-        if now > 0 {
-            now as u64
-        } else {
-            0
-        }
+        if now > 0 { now as u64 } else { 0 }
     }
 
     /// Append bytes, or give up if the buffer is full.

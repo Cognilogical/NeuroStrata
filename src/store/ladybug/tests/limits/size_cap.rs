@@ -1,8 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    allow_unverified_wal_recovery, cap_test_limits, capped_test_store,
-    plant_recoverable_wal_with_corrupted_tail, restore_wal_env, retired_test_payload, CAP_ENV_LOCK,
-    WAL_ENV_LOCK,
+    CAP_ENV_LOCK, WAL_ENV_LOCK, allow_unverified_wal_recovery, cap_test_limits, capped_test_store,
+    plant_recoverable_wal_with_corrupted_tail, restore_wal_env, retired_test_payload,
 };
 use serde_json::json;
 

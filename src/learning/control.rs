@@ -234,10 +234,12 @@ mod tests {
             action: LearningControlAction::Reset,
             purge_observations: true,
         };
-        assert!(apply_control_at(&temp_root(), &req)
-            .err()
-            .unwrap()
-            .contains("purge_observations is rejected while running"));
+        assert!(
+            apply_control_at(&temp_root(), &req)
+                .err()
+                .unwrap()
+                .contains("purge_observations is rejected while running")
+        );
     }
 
     #[test]
@@ -405,8 +407,10 @@ mod offline_purge_tests {
                 .unwrap();
         assert_eq!(status.observation_count, 0);
         assert_eq!(status.labeled_pair_count, 0);
-        assert!(std::fs::read_to_string(dir.join("control.json"))
-            .unwrap()
-            .contains("\"action\""));
+        assert!(
+            std::fs::read_to_string(dir.join("control.json"))
+                .unwrap()
+                .contains("\"action\"")
+        );
     }
 }

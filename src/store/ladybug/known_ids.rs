@@ -1,6 +1,6 @@
+use super::GenerationScope;
 use super::known_id_namespace;
 use super::known_path_candidate;
-use super::GenerationScope;
 
 /// The ids a namespace actually holds, indexed so a declaration can be resolved
 /// without scanning them.
@@ -130,7 +130,9 @@ impl<'a> KnownIds<'a> {
                     settled,
                 } => {
                     if settled || !generations.is_empty() {
-                        if let Some((_, generation_no, _)) = crate::parser::ingest::split_scoped_id(id) {
+                        if let Some((_, generation_no, _)) =
+                            crate::parser::ingest::split_scoped_id(id)
+                        {
                             if !generations.contains(&generation_no) {
                                 continue; // history, not a live target
                             }

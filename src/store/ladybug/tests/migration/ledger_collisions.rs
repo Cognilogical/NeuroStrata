@@ -95,16 +95,16 @@ async fn an_unsafe_rebuild_ledger_identifier_refuses_the_open() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.lbug");
     seed(
-            &db,
-            rebuild_state_ddl(),
-            &[
-                "CREATE (:RebuildState408 {artifact: 'Memory; DROP TABLE Victim', original: 'Memory', phase: 'scratch'})",
-                "CREATE NODE TABLE Victim (id STRING, note STRING, PRIMARY KEY(id))",
-                "CREATE (:Victim {id: 'keep', note: 'keep'})",
-                "CREATE NODE TABLE Memory__rebuild408 (id STRING, note STRING, PRIMARY KEY(id))",
-                "CREATE (:Memory__rebuild408 {id: 'user', note: 'keep'})",
-            ],
-        );
+        &db,
+        rebuild_state_ddl(),
+        &[
+            "CREATE (:RebuildState408 {artifact: 'Memory; DROP TABLE Victim', original: 'Memory', phase: 'scratch'})",
+            "CREATE NODE TABLE Victim (id STRING, note STRING, PRIMARY KEY(id))",
+            "CREATE (:Victim {id: 'keep', note: 'keep'})",
+            "CREATE NODE TABLE Memory__rebuild408 (id STRING, note STRING, PRIMARY KEY(id))",
+            "CREATE (:Memory__rebuild408 {id: 'user', note: 'keep'})",
+        ],
+    );
     let store = open(&db);
     let error = store
         .init("alpha")

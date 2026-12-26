@@ -13,10 +13,10 @@
 //! this explicitly via `rule_selection`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use oxrdf::{Dataset, NamedNode, Term, Triple};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -656,10 +656,22 @@ mod tests {
 
     #[tokio::test]
     async fn ask_true_and_false_compare_expected_value() {
-        let f = fixture("none", "<urn:neurostrata:eval:a> <urn:neurostrata:eval:p> <urn:neurostrata:eval:b> .\n", vec![
-            ask("t", "ASK { <urn:neurostrata:eval:a> <urn:neurostrata:eval:p> <urn:neurostrata:eval:b> }", true),
-            ask("f", "ASK { <urn:neurostrata:eval:b> <urn:neurostrata:eval:p> <urn:neurostrata:eval:a> }", false),
-        ]);
+        let f = fixture(
+            "none",
+            "<urn:neurostrata:eval:a> <urn:neurostrata:eval:p> <urn:neurostrata:eval:b> .\n",
+            vec![
+                ask(
+                    "t",
+                    "ASK { <urn:neurostrata:eval:a> <urn:neurostrata:eval:p> <urn:neurostrata:eval:b> }",
+                    true,
+                ),
+                ask(
+                    "f",
+                    "ASK { <urn:neurostrata:eval:b> <urn:neurostrata:eval:p> <urn:neurostrata:eval:a> }",
+                    false,
+                ),
+            ],
+        );
         let r = run(&f).await;
         assert_eq!(r.verdict, "PASS");
         assert_pass(&r, "t");
@@ -748,9 +760,21 @@ mod tests {
     #[tokio::test]
     async fn rdfs_subclass_and_owl_inverse_transitive_use_certified_materialization() {
         let qs = vec![
-            ask("sub", "ASK { <urn:neurostrata:eval:mem:alpha> rdf:type <urn:neurostrata:eval:class:CognitiveArtifact> }", true),
-            ask("inv", "ASK { <urn:neurostrata:eval:node:bob> <urn:neurostrata:eval:prop:child> <urn:neurostrata:eval:node:alice> }", true),
-            ask("trp", "ASK { <urn:neurostrata:eval:node:core> <urn:neurostrata:eval:prop:partOf> <urn:neurostrata:eval:node:system> }", true),
+            ask(
+                "sub",
+                "ASK { <urn:neurostrata:eval:mem:alpha> rdf:type <urn:neurostrata:eval:class:CognitiveArtifact> }",
+                true,
+            ),
+            ask(
+                "inv",
+                "ASK { <urn:neurostrata:eval:node:bob> <urn:neurostrata:eval:prop:child> <urn:neurostrata:eval:node:alice> }",
+                true,
+            ),
+            ask(
+                "trp",
+                "ASK { <urn:neurostrata:eval:node:core> <urn:neurostrata:eval:prop:partOf> <urn:neurostrata:eval:node:system> }",
+                true,
+            ),
         ];
         let r = run(&fixture("owl-rl", BASE_NQ, qs)).await;
         assert_eq!(r.verdict, "PASS");
@@ -766,9 +790,15 @@ mod tests {
 
     #[tokio::test]
     async fn uncertified_materialization_fails_whole_fixture() {
-        let f = fixture("owl-rl", BASE_NQ, vec![
-            ask("sub", "ASK { <urn:neurostrata:eval:mem:alpha> rdf:type <urn:neurostrata:eval:class:CognitiveArtifact> }", true),
-        ]);
+        let f = fixture(
+            "owl-rl",
+            BASE_NQ,
+            vec![ask(
+                "sub",
+                "ASK { <urn:neurostrata:eval:mem:alpha> rdf:type <urn:neurostrata:eval:class:CognitiveArtifact> }",
+                true,
+            )],
+        );
         let limits = Limits {
             max_inferred_triples: 0,
             ..Limits::default()
@@ -914,14 +944,16 @@ mod tests {
 
         // RDF-star provenance is persisted in the receipt, not discarded.
         assert!(!ev.rdf_star_annotations.is_empty());
-        assert!(ev
-            .rdf_star_annotations
-            .iter()
-            .any(|a| a.contains("derivedByRule")));
-        assert!(ev
-            .rdf_star_annotations
-            .iter()
-            .any(|a| a.contains("certificateHash")));
+        assert!(
+            ev.rdf_star_annotations
+                .iter()
+                .any(|a| a.contains("derivedByRule"))
+        );
+        assert!(
+            ev.rdf_star_annotations
+                .iter()
+                .any(|a| a.contains("certificateHash"))
+        );
     }
 
     #[test]
@@ -943,11 +975,27 @@ mod tests {
     #[tokio::test]
     async fn forbidden_query_forms_rejected_before_evaluation() {
         let cases = vec![
-            ("svc", "ASK { SERVICE <http://example.org/sparql> { ?s ?p ?o } }", "SERVICE"),
-            ("construct", "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }", "query form"),
-            ("describe", "DESCRIBE <urn:neurostrata:eval:a>", "query form"),
+            (
+                "svc",
+                "ASK { SERVICE <http://example.org/sparql> { ?s ?p ?o } }",
+                "SERVICE",
+            ),
+            (
+                "construct",
+                "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }",
+                "query form",
+            ),
+            (
+                "describe",
+                "DESCRIBE <urn:neurostrata:eval:a>",
+                "query form",
+            ),
             ("delete", "DELETE WHERE { ?s ?p ?o }", "INSERT/DELETE"),
-            ("insert", "INSERT DATA { <urn:neurostrata:eval:x> <urn:neurostrata:eval:p> <urn:neurostrata:eval:y> }", "INSERT/DELETE"),
+            (
+                "insert",
+                "INSERT DATA { <urn:neurostrata:eval:x> <urn:neurostrata:eval:p> <urn:neurostrata:eval:y> }",
+                "INSERT/DELETE",
+            ),
         ];
         let mut qs = Vec::new();
         for (id, sparql, _) in &cases {
@@ -962,10 +1010,22 @@ mod tests {
 
     #[tokio::test]
     async fn budgets_fail_closed() {
-        let f = fixture("owl-rl", BASE_NQ, vec![
-            ask("sub", "ASK { <urn:neurostrata:eval:mem:alpha> rdf:type <urn:neurostrata:eval:class:CognitiveArtifact> }", true),
-            ask("union", "ASK { { <urn:neurostrata:eval:a> <urn:neurostrata:eval:p> <urn:neurostrata:eval:b> } UNION { <urn:neurostrata:eval:c> <urn:neurostrata:eval:p> <urn:neurostrata:eval:d> } }", true),
-        ]);
+        let f = fixture(
+            "owl-rl",
+            BASE_NQ,
+            vec![
+                ask(
+                    "sub",
+                    "ASK { <urn:neurostrata:eval:mem:alpha> rdf:type <urn:neurostrata:eval:class:CognitiveArtifact> }",
+                    true,
+                ),
+                ask(
+                    "union",
+                    "ASK { { <urn:neurostrata:eval:a> <urn:neurostrata:eval:p> <urn:neurostrata:eval:b> } UNION { <urn:neurostrata:eval:c> <urn:neurostrata:eval:p> <urn:neurostrata:eval:d> } }",
+                    true,
+                ),
+            ],
+        );
         let ds = Limits {
             max_dataset_quads: 1,
             ..Limits::default()

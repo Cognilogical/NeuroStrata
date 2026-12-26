@@ -1,7 +1,7 @@
-use super::escape_ladybug_string;
-use super::estimate_field_row_bytes;
 use super::LadybugStore;
 use super::RowResult;
+use super::escape_ladybug_string;
+use super::estimate_field_row_bytes;
 use anyhow::Result;
 
 /// IntakeStore implementation for LadybugStore (PQTH durable intake ledger).

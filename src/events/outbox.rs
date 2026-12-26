@@ -149,7 +149,7 @@ fn lock_instance_within(
             Err(e) => {
                 return Err(EventOutboxError::Io(std::io::Error::other(format!(
                     "outbox advisory lock: {e}"
-                ))))
+                ))));
             }
         }
     }
@@ -1437,7 +1437,7 @@ pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), 
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("refusing symlinked outbox ancestor {}", ancestor.display()),
-                ))
+                ));
             }
             Ok(_) => {}
             // A missing ancestor is created below. Any other error means this
@@ -1479,7 +1479,7 @@ pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), 
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("refusing symlinked outbox ancestor {}", ancestor.display()),
-                ))
+                ));
             }
             Ok(_) => {}
             // A missing ancestor is created below. Any other error means this

@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    fresh_store, retired_test_payload, retired_test_store, PROBE_SOURCE,
+    PROBE_SOURCE, fresh_store, retired_test_payload, retired_test_store,
 };
 use serde_json::json;
 use std::sync::atomic::Ordering;
@@ -104,12 +104,12 @@ fn busy_detection_finds_a_wrapped_busy() {
     .context("outer context");
     assert!(is_store_busy(&wrapped), "{wrapped:?}");
     assert_eq!(
-            store_busy_message(&wrapped).as_deref(),
-            Some(
-                "the database is busy: reading a memory did not finish within 3s. The statement may still be running, so read the record back before retrying."
-            ),
-            "{wrapped}"
-        );
+        store_busy_message(&wrapped).as_deref(),
+        Some(
+            "the database is busy: reading a memory did not finish within 3s. The statement may still be running, so read the record back before retrying."
+        ),
+        "{wrapped}"
+    );
 }
 
 /// Only a pre-dispatch busy failure is safe to retry blindly: nothing was

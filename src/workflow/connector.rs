@@ -499,10 +499,12 @@ mod tests {
 
         let report = connector.install_triggers(root).unwrap();
         assert_eq!(report.connector_id, "manifest");
-        assert!(report
-            .installed_paths
-            .iter()
-            .any(|p| p.ends_with("workflow-triggers.json")));
+        assert!(
+            report
+                .installed_paths
+                .iter()
+                .any(|p| p.ends_with("workflow-triggers.json"))
+        );
 
         let changed = connector.changed_paths(root);
         assert_eq!(changed, vec!["src/workflow/mod.rs".to_string()]);
@@ -661,13 +663,17 @@ mod tests {
         assert_eq!(report.connector_id, "git");
         assert!(hooks_dir.join("pre-push").is_file());
         assert!(hooks_dir.join("pre-commit").is_file());
-        assert!(report
-            .installed_paths
-            .iter()
-            .any(|p| p.ends_with("pre-push")));
-        assert!(report
-            .installed_paths
-            .iter()
-            .any(|p| p.ends_with("pre-commit")));
+        assert!(
+            report
+                .installed_paths
+                .iter()
+                .any(|p| p.ends_with("pre-push"))
+        );
+        assert!(
+            report
+                .installed_paths
+                .iter()
+                .any(|p| p.ends_with("pre-commit"))
+        );
     }
 }

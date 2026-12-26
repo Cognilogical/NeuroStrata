@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    count_memory, insert_row, memory_ddl, open, rel_table_ddl, seed, seed_config, DIMS,
+    DIMS, count_memory, insert_row, memory_ddl, open, rel_table_ddl, seed, seed_config,
 };
 use crate::store::ladybug::tests::migration::support::{edge_count, rel_endpoints, table_exists};
 
@@ -101,15 +101,15 @@ async fn a_legacy_primary_key_rebuild_preserves_edges() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.lbug");
     seed(
-            &db,
-            &memory_ddl("name"),
-            &[
-                rel_table_ddl(),
-                &insert_row("src/main.rs", Some("alpha"), "{}"),
-                &insert_row("src/lib.rs", Some("alpha"), "{}"),
-                "MATCH (a:Memory {id: 'src/main.rs'}), (b:Memory {id: 'src/lib.rs'}) CREATE (a)-[:RELATES_TO {source: 'alpha'}]->(b)",
-            ],
-        );
+        &db,
+        &memory_ddl("name"),
+        &[
+            rel_table_ddl(),
+            &insert_row("src/main.rs", Some("alpha"), "{}"),
+            &insert_row("src/lib.rs", Some("alpha"), "{}"),
+            "MATCH (a:Memory {id: 'src/main.rs'}), (b:Memory {id: 'src/lib.rs'}) CREATE (a)-[:RELATES_TO {source: 'alpha'}]->(b)",
+        ],
+    );
 
     let store = open(&db);
     store.init("alpha").await.expect("legacy store opens");
@@ -130,17 +130,17 @@ async fn a_legacy_primary_key_rebuild_preserves_non_memory_relationships() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.lbug");
     seed(
-            &db,
-            &memory_ddl("name"),
-            &[
-                "CREATE NODE TABLE Task (task_id STRING, title STRING, PRIMARY KEY (task_id))",
-                "CREATE REL TABLE TaskDependsOn (FROM Task TO Task, reason STRING)",
-                &insert_row("src/main.rs", Some("alpha"), "{}"),
-                "CREATE (:Task {task_id: 'T-101', title: 'first'})",
-                "CREATE (:Task {task_id: 'T-102', title: 'second'})",
-                "MATCH (a:Task {task_id: 'T-101'}), (b:Task {task_id: 'T-102'}) CREATE (a)-[:TaskDependsOn {reason: 'blocks'}]->(b)",
-            ],
-        );
+        &db,
+        &memory_ddl("name"),
+        &[
+            "CREATE NODE TABLE Task (task_id STRING, title STRING, PRIMARY KEY (task_id))",
+            "CREATE REL TABLE TaskDependsOn (FROM Task TO Task, reason STRING)",
+            &insert_row("src/main.rs", Some("alpha"), "{}"),
+            "CREATE (:Task {task_id: 'T-101', title: 'first'})",
+            "CREATE (:Task {task_id: 'T-102', title: 'second'})",
+            "MATCH (a:Task {task_id: 'T-101'}), (b:Task {task_id: 'T-102'}) CREATE (a)-[:TaskDependsOn {reason: 'blocks'}]->(b)",
+        ],
+    );
 
     let store = open(&db);
     store.init("alpha").await.expect("legacy store opens");
@@ -194,17 +194,17 @@ async fn a_legacy_primary_key_rebuild_preserves_mixed_memory_relationships() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.lbug");
     seed(
-            &db,
-            &memory_ddl("name"),
-            &[
-                "CREATE NODE TABLE Task (task_id STRING, title STRING, PRIMARY KEY (task_id))",
-                "CREATE REL TABLE TaskMention (FROM Memory TO Task, FROM Task TO Memory, source STRING)",
-                &insert_row("src/main.rs", Some("alpha"), "{}"),
-                "CREATE (:Task {task_id: 'T-101', title: 'first'})",
-                "MATCH (a:Memory {name: 'n-src/main.rs'}), (b:Task {task_id: 'T-101'}) CREATE (a)-[:TaskMention {source: 'alpha'}]->(b)",
-                "MATCH (a:Task {task_id: 'T-101'}), (b:Memory {name: 'n-src/main.rs'}) CREATE (a)-[:TaskMention {source: 'beta'}]->(b)",
-            ],
-        );
+        &db,
+        &memory_ddl("name"),
+        &[
+            "CREATE NODE TABLE Task (task_id STRING, title STRING, PRIMARY KEY (task_id))",
+            "CREATE REL TABLE TaskMention (FROM Memory TO Task, FROM Task TO Memory, source STRING)",
+            &insert_row("src/main.rs", Some("alpha"), "{}"),
+            "CREATE (:Task {task_id: 'T-101', title: 'first'})",
+            "MATCH (a:Memory {name: 'n-src/main.rs'}), (b:Task {task_id: 'T-101'}) CREATE (a)-[:TaskMention {source: 'alpha'}]->(b)",
+            "MATCH (a:Task {task_id: 'T-101'}), (b:Memory {name: 'n-src/main.rs'}) CREATE (a)-[:TaskMention {source: 'beta'}]->(b)",
+        ],
+    );
 
     let store = open(&db);
     store.init("alpha").await.expect("legacy store opens");
@@ -308,12 +308,12 @@ async fn a_legacy_table_without_an_id_column_gets_derived_ids() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.lbug");
     let ddl = format!(
-            "CREATE NODE TABLE Memory (namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{DIMS}], name STRING, PRIMARY KEY(name))"
-        );
+        "CREATE NODE TABLE Memory (namespace STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{DIMS}], name STRING, PRIMARY KEY(name))"
+    );
     let legacy_row = |name: &str| {
         format!(
-                "CREATE (:Memory {{namespace: 'alpha', content: 'content-{name}', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'src/main.rs', location_lines: '', metadata: 'legacy-meta', embedding: [0.0,0.0,0.0,0.0], name: '{name}'}})"
-            )
+            "CREATE (:Memory {{namespace: 'alpha', content: 'content-{name}', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'src/main.rs', location_lines: '', metadata: 'legacy-meta', embedding: [0.0,0.0,0.0,0.0], name: '{name}'}})"
+        )
     };
     seed(&db, &ddl, &[&legacy_row("first"), &legacy_row("second")]);
 
@@ -407,11 +407,13 @@ async fn an_interrupted_primary_key_rebuild_is_resumed_on_the_next_open() {
     let report = store.last_migration_report().expect("migration report");
     assert!(report.pk_rebuilt);
     assert_eq!(count_memory(&store, "true").await, 1);
-    assert!(store
-        .get("alpha", "legacy-file")
-        .await
-        .expect("recovered lookup")
-        .is_some());
+    assert!(
+        store
+            .get("alpha", "legacy-file")
+            .await
+            .expect("recovered lookup")
+            .is_some()
+    );
 }
 
 /// Cleanup now follows the migration ledger, never a name suffix.
@@ -446,15 +448,15 @@ async fn duplicate_legacy_ids_map_each_row_to_its_own_edge_endpoint() {
     let first = "CREATE (:Memory {id: 'dup', namespace: 'alpha', content: 'first', user_id: 'u', memory_type: 'file', agent_name: 'x', location: 'a', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'first'})";
     let second = "CREATE (:Memory {id: 'dup', namespace: 'alpha', content: 'second', user_id: 'u', memory_type: 'file', agent_name: 'x', location: 'b', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'second'})";
     seed(
-            &db,
-            &memory_ddl("name"),
-            &[
-                rel_table_ddl(),
-                first,
-                second,
-                "MATCH (a:Memory {name: 'first'}), (b:Memory {name: 'second'}) CREATE (a)-[:RELATES_TO {source: 'alpha'}]->(b)",
-            ],
-        );
+        &db,
+        &memory_ddl("name"),
+        &[
+            rel_table_ddl(),
+            first,
+            second,
+            "MATCH (a:Memory {name: 'first'}), (b:Memory {name: 'second'}) CREATE (a)-[:RELATES_TO {source: 'alpha'}]->(b)",
+        ],
+    );
 
     let store = open(&db);
     store.init("alpha").await.expect("legacy store opens");

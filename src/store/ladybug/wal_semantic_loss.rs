@@ -1,9 +1,9 @@
 use super::tests::{
-    allow_unverified_wal_recovery, restore_model_env, restore_wal_env, without_model_env,
-    WAL_ENV_LOCK,
+    WAL_ENV_LOCK, allow_unverified_wal_recovery, restore_model_env, restore_wal_env,
+    without_model_env,
 };
 use super::*;
-use crate::store::wal_accounting::{scan_wal, CommitEvidence};
+use crate::store::wal_accounting::{CommitEvidence, scan_wal};
 
 fn wal_of(db: &std::path::Path) -> std::path::PathBuf {
     let mut os = db.to_path_buf().into_os_string();

@@ -1,6 +1,6 @@
 use super::{
-    current_store_bytes_at, verifying_config, verifying_config_for, wal_pair_sizes,
-    with_store_limits_at, LadybugStore, OpenProvenance, WalSide, LAST_RECOVERY_ARM,
+    LAST_RECOVERY_ARM, LadybugStore, OpenProvenance, WalSide, current_store_bytes_at,
+    verifying_config, verifying_config_for, wal_pair_sizes, with_store_limits_at,
 };
 use anyhow::Result;
 use lbug::{Connection, Database, SystemConfig};
@@ -41,7 +41,7 @@ fn read_wal_header_probe(path: &std::path::Path) -> crate::store::wal_header::He
 /// A conflict falls back to checksums-on (fail closed); the recovery pre-flight
 /// refuses such a pair before a replay reads it.
 pub(super) fn unverified_replay_checksums_for(local_path: &std::path::Path) -> bool {
-    use crate::store::wal_header::{select_header_source, HeaderSource};
+    use crate::store::wal_header::{HeaderSource, select_header_source};
 
     let active = read_wal_header_probe(&WalSide::Active.path(local_path));
     let frozen = read_wal_header_probe(&WalSide::Frozen.path(local_path));
@@ -506,7 +506,7 @@ pub(super) fn observe_wal_side(
     local_path: &std::path::Path,
     side: WalSide,
 ) -> crate::store::wal_accounting::SideObservation {
-    use crate::store::wal_accounting::{scan_wal_with_cap, SideObservation, MAX_SCAN_BYTES};
+    use crate::store::wal_accounting::{MAX_SCAN_BYTES, SideObservation, scan_wal_with_cap};
 
     let path = side.path(local_path);
     let pre = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -548,7 +548,7 @@ fn wal_side_label(side: WalSide) -> &'static str {
 /// Refuses before any engine call when the pair's headers cannot be served by
 /// one `enable_checksums` setting (`#207` B7). No WAL at all is fine.
 pub(super) fn preflight_wal_headers(local_path: &std::path::Path) -> Result<()> {
-    use crate::store::wal_header::{select_header_source, HeaderConflict, HeaderSource};
+    use crate::store::wal_header::{HeaderConflict, HeaderSource, select_header_source};
 
     let active = read_wal_header_probe(&WalSide::Active.path(local_path));
     let frozen = read_wal_header_probe(&WalSide::Frozen.path(local_path));
@@ -693,7 +693,7 @@ pub(super) fn quarantine_wal_side(
             return Err(anyhow::anyhow!(
                 "Recovery failed: could not stat the unreadable WAL {:?}: {e}",
                 target
-            ))
+            ));
         }
     };
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -994,7 +994,9 @@ fn refusal_headline(verdict: &crate::store::wal_accounting::WalAccounting) -> &'
         WalAccounting::Unknown { .. } => {
             "Refusing to open: the WAL's replay could not be verified, so it is unknown whether a committed record was applied; the accounting cannot prove the replay recovered zero committed records"
         }
-        _ => "Unverified WAL replay recovered zero committed records where the write-ahead log accounting cannot prove the replay was empty",
+        _ => {
+            "Unverified WAL replay recovered zero committed records where the write-ahead log accounting cannot prove the replay was empty"
+        }
     }
 }
 
@@ -1137,7 +1139,7 @@ fn refuse_unrecognized_wal_failure(
     preserved: &PreservedPair,
 ) -> anyhow::Error {
     use crate::store::wal_accounting::{
-        classify_pair_after_failed_open, AppliedRecords, SideSet, WalAccounting,
+        AppliedRecords, SideSet, WalAccounting, classify_pair_after_failed_open,
     };
 
     let post = wal_pair_sizes(local_path);
@@ -1456,8 +1458,8 @@ pub(super) fn recover_from_wal_failure(
     preserved: &PreservedPair,
 ) -> Result<(Database, OpenProvenance)> {
     use crate::store::wal_accounting::{
-        classify_pair, classify_pair_with_applied, consumed_sides, disposition,
-        emulated_applied_records, Disposition, SideSet, WalAccounting, WalPairBytes,
+        Disposition, SideSet, WalAccounting, WalPairBytes, classify_pair,
+        classify_pair_with_applied, consumed_sides, disposition, emulated_applied_records,
     };
 
     let err_msg = error.to_string();
@@ -1552,15 +1554,21 @@ pub(super) fn recover_from_wal_failure(
         OpenProvenance::UnverifiedWalReplay
     };
     if checksum_mismatch {
-        eprintln!("WARN: DB checksum config mismatch; replaying with the WAL header's checksum setting to checkpoint and drain the WAL.");
+        eprintln!(
+            "WARN: DB checksum config mismatch; replaying with the WAL header's checksum setting to checkpoint and drain the WAL."
+        );
     } else if torn_tail.is_some() {
-        eprintln!("ERROR: the write-ahead log ends in a torn record; retrying with lenient tail truncation.");
+        eprintln!(
+            "ERROR: the write-ahead log ends in a torn record; retrying with lenient tail truncation."
+        );
     } else {
         eprintln!(
             "ERROR: the write-ahead log failed verification: {}",
             err_msg
         );
-        eprintln!("ERROR: retrying WITHOUT strict WAL verification to recover those writes. The records replayed this way are NOT fully authenticated -- if this database may have been tampered with, stop and inspect the preserved copy instead. Set NEUROSTRATA_STRICT_WAL=1 to refuse this fallback.");
+        eprintln!(
+            "ERROR: retrying WITHOUT strict WAL verification to recover those writes. The records replayed this way are NOT fully authenticated -- if this database may have been tampered with, stop and inspect the preserved copy instead. Set NEUROSTRATA_STRICT_WAL=1 to refuse this fallback."
+        );
     }
 
     let lenient = if checksum_mismatch {

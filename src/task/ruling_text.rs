@@ -1,5 +1,5 @@
-use super::{RulingRelated, RULING_RULE_PREVIEW_CHARS};
-use serde_json::{json, Value};
+use super::{RULING_RULE_PREVIEW_CHARS, RulingRelated};
+use serde_json::{Value, json};
 
 /// Whether `c` is an invisible format character (Unicode `Cf`) that can
 /// reorder or hide the text around it. Rust has no `is_format`, so the ranges
