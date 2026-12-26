@@ -44,10 +44,7 @@ async function importInstalledCore(files) {
     for (const rel of files) {
       await copyFile(join(CORE_DIR, rel), join(root, rel))
     }
-    return {
-      root,
-      mod: await import(pathToFileURL(join(root, 'dist/index.js')).href)
-    }
+    return { root, mod: await import(pathToFileURL(join(root, 'dist/index.js')).href) }
   } catch (error) {
     await rm(root, { recursive: true, force: true })
     throw error

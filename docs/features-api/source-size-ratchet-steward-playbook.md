@@ -51,7 +51,6 @@ maintainer/owner approval recorded in the PR. Never raise a row informally to
 get a green check.
 
 Requirements:
-
 - The PR description states **why** the delta cannot be extracted in the same PR
   and names the follow-up extraction issue.
 - A maintainer/owner explicitly approves the exception (recorded in the PR).
