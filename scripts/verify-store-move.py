@@ -1138,7 +1138,9 @@ def _move_failures(moved, base_items, base_tokens, current_items, current_tokens
                 base_tokens,
                 base_items,
                 current_items,
+                current_tokens,
                 declared_names,
+                move,
             )
         )
         failures.extend(_collision_failures(pairs, current_tokens))
