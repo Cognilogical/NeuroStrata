@@ -7,6 +7,7 @@ pub(in crate::store::ladybug::tests) use support::{
 mod between_turns;
 mod domain_filter;
 mod exact_recall;
+mod meaning_ranks;
 mod prefilter;
 mod ranking;
 mod support;
