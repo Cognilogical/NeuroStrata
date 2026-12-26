@@ -746,7 +746,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason, holder_session_id (the holding session, as the refusal names it) and holder_claimed_at (the claim's claimed_at as task_get shows it) takes a live claim at once: use it only when the owner says the holding session is gone and confirms that claim. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason, holder_session_id (the holding session, as the refusal names it) and holder_claimed_at (the claim's claimed_at as task_get shows it) takes a live claim at once: use it only when the owner says the holding session is gone and confirms that claim. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task that the caller may read in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -798,7 +798,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_get",
-                        "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                        "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -16611,6 +16611,7 @@ fn mint_followed_action_id(
 mod tests {
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
+    mod shell_exemption_tests;
     use crate::guard::testkit::MockStore;
 
     // resolve_mcp_principal removed (dead in production; server::resolve_request_principal
@@ -17482,58 +17483,6 @@ mod tests {
         });
         assert_eq!(inject_proxy_caller_cwd(&notify, Some(cwd)), notify);
         assert_eq!(inject_proxy_caller_cwd(&req, None), req);
-    }
-
-    #[test]
-    fn json_wrapped_shell_payloads_expand_readonly_exemptions() {
-        for payload in [
-            r#"{"command":"git status --short"}"#,
-            r#"{"command":"cargo test --bin neurostrata-mcp"}"#,
-            r#"{"command":"gh pr view 300 --json state; git stash list"}"#,
-            r#"{"command":"./scripts/gate-receipt.sh --pr 300"}"#,
-        ] {
-            assert!(
-                is_zero_action_exempt_shell_payload("bash", payload),
-                "expected exempt: {payload}"
-            );
-        }
-        for payload in [
-            r#"{"command":"echo 1"}"#,
-            r#"{"command":"rm -rf /tmp/x"}"#,
-            r#"{"command":"git checkout -b foo"}"#,
-            r#"{"command":"git stash drop"}"#,
-            r#"{"command":"gh api repos/x/y -X POST -f body=hi"}"#,
-        ] {
-            assert!(
-                !is_zero_action_exempt_shell_payload("bash", payload),
-                "expected not exempt: {payload}"
-            );
-        }
-        // A JSON object with no string command is never exempt.
-        assert!(!is_zero_action_exempt_shell_payload(
-            "bash",
-            r#"{"cmd":42}"#
-        ));
-    }
-
-    #[test]
-    fn shell_exemption_corpus_agrees() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/shell-exemption-verdicts.json"
-        );
-        let raw = std::fs::read_to_string(path).expect("read corpus");
-        let v: serde_json::Value = serde_json::from_str(&raw).expect("parse corpus");
-        for case in v["cases"].as_array().expect("cases") {
-            let name = case["name"].as_str().unwrap_or("");
-            let payload = case["payload"].as_str().expect("payload");
-            let expected = case["exempt"].as_bool().expect("exempt");
-            let got = is_zero_action_exempt_shell_payload("bash", payload);
-            assert_eq!(
-                got, expected,
-                "corpus case mismatch: {name} payload={payload} got={got} expected={expected}"
-            );
-        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

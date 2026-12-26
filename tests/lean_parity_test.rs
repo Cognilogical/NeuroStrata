@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 4,427-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 4,493-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -15,6 +15,9 @@
 
 #[path = "../src/formal_kernel.rs"]
 mod formal_kernel;
+
+mod lean_parity_helpers;
+use lean_parity_helpers::*;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -39,127 +42,13 @@ use formal_kernel::{
     KernelHolderRelation, KernelProcedureTrust, ReducerOpKind, TwinBoundError,
 };
 
-/// Compact witness tuple for the short CERT_CHAIN fail-closed cases.
-type ShortCertChainCase<'a> = (usize, &'a [bool], &'a [bool], &'a [bool], bool);
-
-/// The statuses in the exact order used by `proofs/Main.lean`.
-const TASK_STATUSES: [formal_kernel::KernelTaskStatus; 4] = [
-    formal_kernel::KernelTaskStatus::Open,
-    formal_kernel::KernelTaskStatus::InProgress,
-    formal_kernel::KernelTaskStatus::Blocked,
-    formal_kernel::KernelTaskStatus::Done,
-];
-
-/// The lifecycle states in the exact order used by `proofs/Main.lean`.
-const LIFECYCLE_STATES: [formal_kernel::KernelLifecycleState; 4] = [
-    formal_kernel::KernelLifecycleState::Active,
-    formal_kernel::KernelLifecycleState::Archived,
-    formal_kernel::KernelLifecycleState::Superseded,
-    formal_kernel::KernelLifecycleState::Tombstoned,
-];
-
-fn bool_str(b: bool) -> &'static str {
-    if b {
-        "true"
-    } else {
-        "false"
-    }
-}
-
-fn connector_post_verdict_tag(v: KernelConnectorPostVerdict) -> &'static str {
-    match v {
-        KernelConnectorPostVerdict::AllowPostOutput => "allow_post_output",
-        KernelConnectorPostVerdict::DenyObservedBoundsExceeded => "deny_observed_bounds_exceeded",
-        KernelConnectorPostVerdict::DenySourceDigestMismatch => "deny_source_digest_mismatch",
-        KernelConnectorPostVerdict::DenyCasConflict => "deny_cas_conflict",
-    }
-}
-
-fn working_set_tier_tag(tier: formal_kernel::WorkingSetTier) -> &'static str {
-    match tier {
-        formal_kernel::WorkingSetTier::Immortal => "Immortal",
-        formal_kernel::WorkingSetTier::PinnedRoot => "PinnedRoot",
-        formal_kernel::WorkingSetTier::YoungGen => "YoungGen",
-        formal_kernel::WorkingSetTier::EvictedStub => "EvictedStub",
-    }
-}
-
-fn working_set_action_tag(action: formal_kernel::GcAction) -> &'static str {
-    match action {
-        formal_kernel::GcAction::RetainFull => "retain_full",
-        formal_kernel::GcAction::PromoteToYoungGen => "promote_to_young_gen",
-        formal_kernel::GcAction::DemoteToStub => "demote_to_stub",
-        formal_kernel::GcAction::RetainStub => "retain_stub",
-    }
-}
-
-/// Fixed-size 64-element bool array with the given prefix set, rest `false`.
-fn bool_array_64(prefix: &[bool]) -> [bool; 64] {
-    let mut arr = [false; 64];
-    for (i, &b) in prefix.iter().enumerate() {
-        arr[i] = b;
-    }
-    arr
-}
-
-/// Render a `[bool; 64]` exactly like Lean prints its `List Bool` literal:
-/// `[true,true,false,...]` (no spaces after commas), matching the hardcoded
-/// `CERT_CHAIN` rows in `proofs/Main.lean`.
-fn bool_array_str(b: &[bool; 64]) -> String {
-    let parts: Vec<String> = b
-        .iter()
-        .map(|x| {
-            if *x {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        })
-        .collect();
-    format!("[{}]", parts.join(","))
-}
-
-/// Render a bool slice exactly like Lean prints a `List Bool` literal.
-fn bool_slice_str(b: &[bool]) -> String {
-    let parts: Vec<String> = b
-        .iter()
-        .map(|x| {
-            if *x {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        })
-        .collect();
-    format!("[{}]", parts.join(","))
-}
-
-/// Render certificate step witnesses as `tag:pc:avail,...`.
-fn cert_steps_str(steps: &[KernelCertificateStep]) -> String {
-    let parts: Vec<String> = steps
-        .iter()
-        .map(|s| {
-            format!(
-                "{}:{}:{}",
-                s.rule_tag, s.premise_count, s.premises_available
-            )
-        })
-        .collect();
-    format!("[{}]", parts.join(","))
-}
-
-fn repo_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR points at the crate root that owns this test target.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
 /// Pre-allocation hint for the canonical truth table, in `proofs/Main.lean`
 /// order. It is a capacity hint only: the live parity test asserts this count
 /// for the Rust table and compares that table line by line with the Lean
 /// executable's output, and its per-section asserts pin each section. So a
 /// drift shows up as a failed assertion, not as a silently wrong capacity;
 /// keep this number in sync when a section is added.
-const CANONICAL_TRUTH_TABLE_LINES: usize = 4427;
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4493;
 
 /// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
@@ -1457,6 +1346,89 @@ fn generate_rust_truth_table() -> Vec<String> {
         }
     }
 
+    // SHELL_READONLY: read-only command heads and redirects, one row
+    // per case in ShellExemption.lean `readOnlyParityCases` (same order).
+    for (label, cmd) in [
+        ("ls", "ls -la"),
+        ("ls_d", "ls -d dir"),
+        ("grep_F", "grep -F x f"),
+        ("cat_force", "cat force.txt"),
+        ("find_depth", "find . -depth"),
+        ("cat", "cat Cargo.toml"),
+        ("head", "head -n 5 a.txt"),
+        ("tail", "tail -f log.txt"),
+        ("wc", "wc -l a b"),
+        ("grep", "grep -rn foo src"),
+        ("cd_chain", "cd src && ls"),
+        ("pipe", "cat a | grep b | wc -l"),
+        ("find", "find . -name x"),
+        ("find_exec", "find . -exec rm {} ;"),
+        ("find_execdir", "find . -execdir rm {} +"),
+        ("find_ok", "find . -ok rm {} ;"),
+        ("find_okdir", "find . -okdir rm {} ;"),
+        ("find_delete", "find . -delete"),
+        ("find_fls", "find . -fls out"),
+        ("find_fprint", "find . -fprint out"),
+        ("find_fprintf", "find . -fprintf out x"),
+        ("find_fprint0", "find . -fprint0 out"),
+        ("find_exec_plain", "find . -exec rm x"),
+        ("find_execdir_plain", "find . -execdir rm x"),
+        ("find_ok_plain", "find . -ok rm x"),
+        ("find_okdir_plain", "find . -okdir rm x"),
+        ("fd2_devnull", "ls 2>/dev/null"),
+        ("fd_dup", "ls 2>&1"),
+        ("to_file", "ls > out.txt"),
+        ("fd2_file", "ls 2>err.txt"),
+        ("input", "cat < a.txt"),
+        ("lone_amp", "ls &"),
+        ("subst", "ls $(pwd)"),
+        ("backtick", "ls `pwd`"),
+        ("chain_find_delete", "ls && find . -delete"),
+        ("find_exec_empty_quotes", r#"find . -ex''ec rm x"#),
+        ("find_exec_backslash", r#"find . -ex\ec rm x"#),
+        ("find_ok_backslash", r#"find . -o\k rm x"#),
+        ("find_exec_expansion", r#"find . ${PWD:0:0}-exec rm x"#),
+        ("find_exec_dollar", r#"find . $X-exec rm x"#),
+        ("find_exec_braces", r#"find . -{ex,}ec rm x"#),
+        ("grep_dollar", r#"grep x$ f"#),
+        ("cat_inner_quote", r#"cat 'a'"b"'c'"#),
+        ("grep_quoted_token", r#"grep -rn "TODO" src"#),
+        ("cat_quoted_file", r#"cat 'README.md'"#),
+        ("find_quoted_name", r#"find . -name '*.rs'"#),
+        ("find_quoted_exec", r#"find . '-exec' rm x"#),
+        ("env_cat", r#"LD_PRELOAD=./x.so cat a"#),
+        ("env_ls", r#"LC_ALL=C ls"#),
+        ("dot_slash_ls", "./ls -la"),
+        ("abs_path_ls", "/usr/bin/ls -la"),
+        ("find_glob_delete", "find . -?elete"),
+        ("ls_tilde", "ls ~"),
+        ("cat_plain_punct", "cat a,b:c@d+e=f.txt"),
+        ("grep_plain", "grep -rn TODO src"),
+        ("fd_dup_glued_devnull", "ls 2>&1>/dev/null"),
+        ("semi_fd2_devnull", "ls;2>/dev/null cat a"),
+        (
+            "git_nbsp_config",
+            "git -C x\u{a0}-c\u{a0}core.fsmonitor=calc status",
+        ),
+        ("git_nbsp_output", "git diff HEAD\u{a0}--output=out.txt"),
+        ("git_status_nbsp", "git status\u{a0}"),
+        (
+            "git_lsep_config",
+            "git -C x\u{2028}-c\u{2028}core.fsmonitor=calc status",
+        ),
+        ("ls_cr", "ls\r"),
+        ("ls_nel", "ls\u{85}-la"),
+        ("cat_bom", "cat a\u{feff}"),
+        ("ls_vt", "ls\u{0b}-la"),
+        ("ls_ideographic", "ls\u{3000}-la"),
+    ] {
+        lines.push(format!(
+            "SHELL_READONLY|{}|{}",
+            label,
+            bool_str(formal_kernel::evaluate_shell_exemption(cmd))
+        ));
+    }
+
     lines
 }
 
@@ -1731,8 +1703,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     // below is the real check. Section-count assertions pin the breakdown.
     assert_eq!(
         rust_lines.len(),
-        4427,
-        "expected 4427 canonical lines; section asserts below are authoritative"
+        4493,
+        "expected 4493 canonical lines; section asserts below are authoritative"
     );
 
     // Section-count verification (authoritative breakdown; matches generation
@@ -1925,6 +1897,11 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         *section_counts.get("WORKING_SET_STRIDE_FOLD").unwrap_or(&0),
         128,
         "expected 128 WORKING_SET_STRIDE_FOLD rows"
+    );
+    assert_eq!(
+        *section_counts.get("SHELL_READONLY").unwrap_or(&0),
+        66,
+        "expected 66 SHELL_READONLY rows"
     );
     assert_eq!(
         *section_counts
@@ -2134,6 +2111,24 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "WORKING_SET_STRIDE_FOLD|20|7|12|8|true|retain_raw_message",
         "WORKING_SET_STRIDE_FOLD|12|8|12|8|false|retain_raw_message",
         "WORKING_SET_STRIDE_FOLD|0|0|0|8|false|invalid_message_index",
+        "SHELL_READONLY|ls|true",
+        "SHELL_READONLY|tail|false",
+        "SHELL_READONLY|grep_F|false",
+        "SHELL_READONLY|ls_d|false",
+        "SHELL_READONLY|fd_dup|false",
+        "SHELL_READONLY|fd2_devnull|false",
+        "SHELL_READONLY|to_file|false",
+        "SHELL_READONLY|find_delete|false",
+        "SHELL_READONLY|chain_find_delete|false",
+        "SHELL_READONLY|find_exec_empty_quotes|false",
+        "SHELL_READONLY|find_exec_backslash|false",
+        "SHELL_READONLY|env_cat|false",
+        "SHELL_READONLY|find_quoted_name|false",
+        "SHELL_READONLY|dot_slash_ls|false",
+        "SHELL_READONLY|ls_tilde|false",
+        "SHELL_READONLY|fd_dup_glued_devnull|false",
+        "SHELL_READONLY|semi_fd2_devnull|false",
+        "SHELL_READONLY|git_nbsp_config|false",
     ] {
         assert!(
             rust_lines.iter().any(|l| l == expected),
