@@ -26,7 +26,7 @@ src/rdf/taxonomy.rs	14553
 src/registry.rs	3604
 src/root_marker.rs	4082
 src/server.rs	41633
-src/store/ladybug.rs	12670
+src/store/ladybug.rs	12398
 src/store/wal_accounting.rs	3157
 src/synaptic_mesh/import.rs	8237
 src/synaptic_mesh/worker.rs	3829

@@ -1,0 +1,209 @@
+{
+  "additions": [
+    {
+      "key": "mod:store::ladybug::normative",
+      "hash": "e55cffc81a5ad8cfe85239d944a3ae9513645a9eed79bc884f51b80b2760fc46"
+    },
+    {
+      "key": "mod:store::ladybug::rows",
+      "hash": "e55cffc81a5ad8cfe85239d944a3ae9513645a9eed79bc884f51b80b2760fc46"
+    },
+    {
+      "key": "use:store::ladybug::import#174",
+      "hash": "efa00f33b9b0e9c380c78271f9f8808b3de2761906b9d051c11a055e355f11e6"
+    },
+    {
+      "key": "use:store::ladybug::import#175",
+      "hash": "6b3e8c589649797b69fbd46318516c2b3003a97c64b0d23760dab9d39fe6beb5"
+    },
+    {
+      "key": "use:store::ladybug::import#176",
+      "hash": "8dbdf702265bffb8a758978531f6faee4e6f76da2f36825cd3544a36adce9a07"
+    },
+    {
+      "key": "use:store::ladybug::import#177",
+      "hash": "b3962806ce35ea9c98f29322ea4cdac4c6ebb8a270ee0a3f22b99f588e0df8b2"
+    },
+    {
+      "key": "use:store::ladybug::import#178",
+      "hash": "bfa437557d1328d9b32d48391bc65ff9fb886d1670615d35aaef8ecd2ff84c6f"
+    },
+    {
+      "key": "use:store::ladybug::import#179",
+      "hash": "10817f93914f933f22afeafeebfa31aa24ffb7b138134524f767e99fb8bb32fd"
+    },
+    {
+      "key": "use:store::ladybug::import#180",
+      "hash": "ffaff4f48ac333b948f504cb96b0879fea1beb08299dbc31786f7a4b249b2b33"
+    },
+    {
+      "key": "use:store::ladybug::import#181",
+      "hash": "a001fe783f59f05274722efa41bebba39e8ac07e5caa66e9fe9397e217161636"
+    },
+    {
+      "key": "use:store::ladybug::import#182",
+      "hash": "4ebb2b5acd0d9a1d2b3877fbb2aecd371f4f8ede4a24748330f5b7bf836b1f5a"
+    },
+    {
+      "key": "use:store::ladybug::import#183",
+      "hash": "111adedd5a9e1d68c8242cbcd795d8c2561ff0e1f2a03cba8850913a5a5d6bc6"
+    },
+    {
+      "key": "use:store::ladybug::import#184",
+      "hash": "a2ec58bfb9d4d8507720af1e27392fdb80c670dd0a702b828d2aca247a9b2648"
+    },
+    {
+      "key": "use:store::ladybug::import#185",
+      "hash": "7c52e1257e0a05f53c79109759f473cb0a40e4d9e6c3b7642f8facf4bac1f37a"
+    },
+    {
+      "key": "use:store::ladybug::import#186",
+      "hash": "e1b3571716e2b2ce72a0e49056a1554d68d4d352e9bce2c5edcac6f464be7edd"
+    },
+    {
+      "key": "use:store::ladybug::import#187",
+      "hash": "ec9c577ae8f68cfc3d5f63339e2c6880b1774e878a59b30a674f3ceff579a30f"
+    },
+    {
+      "key": "use:store::ladybug::import#188",
+      "hash": "00ffb02ab40d349ebc532d4aa1b5932663946ef07bd639e09347ae0edd937b78"
+    },
+    {
+      "key": "use:store::ladybug::import#189",
+      "hash": "4391770a4f710b0092581385b88e1fdba295f7bd8c9a15e8fd496fbe3af156fc"
+    },
+    {
+      "key": "use:store::ladybug::import#190",
+      "hash": "6276d9160353c77a2bf965e22d63d4b113832ff9d18812425881d16aaccd6542"
+    },
+    {
+      "key": "use:store::ladybug::import#191",
+      "hash": "d1cf078b5fcccbbbf93d3784277759e342e4ba93aa2cc27e2e7155b9b0843db2"
+    },
+    {
+      "key": "use:store::ladybug::normative::import#1",
+      "hash": "1a27433990cb953ec203812890484561e5baa78a0b1088c2c50eb49fa95a5417"
+    },
+    {
+      "key": "use:store::ladybug::normative::import#2",
+      "hash": "e1b6cbd3864290e035c0c44ae9c1df804ce6b28f3257b4c49b2ce0ffbbe09c33"
+    },
+    {
+      "key": "use:store::ladybug::normative::import#3",
+      "hash": "037ea58f1640e21163d5731093a7b490ec2c2be3583e3ff6dba3d60b8b69f0dc"
+    },
+    {
+      "key": "use:store::ladybug::rows::import#1",
+      "hash": "da5b00dc21d019f9c317b0f8e01bd07c75f9f13c9cb08d5acd6a616e9d83a997"
+    },
+    {
+      "key": "use:store::ladybug::rows::import#2",
+      "hash": "84c825f0c077be1fa36f75b04d54913d414e2e0a1779c77087dc906731026095"
+    },
+    {
+      "key": "use:store::ladybug::rows::import#3",
+      "hash": "a6fa496a9853273eb3751ca8c12a3738f234136333b846af2f0ecb1ccdbc54b1"
+    }
+  ],
+  "changes": [
+    {
+      "from_key": "const:store::ladybug::NORMATIVE_MEMORY_TYPES",
+      "to_key": "const:store::ladybug::normative::NORMATIVE_MEMORY_TYPES",
+      "from_hash": "fa7942742b7a52da74d2fef08960b5fdd4a52883d2ba02d750e181c443db2401",
+      "to_hash": "9919876ac75583168a7111d3580b69067a943c8ab5d9dcc1bad9827d05ca8a3b",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    },
+    {
+      "from_key": "fn:store::ladybug::bare_id_of",
+      "to_key": "fn:store::ladybug::rows::bare_id_of",
+      "from_hash": "08cda86701cdf569bbab06bda9265218824fa32c42ab0c82127dc2aa9fa2f699",
+      "to_hash": "481ddc0759a2421db7384a1fedcb6e2f8932d179f75016abd1c6f2a9190650ab",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    },
+    {
+      "from_key": "fn:store::ladybug::cypher_float_array",
+      "to_key": "fn:store::ladybug::rows::cypher_float_array",
+      "from_hash": "14fbfa16ec1b99702e740392d427b2d7c6de8fa363716c14895aeb1636aa335a",
+      "to_hash": "890324711636133e632acf292b9a78502cf7fba881e44f5696e31107acf4f902",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    },
+    {
+      "from_key": "fn:store::ladybug::is_valid_relation_name",
+      "to_key": "fn:store::ladybug::rows::is_valid_relation_name",
+      "from_hash": "5936a712106d0d02d6c54a2c2ea1b9f15557e30f7ebefd178c28879ded165f52",
+      "to_hash": "1d4ed2f6a954596215d19b18861d7240b92870e68ebcaa55f5a8d1a9c8d116d5",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    },
+    {
+      "from_key": "fn:store::ladybug::known_id_namespace",
+      "to_key": "fn:store::ladybug::rows::known_id_namespace",
+      "from_hash": "53aec9929bbaca5bddd4e39c8043be5215bd6926db93b1ae37fbf7351fc3dab9",
+      "to_hash": "83003d0ca516a92c89da8bc23cfaf11b9cfb98ab3350ca9e7d77fc8d47908331",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    },
+    {
+      "from_key": "fn:store::ladybug::known_path_candidate",
+      "to_key": "fn:store::ladybug::rows::known_path_candidate",
+      "from_hash": "9292106b07439ea6fa44a18a9227be4c8a9a9f84913c67322e6ecd2fdf5a3177",
+      "to_hash": "924364976e36c2e2f1e0a78a0a2175ad482396ab52b9dc6dc618cda265a5210e",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    },
+    {
+      "from_key": "fn:store::ladybug::norm_path",
+      "to_key": "fn:store::ladybug::rows::norm_path",
+      "from_hash": "0a5ed8cd01890308a03e448e8606909038f625099ffbf9f69bd6c2b0d6ae789b",
+      "to_hash": "e2298fd7db1515573e179a1c7525111dd1457f3339c39b6d8abd98135c90aeb6",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    },
+    {
+      "from_key": "fn:store::ladybug::normative_slot_limit",
+      "to_key": "fn:store::ladybug::normative::normative_slot_limit",
+      "from_hash": "bcead9270da7c041f7f37d4902623e1d1ee5865a58e81ac18882674089144cd8",
+      "to_hash": "a7c2ae2d62a9d29f7334ee1024745be5ae87f76fc7f1b56ef52caa674480cd04",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    },
+    {
+      "from_key": "fn:store::ladybug::parse_metadata_or_warn",
+      "to_key": "fn:store::ladybug::rows::parse_metadata_or_warn",
+      "from_hash": "aed66bff44763000c7db970e91790333979105128485fd23d6c2a834b9b0151f",
+      "to_hash": "20f841dd13531ceee1d3724dde7b060dbfa3f2a4c8cbb78c05169fa794cb66bd",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    },
+    {
+      "from_key": "fn:store::ladybug::publication_version_of",
+      "to_key": "fn:store::ladybug::rows::publication_version_of",
+      "from_hash": "950eef429c1267d2d38a7882a81f8b30bc5d9cced9bddf0d5a3f0e822a193f74",
+      "to_hash": "ac9531048614025f3b6b937f1ed09031fd243ac133091dac1c2b17635f874884",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    },
+    {
+      "from_key": "fn:store::ladybug::reject_embedded_namespace",
+      "to_key": "fn:store::ladybug::rows::reject_embedded_namespace",
+      "from_hash": "b3f9964b1597acf9288be2466a7935ce2515d27672b14acdeb6c236c7536ff4e",
+      "to_hash": "66e2358c9e90cd3d62ec10c6ea28839a4bbe897137db40de3f4dd46559200396",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    },
+    {
+      "from_key": "fn:store::ladybug::reject_quarantine_namespace",
+      "to_key": "fn:store::ladybug::rows::reject_quarantine_namespace",
+      "from_hash": "16a88ad87ac88cfd7da173a7faf0954d8a0fc7b648cfa08351e0e767bed15bad",
+      "to_hash": "61e644195d381c2f701f20a402abdc6ac8a3a84ab662067c7d2dd4b40b2e759a",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    },
+    {
+      "from_key": "fn:store::ladybug::reserve_normative_slots",
+      "to_key": "fn:store::ladybug::normative::reserve_normative_slots",
+      "from_hash": "9748fedefea82dc294a3754f050c1adaf305b7e7eb2ad43b8e10270a3f15e756",
+      "to_hash": "e9ec68b97247d7db51f4dcf29bc57df30dc6530d43c55dfb5621333dd8643729",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    },
+    {
+      "from_key": "fn:store::ladybug::row_flag_true",
+      "to_key": "fn:store::ladybug::rows::row_flag_true",
+      "from_hash": "c7059527f7b9a6917bc1c5d284a0b897c08e7b5dd618c3e108fd5843e1f3796c",
+      "to_hash": "c0aa5ef6c3a58ccbb3fd1439f47461eeb4550f0e4fc1948601d887c78b4a6d06",
+      "reason": "M5.3 shared helpers: leaf modules before the areas"
+    }
+  ],
+  "removals": []
+}
