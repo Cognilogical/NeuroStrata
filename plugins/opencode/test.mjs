@@ -17,7 +17,9 @@ import {
 } from '../../tests/fixtures/root-marker-layout.mjs'
 import {
   assertLeanPreToolUse,
-  runHookAgainstRecordingDaemon
+  runHookAgainstRecordingDaemon,
+  sessionReportCall,
+  sessionReportReply
 } from '../../tests/fixtures/hook-runner-daemon.mjs'
 import plugin, {
   createHarnessPlugin,
@@ -1330,11 +1332,14 @@ async function lifecycleDaemon() {
     let body = ''
     req.on('data', (c) => (body += c))
     req.on('end', () => {
-      if (req.url === '/session/event') reports.push(JSON.parse(body))
+      const call = sessionReportCall(body)
+      if (call) reports.push(call.report)
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
-        req.url === '/session/event'
-          ? JSON.stringify({ ok: true, did: [], skipped: null })
+        call
+          ? JSON.stringify(
+              sessionReportReply(call.id, { ok: true, did: [], skipped: null })
+            )
           : JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } })
       )
     })
@@ -1419,6 +1424,38 @@ test('opencode subscribes in initialize and maps end and compaction', async () =
   }
 })
 
+test('opencode compaction without an event stream sends the nested report', async () => {
+  const daemon = await lifecycleDaemon()
+  const root = canonicalTempDir('ns-opencode-nostream-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const sessionHooks = new Map()
+  try {
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      session: {
+        hook(name, fn) {
+          sessionHooks.set(name, fn)
+        }
+      }
+    })
+    await sessionHooks.get('compaction')({ sessionID: 'ses_n' })
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id, r.folder]),
+      [['compact', 'ses_n', root]]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('opencode /new reports a start that replaces nothing', async () => {
   const daemon = await lifecycleDaemon()
   const root = canonicalTempDir('ns-opencode-new-')
@@ -1466,17 +1503,19 @@ test('an opencode session sees the handoffs its start reply names', async () => 
     let body = ''
     req.on('data', (c) => (body += c))
     req.on('end', () => {
-      const start =
-        req.url === '/session/event' && JSON.parse(body).kind === 'start'
+      const call = sessionReportCall(body)
+      const start = call?.report?.kind === 'start'
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
-        req.url === '/session/event'
-          ? JSON.stringify({
-              ok: true,
-              did: [],
-              skipped: null,
-              handoffs: start ? [{ task_id: 'task-h', note }] : []
-            })
+        call
+          ? JSON.stringify(
+              sessionReportReply(call.id, {
+                ok: true,
+                did: [],
+                skipped: null,
+                handoffs: start ? [{ task_id: 'task-h', note }] : []
+              })
+            )
           : JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } })
       )
     })
@@ -1641,11 +1680,14 @@ test("an OpenCode subagent's task calls carry its top session as session_id and 
     req.on('data', (c) => (body += c))
     req.on('end', () => {
       const rpc = body ? JSON.parse(body) : {}
-      if (rpc.method === 'tools/call') calls.push(rpc.params)
+      const call = sessionReportCall(body)
+      if (rpc.method === 'tools/call' && !call) calls.push(rpc.params)
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
-        req.url === '/session/event'
-          ? JSON.stringify({ ok: true, did: [], skipped: null })
+        call
+          ? JSON.stringify(
+              sessionReportReply(call.id, { ok: true, did: [], skipped: null })
+            )
           : JSON.stringify({
               jsonrpc: '2.0',
               id: rpc.id ?? 1,
@@ -1763,7 +1805,8 @@ test('a subagent is mapped while the daemon has not answered an earlier session 
     req.on('data', (c) => (body += c))
     req.on('end', () => {
       // The start report of the top session waits; nothing else does.
-      if (req.url === '/session/event') return held.push(res)
+      const call = sessionReportCall(body)
+      if (call) return held.push({ res, id: call.id })
       const rpc = body ? JSON.parse(body) : {}
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
@@ -1822,8 +1865,12 @@ test('a subagent is mapped while the daemon has not answered an earlier session 
     assert.equal(args.session_id, 'ses_top')
     assert.equal(args.agent_id, 'ses_child')
   } finally {
-    for (const res of held)
-      res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+    for (const { res, id } of held)
+      res.end(
+        JSON.stringify(
+          sessionReportReply(id, { ok: true, did: [], skipped: null })
+        )
+      )
     server.close()
     resetModuleState()
     rmSync(root, { recursive: true, force: true })

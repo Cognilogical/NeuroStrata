@@ -137,6 +137,10 @@ import {
   writeMarker
 } from '../../tests/fixtures/root-marker-layout.mjs'
 import {
+  sessionReportCall,
+  sessionReportReply
+} from '../../tests/fixtures/hook-runner-daemon.mjs'
+import {
   resolveConfig,
   findRootMarker,
   readHarnessConfig,
@@ -250,315 +254,20 @@ import {
   wsRecallMemoryIds,
   canonicalToolName
 } from './dist/index.js'
-
-// ──────────────────────────────────────────────────────────────────────
-// Mock local HTTP JSON-RPC daemon (healthy round-trip + fail paths)
-// ──────────────────────────────────────────────────────────────────────
-
-function makeMockRpcResponse(id, resultObj, errorObj = null) {
-  return JSON.stringify({
-    jsonrpc: '2.0',
-    id,
-    ...(errorObj ? { error: errorObj } : { result: resultObj })
-  })
-}
-
-// The daemon's `resolved_path`: project-relative with `/` under a root, the
-// path itself outside every root. `root: null` replies without the field.
-function mockResolvedPath(path, root) {
-  const rel = relative(root, path)
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
-    ? rel.split(sep).join('/')
-    : path
-}
-
-function createMockDaemonServer({
-  returnTask = null,
-  guardReject = false,
-  root = process.cwd(),
-  ledger = null,
-  oldPlanner = false,
-  taskListMode = 'ok',
-  conceptualBridges = null,
-  goldenRulesPrompt = null
-} = {}) {
-  const counters = {
-    memoriesForFile: 0,
-    memoriesForFileLookups: 0,
-    toolsList: 0,
-    taskList: 0,
-    guardValidate: 0,
-    taskCandidates: 0,
-    memoriesForFilePaths: [],
-    contextPlanArgs: [],
-    guardArgs: [],
-    guardBodies: [],
-    taskListArgs: []
-  }
-  return new Promise((resolve) => {
-    const server = http.createServer((req, res) => {
-      if (req.method !== 'POST') {
-        res.writeHead(405)
-        res.end()
-        return
-      }
-      let body = ''
-      req.on('data', (chunk) => {
-        body += chunk
-      })
-      req.on('end', () => {
-        try {
-          const payload = JSON.parse(body)
-          const id = payload.id ?? 0
-          const method = payload.method
-          const respond = (resultObj, errorObj = null) => {
-            res.writeHead(200, { 'Content-Type': 'application/json' })
-            res.end(makeMockRpcResponse(id, resultObj, errorObj))
-          }
-          if (method !== 'tools/list' && method !== 'tools/call') {
-            respond(null, { code: -32601, message: 'Unknown method' })
-            return
-          }
-          const params = payload.params ?? {}
-          const name = params.name ?? params.arguments?.name
-          if (method === 'tools/list') {
-            counters.toolsList++
-            respond({
-              tools: [
-                { name: 'neurostrata_guard_validate' },
-                { name: 'neurostrata_task_create' },
-                { name: 'neurostrata_task_list' },
-                { name: 'neurostrata_memories_for_file' }
-              ]
-            })
-            return
-          }
-          if (
-            name === 'neurostrata_memories_for_file' ||
-            name === 'neurostrata_context_plan'
-          ) {
-            const args = params.arguments ?? {}
-            if (name === 'neurostrata_context_plan')
-              counters.contextPlanArgs.push(args)
-            const paths =
-              name === 'neurostrata_context_plan'
-                ? (args.files ?? [])
-                : [args.path].filter((p) => typeof p === 'string')
-            if (name === 'neurostrata_memories_for_file')
-              counters.memoriesForFileLookups++
-            counters.memoriesForFile += paths.length
-            counters.memoriesForFilePaths.push(...paths)
-            const bodyFor = (path) => ({
-              ...(root !== null
-                ? { resolved_path: mockResolvedPath(path, root) }
-                : {}),
-              memories: [
-                {
-                  id: 'mem-rule-1',
-                  valid_from: '2026-01-01T00:00:00Z',
-                  memory_type: 'rule',
-                  content: 'Always claim a task before editing files.',
-                  delivery_key: 'mem-rule-1#abc'
-                }
-              ]
-            })
-            respond({
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify(
-                    name !== 'neurostrata_context_plan'
-                      ? bodyFor(args.path)
-                      : oldPlanner
-                        ? { items: [] }
-                        : {
-                            ...(ledger
-                              ? mockLedgerReply(ledger, args, bodyFor)
-                              : fileTouchReply(args, bodyFor)),
-                            ...(conceptualBridges
-                              ? { conceptual_bridges: conceptualBridges }
-                              : {})
-                          }
-                  )
-                }
-              ]
-            })
-            return
-          }
-          if (name === 'neurostrata_task_list') {
-            counters.taskList++
-            counters.taskListArgs.push(params.arguments ?? {})
-            if (taskListMode === 'rpc-error') {
-              respond(null, { code: -32000, message: 'task_list exploded' })
-              return
-            }
-            const text =
-              taskListMode === 'malformed'
-                ? 'not-json'
-                : taskListMode === 'malformed-shape'
-                  ? JSON.stringify({ unexpected: true })
-                  : JSON.stringify({
-                      ...(goldenRulesPrompt
-                        ? { golden_rules_prompt: goldenRulesPrompt }
-                        : {}),
-                      tasks:
-                        taskListMode === 'missing-injection'
-                          ? [
-                              {
-                                id: 'task-d1',
-                                session_id: 'sess-d1',
-                                status: 'in_progress'
-                              }
-                            ]
-                          : taskListMode === 'empty'
-                            ? []
-                            : taskListMode === 'whitespace-injection'
-                              ? [
-                                  {
-                                    id: 'task-d1',
-                                    session_id: 'sess-d1',
-                                    status: 'in_progress',
-                                    subagent_prompt_injection: '  \n  '
-                                  }
-                                ]
-                              : (returnTask ?? [
-                                  {
-                                    id: 'task-d1',
-                                    status: 'in_progress',
-                                    subagent_prompt_injection:
-                                      '### Injected daemon context'
-                                  }
-                                ])
-                    })
-            respond({ content: [{ type: 'text', text }] })
-            return
-          }
-          if (name === 'neurostrata_task_candidates') {
-            counters.taskCandidates++
-            respond({
-              content: [
-                { type: 'text', text: JSON.stringify({ recorded: true }) }
-              ]
-            })
-            return
-          }
-          if (name === 'neurostrata_guard_validate') {
-            counters.guardValidate++
-            counters.guardArgs.push(params.arguments ?? {})
-            counters.guardBodies.push(body)
-            // `guardReject` may be a boolean or a getter, so a test can flip the
-            // verdict between two calls against the same mock daemon.
-            const reject =
-              typeof guardReject === 'function' ? guardReject() : guardReject
-            if (reject) {
-              respond({
-                content: [
-                  {
-                    type: 'text',
-                    text: JSON.stringify({
-                      verdict: {
-                        bucket: 'DeterministicReject',
-                        reasons: ['claim a task first']
-                      },
-                      rule_ids_triggered: []
-                    })
-                  }
-                ]
-              })
-              return
-            }
-            respond({
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify({
-                    verdict: { bucket: 'Pass' },
-                    rule_ids_triggered: []
-                  })
-                }
-              ]
-            })
-            return
-          }
-          respond(null, { code: -32601, message: 'Unknown tool' })
-        } catch {
-          res.writeHead(400)
-          res.end()
-        }
-      })
-    })
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      resolve({ server, url: `http://127.0.0.1:${addr.port}/mcp`, counters })
-    })
-  })
-}
-
-/** The daemon's file_touch reply: one entry per file, holding the body
- *  `bodyFor(path)` neurostrata_memories_for_file would answer it. */
-function fileTouchReply(args, bodyFor) {
-  return {
-    files: (args.files ?? []).map((path) => ({ path, ...bodyFor(path) }))
-  }
-}
-
-/** A file_touch reply as DeliveredLedger shapes it, in `ledger` (a Map by
- *  session): memories the session holds are left out, forget_request gives
- *  keys back, and a request given up before its reply records nothing. */
-function mockLedgerReply(ledger, args, bodyFor) {
-  const st = ledger.get(args.session_id) ?? {
-    delivered: new Set(),
-    givenUp: new Set(),
-    recorded: new Map(),
-    epoch: 1
-  }
-  ledger.set(args.session_id, st)
-  st.pending ??= new Map()
-  st.epoch ??= 1
-  // As the daemon: a caller whose known_epoch differs may hold a stale view,
-  // so nothing is suppressed for its reply (F0373).
-  const staleEpoch =
-    args.known_epoch !== undefined && args.known_epoch !== st.epoch
-  for (const r of [args.forget_request ?? []].flat()) {
-    if (r === '*') {
-      // Wildcard recovery: forget everything recorded for the session.
-      st.delivered.clear()
-      st.pending.clear()
-      st.recorded.clear()
-      st.givenUp.clear()
-      continue
-    }
-    const keys = st.recorded.get(r)
-    if (keys) for (const k of keys) st.delivered.delete(k)
-    else st.givenUp.add(r)
-    st.pending.delete(r)
-  }
-  // A pending call's keys count once it is settled.
-  for (const r of args.settled ?? []) {
-    for (const k of st.pending.get(r) ?? []) st.delivered.add(k)
-    st.pending.delete(r)
-  }
-  const files = (args.files ?? []).map((path) => {
-    const body = bodyFor(path)
-    const memories = staleEpoch
-      ? (body.memories ?? [])
-      : (body.memories ?? []).filter((m) => !st.delivered.has(m.delivery_key))
-    return { path, ...body, memories }
-  })
-  const sent = files.flatMap((f) => f.memories.map((m) => m.delivery_key))
-  if (!st.givenUp.has(args.request_id)) {
-    if (args.pending && args.request_id) st.pending.set(args.request_id, sent)
-    else for (const k of sent) st.delivered.add(k)
-    if (args.request_id) st.recorded.set(args.request_id, sent)
-  }
-  return { files, context_epoch: st.epoch }
-}
-
-function resetModuleState() {
-  resetClientForTesting()
-  cachedTaskInjection.clear()
-  pendingRecallBlocks.length = 0
-}
+import {
+  createMockDaemonServer,
+  fileTouchReply,
+  mockLedgerReply,
+  resetModuleState,
+  wsHash,
+  wsCanonicalRoot,
+  wsScope,
+  wsNode,
+  wsBigTaskHeaders,
+  wsState,
+  wsParent
+} from './test-support.mjs'
+import './golden-rules-tests.mjs'
 
 const repoRootForTests = fileURLToPath(
   new URL('../..', import.meta.url)
@@ -1372,11 +1081,33 @@ describe('inspectCodeModeExecution', () => {
     assert.equal(out.sessionId, 'sess-9')
   })
 
-  it('marks completion on task_complete', () => {
+  it('marks completion on task_complete and keeps its id and session', () => {
     const out = inspectCodeModeExecution(
-      'neurostrata_task_complete({ id: "task-7" })'
+      'neurostrata_task_complete({ id: "task-7", session_id: "sess-9" })'
     )
     assert.equal(out.taskCompleted, true)
+    assert.equal(out.id, 'task-7')
+    assert.equal(out.sessionId, 'sess-9')
+    assert.equal(out.completedId, 'task-7')
+  })
+
+  it('records every completed id on multiple task_complete calls', () => {
+    const out = inspectCodeModeExecution(
+      'neurostrata_task_complete({ id: "task-1", session_id: "sess-9" });\nneurostrata_task_complete({ id: "task-2", session_id: "sess-9" })'
+    )
+    assert.equal(out.taskCompleted, true)
+    assert.equal(out.completedId, 'task-2')
+    assert.deepEqual(out.completedIds, ['task-1', 'task-2'])
+  })
+
+  it('keeps a completed id separate from a subsequent variable claim', () => {
+    const out = inspectCodeModeExecution(
+      'neurostrata_task_complete({ id: "task-A", session_id: "ses-1" });\nneurostrata_task_claim({ id: nextTask.id, session_id: "ses-1" });'
+    )
+    assert.equal(out.completedId, 'task-A')
+    assert.equal(out.id, undefined)
+    assert.equal(out.taskClaimed, true)
+    assert.equal(out.taskCompleted, false)
   })
 
   it('captures note on task_update', () => {
@@ -1580,6 +1311,853 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
       const out = await handleHookEvent({ hook_event_name: ev })
       // Codex CLI rejects a Stop reply that carries permissionDecision.
       assert.deepEqual(out, { continue: true })
+    }
+  })
+
+  // #965: the event session and its task, not stale globals or tool args,
+  // decide the guard's session, task, and Breath scope.
+  const startStrict = async (url, namespace = 'ns') =>
+    initialize({
+      config: {
+        namespace,
+        endpoint: url,
+        bearerToken: 'tok',
+        strictMode: true,
+        requestTimeoutMs: 2000
+      },
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+
+  it('a mutating tool arg naming another session or task does not override the event session (#965/1)', async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-event',
+          session_id: 'ses-event',
+          status: 'in_progress',
+          subagent_prompt_injection: 'EVENT'
+        },
+        {
+          id: 'task-tool',
+          session_id: 'ses-tool-arg',
+          status: 'in_progress',
+          subagent_prompt_injection: 'TOOL'
+        }
+      ]
+    })
+    try {
+      resetClientForTesting()
+      await startStrict(url)
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: {
+          command: 'cargo build',
+          session_id: 'ses-tool-arg',
+          active_task_id: 'task-tool'
+        },
+        session_id: 'ses-event'
+      })
+      const guard = counters.guardArgs.at(-1)
+      assert.ok(guard, 'a mutating tool in strict mode must reach the guard')
+      assert.equal(guard.session_id, 'ses-event')
+      assert.equal(guard.active_task_id, 'task-event')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a missing or "unknown" event session falls back to the tool arg session (#965/1)', async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-tool',
+          session_id: 'ses-tool-arg',
+          status: 'in_progress',
+          subagent_prompt_injection: 'TOOL'
+        }
+      ]
+    })
+    try {
+      resetClientForTesting()
+      await startStrict(url)
+      // No event session at all: the tool arg supplies the session.
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo build', session_id: 'ses-tool-arg' }
+      })
+      let guard = counters.guardArgs.at(-1)
+      assert.equal(
+        guard.session_id,
+        'ses-tool-arg',
+        'with no event session the tool arg session is sent'
+      )
+      assert.equal(guard.active_task_id, 'task-tool')
+      // A placeholder "unknown" event session is no session either.
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo test', session_id: 'ses-tool-arg' },
+        session_id: 'unknown'
+      })
+      guard = counters.guardArgs.at(-1)
+      assert.equal(
+        guard.session_id,
+        'ses-tool-arg',
+        'an "unknown" event session leaves the tool arg session in charge'
+      )
+      assert.equal(guard.active_task_id, 'task-tool')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('a child session is sent to the guard as its parent with agent id and the parent task (#965/2)', async () => {
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-parent',
+          session_id: 'ses-parent',
+          status: 'in_progress',
+          subagent_prompt_injection: 'PARENT'
+        },
+        {
+          id: 'task-other',
+          session_id: 'ses-tool-arg',
+          status: 'in_progress',
+          subagent_prompt_injection: 'OTHER'
+        }
+      ]
+    })
+    try {
+      resetClientForTesting()
+      await startStrict(url)
+      recordSessionParent('ses-child', 'ses-parent')
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: {
+          command: 'cargo build',
+          session_id: 'ses-tool-arg',
+          active_task_id: 'task-other'
+        },
+        session_id: 'ses-child'
+      })
+      const guard = counters.guardArgs.at(-1)
+      assert.equal(
+        guard.session_id,
+        'ses-parent',
+        'the child session reaches the guard as its parent'
+      )
+      assert.equal(
+        guard.agent_id,
+        'ses-child',
+        'the child session id travels as agent_id'
+      )
+      assert.equal(
+        guard.active_task_id,
+        'task-parent',
+        'the guard receives the parent task, not a composite task id'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('two sessions taking turns in one long-lived host keep their tasks and Breath threshold (#965/3)', async () => {
+    let counters
+    const created = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-A',
+          session_id: 'ses-A',
+          worktree: '/wt/shared',
+          status: 'in_progress',
+          subagent_prompt_injection: 'A'
+        },
+        {
+          id: 'task-B',
+          session_id: 'ses-B',
+          worktree: '/wt/shared',
+          status: 'in_progress',
+          subagent_prompt_injection: 'B'
+        }
+      ],
+      guardReject: () =>
+        (counters?.guardArgs.at(-1)?.mutations_since_note ?? 0) >= 5
+    })
+    counters = created.counters
+    const { server, url } = created
+    try {
+      resetClientForTesting()
+      await startStrict(url)
+      const claim = (id, session) =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'neurostrata_task_claim',
+          tool_input: { id, worktree: '/wt/shared' },
+          session_id: session
+        })
+      const edit = (session, n) =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: {
+            command: `cargo build ${session}-${n}`,
+            worktree: '/wt/shared'
+          },
+          session_id: session
+        })
+
+      await claim('task-A', 'ses-A')
+      for (let i = 1; i <= 5; i += 1) await edit('ses-A', i)
+
+      // Session B claims through the same long-lived host after A has
+      // accumulated five mutations.
+      await claim('task-B', 'ses-B')
+      await edit('ses-B', 1)
+      await edit('ses-B', 2)
+
+      // A's sixth mutation must still resolve A's task and Breath count.
+      const deniedA = await edit('ses-A', 6)
+      assert.equal(
+        deniedA.hookSpecificOutput.permissionDecision,
+        'deny',
+        'session A reaches the Breath threshold under its own task'
+      )
+
+      for (let i = 3; i <= 5; i += 1) await edit('ses-B', i)
+      const deniedB = await edit('ses-B', 6)
+      assert.equal(
+        deniedB.hookSpecificOutput.permissionDecision,
+        'deny',
+        'session B reaches the Breath threshold under its own task'
+      )
+
+      const guards = counters.guardArgs
+      assert.equal(guards.length, 12)
+      for (const [i, guard] of guards.slice(0, 5).entries()) {
+        assert.equal(guard.session_id, 'ses-A')
+        assert.equal(guard.active_task_id, 'task-A')
+        assert.equal(guard.mutations_since_note, i)
+      }
+      assert.equal(guards[5].session_id, 'ses-B')
+      assert.equal(guards[5].active_task_id, 'task-B')
+      assert.equal(guards[5].mutations_since_note, 0)
+      assert.equal(guards[6].session_id, 'ses-B')
+      assert.equal(guards[6].mutations_since_note, 1)
+      assert.equal(
+        guards[7].session_id,
+        'ses-A',
+        'A after B claim keeps its session'
+      )
+      assert.equal(
+        guards[7].active_task_id,
+        'task-A',
+        'A after B claim keeps its own task'
+      )
+      assert.equal(
+        guards[7].mutations_since_note,
+        5,
+        'A after B claim keeps its Breath count instead of restarting at 0'
+      )
+      assert.equal(guards[8].active_task_id, 'task-B')
+      assert.equal(guards[8].mutations_since_note, 2)
+      assert.equal(guards[11].session_id, 'ses-B')
+      assert.equal(guards[11].active_task_id, 'task-B')
+      assert.equal(guards[11].mutations_since_note, 5)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('Code Mode note reset canonicalizes a child session to its parent for Breath threshold (#965 child)', async () => {
+    const worktreeA = canonicalTempDir('ns-breath-child-exec-')
+    const worktreeB = canonicalTempDir('ns-breath-child-hook-')
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-parent',
+          session_id: 'ses-parent',
+          status: 'in_progress',
+          subagent_prompt_injection: 'PARENT'
+        }
+      ]
+    })
+    try {
+      resetClientForTesting()
+      let beforeHandler
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: {
+          hook: async (name, cb) => {
+            if (name === 'execute.before') beforeHandler = cb
+          }
+        },
+        hooks: {}
+      })
+      recordSessionParent('ses-child-exec', 'ses-parent')
+      recordSessionParent('ses-child-hook', 'ses-parent')
+
+      await beforeHandler({
+        tool: 'bash',
+        input: { command: 'echo exec-1' },
+        session_id: 'ses-child-exec',
+        worktree: worktreeA
+      })
+      const execPrime = counters.guardArgs.at(-1)
+      assert.equal(execPrime.session_id, 'ses-parent')
+      assert.equal(execPrime.active_task_id, 'task-parent')
+      assert.equal(execPrime.mutations_since_note, 0)
+
+      await beforeHandler({
+        tool: 'execute',
+        input: {
+          code: 'neurostrata_task_update({ id: "task-parent", note: "Breath exec" })'
+        },
+        session_id: 'ses-child-exec',
+        worktree: worktreeA
+      })
+      await beforeHandler({
+        tool: 'bash',
+        input: { command: 'echo exec-2' },
+        session_id: 'ses-child-exec',
+        worktree: worktreeA
+      })
+      assert.equal(
+        counters.guardArgs.at(-1).mutations_since_note,
+        0,
+        'execute.before Code Mode note resets the parent Breath scope for a child session'
+      )
+
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'echo hook-1' },
+        session_id: 'ses-child-hook',
+        cwd: worktreeB
+      })
+      const hookPrime = counters.guardArgs.at(-1)
+      assert.equal(hookPrime.session_id, 'ses-parent')
+      assert.equal(hookPrime.active_task_id, 'task-parent')
+      assert.equal(hookPrime.mutations_since_note, 0)
+
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'execute',
+        tool_input: {
+          code: 'neurostrata_task_update({ id: "task-parent", note: "Breath hook" })'
+        },
+        session_id: 'ses-child-hook',
+        cwd: worktreeB
+      })
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'echo hook-2' },
+        session_id: 'ses-child-hook',
+        cwd: worktreeB
+      })
+      assert.equal(
+        counters.guardArgs.at(-1).mutations_since_note,
+        0,
+        'handleHookEvent Code Mode note resets the parent Breath scope for a child session'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('Code Mode claim preserves the claimed task in the scoped cache for the next guard (#965 Code Mode)', async () => {
+    const worktreeExec = canonicalTempDir('ns-code-claim-exec-')
+    const worktreeHook = canonicalTempDir('ns-code-claim-hook-')
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask: [
+        {
+          id: 'task-A-exec',
+          session_id: 'ses-owner',
+          worktree: worktreeExec,
+          status: 'in_progress'
+        },
+        {
+          id: 'task-B-exec',
+          session_id: 'ses-owner',
+          worktree: worktreeExec,
+          status: 'in_progress'
+        },
+        {
+          id: 'task-A-hook',
+          session_id: 'ses-owner',
+          worktree: worktreeHook,
+          status: 'in_progress'
+        },
+        {
+          id: 'task-B-hook',
+          session_id: 'ses-owner',
+          worktree: worktreeHook,
+          status: 'in_progress'
+        }
+      ]
+    })
+    try {
+      resetClientForTesting()
+      let beforeHandler
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: {
+          hook: async (name, cb) => {
+            if (name === 'execute.before') beforeHandler = cb
+          }
+        },
+        hooks: {}
+      })
+
+      await beforeHandler({
+        tool: 'execute',
+        input: {
+          code: 'neurostrata_task_claim({ id: "task-B-exec", session_id: "ses-owner" })'
+        },
+        session_id: 'ses-owner',
+        worktree: worktreeExec
+      })
+      await beforeHandler({
+        tool: 'bash',
+        input: { command: 'echo exec-after-claim' },
+        session_id: 'ses-owner',
+        worktree: worktreeExec
+      })
+      assert.equal(
+        counters.guardArgs.at(-1).active_task_id,
+        'task-B-exec',
+        'execute.before Code Mode claim keeps task-B as the next mutation task'
+      )
+
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'execute',
+        tool_input: {
+          code: 'neurostrata_task_claim({ id: "task-B-hook", session_id: "ses-owner" })'
+        },
+        session_id: 'ses-owner',
+        cwd: worktreeHook
+      })
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: {
+          command: 'echo hook-after-claim',
+          worktree: worktreeHook
+        },
+        session_id: 'ses-owner',
+        cwd: worktreeHook
+      })
+      assert.equal(
+        counters.guardArgs.at(-1).active_task_id,
+        'task-B-hook',
+        'handleHookEvent Code Mode claim keeps task-B as the next mutation task'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('native task_claim caches under its project_root or cwd worktree (#965 native root)', async () => {
+    const cases = [
+      {
+        kind: 'before',
+        field: 'project_root',
+        worktree: canonicalTempDir('ns-native-root-before-pr-'),
+        idA: 'task-A-before-pr',
+        idB: 'task-B-before-pr'
+      },
+      {
+        kind: 'before',
+        field: 'cwd',
+        worktree: canonicalTempDir('ns-native-root-before-cwd-'),
+        idA: 'task-A-before-cwd',
+        idB: 'task-B-before-cwd'
+      },
+      {
+        kind: 'hook',
+        field: 'project_root',
+        worktree: canonicalTempDir('ns-native-root-hook-pr-'),
+        idA: 'task-A-hook-pr',
+        idB: 'task-B-hook-pr'
+      },
+      {
+        kind: 'hook',
+        field: 'cwd',
+        worktree: canonicalTempDir('ns-native-root-hook-cwd-'),
+        idA: 'task-A-hook-cwd',
+        idB: 'task-B-hook-cwd'
+      }
+    ]
+    const returnTask = []
+    for (const c of cases) {
+      for (const id of [c.idA, c.idB]) {
+        returnTask.push({
+          id,
+          session_id: 'ses-owner',
+          worktree: c.worktree,
+          status: 'in_progress'
+        })
+      }
+    }
+    const { server, url, counters } = await createMockDaemonServer({
+      returnTask
+    })
+    try {
+      resetClientForTesting()
+      let beforeHandler
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: {
+          hook: async (name, cb) => {
+            if (name === 'execute.before') beforeHandler = cb
+          }
+        },
+        hooks: {}
+      })
+
+      for (const c of cases) {
+        if (c.kind === 'before') {
+          await beforeHandler({
+            tool: 'bash',
+            input: { command: 'echo prime-before' },
+            session_id: 'ses-owner',
+            worktree: c.worktree
+          })
+          assert.equal(
+            counters.guardArgs.at(-1).active_task_id,
+            c.idA,
+            `${c.kind}/${c.field}: prime resolves task-A and caches it`
+          )
+          await beforeHandler({
+            tool: 'neurostrata_task_claim',
+            args: {
+              id: c.idB,
+              session_id: 'ses-owner',
+              [c.field]: c.worktree
+            }
+          })
+          await beforeHandler({
+            tool: 'bash',
+            input: { command: 'echo after-claim-before' },
+            session_id: 'ses-owner',
+            worktree: c.worktree
+          })
+        } else {
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Bash',
+            tool_input: { command: 'echo prime-hook', worktree: c.worktree },
+            session_id: 'ses-owner',
+            cwd: c.worktree
+          })
+          assert.equal(
+            counters.guardArgs.at(-1).active_task_id,
+            c.idA,
+            `${c.kind}/${c.field}: prime resolves task-A and caches it`
+          )
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'neurostrata_task_claim',
+            tool_input: {
+              id: c.idB,
+              session_id: 'ses-owner',
+              [c.field]: c.worktree
+            },
+            session_id: 'ses-owner'
+          })
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Bash',
+            tool_input: {
+              command: 'echo after-claim-hook',
+              worktree: c.worktree
+            },
+            session_id: 'ses-owner',
+            cwd: c.worktree
+          })
+        }
+        assert.equal(
+          counters.guardArgs.at(-1).active_task_id,
+          c.idB,
+          `${c.kind}/${c.field}: next mutation guards claimed task-B`
+        )
+      }
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('Code Mode completion evicts the completed task from every cached scope', async () => {
+    for (const kind of ['before', 'hook']) {
+      const worktree1 = canonicalTempDir(`ns-code-complete-${kind}-1-`)
+      const worktree2 = canonicalTempDir(`ns-code-complete-${kind}-2-`)
+      const returnTask = [
+        { id: 'task-A', session_id: 'ses-owner', status: 'in_progress' },
+        { id: 'task-B', session_id: 'ses-owner', status: 'in_progress' }
+      ]
+      const { server, url, counters } = await createMockDaemonServer({
+        returnTask
+      })
+      try {
+        resetClientForTesting()
+        let beforeHandler
+        await initialize({
+          config: {
+            namespace: 'ns',
+            endpoint: url,
+            bearerToken: 'tok',
+            strictMode: true,
+            requestTimeoutMs: 2000
+          },
+          tool: {
+            hook: async (name, cb) => {
+              if (name === 'execute.before') beforeHandler = cb
+            }
+          },
+          hooks: {}
+        })
+        const edit = async (worktree) => {
+          if (kind === 'before') {
+            await beforeHandler({
+              tool: 'bash',
+              input: { command: 'echo complete-scope' },
+              session_id: 'ses-owner',
+              worktree
+            })
+          } else {
+            await handleHookEvent({
+              hook_event_name: 'PreToolUse',
+              tool_name: 'Bash',
+              tool_input: {
+                command: 'echo complete-scope',
+                worktree
+              },
+              session_id: 'ses-owner',
+              cwd: worktree
+            })
+          }
+        }
+        await edit(worktree1)
+        assert.equal(counters.guardArgs.at(-1).active_task_id, 'task-A')
+        await edit(worktree2)
+        assert.equal(counters.guardArgs.at(-1).active_task_id, 'task-A')
+
+        const code =
+          'neurostrata_task_complete({ id: "task-A", session_id: "ses-owner" })'
+        if (kind === 'before') {
+          await beforeHandler({
+            tool: 'execute',
+            input: { code },
+            session_id: 'ses-owner',
+            worktree: worktree1
+          })
+        } else {
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'execute',
+            tool_input: { code },
+            session_id: 'ses-owner',
+            cwd: worktree1
+          })
+        }
+        returnTask.splice(
+          returnTask.findIndex((t) => t.id === 'task-A'),
+          1
+        )
+        await edit(worktree2)
+        assert.equal(
+          counters.guardArgs.at(-1).active_task_id,
+          'task-B',
+          `${kind}: Code Mode completion evicts task-A from another cached worktree scope`
+        )
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    }
+  })
+
+  it('Code Mode batch complete + variable claim does not cache the completed task', async () => {
+    for (const kind of ['before', 'hook']) {
+      const worktree = canonicalTempDir(`ns-code-batch-${kind}-`)
+      const { server, url, counters } = await createMockDaemonServer({
+        returnTask: [
+          {
+            id: 'task-B',
+            session_id: 'ses-owner',
+            worktree,
+            status: 'in_progress'
+          }
+        ]
+      })
+      try {
+        resetClientForTesting()
+        let beforeHandler
+        await initialize({
+          config: {
+            namespace: 'ns',
+            endpoint: url,
+            bearerToken: 'tok',
+            strictMode: true,
+            requestTimeoutMs: 2000
+          },
+          tool: {
+            hook: async (name, cb) => {
+              if (name === 'execute.before') beforeHandler = cb
+            }
+          },
+          hooks: {}
+        })
+        const code =
+          'neurostrata_task_complete({ id: "task-A", session_id: "ses-owner" });\nneurostrata_task_claim({ id: nextTask.id, session_id: "ses-owner" });'
+        if (kind === 'before') {
+          await beforeHandler({
+            tool: 'execute',
+            input: { code },
+            session_id: 'ses-owner',
+            worktree
+          })
+          await beforeHandler({
+            tool: 'bash',
+            input: { command: 'echo after-batch' },
+            session_id: 'ses-owner',
+            worktree
+          })
+        } else {
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'execute',
+            tool_input: { code },
+            session_id: 'ses-owner',
+            cwd: worktree
+          })
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Bash',
+            tool_input: { command: 'echo after-batch', worktree },
+            session_id: 'ses-owner',
+            cwd: worktree
+          })
+        }
+        assert.equal(
+          counters.guardArgs.at(-1).active_task_id,
+          'task-B',
+          `${kind}: batch complete+variable claim resolves task-B, never cached completed task-A`
+        )
+        assert.equal(counters.guardArgs.at(-1).mutations_since_note, 0)
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    }
+  })
+
+  it('Code Mode batch claim + complete does not recache the completed task', async () => {
+    for (const kind of ['before', 'hook']) {
+      const worktree = canonicalTempDir(`ns-code-claim-complete-${kind}-`)
+      const { server, url, counters } = await createMockDaemonServer({
+        returnTask: [
+          {
+            id: 'task-B',
+            session_id: 'ses-owner',
+            worktree,
+            status: 'in_progress'
+          }
+        ]
+      })
+      try {
+        resetClientForTesting()
+        let beforeHandler
+        await initialize({
+          config: {
+            namespace: 'ns',
+            endpoint: url,
+            bearerToken: 'tok',
+            strictMode: true,
+            requestTimeoutMs: 2000
+          },
+          tool: {
+            hook: async (name, cb) => {
+              if (name === 'execute.before') beforeHandler = cb
+            }
+          },
+          hooks: {}
+        })
+        const code =
+          'neurostrata_task_claim({ id: "task-A", session_id: "ses-owner" });\nneurostrata_task_complete({ id: "task-A", session_id: "ses-owner" });'
+        if (kind === 'before') {
+          await beforeHandler({
+            tool: 'execute',
+            input: { code },
+            session_id: 'ses-owner',
+            worktree
+          })
+          await beforeHandler({
+            tool: 'bash',
+            input: { command: 'echo after-claim-complete' },
+            session_id: 'ses-owner',
+            worktree
+          })
+        } else {
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'execute',
+            tool_input: { code },
+            session_id: 'ses-owner',
+            cwd: worktree
+          })
+          await handleHookEvent({
+            hook_event_name: 'PreToolUse',
+            tool_name: 'Bash',
+            tool_input: {
+              command: 'echo after-claim-complete',
+              worktree
+            },
+            session_id: 'ses-owner',
+            cwd: worktree
+          })
+        }
+        assert.equal(
+          counters.guardArgs.at(-1).active_task_id,
+          'task-B',
+          `${kind}: claim+complete batch resolves task-B, never recaches completed task-A`
+        )
+        assert.equal(counters.guardArgs.at(-1).mutations_since_note, 0)
+      } finally {
+        server.close()
+        resetModuleState()
+      }
     }
   })
 })
@@ -2019,7 +2597,7 @@ describe('resolveActiveTaskFromDaemon', () => {
       'utf8'
     )
     const lookups = source.match(/await resolveActiveTaskFromDaemon\(/g) ?? []
-    assert.equal(lookups.length, 5)
+    assert.equal(lookups.length, 4)
     assert.doesNotMatch(
       source,
       /withPromptInjection\s*=/,
@@ -3568,7 +4146,7 @@ describe('file touch through context_plan', () => {
       let raw = ''
       req.on('data', (c) => (raw += c))
       req.on('end', () => {
-        if (req.url.endsWith('/session/event')) {
+        if (sessionReportCall(raw)) {
           res.writeHead(503)
           res.end()
           return
@@ -11866,109 +12444,6 @@ describe('PR #400 namespace resolution regressions', () => {
   })
 })
 
-const wsHash = (value) => createHash('sha256').update(value).digest('hex')
-const wsCanonicalRoot = (root) => {
-  const normalized = realpathSync.native(root).replace(/\\/g, '/')
-  return normalized.length > 1 ? normalized.replace(/\/+$/u, '') : normalized
-}
-const wsScope = (root, overrides = {}) => ({
-  projectRoot: root,
-  projectId: wsHash(wsCanonicalRoot(root)),
-  namespace: 'NeuroStrata',
-  sessionId: 'session-ws',
-  epoch: 0,
-  ...overrides
-})
-const wsNode = (id, kind, overrides = {}) => {
-  const value = {
-    id,
-    kind,
-    label: id,
-    summary: `summary:${id}`,
-    governing_ids: [],
-    byte_cost: 64,
-    last_touched_turn: 0,
-    expand_tool:
-      kind === 'golden_rule'
-        ? 'neurostrata_get_snapshot'
-        : kind === 'file' || kind === 'symbol'
-          ? 'neurostrata_memories_for_file'
-          : 'neurostrata_get_memory',
-    ...overrides
-  }
-  if (kind === 'golden_rule' || kind === 'task_header') {
-    value.byte_cost = Buffer.byteLength(
-      `[Root] ${id} | ${value.summary} | expand:${value.expand_tool}\n`
-    )
-  } else if (kind === 'file' || kind === 'symbol') {
-    value.byte_cost = Buffer.byteLength(
-      `[Root] ${id} | ${value.summary} | expand:${value.expand_tool}\n`
-    )
-  } else {
-    value.byte_cost = Buffer.byteLength(
-      `[Young] ${id} | ${value.summary} | expand:${value.expand_tool}\n`
-    )
-  }
-  return value
-}
-// Task headers too big to leave room even for the line naming the Golden
-// Rules: the frame still leads with a whole rule and names the rest.
-const wsBigTaskHeaders = () =>
-  Array.from({ length: 3 }, (_, i) =>
-    wsNode(`task:hdr-${i}-${'h'.repeat(900)}`, 'task_header', {
-      summary: 'h'.repeat(512)
-    })
-  )
-const wsState = (scope, overrides = {}) => ({
-  version: 1,
-  project_id: scope.projectId,
-  namespace: scope.namespace,
-  session_id: scope.sessionId,
-  epoch: scope.epoch,
-  turn_seq: 0,
-  rule_window_seq: 0,
-  active_turn_id: null,
-  recent_event_ids: [],
-  max_frame_bytes: 4096,
-  max_idle_turns: 3,
-  used_frame_bytes: 0,
-  frame_fingerprint: '0'.repeat(64),
-  last_injected_fingerprint: '0'.repeat(64),
-  golden_injected_fingerprint: '0'.repeat(64),
-  golden_injected_mac: '',
-  last_delivered_fingerprint: '',
-  roots: [],
-  young_gen: [],
-  evicted_stubs: [],
-  edges: [],
-  tool_output_stubs: [],
-  tool_output_digests: [],
-  ...overrides
-})
-const wsParent = (root, state, extra = {}) => {
-  const dir = join(root, '.NeuroStrata')
-  mkdirSync(dir, { recursive: true })
-  const path = join(dir, 'active_session.json')
-  writeFileSync(
-    path,
-    JSON.stringify(
-      {
-        namespace: state.namespace,
-        session_id: state.session_id,
-        task_id: 'task-parent',
-        status: 'in_progress',
-        golden_rules: ['always claim first'],
-        owner_field: { preserved: true },
-        working_set: state,
-        ...extra
-      },
-      null,
-      2
-    )
-  )
-  return path
-}
-
 describe('working-set GC decision and strict state', () => {
   it('exports every fixed working-set budget', () => {
     assert.deepEqual(
@@ -19565,13 +20040,15 @@ describe('opencode plugin package hygiene (#627)', () => {
 
 import {
   NeuroStrataMCPClient as LifecycleClient,
-  sessionEventEndpoint,
   SESSION_EVENT_TIMEOUT_MS
 } from './dist/index.js'
 
 describe('session lifecycle reports reach the daemon', () => {
-  /** A daemon stand-in: answers `/session/event` with `eventStatus` (or
-   *  never, for 'hang') and every MCP call with an empty tool result. */
+  /** A daemon stand-in: answers a session report with HTTP `eventStatus`
+   *  (or never, for 'hang'), a 200 carrying the reply in a JSON-RPC result,
+   *  and every other MCP call with an empty tool result. `seen` records
+   *  each request as `{ path, kind: 'report' | 'call', body }`, where a
+   *  report's body is the nested report. */
   function lifecycleDaemon(eventStatus = 200) {
     const seen = []
     const state = { eventStatus }
@@ -19579,21 +20056,38 @@ describe('session lifecycle reports reach the daemon', () => {
       let body = ''
       req.on('data', (c) => (body += c))
       req.on('end', () => {
-        seen.push({ path: req.url, body: body ? JSON.parse(body) : null })
-        if (req.url === '/session/event') {
+        const call = sessionReportCall(body)
+        if (call) {
+          seen.push({
+            path: req.url,
+            kind: 'report',
+            body: call.report,
+            rpc: JSON.parse(body),
+            auth: req.headers.authorization ?? null
+          })
           if (state.eventStatus === 'hang') return
+          const reply = {
+            ok: state.eventStatus === 200,
+            did: [],
+            skipped: null
+          }
           res.writeHead(state.eventStatus, {
             'Content-Type': 'application/json'
           })
           res.end(
-            JSON.stringify({
-              ok: state.eventStatus === 200,
-              did: [],
-              skipped: null
-            })
+            JSON.stringify(
+              state.eventStatus === 200
+                ? sessionReportReply(call.id, reply)
+                : reply
+            )
           )
           return
         }
+        seen.push({
+          path: req.url,
+          kind: 'call',
+          body: body ? JSON.parse(body) : null
+        })
         const id = JSON.parse(body).id
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
@@ -19620,15 +20114,7 @@ describe('session lifecycle reports reach the daemon', () => {
     kind
   })
 
-  it('posts to /session/event next to /mcp', async () => {
-    assert.equal(
-      sessionEventEndpoint('http://h:1/mcp'),
-      'http://h:1/session/event'
-    )
-    assert.equal(
-      sessionEventEndpoint('http://h:1/mcp/'),
-      'http://h:1/session/event'
-    )
+  it('posts a nested neurostrata_session_report tool call to the configured endpoint', async () => {
     const d = await lifecycleDaemon()
     try {
       const client = new LifecycleClient({
@@ -19638,14 +20124,52 @@ describe('session lifecycle reports reach the daemon', () => {
       })
       const result = await client.postSessionEvent(body())
       assert.deepEqual(result, { ok: true, status: 200 })
-      assert.equal(d.seen[0].path, '/session/event')
-      assert.deepEqual(d.seen[0].body, body())
+      assert.equal(d.seen.length, 1)
+      assert.equal(d.seen[0].path, '/mcp')
+      assert.equal(d.seen[0].auth, 'Bearer t')
+      const rpc = d.seen[0].rpc
+      assert.equal(typeof rpc.id, 'number')
+      assert.deepEqual(rpc, {
+        jsonrpc: '2.0',
+        id: rpc.id,
+        method: 'tools/call',
+        params: {
+          name: 'neurostrata_session_report',
+          arguments: { report: body() }
+        }
+      })
+      // A fresh id per request.
+      await client.postSessionEvent(body())
+      assert.notEqual(d.seen[1].rpc.id, rpc.id)
     } finally {
       d.server.close()
     }
   })
 
-  it('treats 404 as an older daemon', async () => {
+  it('posts to the endpoint as configured, path prefix included, as tool calls do', async () => {
+    const d = await lifecycleDaemon()
+    try {
+      const prefixed = d.endpoint.replace(/\/mcp$/, '/base/v1/mcp')
+      const client = new LifecycleClient({
+        endpoint: prefixed,
+        token: null,
+        timeoutMs: 5000
+      })
+      await client.postSessionEvent(body())
+      await client.callTool('neurostrata_task_list', {})
+      assert.deepEqual(
+        d.seen.map((s) => [s.kind, s.path]),
+        [
+          ['report', '/base/v1/mcp'],
+          ['call', '/base/v1/mcp']
+        ]
+      )
+    } finally {
+      d.server.close()
+    }
+  })
+
+  it('drops a report answered HTTP 404', async () => {
     const d = await lifecycleDaemon(404)
     const root = mkdtempSync(join(tmpdir(), 'ns-lifecycle-'))
     mkdirSync(join(root, '.git'))
@@ -19665,7 +20189,7 @@ describe('session lifecycle reports reach the daemon', () => {
       assert.deepEqual(
         state.pending_events,
         undefined,
-        'an older daemon is not asked again'
+        'a 404 is not asked again'
       )
     } finally {
       d.server.close()
@@ -19748,8 +20272,8 @@ describe('session lifecycle reports reach the daemon', () => {
         namespace: 'LifecycleNs'
       })
       assert.deepEqual(
-        d.seen.map((s) => s.path),
-        ['/session/event', '/mcp'],
+        d.seen.map((s) => s.kind),
+        ['report', 'call'],
         'the pending report goes first'
       )
       assert.equal(d.seen[0].body.kind, 'compact')
@@ -19782,9 +20306,12 @@ describe('session start, end and compaction reports', () => {
       let body = ''
       req.on('data', (c) => (body += c))
       req.on('end', () => {
-        if (req.url === '/session/event') reports.push(JSON.parse(body))
+        const call = sessionReportCall(body)
+        if (call) reports.push(call.report)
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(reply))
+        res.end(
+          JSON.stringify(call ? sessionReportReply(call.id, reply) : reply)
+        )
       })
     })
     return new Promise((done) =>
@@ -19878,20 +20405,24 @@ describe('session start, end and compaction reports', () => {
       let text = ''
       req.on('data', (c) => (text += c))
       req.on('end', () => {
-        if (req.url !== '/session/event') {
+        const call = sessionReportCall(text)
+        if (!call) {
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }))
           return
         }
-        const start = JSON.parse(text).kind === 'start'
+        const start = call.report.kind === 'start'
+        const reply = {
+          ok: state.status === 200,
+          did: [],
+          skipped: null,
+          handoffs: start ? [{ task_id: 'task-h', note }] : []
+        }
         res.writeHead(state.status, { 'Content-Type': 'application/json' })
         res.end(
-          JSON.stringify({
-            ok: state.status === 200,
-            did: [],
-            skipped: null,
-            handoffs: start ? [{ task_id: 'task-h', note }] : []
-          })
+          JSON.stringify(
+            state.status === 200 ? sessionReportReply(call.id, reply) : reply
+          )
         )
       })
     })
@@ -19953,8 +20484,9 @@ describe('session start, end and compaction reports', () => {
           res.writeHead(status, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify(value))
         }
-        if (req.url === '/session/event') {
-          const report = JSON.parse(text)
+        const call = sessionReportCall(text)
+        if (call) {
+          const report = call.report
           const entry = {
             kind: report.kind,
             session: report.session_id,
@@ -19976,7 +20508,15 @@ describe('session start, end and compaction reports', () => {
             state.ended
           )
             state.started = true
-          json(200, { ok: true, did: [], skipped: null, handoffs: [] })
+          json(
+            200,
+            sessionReportReply(call.id, {
+              ok: true,
+              did: [],
+              skipped: null,
+              handoffs: []
+            })
+          )
           return
         }
         const rpc = JSON.parse(text)
@@ -20284,16 +20824,20 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       let text = ''
       req.on('data', (c) => (text += c))
       req.on('end', () => {
-        if (req.url !== '/session/event') {
+        const call = sessionReportCall(text)
+        if (!call) {
           res.writeHead(503)
           res.end()
           return
         }
         if (state.status === 'hang') return
-        reports.push(JSON.parse(text))
+        reports.push(call.report)
+        const reply = { ok: state.status === 200, did: [], skipped: null }
         res.writeHead(state.status, { 'Content-Type': 'application/json' })
         res.end(
-          JSON.stringify({ ok: state.status === 200, did: [], skipped: null })
+          JSON.stringify(
+            state.status === 200 ? sessionReportReply(call.id, reply) : reply
+          )
         )
       })
     })
@@ -20361,7 +20905,8 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       let text = ''
       req.on('data', (c) => (text += c))
       req.on('end', () => {
-        if (req.url !== '/session/event') {
+        const call = sessionReportCall(text)
+        if (!call) {
           res.writeHead(503)
           res.end()
           return
@@ -20370,9 +20915,13 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
           state.mode = 'ok'
           return // never answer: simulates a hook killed mid-request
         }
-        reports.push(JSON.parse(text))
+        reports.push(call.report)
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+        res.end(
+          JSON.stringify(
+            sessionReportReply(call.id, { ok: true, did: [], skipped: null })
+          )
+        )
       })
     })
     await new Promise((done) => server.listen(0, '127.0.0.1', done))
@@ -21047,6 +21596,837 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
   })
 })
 
+import {
+  lifecycleHookStep,
+  SESSION_EVENT_PENDING_MAX,
+  SESSION_EVENT_PENDING_TTL_MS
+} from './dist/index.js'
+
+describe('session reports go to the daemon as an MCP tool call', () => {
+  // The envelope a daemon from before neurostrata_session_report (origin/main
+  // 02f53ca55) returns for
+  // tools/call {"name":"neurostrata_session_report","arguments":{"report":{}}}.
+  // Written from that commit's dispatch code (git show 02f53ca55:src/server.rs):
+  // - :2430-2432, the `_ =>` arm sets result_text = "Unknown tool: {name}";
+  // - :2606-2632, no notices drain for a nested report (the attention filter
+  //   reads only top-level session_id/namespace), so content is the one
+  //   block {"type":"text","text":result_text};
+  // - :2633-2645 with :79-86, JsonRpcResponse::success(id, {"content":..})
+  //   serializes jsonrpc, id, result in that order (serde_json has
+  //   preserve_order through indexmap in 02f53ca55's Cargo.lock) and omits
+  //   `error`; daemon.rs:2688 sends it as the HTTP 200 body.
+  // The fixture's id is 1; each answer here swaps in the request's own id.
+  const UNKNOWN_TOOL = JSON.parse(
+    readFileSync(
+      new URL('./fixtures/unknown-tool-session-report.json', import.meta.url),
+      'utf8'
+    )
+  )
+  const UNKNOWN_TOOL_TEXT = 'Unknown tool: neurostrata_session_report'
+  const ENVELOPE_LIMIT = 2 * 1024 * 1024
+  const NOTE = 'handoff (clear, 2026-12-24T10:00:00Z): status in_progress.'
+  const HANDOFFS = [{ task_id: 'task-h', note: NOTE }]
+
+  /** A daemon stand-in. `state.answer(call, res, text)` answers each
+   *  session report; any other MCP call gets `state.toolReply(rpc)`
+   *  (default `{}`) as its tool text. `log` records every request. */
+  function reportDaemon(answer) {
+    const log = []
+    const state = { answer, toolReply: () => ({}) }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        const call = sessionReportCall(text)
+        if (call) {
+          log.push({
+            kind: 'report',
+            path: req.url,
+            report: call.report,
+            bytes: Buffer.byteLength(text)
+          })
+          state.answer(call, res, text)
+          return
+        }
+        let rpc = {}
+        try {
+          rpc = JSON.parse(text)
+        } catch {
+          // recorded as sent
+        }
+        log.push({
+          kind: 'call',
+          path: req.url,
+          name: rpc.params?.name ?? rpc.method,
+          args: rpc.params?.arguments
+        })
+        const result =
+          rpc.method === 'tools/list'
+            ? { tools: [] }
+            : {
+                content: [
+                  { type: 'text', text: JSON.stringify(state.toolReply(rpc)) }
+                ]
+              }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }))
+      })
+    })
+    return new Promise((done) =>
+      server.listen(0, '127.0.0.1', () =>
+        done({
+          log,
+          state,
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          reports: () => log.filter((e) => e.kind === 'report'),
+          close() {
+            server.closeAllConnections?.()
+            server.close()
+          }
+        })
+      )
+    )
+  }
+
+  const raw = (status, text) => (_call, res) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' })
+    res.end(text)
+  }
+  const json = (status, value) => (call, res) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify(value(call)))
+  }
+  const replying = (reply) =>
+    json(200, (call) => sessionReportReply(call.id, reply))
+  const content = (blocks, extra = {}) =>
+    json(200, (call) => ({
+      jsonrpc: '2.0',
+      id: call.id,
+      result: { content: blocks, ...extra }
+    }))
+  const texted = (text, extra) => content([{ type: 'text', text }], extra)
+  const olderDaemon = json(200, (call) => ({ ...UNKNOWN_TOOL, id: call.id }))
+  const accepted = replying({ ok: true, did: [], skipped: null })
+  const OK_TEXT = JSON.stringify({ ok: true, did: [], skipped: null })
+
+  function folder() {
+    const root = mkdtempSync(join(tmpdir(), 'ns-report-mcp-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    return root
+  }
+  const statePath = (root) => join(root, '.NeuroStrata', 'active_session.json')
+  const pendingOf = (root) =>
+    existsSync(statePath(root))
+      ? (JSON.parse(readFileSync(statePath(root), 'utf8')).pending_events ?? [])
+      : []
+  /** Moves every queued report's stamp `ms` into the past. */
+  function ageQueue(root, ms) {
+    const state = JSON.parse(readFileSync(statePath(root), 'utf8'))
+    state.pending_events = state.pending_events.map((e) => ({
+      ...e,
+      at: e.at - ms
+    }))
+    writeFileSync(statePath(root), JSON.stringify(state, null, 2))
+  }
+  const report = (kind, session, extra = {}) => ({
+    namespace: 'LifecycleNs',
+    session_id: session,
+    folder: '/repo',
+    kind,
+    ...extra
+  })
+  const client = (endpoint, token = null) =>
+    new LifecycleClient({ endpoint, token, timeoutMs: 5000 })
+  const initFor = (endpoint, root, extra = {}) =>
+    lifecycleInitialize({
+      config: { endpoint, namespace: 'LifecycleNs', bearerToken: 't' },
+      projectDir: root,
+      ...extra
+    })
+
+  const DROP = { ok: false, status: 200, kept: false }
+  const half = (s) => s.slice(0, Math.floor(s.length / 2))
+  const bigPartialStart = JSON.stringify(
+    sessionReportReply(1, {
+      ok: true,
+      did: [],
+      skipped: null,
+      error: 'start failed after the handoffs were read',
+      handoffs: Array.from({ length: 20 }, (_, i) => ({
+        task_id: `task-${i}`,
+        note: `${NOTE} ${'x'.repeat(2000)}`
+      }))
+    })
+  )
+
+  // One row per answer in the design's Decision 4 table, in its order, then
+  // the reply-shape cases. `kept`: the report stays queued. `shown`: the
+  // start's handoffs reach the start frame. `notResent`: a later flush
+  // sends nothing more.
+  const rows = [
+    [
+      'a timeout before the response headers',
+      () => {},
+      { ok: false, status: 0, kept: true }
+    ],
+    [
+      'a body stall after 200 headers on a large partial start with twenty handoffs',
+      (_call, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.write(half(bigPartialStart))
+      },
+      DROP
+    ],
+    ['HTTP 401', raw(401, '{}'), { ok: false, status: 401, kept: false }],
+    ['HTTP 403', raw(403, '{}'), { ok: false, status: 403, kept: false }],
+    ['HTTP 500', raw(500, '{}'), { ok: false, status: 500, kept: true }],
+    ['a non-JSON body', raw(200, 'not json'), DROP],
+    [
+      'a mismatched id',
+      json(200, (call) =>
+        sessionReportReply(call.id + 1, { ok: true, handoffs: HANDOFFS })
+      ),
+      DROP
+    ],
+    [
+      'jsonrpc "1.0"',
+      json(200, (call) => ({
+        ...sessionReportReply(call.id, { ok: true, handoffs: HANDOFFS }),
+        jsonrpc: '1.0'
+      })),
+      DROP
+    ],
+    [
+      'a JSON-RPC error',
+      json(200, (call) => ({
+        jsonrpc: '2.0',
+        id: call.id,
+        error: { code: -32000, message: 'busy' }
+      })),
+      DROP
+    ],
+    [
+      'a JSON-RPC -32600 from the admission check',
+      // daemon.rs invalid_mcp_request_response: no id at all.
+      json(200, () => ({
+        jsonrpc: '2.0',
+        error: { code: -32600, message: 'Invalid Request' }
+      })),
+      DROP
+    ],
+    [
+      'isError',
+      texted(JSON.stringify({ ok: true, handoffs: HANDOFFS }), {
+        isError: true
+      }),
+      DROP
+    ],
+    [
+      "the older daemon's Unknown tool envelope (fixture)",
+      olderDaemon,
+      { ok: false, status: 503, kept: true }
+    ],
+    [
+      'the Unknown tool text with notices joined after \\n\\n',
+      texted(`${UNKNOWN_TOOL_TEXT}\n\n[SynapticMesh] a notice`),
+      { ok: false, status: 503, kept: true }
+    ],
+    ['near miss: a longer tool name', texted(`${UNKNOWN_TOOL_TEXT}s`), DROP],
+    [
+      'near miss: a single \\n before the notice',
+      texted(`${UNKNOWN_TOOL_TEXT}\n[SynapticMesh] a notice`),
+      DROP
+    ],
+    [
+      'near miss: the Unknown tool text inside isError',
+      texted(UNKNOWN_TOOL_TEXT, { isError: true }),
+      DROP
+    ],
+    ['a text that is not JSON', texted('done'), DROP],
+    ['a text that is a JSON array', texted('[{"ok":true}]'), DROP],
+    ['a text that is JSON null', texted('null'), DROP],
+    ['a string ok', texted('{"ok":"true","handoffs":[]}'), DROP],
+    ['no ok', texted('{"did":[]}'), DROP],
+    [
+      'skipped "folder not authorized"',
+      replying({
+        ok: false,
+        did: [],
+        skipped: 'folder not authorized',
+        handoffs: HANDOFFS
+      }),
+      { ok: false, status: 403, kept: false }
+    ],
+    [
+      'skipped "registry root ambiguous/unreadable" with ok true',
+      replying({
+        ok: true,
+        did: [],
+        skipped: 'registry root ambiguous/unreadable'
+      }),
+      { ok: true, status: 200, kept: false, notResent: true }
+    ],
+    [
+      'error omitted',
+      replying({ ok: true, did: [], skipped: null }),
+      { ok: true, status: 200, kept: false }
+    ],
+    [
+      'error null',
+      replying({ ok: true, did: [], skipped: null, error: null }),
+      { ok: true, status: 200, kept: false }
+    ],
+    [
+      'error set',
+      replying({ ok: false, did: [], skipped: null, error: 'store busy' }),
+      { ok: false, status: 503, kept: true }
+    ],
+    [
+      'error set with ok true and handoffs (a partial start)',
+      replying({
+        ok: true,
+        did: ['handoff'],
+        skipped: null,
+        error: 'second task failed',
+        handoffs: HANDOFFS
+      }),
+      { ok: false, status: 503, kept: true }
+    ],
+    [
+      'ok false with handoffs and no error',
+      replying({ ok: false, did: [], skipped: null, handoffs: HANDOFFS }),
+      { ok: false, status: 200, kept: false, notResent: true }
+    ],
+    [
+      'ok false with handoffs and a null error',
+      replying({
+        ok: false,
+        did: [],
+        skipped: null,
+        error: null,
+        handoffs: HANDOFFS
+      }),
+      { ok: false, status: 200, kept: false, notResent: true }
+    ],
+    [
+      'success with handoffs',
+      replying({ ok: true, did: [], skipped: null, handoffs: HANDOFFS }),
+      { ok: true, status: 200, kept: false, handoffs: HANDOFFS, shown: true }
+    ],
+    [
+      'handoffs that are an object',
+      replying({
+        ok: true,
+        did: [],
+        handoffs: { task_id: 'task-h', note: NOTE }
+      }),
+      { ok: true, status: 200, kept: false }
+    ],
+    [
+      'handoffs [null]',
+      replying({ ok: true, did: [], handoffs: [null] }),
+      { ok: true, status: 200, kept: false, handoffs: [] }
+    ],
+    [
+      'handoffs with valid and invalid entries',
+      replying({ ok: true, did: [], handoffs: [null, 3, 'x', HANDOFFS[0]] }),
+      { ok: true, status: 200, kept: false, handoffs: HANDOFFS, shown: true }
+    ],
+    [
+      'handoffs with an array entry',
+      replying({ ok: true, did: [], handoffs: [[], HANDOFFS[0]] }),
+      { ok: true, status: 200, kept: false, handoffs: HANDOFFS, shown: true }
+    ],
+    [
+      'several content blocks: only the first is read',
+      content([
+        { type: 'text', text: OK_TEXT },
+        { type: 'text', text: 'trailing notice' }
+      ]),
+      { ok: true, status: 200, kept: false }
+    ],
+    [
+      'a first block that is not text but carries text',
+      content([
+        { type: 'image', text: OK_TEXT },
+        { type: 'text', text: OK_TEXT }
+      ]),
+      DROP
+    ],
+    [
+      'an unreadable first block before a valid one',
+      content([
+        { type: 'text', text: 'notice first' },
+        { type: 'text', text: OK_TEXT }
+      ]),
+      DROP
+    ]
+  ]
+
+  for (const [name, answer, expect] of rows) {
+    it(`decodes ${name}`, async () => {
+      const d = await reportDaemon(answer)
+      const direct = folder()
+      const hooked = folder()
+      try {
+        const want = { ok: expect.ok, status: expect.status }
+        if (expect.handoffs) want.handoffs = expect.handoffs
+        const c = client(d.endpoint)
+        const result = await c.sendSessionEvent(
+          report('start', 'ses-x'),
+          direct
+        )
+        assert.deepEqual(result, want)
+        assert.equal(
+          pendingOf(direct).length,
+          expect.kept ? 1 : 0,
+          'queued after the answer'
+        )
+        if (expect.notResent) {
+          const before = d.reports().length
+          assert.equal(await c.flushSessionEvents(direct), true)
+          assert.equal(d.reports().length, before, 'not sent again')
+        }
+        // The same answer through the start frame: handoffs only from the
+        // last table row, and only when the reply's ok is true.
+        await initFor(d.endpoint, hooked)
+        const shown = await lifecycleHookStep(
+          'SessionStart',
+          { session_id: 'ses-y', source: 'startup' },
+          {}
+        )
+        if (expect.shown) assert.ok(shown.includes(NOTE), shown)
+        else assert.equal(shown, '')
+        assert.equal(pendingOf(hooked).length, expect.kept ? 1 : 0)
+      } finally {
+        d.close()
+        lifecycleReset()
+        rmSync(direct, { recursive: true, force: true })
+        rmSync(hooked, { recursive: true, force: true })
+      }
+    })
+  }
+
+  it('a reply error with ok true stays queued on replay too', async () => {
+    const d = await reportDaemon(
+      replying({ ok: true, did: [], skipped: null, error: 'store busy' })
+    )
+    const root = folder()
+    try {
+      queuePendingSessionEvent(root, report('end', 'ses-a'))
+      const c = client(d.endpoint)
+      assert.equal(await c.flushSessionEvents(root), false)
+      assert.equal(pendingOf(root).length, 1)
+      d.state.answer = accepted
+      assert.equal(await c.flushSessionEvents(root), true)
+      assert.equal(pendingOf(root).length, 0)
+      assert.equal(d.reports().length, 2)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a queued report too large once wrapped is dropped and the next one delivered (Review Focus 1)', async () => {
+    // As the daemon's body extractor does: an envelope over 2 MiB is refused
+    // with an HTTP 4xx before any JSON-RPC handling.
+    const d = await reportDaemon((call, res, text) =>
+      Buffer.byteLength(text) > ENVELOPE_LIMIT
+        ? raw(413, 'length limit exceeded')(call, res)
+        : accepted(call, res)
+    )
+    const root = folder()
+    try {
+      const at = new Date().toISOString()
+      const base = report('end', 'ses-big', { occurred_at: at, reason: '' })
+      const pad = ENVELOPE_LIMIT - 10 - JSON.stringify(base).length
+      const big = { ...base, reason: 'r'.repeat(pad) }
+      assert.ok(JSON.stringify(big).length < ENVELOPE_LIMIT, 'fits bare')
+      const now = Date.now()
+      queuePendingSessionEvent(root, big, now)
+      queuePendingSessionEvent(root, report('end', 'ses-next'), now + 1)
+      assert.equal(await client(d.endpoint).flushSessionEvents(root), true)
+      const sent = d.reports()
+      assert.equal(sent.length, 2)
+      assert.ok(sent[0].bytes > ENVELOPE_LIMIT, 'over once wrapped')
+      assert.equal(sent[1].report.session_id, 'ses-next')
+      assert.equal(pendingOf(root).length, 0)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a queued report too deep for admission (-32600) is dropped and the next one delivered', async () => {
+    const depth = (v) =>
+      v !== null && typeof v === 'object'
+        ? 1 + Math.max(0, ...Object.values(v).map(depth))
+        : 0
+    const d = await reportDaemon((call, res, text) =>
+      depth(JSON.parse(text)) > 32
+        ? json(200, () => ({
+            jsonrpc: '2.0',
+            error: { code: -32600, message: 'Invalid Request' }
+          }))(call, res)
+        : accepted(call, res)
+    )
+    const root = folder()
+    try {
+      let deep = {}
+      for (let i = 0; i < 40; i++) deep = { deep }
+      const now = Date.now()
+      queuePendingSessionEvent(root, report('end', 'ses-deep', { deep }), now)
+      queuePendingSessionEvent(root, report('end', 'ses-next'), now + 1)
+      assert.equal(await client(d.endpoint).flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports().map((r) => r.report.session_id),
+        ['ses-deep', 'ses-next']
+      )
+      assert.equal(pendingOf(root).length, 0)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a queue file written before the upgrade replays as the nested report', async () => {
+    const d = await reportDaemon(accepted)
+    const root = folder()
+    try {
+      // The file a plugin from before this change leaves: the route's body
+      // under `body`, no binding (a tokenless client), stamped a minute ago.
+      const body = {
+        namespace: 'LifecycleNs',
+        session_id: 'ses-old',
+        folder: '/repo',
+        kind: 'end',
+        reason: 'clear',
+        occurred_at: new Date(Date.now() - 60_000).toISOString()
+      }
+      writeFileSync(
+        statePath(root),
+        JSON.stringify(
+          {
+            pending_events: [
+              { id: 'queued-old-1', at: Date.now() - 60_000, body }
+            ]
+          },
+          null,
+          2
+        )
+      )
+      assert.equal(await client(d.endpoint).flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports().map((r) => r.report),
+        [body]
+      )
+      assert.equal(pendingOf(root).length, 0)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('entry binding: bound entries go with their token, legacy unbound ones only tokenless', async () => {
+    const d = await reportDaemon(accepted)
+    const root = folder()
+    try {
+      const bound = sessionEventAuthBinding(d.endpoint, 'tok')
+      const now = Date.now()
+      queuePendingSessionEvent(
+        root,
+        report('end', 'ses-bound'),
+        now,
+        undefined,
+        bound
+      )
+      queuePendingSessionEvent(root, report('end', 'ses-legacy'), now + 1)
+      assert.equal(
+        await client(d.endpoint, 'tok').flushSessionEvents(root),
+        true
+      )
+      assert.deepEqual(
+        d.reports().map((r) => r.report.session_id),
+        ['ses-bound'],
+        'a tokened client sends only its own bound entry'
+      )
+      assert.deepEqual(
+        pendingOf(root).map((e) => e.body.session_id),
+        ['ses-legacy']
+      )
+      assert.equal(await client(d.endpoint).flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports().map((r) => r.report.session_id),
+        ['ses-bound', 'ses-legacy'],
+        'a tokenless client sends the legacy entry'
+      )
+      assert.equal(pendingOf(root).length, 0)
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a report posted to the removed /session/event path gets a 404 and is dropped (Review Focus 5)', async () => {
+    // A daemon without the route: /session/event is a plain 404. The queued
+    // entry is posted to the route path, as an older plugin flushes the
+    // shared queue, and the drop rule both plugins share removes it.
+    const router = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        res.writeHead(req.url === '/session/event' ? 404 : 200)
+        res.end()
+      })
+    })
+    await new Promise((done) => router.listen(0, '127.0.0.1', done))
+    const root = folder()
+    try {
+      const routeUrl = `http://127.0.0.1:${router.address().port}/session/event`
+      queuePendingSessionEvent(root, report('end', 'ses-a'))
+      const old = client(routeUrl)
+      assert.equal(await old.flushSessionEvents(root), true)
+      assert.equal(pendingOf(root).length, 0, 'the 404 drops it')
+      assert.deepEqual(await old.postSessionEvent(report('end', 'ses-b')), {
+        ok: false,
+        status: 404
+      })
+    } finally {
+      router.closeAllConnections?.()
+      router.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  describe('against an older daemon, then upgraded', () => {
+    it('a report is delivered within the TTL', async () => {
+      const d = await reportDaemon(olderDaemon)
+      const root = folder()
+      try {
+        const c = client(d.endpoint)
+        const first = await c.sendSessionEvent(report('compact', 'ses-a'), root)
+        assert.deepEqual(first, { ok: false, status: 503 })
+        assert.equal(pendingOf(root).length, 1)
+        ageQueue(root, SESSION_EVENT_PENDING_TTL_MS - 60_000)
+        d.state.answer = accepted
+        assert.equal(await c.flushSessionEvents(root), true)
+        assert.deepEqual(
+          d.reports().map((r) => r.report.session_id),
+          ['ses-a', 'ses-a']
+        )
+        assert.equal(pendingOf(root).length, 0)
+      } finally {
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('a report expires after the TTL', async () => {
+      const d = await reportDaemon(olderDaemon)
+      const root = folder()
+      try {
+        const c = client(d.endpoint)
+        await c.sendSessionEvent(report('compact', 'ses-a'), root)
+        assert.equal(pendingOf(root).length, 1)
+        ageQueue(root, SESSION_EVENT_PENDING_TTL_MS + 1000)
+        d.state.answer = accepted
+        const before = d.reports().length
+        assert.equal(await c.flushSessionEvents(root), true)
+        assert.equal(
+          d.reports().length,
+          before,
+          'an expired report is not sent'
+        )
+      } finally {
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('eleven independent reports evict the oldest', async () => {
+      const d = await reportDaemon(olderDaemon)
+      const root = folder()
+      try {
+        const c = client(d.endpoint)
+        for (let i = 0; i < 11; i++)
+          await c.sendSessionEvent(report('compact', `ses-${i}`), root)
+        assert.equal(pendingOf(root).length, SESSION_EVENT_PENDING_MAX)
+        d.state.answer = accepted
+        d.log.length = 0
+        assert.equal(await c.flushSessionEvents(root), true)
+        assert.deepEqual(
+          d.reports().map((r) => r.report.session_id),
+          Array.from({ length: 10 }, (_, i) => `ses-${i + 1}`)
+        )
+        assert.equal(pendingOf(root).length, 0)
+      } finally {
+        d.close()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('initialize alone sends nothing; a NeuroStrata tool call then delivers', async () => {
+      const d = await reportDaemon(olderDaemon)
+      const root = folder()
+      try {
+        const c = client(d.endpoint, 't')
+        await c.sendSessionEvent(report('end', 'ses-a'), root)
+        assert.equal(pendingOf(root).length, 1)
+        d.state.answer = accepted
+        d.log.length = 0
+        await initFor(d.endpoint, root)
+        await new Promise((r) => setTimeout(r, 200))
+        assert.deepEqual(d.reports(), [], 'initialize sends no report')
+        await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'mcp__neurostrata__neurostrata_search_memory',
+          session_id: 'ses-o',
+          tool_input: { namespace: 'LifecycleNs', query: 'parser' }
+        })
+        assert.deepEqual(
+          d.reports().map((r) => r.report.session_id),
+          ['ses-a']
+        )
+        assert.equal(pendingOf(root).length, 0)
+      } finally {
+        d.close()
+        lifecycleReset()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('the normal file-touch path tries a known pending report twice', async () => {
+      const d = await reportDaemon(olderDaemon)
+      d.state.toolReply = (rpc) =>
+        rpc.params?.name === 'neurostrata_context_plan'
+          ? {
+              files: (rpc.params.arguments?.files ?? []).map((path) => ({
+                path
+              }))
+            }
+          : {}
+      const root = folder()
+      const sequence = () =>
+        d.log.map((e) => (e.kind === 'report' ? 'report' : e.name))
+      try {
+        await initFor(d.endpoint, root)
+        await writeSessionHandoff({
+          hook_event_name: 'PreCompact',
+          session_id: 'ses-a'
+        })
+        assert.equal(pendingOf(root).length, 1)
+        d.log.length = 0
+        await prefetchMemoriesForFiles('LifecycleNs', ['src/a.ts'], {
+          sessionId: 'ses-a'
+        })
+        assert.deepEqual(
+          sequence(),
+          ['report', 'report', 'neurostrata_context_plan'],
+          'recallEpochUnsure flushes, then callTool flushes'
+        )
+        assert.equal(pendingOf(root).length, 1)
+        d.state.answer = accepted
+        d.log.length = 0
+        await prefetchMemoriesForFiles('LifecycleNs', ['src/b.ts'], {
+          sessionId: 'ses-a'
+        })
+        assert.deepEqual(
+          sequence(),
+          ['report', 'neurostrata_context_plan'],
+          'after the upgrade one request delivers it'
+        )
+        assert.equal(pendingOf(root).length, 0)
+      } finally {
+        d.close()
+        resetModuleState()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('a start replayed and then a compact leaves the stale handoffs cached, as today', async () => {
+      const d = await reportDaemon(olderDaemon)
+      const root = folder()
+      try {
+        await initFor(d.endpoint, root)
+        const started = await reportSessionStart(
+          { session_id: 'ses-b', source: 'startup' },
+          {}
+        )
+        assert.deepEqual(started, { ok: false, status: 503 })
+        d.state.answer = (call, res) =>
+          replying({
+            ok: true,
+            did: [],
+            skipped: null,
+            handoffs: call.report.kind === 'start' ? HANDOFFS : []
+          })(call, res)
+        await writeSessionHandoff({
+          hook_event_name: 'PreCompact',
+          session_id: 'ses-b'
+        })
+        assert.deepEqual(
+          d.reports().map((r) => r.report.kind),
+          ['start', 'start', 'compact']
+        )
+        assert.equal(pendingOf(root).length, 0)
+        const out = await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'mcp__neurostrata__neurostrata_search_memory',
+          session_id: 'ses-b',
+          tool_input: { namespace: 'LifecycleNs', query: 'parser' }
+        })
+        const shown = out.hookSpecificOutput?.additionalContext ?? ''
+        assert.ok(shown.includes(NOTE), 'the pre-compact handoffs still show')
+      } finally {
+        d.close()
+        lifecycleReset()
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  })
+
+  it('a start replayed through a one-shot hook leaves the queue and its handoffs are not shown', async () => {
+    const d = await reportDaemon(raw(503, '{}'))
+    const root = folder()
+    const hookProcess = () =>
+      initFor(d.endpoint, root, { perEventProcess: true })
+    try {
+      await hookProcess()
+      const started = await lifecycleHookStep(
+        'SessionStart',
+        { session_id: 'ses-b', source: 'startup' },
+        {}
+      )
+      assert.equal(started, '')
+      assert.equal(pendingOf(root).length, 1)
+      lifecycleReset()
+      d.state.answer = (call, res) =>
+        replying({
+          ok: true,
+          did: [],
+          skipped: null,
+          handoffs: call.report.kind === 'start' ? HANDOFFS : []
+        })(call, res)
+      await hookProcess()
+      const ended = await lifecycleHookStep(
+        'SessionEnd',
+        { session_id: 'ses-b', reason: 'logout' },
+        {}
+      )
+      assert.equal(ended, '', 'a SessionEnd frame shows no handoffs')
+      assert.deepEqual(
+        d.reports().map((r) => r.report.kind),
+        ['start', 'start', 'end']
+      )
+      assert.equal(pendingOf(root).length, 0)
+    } finally {
+      d.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('a queued handoff keeps no transcript text in the checkout', () => {
   it('the excerpt is read again from the transcript when the report goes out', async () => {
     const reports = []
@@ -21055,9 +22435,17 @@ describe('a queued handoff keeps no transcript text in the checkout', () => {
       let text = ''
       req.on('data', (c) => (text += c))
       req.on('end', () => {
-        if (req.url === '/session/event') reports.push(JSON.parse(text))
+        const call = sessionReportCall(text)
+        if (call) reports.push(call.report)
+        const reply = { ok: state.status === 200, did: [] }
         res.writeHead(state.status, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: state.status === 200, did: [] }))
+        res.end(
+          JSON.stringify(
+            call && state.status === 200
+              ? sessionReportReply(call.id, reply)
+              : reply
+          )
+        )
       })
     })
     await new Promise((done) => server.listen(0, '127.0.0.1', done))
@@ -21173,746 +22561,6 @@ describe('issue #672 PR #655: bounds and canonical project id', () => {
         out,
         'the result decodes back to itself (no lone surrogate)'
       )
-    }
-  })
-})
-
-describe('bounded give-back bookkeeping (F0377/F0382)', () => {
-  it('keys a session by a short deterministic digest, never the raw ids', () => {
-    const long = 'x'.repeat(4096)
-    const key = __giveBackTest.sessionKey({
-      session_id: long,
-      agent_id: 'agent-1'
-    })
-    assert.equal(key.length, 16)
-    assert.match(key, /^[0-9a-f]{16}$/)
-    assert.ok(!key.includes(long), 'the raw session id is not embedded')
-    assert.equal(
-      __giveBackTest.sessionKey({ session_id: long, agent_id: 'agent-1' }),
-      key,
-      'the key is deterministic'
-    )
-    assert.notEqual(
-      __giveBackTest.sessionKey({ session_id: long, agent_id: 'agent-2' }),
-      key,
-      'the agent id is part of the hashed tuple'
-    )
-    assert.notEqual(
-      __giveBackTest.sessionKey({ session_id: long }),
-      key,
-      'a missing agent id differs from a present one'
-    )
-  })
-
-  it('namespaces a give-back key and merges before bounding', () => {
-    assert.notEqual(
-      __giveBackTest.giveBackKey('ns-a', { session_id: 's' }),
-      __giveBackTest.giveBackKey('ns-b', { session_id: 's' })
-    )
-    const map = new Map()
-    __giveBackTest.appendBounded(map, 'k', ['r1', 'r2'])
-    __giveBackTest.appendBounded(map, 'k', ['r2', 'r3'])
-    assert.deepEqual(
-      map.get('k'),
-      ['r1', 'r2', 'r3'],
-      'a retried request appears once'
-    )
-    // Re-appending an older request moves it behind the newer ones, so the
-    // byte bound sheds the request that has waited longest, not the retried.
-    __giveBackTest.appendBounded(map, 'k', ['r1'])
-    assert.deepEqual(map.get('k'), ['r2', 'r3', 'r1'])
-  })
-
-  it('keeps 65+ failed give-backs instead of dropping the oldest (F0382)', () => {
-    const map = new Map()
-    const many = Array.from({ length: 130 }, (_, i) => `q${i}`)
-    __giveBackTest.appendBounded(map, 'k', many)
-    assert.equal(map.get('k').length, 130, 'every give-back is kept')
-    assert.equal(map.get('k')[0], 'q0', 'the oldest is not silently lost')
-    assert.equal(map.get('k').at(-1), 'q129', 'the newest is kept')
-    // Still bounded: a payload past the byte budget sheds its oldest
-    // entries, never everything.
-    const huge = Array.from({ length: 5000 }, (_, i) => `${'x'.repeat(60)}${i}`)
-    __giveBackTest.appendBounded(map, 'k2', huge)
-    const bounded = map.get('k2')
-    const bytes = bounded.reduce((n, r) => n + r.length + 1, 0)
-    assert.ok(
-      bytes <= __giveBackTest.maxBytes,
-      `byte budget holds (${bytes} <= ${__giveBackTest.maxBytes})`
-    )
-    assert.ok(bounded.length <= __giveBackTest.maxEntries)
-    assert.equal(bounded.at(-1), huge.at(-1), 'the newest survives the bound')
-  })
-
-  it('collapses an overflowing give-back queue to a wildcard and bounds session keys', () => {
-    const map = new Map()
-    const huge = Array.from({ length: 5000 }, (_, i) => `${'x'.repeat(60)}${i}`)
-    __giveBackTest.appendBounded(map, 'k', huge, {
-      collapseOnOverflow: __giveBackTest.forgetAllMarker
-    })
-    assert.deepEqual(
-      map.get('k'),
-      ['*'],
-      'an overflowing queue keeps a recovery wildcard instead of dropping ids silently'
-    )
-    // A queued wildcard already covers every later failed give-back.
-    __giveBackTest.appendBounded(map, 'k', ['late-request'], {
-      collapseOnOverflow: __giveBackTest.forgetAllMarker
-    })
-    assert.deepEqual(map.get('k'), ['*'])
-    // Queuing a wildcard with older ids collapses them too.
-    __giveBackTest.appendBounded(map, 'k2', ['old-request'], {
-      collapseOnOverflow: __giveBackTest.forgetAllMarker
-    })
-    __giveBackTest.appendBounded(map, 'k2', ['*', 'older'], {
-      collapseOnOverflow: __giveBackTest.forgetAllMarker
-    })
-    assert.deepEqual(map.get('k2'), ['*'])
-    // The session-key cap bounds the map; eviction reports the evicted key.
-    const keys = new Map()
-    let evictions = 0
-    let evictedKey
-    for (let i = 0; i <= __giveBackTest.maxKeys; i++) {
-      __giveBackTest.appendBounded(keys, `k-${i}`, [`r-${i}`], {
-        collapseOnOverflow: __giveBackTest.forgetAllMarker,
-        onKeyEvict: (evicted) => {
-          evictions++
-          evictedKey = evicted
-        }
-      })
-    }
-    assert.equal(keys.size, __giveBackTest.maxKeys)
-    assert.equal(
-      evictions,
-      1,
-      'one oldest key evicted at the session-key bound'
-    )
-    assert.equal(evictedKey, 'k-0', 'the evicted key is reported')
-    assert.equal(keys.has('k-0'), false)
-    assert.deepEqual(keys.get(`k-${__giveBackTest.maxKeys}`), [
-      `r-${__giveBackTest.maxKeys}`
-    ])
-  })
-
-  it('keys a file-touch pair by memory id and revision, with a ttl', () => {
-    const key = __fileTouchDedupTest.key('ns', 'mem-a', 'rev1')
-    assert.equal(
-      key,
-      __fileTouchDedupTest.key('ns', 'mem-a', 'rev1'),
-      'the key is deterministic'
-    )
-    assert.notEqual(key, __fileTouchDedupTest.key('ns2', 'mem-a', 'rev1'))
-    assert.notEqual(key, __fileTouchDedupTest.key('ns', 'mem-b', 'rev1'))
-    assert.notEqual(
-      key,
-      __fileTouchDedupTest.key('ns', 'mem-a', 'rev2'),
-      'a content revision is part of the key'
-    )
-    assert.ok(
-      __fileTouchDedupTest.ttlMs > 0 && __fileTouchDedupTest.ttlMs <= 120_000,
-      'a stale record expires instead of suppressing a later call'
-    )
-  })
-
-  it('one memory at an aliased path never suppresses another (F0372)', () => {
-    const d = __fileTouchDedupTest
-    d.reset()
-    // Two memories recalled for paths that normalize to one absolute path,
-    // by two sessions.
-    const P = '/repo/src/a.ts'
-    d.record('ns', [{ memoryKey: 'm1:r1', path: P }], 's1', 0)
-    d.record('ns', [{ memoryKey: 'm2:r1', path: P }], 's2', 0)
-    assert.equal(d.size(), 2, 'the two memories are separate entries')
-    // s2's after-handler consumes only s2's memory.
-    assert.equal(d.consume('ns', P, 's2', 0), true)
-    assert.equal(
-      d.consume('ns', P, 's2', 0),
-      false,
-      "s1's memory was not consumed by s2"
-    )
-    assert.equal(d.consume('ns', P, 's1', 0), true)
-    // A record from another epoch never suppresses the new context.
-    d.record('ns', [{ memoryKey: 'm3:r1', path: P }], 's1', 0)
-    assert.equal(d.consume('ns', P, 's1', 1), false)
-    // Same memory id, new content revision: a distinct pair.
-    d.record('ns', [{ memoryKey: 'm4:r1', path: P }], 's1', 1)
-    d.record('ns', [{ memoryKey: 'm4:r2', path: P }], 's1', 1)
-    assert.equal(d.consume('ns', P, 's1', 1), true)
-    assert.equal(
-      d.consume('ns', P, 's1', 1),
-      true,
-      'the revised memory still pairs'
-    )
-    d.reset()
-  })
-
-  it('one before-handler lookup with several memories is consumed as one pair', () => {
-    const d = __fileTouchDedupTest
-    d.reset()
-    const P = '/repo/src/multi.ts'
-    const Q = '/repo/src/other.ts'
-    d.record(
-      'ns',
-      [
-        { memoryKey: 'm1:r1', path: P },
-        { memoryKey: 'm2:r1', path: P },
-        { memoryKey: 'm3:r1', path: Q }
-      ],
-      's1',
-      0
-    )
-    assert.equal(d.size(), 3)
-    assert.equal(d.consume('ns', P, 's1', 0), true)
-    assert.equal(
-      d.size(),
-      1,
-      'both memories of the lookup for P are consumed together'
-    )
-    assert.equal(
-      d.consume('ns', P, 's1', 0),
-      false,
-      'no leftover entry pairs a second after event for the same call'
-    )
-    assert.equal(d.consume('ns', Q, 's1', 0), true)
-    assert.equal(d.size(), 0)
-    d.reset()
-  })
-})
-
-// ──────────────────────────────────────────────────────────────────────
-// Golden Rule delivery invariants (one decision: wsDecideRuleWindow)
-// ──────────────────────────────────────────────────────────────────────
-
-describe('Golden Rule delivery invariants', () => {
-  const TAG = '[NeuroStrata Golden Rules Not Shown]'
-  const sha = (text) => createHash('sha256').update(text).digest('hex')
-  // The frame escapes these so a rule cannot forge a frame line.
-  const esc = (text) =>
-    text.replace(
-      /[%[\]\r\n]/gu,
-      (c) => `%${Buffer.from(c).toString('hex').toUpperCase()}`
-    )
-  // A session-file rule line, as the daemon writes it.
-  const ruleLine = (id, text) => `[rule] ${id}: ${text}`
-  const uuid = (i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`
-  const sessionRules = (sizes, extra = {}) => {
-    const lines = sizes.map((size, i) =>
-      ruleLine(uuid(i), `rule ${i} `.padEnd(size, 'w') + ` end-${i}.`)
-    )
-    return {
-      lines,
-      parent: { namespace: 'NeuroStrata', golden_rules: lines, ...extra }
-    }
-  }
-  const ruleLines = (text) =>
-    text.split('\n').filter((line) => line.startsWith('  - '))
-  const notShown = (text) =>
-    text.split('\n').find((line) => line.startsWith(TAG)) ?? null
-  // Every delivery records the mark of the window it carried; the next call
-  // renders from that mark. Stops when the mark no longer changes (rest).
-  const deliver = (core, state, parent, maxCalls = 400) => {
-    const frames = []
-    let sent = ''
-    for (let call = 0; call < maxCalls; call++) {
-      const frame = core.renderWorkingSetFrame(state, parent, {
-        rulesSent: sent
-      })
-      if (frame.goldenFingerprint === sent) break
-      frames.push(frame)
-      sent = frame.goldenFingerprint
-    }
-    return frames
-  }
-  const big = () =>
-    Array.from({ length: 3 }, (_, i) =>
-      wsNode(`task:hdr-${i}-${'h'.repeat(900)}`, 'task_header', {
-        summary: 'h'.repeat(512)
-      })
-    )
-  const ROWS = [
-    { name: 'every rule fits', sizes: [200, 200, 200] },
-    { name: 'eight rules overflow', sizes: Array(8).fill(700) },
-    {
-      name: 'two rules fit alone, not beside the Not Shown line',
-      sizes: [3820, 3820]
-    },
-    { name: 'a rule larger than the frame', sizes: [5000, 300, 300] },
-    {
-      name: 'a large rule ahead of two that fit together',
-      sizes: [5000, 2200, 2200]
-    },
-    { name: 'one hundred twenty small rules', sizes: Array(120).fill(160) },
-    {
-      name: 'twenty rules of 200 characters (#934)',
-      sizes: Array(20).fill(200)
-    },
-    {
-      name: 'sixty rules of 100 characters (#934)',
-      sizes: Array(60).fill(100)
-    },
-    { name: 'one rule over 512 bytes (#934)', sizes: [600] },
-    {
-      name: 'task headers leave no room',
-      sizes: Array(5).fill(512),
-      roots: big
-    }
-  ]
-
-  for (const row of ROWS) {
-    it(`whole, named, progress, rest, distinct: ${row.name}`, async () => {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(REPO_ROOT)
-      const { lines, parent } = sessionRules(row.sizes)
-      const state = wsState(scope, { roots: row.roots ? row.roots() : [] })
-      const projection = new Map(
-        lines.map((line, i) => [`  - rule:${sha(line)} | ${esc(line)}`, i])
-      )
-      const frames = deliver(core, state, parent)
-      const seen = new Set()
-      frames.forEach((frame, call) => {
-        const shown = ruleLines(frame.text)
-          .filter((line) => !line.startsWith('  - task:'))
-          .map((line) => {
-            // Whole: every rule line is the full projection of one rule.
-            assert.ok(
-              projection.has(line),
-              `cut or unknown: ${line.slice(0, 80)}`
-            )
-            return projection.get(line)
-          })
-        // Progress: every window leads with a whole rule.
-        assert.ok(shown.length > 0, `window ${call} shows no rule`)
-        shown.forEach((i) => seen.add(i))
-        // Named: every rule this window does not show is in its Not Shown
-        // line, by id while ids fit, and counted.
-        const left = lines.map((_, i) => i).filter((i) => !shown.includes(i))
-        const named = notShown(frame.text)
-        if (left.length === 0) assert.equal(named, null, frame.text)
-        else {
-          assert.ok(named, `window ${call} leaves rules unnamed`)
-          assert.ok(named.includes(`count=${left.length} |`), named)
-          const ids = named.slice(
-            named.indexOf('ids:') + 4,
-            named.indexOf(' | expand:')
-          )
-          const listed = ids.split(',').filter((id) => id !== '...')
-          for (const id of listed) assert.ok(left.map(uuid).includes(id), id)
-          assert.ok(listed.length === left.length || ids.endsWith('...'), named)
-        }
-        // Distinct: consecutive windows differ, so a gate keyed on the frame
-        // text alone still sends each one.
-        if (call > 0) assert.notEqual(frame.text, frames[call - 1].text)
-      })
-      // Progress: every rule has been sent whole, within one delivery per rule.
-      assert.equal(seen.size, lines.length, `${seen.size}/${lines.length}`)
-      assert.ok(frames.length <= lines.length, `${frames.length} deliveries`)
-      // Rest: once every rule went out, the mark stops changing.
-      const last = frames.at(-1).goldenFingerprint
-      assert.equal(
-        core.renderWorkingSetFrame(state, parent, { rulesSent: last })
-          .goldenFingerprint,
-        last
-      )
-    })
-  }
-
-  it('a window charges the Not Shown line it carries, not the longest one possible', async () => {
-    const { renderRuleWindowForTesting } = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    // Two rule lines and a line naming the third fit 3,600 bytes; a reserve
-    // for the longest possible line (512 bytes of ids) would not.
-    const { parent } = sessionRules([1500, 1500, 1500])
-    const window = renderRuleWindowForTesting(wsState(scope), parent, 3600)
-    assert.equal(window.branch, 'partial')
-    assert.equal(window.shown, 2)
-    assert.ok(Buffer.byteLength(window.body) <= 3600, window.body)
-    assert.ok(notShown(window.body).includes('count=1 |'), window.body)
-  })
-
-  it('change: an edit to any rule, shown or not, restarts the windows at the list head', async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { lines, parent } = sessionRules(Array(12).fill(700))
-    const state = wsState(scope)
-    const frames = deliver(core, state, parent)
-    assert.ok(frames.length > 2)
-    for (const at of [0, lines.length - 1]) {
-      const edited = {
-        ...parent,
-        golden_rules: lines.map((l, i) => (i === at ? `${l} Edited.` : l))
-      }
-      for (const frame of frames) {
-        const next = core.renderWorkingSetFrame(state, edited, {
-          rulesSent: frame.goldenFingerprint
-        })
-        assert.notEqual(next.goldenFingerprint, frame.goldenFingerprint)
-        assert.ok(
-          next.text.includes(esc(edited.golden_rules[0])),
-          'restarts at the head'
-        )
-      }
-    }
-  })
-
-  it('cursor: without a trusted mark the window starts at the list head', async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { lines, parent } = sessionRules(Array(8).fill(700))
-    const second = deliver(core, wsState(scope), parent)[1]
-    // A mark planted in state is not a delivered mark the caller verified.
-    const planted = wsState(scope, {
-      golden_injected_fingerprint: second.goldenFingerprint
-    })
-    const frame = core.renderWorkingSetFrame(planted, parent)
-    assert.ok(frame.text.includes(esc(lines[0])), frame.text.slice(0, 300))
-  })
-
-  it('cursor: a planted mark without a valid MAC never moves the window at the gate', async () => {
-    const root = canonicalTempDir('ns-gr-inv-cursor-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const { lines, parent } = sessionRules(Array(8).fill(700))
-      const windows = deliver(core, wsState(scope), parent)
-      // The planted mark names the second-to-last window; only its MAC is bad.
-      wsParent(
-        root,
-        wsState(scope, {
-          golden_injected_fingerprint: windows.at(-2).goldenFingerprint,
-          golden_injected_mac: 'f'.repeat(64)
-        }),
-        { golden_rules: parent.golden_rules }
-      )
-      const text = await core.workingSetInjection(scope, { changed: true })
-      assert.ok(
-        text.includes(esc(lines[0])),
-        'the head window, not the last one'
-      )
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('session start: after a compaction or resume every rule arrives whole again', async () => {
-    const root = canonicalTempDir('ns-gr-inv-start-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const { lines, parent } = sessionRules(Array(8).fill(700))
-      wsParent(root, wsState(scope), { golden_rules: parent.golden_rules })
-      const run = async (sessionStart) => {
-        const seen = new Set()
-        for (let call = 0; call < 20; call++) {
-          const text = await core.workingSetInjection(
-            scope,
-            { changed: false },
-            call === 0 && sessionStart ? { sessionStart: true } : undefined
-          )
-          lines.forEach((line, i) => {
-            if (text.includes(`| ${esc(line)}\n`)) seen.add(i)
-          })
-        }
-        return seen
-      }
-      assert.equal((await run(true)).size, lines.length)
-      // Rested: an ordinary call has nothing new to send.
-      assert.equal((await run(false)).size, 0)
-      // Compaction: the session-start hook restarts at the list head.
-      assert.equal((await run(true)).size, lines.length)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it("notices: the session file's not-shown lines are never rendered as rules", async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { lines } = sessionRules([300, 300])
-    const parent = {
-      namespace: 'NeuroStrata',
-      golden_rules: [
-        ...lines,
-        `(+3 more Golden Rules: ids ${uuid(7)}, ${uuid(8)}, ...; call neurostrata_get_snapshot)`
-      ]
-    }
-    for (const text of [
-      core.renderWorkingSetFrame(wsState(scope), parent).text,
-      core.renderWorkingSetTier0Prefix(wsState(scope), parent).text,
-      core.renderWorkingSetCompactionSummary(wsState(scope), parent)
-    ]) {
-      assert.ok(!/\| \(\+3 more/u.test(text), text)
-      assert.ok(!/\[Rules\] rule:\S+ \(/u.test(text), text)
-      // The left-out rules are named, with the one the file could not name.
-      assert.ok(text.includes(`count=3 | ids:${uuid(7)},${uuid(8)},...`), text)
-    }
-  })
-
-  it('left out: rules the session file only names stay named pointers and nothing is fetched', async () => {
-    const root = canonicalTempDir('ns-gr-inv-pointer-')
-    const calls = []
-    const server = http.createServer((req, res) => {
-      let body = ''
-      req.on('data', (chunk) => (body += chunk))
-      req.on('end', () => {
-        const payload = JSON.parse(body)
-        if (payload.params?.name) calls.push(payload.params.name)
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            id: payload.id ?? 0,
-            result: { content: [{ type: 'text', text: 'unused' }] }
-          })
-        )
-      })
-    })
-    await new Promise((done) => server.listen(0, '127.0.0.1', done))
-    try {
-      const core = await import('./dist/index.js')
-      core.resetClientForTesting()
-      await core.initialize({
-        config: {
-          namespace: 'NeuroStrata',
-          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
-          bearerToken: null,
-          strictMode: false,
-          requestTimeoutMs: 2000
-        },
-        tool: { hook: async () => {} },
-        hooks: {}
-      })
-      const scope = wsScope(root)
-      const { lines } = sessionRules(Array(4).fill(800))
-      const golden_rules = [
-        ...lines,
-        `(+2 more Golden Rules: ids ${uuid(5)}, ${uuid(6)}; call neurostrata_get_snapshot)`
-      ]
-      wsParent(root, wsState(scope), { golden_rules })
-      const state = await core.loadWorkingSet(scope)
-      const parent = { namespace: 'NeuroStrata', golden_rules }
-      // The plugin keeps no copy of a rule the daemon did not send (rule
-      // a11806d4): no read, no stored rule.
-      assert.deepEqual(calls, [])
-      assert.equal(
-        state.roots.filter((n) => n.kind === 'golden_rule').length,
-        0
-      )
-      // Named as pointers on the prefix and on every window.
-      const tier0 = core.renderWorkingSetTier0Prefix(state, parent)
-      assert.ok(
-        tier0.text.includes(`count=2 | ids:${uuid(5)},${uuid(6)} |`),
-        tier0.text
-      )
-      for (const frame of deliver(core, state, parent))
-        assert.ok(
-          frame.text.includes(uuid(5)) && frame.text.includes(uuid(6)),
-          frame.text
-        )
-    } finally {
-      server.close()
-      resetModuleState()
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('legacy: an older ids line is read as left-out ids, never as a rule', async () => {
-    const root = canonicalTempDir('ns-gr-inv-legacy-ids-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const { lines } = sessionRules([200])
-      const golden_rules = [
-        ...lines,
-        `(Golden Rules not shown: ${uuid(3)}, ${uuid(4)})`,
-        '(+2 more Golden Rules: call neurostrata_get_snapshot)'
-      ]
-      wsParent(root, wsState(scope), { golden_rules })
-      const state = await core.loadWorkingSet(scope)
-      const parent = { namespace: 'NeuroStrata', golden_rules }
-      const tier0 = core.renderWorkingSetTier0Prefix(state, parent)
-      assert.ok(
-        tier0.text.includes(`count=2 | ids:${uuid(3)},${uuid(4)} |`),
-        tier0.text
-      )
-      assert.ok(!tier0.text.includes('Golden Rules not shown'), tier0.text)
-      for (const frame of deliver(core, state, parent))
-        assert.ok(!frame.text.includes('Golden Rules not shown'), frame.text)
-    } finally {
-      resetModuleState()
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('legacy: a rule copy an unreleased build fetched is dropped on load', async () => {
-    const root = canonicalTempDir('ns-gr-inv-legacy-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const kept = wsNode('golden:kept', 'golden_rule', {
-        summary: 'kept rule text'
-      })
-      const legacy = wsNode('golden:left-out', 'golden_rule', {
-        label: uuid(9),
-        memory_type: 'left_out_golden_rule',
-        summary: 'removed rule text'
-      })
-      // Stored roots keep the working set's order: larger byte cost first,
-      // then id.
-      const roots = [kept, legacy].sort(
-        (a, b) => b.byte_cost - a.byte_cost || (a.id < b.id ? -1 : 1)
-      )
-      wsParent(root, wsState(scope, { roots }), { golden_rules: [] })
-      const back = await core.loadWorkingSet(scope)
-      assert.deepEqual(
-        back.roots.map((node) => node.id),
-        ['golden:kept']
-      )
-      for (const golden_rules of [[], [ruleLine(uuid(2), 'new rule text')]]) {
-        const frame = core.renderWorkingSetFrame(back, {
-          namespace: 'NeuroStrata',
-          golden_rules
-        })
-        assert.ok(!frame.text.includes('removed rule text'), frame.text)
-      }
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('persist: a frame led by a rule over the budget still saves the state', async () => {
-    const root = canonicalTempDir('ns-gr-inv-persist-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const { parent } = sessionRules([5000, 300])
-      wsParent(root, wsState(scope), { golden_rules: parent.golden_rules })
-      const state = wsState(scope, { turn_seq: 3 })
-      const frame = core.renderWorkingSetFrame(state, parent)
-      assert.ok(frame.usedBytes > 4096, String(frame.usedBytes))
-      await core.persistWorkingSet(scope, {
-        ...state,
-        turn_seq: 4,
-        used_frame_bytes: frame.usedBytes
-      })
-      const back = await core.loadWorkingSet(scope)
-      assert.equal(back.turn_seq, 4)
-      assert.equal(back.used_frame_bytes, frame.usedBytes)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('lean: a frame that omits delivered rules gives their bytes to the working lines', async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    for (const sizes of [Array(8).fill(700), [5000]]) {
-      const { parent } = sessionRules(sizes)
-      const state = wsState(scope, {
-        roots: [wsNode('file:src/lean.rs', 'file', { summary: 'lean root' })]
-      })
-      const full = core.renderWorkingSetFrame(state, parent)
-      const lean = core.renderWorkingSetFrame(state, parent, {
-        omitGoldenRules: true,
-        rulesSent: ''
-      })
-      assert.ok(!lean.text.includes('rule 0 '), lean.text)
-      assert.ok(lean.text.includes('file:src/lean.rs'), lean.text)
-      assert.equal(lean.goldenFingerprint, full.goldenFingerprint)
-      // The lean render keeps the full frame's identity (#670), also when
-      // the omitted rules' room lets it carry lines the full frame cannot.
-      assert.equal(lean.fingerprint, full.fingerprint)
-      assert.equal(lean.usedBytes, Buffer.byteLength(lean.text))
-    }
-  })
-
-  it('cursor: finding the delivered window costs one hash per window, not per pair', async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { parent } = sessionRules(Array(600).fill(160))
-    const state = wsState(scope)
-    const rest = deliver(core, state, parent, 1000).at(-1).goldenFingerprint
-    const hashes = (sent) => {
-      const before = core.wsShaCallsForTesting()
-      core.renderWorkingSetFrame(state, parent, { rulesSent: sent })
-      return core.wsShaCallsForTesting() - before
-    }
-    // The rest window is the last one the search reaches: at most two marks
-    // per position (next= and rest=), never one per pair of positions.
-    const extra = hashes(rest) - hashes('')
-    assert.ok(extra <= 2 * 600 + 2, `${extra} extra hashes for 600 rules`)
-    assert.equal(
-      core.renderWorkingSetFrame(state, parent, { rulesSent: rest })
-        .goldenFingerprint,
-      rest
-    )
-  })
-
-  it('OpenCode: the prefix carries every rule whole and stays byte-identical', async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { lines, parent } = sessionRules(Array(12).fill(700))
-    const first = core.renderWorkingSetTier0Prefix(wsState(scope), parent)
-    for (const line of lines) assert.ok(first.text.includes(`| ${esc(line)}\n`))
-    assert.ok(!first.text.includes(TAG))
-    assert.equal(first.rulesLeftOut, false)
-    const later = core.renderWorkingSetTier0Prefix(
-      wsState(scope, { turn_seq: 9 }),
-      { ...parent, task_id: 'other', handoff_note: 'changed' }
-    )
-    assert.equal(later.text, first.text)
-    // The delta still keeps the task header and handoff share.
-    const delta = core.renderWorkingSetDeltaFrame(
-      wsState(scope),
-      { ...parent, task_id: 'task-x', handoff_note: 'h'.repeat(600) },
-      { omitImmortalRules: true }
-    )
-    assert.ok(delta.text.includes('Active Task: task-x'), delta.text)
-    assert.ok(delta.text.includes('h'.repeat(WORKING_SET_SUMMARY_MAX_BYTES)))
-  })
-
-  it('OpenCode handler: every model call carries every rule whole in the cached prefix', async () => {
-    const root = canonicalTempDir('ns-gr-inv-opencode-')
-    try {
-      const core = await import('./dist/index.js')
-      const scope = wsScope(root)
-      const { lines } = sessionRules(Array(12).fill(700))
-      wsParent(root, wsState(scope), { golden_rules: lines })
-      const config = {
-        projectRoot: root,
-        namespace: 'NeuroStrata',
-        intentDetection: { enabled: false, injectReminder: false }
-      }
-      const call = async () => {
-        const ev = {
-          sessionID: scope.sessionId,
-          system: [{ type: 'text', text: 'host system' }],
-          messages: [
-            { role: 'user', content: [{ type: 'text', text: 'hello' }] }
-          ]
-        }
-        await core.sessionContextHandler(ev, config)
-        return ev.system.map((part) => part.text).join('\n')
-      }
-      const first = await call()
-      for (const line of lines) assert.ok(first.includes(`| ${esc(line)}\n`))
-      assert.ok(!first.includes(TAG), first)
-      assert.equal(await call(), first)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-      resetModuleState()
-    }
-  })
-
-  it('delta: a rules-bearing delta that overflows keeps every rule whole', async () => {
-    const core = await import('./dist/index.js')
-    const scope = wsScope(REPO_ROOT)
-    const { lines, parent } = sessionRules(Array(5).fill(1000))
-    for (const maxBytes of [undefined, 600]) {
-      const delta = core.renderWorkingSetDeltaFrame(wsState(scope), parent, {
-        ...(maxBytes ? { maxBytes } : {})
-      })
-      for (const line of lines)
-        assert.ok(delta.text.includes(`| ${esc(line)}\n`))
     }
   })
 })

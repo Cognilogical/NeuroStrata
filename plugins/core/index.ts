@@ -2609,7 +2609,8 @@ export function extractToolNames(result: unknown): string[] {
 
 export type SessionEventKind = 'start' | 'end' | 'compact'
 
-/** One lifecycle report for the daemon's `POST /session/event`. */
+/** One lifecycle report, sent to the daemon as the `report` argument of the
+ *  plugin-only MCP tool `neurostrata_session_report`. */
 export interface SessionEventBody {
   namespace: string
   session_id: string
@@ -2638,21 +2639,17 @@ export const SESSION_EVENT_PENDING_TTL_MS = 10 * 60 * 1000
  *  far-future stamp is not live, occupies no slot, and never pairs. */
 export const SESSION_EVENT_FUTURE_SKEW_MS = 60 * 1000
 
-/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
-export function sessionEventEndpoint(endpoint: string): string {
-  // A loop, not /\/+$/: that regex backtracks quadratically on many slashes.
-  let end = endpoint.length
-  while (end > 0 && endpoint[end - 1] === '/') end--
-  const base = endpoint.slice(0, end)
-  return base.endsWith('/mcp')
-    ? `${base.slice(0, -'/mcp'.length)}/session/event`
-    : `${base}/session/event`
-}
+/** The plugin-only MCP tool a lifecycle report is sent as; agents do not
+ *  see it in tools/list. */
+const SESSION_REPORT_TOOL = 'neurostrata_session_report'
+/** What a daemon without that tool answers, as a successful tool result. */
+const SESSION_REPORT_UNKNOWN = `Unknown tool: ${SESSION_REPORT_TOOL}`
 
 /**
  * Whether a report the daemon did not accept is worth sending again: only
- * when the daemon did not answer or failed. A 404 is an older daemon without
- * the route, and any other answer would be the same next time.
+ * when the daemon did not answer, failed, or is too old to know the tool
+ * (status 0 or 5xx; see postSessionEventOnce). Any other answer would be
+ * the same next time.
  */
 function sessionEventRetriable(status: number): boolean {
   return status === 0 || status >= 500
@@ -3026,6 +3023,64 @@ function pendingBody(e: PendingSessionEvent): SessionEventBody {
   return excerpt ? { ...body, excerpt } : body
 }
 
+/**
+ * Reads the daemon's answer to one `neurostrata_session_report` call (HTTP
+ * 2xx). In order: an envelope that is not a JSON-RPC 2.0 response with this
+ * id, a JSON-RPC error or `isError` is unread (200, dropped); the exact
+ * text of an older daemon without the tool, alone or with notices after a
+ * blank line, is 503 (kept); a first text content that is not a JSON
+ * object with a boolean `ok` is unread; `skipped: "folder not authorized"`
+ * is 403; a reply `error` that is present and not null is 503. Only the
+ * remaining case reads `ok`, and `handoffs` only when `ok` is true.
+ */
+function decodeSessionReportReply(
+  envelope: unknown,
+  id: number
+): SessionEventResult {
+  const unread: SessionEventResult = { ok: false, status: 200 }
+  if (typeof envelope !== 'object' || envelope === null) return unread
+  const rpc = envelope as Record<string, unknown>
+  if (rpc.jsonrpc !== '2.0' || rpc.id !== id) return unread
+  if (rpc.error !== undefined && rpc.error !== null) return unread
+  const result = rpc.result
+  if (typeof result !== 'object' || result === null || Array.isArray(result))
+    return unread
+  if ((result as McpToolResult).isError) return unread
+  const content = (result as McpToolResult).content
+  // Only the first content block, and only as text: a notice may follow it.
+  const first: unknown = Array.isArray(content) ? content[0] : undefined
+  if (typeof first !== 'object' || first === null) return unread
+  const block = first as { type?: unknown; text?: unknown }
+  if (block.type !== 'text' || typeof block.text !== 'string') return unread
+  const text = block.text
+  if (
+    text === SESSION_REPORT_UNKNOWN ||
+    text.startsWith(`${SESSION_REPORT_UNKNOWN}\n\n`)
+  )
+    return { ok: false, status: 503 }
+  let reply: unknown
+  try {
+    reply = JSON.parse(text)
+  } catch {
+    return unread
+  }
+  if (typeof reply !== 'object' || reply === null || Array.isArray(reply))
+    return unread
+  const fields = reply as Record<string, unknown>
+  if (typeof fields.ok !== 'boolean') return unread
+  if (fields.skipped === 'folder not authorized')
+    return { ok: false, status: 403 }
+  if (fields.error !== undefined && fields.error !== null)
+    return { ok: false, status: 503 }
+  if (fields.ok !== true) return { ok: false, status: 200 }
+  if (!Array.isArray(fields.handoffs)) return { ok: true, status: 200 }
+  const handoffs = fields.handoffs.filter(
+    (h): h is SessionHandoff =>
+      typeof h === 'object' && h !== null && !Array.isArray(h)
+  )
+  return { ok: true, status: 200, handoffs }
+}
+
 export class NeuroStrataMCPClient {
   private readonly endpoint: string
   private readonly token: string | null
@@ -3110,9 +3165,11 @@ export class NeuroStrataMCPClient {
   }
 
   /**
-   * POSTs one lifecycle report. Never throws: a daemon that is down or hung
-   * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
-   * older daemon without the route gives `{ok: false, status: 404}`.
+   * Sends one lifecycle report as a `neurostrata_session_report` tool call
+   * to the MCP endpoint. Never throws: a daemon that is down or hung gives
+   * `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS (per request),
+   * and an older daemon that does not know the tool gives
+   * `{ok: false, status: 503}`, so the report stays queued.
    */
   async postSessionEvent(body: SessionEventBody): Promise<SessionEventResult> {
     // Any report counts: which ones start a new epoch is the daemon's rule.
@@ -3155,40 +3212,38 @@ export class NeuroStrataMCPClient {
     }
   }
 
+  /** One report, one request: a JSON-RPC `tools/call` with the body under
+   *  `arguments.report`, posted to the endpoint every tool call uses. Not
+   *  through callTool, which flushes pending reports first. One abort
+   *  covers the headers and the body. */
   private async postSessionEventOnce(
     body: SessionEventBody
   ): Promise<SessionEventResult> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), SESSION_EVENT_TIMEOUT_MS)
+    const id = ++this.requestId
     try {
-      const response = await fetch(sessionEventEndpoint(this.endpoint), {
-        method: 'POST',
-        headers: buildHeaders(this.token),
-        body: JSON.stringify(body),
-        signal: controller.signal
-      })
-      let accepted = false
-      let handoffs: SessionHandoff[] | undefined
-      if (response.ok) {
-        try {
-          const reply = (await response.json()) as {
-            ok?: unknown
-            handoffs?: unknown
-          }
-          accepted = reply?.ok === true
-          if (Array.isArray(reply?.handoffs))
-            handoffs = reply.handoffs.filter(
-              (h): h is SessionHandoff => typeof h === 'object' && h !== null
-            )
-        } catch {
-          accepted = false
-        }
+      let response: Response
+      try {
+        response = await fetch(this.endpoint, {
+          method: 'POST',
+          headers: buildHeaders(this.token),
+          body: JSON.stringify(
+            buildToolCallRequest(id, SESSION_REPORT_TOOL, { report: body })
+          ),
+          signal: controller.signal
+        })
+      } catch {
+        return { ok: false, status: 0 }
       }
-      return handoffs
-        ? { ok: accepted, status: response.status, handoffs }
-        : { ok: accepted, status: response.status }
-    } catch {
-      return { ok: false, status: 0 }
+      if (!response.ok) return { ok: false, status: response.status }
+      let envelope: unknown
+      try {
+        envelope = await response.json()
+      } catch {
+        return { ok: false, status: 200 }
+      }
+      return decodeSessionReportReply(envelope, id)
     } finally {
       clearTimeout(timer)
     }
@@ -3199,8 +3254,10 @@ export class NeuroStrataMCPClient {
    * `projectRoot`, keeping order. The report is persisted before it is
    * posted so a hook killed mid-request leaves it in `pending_events` for
    * the next start to flush. Once the daemon answers, the exact queued
-   * entry is removed (including a non-retriable answer such as 404 from an
-   * older daemon); only a retriable failure keeps it queued. When the
+   * entry is removed (including a non-retriable answer such as a 401, 403
+   * or 404, or a 2xx the plugin cannot read); only a retriable failure
+   * keeps it queued (no answer, a 5xx, a reply `error`, or an older daemon
+   * that does not know the tool). When the
    * queue is at its cap, earlier reports go out first so persisting this
    * one cannot evict a report the daemon can take now. A queue still full
    * of reports bound to another endpoint or token lets this one sit over
@@ -3294,10 +3351,14 @@ export class NeuroStrataMCPClient {
 
   /**
    * Sends the reports pending for `projectRoot`, oldest first, removing each
-   * from the file once the daemon answers it. Returns false when the daemon
-   * is away; that report and the later ones stay. Two runners may send the
-   * same report: the daemon applies a replay as a no-op (an end finds the
-   * claim already ended, a start finds it already moved).
+   * from the file once the daemon answers it. Returns false when a report
+   * is still retriable (see sessionEventRetriable); that report and the
+   * later ones stay. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
+   * a flush of several reports can take longer. A report is not resent
+   * once the daemon answered it 2xx, except for a reply `error` or an older
+   * daemon, because the daemon may have applied it; but two runners can
+   * still send the same report, and a replay is not always a no-op (a
+   * repeated start, compact or clear starts the recall epoch over again).
    *
    * `excludeId` skips one entry that the caller is already sending, so the
    * same report is not posted twice in one call while still letting earlier
@@ -6415,17 +6476,11 @@ function wsTruncateEscapedToken(text: string, maxBytes: number): string {
 }
 
 /** The handoff note the session file carries, as the first context line. */
-function wsHandoffLine(
-  activeSession: Record<string, unknown>,
-  maxBytes = WORKING_SET_SUMMARY_MAX_BYTES
-): string {
-  const note = wsNormalizedText(
-    asString(activeSession.handoff_note) ?? ''
-  ).trim()
+// prettier-ignore
+function wsHandoffLine(activeSession: Record<string, unknown>, maxBytes = WORKING_SET_SUMMARY_MAX_BYTES): string {
+  const note = wsNormalizedText(asString(activeSession.handoff_note) ?? '').trim()
   if (note === '') return ''
-  // J-9: escape frame tokens like other frame lines, and cap the escaped
-  // form: escaping expands a token up to 3x, so truncating first would not
-  // bound the emitted line.
+  // J-9: escape frame tokens like other frame lines; cap escaped form (escaping expands up to 3x).
   return `[NeuroStrata Handoff] ${wsTruncateEscapedToken(wsEscapeFrameToken(note), maxBytes)}\n`
 }
 
@@ -6584,150 +6639,74 @@ function wsRuleLineKey(summary: string): string | undefined {
   return WS_RULE_LINE_KEY.exec(summary)?.[1]
 }
 
-/** What the session file's `golden_rules` list says: the whole rules it
- *  packed, the ids of the rules it left out, and how many it left out
- *  without naming. Its notice line is a notice, never a rule. */
+/** What the session file's `golden_rules` list says: whole rules packed, ids left out, and unnamed count. Notice line is never a rule. */
+// prettier-ignore
 function wsSessionRules(activeSession: Record<string, unknown>): {
-  present: boolean
-  packed: WsGoldenRuleRef[]
-  leftOutIds: string[]
-  unnamed: number
+  present: boolean; packed: WsGoldenRuleRef[]; leftOutIds: string[]; unnamed: number
 } {
   const packed: WsGoldenRuleRef[] = []
   const leftOutIds: string[] = []
-  let present = false
-  let more = 0
-  let capped = false
-  if (!Array.isArray(activeSession.golden_rules))
-    return { present, packed, leftOutIds, unnamed: 0 }
+  let present = false, more = 0, capped = false
+  const pushIds = (rawIds: string) => {
+    for (const raw of rawIds.split(', ')) {
+      const id = raw.trim()
+      if (id === '...') capped = true
+      else if (id !== '' && !leftOutIds.includes(id)) leftOutIds.push(id)
+    }
+  }
+  if (!Array.isArray(activeSession.golden_rules)) return { present, packed, leftOutIds, unnamed: 0 }
   for (const value of activeSession.golden_rules) {
     if (typeof value !== 'string' || value.trim() === '') continue
     present = true
     const text = wsNormalizedText(value).trim()
     const notice = WS_SESSION_MORE_NOTICE.exec(text)
-    if (notice) {
-      more += Number(notice[1])
-      for (const raw of (notice[2] ?? '').split(', ')) {
-        const id = raw.trim()
-        if (id === '...') capped = true
-        else if (id !== '' && !leftOutIds.includes(id)) leftOutIds.push(id)
-      }
-      continue
-    }
+    if (notice) { more += Number(notice[1]); pushIds(notice[2] ?? ''); continue }
     const legacy = WS_SESSION_LEGACY_IDS.exec(text)
-    if (legacy) {
-      for (const raw of (legacy[1] ?? '').split(', ')) {
-        const id = raw.trim()
-        if (id === '...') capped = true
-        else if (id !== '' && !leftOutIds.includes(id)) leftOutIds.push(id)
-      }
-      continue
-    }
+    if (legacy) { pushIds(legacy[1] ?? ''); continue }
     const cut = WS_SESSION_MORE_PREFIX.exec(text)
-    if (cut) {
-      more += Number(cut[1])
-      capped = true
-      continue
-    }
+    if (cut) { more += Number(cut[1]); capped = true; continue }
     const key = wsRuleLineKey(text)
-    packed.push({
-      id: `rule:${wsSha(text)}`,
-      summary: text,
-      ...(key ? { key } : {})
-    })
+    packed.push({ id: `rule:${wsSha(text)}`, summary: text, ...(key ? { key } : {}) })
   }
-  return {
-    present,
-    packed,
-    leftOutIds,
-    unnamed: Math.max(more - leftOutIds.length, capped ? 1 : 0)
-  }
+  return { present, packed, leftOutIds, unnamed: Math.max(more - leftOutIds.length, capped ? 1 : 0) }
 }
 
-/** The one list of Golden Rules every frame renders. The session file is
- *  the source: its whole rules in order; each rule it left out is a pointer
- *  in `unresolved` (the plugin keeps no copy of a rule the daemon did not
- *  send, rule a11806d4). `unnamed` counts left-out rules the file had no
- *  room to name. Other stored rules follow, unless the file already has or
- *  names the same rule: stored rules never hide what the file adds or
- *  corrects, and no rule is dropped for being stored. */
-function wsRuleSet(
-  state: WorkingSetState,
-  activeSession: Record<string, unknown>
-): { rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number } {
-  const stored: WsGoldenRuleRef[] = state.roots
-    .filter((node) => node.kind === 'golden_rule')
-    .map((node) => {
-      const key = wsRuleLineKey(node.summary)
-      return { id: node.id, summary: node.summary, ...(key ? { key } : {}) }
-    })
+/** One list of Golden Rules every frame renders. Session file is source: whole rules in order; left-out rules become unresolved pointers (no daemon-unsent copy). */
+// prettier-ignore
+function wsRuleSet(state: WorkingSetState, activeSession: Record<string, unknown>): { rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number } {
+  const stored: WsGoldenRuleRef[] = state.roots.filter((node) => node.kind === 'golden_rule').map((node) => {
+    const key = wsRuleLineKey(node.summary); return { id: node.id, summary: node.summary, ...(key ? { key } : {}) }
+  })
   const session = wsSessionRules(activeSession)
   if (!session.present) return { rules: stored, unresolved: [], unnamed: 0 }
   const rules = [...session.packed]
   const seen = new Set(rules.map((rule) => rule.key ?? rule.id))
   const texts = new Set(rules.map((rule) => rule.summary))
   const unresolved: string[] = []
-  for (const id of session.leftOutIds) {
-    if (seen.has(id)) continue
-    seen.add(id)
-    unresolved.push(id)
-  }
-  for (const rule of stored)
-    if (!seen.has(rule.key ?? rule.id) && !texts.has(rule.summary)) {
-      seen.add(rule.key ?? rule.id)
-      rules.push(rule)
-    }
+  for (const id of session.leftOutIds) { if (seen.has(id)) continue; seen.add(id); unresolved.push(id) }
+  for (const rule of stored) if (!seen.has(rule.key ?? rule.id) && !texts.has(rule.summary)) { seen.add(rule.key ?? rule.id); rules.push(rule) }
   return { rules, unresolved, unnamed: session.unnamed }
 }
 
-/** One id in a Not Shown manifest: comma and pipe are the manifest's own
- *  delimiters, so they are escaped along with the frame tokens. */
+/** One id in a Not Shown manifest: comma and pipe are manifest delimiters, escaped with frame tokens. */
+// prettier-ignore
 function wsEscapeManifestId(value: string): string {
-  return value.replace(
-    /[%[\]\r\n,|]/gu,
-    (char) => `%${Buffer.from(char).toString('hex').toUpperCase()}`
-  )
+  return value.replace(/[%[\]\r\n,|]/gu, (char) => `%${Buffer.from(char).toString('hex').toUpperCase()}`)
 }
-
 const WS_RULES_NOT_SHOWN_TAG = '[NeuroStrata Golden Rules Not Shown]'
-
-/** Where a left-out Golden Rule is read: `neurostrata_get_snapshot` sends
- *  every rule whole, and it is the pointer the daemon's own notice gives. An
- *  id alone does not say which namespace holds the rule (an id can name a
- *  pinned project rule and an ordinary global row), so the pointer names no
- *  by-id lookup. */
+/** Left-out Golden Rule pointer: snapshot returns every rule whole (id alone doesn't identify namespace). */
 const WS_RULES_EXPAND_TOOL = 'neurostrata_get_snapshot'
-
-/** Names the Golden Rules a frame does not show whole.
- *
- *  `count` may exceed the rules given (rules the session file left out
- *  without an id): the list then ends in `...`. The ids are bounded by
- *  GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES; the expand field names
- *  `neurostrata_get_snapshot`, which sends them all whole.
- */
-function wsRulesNotShownLine(
-  rules: Iterable<WsGoldenRuleRef>,
-  count: number
-): string {
+/** Names Golden Rules a frame does not show whole. count may exceed rules given; ids bounded by GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES. */
+// prettier-ignore
+function wsRulesNotShownLine(rules: Iterable<WsGoldenRuleRef>, count: number): string {
   const ids: string[] = []
-  let capped = false
-  let i = 0
+  let capped = false, i = 0
   for (const rule of rules) {
     if (i >= count || capped) break
-    const memoryId = rule.key ?? wsRuleLineKey(rule.summary)
-    const token = wsEscapeManifestId(memoryId ?? rule.id)
-    // Reserve the truncation marker while more rules can still follow, so a
-    // capped manifest always says it is capped and still stays inside its cap.
-    const suffix = i < count - 1 ? ',...' : ''
-    if (
-      Buffer.byteLength([...ids, token].join(',') + suffix) >
-      GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES
-    ) {
-      capped = true
-      break
-    }
-    ids.push(token)
-    i++
+    const token = wsEscapeManifestId((rule.key ?? wsRuleLineKey(rule.summary)) ?? rule.id)
+    const suffix = i < count - 1 ? ',...' : '' // reserve marker so capped manifest stays in cap
+    if (Buffer.byteLength([...ids, token].join(',') + suffix) > GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES) { capped = true; break }
+    ids.push(token); i++
   }
   if (i < count) capped = true
   if (capped) ids.push('...')
@@ -6746,115 +6725,42 @@ export interface WsRuleWindow {
   shown: number
 }
 
-/** Decide which Golden Rules a frame shows, the one place that does.
- *
- *  Invariants (each has a table-driven test in test.mjs):
- *  - Whole: a rule is shown whole or not at all, never cut.
- *  - Named: every rule a window does not show is named in its Not Shown
- *    line (by id while ids fit, else counted with `...`).
- *  - Progress: every window leads with a whole rule, even one that does not
- *    fit `room` beside the Not Shown line (the window then outgrows `room`:
- *    a budget is for code and doc rows, never for rules); the next window
- *    starts after the last rule the delivered one showed. So within
- *    ceil(rules / rules per window) deliveries every rule has been sent
- *    whole; then the window rests on the last one and its mark stops
- *    changing. A host that reports no compaction or clear (Hermes,
- *    OpenClaw) records the resting mark as one that names no window, so its
- *    windows start over at the list head (recordWorkingSetFrameDelivered).
- *  - Change: the mark covers every rule's full text and every rule that has
- *    no text, so an added, removed or edited rule restarts the windows at
- *    the list head and is sent again.
- *  - Cursor: `sent` is the delivered mark the caller verified ('' when it
- *    has none, or at a session start); a mark that names no window of these
- *    rules starts at the list head.
- *  - Distinct: two windows of the same rules lead with different rules, so
- *    their texts differ and a fingerprint-only gate still sends each one.
- */
-/** The rule lines of a window and the digest every window mark hashes.
- *  With every rule known whole the digest is the hash of the rule lines
- *  alone, the same mark the OpenCode prefix records for the same rules. */
-function wsRuleWindowLines(input: {
-  rules: WsGoldenRuleRef[]
-  unresolved: string[]
-  unnamed: number
-}): { lines: string[]; digest: string } {
-  const lines = input.rules.map((rule) =>
-    wsGoldenProjection({ id: rule.id } as WorkingSetNode, rule.summary)
-  )
-  const digest = wsSha(
-    lines.join('') +
-      (input.unresolved.length + input.unnamed > 0
-        ? `[unresolved] ${input.unresolved.map(wsEscapeManifestId).join(',')} unnamed=${input.unnamed}\n`
-        : '')
-  )
+/** Decide which Golden Rules a frame shows. Invariants: Whole (never cut), Named (not-shown line), Progress (lead whole rule; next window after delivered; rests at last; wrap when host has no compaction), Change (mark covers full text+missing ids), Cursor (verified sent or ''), Distinct (different lead rules => different text). */
+/** Rule lines of a window and digest every window mark hashes (whole rules => digest is hash of rule lines alone). */
+// prettier-ignore
+function wsRuleWindowLines(input: { rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number }): { lines: string[]; digest: string } {
+  const lines = input.rules.map((rule) => wsGoldenProjection({ id: rule.id } as WorkingSetNode, rule.summary))
+  const digest = wsSha(lines.join('') + (input.unresolved.length + input.unnamed > 0
+    ? `[unresolved] ${input.unresolved.map(wsEscapeManifestId).join(',')} unnamed=${input.unnamed}\n` : ''))
   return { lines, digest }
 }
-
-/** Whether `mark` is the mark of the last window of these rules, where the
- *  windows rest. */
-function wsRuleMarkRests(
-  input: { rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number },
-  mark: string
-): boolean {
+/** Whether mark is the last-window mark of these rules (where windows rest). */
+// prettier-ignore
+function wsRuleMarkRests(input: { rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number }, mark: string): boolean {
   const { digest } = wsRuleWindowLines(input)
-  for (let at = 0; at < input.rules.length; at++)
-    if (wsSha(`[window] rest=${at}\n${digest}`) === mark) return true
+  for (let at = 0; at < input.rules.length; at++) if (wsSha(`[window] rest=${at}\n${digest}`) === mark) return true
   return false
 }
 
+// prettier-ignore
 export function wsDecideRuleWindow(input: {
-  rules: WsGoldenRuleRef[]
-  unresolved: string[]
-  unnamed: number
-  sent: string
-  room: number
+  rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number; sent: string; room: number
 }): WsRuleWindow {
   const { rules, unnamed } = input
-  const missing: WsGoldenRuleRef[] = input.unresolved.map((id) => ({
-    id,
-    summary: '',
-    key: id
-  }))
+  const missing: WsGoldenRuleRef[] = input.unresolved.map((id) => ({ id, summary: '', key: id }))
   const n = rules.length
   if (n === 0 && missing.length === 0 && unnamed === 0)
-    return {
-      body: '',
-      fingerprint: wsNoRulesFingerprint(),
-      branch: 'none',
-      start: 0,
-      shown: 0
-    }
+    return { body: '', fingerprint: wsNoRulesFingerprint(), branch: 'none', start: 0, shown: 0 }
   const { lines, digest } = wsRuleWindowLines(input)
-  const notice = (rest: WsGoldenRuleRef[]): string =>
-    rest.length + unnamed > 0
-      ? wsRulesNotShownLine(rest, rest.length + unnamed)
-      : ''
+  const notice = (rest: WsGoldenRuleRef[]): string => rest.length + unnamed > 0 ? wsRulesNotShownLine(rest, rest.length + unnamed) : ''
   const full = lines.join('') + notice(missing)
   if (n === 0 || Buffer.byteLength(full) <= input.room)
-    return {
-      body: full,
-      fingerprint: digest,
-      branch: 'full',
-      start: 0,
-      shown: n
-    }
+    return { body: full, fingerprint: digest, branch: 'full', start: 0, shown: n }
   const lineBytes = lines.map((line) => Buffer.byteLength(line))
-  // The Not Shown line a window would carry when it shows `k` rules from
-  // `at`: the rules after them, then those without text.
   const noticeBytesAt = (at: number, k: number): number =>
-    Buffer.byteLength(
-      notice([
-        ...Array.from({ length: n - k }, (_, j) => rules[(at + k + j) % n]),
-        ...missing
-      ])
-    )
-  // How many rules the window at `at` shows: its lead always, then each
-  // next rule in list order while it fits beside the Not Shown line naming
-  // the rest. The walk stops at the first rule that does not fit, so a later
-  // smaller rule never jumps the queue (rule 9028ffc9).
+    Buffer.byteLength(notice([...Array.from({ length: n - k }, (_, j) => rules[(at + k + j) % n]), ...missing]))
   const shownAt = (at: number): number => {
-    let used = lineBytes[at]
-    let k = 1
+    let used = lineBytes[at], k = 1
     for (; k < n; k++) {
       const i = (at + k) % n
       if (used + lineBytes[i] + noticeBytesAt(at, k + 1) > input.room) break
@@ -6862,56 +6768,27 @@ export function wsDecideRuleWindow(input: {
     }
     return k
   }
-  // The mark names where the next window starts, so a delivered window is
-  // found again even when the room has changed since. The last window
-  // (next = n) names its own start instead: the windows rest there. Either
-  // way one hash per position finds it, never one per pair.
   const markOf = (at: number, next: number): string =>
-    wsSha(
-      next >= n
-        ? `[window] rest=${at}\n${digest}`
-        : `[window] next=${next}\n${digest}`
-    )
+    wsSha(next >= n ? `[window] rest=${at}\n${digest}` : `[window] next=${next}\n${digest}`)
   let start = 0
   if (HEX64.test(input.sent))
     for (let at = 0; at < n; at++) {
-      if (at > 0 && markOf(0, at) === input.sent) {
-        start = at
-        break
-      }
-      if (markOf(at, n) === input.sent) {
-        start = at
-        break
-      }
+      if ((at > 0 && markOf(0, at) === input.sent) || markOf(at, n) === input.sent) { start = at; break }
     }
   const shown = shownAt(start)
   const order = Array.from({ length: n }, (_, k) => (start + k) % n)
   const rest = order.slice(shown).map((i) => rules[i])
   return {
-    body:
-      order
-        .slice(0, shown)
-        .map((i) => lines[i])
-        .join('') + notice([...rest, ...missing]),
+    body: order.slice(0, shown).map((i) => lines[i]).join('') + notice([...rest, ...missing]),
     fingerprint: markOf(start, Math.min(start + shown, n)),
-    branch: 'partial',
-    start,
-    shown
+    branch: 'partial', start, shown
   }
 }
 
 /** Test seam: the window of rules a frame with `room` bytes for them gets. */
-export function renderRuleWindowForTesting(
-  state: WorkingSetState,
-  activeSession: Record<string, unknown>,
-  room: number,
-  sent = ''
-): WsRuleWindow {
-  return wsDecideRuleWindow({
-    ...wsRuleSet(state, activeSession),
-    sent,
-    room
-  })
+// prettier-ignore
+export function renderRuleWindowForTesting(state: WorkingSetState, activeSession: Record<string, unknown>, room: number, sent = ''): WsRuleWindow {
+  return wsDecideRuleWindow({ ...wsRuleSet(state, activeSession), sent, room })
 }
 
 /** The delivered Golden Rule mark, when its MAC proves this project and
@@ -6930,41 +6807,18 @@ function wsTrustedRulesMark(
     : ''
 }
 
-/** Tier 0: immortal Golden Rules only; zero volatile counters or task fields.
- *
- *  Every rule is shown whole, in list order, with no byte cap: the prefix is
- *  byte-identical across calls for the provider's prompt cache, and OpenCode
- *  rebuilds its lists for each model call, so only a rule in this prefix is
- *  in every call (rule a75016d8). Rules the session file names or counts
- *  but does not carry are named.
- */
-export function renderWorkingSetTier0Prefix(
-  state: WorkingSetState,
-  activeSession?: ActiveSessionState | null
-): {
-  text: string
-  usedBytes: number
-  fingerprint: string
-  goldenFingerprint: string
-  /** Some rules are only named, so the full set was not delivered. */
-  rulesLeftOut: boolean
+/** Tier 0: immortal Golden Rules only; whole, in list order, no byte cap (byte-identical prefix for prompt cache). */
+// prettier-ignore
+export function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
+  text: string; usedBytes: number; fingerprint: string; goldenFingerprint: string; rulesLeftOut: boolean
 } {
   const parent = wsRecord(activeSession) ?? {}
-  const open = `${WORKING_SET_TIER0_OPEN}\n`
-  const close = `${WORKING_SET_TIER0_CLOSE}\n`
   const ruleSet = wsRuleSet(state, parent)
-  const window = wsDecideRuleWindow({
-    ...ruleSet,
-    sent: '',
-    room: Number.POSITIVE_INFINITY
-  })
-  const text = open + window.body + close
+  const window = wsDecideRuleWindow({ ...ruleSet, sent: '', room: Number.POSITIVE_INFINITY })
+  const text = `${WORKING_SET_TIER0_OPEN}\n` + window.body + `${WORKING_SET_TIER0_CLOSE}\n`
   return {
-    text,
-    usedBytes: Buffer.byteLength(text),
-    fingerprint: wsSha(text),
-    goldenFingerprint:
-      window.branch === 'none' ? wsSha('') : window.fingerprint,
+    text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text),
+    goldenFingerprint: window.branch === 'none' ? wsSha('') : window.fingerprint,
     rulesLeftOut: ruleSet.unresolved.length + ruleSet.unnamed > 0
   }
 }
@@ -7068,40 +6922,21 @@ export function renderWorkingSetDeltaFrame(
 }
 
 /** Deterministic compaction checkpoint; replaces a lossy host LLM summary. */
-export function renderWorkingSetCompactionSummary(
-  state: WorkingSetState,
-  activeSession?: ActiveSessionState | null
-): string {
+// prettier-ignore
+export function renderWorkingSetCompactionSummary(state: WorkingSetState, activeSession?: ActiveSessionState | null): string {
   const parent = wsRecord(activeSession) ?? {}
   const { rules, unresolved, unnamed } = wsRuleSet(state, parent)
-  // Rules stay whole (rule 7760cf16); only the rest of the summary is bounded.
-  // A rule known only by id is named, so the summary never passes for the
-  // whole list when it is not.
+  // Rules stay whole (rule 7760cf16); only the rest is bounded. A rule known only by id is named.
   const ruleLines = rules.map((rule) => `[Rules] ${rule.id} ${rule.summary}`)
   if (unresolved.length + unnamed > 0)
-    ruleLines.push(
-      `[Rules] ${wsRulesNotShownLine(
-        unresolved.map((id) => ({ id, summary: '', key: id })),
-        unresolved.length + unnamed
-      ).trimEnd()}`
-    )
+    ruleLines.push(`[Rules] ${wsRulesNotShownLine(unresolved.map((id) => ({ id, summary: '', key: id })), unresolved.length + unnamed).trimEnd()}`)
   const lines = [
     `[Task] ${asString(parent.task_id ?? parent.active_task_id) ?? '-'} ${asString(parent.status) ?? '-'}`,
-    `[Roots] ${state.roots
-      .filter((node) => !IMMORTAL_KINDS.has(node.kind))
-      .map((node) => node.id)
-      .join(',')}`,
-    `[Edges] ${state.edges
-      .map((edge) => `${edge.from} -${edge.kind}-> ${edge.to}`)
-      .join(',')}`,
+    `[Roots] ${state.roots.filter((node) => !IMMORTAL_KINDS.has(node.kind)).map((node) => node.id).join(',')}`,
+    `[Edges] ${state.edges.map((edge) => `${edge.from} -${edge.kind}-> ${edge.to}`).join(',')}`,
     `[Restore] stubs=${state.evicted_stubs.length + state.tool_output_stubs.length} heap=LadybugDB`
   ]
-  return [
-    '[NeuroStrata Compaction Summary]',
-    ...ruleLines,
-    wsTruncateUtf8(lines.join('\n'), WORKING_SET_SUMMARY_MAX_BYTES),
-    WORKING_SET_FRAME_CLOSE
-  ].join('\n')
+  return ['[NeuroStrata Compaction Summary]', ...ruleLines, wsTruncateUtf8(lines.join('\n'), WORKING_SET_SUMMARY_MAX_BYTES), WORKING_SET_FRAME_CLOSE].join('\n')
 }
 
 function wsPartText(value: unknown): string {
@@ -8736,6 +8571,8 @@ export function isZeroActionExemptShellPayload(
 
 export interface CodeModeInspection {
   id?: string
+  completedId?: string
+  completedIds: string[]
   sessionId?: string
   note?: string
   taskClaimed?: boolean
@@ -8783,7 +8620,7 @@ function extractBalancedCallArgs(
  * each matched call's own argument slice.
  */
 export function inspectCodeModeExecution(code: string): CodeModeInspection {
-  const result: CodeModeInspection = { queriedFiles: [] }
+  const result: CodeModeInspection = { queriedFiles: [], completedIds: [] }
   const callRe =
     /\b(neurostrata_(?:task_claim|task_update|task_complete|memories_for_file|locate|archive_memory|add_memory|supersede_memory|update_memory))\b(?:\s*["']\s*\])?\s*\(/g
   let match: RegExpExecArray | null
@@ -8823,6 +8660,7 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
 
     if (tool === 'neurostrata_task_claim') {
       if (idMatch) result.id = idMatch[1]
+      else if (hasIdKey) result.id = undefined
       if (sessionMatch) result.sessionId = sessionMatch[1]
       if ((idMatch || hasIdKey) && (sessionMatch || hasSessionKey)) {
         result.taskClaimed = true
@@ -8836,6 +8674,12 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
       else if (hasNoteKey) result.note = ''
     } else if (tool === 'neurostrata_task_complete') {
       result.taskCompleted = true
+      if (idMatch) {
+        result.id = idMatch[1]
+        result.completedId = idMatch[1]
+        result.completedIds.push(idMatch[1])
+      }
+      if (sessionMatch) result.sessionId = sessionMatch[1]
     } else if (
       tool === 'neurostrata_memories_for_file' ||
       tool === 'neurostrata_locate'
@@ -10335,7 +10179,14 @@ export async function resolveActiveTaskFromDaemon(
   withPromptInjection: boolean,
   // The caller's session, when the event names one. Task selection is scoped
   // to it: a task owned by another session is never handed to this caller.
-  sessionId?: string | null
+  sessionId?: string | null,
+  // The caller's worktree, when the event names one; defaults to the plugin
+  // project root. Scoped guard callers pass it so worktree ranking matches
+  // the worktree they send to guard_validate.
+  worktree?: string | null,
+  // The pre-edit guard must not inherit the process-global activeTaskId from
+  // another session or worktree when the scoped listing has no match (#965).
+  fallbackToActiveTask = true
 ): Promise<{
   taskId: string | null
   sessionId: string | null
@@ -10351,9 +10202,10 @@ export async function resolveActiveTaskFromDaemon(
   // for another session must not win it.
   const session = sessionId ?? activeSessionId
   if (sessionId) activeSessionId = sessionId
+  const fallbackTaskId = fallbackToActiveTask ? activeTaskId : null
   if (!mcpClient) {
     return {
-      taskId: activeTaskId,
+      taskId: fallbackTaskId,
       sessionId: session,
       promptInjection: null,
       promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
@@ -10374,7 +10226,7 @@ export async function resolveActiveTaskFromDaemon(
       body = asRecord(JSON.parse(text))
     } catch {
       return {
-        taskId: activeTaskId,
+        taskId: fallbackTaskId,
         sessionId: session,
         promptInjection: null,
         promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
@@ -10387,7 +10239,7 @@ export async function resolveActiveTaskFromDaemon(
         : null
     if (tasks === null) {
       return {
-        taskId: activeTaskId,
+        taskId: fallbackTaskId,
         sessionId: session,
         promptInjection: null,
         promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
@@ -10397,7 +10249,9 @@ export async function resolveActiveTaskFromDaemon(
     // The daemon returns them beside the task rows so a session with no task
     // of its own still starts its subagent with the rules.
     const goldenRules = asString(body.golden_rules_prompt) ?? null
-    const projectRoot = effectiveProjectRoot(config)
+    const projectRoot = worktree
+      ? mutationWorktreeRoot(worktree)
+      : effectiveProjectRoot(config)
     let target: Record<string, unknown> | null = null
     let targetRank = 0
     let firstInProgress: Record<string, unknown> | null = null
@@ -10512,7 +10366,7 @@ export async function resolveActiveTaskFromDaemon(
       }
     }
     return {
-      taskId: activeTaskId,
+      taskId: fallbackTaskId,
       sessionId: session,
       promptInjection: null,
       promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
@@ -10520,7 +10374,7 @@ export async function resolveActiveTaskFromDaemon(
   } catch {
     // fail-soft: daemon unreachable or "Unknown tool"
     return {
-      taskId: activeTaskId,
+      taskId: fallbackTaskId,
       sessionId: session,
       promptInjection: null,
       promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
@@ -10797,6 +10651,9 @@ function trackNativeTaskToolCall(
   const resetWorktree =
     asString(payloadArgs.worktree) ??
     asString(outerInput?.worktree) ??
+    asString(payloadArgs.project_root) ??
+    asString(outerInput?.project_root) ??
+    asString(payloadArgs.cwd) ??
     asString(outerInput?.cwd) ??
     worktreeHint
   if (
@@ -10822,7 +10679,9 @@ function trackNativeTaskToolCall(
     return
   }
   if (toolName === 'neurostrata_task_complete') {
-    if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
+    const completedTaskId = taskId ?? activeTaskId
+    if (completedTaskId) cachedTaskInjection.delete(completedTaskId)
+    forgetScopedActiveTask(resetSessionId, resetWorktree, completedTaskId)
     activeTaskId = null
   } else if (taskId) {
     if (
@@ -10833,6 +10692,7 @@ function trackNativeTaskToolCall(
       cachedTaskInjection.delete(taskId)
       if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
     }
+    cacheScopedActiveTask(resetSessionId, resetWorktree, taskId)
     activeTaskId = taskId
   }
 }
@@ -10846,6 +10706,71 @@ export let mutationsSinceNote = 0
  * in distinct worktrees or by distinct subagents do not share a scalar counter.
  */
 export const mutationsByScope: Map<string, number> = new Map()
+
+/**
+ * Cached active task id per (caller session, worktree) (#965). A long-lived
+ * host serves several sessions; one process-global activeTaskId lets session B's
+ * claim overwrite session A's resolution and makes A's Breath count restart
+ * under B's task. Only resolved task ids are kept; a null answer is re-resolved
+ * like the old `if (!activeTaskId)` guard.
+ */
+const scopedActiveTasks: Map<string, string> = new Map()
+
+function taskScopeKey(
+  sessionId?: string | null,
+  worktree?: string | null
+): string {
+  return JSON.stringify([
+    (sessionId ?? '').trim() || '__default_session__',
+    mutationWorktreeRoot(worktree)
+  ])
+}
+
+function cacheScopedActiveTask(
+  sessionId?: string | null,
+  worktree?: string | null,
+  taskId?: string | null
+): void {
+  if (!taskId) return
+  scopedActiveTasks.set(taskScopeKey(sessionId, worktree), taskId)
+}
+
+function forgetScopedActiveTask(
+  sessionId?: string | null,
+  worktree?: string | null,
+  taskId?: string | null
+): void {
+  if (sessionId || worktree)
+    scopedActiveTasks.delete(taskScopeKey(sessionId, worktree))
+  if (!taskId) return
+  for (const [key, value] of Array.from(scopedActiveTasks.entries())) {
+    if (value === taskId) scopedActiveTasks.delete(key)
+  }
+}
+
+async function resolveScopedActiveTaskId(
+  namespace: string,
+  sessionId: string | null | undefined,
+  worktree: string
+): Promise<string | null> {
+  const key = taskScopeKey(sessionId, worktree)
+  const cached = scopedActiveTasks.get(key)
+  if (cached) return cached
+  try {
+    const resolved = await resolveActiveTaskFromDaemon(
+      namespace,
+      null,
+      false,
+      sessionId ?? null,
+      worktree,
+      false
+    )
+    if (resolved.taskId) scopedActiveTasks.set(key, resolved.taskId)
+    return resolved.taskId
+  } catch {
+    return null
+  }
+}
 
 function mutationWorktreeRoot(
   worktreeOrFile?: string | null,
@@ -10924,6 +10849,7 @@ export function resetState(): void {
   activeTaskId = null
   mutationsSinceNote = 0
   mutationsByScope.clear()
+  scopedActiveTasks.clear()
   cachedTaskInjection.clear()
   clearPendingPrefetch()
   pendingPrefetchRefusals = 0
@@ -12228,13 +12154,46 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       // stale id so the next check re-resolves it via activeSessionId.
       activeTaskId = null
     }
+    const completedTaskIds =
+      inspection.completedIds.length > 0
+        ? inspection.completedIds
+        : inspection.taskCompleted
+          ? [inspection.completedId ?? inspection.id ?? activeTaskId].filter(
+              (taskId): taskId is string => Boolean(taskId)
+            )
+          : []
+    if (inspection.taskClaimed || inspection.taskCompleted) {
+      // Code Mode claims/completions do not pass through the native task tool
+      // tracker, so drop any cached scoped task and let the guard re-resolve.
+      const scopeSession = hostSessionId
+        ? callerSession(hostSessionId).sessionId
+        : activeSessionId
+      const scopeCwd =
+        asString(args.cwd) ??
+        asString(args.workdir) ??
+        asString(input?.cwd) ??
+        asString(input?.directory) ??
+        asString(input?.worktree) ??
+        effectiveProjectRoot(config)
+      const scopeWorktree = mutationWorktreeRoot(
+        asString(args.worktree) ?? asString(input?.worktree),
+        scopeCwd
+      )
+      forgetScopedActiveTask(scopeSession, scopeWorktree)
+      for (const taskId of completedTaskIds)
+        forgetScopedActiveTask(scopeSession, scopeWorktree, taskId)
+      if (inspection.taskClaimed && !inspection.taskCompleted && inspection.id)
+        cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id)
+    }
     if (
       inspection.taskClaimed ||
       inspection.taskCompleted ||
       inspection.note !== undefined
     ) {
+      const resetSession =
+        inspection.sessionId ?? hostSessionId ?? activeSessionId
       resetMutationsSinceNote(
-        inspection.sessionId ?? hostSessionId ?? activeSessionId,
+        resetSession ? callerSession(resetSession).sessionId : resetSession,
         inspection.id ?? activeTaskId,
         asString(args.worktree) ??
           asString(args.cwd) ??
@@ -12248,6 +12207,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       )
     }
     if (inspection.taskCompleted) {
+      for (const taskId of completedTaskIds) cachedTaskInjection.delete(taskId)
       if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
       activeTaskId = null
     }
@@ -12267,17 +12227,6 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Memory mutation tools (archive/add/update) invalidate all cached prompts and file recall.
   if (MEMORY_MUTATION_TOOLS.has(toolName)) {
     cachedTaskInjection.clear()
-  }
-
-  // Enhancement 1: resolve active task from daemon before the mutating guard.
-  // A subagent launch resolves strictly in its own branch below: it needs the
-  // Golden Rules block, not just the task id.
-  if (!activeTaskId && isMutatingTool(toolName)) {
-    try {
-      await resolveActiveTaskFromDaemon(config.namespace, null, false)
-    } catch {
-      // fail-soft
-    }
   }
 
   // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
@@ -12401,7 +12350,6 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       await resolveSessionParent(guardSessionId, projectRoot)
     const caller = guardSessionId ? callerSession(guardSessionId) : undefined
     const session_id = caller?.sessionId
-    const active_task_id = asString(args.active_task_id) ?? activeTaskId
     const targetFilePath = extractFilePaths(args, altArgs, input?.input)[0]
     const resolvedTargetPath = targetFilePath
       ? absoluteToolPath(targetFilePath, cwd)
@@ -12410,6 +12358,15 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       asString(args.worktree) ?? resolvedTargetPath,
       cwd
     )
+    const scopedTaskId = await resolveScopedActiveTaskId(
+      config.namespace,
+      session_id,
+      worktree
+    )
+    const hostNamesSession = !!hostSessionId && hostSessionId !== 'unknown'
+    const active_task_id = hostNamesSession
+      ? scopedTaskId
+      : (asString(args.active_task_id) ?? scopedTaskId ?? activeTaskId)
     const scopedMutations = getMutationsSinceNote(
       session_id,
       active_task_id,
@@ -12663,11 +12620,16 @@ export async function handleHookEvent(
   )
   const toolInputRaw = event.tool_input ?? event.input ?? event.args ?? {}
   const toolInput = firstRecord(toolInputRaw)
-  // Every spelling a runner uses for the host session.
-  const eventSessionId =
+  // Every spelling a runner uses for the host session. A placeholder
+  // "unknown" is not a session id (#965).
+  const rawEventSessionId =
     asString(event.session_id) ??
     asString(event.sessionID) ??
     asString(event.sessionId)
+  const eventSessionId =
+    rawEventSessionId && rawEventSessionId !== 'unknown'
+      ? rawEventSessionId
+      : undefined
   const touchSession = {
     sessionId: eventSessionId,
     agentId: asString(event.agent_id) ?? asString(event.agentId)
@@ -12751,13 +12713,50 @@ export async function handleHookEvent(
         // Variable id: let the next check re-resolve from activeSessionId.
         activeTaskId = null
       }
+      const completedTaskIds =
+        inspection.completedIds.length > 0
+          ? inspection.completedIds
+          : inspection.taskCompleted
+            ? [inspection.completedId ?? inspection.id ?? activeTaskId].filter(
+                (taskId): taskId is string => Boolean(taskId)
+              )
+            : []
+      if (inspection.taskClaimed || inspection.taskCompleted) {
+        // Code Mode claims/completions do not pass through the native task tool
+        // tracker, so drop any cached scoped task and let the guard re-resolve.
+        const scopeSession = eventSessionId
+          ? callerSession(eventSessionId).sessionId
+          : activeSessionId
+        const scopeCwd =
+          asString(toolInput.cwd) ??
+          asString(toolInput.workdir) ??
+          asString(event.cwd) ??
+          asString(event.directory) ??
+          asString(event.worktree) ??
+          effectiveProjectRoot(config)
+        const scopeWorktree = mutationWorktreeRoot(
+          asString(toolInput.worktree),
+          scopeCwd
+        )
+        forgetScopedActiveTask(scopeSession, scopeWorktree)
+        for (const taskId of completedTaskIds)
+          forgetScopedActiveTask(scopeSession, scopeWorktree, taskId)
+        if (
+          inspection.taskClaimed &&
+          !inspection.taskCompleted &&
+          inspection.id
+        )
+          cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id)
+      }
       if (
         inspection.taskClaimed ||
         inspection.taskCompleted ||
         inspection.note !== undefined
       ) {
+        const resetSession =
+          inspection.sessionId ?? eventSessionId ?? activeSessionId
         resetMutationsSinceNote(
-          inspection.sessionId ?? eventSessionId ?? activeSessionId,
+          resetSession ? callerSession(resetSession).sessionId : resetSession,
           inspection.id ?? activeTaskId,
           asString(toolInput.worktree) ??
             asString(toolInput.cwd) ??
@@ -12767,6 +12766,8 @@ export async function handleHookEvent(
         )
       }
       if (inspection.taskCompleted) {
+        for (const taskId of completedTaskIds)
+          cachedTaskInjection.delete(taskId)
         if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
         activeTaskId = null
       }
@@ -12853,26 +12854,27 @@ export async function handleHookEvent(
       }
     }
 
-    // Mutating tools: resolve active task from daemon if unset, run guard_validate,
-    // deny on reject or on guard-unavailable errors.
+    // Mutating tools: resolve the active task for this caller/worktree, run
+    // guard_validate, deny on reject or on guard-unavailable errors.
     if (isMutatingTool(toolNameRaw)) {
       const callArgs = firstRecord(toolInput)
-      const session_id =
-        asString(callArgs.session_id) ??
-        eventSessionId ??
-        activeSessionId ??
-        undefined
+      // The harness event's session is authoritative; the tool's own
+      // session_id is a fallback only when the event names none (#965).
+      const eventNamesSession = !!eventSessionId
+      const rawGuardSession = eventNamesSession
+        ? eventSessionId
+        : (asString(callArgs.session_id) ?? activeSessionId ?? undefined)
       // In a process that handles one event, the guard resolves the event's
       // session's task itself, and the Breath count starts at zero whichever
-      // task keys it, so the listing would only add a daemon call. "unknown"
-      // is no session to the guard. A long-lived host keeps the listing: it
-      // recovers the session's task after a completion, and the Breath count
-      // is keyed by that task.
+      // task keys it, so the scoped listing would only add a daemon call.
+      // "unknown" is no session to the guard. A long-lived host keeps the
+      // scoped listing: it recovers the session's task after a completion,
+      // and the Breath count is keyed by that task.
       const guardResolvesTask =
         perEventProcess() &&
-        session_id !== undefined &&
-        session_id.trim() !== '' &&
-        session_id.trim() !== 'unknown'
+        rawGuardSession !== undefined &&
+        rawGuardSession.trim() !== '' &&
+        rawGuardSession.trim() !== 'unknown'
       if (!activeTaskId && guardResolvesTask) {
         // The listing's call sent a queued handover before the guard's call
         // retried it; keep that first attempt so one failed send does not
@@ -12881,12 +12883,6 @@ export async function handleHookEvent(
           await mcpClient?.flushWatchedSessionEvents()
         } catch {
           // fail-soft: the guard's call tries again
-        }
-      } else if (!activeTaskId) {
-        try {
-          await resolveActiveTaskFromDaemon(config.namespace, null, false)
-        } catch {
-          // fail-soft
         }
       }
       const payload = JSON.stringify(callArgs)
@@ -12906,7 +12902,21 @@ export async function handleHookEvent(
         asString(event.directory) ??
         asString(event.worktree) ??
         projectRoot
-      const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId
+      if (
+        rawGuardSession &&
+        sessionParentLookupNeeded(rawGuardSession, projectRoot)
+      )
+        await resolveSessionParent(rawGuardSession, projectRoot)
+      const caller = rawGuardSession
+        ? callerSession(
+            rawGuardSession,
+            eventNamesSession
+              ? (asString(event.agent_id) ?? asString(event.agentId))
+              : undefined
+          )
+        : undefined
+      const session_id = caller?.sessionId ?? rawGuardSession
+      const agentId = caller?.agentId
       const targetFilePath = extractFilePaths(
         toolInput,
         undefined,
@@ -12925,6 +12935,17 @@ export async function handleHookEvent(
         asString(callArgs.worktree) ?? resolvedTargetPath,
         cwd
       )
+      const scopedTaskId =
+        !activeTaskId && guardResolvesTask
+          ? null
+          : await resolveScopedActiveTaskId(
+              config.namespace,
+              session_id,
+              worktree
+            )
+      const active_task_id = eventNamesSession
+        ? scopedTaskId
+        : (asString(callArgs.active_task_id) ?? scopedTaskId ?? activeTaskId)
       const scopedMutations = getMutationsSinceNote(
         session_id,
         active_task_id,
@@ -12936,6 +12957,7 @@ export async function handleHookEvent(
           const text = await mcpClient.callTool('neurostrata_guard_validate', {
             namespace: config.namespace,
             session_id,
+            ...(agentId ? { agent_id: agentId } : {}),
             // Omitted, not null, when no task is known: the schema declares
             // an optional string.
             ...(active_task_id != null ? { active_task_id } : {}),

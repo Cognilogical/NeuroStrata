@@ -108,6 +108,7 @@ IMPORT_FORMS = {
     "use": ("use", "pub(super) use"),
     "cfg_test_use": ("#[cfg(test)] use", "#[cfg(test)] pub(super) use"),
     "pub_use": ("pub use", "pub use"),
+    "pub_crate_use": ("pub(crate) use", "pub(crate) use"),
     "cfg_test_pub_use": ("#[cfg(test)] pub use", "#[cfg(test)] pub use"),
     "none": (None, None),
 }

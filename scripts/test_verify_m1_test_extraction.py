@@ -412,6 +412,14 @@ class LocationMacroTests(FixtureTestCase):
         failures = m1.check_s7(self._tree("fn name() -> &'static str { module_path!() }\n"), ["alpha"])
         self.assertTrue(any("module_path!" in line for line in failures))
 
+    def test_module_path_is_allowed_in_the_test_module(self) -> None:
+        root = self._tree("fn name() -> &'static str { module_path!() }\n")
+        child = root / m1.CHILD_DIR_REL
+        (child / "alpha.rs").rename(child / "tests.rs")
+        self.assertEqual(m1.check_s7(root, ["tests"]), [])
+        (child / "tests.rs").write_text('const D: &str = include_str!("d");\n', encoding="utf-8")
+        self.assertTrue(any("include_str!" in line for line in m1.check_s7(root, ["tests"])))
+
     def test_missing_moved_file_fails_closed(self) -> None:
         failures = m1.check_s7(self._tree(None), ["alpha"])
         self.assertTrue(any("missing moved file" in line for line in failures))

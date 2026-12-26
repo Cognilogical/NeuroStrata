@@ -287,6 +287,20 @@ class MoveTest(MoveCase):
         for gone in ("alpha_one() -> u32", "struct Beta", "doubled", "alpha_two() -> u32"):
             self.assertNotIn(gone, root)
 
+    def test_pub_crate_use_re_exports_with_crate_visibility(self):
+        base, head = self.base_and_head("crate-use")
+        config = json.loads(json.dumps(MOVE_CONFIG))
+        entry = next(
+            item for item in config["items"]
+            if item["key"] == "fn:store::ladybug::alpha_one"
+        )
+        entry["visibility"] = "pub(crate)"
+        entry["import"] = "pub_crate_use"
+        self.assertMoved(base, head, config)
+        self.assertIn(
+            "pub(crate) use self::child::alpha_one;", self.text(head, ROOT_REL)
+        )
+
     def test_map_renames_name_every_moved_key(self):
         base, head = self.base_and_head("map")
         map_path, _, _ = self.assertMoved(base, head, MOVE_CONFIG)

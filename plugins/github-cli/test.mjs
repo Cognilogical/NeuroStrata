@@ -1064,3 +1064,24 @@ test('a PreToolUse through the runner, in the Copilot CLI spelling, skips the ta
   })
   assertLeanPreToolUse(assert, run, 'ses-github-lean')
 })
+
+test('session start, compact and end through the runner each post one neurostrata_session_report', async () => {
+  for (const [hook, kind] of [
+    ['sessionStart', 'start'],
+    ['preCompact', 'compact'],
+    ['sessionEnd', 'end']
+  ]) {
+    const run = await runHookAgainstRecordingDaemon({
+      runner: GITHUB_RUNNER,
+      event: (root) => ({ sessionId: 'ses-lc', cwd: root }),
+      env: { NEUROSTRATA_HOOK_EVENT: hook }
+    })
+    assert.equal(run.status, 0, run.stderr)
+    const reports = run.calls.filter(
+      (c) =>
+        c.method === 'tools/call' && c.name === 'neurostrata_session_report'
+    )
+    assert.equal(reports.length, 1, `${hook}: ${JSON.stringify(run.calls)}`)
+    assert.equal(reports[0].args.kind, kind, hook)
+  }
+})

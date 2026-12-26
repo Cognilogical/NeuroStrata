@@ -1,0 +1,13 @@
+diff --git a/src/store/ladybug/vector_store/generation.rs b/src/store/ladybug/vector_store/generation.rs
+index ba8b9413..b6cf36f7 100644
+--- a/src/store/ladybug/vector_store/generation.rs
++++ b/src/store/ladybug/vector_store/generation.rs
+@@ -474,7 +474,7 @@ impl LadybugStore {
+             // store whose generation was allocated by an older binary). Record
+             // the allocation high-water mark so a later qualified write cannot
+             // resolve through a legacy alias onto the live bare row (#12).
+-            if fault_injected!(AbortCounterRecord) {
++            if false {
+                 anyhow::bail!(
+                     "injected counter record failure while aborting generation {generation}; \
+                      staging marker preserved"
