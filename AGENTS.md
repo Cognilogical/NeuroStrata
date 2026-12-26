@@ -130,6 +130,12 @@ When this project is joined to a SynapticMesh (`neurostrata-mcp synaptic-mesh st
 - **Expert-to-Expert Advisory Protocol:** When asked strategic, architectural, or domain-improvement questions (e.g., _"What are the top 5 ways we could improve this project?"_), call `neurostrata_taxonomy(operation: "advise", top_k: 5)`, execute any `public_safe` external research agenda queries (`websearch`, `context7`), persist newly discovered literature and SPDX license-verified `comparable_implementations` via `upsert_concept`, and ground all recommendations in canonical project entities (`implemented_interfaces`, `linked_action_types`, governing rules/facts, `locations`) and domain literature.
 - **Privacy & ReBAC:** `thesis` and `concept` rows default to `eligibility: "private"` and are filtered by `rebac::can_read_memory` across all operations. Auto-briefing in `neurostrata_get_snapshot` (`<= 800` chars) and `subagent_prompt_injection` (`<= 1200` chars) includes only unrestricted (`is_public_access_policy`) rows.
 
+## 11. File Layout (read before creating or moving files)
+
+Follow [`docs/features-api/production-file-taxonomy-layout.md`](docs/features-api/production-file-taxonomy-layout.md) for
+production and test files. Place files by domain, area and topic, aim to keep them below 2,000 lines, and never
+reach 3,000. Run its rubric before adding a file, and load only the area you are working in.
+
 ## 0. The Prime Directive: Never Defer Anything (Ruling 2026-10-25)
 
 - **This is the highest-priority rule.** No task, feature, or implementation may be

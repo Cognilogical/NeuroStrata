@@ -48,6 +48,12 @@ import {
 } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import {
+  isFindDeniedArg,
+  isZeroActionExemptShellPayload
+} from './shell_exempt.js'
+
+export { isFindDeniedArg, isZeroActionExemptShellPayload }
 
 // ──────────────────────────────────────────────────────────────────────
 // Configuration
@@ -2609,7 +2615,8 @@ export function extractToolNames(result: unknown): string[] {
 
 export type SessionEventKind = 'start' | 'end' | 'compact'
 
-/** One lifecycle report for the daemon's `POST /session/event`. */
+/** One lifecycle report, sent to the daemon as the `report` argument of the
+ *  plugin-only MCP tool `neurostrata_session_report`. */
 export interface SessionEventBody {
   namespace: string
   session_id: string
@@ -2638,21 +2645,17 @@ export const SESSION_EVENT_PENDING_TTL_MS = 10 * 60 * 1000
  *  far-future stamp is not live, occupies no slot, and never pairs. */
 export const SESSION_EVENT_FUTURE_SKEW_MS = 60 * 1000
 
-/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
-export function sessionEventEndpoint(endpoint: string): string {
-  // A loop, not /\/+$/: that regex backtracks quadratically on many slashes.
-  let end = endpoint.length
-  while (end > 0 && endpoint[end - 1] === '/') end--
-  const base = endpoint.slice(0, end)
-  return base.endsWith('/mcp')
-    ? `${base.slice(0, -'/mcp'.length)}/session/event`
-    : `${base}/session/event`
-}
+/** The plugin-only MCP tool a lifecycle report is sent as; agents do not
+ *  see it in tools/list. */
+const SESSION_REPORT_TOOL = 'neurostrata_session_report'
+/** What a daemon without that tool answers, as a successful tool result. */
+const SESSION_REPORT_UNKNOWN = `Unknown tool: ${SESSION_REPORT_TOOL}`
 
 /**
  * Whether a report the daemon did not accept is worth sending again: only
- * when the daemon did not answer or failed. A 404 is an older daemon without
- * the route, and any other answer would be the same next time.
+ * when the daemon did not answer, failed, or is too old to know the tool
+ * (status 0 or 5xx; see postSessionEventOnce). Any other answer would be
+ * the same next time.
  */
 function sessionEventRetriable(status: number): boolean {
   return status === 0 || status >= 500
@@ -3026,6 +3029,64 @@ function pendingBody(e: PendingSessionEvent): SessionEventBody {
   return excerpt ? { ...body, excerpt } : body
 }
 
+/**
+ * Reads the daemon's answer to one `neurostrata_session_report` call (HTTP
+ * 2xx). In order: an envelope that is not a JSON-RPC 2.0 response with this
+ * id, a JSON-RPC error or `isError` is unread (200, dropped); the exact
+ * text of an older daemon without the tool, alone or with notices after a
+ * blank line, is 503 (kept); a first text content that is not a JSON
+ * object with a boolean `ok` is unread; `skipped: "folder not authorized"`
+ * is 403; a reply `error` that is present and not null is 503. Only the
+ * remaining case reads `ok`, and `handoffs` only when `ok` is true.
+ */
+function decodeSessionReportReply(
+  envelope: unknown,
+  id: number
+): SessionEventResult {
+  const unread: SessionEventResult = { ok: false, status: 200 }
+  if (typeof envelope !== 'object' || envelope === null) return unread
+  const rpc = envelope as Record<string, unknown>
+  if (rpc.jsonrpc !== '2.0' || rpc.id !== id) return unread
+  if (rpc.error !== undefined && rpc.error !== null) return unread
+  const result = rpc.result
+  if (typeof result !== 'object' || result === null || Array.isArray(result))
+    return unread
+  if ((result as McpToolResult).isError) return unread
+  const content = (result as McpToolResult).content
+  // Only the first content block, and only as text: a notice may follow it.
+  const first: unknown = Array.isArray(content) ? content[0] : undefined
+  if (typeof first !== 'object' || first === null) return unread
+  const block = first as { type?: unknown; text?: unknown }
+  if (block.type !== 'text' || typeof block.text !== 'string') return unread
+  const text = block.text
+  if (
+    text === SESSION_REPORT_UNKNOWN ||
+    text.startsWith(`${SESSION_REPORT_UNKNOWN}\n\n`)
+  )
+    return { ok: false, status: 503 }
+  let reply: unknown
+  try {
+    reply = JSON.parse(text)
+  } catch {
+    return unread
+  }
+  if (typeof reply !== 'object' || reply === null || Array.isArray(reply))
+    return unread
+  const fields = reply as Record<string, unknown>
+  if (typeof fields.ok !== 'boolean') return unread
+  if (fields.skipped === 'folder not authorized')
+    return { ok: false, status: 403 }
+  if (fields.error !== undefined && fields.error !== null)
+    return { ok: false, status: 503 }
+  if (fields.ok !== true) return { ok: false, status: 200 }
+  if (!Array.isArray(fields.handoffs)) return { ok: true, status: 200 }
+  const handoffs = fields.handoffs.filter(
+    (h): h is SessionHandoff =>
+      typeof h === 'object' && h !== null && !Array.isArray(h)
+  )
+  return { ok: true, status: 200, handoffs }
+}
+
 export class NeuroStrataMCPClient {
   private readonly endpoint: string
   private readonly token: string | null
@@ -3110,9 +3171,11 @@ export class NeuroStrataMCPClient {
   }
 
   /**
-   * POSTs one lifecycle report. Never throws: a daemon that is down or hung
-   * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
-   * older daemon without the route gives `{ok: false, status: 404}`.
+   * Sends one lifecycle report as a `neurostrata_session_report` tool call
+   * to the MCP endpoint. Never throws: a daemon that is down or hung gives
+   * `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS (per request),
+   * and an older daemon that does not know the tool gives
+   * `{ok: false, status: 503}`, so the report stays queued.
    */
   async postSessionEvent(body: SessionEventBody): Promise<SessionEventResult> {
     // Any report counts: which ones start a new epoch is the daemon's rule.
@@ -3155,40 +3218,38 @@ export class NeuroStrataMCPClient {
     }
   }
 
+  /** One report, one request: a JSON-RPC `tools/call` with the body under
+   *  `arguments.report`, posted to the endpoint every tool call uses. Not
+   *  through callTool, which flushes pending reports first. One abort
+   *  covers the headers and the body. */
   private async postSessionEventOnce(
     body: SessionEventBody
   ): Promise<SessionEventResult> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), SESSION_EVENT_TIMEOUT_MS)
+    const id = ++this.requestId
     try {
-      const response = await fetch(sessionEventEndpoint(this.endpoint), {
-        method: 'POST',
-        headers: buildHeaders(this.token),
-        body: JSON.stringify(body),
-        signal: controller.signal
-      })
-      let accepted = false
-      let handoffs: SessionHandoff[] | undefined
-      if (response.ok) {
-        try {
-          const reply = (await response.json()) as {
-            ok?: unknown
-            handoffs?: unknown
-          }
-          accepted = reply?.ok === true
-          if (Array.isArray(reply?.handoffs))
-            handoffs = reply.handoffs.filter(
-              (h): h is SessionHandoff => typeof h === 'object' && h !== null
-            )
-        } catch {
-          accepted = false
-        }
+      let response: Response
+      try {
+        response = await fetch(this.endpoint, {
+          method: 'POST',
+          headers: buildHeaders(this.token),
+          body: JSON.stringify(
+            buildToolCallRequest(id, SESSION_REPORT_TOOL, { report: body })
+          ),
+          signal: controller.signal
+        })
+      } catch {
+        return { ok: false, status: 0 }
       }
-      return handoffs
-        ? { ok: accepted, status: response.status, handoffs }
-        : { ok: accepted, status: response.status }
-    } catch {
-      return { ok: false, status: 0 }
+      if (!response.ok) return { ok: false, status: response.status }
+      let envelope: unknown
+      try {
+        envelope = await response.json()
+      } catch {
+        return { ok: false, status: 200 }
+      }
+      return decodeSessionReportReply(envelope, id)
     } finally {
       clearTimeout(timer)
     }
@@ -3199,8 +3260,10 @@ export class NeuroStrataMCPClient {
    * `projectRoot`, keeping order. The report is persisted before it is
    * posted so a hook killed mid-request leaves it in `pending_events` for
    * the next start to flush. Once the daemon answers, the exact queued
-   * entry is removed (including a non-retriable answer such as 404 from an
-   * older daemon); only a retriable failure keeps it queued. When the
+   * entry is removed (including a non-retriable answer such as a 401, 403
+   * or 404, or a 2xx the plugin cannot read); only a retriable failure
+   * keeps it queued (no answer, a 5xx, a reply `error`, or an older daemon
+   * that does not know the tool). When the
    * queue is at its cap, earlier reports go out first so persisting this
    * one cannot evict a report the daemon can take now. A queue still full
    * of reports bound to another endpoint or token lets this one sit over
@@ -3294,10 +3357,14 @@ export class NeuroStrataMCPClient {
 
   /**
    * Sends the reports pending for `projectRoot`, oldest first, removing each
-   * from the file once the daemon answers it. Returns false when the daemon
-   * is away; that report and the later ones stay. Two runners may send the
-   * same report: the daemon applies a replay as a no-op (an end finds the
-   * claim already ended, a start finds it already moved).
+   * from the file once the daemon answers it. Returns false when a report
+   * is still retriable (see sessionEventRetriable); that report and the
+   * later ones stay. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
+   * a flush of several reports can take longer. A report is not resent
+   * once the daemon answered it 2xx, except for a reply `error` or an older
+   * daemon, because the daemon may have applied it; but two runners can
+   * still send the same report, and a replay is not always a no-op (a
+   * repeated start, compact or clear starts the recall epoch over again).
    *
    * `excludeId` skips one entry that the caller is already sending, so the
    * same report is not posted twice in one call while still letting earlier
@@ -8293,369 +8360,10 @@ export function isCodeExecTool(name: string): boolean {
   return CODE_EXEC_TOOLS.has(name)
 }
 
-/**
- * Fail-closed recognition of a single read-only / verification shell segment.
- * Only an explicit allowlist passes; anything else is treated as mutating.
- */
-function stripMatchingQuotes(token: string): string {
-  const t = trimShellBlanks(token)
-  if (t.length >= 2) {
-    const first = t[0]
-    const last = t[t.length - 1]
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      return t.slice(1, -1)
-    }
-  }
-  return t
-}
-
-/** Delete and force tokens that keep a read-only command under the guard.
- *  Mirrors `src/formal_kernel.rs::has_denied_shell_token`. */
-const DENIED_SHELL_TOKENS = [
-  'force',
-  '--delete',
-  '--dele',
-  '--no-verify',
-  '-X',
-  '-f',
-  '-F',
-  ':refs',
-  '-d'
-]
-
-function hasDeniedShellToken(segment: string): boolean {
-  return DENIED_SHELL_TOKENS.some((token) => segment.includes(token))
-}
-
-/** The blanks bash splits words on. Unicode whitespace (U+00A0, U+0085,
- *  U+FEFF) stays inside a word, so it never separates or ends one here.
- *  Mirrors `src/formal_kernel.rs::is_shell_blank`. */
-function isShellBlank(ch: string | undefined): boolean {
-  return ch === ' ' || ch === '\t' || ch === '\n'
-}
-
-/** Index scan from both ends: an end-anchored blank regex retries from every
- *  position of a long internal blank run, which is quadratic. Mirrors
- *  `str::trim_matches(is_shell_blank)` in `src/formal_kernel.rs`. */
-function trimShellBlanks(text: string): string {
-  let start = 0
-  let end = text.length
-  while (start < end && isShellBlank(text[start])) start++
-  while (end > start && isShellBlank(text[end - 1])) end--
-  return text.slice(start, end)
-}
-
-const ODD_WHITESPACE =
-  /[\v\f\r\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/
-
-/** Whitespace that is not a shell blank: the union of Rust
- *  `char::is_whitespace` and JavaScript `\s`, minus space, tab and LF. A
- *  shell may split words on some of these (PowerShell does on U+00A0), so a
- *  command holding one is never exempt. Mirrors
- *  `src/formal_kernel.rs::is_odd_whitespace`. */
-function isOddWhitespace(ch: string): boolean {
-  return ch.length === 1 && ODD_WHITESPACE.test(ch)
-}
-
-/** RFC 8259 insignificant whitespace: space, tab, LF, CR. Used only to find
- *  a JSON envelope. Mirrors `src/formal_kernel.rs::is_json_whitespace`. */
-function isJsonWhitespace(ch: string | undefined): boolean {
-  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r'
-}
-
-function trimJsonWhitespace(text: string): string {
-  let start = 0
-  let end = text.length
-  while (start < end && isJsonWhitespace(text[start])) start++
-  while (end > start && isJsonWhitespace(text[end - 1])) end--
-  return text.slice(start, end)
-}
-
-/** The only characters a read-only segment may hold besides the blanks that
- *  separate its words; anything the shell could expand or reinterpret into a
- *  hidden flag falls outside it. Mirrors
- *  `src/formal_kernel.rs::is_plain_shell_char`. */
-function isPlainShellChar(ch: string): boolean {
-  return /^[A-Za-z0-9._\-/=:,@+]$/.test(ch)
-}
-
-/** Every word of the segment (split on space and tab) is plain text.
- *  Mirrors `src/formal_kernel.rs::is_plain_shell_segment`. */
-function isPlainShellSegment(segment: string): boolean {
-  return Array.from(segment).every(
-    (ch) => ch === ' ' || ch === '\t' || isPlainShellChar(ch)
-  )
-}
-
-/** find's actions that run commands, delete, or write files. The `-f`
- *  token denylist masks `-fls` and `-fprint*` today; they stay listed so a
- *  change to that denylist cannot open them. Mirrors
- *  `src/formal_kernel.rs::is_find_denied_arg`. */
-export function isFindDeniedArg(arg: string): boolean {
-  return (
-    ['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fls'].includes(arg) ||
-    arg.startsWith('-fprint')
-  )
-}
-
-/**
- * Verdict for one segment of a shell command (no chain operators or
- * redirects; `isZeroActionExemptShellPayload` refuses those first).
- */
-function isZeroActionExemptShellSegment(segment: string): boolean {
-  const s = trimShellBlanks(segment)
-  if (s.replace(/&&/g, '').includes('&')) return false
-  let tokens = s
-    .split(/[ \t\n]+/)
-    .filter(Boolean)
-    .map(stripMatchingQuotes)
-  // Counted, then sliced once, so a long prefix stays linear.
-  let envCount = 0
-  while (
-    envCount < tokens.length &&
-    /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[envCount])
-  )
-    envCount++
-  const envPrefixed = envCount > 0
-  tokens = tokens.slice(envCount)
-  if (tokens.length === 0) return false
-  const bin = tokens[0].replace(/\\/g, '/').split('/').pop() ?? ''
-  const args = tokens.slice(1)
-  const hasFlag = (flags: string[]): boolean =>
-    args.some((arg) =>
-      flags.some(
-        (flag) =>
-          arg === flag ||
-          (flag.startsWith('--')
-            ? arg.startsWith(`${flag}=`)
-            : arg.startsWith(flag))
-      )
-    )
-
-  if (bin === 'git') {
-    // An index, not repeated slicing, so a long option run stays linear.
-    let start = 0
-    while (start < args.length) {
-      const head = args[start]
-      if (head === '-C' || head === '--git-dir' || head === '--work-tree') {
-        start += 2
-      } else if (
-        head === '--no-pager' ||
-        head === '-P' ||
-        head === '--no-optional-locks' ||
-        head.startsWith('--git-dir=') ||
-        head.startsWith('--work-tree=')
-      ) {
-        start += 1
-      } else {
-        break
-      }
-    }
-    const rest = args.slice(start)
-    const sub = rest[0]
-    const subArgs = rest.slice(1)
-    // Fail closed on every way to force a push: bundled short flags (-vf,
-    // -uf), forced refspecs (+main), destructive remote operations, --dele*,
-    // --no-verify, and empty-source :refspec. Short bundle d|f is only
-    // checked before '=' and only for a real short cluster (not -oformat).
-    if (sub === 'push') {
-      const isMutatingPush = subArgs.some((a) => {
-        if (a.startsWith('+')) return true
-        if (a.startsWith('--force')) return true
-        if (a === '--mirror' || a === '--delete' || a === '--prune') return true
-        if (a.startsWith('--dele')) return true
-        if (a === '--no-verify') return true
-        if (a.startsWith(':') && a.length > 1) return true
-        if (a.startsWith('-') && !a.startsWith('--')) {
-          const bundle = a.split('=')[0]
-          const letters = bundle.slice(1)
-          // Parse the short-option cluster left-to-right: `-o` (--push-option)
-          // consumes the rest as its attached value, so only flags appearing
-          // before it decide mutability (`-fometa` = `-f -o meta`).
-          for (const ch of letters) {
-            if (!/[A-Za-z]/.test(ch)) break
-            if (ch === 'f' || ch === 'd') return true
-            if (ch === 'o') break
-          }
-        }
-        return false
-      })
-      if (isMutatingPush) return false
-    }
-    if (
-      [
-        'push',
-        'pull',
-        'fetch',
-        'status',
-        'log',
-        'diff',
-        'show',
-        'rev-parse'
-      ].includes(sub)
-    ) {
-      return !hasFlag([
-        '--output',
-        '-O',
-        '--ext-diff',
-        '--textconv',
-        '--exec',
-        '-x',
-        '--upload-pack',
-        '--receive-pack'
-      ])
-    }
-    if (sub === 'stash')
-      return (
-        (subArgs[0] === 'list' || subArgs[0] === 'show') &&
-        !hasFlag([
-          '--output',
-          '-O',
-          '--ext-diff',
-          '--textconv',
-          '--exec',
-          '-x',
-          '--upload-pack',
-          '--receive-pack'
-        ])
-      )
-    if (sub === 'branch') {
-      return (
-        subArgs.length > 0 &&
-        subArgs.every((arg) =>
-          ['--show-current', '-a', '-r', '--list', '-v', '-vv'].includes(arg)
-        )
-      )
-    }
-    return false
-  }
-
-  if (bin === 'neurostrata-mcp') {
-    if (args[0] === 'task' || args[0] === 'doc-gate') return true
-    return args[0] === 'synaptic-mesh' && args[1] === 'status'
-  }
-
-  if (bin === 'cargo') {
-    const rest = args[0]?.startsWith('+') ? args.slice(1) : args
-    return [
-      'test',
-      'check',
-      'clippy',
-      'bench',
-      'metadata',
-      'tree',
-      'version',
-      '--version'
-    ].includes(rest[0])
-  }
-
-  if (bin === 'gh') {
-    if (args[0] === 'pr')
-      return ['view', 'list', 'checks', 'status', 'diff'].includes(args[1])
-    if (args[0] === 'issue') return ['view', 'list', 'status'].includes(args[1])
-    if (args[0] === 'run') return ['view', 'list', 'watch'].includes(args[1])
-    if (args[0] === 'api') {
-      return !hasFlag([
-        '-X',
-        '--method',
-        '-f',
-        '-F',
-        '--field',
-        '--raw-field',
-        '--input'
-      ])
-    }
-    return false
-  }
-
-  if (bin === 'node') {
-    return args.some((arg) => arg === '--test' || arg.endsWith('test.mjs'))
-  }
-
-  if (bin === 'gate-receipt.sh' || bin === 'check-include-str-targets.sh')
-    return true
-  if (bin === 'bash') {
-    const next = args[0] ?? ''
-    return (
-      next.endsWith('gate-receipt.sh') ||
-      next.endsWith('check-include-str-targets.sh')
-    )
-  }
-
-  if (bin === 'rustc') return args[0] === '--version' || args[0] === '-V'
-
-  // Plainly read-only commands: they print and never write a file. Only
-  // their plainest form is exempt: a bare head, no env-assignment prefix,
-  // only plain characters and no delete or force token. Anything else takes
-  // the guard.
-  const readOnly = ['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'find']
-  if (
-    readOnly.includes(bin) &&
-    (envPrefixed ||
-      tokens[0] !== bin ||
-      !isPlainShellSegment(s) ||
-      hasDeniedShellToken(s))
-  )
-    return false
-  if (['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep'].includes(bin))
-    return true
-  if (bin === 'find') return !args.some(isFindDeniedArg)
-
-  return false
-}
-
-/**
- * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd`; substitutions, any
- * redirect, and chains containing any mutating segment fail closed.
- */
-export function isZeroActionExemptShellPayload(
-  actionType: string,
-  payloadOrCommand: string
-): boolean {
-  if (
-    !['bash', 'shell', 'command', 'exec'].includes(
-      String(actionType).toLowerCase()
-    )
-  )
-    return false
-  let command = payloadOrCommand
-  // Envelope detection skips JSON whitespace (CR included, so a CRLF before
-  // `{` still unwraps); the command text itself keeps the shell-blank rules.
-  const trimmed = trimJsonWhitespace(payloadOrCommand)
-  if (trimmed.startsWith('{')) {
-    let parsed: Record<string, unknown>
-    try {
-      parsed = asRecord(JSON.parse(trimmed))
-    } catch {
-      return false
-    }
-    // Kept untrimmed: Unicode whitespace stays part of the command, as in
-    // the kernel.
-    const pick = (value: unknown): string | undefined =>
-      typeof value === 'string' && trimShellBlanks(value) !== ''
-        ? value
-        : undefined
-    command = pick(parsed.command) ?? pick(parsed.cmd) ?? ''
-  }
-  // Every arm splits words on shell blanks only, but PowerShell also splits
-  // on Unicode whitespace: `git -C x\u00a0-c\u00a0core.fsmonitor=calc status`
-  // is one word here and a `-c` flag there. Such a command is never exempt.
-  if (Array.from(command).some(isOddWhitespace)) return false
-  if (command.includes('`') || command.includes('$(')) return false
-  const cmd = trimShellBlanks(command)
-  if (!cmd || cmd.includes('>') || cmd.includes('<')) return false
-  // A lone '&' backgrounds the command; splitting on it would hide the operator.
-  if (cmd.replace(/&&/g, '').includes('&')) return false
-  const segments = cmd
-    .split(/[;\n|&]+/)
-    .map(trimShellBlanks)
-    .filter(Boolean)
-  return segments.length > 0 && segments.every(isZeroActionExemptShellSegment)
-}
-
 export interface CodeModeInspection {
   id?: string
+  completedId?: string
+  completedIds: string[]
   sessionId?: string
   note?: string
   taskClaimed?: boolean
@@ -8703,7 +8411,7 @@ function extractBalancedCallArgs(
  * each matched call's own argument slice.
  */
 export function inspectCodeModeExecution(code: string): CodeModeInspection {
-  const result: CodeModeInspection = { queriedFiles: [] }
+  const result: CodeModeInspection = { queriedFiles: [], completedIds: [] }
   const callRe =
     /\b(neurostrata_(?:task_claim|task_update|task_complete|memories_for_file|locate|archive_memory|add_memory|supersede_memory|update_memory))\b(?:\s*["']\s*\])?\s*\(/g
   let match: RegExpExecArray | null
@@ -8743,6 +8451,7 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
 
     if (tool === 'neurostrata_task_claim') {
       if (idMatch) result.id = idMatch[1]
+      else if (hasIdKey) result.id = undefined
       if (sessionMatch) result.sessionId = sessionMatch[1]
       if ((idMatch || hasIdKey) && (sessionMatch || hasSessionKey)) {
         result.taskClaimed = true
@@ -8756,6 +8465,12 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
       else if (hasNoteKey) result.note = ''
     } else if (tool === 'neurostrata_task_complete') {
       result.taskCompleted = true
+      if (idMatch) {
+        result.id = idMatch[1]
+        result.completedId = idMatch[1]
+        result.completedIds.push(idMatch[1])
+      }
+      if (sessionMatch) result.sessionId = sessionMatch[1]
     } else if (
       tool === 'neurostrata_memories_for_file' ||
       tool === 'neurostrata_locate'
@@ -10255,7 +9970,14 @@ export async function resolveActiveTaskFromDaemon(
   withPromptInjection: boolean,
   // The caller's session, when the event names one. Task selection is scoped
   // to it: a task owned by another session is never handed to this caller.
-  sessionId?: string | null
+  sessionId?: string | null,
+  // The caller's worktree, when the event names one; defaults to the plugin
+  // project root. Scoped guard callers pass it so worktree ranking matches
+  // the worktree they send to guard_validate.
+  worktree?: string | null,
+  // The pre-edit guard must not inherit the process-global activeTaskId from
+  // another session or worktree when the scoped listing has no match (#965).
+  fallbackToActiveTask = true
 ): Promise<{
   taskId: string | null
   sessionId: string | null
@@ -10271,9 +9993,10 @@ export async function resolveActiveTaskFromDaemon(
   // for another session must not win it.
   const session = sessionId ?? activeSessionId
   if (sessionId) activeSessionId = sessionId
+  const fallbackTaskId = fallbackToActiveTask ? activeTaskId : null
   if (!mcpClient) {
     return {
-      taskId: activeTaskId,
+      taskId: fallbackTaskId,
       sessionId: session,
       promptInjection: null,
       promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
@@ -10294,7 +10017,7 @@ export async function resolveActiveTaskFromDaemon(
       body = asRecord(JSON.parse(text))
     } catch {
       return {
-        taskId: activeTaskId,
+        taskId: fallbackTaskId,
         sessionId: session,
         promptInjection: null,
         promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
@@ -10307,7 +10030,7 @@ export async function resolveActiveTaskFromDaemon(
         : null
     if (tasks === null) {
       return {
-        taskId: activeTaskId,
+        taskId: fallbackTaskId,
         sessionId: session,
         promptInjection: null,
         promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
@@ -10317,7 +10040,9 @@ export async function resolveActiveTaskFromDaemon(
     // The daemon returns them beside the task rows so a session with no task
     // of its own still starts its subagent with the rules.
     const goldenRules = asString(body.golden_rules_prompt) ?? null
-    const projectRoot = effectiveProjectRoot(config)
+    const projectRoot = worktree
+      ? mutationWorktreeRoot(worktree)
+      : effectiveProjectRoot(config)
     let target: Record<string, unknown> | null = null
     let targetRank = 0
     let firstInProgress: Record<string, unknown> | null = null
@@ -10432,7 +10157,7 @@ export async function resolveActiveTaskFromDaemon(
       }
     }
     return {
-      taskId: activeTaskId,
+      taskId: fallbackTaskId,
       sessionId: session,
       promptInjection: null,
       promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
@@ -10440,7 +10165,7 @@ export async function resolveActiveTaskFromDaemon(
   } catch {
     // fail-soft: daemon unreachable or "Unknown tool"
     return {
-      taskId: activeTaskId,
+      taskId: fallbackTaskId,
       sessionId: session,
       promptInjection: null,
       promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
@@ -10717,6 +10442,9 @@ function trackNativeTaskToolCall(
   const resetWorktree =
     asString(payloadArgs.worktree) ??
     asString(outerInput?.worktree) ??
+    asString(payloadArgs.project_root) ??
+    asString(outerInput?.project_root) ??
+    asString(payloadArgs.cwd) ??
     asString(outerInput?.cwd) ??
     worktreeHint
   if (
@@ -10742,7 +10470,9 @@ function trackNativeTaskToolCall(
     return
   }
   if (toolName === 'neurostrata_task_complete') {
-    if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
+    const completedTaskId = taskId ?? activeTaskId
+    if (completedTaskId) cachedTaskInjection.delete(completedTaskId)
+    forgetScopedActiveTask(resetSessionId, resetWorktree, completedTaskId)
     activeTaskId = null
   } else if (taskId) {
     if (
@@ -10753,6 +10483,7 @@ function trackNativeTaskToolCall(
       cachedTaskInjection.delete(taskId)
       if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
     }
+    cacheScopedActiveTask(resetSessionId, resetWorktree, taskId)
     activeTaskId = taskId
   }
 }
@@ -10766,6 +10497,71 @@ export let mutationsSinceNote = 0
  * in distinct worktrees or by distinct subagents do not share a scalar counter.
  */
 export const mutationsByScope: Map<string, number> = new Map()
+
+/**
+ * Cached active task id per (caller session, worktree) (#965). A long-lived
+ * host serves several sessions; one process-global activeTaskId lets session B's
+ * claim overwrite session A's resolution and makes A's Breath count restart
+ * under B's task. Only resolved task ids are kept; a null answer is re-resolved
+ * like the old `if (!activeTaskId)` guard.
+ */
+const scopedActiveTasks: Map<string, string> = new Map()
+
+function taskScopeKey(
+  sessionId?: string | null,
+  worktree?: string | null
+): string {
+  return JSON.stringify([
+    (sessionId ?? '').trim() || '__default_session__',
+    mutationWorktreeRoot(worktree)
+  ])
+}
+
+function cacheScopedActiveTask(
+  sessionId?: string | null,
+  worktree?: string | null,
+  taskId?: string | null
+): void {
+  if (!taskId) return
+  scopedActiveTasks.set(taskScopeKey(sessionId, worktree), taskId)
+}
+
+function forgetScopedActiveTask(
+  sessionId?: string | null,
+  worktree?: string | null,
+  taskId?: string | null
+): void {
+  if (sessionId || worktree)
+    scopedActiveTasks.delete(taskScopeKey(sessionId, worktree))
+  if (!taskId) return
+  for (const [key, value] of Array.from(scopedActiveTasks.entries())) {
+    if (value === taskId) scopedActiveTasks.delete(key)
+  }
+}
+
+async function resolveScopedActiveTaskId(
+  namespace: string,
+  sessionId: string | null | undefined,
+  worktree: string
+): Promise<string | null> {
+  const key = taskScopeKey(sessionId, worktree)
+  const cached = scopedActiveTasks.get(key)
+  if (cached) return cached
+  try {
+    const resolved = await resolveActiveTaskFromDaemon(
+      namespace,
+      null,
+      false,
+      sessionId ?? null,
+      worktree,
+      false
+    )
+    if (resolved.taskId) scopedActiveTasks.set(key, resolved.taskId)
+    return resolved.taskId
+  } catch {
+    return null
+  }
+}
 
 function mutationWorktreeRoot(
   worktreeOrFile?: string | null,
@@ -10844,6 +10640,7 @@ export function resetState(): void {
   activeTaskId = null
   mutationsSinceNote = 0
   mutationsByScope.clear()
+  scopedActiveTasks.clear()
   cachedTaskInjection.clear()
   clearPendingPrefetch()
   pendingPrefetchRefusals = 0
@@ -12134,13 +11931,46 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       // stale id so the next check re-resolves it via activeSessionId.
       activeTaskId = null
     }
+    const completedTaskIds =
+      inspection.completedIds.length > 0
+        ? inspection.completedIds
+        : inspection.taskCompleted
+          ? [inspection.completedId ?? inspection.id ?? activeTaskId].filter(
+              (taskId): taskId is string => Boolean(taskId)
+            )
+          : []
+    if (inspection.taskClaimed || inspection.taskCompleted) {
+      // Code Mode claims/completions do not pass through the native task tool
+      // tracker, so drop any cached scoped task and let the guard re-resolve.
+      const scopeSession = hostSessionId
+        ? callerSession(hostSessionId).sessionId
+        : activeSessionId
+      const scopeCwd =
+        asString(args.cwd) ??
+        asString(args.workdir) ??
+        asString(input?.cwd) ??
+        asString(input?.directory) ??
+        asString(input?.worktree) ??
+        effectiveProjectRoot(config)
+      const scopeWorktree = mutationWorktreeRoot(
+        asString(args.worktree) ?? asString(input?.worktree),
+        scopeCwd
+      )
+      forgetScopedActiveTask(scopeSession, scopeWorktree)
+      for (const taskId of completedTaskIds)
+        forgetScopedActiveTask(scopeSession, scopeWorktree, taskId)
+      if (inspection.taskClaimed && !inspection.taskCompleted && inspection.id)
+        cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id)
+    }
     if (
       inspection.taskClaimed ||
       inspection.taskCompleted ||
       inspection.note !== undefined
     ) {
+      const resetSession =
+        inspection.sessionId ?? hostSessionId ?? activeSessionId
       resetMutationsSinceNote(
-        inspection.sessionId ?? hostSessionId ?? activeSessionId,
+        resetSession ? callerSession(resetSession).sessionId : resetSession,
         inspection.id ?? activeTaskId,
         asString(args.worktree) ??
           asString(args.cwd) ??
@@ -12154,6 +11984,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       )
     }
     if (inspection.taskCompleted) {
+      for (const taskId of completedTaskIds) cachedTaskInjection.delete(taskId)
       if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
       activeTaskId = null
     }
@@ -12173,17 +12004,6 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Memory mutation tools (archive/add/update) invalidate all cached prompts and file recall.
   if (MEMORY_MUTATION_TOOLS.has(toolName)) {
     cachedTaskInjection.clear()
-  }
-
-  // Enhancement 1: resolve active task from daemon before the mutating guard.
-  // A subagent launch resolves strictly in its own branch below: it needs the
-  // Golden Rules block, not just the task id.
-  if (!activeTaskId && isMutatingTool(toolName)) {
-    try {
-      await resolveActiveTaskFromDaemon(config.namespace, null, false)
-    } catch {
-      // fail-soft
-    }
   }
 
   // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
@@ -12307,7 +12127,6 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       await resolveSessionParent(guardSessionId, projectRoot)
     const caller = guardSessionId ? callerSession(guardSessionId) : undefined
     const session_id = caller?.sessionId
-    const active_task_id = asString(args.active_task_id) ?? activeTaskId
     const targetFilePath = extractFilePaths(args, altArgs, input?.input)[0]
     const resolvedTargetPath = targetFilePath
       ? absoluteToolPath(targetFilePath, cwd)
@@ -12316,6 +12135,15 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       asString(args.worktree) ?? resolvedTargetPath,
       cwd
     )
+    const scopedTaskId = await resolveScopedActiveTaskId(
+      config.namespace,
+      session_id,
+      worktree
+    )
+    const hostNamesSession = !!hostSessionId && hostSessionId !== 'unknown'
+    const active_task_id = hostNamesSession
+      ? scopedTaskId
+      : (asString(args.active_task_id) ?? scopedTaskId ?? activeTaskId)
     const scopedMutations = getMutationsSinceNote(
       session_id,
       active_task_id,
@@ -12569,11 +12397,16 @@ export async function handleHookEvent(
   )
   const toolInputRaw = event.tool_input ?? event.input ?? event.args ?? {}
   const toolInput = firstRecord(toolInputRaw)
-  // Every spelling a runner uses for the host session.
-  const eventSessionId =
+  // Every spelling a runner uses for the host session. A placeholder
+  // "unknown" is not a session id (#965).
+  const rawEventSessionId =
     asString(event.session_id) ??
     asString(event.sessionID) ??
     asString(event.sessionId)
+  const eventSessionId =
+    rawEventSessionId && rawEventSessionId !== 'unknown'
+      ? rawEventSessionId
+      : undefined
   const touchSession = {
     sessionId: eventSessionId,
     agentId: asString(event.agent_id) ?? asString(event.agentId)
@@ -12657,13 +12490,50 @@ export async function handleHookEvent(
         // Variable id: let the next check re-resolve from activeSessionId.
         activeTaskId = null
       }
+      const completedTaskIds =
+        inspection.completedIds.length > 0
+          ? inspection.completedIds
+          : inspection.taskCompleted
+            ? [inspection.completedId ?? inspection.id ?? activeTaskId].filter(
+                (taskId): taskId is string => Boolean(taskId)
+              )
+            : []
+      if (inspection.taskClaimed || inspection.taskCompleted) {
+        // Code Mode claims/completions do not pass through the native task tool
+        // tracker, so drop any cached scoped task and let the guard re-resolve.
+        const scopeSession = eventSessionId
+          ? callerSession(eventSessionId).sessionId
+          : activeSessionId
+        const scopeCwd =
+          asString(toolInput.cwd) ??
+          asString(toolInput.workdir) ??
+          asString(event.cwd) ??
+          asString(event.directory) ??
+          asString(event.worktree) ??
+          effectiveProjectRoot(config)
+        const scopeWorktree = mutationWorktreeRoot(
+          asString(toolInput.worktree),
+          scopeCwd
+        )
+        forgetScopedActiveTask(scopeSession, scopeWorktree)
+        for (const taskId of completedTaskIds)
+          forgetScopedActiveTask(scopeSession, scopeWorktree, taskId)
+        if (
+          inspection.taskClaimed &&
+          !inspection.taskCompleted &&
+          inspection.id
+        )
+          cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id)
+      }
       if (
         inspection.taskClaimed ||
         inspection.taskCompleted ||
         inspection.note !== undefined
       ) {
+        const resetSession =
+          inspection.sessionId ?? eventSessionId ?? activeSessionId
         resetMutationsSinceNote(
-          inspection.sessionId ?? eventSessionId ?? activeSessionId,
+          resetSession ? callerSession(resetSession).sessionId : resetSession,
           inspection.id ?? activeTaskId,
           asString(toolInput.worktree) ??
             asString(toolInput.cwd) ??
@@ -12673,6 +12543,8 @@ export async function handleHookEvent(
         )
       }
       if (inspection.taskCompleted) {
+        for (const taskId of completedTaskIds)
+          cachedTaskInjection.delete(taskId)
         if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
         activeTaskId = null
       }
@@ -12759,26 +12631,27 @@ export async function handleHookEvent(
       }
     }
 
-    // Mutating tools: resolve active task from daemon if unset, run guard_validate,
-    // deny on reject or on guard-unavailable errors.
+    // Mutating tools: resolve the active task for this caller/worktree, run
+    // guard_validate, deny on reject or on guard-unavailable errors.
     if (isMutatingTool(toolNameRaw)) {
       const callArgs = firstRecord(toolInput)
-      const session_id =
-        asString(callArgs.session_id) ??
-        eventSessionId ??
-        activeSessionId ??
-        undefined
+      // The harness event's session is authoritative; the tool's own
+      // session_id is a fallback only when the event names none (#965).
+      const eventNamesSession = !!eventSessionId
+      const rawGuardSession = eventNamesSession
+        ? eventSessionId
+        : (asString(callArgs.session_id) ?? activeSessionId ?? undefined)
       // In a process that handles one event, the guard resolves the event's
       // session's task itself, and the Breath count starts at zero whichever
-      // task keys it, so the listing would only add a daemon call. "unknown"
-      // is no session to the guard. A long-lived host keeps the listing: it
-      // recovers the session's task after a completion, and the Breath count
-      // is keyed by that task.
+      // task keys it, so the scoped listing would only add a daemon call.
+      // "unknown" is no session to the guard. A long-lived host keeps the
+      // scoped listing: it recovers the session's task after a completion,
+      // and the Breath count is keyed by that task.
       const guardResolvesTask =
         perEventProcess() &&
-        session_id !== undefined &&
-        session_id.trim() !== '' &&
-        session_id.trim() !== 'unknown'
+        rawGuardSession !== undefined &&
+        rawGuardSession.trim() !== '' &&
+        rawGuardSession.trim() !== 'unknown'
       if (!activeTaskId && guardResolvesTask) {
         // The listing's call sent a queued handover before the guard's call
         // retried it; keep that first attempt so one failed send does not
@@ -12787,12 +12660,6 @@ export async function handleHookEvent(
           await mcpClient?.flushWatchedSessionEvents()
         } catch {
           // fail-soft: the guard's call tries again
-        }
-      } else if (!activeTaskId) {
-        try {
-          await resolveActiveTaskFromDaemon(config.namespace, null, false)
-        } catch {
-          // fail-soft
         }
       }
       const payload = JSON.stringify(callArgs)
@@ -12812,7 +12679,21 @@ export async function handleHookEvent(
         asString(event.directory) ??
         asString(event.worktree) ??
         projectRoot
-      const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId
+      if (
+        rawGuardSession &&
+        sessionParentLookupNeeded(rawGuardSession, projectRoot)
+      )
+        await resolveSessionParent(rawGuardSession, projectRoot)
+      const caller = rawGuardSession
+        ? callerSession(
+            rawGuardSession,
+            eventNamesSession
+              ? (asString(event.agent_id) ?? asString(event.agentId))
+              : undefined
+          )
+        : undefined
+      const session_id = caller?.sessionId ?? rawGuardSession
+      const agentId = caller?.agentId
       const targetFilePath = extractFilePaths(
         toolInput,
         undefined,
@@ -12831,6 +12712,17 @@ export async function handleHookEvent(
         asString(callArgs.worktree) ?? resolvedTargetPath,
         cwd
       )
+      const scopedTaskId =
+        !activeTaskId && guardResolvesTask
+          ? null
+          : await resolveScopedActiveTaskId(
+              config.namespace,
+              session_id,
+              worktree
+            )
+      const active_task_id = eventNamesSession
+        ? scopedTaskId
+        : (asString(callArgs.active_task_id) ?? scopedTaskId ?? activeTaskId)
       const scopedMutations = getMutationsSinceNote(
         session_id,
         active_task_id,
@@ -12842,6 +12734,7 @@ export async function handleHookEvent(
           const text = await mcpClient.callTool('neurostrata_guard_validate', {
             namespace: config.namespace,
             session_id,
+            ...(agentId ? { agent_id: agentId } : {}),
             // Omitted, not null, when no task is known: the schema declares
             // an optional string.
             ...(active_task_id != null ? { active_task_id } : {}),
