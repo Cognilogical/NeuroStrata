@@ -1,0 +1,35 @@
+{
+  "const:store::ladybug::migration::publication::PUBLICATION_STATE_TABLE": {
+    "PUBLICATION_STATE_TABLE": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::legacy_store::migrate_legacy_store": {
+    "migrate_legacy_store": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::publication::clear_publication_marker": {
+    "clear_publication_marker": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::publication::ensure_publication_state": {
+    "ensure_publication_state": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::publication::mark_publication": {
+    "mark_publication": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::publication::publication_marker_exists": {
+    "publication_marker_exists": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::publication::publication_marker_id": {
+    "publication_marker_id": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::publication::reconcile_publication_journaled": {
+    "reconcile_publication_journaled": "pub(in crate::store::ladybug)"
+  },
+  "fn:store::ladybug::migration::publication::recover_interrupted_publications": {
+    "recover_interrupted_publications": "pub(in crate::store::ladybug)"
+  },
+  "impl:store::ladybug::migration::publication::PublicationJournal::rollback": {
+    "rollback": "pub(in crate::store::ladybug)"
+  },
+  "struct:store::ladybug::migration::publication::PublicationJournal": {
+    "PublicationJournal": "pub(in crate::store::ladybug)"
+  }
+}

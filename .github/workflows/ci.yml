@@ -154,7 +154,8 @@ jobs:
         formal,
         capability-ledger,
         staged-production,
-        remediation-evals
+        remediation-evals,
+        scripts
       ]
     runs-on: ubuntu-latest
     steps:
@@ -168,6 +169,7 @@ jobs:
           CAPABILITY_LEDGER: ${{ needs['capability-ledger'].result }}
           STAGED_PRODUCTION: ${{ needs['staged-production'].result }}
           REMEDIATION_EVALS: ${{ needs['remediation-evals'].result }}
+          SCRIPTS: ${{ needs.scripts.result }}
         run: |
           set -euo pipefail
           failed=0
@@ -176,7 +178,8 @@ jobs:
             "formal=$FORMAL" \
             "capability-ledger=$CAPABILITY_LEDGER" \
             "staged-production=$STAGED_PRODUCTION" \
-            "remediation-evals=$REMEDIATION_EVALS"; do
+            "remediation-evals=$REMEDIATION_EVALS" \
+            "scripts=$SCRIPTS"; do
             job="${entry%%=*}"
             result="${entry#*=}"
             if [ "$result" != "success" ]; then
@@ -279,6 +282,27 @@ jobs:
       - name: Test
         shell: bash
         run: cargo nextest run --locked -p neurostrata-mcp --partition slice:${{ matrix.shard }}/4 --test-threads=1
+
+      # Test-identity evidence for each store slice: its receipt diffs these
+      # lists against the parent commit's artifact (M3 plan D7).
+      - name: List test identities
+        if: matrix.shard == 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest list --locked -p neurostrata-mcp > nextest-list.txt
+          cargo nextest list --locked -p neurostrata-mcp --run-ignored ignored-only > nextest-ignored-list.txt
+
+      - name: Upload test lists
+        if: matrix.shard == 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-test-lists
+          path: |
+            nextest-list.txt
+            nextest-ignored-list.txt
+          if-no-files-found: error
+          retention-days: 30
 
       # The wasm crate is path-locked to the same workspace but builds its own
       # dep set (wasm-bindgen, tracing); run its unit tests explicitly so a
@@ -584,6 +608,13 @@ jobs:
         shell: bash
         run: bash scripts/remediation-eval.sh tracked-upgrades
 
+      # Every suite's expected tests must still be listed by its own command and
+      # not ignored. The shards run the tests; this notices one that was renamed,
+      # deleted or ignored.
+      - name: Registry test names
+        shell: bash
+        run: bash scripts/remediation-eval.sh --check-names
+
   # Full binary suite on the other two platforms. The suite stays report-only:
   # a platform regression shows up on the PR without blocking the merge on a
   # runner this project cannot reproduce locally, and the ubuntu test job above
@@ -756,34 +787,85 @@ jobs:
         run: bash scripts/test-task-coverage-gate.sh
 
       # The verifier and source guards are the mechanical contract for the
-      # ladybug store split (#858). Run its self-test and the approved-delta
-      # gate here so drift fails CI instead of depending on a hand run.
+      # ladybug store split (#858). Run its self-test here so drift fails CI
+      # instead of depending on a hand run.
       - name: Store split verifier self-test
         shell: bash
         run: bash scripts/test-verify-store-split.sh
 
-      # M1 gate: the base is the merged M0 head. M1 only moves test modules, so
-      # the only approved changes are rustfmt reflows of moved items (see the
-      # delta description); nothing may be added or dropped.
-      - name: Store split M1 approved-delta gate
+      - name: Store split layout report
+        shell: bash
+        run: python3 scripts/verify-store-split.py layout --root . --enforce-cycles
+
+      # The impl-span check bounds every top-level impl block in the store
+      # root (M5.0 prep, spec 4.7). It needs no build lane; the self-test
+      # rides in the same step.
+      - name: Store impl span check
+        shell: bash
+        run: |
+          python3 -I scripts/test_check_impl_spans.py
+          python3 -I scripts/check-impl-spans.py
+
+      # Size budgets for the files milestone M4 created or grew. Every one is
+      # required to exist.
+      - name: Store split new-file size budgets
+        shell: bash
+        run: python3 scripts/verify-store-split.py layout --root . --only src/store/ladybug/{intake,graph_read,files,search,lexical,vector_store,vector_store/export,vector_store/relink,vector_store/generation,vector_store/mutate,vector_store/init,vector_store/upsert}.rs --require-all
+
+      # Store move conservation gate. A PR that adds or modifies
+      # docs/superpowers/plans/*-move-map.json (with its siblings
+      # *-move-delta.json and *-move-visibility.json) is verified against the
+      # merge base with those three files. A PR without such a marker prints
+      # "no store slice in this change" and passes, unless it breaks one of the
+      # standing rules: a `mod.rs` under src/store/ladybug/, a deleted marker or
+      # edited sibling of a retained one, or a re-land of moved source under a
+      # retained marker. The gate is not pinned to a standing base, so each
+      # slice supplies its own files. Because the marker is the only trigger for
+      # the conservation check, reviewers must require it on a slice PR.
+      - name: Store move conservation gate
         shell: bash
         run: |
           set -euo pipefail
-          m0_head=5922473425f300f459eb86adda3898b9f5a525c9
-          base_dir="$RUNNER_TEMP/ladybug-module-split-base-$m0_head"
-          mkdir -p "$base_dir"
-          git archive "$m0_head" | tar -x -C "$base_dir"
-          python3 scripts/verify-store-split.py inventory \
-            --root "$base_dir" \
-            --out "$RUNNER_TEMP/ladybug-m1-base-inventory.json"
-          python3 scripts/verify-store-split.py verify \
-            --base "$RUNNER_TEMP/ladybug-m1-base-inventory.json" \
-            --approved-delta docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json \
-            --root .
+          python3 -I scripts/test_move_store_items.py
+          python3 -I scripts/test_verify_store_move.py
+          # In a stacked PR `github.base_ref` is the stack's base, not the parent branch.
+          python3 -I scripts/verify-store-move.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
 
-      - name: Store split layout report
+      # VectorStore extraction gate. Adding or changing
+      # docs/superpowers/plans/*-extraction-map.json arms it: every listed
+      # method body must be unchanged in its child file and reached by a
+      # one-call delegation. Without such a change it prints
+      # "no store extraction in this change" and passes; a deleted map fails.
+      # Because the map is the only trigger, reviewers must require it on an
+      # extraction PR.
+      - name: Store extraction gate
         shell: bash
-        run: python3 scripts/verify-store-split.py layout --root .
+        run: |
+          set -euo pipefail
+          python3 -I scripts/test_verify_store_extraction.py
+          python3 -I scripts/verify-store-extraction.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
+
+      # Source-file size ratchet (#1012). The self-test runs first so a drifting
+      # checker fails here; the check then ratchets every tracked source file
+      # against docs/features-api/source-size-baseline.tsv. This job checks out
+      # with fetch-depth: 0, so the merge base with the base ref always exists.
+      # The pull request that introduces the baseline has no baseline file at
+      # its merge base, which the checker reads as empty (spec section 4).
+      - name: Source size ratchet self-test
+        shell: bash
+        run: python3 -I scripts/test_verify_source_size.py
+
+      # On a push the merge base is HEAD itself, so only a pull request has a
+      # base to compare against.
+      - name: Source size ratchet check
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/${{ github.event.pull_request.base.ref }}"
+
+      - name: Source size ratchet check (no base)
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: python3 -I scripts/verify-source-size.py --root . --baseline docs/features-api/source-size-baseline.tsv
 
   # The staged-quality gate is a local pre-commit path. These tests keep the
   # gate honest, and a shell-only run exercises it server-side so `--no-verify`

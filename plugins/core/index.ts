@@ -2609,7 +2609,8 @@ export function extractToolNames(result: unknown): string[] {
 
 export type SessionEventKind = 'start' | 'end' | 'compact'
 
-/** One lifecycle report for the daemon's `POST /session/event`. */
+/** One lifecycle report, sent to the daemon as the `report` argument of the
+ *  plugin-only MCP tool `neurostrata_session_report`. */
 export interface SessionEventBody {
   namespace: string
   session_id: string
@@ -2634,39 +2635,24 @@ export interface SessionEventBody {
 export const SESSION_EVENT_TIMEOUT_MS = 1500
 /** Reports kept for a retry, oldest dropped first. */
 export const SESSION_EVENT_PENDING_MAX = 10
-/** An end or compaction report older than this is dropped, and claims go
- *  stale as usual. The daemon trusts an end's or compaction's occurred_at
- *  only up to 300 s old (OCCURRED_AT_SKEW_SECS in
- *  src/task/session_events.rs); a report sent later is stamped with
- *  receipt time, which can fall after the start that replaced the session
- *  and cost the /clear handover. The 10 s margin covers the daemon's
- *  whole-second check. A Rust test keeps this below the daemon's value. */
+/** End/compact TTL: below daemon OCCURRED_AT_SKEW_SECS (300s) minus 10s margin. */
 export const SESSION_EVENT_PENDING_TTL_MS = 290 * 1000
-/** A start report older than this is dropped. The daemon trusts a start's
- *  occurred_at for up to a day, and a clear or compact start opens a new
- *  recall epoch, so a start keeps the queue's 10 minutes. */
+/** Start TTL: start is trusted longer and opens a recall epoch, so keep 10m. */
 export const SESSION_EVENT_START_PENDING_TTL_MS = 10 * 60 * 1000
-/** How far a queued report's stamp may lie ahead of the reader's clock and
- *  still be live (#672 PR #631 P3-18): two runners re-queueing out of
- *  order, or a small clock step, must not drop a live report — but a
- *  far-future stamp is not live, occupies no slot, and never pairs. */
+/** Future skew allowed before a queued stamp is treated as not live. */
 export const SESSION_EVENT_FUTURE_SKEW_MS = 60 * 1000
 
-/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
-export function sessionEventEndpoint(endpoint: string): string {
-  // A loop, not /\/+$/: that regex backtracks quadratically on many slashes.
-  let end = endpoint.length
-  while (end > 0 && endpoint[end - 1] === '/') end--
-  const base = endpoint.slice(0, end)
-  return base.endsWith('/mcp')
-    ? `${base.slice(0, -'/mcp'.length)}/session/event`
-    : `${base}/session/event`
-}
+/** The plugin-only MCP tool a lifecycle report is sent as; agents do not
+ *  see it in tools/list. */
+const SESSION_REPORT_TOOL = 'neurostrata_session_report'
+/** What a daemon without that tool answers, as a successful tool result. */
+const SESSION_REPORT_UNKNOWN = `Unknown tool: ${SESSION_REPORT_TOOL}`
 
 /**
  * Whether a report the daemon did not accept is worth sending again: only
- * when the daemon did not answer or failed. A 404 is an older daemon without
- * the route, and any other answer would be the same next time.
+ * when the daemon did not answer, failed, or is too old to know the tool
+ * (status 0 or 5xx; see postSessionEventOnce). Any other answer would be
+ * the same next time.
  */
 function sessionEventRetriable(status: number): boolean {
   return status === 0 || status >= 500
@@ -2817,10 +2803,7 @@ function expendablePendingEvent(
   return !list.some((o) => o !== e && pendingPairPartner(e, o))
 }
 
-/** A report's event time in epoch ms, read as the daemon's `epoch_of`
- *  reads it: an integer number is seconds (milliseconds above 1e10), a
- *  string of digits is seconds, and any other string must be an RFC 3339
- *  stamp. Anything else is NaN: the daemon would not trust it either. */
+/** Event time in epoch ms, matching daemon epoch_of semantics. */
 function eventTimeMs(raw: unknown): number {
   if (typeof raw === 'number') {
     if (!Number.isInteger(raw)) return Number.NaN
@@ -2838,12 +2821,7 @@ function eventTimeMs(raw: unknown): number {
   return Date.parse(s.replace(' ', 'T'))
 }
 
-/** Whether a report is too old to send: its age runs from the older of
- *  when it was queued and when it happened (`occurred_at`), because the
- *  daemon judges the event time, and the limit is its kind's (a start's
- *  10 minutes, an end's or compaction's 290 s). Checked again right before
- *  each send, so slow answers cannot carry a report past the daemon's
- *  trust window. */
+/** Too old to send: age from older of queued-at and occurred_at, per kind TTL. */
 function pendingEventExpired(
   e: { at: number; body: SessionEventBody },
   now: number
@@ -2857,17 +2835,7 @@ function pendingEventExpired(
   return now - start > ttl
 }
 
-/** The pending reports still worth sending, oldest first: a report queued
- *  again after a failure must not go out after one queued meanwhile.
- *  Entries dated beyond the future skew are not live (P3-18). Past the cap
- *  the oldest expendable report the caller owns goes first; reports bound
- *  to another endpoint or token are never evicted and do not count toward
- *  the cap; when every owned report is one half of a pair, the oldest pair
- *  goes wholesale — never one half of a pair while the other stays (P2-4).
- *  `excludeId` removes one report before the cap is applied, so dropping an
- *  over-cap report cannot evict another. It removes only an entry the
- *  caller owns: an id is caller-supplied, so another binding's report under
- *  the same id stays. */
+/** Live pending reports, oldest first; respects ownership/cap/pair/future-skew rules. */
 function livePendingEvents(
   raw: unknown,
   now: number,
@@ -2898,13 +2866,7 @@ function livePendingEvents(
     )
     .sort((a, b) => a.at - b.at)
   while (live.filter(owned).length > cap) {
-    // The newest entry is never the expendable one dropped here: a pair's
-    // first half is an orphan only until its second half is queued next,
-    // and dropping it now would lose the pair being built. The just-queued
-    // entry is protected by identity as well, so a future-dated entry that
-    // sorts after it cannot make it the eviction victim. The cap counts
-    // only reports the caller owns: reports bound to another endpoint or
-    // token are never evicted by it and never crowd out its own queue.
+    // Never drop newest/protected entry; evict only owned expendable entries/pairs.
     const protectedAt = (e: PendingSessionEvent, k: number): boolean =>
       k === live.length - 1 || e.id === protectedId
     const i = live.findIndex(
@@ -2941,12 +2903,7 @@ function sessionStatePath(projectRoot: string): string {
   return join(projectRoot, '.NeuroStrata', 'active_session.json')
 }
 
-/**
- * Keeps a report for a retry in `active_session.json` (#467's lock). Its
- * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out. Returns the queued entry, or null
- * when it could not be saved.
- */
+/** Queue report for retry in active_session.json; excerpt is reread from transcript. */
 function enqueuePendingSessionEvent(
   projectRoot: string,
   body: SessionEventBody,
@@ -2959,12 +2916,7 @@ function enqueuePendingSessionEvent(
   const owned = (e: PendingSessionEvent): boolean =>
     sessionEventOwned(e, auth, tokenless)
   const { excerpt: _notKept, ...stored } = body
-  // The event time is stamped at queueing (P2-5): a report flushed much
-  // later still carries when it happened, so the daemon's handover grace
-  // survives the delay. (Direct sends stamp it in sendSessionEvent.)
   if (!stored.occurred_at) stored.occurred_at = new Date(now).toISOString()
-  // The report keeps one identity across sends: a direct send's event_id
-  // becomes the queued entry's id, and every flush sends it again.
   if (!stored.event_id) stored.event_id = randomUUID()
   const entry: PendingSessionEvent = {
     id: stored.event_id,
@@ -2973,8 +2925,6 @@ function enqueuePendingSessionEvent(
   }
   if (transcriptPath) entry.transcript_path = transcriptPath
   if (auth) entry.auth = auth
-  // A report already too old to send is not kept: saving the file without
-  // it is not a success.
   let kept = false
   const saved = mutateSessionFileLocked(
     projectRoot,
@@ -3025,8 +2975,6 @@ export function queuePendingSessionEvent(
   )
 }
 
-/** The live pending reports, oldest first; the file keeps them until the
- *  daemon takes each one, so a runner killed mid-send loses none. */
 function readPendingSessionEvents(
   projectRoot: string,
   now: number,
@@ -3051,9 +2999,6 @@ function readPendingSessionEvents(
   return pending
 }
 
-/** Removes the report the daemon took (or will never take) from the file.
- *  A drop never trims live reports over the cap, so it never evicts another
- *  report bound to the same or a different endpoint or token. */
 function dropPendingSessionEvent(
   projectRoot: string,
   id: string,
@@ -3079,11 +3024,6 @@ function dropPendingSessionEvent(
   )
 }
 
-/** The report as it is sent: its excerpt read again from the transcript,
- *  and (for entries queued before the stamp existed) its event time from
- *  when it was queued. An entry an older plugin queued without an event_id
- *  is sent without one: an id the daemon never saw would make a resent end
- *  in a revival's second look like a new end and close the live claim. */
 function pendingBody(e: PendingSessionEvent): SessionEventBody {
   const excerpt = lastAssistantExcerpt(e.transcript_path)
   const body = e.body.occurred_at
@@ -3092,22 +3032,68 @@ function pendingBody(e: PendingSessionEvent): SessionEventBody {
   return excerpt ? { ...body, excerpt } : body
 }
 
+/** Decode one neurostrata_session_report reply (200=drop/unread, 403=auth, 503=retry). */
+function decodeSessionReportReply(
+  envelope: unknown,
+  id: number
+): SessionEventResult {
+  const unread: SessionEventResult = { ok: false, status: 200 }
+  if (typeof envelope !== 'object' || envelope === null) return unread
+  const rpc = envelope as Record<string, unknown>
+  if (rpc.jsonrpc !== '2.0' || rpc.id !== id) return unread
+  if (rpc.error !== undefined && rpc.error !== null) return unread
+  const result = rpc.result
+  if (typeof result !== 'object' || result === null || Array.isArray(result))
+    return unread
+  if ((result as McpToolResult).isError) return unread
+  const content = (result as McpToolResult).content
+  const first: unknown = Array.isArray(content) ? content[0] : undefined
+  if (typeof first !== 'object' || first === null) return unread
+  const block = first as { type?: unknown; text?: unknown }
+  if (block.type !== 'text' || typeof block.text !== 'string') return unread
+  const text = block.text
+  if (
+    text === SESSION_REPORT_UNKNOWN ||
+    text.startsWith(`${SESSION_REPORT_UNKNOWN}\n\n`)
+  )
+    return { ok: false, status: 503 }
+  let reply: unknown
+  try {
+    reply = JSON.parse(text)
+  } catch {
+    return unread
+  }
+  if (typeof reply !== 'object' || reply === null || Array.isArray(reply))
+    return unread
+  const fields = reply as Record<string, unknown>
+  if (typeof fields.ok !== 'boolean') return unread
+  if (fields.skipped === 'folder not authorized')
+    return { ok: false, status: 403 }
+  if (fields.error !== undefined && fields.error !== null)
+    return { ok: false, status: 503 }
+  if (fields.ok !== true) return { ok: false, status: 200 }
+  if (!Array.isArray(fields.handoffs)) return { ok: true, status: 200 }
+  const handoffs = fields.handoffs.filter(
+    (h): h is SessionHandoff =>
+      typeof h === 'object' && h !== null && !Array.isArray(h)
+  )
+  return { ok: true, status: 200, handoffs }
+}
+
 export class NeuroStrataMCPClient {
   private readonly endpoint: string
   private readonly token: string | null
   private readonly timeoutMs: number
   private requestId = 0
-  /** Project folder whose pending lifecycle reports go out before the next
-   *  call; set once a report could not be delivered. */
+  /** Project folder with pending lifecycle reports to flush before next call. */
   private pendingRoot: string | null = null
-  /** Lifecycle reports that empty the context, sent but not answered yet. */
+  /** Lifecycle reports that empty context, sent but not answered yet. */
   private reportsInFlight = 0
-  /** The daemon's context epoch last seen per bounded session key. The
-   *  epoch is the daemon's generation counter, not this process's guess:
+  /** Daemon context epoch last seen per bounded session key.
    *  a clear or compaction in another process advances it, so a touch
    *  sends the stale known_epoch and the daemon re-sends what the caller
-   *  may have lost (F0373). Empty after a restart, so the first touch
-   *  re-derives it from the daemon's reply instead of trusting memory. */
+   *  may have lost (F0373). Empty after a restart: the first touch then
+   *  sends no known_epoch and adopts the epoch from the daemon's reply. */
   private contextEpochs = new Map<string, number>()
   /** Daemon memory advisory captured on the last errored tool call, drained by
    *  the plugin's execute.after handler so the agent sees it as a suffix line
@@ -3131,14 +3117,17 @@ export class NeuroStrataMCPClient {
     return advisory
   }
 
+  /** Flush queued reports for watched folder; false if any remain. */
+  async flushWatchedSessionEvents(): Promise<boolean> {
+    if (this.pendingRoot === null) return true
+    return this.flushSessionEvents(this.pendingRoot)
+  }
+
   async callTool(name: string, args: unknown): Promise<string> {
-    if (this.pendingRoot !== null)
-      await this.flushSessionEvents(this.pendingRoot)
+    await this.flushWatchedSessionEvents()
     const id = ++this.requestId
     const response = await this.post(buildToolCallRequest(id, name, args))
-    // Compute the tool text once: it is the same payload the error path
-    // throws on, and the daemon's advisory marker lives on the error
-    // channel, so only that channel is scanned (never normal tool output).
+    // Compute tool text once; scan only error channel for advisory marker.
     const text =
       response.result === undefined || response.result === null
         ? ''
@@ -3169,13 +3158,8 @@ export class NeuroStrataMCPClient {
     return text
   }
 
-  /**
-   * POSTs one lifecycle report. Never throws: a daemon that is down or hung
-   * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
-   * older daemon without the route gives `{ok: false, status: 404}`.
-   */
+  /** Send one lifecycle report as MCP tool call; never throws. */
   async postSessionEvent(body: SessionEventBody): Promise<SessionEventResult> {
-    // Any report counts: which ones start a new epoch is the daemon's rule.
     this.reportsInFlight++
     try {
       return await this.postSessionEventOnce(body)
@@ -3184,22 +3168,15 @@ export class NeuroStrataMCPClient {
     }
   }
 
-  /**
-   * Whether the daemon may not know yet that the context was emptied: a
-   * report is still queued after a retry, or one is in flight. A file
-   * touch is then sent stateless, so nothing is held back on the strength
-   * of the old epoch.
-   */
+  /** True when a context-emptying report is queued/in flight, so epoch is unsure. */
   async recallEpochUnsure(): Promise<boolean> {
-    if (this.pendingRoot !== null)
-      await this.flushSessionEvents(this.pendingRoot)
+    await this.flushWatchedSessionEvents()
     return this.pendingRoot !== null || this.reportsInFlight > 0
   }
 
   /** The daemon's context epoch this process last saw for a session, if
-   *  any. Unknown after a restart: the first touch sends 0 as known_epoch,
-   *  which no real epoch equals, so the daemon re-sends everything once and
-   *  its reply re-derives the value (F0373). */
+   *  any. Unknown after a restart: the touch then sends no known_epoch and
+   *  its reply gives the value (F0373). */
   knownContextEpoch(key: string): number | undefined {
     return this.contextEpochs.get(key)
   }
@@ -3217,69 +3194,50 @@ export class NeuroStrataMCPClient {
     }
   }
 
+  /** One report, one request: a JSON-RPC `tools/call` with the body under
+   *  `arguments.report`, posted to the endpoint every tool call uses. Not
+   *  through callTool, which flushes pending reports first. One abort
+   *  covers the headers and the body. */
   private async postSessionEventOnce(
     body: SessionEventBody
   ): Promise<SessionEventResult> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), SESSION_EVENT_TIMEOUT_MS)
+    const id = ++this.requestId
     try {
-      const response = await fetch(sessionEventEndpoint(this.endpoint), {
-        method: 'POST',
-        headers: buildHeaders(this.token),
-        body: JSON.stringify(body),
-        signal: controller.signal
-      })
-      let accepted = false
-      let handoffs: SessionHandoff[] | undefined
-      if (response.ok) {
-        try {
-          const reply = (await response.json()) as {
-            ok?: unknown
-            handoffs?: unknown
-          }
-          accepted = reply?.ok === true
-          if (Array.isArray(reply?.handoffs))
-            handoffs = reply.handoffs.filter(
-              (h): h is SessionHandoff => typeof h === 'object' && h !== null
-            )
-        } catch {
-          accepted = false
-        }
+      let response: Response
+      try {
+        response = await fetch(this.endpoint, {
+          method: 'POST',
+          headers: buildHeaders(this.token),
+          body: JSON.stringify(
+            buildToolCallRequest(id, SESSION_REPORT_TOOL, { report: body })
+          ),
+          signal: controller.signal
+        })
+      } catch {
+        return { ok: false, status: 0 }
       }
-      return handoffs
-        ? { ok: accepted, status: response.status, handoffs }
-        : { ok: accepted, status: response.status }
-    } catch {
-      return { ok: false, status: 0 }
+      if (!response.ok) return { ok: false, status: response.status }
+      let envelope: unknown
+      try {
+        envelope = await response.json()
+      } catch {
+        return { ok: false, status: 200 }
+      }
+      return decodeSessionReportReply(envelope, id)
     } finally {
       clearTimeout(timer)
     }
   }
 
-  /**
-   * Sends a lifecycle report after any earlier ones still pending for
-   * `projectRoot`, keeping order. The report is persisted before it is
-   * posted so a hook killed mid-request leaves it in `pending_events` for
-   * the next start to flush. Once the daemon answers, the exact queued
-   * entry is removed (including a non-retriable answer such as 404 from an
-   * older daemon); only a retriable failure keeps it queued. When the
-   * queue is at its cap, earlier reports go out first so persisting this
-   * one cannot evict a report the daemon can take now. A queue still full
-   * of reports bound to another endpoint or token lets this one sit over
-   * the cap rather than evicting them. When an earlier report
-   * finds the daemon still away, this one stays queued without a second
-   * request, so a hook waits for one timeout at most.
-   */
+  /** Send report after queued ones; persist before post, drop only on non-retriable answer. */
   async sendSessionEvent(
     rawBody: SessionEventBody,
     projectRoot: string,
     transcriptPath?: string
   ): Promise<SessionEventResult> {
-    // Every report carries its event time and identity, direct or queued:
-    // the daemon tells a replay (stamped when the event happened, with the
-    // id it already applied) from a later real end (stamped after a
-    // revival, with a new id) by them, and the grace runs from the time.
-    // The queued entry takes the same id, so every flush resends it.
+    // Carry event time + stable identity for replay-vs-real-end detection.
     const body = {
       ...rawBody,
       occurred_at: rawBody.occurred_at || new Date().toISOString(),
@@ -3287,13 +3245,7 @@ export class NeuroStrataMCPClient {
     }
     const now = Date.now()
     const auth = sessionEventAuthBinding(this.endpoint, this.token)
-    // At the cap, deliver the older queued reports before persisting this
-    // one: enqueueing first would evict a report the daemon can now take.
-    // Reports bound to another endpoint or token are skipped by the flush
-    // and still fill the queue; when the cap is still full after the flush,
-    // this one report is persisted over the cap instead of evicting a
-    // live report the active token cannot send. It is still saved before
-    // posting, so a killed runner loses nothing.
+    // At cap, flush older reports first; if still full of foreign-bound reports, keep over cap.
     let entry: PendingSessionEvent | null = null
     const pendingAtCap =
       readPendingSessionEvents(projectRoot, now).length >=
@@ -3369,10 +3321,14 @@ export class NeuroStrataMCPClient {
 
   /**
    * Sends the reports pending for `projectRoot`, oldest first, removing each
-   * from the file once the daemon answers it. Returns false when the daemon
-   * is away; that report and the later ones stay. Two runners may send the
-   * same report: the daemon applies a replay as a no-op (an end finds the
-   * claim already ended, a start finds it already moved).
+   * from the file once the daemon answers it. Returns false when a report
+   * is still retriable (see sessionEventRetriable); that report and the
+   * later ones stay. Each request has its own SESSION_EVENT_TIMEOUT_MS, so
+   * a flush of several reports can take longer. A report is not resent
+   * once the daemon answered it 2xx, except for a reply `error` or an older
+   * daemon, because the daemon may have applied it; but two runners can
+   * still send the same report, and a replay is not always a no-op (a
+   * repeated start, compact or clear starts the recall epoch over again).
    *
    * `excludeId` skips one entry that the caller is already sending, so the
    * same report is not posted twice in one call while still letting earlier
@@ -8614,6 +8570,8 @@ export function isZeroActionExemptShellPayload(
 
 export interface CodeModeInspection {
   id?: string
+  completedId?: string
+  completedIds: string[]
   sessionId?: string
   note?: string
   taskClaimed?: boolean
@@ -8661,7 +8619,7 @@ function extractBalancedCallArgs(
  * each matched call's own argument slice.
  */
 export function inspectCodeModeExecution(code: string): CodeModeInspection {
-  const result: CodeModeInspection = { queriedFiles: [] }
+  const result: CodeModeInspection = { queriedFiles: [], completedIds: [] }
   const callRe =
     /\b(neurostrata_(?:task_claim|task_update|task_complete|memories_for_file|locate|archive_memory|add_memory|supersede_memory|update_memory))\b(?:\s*["']\s*\])?\s*\(/g
   let match: RegExpExecArray | null
@@ -8701,6 +8659,7 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
 
     if (tool === 'neurostrata_task_claim') {
       if (idMatch) result.id = idMatch[1]
+      else if (hasIdKey) result.id = undefined
       if (sessionMatch) result.sessionId = sessionMatch[1]
       if ((idMatch || hasIdKey) && (sessionMatch || hasSessionKey)) {
         result.taskClaimed = true
@@ -8714,6 +8673,12 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
       else if (hasNoteKey) result.note = ''
     } else if (tool === 'neurostrata_task_complete') {
       result.taskCompleted = true
+      if (idMatch) {
+        result.id = idMatch[1]
+        result.completedId = idMatch[1]
+        result.completedIds.push(idMatch[1])
+      }
+      if (sessionMatch) result.sessionId = sessionMatch[1]
     } else if (
       tool === 'neurostrata_memories_for_file' ||
       tool === 'neurostrata_locate'
@@ -8897,10 +8862,11 @@ function setPendingPrefetch(
 }
 
 /**
- * Pending touches (a mutating call the guard may deny) the guard allowed,
- * by giveBackKey: sent as `settled` with the session's next file touch, so
- * what they showed counts as delivered from then on. Bounded; a hook
- * process that exits first leaves the daemon's settle window to do it.
+ * Pending touches whose settle call failed, by giveBackKey: sent as
+ * `settled` with the session's next file touch, so what they showed counts
+ * as delivered from then on. Bounded; when a hook process exits first, the
+ * daemon drops the unsettled record after its settle window and the memory
+ * is sent again.
  */
 const settledPending = new Map<string, string[]>()
 
@@ -9024,11 +8990,17 @@ function appendBounded(
   }
 }
 
+// Strictly increasing, so two evictions in one millisecond are told apart
+// by a wildcard recovery that saw only the first.
+let lastEvictionStamp = 0
+
 /** Remembers that `key`'s failed give-back queue was evicted at the session
  *  key bound, bounded by key count, so its next touch sends one wildcard. */
 function noteGiveBackEvicted(key: string, now: number = Date.now()): void {
+  const stamp = now > lastEvictionStamp ? now : lastEvictionStamp + 1
+  lastEvictionStamp = stamp
   evictedGiveBackKeys.delete(key)
-  evictedGiveBackKeys.set(key, now)
+  evictedGiveBackKeys.set(key, stamp)
   while (evictedGiveBackKeys.size > FAILED_GIVE_BACKS_MAX_KEYS) {
     const oldest = evictedGiveBackKeys.keys().next().value
     if (oldest === undefined) break
@@ -9055,8 +9027,10 @@ function giveBackOverflowRecovery(
 
 /** Consumes `key`'s eviction record once its wildcard was accepted, so the
  *  recovery wildcard is sent once per eviction. */
-function forgetGiveBackEvicted(key: string): void {
-  evictedGiveBackKeys.delete(key)
+function forgetGiveBackEvicted(key: string, seenAt: number | undefined): void {
+  // An eviction recorded while the wildcard was in flight is newer than the
+  // one it covered, and stays for the next touch.
+  if (evictedGiveBackKeys.get(key) === seenAt) evictedGiveBackKeys.delete(key)
 }
 
 /** Test handle for the bounded give-back bookkeeping (F0377/F0382). */
@@ -9074,8 +9048,21 @@ export const __giveBackTest = {
   recovery: giveBackOverflowRecovery,
   resetEvicted: (): void => {
     evictedGiveBackKeys.clear()
+    lastEvictionStamp = 0
   },
   recoveryWindowMs: FAILED_GIVE_BACKS_RECOVERY_WINDOW_MS
+}
+
+/** Removes from `map[key]` only the entries a call carried: another touch
+ *  may have queued more while that call was in flight. */
+function dropSent(
+  map: Map<string, string[]>,
+  key: string,
+  sent: string[]
+): void {
+  const rest = (map.get(key) ?? []).filter((r) => !sent.includes(r))
+  if (rest.length > 0) map.set(key, rest)
+  else map.delete(key)
 }
 
 /** Gives `requests` back; on failure they are kept for the next call. */
@@ -9085,6 +9072,7 @@ async function giveBackRequests(
   requests: string[]
 ): Promise<void> {
   if (!mcpClient || requests.length === 0 || !session.session_id) return
+  const evictedAt = evictedGiveBackKeys.get(giveBackKey(namespace, session))
   try {
     await mcpClient.callTool('neurostrata_context_plan', {
       namespace,
@@ -9094,7 +9082,7 @@ async function giveBackRequests(
       forget_request: requests
     })
     if (requests.includes(FORGET_ALL_MARKER))
-      forgetGiveBackEvicted(giveBackKey(namespace, session))
+      forgetGiveBackEvicted(giveBackKey(namespace, session), evictedAt)
   } catch {
     appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests, {
       collapseOnOverflow: FORGET_ALL_MARKER,
@@ -9540,8 +9528,10 @@ export async function prefetchMemoriesForFiles(
     agentId?: string | null
     /** A harness that reports no context reset: every call is stateless. */
     stateless?: boolean
-    /** The guard may still deny the call (a mutating tool): what it sends
-     *  keeps no other touch from sending it until it is confirmed. */
+    /** Held until confirmed: what it sends counts as delivered only once the
+     *  caller settles it (the guard allowed the call and the agent got the
+     *  reply). Until then it keeps no other touch from sending the same
+     *  memories. */
     pending?: boolean
   }
 ): Promise<FileRecall[]> {
@@ -9559,12 +9549,17 @@ export async function prefetchMemoriesForFiles(
         ...(opts?.agentId ? { agent_id: opts.agentId } : {})
       }
     : {}
-  // The epoch this process last saw from the daemon. 0 when unknown (after
-  // a restart or a first touch): no real epoch equals it, so the daemon
-  // re-sends everything once and its reply re-derives the value (F0373).
+  // The epoch this process last saw from the daemon, sent so a clear or
+  // compaction from another process cannot hide memories (F0373). An
+  // unknown epoch is left out, not sent as 0: a process with no epoch has
+  // no old view to correct, and the daemon's own record of the session
+  // (which every reported clear and compaction resets) decides. Claude Code
+  // and Codex start a new process for every hook, so a 0 here would make
+  // every touch look stale and send a file's memories again on each touch.
+  // The reply gives the value for the next touch in this process.
   const epochKey = giveBackKey(namespace, session)
   const knownEpoch = sessionId
-    ? (mcpClient.knownContextEpoch(epochKey) ?? 0)
+    ? mcpClient.knownContextEpoch(epochKey)
     : undefined
   // The caller's worktree, so the daemon reads that checkout's generation
   // and credits its task, as task_claim's `worktree` does.
@@ -9584,10 +9579,14 @@ export async function prefetchMemoriesForFiles(
   }
   const requestId = randomUUID()
   const retryKey = giveBackKey(namespace, session)
-  const queuedRetry = sessionId ? (failedGiveBacks.get(retryKey) ?? []) : []
+  // Another touch may add to the queue while this call is in flight; every
+  // change replaces the list, so the reference tells whether one did.
+  const queuedBefore = sessionId ? failedGiveBacks.get(retryKey) : undefined
+  const queuedRetry = [...(queuedBefore ?? [])]
   const overflowRecovery = Boolean(
     sessionId && giveBackOverflowRecovery(retryKey)
   )
+  const evictedAt = evictedGiveBackKeys.get(retryKey)
   const retry = overflowRecovery ? [FORGET_ALL_MARKER] : queuedRetry
   const settled = sessionId ? (settledPending.get(retryKey) ?? []) : []
   const pending = Boolean(sessionId && opts?.pending)
@@ -9607,10 +9606,21 @@ export async function prefetchMemoriesForFiles(
       )
     )
     if (retry.length > 0) {
-      failedGiveBacks.delete(retryKey)
-      if (retry.includes(FORGET_ALL_MARKER)) forgetGiveBackEvicted(retryKey)
+      // Drop only what this call sent. A give-back that failed meanwhile and
+      // was folded into a queued wildcard keeps that wildcard for next time.
+      const queuedNow = failedGiveBacks.get(retryKey)
+      const sent = [...queuedRetry, ...retry]
+      dropSent(
+        failedGiveBacks,
+        retryKey,
+        queuedNow !== queuedBefore && queuedNow?.includes(FORGET_ALL_MARKER)
+          ? sent.filter((r) => r !== FORGET_ALL_MARKER)
+          : sent
+      )
+      if (retry.includes(FORGET_ALL_MARKER))
+        forgetGiveBackEvicted(retryKey, evictedAt)
     }
-    if (settled.length > 0) settledPending.delete(retryKey)
+    if (settled.length > 0) dropSent(settledPending, retryKey, settled)
     // Adopt the daemon's epoch: the next touch compares against it, not
     // against this process's memory of an older one (F0373).
     if (sessionId && mcpClient)
@@ -9783,11 +9793,46 @@ function takePending(namespace: string, recalls: RecallRef[]) {
   return taken
 }
 
+/** File-memory confirmations held back for a per-hook runner. By default
+ *  `handleHookEvent` confirms an allowed call's file memory itself, as
+ *  every adapter that calls it expects. A per-hook runner (Claude Code,
+ *  Codex, GitHub CLI, OpenCode CLI) handles one event per process: it calls
+ *  `deferHookReplyConfirmation` first and `hookReplyWritten` once its stdout
+ *  write succeeded, so a hook that dies before the agent got the reply never
+ *  confirms it and the next touch sends the memory again. A long-lived host
+ *  never defers, so one call cannot confirm another's reply. */
+let deferReplyConfirmations = false
+const replyConfirmations: Array<() => Promise<void>> = []
+
+/** Called by a per-hook runner before it handles its one event; `false`
+ *  turns it back off (tests). */
+export function deferHookReplyConfirmation(on: boolean = true): void {
+  deferReplyConfirmations = on
+  if (!on) replyConfirmations.length = 0
+}
+
+async function confirmAfterWrite<T extends object>(
+  reply: T,
+  confirm: () => Promise<void>
+): Promise<T> {
+  if (deferReplyConfirmations) replyConfirmations.push(confirm)
+  else await confirm()
+  return reply
+}
+
+/** Runs the confirmations held back for this process, once. The argument
+ *  is accepted for callers that pass the reply; it is not needed. */
+export async function hookReplyWritten(_reply?: unknown): Promise<void> {
+  const pending = replyConfirmations.splice(0)
+  for (const confirm of pending) await confirm()
+}
+
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled on daemon
- * (local map only as fallback when daemon call fails).
+ * re-inject them. A pending touch (every session touch: the guard may deny an edit, and a
+ * reply may not reach the agent) is settled on the daemon (local map only as
+ * fallback when the daemon call fails).
  */
 export async function confirmPrefetchDelivery(
   namespace: string,
@@ -10133,7 +10178,14 @@ export async function resolveActiveTaskFromDaemon(
   withPromptInjection: boolean,
   // The caller's session, when the event names one. Task selection is scoped
   // to it: a task owned by another session is never handed to this caller.
-  sessionId?: string | null
+  sessionId?: string | null,
+  // The caller's worktree, when the event names one; defaults to the plugin
+  // project root. Scoped guard callers pass it so worktree ranking matches
+  // the worktree they send to guard_validate.
+  worktree?: string | null,
+  // The pre-edit guard must not inherit the process-global activeTaskId from
+  // another session or worktree when the scoped listing has no match (#965).
+  fallbackToActiveTask = true
 ): Promise<{
   taskId: string | null
   sessionId: string | null
@@ -10149,9 +10201,10 @@ export async function resolveActiveTaskFromDaemon(
   // for another session must not win it.
   const session = sessionId ?? activeSessionId
   if (sessionId) activeSessionId = sessionId
+  const fallbackTaskId = fallbackToActiveTask ? activeTaskId : null
   if (!mcpClient) {
     return {
-      taskId: activeTaskId,
+      taskId: fallbackTaskId,
       sessionId: session,
       promptInjection: null,
       promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
@@ -10172,7 +10225,7 @@ export async function resolveActiveTaskFromDaemon(
       body = asRecord(JSON.parse(text))
     } catch {
       return {
-        taskId: activeTaskId,
+        taskId: fallbackTaskId,
         sessionId: session,
         promptInjection: null,
         promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
@@ -10185,7 +10238,7 @@ export async function resolveActiveTaskFromDaemon(
         : null
     if (tasks === null) {
       return {
-        taskId: activeTaskId,
+        taskId: fallbackTaskId,
         sessionId: session,
         promptInjection: null,
         promptInjectionState: requiresBlock ? 'malformed' : 'not_requested'
@@ -10195,7 +10248,9 @@ export async function resolveActiveTaskFromDaemon(
     // The daemon returns them beside the task rows so a session with no task
     // of its own still starts its subagent with the rules.
     const goldenRules = asString(body.golden_rules_prompt) ?? null
-    const projectRoot = effectiveProjectRoot(config)
+    const projectRoot = worktree
+      ? mutationWorktreeRoot(worktree)
+      : effectiveProjectRoot(config)
     let target: Record<string, unknown> | null = null
     let targetRank = 0
     let firstInProgress: Record<string, unknown> | null = null
@@ -10310,7 +10365,7 @@ export async function resolveActiveTaskFromDaemon(
       }
     }
     return {
-      taskId: activeTaskId,
+      taskId: fallbackTaskId,
       sessionId: session,
       promptInjection: null,
       promptInjectionState: requiresBlock ? 'missing' : 'not_requested'
@@ -10318,7 +10373,7 @@ export async function resolveActiveTaskFromDaemon(
   } catch {
     // fail-soft: daemon unreachable or "Unknown tool"
     return {
-      taskId: activeTaskId,
+      taskId: fallbackTaskId,
       sessionId: session,
       promptInjection: null,
       promptInjectionState: requiresBlock ? 'unavailable' : 'not_requested'
@@ -10595,6 +10650,9 @@ function trackNativeTaskToolCall(
   const resetWorktree =
     asString(payloadArgs.worktree) ??
     asString(outerInput?.worktree) ??
+    asString(payloadArgs.project_root) ??
+    asString(outerInput?.project_root) ??
+    asString(payloadArgs.cwd) ??
     asString(outerInput?.cwd) ??
     worktreeHint
   if (
@@ -10620,7 +10678,9 @@ function trackNativeTaskToolCall(
     return
   }
   if (toolName === 'neurostrata_task_complete') {
-    if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
+    const completedTaskId = taskId ?? activeTaskId
+    if (completedTaskId) cachedTaskInjection.delete(completedTaskId)
+    forgetScopedActiveTask(resetSessionId, resetWorktree, completedTaskId)
     activeTaskId = null
   } else if (taskId) {
     if (
@@ -10631,6 +10691,7 @@ function trackNativeTaskToolCall(
       cachedTaskInjection.delete(taskId)
       if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
     }
+    cacheScopedActiveTask(resetSessionId, resetWorktree, taskId)
     activeTaskId = taskId
   }
 }
@@ -10644,6 +10705,71 @@ export let mutationsSinceNote = 0
  * in distinct worktrees or by distinct subagents do not share a scalar counter.
  */
 export const mutationsByScope: Map<string, number> = new Map()
+
+/**
+ * Cached active task id per (caller session, worktree) (#965). A long-lived
+ * host serves several sessions; one process-global activeTaskId lets session B's
+ * claim overwrite session A's resolution and makes A's Breath count restart
+ * under B's task. Only resolved task ids are kept; a null answer is re-resolved
+ * like the old `if (!activeTaskId)` guard.
+ */
+const scopedActiveTasks: Map<string, string> = new Map()
+
+function taskScopeKey(
+  sessionId?: string | null,
+  worktree?: string | null
+): string {
+  return JSON.stringify([
+    (sessionId ?? '').trim() || '__default_session__',
+    mutationWorktreeRoot(worktree)
+  ])
+}
+
+function cacheScopedActiveTask(
+  sessionId?: string | null,
+  worktree?: string | null,
+  taskId?: string | null
+): void {
+  if (!taskId) return
+  scopedActiveTasks.set(taskScopeKey(sessionId, worktree), taskId)
+}
+
+function forgetScopedActiveTask(
+  sessionId?: string | null,
+  worktree?: string | null,
+  taskId?: string | null
+): void {
+  if (sessionId || worktree)
+    scopedActiveTasks.delete(taskScopeKey(sessionId, worktree))
+  if (!taskId) return
+  for (const [key, value] of Array.from(scopedActiveTasks.entries())) {
+    if (value === taskId) scopedActiveTasks.delete(key)
+  }
+}
+
+async function resolveScopedActiveTaskId(
+  namespace: string,
+  sessionId: string | null | undefined,
+  worktree: string
+): Promise<string | null> {
+  const key = taskScopeKey(sessionId, worktree)
+  const cached = scopedActiveTasks.get(key)
+  if (cached) return cached
+  try {
+    const resolved = await resolveActiveTaskFromDaemon(
+      namespace,
+      null,
+      false,
+      sessionId ?? null,
+      worktree,
+      false
+    )
+    if (resolved.taskId) scopedActiveTasks.set(key, resolved.taskId)
+    return resolved.taskId
+  } catch {
+    return null
+  }
+}
 
 function mutationWorktreeRoot(
   worktreeOrFile?: string | null,
@@ -10722,6 +10848,7 @@ export function resetState(): void {
   activeTaskId = null
   mutationsSinceNote = 0
   mutationsByScope.clear()
+  scopedActiveTasks.clear()
   cachedTaskInjection.clear()
   clearPendingPrefetch()
   pendingPrefetchRefusals = 0
@@ -11436,6 +11563,9 @@ function patchMarkerPath(line: string): string | null {
   )
     return null
   const secondStart = skipPatchSpaces(line, i)
+  // No separator between the two words (`*** UpdateFile:`) is malformed:
+  // the second token must start strictly after the first one ends.
+  if (secondStart === i) return null
   i = secondStart
   while (i < line.length && !isPatchSpace(line[i]) && line[i] !== ':') i++
   const second = line.slice(secondStart, i)
@@ -11500,7 +11630,7 @@ function isDiffSimilarityLine(line: string): boolean {
   return /^(?:similarity|dissimilarity) index (?:100|[1-9]?\d)%$/.test(line)
 }
 function isDiffNameStatusLine(line: string): boolean {
-  return /^(?:(?:rename|copy) (?:from|to) \S.+)$/.test(line)
+  return /^(?:(?:rename|copy) (?:from|to) \S.*)$/.test(line)
 }
 function hasPatchStructure(lines: string[]): boolean {
   return lines.some(
@@ -11880,6 +12010,9 @@ const executeAfterHandler = async (
           snippets = await prefetchMemoriesForFile(config.namespace, fp, {
             recordLedgerDir: config.projectRoot,
             resolved,
+            // A daemon reply lost in transit is not counted. The confirm
+            // comes before event.result is written below.
+            pending: true,
             sessionId: prefetchSessionId,
             ...(agentId ? { agentId } : {})
           })
@@ -12006,13 +12139,46 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       // stale id so the next check re-resolves it via activeSessionId.
       activeTaskId = null
     }
+    const completedTaskIds =
+      inspection.completedIds.length > 0
+        ? inspection.completedIds
+        : inspection.taskCompleted
+          ? [inspection.completedId ?? inspection.id ?? activeTaskId].filter(
+              (taskId): taskId is string => Boolean(taskId)
+            )
+          : []
+    if (inspection.taskClaimed || inspection.taskCompleted) {
+      // Code Mode claims/completions do not pass through the native task tool
+      // tracker, so drop any cached scoped task and let the guard re-resolve.
+      const scopeSession = hostSessionId
+        ? callerSession(hostSessionId).sessionId
+        : activeSessionId
+      const scopeCwd =
+        asString(args.cwd) ??
+        asString(args.workdir) ??
+        asString(input?.cwd) ??
+        asString(input?.directory) ??
+        asString(input?.worktree) ??
+        effectiveProjectRoot(config)
+      const scopeWorktree = mutationWorktreeRoot(
+        asString(args.worktree) ?? asString(input?.worktree),
+        scopeCwd
+      )
+      forgetScopedActiveTask(scopeSession, scopeWorktree)
+      for (const taskId of completedTaskIds)
+        forgetScopedActiveTask(scopeSession, scopeWorktree, taskId)
+      if (inspection.taskClaimed && !inspection.taskCompleted && inspection.id)
+        cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id)
+    }
     if (
       inspection.taskClaimed ||
       inspection.taskCompleted ||
       inspection.note !== undefined
     ) {
+      const resetSession =
+        inspection.sessionId ?? hostSessionId ?? activeSessionId
       resetMutationsSinceNote(
-        inspection.sessionId ?? hostSessionId ?? activeSessionId,
+        resetSession ? callerSession(resetSession).sessionId : resetSession,
         inspection.id ?? activeTaskId,
         asString(args.worktree) ??
           asString(args.cwd) ??
@@ -12026,6 +12192,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       )
     }
     if (inspection.taskCompleted) {
+      for (const taskId of completedTaskIds) cachedTaskInjection.delete(taskId)
       if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
       activeTaskId = null
     }
@@ -12045,17 +12212,6 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Memory mutation tools (archive/add/update) invalidate all cached prompts and file recall.
   if (MEMORY_MUTATION_TOOLS.has(toolName)) {
     cachedTaskInjection.clear()
-  }
-
-  // Enhancement 1: resolve active task from daemon before the mutating guard.
-  // A subagent launch resolves strictly in its own branch below: it needs the
-  // Golden Rules block, not just the task id.
-  if (!activeTaskId && isMutatingTool(toolName)) {
-    try {
-      await resolveActiveTaskFromDaemon(config.namespace, null, false)
-    } catch {
-      // fail-soft
-    }
   }
 
   // Enhancement 2 & 3: subagent tool prompt enrichment, fail closed.
@@ -12096,8 +12252,16 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     recalls = await prefetchMemoriesForFiles(config.namespace, files, {
       recordLedgerDir: config.projectRoot,
       projectRoot: config.projectRoot,
-      // The guard may yet deny a mutating call.
-      pending: isMutatingTool(toolName),
+      // Held until confirmed, reads too: the daemon counts the memories only
+      // once this hook confirms the agent got them. A reply that never reached
+      // the agent (a timeout, a hook killed before its reply was written) is
+      // never confirmed, so the next touch sends the memories again: a
+      // duplicate rather than a gap. The confirm runs in this same hook, so no state
+      // has to outlive the hook process. An in-process host (OpenCode, and
+      // the beforeToolExec/beforeToolCall/beforeCommand hooks) confirms in
+      // delivered() below, when the block is queued for the after-hook: a call
+      // cancelled between the two hooks loses that recall until the next epoch.
+      pending: true,
       sessionId: prefetchSessionId,
       ...(agentId ? { agentId } : {})
     })
@@ -12171,7 +12335,6 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       await resolveSessionParent(guardSessionId, projectRoot)
     const caller = guardSessionId ? callerSession(guardSessionId) : undefined
     const session_id = caller?.sessionId
-    const active_task_id = asString(args.active_task_id) ?? activeTaskId
     const targetFilePath = extractFilePaths(args, altArgs, input?.input)[0]
     const resolvedTargetPath = targetFilePath
       ? absoluteToolPath(targetFilePath, cwd)
@@ -12180,6 +12343,15 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       asString(args.worktree) ?? resolvedTargetPath,
       cwd
     )
+    const scopedTaskId = await resolveScopedActiveTaskId(
+      config.namespace,
+      session_id,
+      worktree
+    )
+    const hostNamesSession = !!hostSessionId && hostSessionId !== 'unknown'
+    const active_task_id = hostNamesSession
+      ? scopedTaskId
+      : (asString(args.active_task_id) ?? scopedTaskId ?? activeTaskId)
     const scopedMutations = getMutationsSinceNote(
       session_id,
       active_task_id,
@@ -12246,6 +12418,13 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
 // ──────────────────────────────────────────────────────────────────────
 
 let initializeResolveGuard = false
+
+/** Whether this process handles one hook event and exits (a CLI hook
+ *  runner passes `perEventProcess: true`). Its in-memory task and Breath
+ *  state then starts empty on every event. */
+function perEventProcess(): boolean {
+  return pluginCtx?.perEventProcess === true
+}
 
 export async function initialize(ctx: any): Promise<void> {
   pluginCtx = ctx
@@ -12351,6 +12530,18 @@ export async function initialize(ctx: any): Promise<void> {
     await ctx.hooks.onTurnEnd(onTurnEnd)
   }
 
+  // A CLI hook runner starts one process per hook event, and only the log
+  // line below reads the probe's result, so it skips the tools/list round
+  // trip. Long-lived hosts keep it.
+  if (perEventProcess()) {
+    console.error('[NeuroStrata] plugin initialized', {
+      namespace: config.namespace,
+      endpoint: config.endpoint,
+      authenticated: status.authenticated,
+      capabilityProbe: 'skipped (one process per hook event)'
+    })
+    return
+  }
   await negotiateCapabilities()
 
   console.error('[NeuroStrata] plugin initialized', {
@@ -12414,11 +12605,16 @@ export async function handleHookEvent(
   )
   const toolInputRaw = event.tool_input ?? event.input ?? event.args ?? {}
   const toolInput = firstRecord(toolInputRaw)
-  // Every spelling a runner uses for the host session.
-  const eventSessionId =
+  // Every spelling a runner uses for the host session. A placeholder
+  // "unknown" is not a session id (#965).
+  const rawEventSessionId =
     asString(event.session_id) ??
     asString(event.sessionID) ??
     asString(event.sessionId)
+  const eventSessionId =
+    rawEventSessionId && rawEventSessionId !== 'unknown'
+      ? rawEventSessionId
+      : undefined
   const touchSession = {
     sessionId: eventSessionId,
     agentId: asString(event.agent_id) ?? asString(event.agentId)
@@ -12502,13 +12698,50 @@ export async function handleHookEvent(
         // Variable id: let the next check re-resolve from activeSessionId.
         activeTaskId = null
       }
+      const completedTaskIds =
+        inspection.completedIds.length > 0
+          ? inspection.completedIds
+          : inspection.taskCompleted
+            ? [inspection.completedId ?? inspection.id ?? activeTaskId].filter(
+                (taskId): taskId is string => Boolean(taskId)
+              )
+            : []
+      if (inspection.taskClaimed || inspection.taskCompleted) {
+        // Code Mode claims/completions do not pass through the native task tool
+        // tracker, so drop any cached scoped task and let the guard re-resolve.
+        const scopeSession = eventSessionId
+          ? callerSession(eventSessionId).sessionId
+          : activeSessionId
+        const scopeCwd =
+          asString(toolInput.cwd) ??
+          asString(toolInput.workdir) ??
+          asString(event.cwd) ??
+          asString(event.directory) ??
+          asString(event.worktree) ??
+          effectiveProjectRoot(config)
+        const scopeWorktree = mutationWorktreeRoot(
+          asString(toolInput.worktree),
+          scopeCwd
+        )
+        forgetScopedActiveTask(scopeSession, scopeWorktree)
+        for (const taskId of completedTaskIds)
+          forgetScopedActiveTask(scopeSession, scopeWorktree, taskId)
+        if (
+          inspection.taskClaimed &&
+          !inspection.taskCompleted &&
+          inspection.id
+        )
+          cacheScopedActiveTask(scopeSession, scopeWorktree, inspection.id)
+      }
       if (
         inspection.taskClaimed ||
         inspection.taskCompleted ||
         inspection.note !== undefined
       ) {
+        const resetSession =
+          inspection.sessionId ?? eventSessionId ?? activeSessionId
         resetMutationsSinceNote(
-          inspection.sessionId ?? eventSessionId ?? activeSessionId,
+          resetSession ? callerSession(resetSession).sessionId : resetSession,
           inspection.id ?? activeTaskId,
           asString(toolInput.worktree) ??
             asString(toolInput.cwd) ??
@@ -12518,6 +12751,8 @@ export async function handleHookEvent(
         )
       }
       if (inspection.taskCompleted) {
+        for (const taskId of completedTaskIds)
+          cachedTaskInjection.delete(taskId)
         if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
         activeTaskId = null
       }
@@ -12571,11 +12806,16 @@ export async function handleHookEvent(
       const canonicalTouch = eventSessionId
         ? callerSession(eventSessionId, touchSession.agentId)
         : { sessionId: undefined, agentId: touchSession.agentId }
-      // The guard may yet deny a mutating call.
       recalls = await prefetchMemoriesForFiles(config.namespace, files, {
         sessionId: canonicalTouch.sessionId,
         ...(canonicalTouch.agentId ? { agentId: canonicalTouch.agentId } : {}),
-        pending: isMutatingTool(toolNameRaw)
+        // Held until confirmed, reads too: the daemon counts the memories only
+        // once this hook confirms the agent got them. A reply that never reached
+        // the agent (a timeout, a hook killed before its reply was written) is
+        // never confirmed, so the next touch sends the memories again: a
+        // duplicate rather than a gap. The confirm runs in this same hook, so no state
+        // has to outlive the hook process.
+        pending: true
       })
     }
     const recallBlock = formatFileTouchRecallBlocks(recalls) || undefined
@@ -12599,17 +12839,37 @@ export async function handleHookEvent(
       }
     }
 
-    // Mutating tools: resolve active task from daemon if unset, run guard_validate,
-    // deny on reject or on guard-unavailable errors.
+    // Mutating tools: resolve the active task for this caller/worktree, run
+    // guard_validate, deny on reject or on guard-unavailable errors.
     if (isMutatingTool(toolNameRaw)) {
-      if (!activeTaskId) {
+      const callArgs = firstRecord(toolInput)
+      // The harness event's session is authoritative; the tool's own
+      // session_id is a fallback only when the event names none (#965).
+      const eventNamesSession = !!eventSessionId
+      const rawGuardSession = eventNamesSession
+        ? eventSessionId
+        : (asString(callArgs.session_id) ?? activeSessionId ?? undefined)
+      // In a process that handles one event, the guard resolves the event's
+      // session's task itself, and the Breath count starts at zero whichever
+      // task keys it, so the scoped listing would only add a daemon call.
+      // "unknown" is no session to the guard. A long-lived host keeps the
+      // scoped listing: it recovers the session's task after a completion,
+      // and the Breath count is keyed by that task.
+      const guardResolvesTask =
+        perEventProcess() &&
+        rawGuardSession !== undefined &&
+        rawGuardSession.trim() !== '' &&
+        rawGuardSession.trim() !== 'unknown'
+      if (!activeTaskId && guardResolvesTask) {
+        // The listing's call sent a queued handover before the guard's call
+        // retried it; keep that first attempt so one failed send does not
+        // leave the guard reading the replaced session's claim.
         try {
-          await resolveActiveTaskFromDaemon(config.namespace, null, false)
+          await mcpClient?.flushWatchedSessionEvents()
         } catch {
-          // fail-soft
+          // fail-soft: the guard's call tries again
         }
       }
-      const callArgs = firstRecord(toolInput)
       const payload = JSON.stringify(callArgs)
       // A raw-string tool input (Codex apply_patch) is discarded by
       // firstRecord; forward the text itself so the daemon can scan the
@@ -12627,12 +12887,21 @@ export async function handleHookEvent(
         asString(event.directory) ??
         asString(event.worktree) ??
         projectRoot
-      const session_id =
-        asString(callArgs.session_id) ??
-        eventSessionId ??
-        activeSessionId ??
-        undefined
-      const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId
+      if (
+        rawGuardSession &&
+        sessionParentLookupNeeded(rawGuardSession, projectRoot)
+      )
+        await resolveSessionParent(rawGuardSession, projectRoot)
+      const caller = rawGuardSession
+        ? callerSession(
+            rawGuardSession,
+            eventNamesSession
+              ? (asString(event.agent_id) ?? asString(event.agentId))
+              : undefined
+          )
+        : undefined
+      const session_id = caller?.sessionId ?? rawGuardSession
+      const agentId = caller?.agentId
       const targetFilePath = extractFilePaths(
         toolInput,
         undefined,
@@ -12651,6 +12920,17 @@ export async function handleHookEvent(
         asString(callArgs.worktree) ?? resolvedTargetPath,
         cwd
       )
+      const scopedTaskId =
+        !activeTaskId && guardResolvesTask
+          ? null
+          : await resolveScopedActiveTaskId(
+              config.namespace,
+              session_id,
+              worktree
+            )
+      const active_task_id = eventNamesSession
+        ? scopedTaskId
+        : (asString(callArgs.active_task_id) ?? scopedTaskId ?? activeTaskId)
       const scopedMutations = getMutationsSinceNote(
         session_id,
         active_task_id,
@@ -12662,7 +12942,10 @@ export async function handleHookEvent(
           const text = await mcpClient.callTool('neurostrata_guard_validate', {
             namespace: config.namespace,
             session_id,
-            active_task_id,
+            ...(agentId ? { agent_id: agentId } : {}),
+            // Omitted, not null, when no task is known: the schema declares
+            // an optional string.
+            ...(active_task_id != null ? { active_task_id } : {}),
             worktree,
             action_type: toolNameRaw,
             payload: guardPayload,
@@ -12693,16 +12976,19 @@ export async function handleHookEvent(
       if (!shellExempt)
         bumpMutationsSinceNote(session_id, active_task_id, worktree)
     }
-    await confirmPrefetchDelivery(config.namespace, recalls)
-    return {
-      ...(recallBlock ? { systemMessage: recallBlock } : {}),
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'allow',
-        updatedInput: toolInput,
-        ...(agentContext ? { additionalContext: agentContext } : {})
-      }
-    }
+    // Confirmed now, or by a per-hook runner once it wrote this reply.
+    return confirmAfterWrite(
+      {
+        ...(recallBlock ? { systemMessage: recallBlock } : {}),
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'allow',
+          updatedInput: toolInput,
+          ...(agentContext ? { additionalContext: agentContext } : {})
+        }
+      },
+      () => confirmPrefetchDelivery(config.namespace, recalls)
+    )
   }
 
   if (['Stop', 'SubagentStop'].includes(hookEventName)) {

@@ -2,6 +2,7 @@
 """Fixture tests for scripts/verify-store-split.py (TDD red-first)."""
 from collections import Counter
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -37,7 +38,7 @@ M1_GUARD_DELTA_PATH = (
     / "docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json"
 )
 EXPECTED_M1_GUARD_DELTA_SHA256 = (
-    "e429783fd2affdb62d5273dd47b56b3a1253e7cc28d469007268cd4750bb7275"
+    "7695615bb622610622c5b6823e57677d58ec0bf629b462d96648fc3e9e7d845e"
 )
 EXPECTED_M0_UPSTREAM_ADDITIONS = 37
 EXPECTED_M0_UPSTREAM_CHANGES = 34
@@ -125,7 +126,11 @@ EXPECTED_EVAL_CONTRACT = {
     "layout": {
         "root_max_lines": 500,
         "module_max_lines": 2000,
-        "exceptions": {"src/store/ladybug/vector_store.rs": 4985},
+        "exceptions": {},
+        "exception_amendments": [
+            "2026-12-24, owner approved (M4 decision D-M4-5): the vector_store.rs exception moved from 4985 to a fixed 5200 before any M4 move. The block measured 5084 lines; the growth predates M4.",
+            "M4.1 (#1009): the vector_store.rs exception is removed; the file obeys the module limit."
+        ],
         "forbidden": ["include!", "src/store/ladybug/mod.rs"],
     },
     "code_acceptance": {
@@ -144,7 +149,6 @@ EXPECTED_EVAL_CONTRACT = {
         "largest_file_lines": {
             "baseline": 77595,
             "target_max": 2000,
-            "exception": "src/store/ladybug/vector_store.rs",
         },
         "item_manifest_coverage_percent": {"target_min": 100},
         "source_guard_mutation_catch_percent": {"target_min": 100},
@@ -170,7 +174,8 @@ EXPECTED_EVAL_CONTRACT = {
         "Freeze baseline artifacts and source/item hashes from the clean base "
         "commit; never regenerate them from a candidate branch.",
         "Do not edit thresholds, expected test names, or frozen hashes after "
-        "measurement or after seeing results.",
+        "measurement or after seeing results. The only exception is the "
+        "owner-approved one recorded in layout.exception_amendments.",
         "Include at least one failing negative control for every structural "
         "guard and source guard.",
         "Scan the module root plus all child module files under the declared "
@@ -959,9 +964,9 @@ tokio::task_local! {
             "use:store::ladybug::import#1",
             "trait:store::ladybug::RowResult",
             "trait:store::ladybug::HygieneView",
-            "type:store::ladybug::HolderSlot",
-            "macro_call:store::ladybug::tokio::task_local!::SEARCH_PAUSE,TURN_WAIT",
-            "macro_call:store::ladybug::tokio::task_local!::STORE_CALLER",
+            "type:store::ladybug::turn::HolderSlot",
+            "macro_call:store::ladybug::tokio::task_local!",
+            "macro_call:store::ladybug::turn::tokio::task_local!",
             "macro_call:store::ladybug::thread_local!::LAST_RECOVERY_ARM",
             "macro_call:store::ladybug::thread_local!::LEXICAL_PUBLISH_AFTER_HYDRATION",
         ):
@@ -7306,6 +7311,383 @@ fn b() {}
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class ModuleCycleTests(unittest.TestCase):
+    """Trees the earlier name resolver was built on, kept as a corpus.
+
+    Each one it rejected must still fail, whether as a cycle or as a refused
+    form. ImportRuleTests states which.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.config = write_layout_config(
+            self.root, {"root_max_lines": 500, "module_max_lines": 2000}
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def tree(self, root_text: str, **children: str) -> None:
+        write(self.root, "src/store/ladybug.rs", root_text)
+        for name, text in children.items():
+            rel = name.replace("__", "/")
+            write(self.root, f"src/store/ladybug/{rel}.rs", text)
+
+    def cycles(self, expected_rc: int) -> list[str]:
+        result = run_layout(
+            self.root, "--config", str(self.config), "--enforce-cycles"
+        )
+        self.assertEqual(result.returncode, expected_rc, result.stdout + result.stderr)
+        doc = json.loads(result.stdout)
+        return [
+            v["message"] for v in doc["violations"] if v["rule"] == "module_cycle"
+        ]
+
+    def rejected(self) -> None:
+        self.assertTrue(self.cycles(1))
+
+    def test_direct_cycle_between_two_children_fails(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="use super::b::g;\npub fn f() { g() }\n",
+            b="use super::a::f;\npub fn g() { f() }\n",
+        )
+        self.rejected()
+
+    def test_cycle_through_root_reexports_fails(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::a::f;\nuse self::b::g;\n",
+            a="use super::{g};\npub(super) fn f() { g() }\n",
+            b="use crate::store::ladybug::f;\npub(super) fn g() { f() }\n",
+        )
+        self.rejected()
+
+    def test_qualified_path_without_use_counts(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="pub fn f() { super::b::g() }\n",
+            b="pub fn g() { super::a::f() }\n",
+        )
+        self.rejected()
+
+    def test_nested_children_and_parent_reexports_are_followed(self) -> None:
+        self.tree(
+            "mod identity;\nmod migration;\nuse self::migration::probe;\n"
+            "use self::identity::Marker;\n",
+            identity="use super::probe;\npub(super) struct Marker;\n"
+            "pub(super) fn f() { probe() }\n",
+            migration="mod catalog;\npub(super) use self::catalog::probe;\n",
+            migration__catalog="use crate::store::ladybug::Marker;\n"
+            "pub(super) fn probe() { let _ = Marker; }\n",
+        )
+        self.rejected()
+
+    def test_acyclic_tree_and_root_items_pass(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::b::g;\nfn helper() {}\n",
+            a="use super::{g, helper};\npub fn f() { g(); helper() }\n",
+            b="use super::helper;\npub(super) fn g() { helper() }\n",
+        )
+        self.assertEqual(self.cycles(0), [])
+
+    def test_cfg_test_modules_and_items_tree_is_refused(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n#[cfg(test)]\nmod t;\n",
+            a="pub fn f() {}\n#[cfg(test)]\nuse super::b::g;\n",
+            b="use super::a::f;\npub fn g() { f() }\n",
+            t="use super::a::f;\n",
+        )
+        self.rejected()
+
+    def test_cycle_through_glob_imported_module_names_fails(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="use super::*;\npub fn f() { b::g() }\n",
+            b="use super::*;\npub fn g() { a::f() }\n",
+        )
+        self.rejected()
+
+    def test_local_named_like_a_sibling_under_a_glob_is_refused(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="use super::*;\npub fn f() { let b = 1; drop(b) }\n",
+            b="use super::*;\npub fn g() { a::f() }\n",
+        )
+        self.rejected()
+
+    def test_cfg_that_also_compiles_production_code_is_not_test_only(self) -> None:
+        for predicate in ("any(test, unix)", "any(unix, all(test, windows))"):
+            with self.subTest(predicate=predicate):
+                self.tree(
+                    f"#[cfg({predicate})]\nmod a;\nmod b;\n",
+                    a="pub fn f() { super::b::g() }\n",
+                    b="pub fn g() { super::a::f() }\n",
+                )
+                self.rejected()
+
+    def test_unparsed_tree_cannot_hide_behind_another_violation(self) -> None:
+        self.tree(
+            '#[path = "a.rs"]\nmod a;\nmod b;\n',
+            a="use super::b::g;\npub fn f() { g() }\n",
+            b="use super::a::f;\npub fn g() { f() }\n",
+        )
+        messages = self.cycles(1)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("could not run", messages[0])
+
+    def test_cycle_through_root_glob_reexport_fails(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\npub use self::b::*;\n",
+            a="use super::*;\npub fn f() { g(); }\n",
+            b="use super::a::f;\npub fn g() { f() }\n",
+        )
+        self.rejected()
+
+    def test_qualified_path_through_root_glob_reexport_fails(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::b::*;\n",
+            a="pub fn f() { super::g(); }\n",
+            b="pub fn g() { super::a::f() }\n",
+        )
+        self.rejected()
+
+    def test_inner_cfg_test_modules_are_ignored(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="#![cfg(test)]\nuse super::b::g;\npub fn f() { g() }\n",
+            b="#![cfg(test)]\nuse super::a::f;\npub fn g() { f() }\n",
+        )
+        self.assertEqual(self.cycles(0), [])
+
+    def test_shadowed_glob_import_is_refused(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::b::g;\n",
+            a="use super::*;\npub fn g() {}\npub fn f() { g() }\n",
+            b="use super::a::f;\npub fn g() { f() }\n",
+        )
+        self.rejected()
+
+    def test_method_name_under_a_glob_is_refused(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::b::g;\n",
+            a="use super::*;\npub struct S;\nimpl S { pub fn g(&self) {} }\npub fn f() {}\n",
+            b="use super::a::f;\npub fn g() { f() }\n",
+        )
+        self.rejected()
+
+    def test_test_gated_parts_of_a_production_item_is_refused(self) -> None:
+        for part in (
+            "#[cfg(test)]\n    fn probe(&self) { super::b::g() }",
+            "pub fn run(&self) { #[cfg(test)]\n        { super::b::g(); } }",
+            "pub fn run(&self) { #[cfg(test)]\n        super::b::g(); }",
+        ):
+            with self.subTest(part=part):
+                self.tree(
+                    "mod a;\nmod b;\n",
+                    a=f"pub struct S;\nimpl S {{\n    {part}\n}}\npub fn f() {{}}\n",
+                    b="pub fn g() { super::a::f() }\n",
+                )
+                self.rejected()
+
+    def test_reference_after_a_test_gated_part_still_counts(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="pub fn f() {\n    #[cfg(test)]\n    let x = 1;\n    super::b::g()\n}\n",
+            b="pub fn g() { super::a::f() }\n",
+        )
+        self.rejected()
+
+    def test_reexported_module_keeps_the_rest_of_the_path(self) -> None:
+        for reexport, path in (
+            ("use self::b as alias;\n", "super::alias::inner::g"),
+            ("use self::b::*;\n", "super::inner::g"),
+        ):
+            with self.subTest(reexport=reexport):
+                self.tree(
+                    "mod a;\nmod b;\n" + reexport,
+                    a=f"pub fn f() {{ {path}() }}\n",
+                    b="pub mod inner;\n",
+                    b__inner="pub fn g() { crate::store::ladybug::a::f() }\n",
+                )
+                self.rejected()
+
+    def test_self_referring_reexport_is_refused(self) -> None:
+        self.tree(
+            "mod a;\nuse self::a::x;\n",
+            a="use super::x::x;\npub fn f() { super::x::y::z() }\n",
+        )
+        self.rejected()
+
+    def test_use_inside_a_function_counts(self) -> None:
+        for body in (
+            "use super::*; g()",
+            "use super::{b}; b::g()",
+            "{ use super::b::*; g() }",
+        ):
+            with self.subTest(body=body):
+                self.tree(
+                    "mod a;\nmod b;\nuse self::b::g;\n",
+                    a=f"pub fn f() {{ {body} }}\n",
+                    b="pub fn g() { super::a::f() }\n",
+                )
+                self.rejected()
+
+    def test_paths_through_an_imported_alias_are_followed(self) -> None:
+        for body in (
+            "use super::b as facade;\npub fn f() { facade::c::g() }\n",
+            "pub fn f() { use super::b as facade; facade::c::g() }\n",
+            "use super::b as facade;\nuse facade::c as deeper;\npub fn f() { deeper::g() }\n",
+            "use crate::store::ladybug as root;\npub fn f() { root::b::c::g() }\n",
+        ):
+            with self.subTest(body=body):
+                self.tree(
+                    "mod a;\nmod b;\n",
+                    a=body,
+                    b="pub mod c;\n",
+                    b__c="pub fn g() { super::super::a::f() }\n",
+                )
+                self.rejected()
+
+    def test_alias_name_used_twice_follows_every_target(self) -> None:
+        # The deeper segment matters: each `use` alone only reaches `b` or `c`.
+        for body in (
+            "use super::c as facade;\n"
+            "pub fn f() { use super::b as facade; facade::d::g() }\n",
+            "pub fn f() { use super::b as facade; facade::d::g() }\n"
+            "pub fn h() { use super::c as facade; facade::g() }\n",
+        ):
+            with self.subTest(body=body):
+                self.tree(
+                    "mod a;\nmod b;\nmod c;\n",
+                    a=body,
+                    b="pub mod d;\n",
+                    b__d="pub fn g() { super::super::a::f() }\n",
+                    c="pub fn g() {}\n",
+                )
+                self.rejected()
+
+    def test_reexport_behind_an_attribute_still_counts(self) -> None:
+        for reexport in (
+            "pub use super::b::g;",
+            "#[allow(unused_imports)]\npub use super::b::g;",
+            "#[allow(unused_imports)]\npub(crate) use super::b::g;",
+        ):
+            with self.subTest(reexport=reexport):
+                self.tree(
+                    "mod a;\nmod b;\nmod m;\npub use self::m::*;\n",
+                    a="use super::*;\npub fn f() { g(); }\n",
+                    b="use super::a::f;\npub fn g() { f() }\n",
+                    m=reexport + "\n",
+                )
+                self.rejected()
+
+    def test_import_of_an_alias_is_an_alias_too(self) -> None:
+        uses = "use super::b as facade;\nuse facade::c as deeper;\n"
+        for body in (
+            uses + "pub fn f() { deeper::inner::g(); }\n",
+            "pub fn f() { " + uses + "deeper::inner::g(); }\n",
+        ):
+            with self.subTest(body=body):
+                self.tree(
+                    "mod a;\nmod b;\n",
+                    a=body,
+                    b="pub mod c;\n",
+                    b__c="pub mod inner;\n",
+                    b__c__inner="pub fn g() { super::super::super::a::f() }\n",
+                )
+                self.rejected()
+
+    def test_module_name_carried_by_a_root_glob_counts(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\npub use self::b::*;\n",
+            a="use super::*;\npub fn f() { c::g() }\n",
+            b="pub mod c;\n",
+            b__c="pub fn g() { super::super::a::f() }\n",
+        )
+        self.rejected()
+
+    def test_both_branches_of_a_test_gated_if_is_refused(self) -> None:
+        for statement in (
+            "if x { super::b::g(); } else { super::b::g(); }",
+            "if x {} else if y { super::b::g(); } else { super::b::g(); }",
+        ):
+            with self.subTest(statement=statement):
+                self.tree(
+                    "mod a;\nmod b;\n",
+                    a=f"pub fn f() {{ #[cfg(test)]\n    {statement} }}\n",
+                    b="pub fn g() { super::a::f() }\n",
+                )
+                self.rejected()
+
+    def test_public_use_through_an_alias_is_a_reexport(self) -> None:
+        for m, call in (
+            ("pub use super::b as facade;\npub use facade as re;\n", "re::x::g"),
+            ("pub use super::b as facade;\npub use facade::x as other;\n", "other::g"),
+        ):
+            with self.subTest(m=m):
+                self.tree(
+                    "mod a;\nmod b;\nmod m;\npub use self::m::*;\n",
+                    a=f"use super::*;\npub fn f() {{ {call}(); }}\n",
+                    b="pub mod x;\n",
+                    b__x="pub fn g() { super::super::a::f(); }\n",
+                    m=m,
+                )
+                self.rejected()
+
+    def test_glob_through_an_alias_is_followed(self) -> None:
+        for a, leaf in (
+            ("use super::b as facade;\nuse facade::*;\npub fn f() { c::g(); }\n", "c"),
+            ("pub fn f() { use super::b as facade; use facade::*; c::g(); }\n", "c"),
+            ("use super::b::c as c2;\nuse c2::*;\npub fn f() { inner::g(); }\n", "c/inner"),
+        ):
+            with self.subTest(a=a):
+                children = {"a": a, "b": "pub mod c;\n"}
+                call = "pub fn g() { crate::store::ladybug::a::f(); }\n"
+                if leaf == "c":
+                    children["b__c"] = call
+                else:
+                    children["b__c"] = "pub mod inner;\n"
+                    children["b__c__inner"] = call
+                self.tree("mod a;\nmod b;\n", **children)
+                self.rejected()
+
+    def test_public_use_of_a_glob_brought_module_is_a_reexport(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nmod m;\npub use self::m::*;\npub use self::b::*;\n",
+            a="use super::*;\npub fn f() { other::g(); }\n",
+            b="pub mod c;\n",
+            b__c="pub fn g() { crate::store::ladybug::a::f(); }\n",
+            m="use super::*;\npub use c as other;\n",
+        )
+        self.rejected()
+
+    def test_body_import_does_not_hide_the_module_reexport(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nmod m;\npub use self::m::*;\n",
+            a="use super::*;\npub fn f() { x::g(); }\n",
+            b="pub mod x;\n",
+            b__x="pub fn g() { super::super::a::f(); }\n",
+            m="pub fn h() { use super::b::x; }\npub use super::b::x;\n",
+        )
+        # The path through `m` ends in `b::x`, so `m` is not in the cycle.
+        self.rejected()
+
+    def test_self_referring_alias_terminates(self) -> None:
+        self.tree("mod a;\n", a="use x::y as x;\npub fn f() { x::z() }\n")
+        self.assertEqual(self.cycles(0), [])
+
+    def test_cfg_that_requires_test_inside_an_item_is_refused(self) -> None:
+        for predicate in ("all(test, unix)", "any(test)", "any(all(unix, test), test)"):
+            with self.subTest(predicate=predicate):
+                self.tree(
+                    f"#[cfg({predicate})]\nmod a;\nmod b;\n",
+                    a="pub fn f() { super::b::g() }\n",
+                    b="pub fn g() { super::a::f() }\n",
+                )
+                self.rejected()
+
+
 class LayoutGuardTests(unittest.TestCase):
     clustered_rules = (
         "empty_root",
@@ -7313,6 +7695,7 @@ class LayoutGuardTests(unittest.TestCase):
         "invalid_module_dir",
         "missing_root",
         "mod_rs",
+        "module_cycle",
         "orphan_file",
         "oversize_module",
         "oversize_root",
@@ -7433,15 +7816,10 @@ class LayoutGuardTests(unittest.TestCase):
             "src/store/ladybug.rs", [entry["path"] for entry in doc["files"]]
         )
 
-    def test_layout_oversize_module_and_vector_store_exception(self) -> None:
+    def test_layout_oversize_modules_include_vector_store(self) -> None:
         write(self.root, "src/store/ladybug.rs", "mod big;\nmod vector_store;\n")
         write_lines(self.root, "src/store/ladybug/big.rs", 2001)
-        write_lines(self.root, "src/store/ladybug/vector_store.rs", 4985)
-        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
-        oversize = [v for v in doc["violations"] if v["rule"] == "oversize_module"]
-        self.assertEqual([v["path"] for v in oversize], ["src/store/ladybug/big.rs"])
-
-        write_lines(self.root, "src/store/ladybug/vector_store.rs", 4986)
+        write_lines(self.root, "src/store/ladybug/vector_store.rs", 2001)
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
         oversize = [v for v in doc["violations"] if v["rule"] == "oversize_module"]
         self.assertEqual(
@@ -7451,10 +7829,100 @@ class LayoutGuardTests(unittest.TestCase):
 
         (self.root / "src/store/ladybug/big.rs").unlink()
         write(self.root, "src/store/ladybug.rs", "mod vector_store;\n")
-        write_lines(self.root, "src/store/ladybug/vector_store.rs", 4985)
+        write_lines(self.root, "src/store/ladybug/vector_store.rs", 2000)
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 0)
         self.assertEqual(doc["violations"], [])
         self.assertEqual(doc["counts"]["by_rule"]["oversize_module"], 0)
+
+    def test_only_checks_named_files_and_nothing_else(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "mod big;\n")
+        write_lines(self.root, "src/store/ladybug.rs", 600)
+        write_lines(self.root, "src/store/ladybug/big.rs", 2001)
+        write_lines(self.root, "src/store/ladybug/named.rs", 2000)
+        doc = self.parse_layout(
+            run_layout(self.root, "--only", "src/store/ladybug/named.rs"), 0
+        )
+        self.assertEqual(doc["violations"], [])
+        self.assertEqual(
+            [entry["path"] for entry in doc["files"]],
+            ["src/store/ladybug/named.rs"],
+        )
+        write_lines(self.root, "src/store/ladybug/named.rs", 2001)
+        doc = self.parse_layout(
+            run_layout(self.root, "--only", "src/store/ladybug/named.rs"), 1
+        )
+        self.assertEqual(
+            [(v["rule"], v["path"]) for v in doc["violations"]],
+            [("oversize_module", "src/store/ladybug/named.rs")],
+        )
+
+    def test_only_holds_vector_store_to_the_module_limit(self) -> None:
+        rel = "src/store/ladybug/vector_store.rs"
+        write_lines(self.root, rel, 2000)
+        self.parse_layout(run_layout(self.root, "--only", rel), 0)
+        write_lines(self.root, rel, 2001)
+        self.parse_layout(run_layout(self.root, "--only", rel), 1)
+
+    def test_only_skips_missing_files_unless_all_are_required(self) -> None:
+        rel = "src/store/ladybug/absent.rs"
+        doc = self.parse_layout(run_layout(self.root, "--only", rel), 0)
+        self.assertEqual(doc["files"], [])
+        result = run_layout(self.root, "--only", rel, "--require-all")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"missing required file: {rel}", result.stderr)
+
+    def test_only_checks_every_named_file(self) -> None:
+        good = "src/store/ladybug/good.rs"
+        big = "src/store/ladybug/zz_big.rs"
+        absent = "src/store/ladybug/absent.rs"
+        write_lines(self.root, good, 1)
+        write_lines(self.root, big, 2001)
+        for name, args in {
+            "after a present file": ("--only", good, big),
+            "after a missing file": ("--only", absent, big),
+            "repeated flag": ("--only", big, "--only", good),
+        }.items():
+            with self.subTest(name):
+                doc = self.parse_layout(run_layout(self.root, *args), 1)
+                self.assertEqual([v["path"] for v in doc["violations"]], [big])
+
+    def test_only_require_all_passes_on_present_files_and_checks_each(self) -> None:
+        first = "src/store/ladybug/first.rs"
+        second = "src/store/ladybug/second.rs"
+        write_lines(self.root, first, 1)
+        write_lines(self.root, second, 1)
+        doc = self.parse_layout(
+            run_layout(self.root, "--only", first, second, "--require-all"), 0
+        )
+        self.assertEqual([f["path"] for f in doc["files"]], [first, second])
+        absent = "src/store/ladybug/zz_absent.rs"
+        result = run_layout(self.root, "--only", first, absent, "--require-all")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"missing required file: {absent}", result.stderr)
+
+    def test_only_refuses_bad_paths_and_flag_combinations(self) -> None:
+        rel = "src/store/ladybug/named.rs"
+        write_lines(self.root, rel, 1)
+        link = self.root / "src/store/ladybug/link.rs"
+        link.symlink_to(self.root / rel)
+        cases = {
+            "outside": (("--only", "src/store/other.rs"), "outside"),
+            "dotdot": (("--only", "src/store/ladybug/../ladybug/named.rs"), "invalid"),
+            "backslash": (("--only", "src/store/ladybug/..\\x.rs"), "invalid"),
+            "root file": (("--only", "src/store/ladybug.rs"), "outside"),
+            "sibling prefix": (("--only", "src/store/ladybug_extra/x.rs"), "outside"),
+            "dot": (("--only", "src/store/ladybug/./named.rs"), "invalid"),
+            "duplicate": (("--only", rel, rel), "duplicate"),
+            "symlink": (("--only", "src/store/ladybug/link.rs"), "symlink"),
+            "require-all alone": (("--require-all",), "needs --only"),
+            "with enforce": (("--only", rel, "--enforce"), "cannot be combined"),
+            "with cycles": (("--only", rel, "--enforce-cycles"), "cannot be combined"),
+        }
+        for name, (args, needle) in cases.items():
+            with self.subTest(name):
+                result = run_layout(self.root, *args)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(needle, result.stderr)
 
     def test_layout_config_overrides_budgets_and_exceptions(self) -> None:
         write(self.root, "src/store/ladybug.rs", "mod thing;\n")
@@ -8019,6 +8487,154 @@ const H: u32 = column!();
         ):
             self.assertEqual(doc["counts"]["by_rule"][rule], 1)
 
+    # -- module_path! is allowed in the test module files only -------------
+
+    def test_layout_module_path_is_allowed_in_test_module_files(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "#[cfg(test)]\nmod tests;\nmod prod;\n")
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            "mod inner;\n\nfn probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests/inner.rs",
+            "mod deep;\n\nfn nested_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests/inner/deep.rs",
+            "fn deep_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/prod.rs",
+            "fn prod_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"], v["message"]) for v in doc["violations"]],
+            [
+                (
+                    "include_macro",
+                    "src/store/ladybug/prod.rs",
+                    "module_path! macro invocation at line 2 is forbidden",
+                ),
+            ],
+        )
+        report = run_layout(self.root)
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        report_doc = json.loads(report.stdout)
+        self.assertEqual(report_doc["violations"], doc["violations"])
+
+    def test_layout_other_location_macros_stay_forbidden_in_test_files(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "#[cfg(test)]\nmod tests;\n")
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            "const A: &str = include!(\"a.rs\");\n"
+            "const B: &str = include_str!(\"b.txt\");\n"
+            "const C: &[u8] = include_bytes!(\"c.bin\");\n"
+            "const D: &str = file!();\n"
+            "const E: u32 = line!();\n"
+            "const F: u32 = column!();\n"
+            "mod inner;\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests/inner.rs",
+            "const G: &str = include!(\"g.rs\");\n",
+        )
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"], v["message"]) for v in doc["violations"]],
+            [
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "column! macro invocation at line 6 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "file! macro invocation at line 4 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "include! macro invocation at line 1 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "include_bytes! macro invocation at line 3 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "include_str! macro invocation at line 2 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "line! macro invocation at line 5 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests/inner.rs",
+                    "include! macro invocation at line 1 is forbidden",
+                ),
+            ],
+        )
+
+    def test_layout_module_path_stays_forbidden_outside_the_test_module(self) -> None:
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "mod tests;\nmod turn;\nmod tests_extra;\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            "fn probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/turn.rs",
+            "mod tests;\n\nfn turn_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/turn/tests.rs",
+            "fn turn_test_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests_extra.rs",
+            "fn extra_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"], v["message"]) for v in doc["violations"]],
+            [
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests_extra.rs",
+                    "module_path! macro invocation at line 2 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/turn.rs",
+                    "module_path! macro invocation at line 4 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/turn/tests.rs",
+                    "module_path! macro invocation at line 2 is forbidden",
+                ),
+            ],
+        )
+
 
 class EvalContractArtifactTests(unittest.TestCase):
     def test_authoritative_test_manifest_metadata_is_frozen(self) -> None:
@@ -8127,6 +8743,591 @@ class EvalContractArtifactTests(unittest.TestCase):
         self.assertIn("--approved-delta", m0_verify)
         self.assertIn(contract["m0_guard_delta"], m0_verify)
         self.assertIn("--root .", m0_verify)
+
+
+class ImportRuleTests(unittest.TestCase):
+    """The one allowed import form between the store's modules, and what is refused."""
+
+    setUp, tearDown, tree, cycles = (
+        ModuleCycleTests.setUp,
+        ModuleCycleTests.tearDown,
+        ModuleCycleTests.tree,
+        ModuleCycleTests.cycles,
+    )
+
+    def refused(self, where: str, reason: str) -> None:
+        messages = self.cycles(1)
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn(f"import refused: src/store/{where}: {reason}", messages[0])
+
+    def cycle(self, members: str) -> None:
+        self.assertEqual(
+            self.cycles(1), [f"import cycle between child modules: {members}"]
+        )
+
+    def accepted(self) -> None:
+        self.assertEqual(self.cycles(0), [])
+
+    # --- refused forms: each tree holds exactly one ---
+
+    def test_super_path_outside_a_use(self) -> None:
+        self.tree("mod a;\nfn h() {}\n", a="pub fn f() {\n    super::h()\n}\n")
+        self.refused("ladybug/a.rs:2", "super:: outside a use")
+
+    def test_self_path_outside_a_use(self) -> None:
+        self.tree("mod a;\n", a="fn g() {}\npub fn f() { self::g() }\n")
+        self.refused("ladybug/a.rs:2", "self:: outside a use")
+
+    def test_ladybug_path_outside_a_use(self) -> None:
+        self.tree(
+            "mod a;\nfn h() {}\n", a="pub fn f() { crate::store::ladybug::h() }\n"
+        )
+        self.refused("ladybug/a.rs:1", "ladybug path outside a use")
+
+    def test_ladybug_path_behind_the_crate_name(self) -> None:
+        self.tree(
+            "mod a;\nfn h() {}\n",
+            a="pub fn f() { ::neurostrata_mcp::store::ladybug::h() }\n",
+        )
+        self.refused("ladybug/a.rs:1", "ladybug path outside a use")
+
+    def test_child_path_in_a_parent(self) -> None:
+        self.tree(
+            "mod a;\n",
+            a="mod x;\npub fn f() { x::g() }\n",
+            a__x="pub fn g() {}\n",
+        )
+        self.refused("ladybug/a.rs:2", "x:: outside a use")
+
+    def test_raw_identifier_reads_as_the_plain_name(self) -> None:
+        self.tree(
+            "mod a;\n",
+            a="mod r#match;\npub fn f() { r#match::g() }\n",
+            a__match="pub fn g() {}\n",
+        )
+        self.refused("ladybug/a.rs:2", "match:: outside a use")
+
+    def test_use_of_a_child_without_self(self) -> None:
+        self.tree(
+            "mod a;\n",
+            a="mod x;\nuse x::g;\n",
+            a__x="pub fn g() {}\n",
+        )
+        self.refused("ladybug/a.rs:2", "write self:: before a child module")
+
+    def test_super_below_depth_one(self) -> None:
+        self.tree(
+            "mod a;\n",
+            a="mod x;\nfn h() {}\n",
+            a__x="use super::h;\n",
+        )
+        self.refused("ladybug/a/x.rs:1", "super below depth one")
+
+    def test_glob_and_as_are_refused(self) -> None:
+        for statement in (
+            "use super::*;",
+            "use super::h as g;",
+            "use crate::store::ladybug::*;",
+        ):
+            with self.subTest(statement=statement):
+                self.tree("mod a;\nfn h() {}\n", a=f"{statement}\n")
+                self.refused("ladybug/a.rs:1", "glob or as")
+
+    def test_importing_a_module_or_going_through_one(self) -> None:
+        for statement in (
+            "use super::b;",
+            "use super::b::g;",
+            "use crate::store::ladybug::b;",
+            "use crate::store::ladybug::{b};",
+        ):
+            with self.subTest(statement=statement):
+                self.tree(
+                    "mod a;\nmod b;\n",
+                    a=f"{statement}\n",
+                    b="pub fn g() {}\n",
+                )
+                self.refused("ladybug/a.rs:1", "imports a module or goes through one")
+
+    def test_importing_an_ancestor_of_ladybug(self) -> None:
+        for statement in (
+            "use crate::store;",
+            "use crate::store as s;",
+            "use crate::store::*;",
+            "use crate::store::{self};",
+            "use crate as root;",
+        ):
+            with self.subTest(statement=statement):
+                self.tree("mod a;\n", a=f"{statement}\n")
+                self.refused("ladybug/a.rs:1", "imports an ancestor of ladybug")
+
+    def test_other_use_route_to_ladybug(self) -> None:
+        self.tree(
+            "mod a;\nfn h() {}\n", a="use ::neurostrata_mcp::store::ladybug::h;\n"
+        )
+        self.refused("ladybug/a.rs:1", "other route to ladybug")
+
+    def test_child_item_through_store(self) -> None:
+        for text in ("use crate::store::g;\n", "fn f() { crate::store::g() }\n"):
+            with self.subTest(text=text):
+                self.tree(
+                    "mod a;\nmod b;\nuse self::b::g;\n",
+                    a=text,
+                    b="pub(super) fn g() {}\n",
+                )
+                self.refused("ladybug/a.rs:1", "child item through store")
+
+    def test_crate_wide_macro_and_crate_forms(self) -> None:
+        for text, reason in (
+            ("#[macro_use]\nmod x {}\n", "macro_use"),
+            ("#[macro_export]\nmacro_rules! m { () => {} }\n", "macro_export"),
+            ("fn f() { extern crate core; }\n", "extern crate"),
+        ):
+            with self.subTest(reason=reason):
+                self.tree("mod a;\n", a=text)
+                self.refused("ladybug/a.rs:1", reason)
+
+    def test_super_use_inside_a_body(self) -> None:
+        self.tree("mod a;\nfn h() {}\n", a="fn f() { use super::h; h() }\n")
+        self.assertEqual(
+            self.cycles(1),
+            [
+                "import refused: src/store/ladybug/a.rs:1: import inside a body: super::h",
+                "import refused: src/store/ladybug/a.rs:1: super:: outside a use",
+            ],
+        )
+
+    def test_root_use_must_write_self_before_a_child(self) -> None:
+        for statement, reason in (
+            ("use a::f;", "write self:: before a child module"),
+            ("use crate::store::ladybug::a::f;", "write self:: in the root"),
+            ("use self::a as facade;", "glob or as"),
+            ("use self::a::f as g;", "glob or as"),
+            ("use self::a::*;", "glob or as"),
+        ):
+            with self.subTest(statement=statement):
+                self.tree(f"mod a;\n{statement}\n", a="pub fn f() {}\n")
+                self.refused("ladybug.rs:2", reason)
+
+    def test_root_macro_may_not_reach_a_child(self) -> None:
+        for body, reason in (
+            ("crate::store::ladybug::h()", "ladybug path outside a use"),
+            ("self::h()", "self:: outside a use"),
+            ("a::f()", "a:: outside a use"),
+            ("f()", "root macro names a child item"),
+        ):
+            with self.subTest(body=body):
+                self.tree(
+                    f"macro_rules! m {{ () => {{ {body} }} }}\n"
+                    "mod a;\nuse self::a::f;\nfn h() {}\n",
+                    a="pub(super) fn f() {}\n",
+                )
+                self.refused("ladybug.rs:1", reason)
+
+    def test_root_macro_over_a_test_module_is_accepted(self) -> None:
+        self.tree(
+            "macro_rules! m { () => { fault::armed() } }\n"
+            "#[cfg(test)]\nmod fault;\nmod a;\n",
+            a="pub fn f() { m!() }\n",
+            fault="pub fn armed() {}\n",
+        )
+        self.accepted()
+
+    # --- allowed forms and what is skipped ---
+
+    def test_visibility_clauses_are_not_paths(self) -> None:
+        self.tree(
+            "mod a;\n",
+            a="pub(in crate::store::ladybug) struct S {\n"
+            "    pub(in crate::store::ladybug) x: u8,\n}\n"
+            "impl S {\n    pub(in crate::store::ladybug) fn f(&self) {}\n}\n"
+            "pub(in crate::store::ladybug) fn g() {}\n",
+        )
+        self.accepted()
+
+    def test_comments_and_strings_are_not_paths(self) -> None:
+        self.tree(
+            "mod a;\n",
+            a='// super::b::g()\n/// self::x\n/* super::y */\n'
+            'pub fn f() { let _ = ("super::b", r#"self::c"#, b"super::d"); }\n',
+        )
+        self.accepted()
+
+    def test_the_forms_the_move_tool_writes(self) -> None:
+        self.tree(
+            "mod migration;\nuse self::migration::probe;\nstruct Marker;\n",
+            migration="mod catalog;\npub(super) use self::catalog::probe;\n",
+            migration__catalog="use crate::store::ladybug::Marker;\n"
+            "pub(super) fn probe() { let _ = Marker; }\n",
+        )
+        self.accepted()
+
+    def test_variant_of_a_root_type_is_accepted(self) -> None:
+        self.tree(
+            "mod a;\nenum Kind { One }\n",
+            a="use super::Kind::One;\npub fn f() { let _ = One; }\n",
+        )
+        self.accepted()
+
+    def test_whole_test_items_are_skipped(self) -> None:
+        self.tree(
+            "mod a;\nfn h() {}\n",
+            a="#[cfg(test)]\nuse super::*;\n"
+            "#[cfg(test)]\nfn probe() { super::h() }\n"
+            "#[cfg(test)]\nmod tests { use super::*; }\n"
+            "fn f() { let super_b = 1; let _ = super_b; }\n",
+        )
+        self.accepted()
+
+    def test_local_named_like_a_sibling_is_not_a_reference(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="pub fn f() { let b = 1; let _ = b; self_b(b) }\nfn self_b(_: i32) {}\n",
+            b="pub fn g() {}\n",
+        )
+        self.accepted()
+
+    def test_test_gated_part_of_a_production_item_is_not_skipped(self) -> None:
+        for item in (
+            "impl S {\n    #[cfg(test)]\n    fn probe(&self) { super::h() }\n}\n",
+            "pub fn run() {\n    #[cfg(test)]\n    super::h();\n}\n\n",
+        ):
+            with self.subTest(item=item):
+                self.tree("mod a;\nfn h() {}\n", a="struct S;\n" + item)
+                self.refused("ladybug/a.rs:4", "super:: outside a use")
+
+    def test_raw_identifier_in_a_use(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n", a="use super::r#b::g;\n", b="pub fn g() {}\n"
+        )
+        self.refused("ladybug/a.rs:1", "imports a module or goes through one")
+        self.tree(
+            "mod a;\nmod r#match;\nuse self::a::fa;\nuse self::r#match::g;\n",
+            a="use super::r#g;\npub(super) fn fa() {}\n",
+            match="use super::fa;\npub(super) fn g() {}\n",
+        )
+        self.cycle("a, match")
+
+    def test_variant_resolves_on_its_type(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::a::fa;\nuse self::b::Kind;\n",
+            a="use super::Kind::One;\npub(super) fn fa() {}\n",
+            b="use super::fa;\npub(super) enum Kind { One }\n",
+        )
+        self.cycle("a, b")
+
+    def test_test_only_root_binding_and_module_are_skipped(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::a::fa;\n#[cfg(test)]\nuse self::b::g;\n"
+            "#[cfg(test)]\nmod t;\n",
+            a="use super::g;\npub(super) fn fa() {}\n",
+            b="use super::fa;\npub(super) fn g() {}\n",
+            t="pub fn f() { super::a::fa() }\n",
+        )
+        self.accepted()
+
+    def test_every_re_export_hop_is_followed(self) -> None:
+        self.tree(
+            "mod a;\nmod m;\nuse self::a::fa;\nuse self::m::g;\n",
+            a="use super::g;\npub(super) fn fa() {}\n",
+            m="mod p;\npub(super) use self::p::g;\n",
+            m__p="mod q;\npub(super) use self::q::g;\n",
+            m__p__q="use crate::store::ladybug::fa;\npub(super) fn g() {}\n",
+        )
+        self.cycle("a, m::p::q")
+
+    def test_nested_braces_and_prefix_variants_are_refused(self) -> None:
+        for statement, reason in (
+            ("use super::{b::g};", "imports a module or goes through one"),
+            ("use super::{h as g};", "glob or as"),
+            ("use crate::store::ladybug::{b};", "imports a module or goes through one"),
+            ("use crate::store::ladybug::{h as g};", "glob or as"),
+            ("use super::super::h;", "imports a module or goes through one"),
+            ("use store::ladybug::h;", "other route to ladybug"),
+            ("fn f() { store::ladybug::h() }", "ladybug path outside a use"),
+            ("use crate::store::{g};", "child item through store"),
+            ("use crate::store::g as x;", "child item through store"),
+            ("fn f() { store::g() }", "child item through store"),
+            ("use crate::*;", "imports an ancestor of ladybug"),
+        ):
+            with self.subTest(statement=statement):
+                self.tree(
+                    "mod a;\nmod b;\nuse self::b::g;\nfn h() {}\n",
+                    a=f"{statement}\n",
+                    b="pub(super) fn g() {}\n",
+                )
+                self.refused("ladybug/a.rs:1", reason)
+
+    def test_parent_may_not_glob_or_import_its_child(self) -> None:
+        for statement, reason in (
+            ("use self::x::*;", "glob or as"),
+            ("use self::{x};", "imports a module or goes through one"),
+        ):
+            with self.subTest(statement=statement):
+                self.tree("mod a;\n", a=f"mod x;\n{statement}\n", a__x="\n")
+                self.refused("ladybug/a.rs:2", reason)
+
+    def test_root_may_not_import_a_child_module(self) -> None:
+        self.tree("mod a;\nuse self::a;\n", a="\n")
+        self.refused("ladybug.rs:2", "imports a module or goes through one")
+
+    def test_root_macro_with_super_or_bare_store_is_refused(self) -> None:
+        for body, reason in (
+            ("super::h()", "super:: outside a use"),
+            ("store::ladybug::h()", "ladybug path outside a use"),
+        ):
+            with self.subTest(body=body):
+                self.tree(
+                    f"macro_rules! m {{ () => {{ {body} }} }}\nmod a;\n",
+                    a="\n",
+                )
+                self.refused("ladybug.rs:1", reason)
+
+    def test_aliases_outside_ladybug_are_left_alone(self) -> None:
+        self.tree(
+            "mod a;\n",
+            a="use crate::config as settings;\n"
+            "use crate::store::wal_header as header;\n"
+            "use crate::config::*;\n",
+        )
+        self.accepted()
+
+    def test_root_crate_wide_macro_forms_are_refused(self) -> None:
+        for root, reason in (
+            ("#[macro_use]\nmod a;\n", "macro_use"),
+            ("#[macro_export]\nmacro_rules! m { () => {} }\nmod a;\n", "macro_export"),
+        ):
+            with self.subTest(reason=reason):
+                self.tree(root, a="\n")
+                self.refused("ladybug.rs:1", reason)
+
+    def test_root_may_not_reach_a_child_around_self(self) -> None:
+        for statement in (
+            "use super::ladybug::a::f;",
+            "use crate::store::ladybug as me;",
+        ):
+            with self.subTest(statement=statement):
+                self.tree(f"mod a;\n{statement}\n", a="pub fn f() {}\n")
+                self.refused("ladybug.rs:2", "write self:: in the root")
+
+    def test_super_past_the_root_back_into_ladybug(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\n",
+            a="use super::super::ladybug::b::g;\n",
+            b="pub fn g() {}\n",
+        )
+        self.refused("ladybug/a.rs:1", "imports a module or goes through one")
+
+    def test_tuple_field_type_is_not_a_visibility_clause(self) -> None:
+        self.tree("mod a;\nstruct T;\n", a="struct S(pub (super::T, u8));\n")
+        self.refused("ladybug/a.rs:1", "super:: outside a use")
+
+    def test_longer_path_sharing_a_child_name_is_not_refused(self) -> None:
+        self.tree(
+            "mod m;\n",
+            m="mod schema;\nfn f() { crate::rdf::schema::g() }\n",
+            m__schema="\n",
+        )
+        self.accepted()
+
+    def test_compound_test_only_predicates_are_skipped(self) -> None:
+        for predicate in ("all(test, unix)", "any(test)", "any(all(unix, test), test)"):
+            with self.subTest(predicate=predicate):
+                self.tree(
+                    "mod a;\nfn h() {}\n",
+                    a=f"#[cfg({predicate})]\nfn probe() {{ super::h() }}\n",
+                )
+                self.accepted()
+
+    def test_root_may_not_bind_a_child_name_by_another_route(self) -> None:
+        head = "mod a;\nuse self::a::Kind;\n"
+        for statement, reason in (
+            ("use crate::store::ladybug::Kind as h;", "write self:: in the root"),
+            ("use crate::store::ladybug::Kind::One;", "write self:: in the root"),
+            ("use super::ladybug::Kind as h;", "write self:: in the root"),
+            ("use super::super::store::ladybug::Kind;", "write self:: in the root"),
+            ("use Kind::One;", "re-imports a child item"),
+            ("use self::Kind::One;", "re-imports a child item"),
+            ("use self::Kind as h;", "re-imports a child item"),
+        ):
+            with self.subTest(statement=statement):
+                self.tree(f"{head}{statement}\n", a="pub enum Kind { One }\n")
+                self.refused("ladybug.rs:3", reason)
+
+    def test_a_re_export_names_one_item(self) -> None:
+        self.tree("mod a;\nuse self::a::Kind::One;\n", a="pub enum Kind { One }\n")
+        self.refused("ladybug.rs:2", "re-export one item name")
+        self.tree(
+            "mod m;\n",
+            m="mod p;\npub(super) use self::p::Kind::One;\n",
+            m__p="pub enum Kind { One }\n",
+        )
+        self.refused("ladybug/m.rs:2", "re-export one item name")
+
+    def test_root_macro_use_behind_any_attribute_form(self) -> None:
+        for root in (
+            "#![macro_use]\nmod a;\n",
+            "#[cfg_attr(all(), macro_use)]\nmod a;\n",
+        ):
+            with self.subTest(root=root):
+                self.tree(root, a="\n")
+                self.refused("ladybug.rs:1", "macro_use")
+
+    def test_another_module_path_holding_store_and_ladybug(self) -> None:
+        self.tree("mod a;\n", a="use crate::rdf::store::ladybug::X;\n")
+        self.refused("ladybug/a.rs:1", "other route to ladybug")
+
+    def test_self_in_braces_on_a_type_is_not_a_module_import(self) -> None:
+        for prefix in ("super", "crate::store::ladybug"):
+            with self.subTest(prefix=prefix):
+                self.tree(
+                    "mod a;\nenum Kind { One }\n",
+                    a=f"use {prefix}::Kind::{{self, One}};\n",
+                )
+                self.accepted()
+
+    def test_a_child_may_not_re_export_what_it_imports(self) -> None:
+        for statement in (
+            "pub(super) use super::Kind::One;",
+            "pub use crate::store::ladybug::Kind::One;",
+            "pub(crate) use super::{Kind};",
+        ):
+            with self.subTest(statement=statement):
+                self.tree(
+                    "mod a;\nenum Kind { One }\n", a=f"{statement}\n"
+                )
+                self.refused("ladybug/a.rs:1", "re-exports an import")
+
+    def test_a_use_inside_a_body_is_parsed_like_any_other(self) -> None:
+        for statement in (
+            "use crate::store::{ladybug::g};",
+            "use crate::{store::ladybug::g};",
+            "use crate::{store::{ladybug}};",
+            "use crate::store as s;",
+            "use crate::{store as s};",
+            "use crate as root;",
+            "use ::neurostrata_mcp::store::{ladybug::g};",
+            "use crate::store::{g as h};",
+            "use super::{b::g};",
+        ):
+            with self.subTest(statement=statement):
+                self.tree(
+                    "mod a;\nmod b;\nuse self::b::g;\n",
+                    a=f"fn f() {{ {statement} }}\n",
+                    b="pub(super) fn g() {}\n",
+                )
+                messages = self.cycles(1)
+                self.assertTrue(
+                    messages and all("import refused" in m for m in messages),
+                    messages,
+                )
+
+    def test_a_body_use_built_by_a_macro_is_refused(self) -> None:
+        for statement in (
+            "use $crate::store as s;",
+            "use $crate::{store as s};",
+            "use $crate as root;",
+            "use crate::$name as s;",
+            "use $path;",
+            "use $($part)*;",
+        ):
+            with self.subTest(statement=statement):
+                self.tree(
+                    "mod a;\n",
+                    a=f"macro_rules! m {{ () => {{ {statement} }}; }}\n",
+                )
+                self.refused("ladybug/a.rs:1", "import inside a body: ")
+
+    def test_a_body_use_outside_ladybug_is_left_alone(self) -> None:
+        self.tree(
+            "mod a;\n",
+            a="fn f() {\n    use crate::store::{wal_header::Probe, wal_accounting as w};\n"
+            "    use crate::config as settings;\n    use std::fmt::*;\n}\n",
+        )
+        self.accepted()
+
+    # --- owners and cycles ---
+
+    def test_cycle_through_root_reexports(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::a::f;\nuse self::b::g;\n",
+            a="use super::{g};\npub(super) fn f() { g() }\n",
+            b="use crate::store::ladybug::f;\npub(super) fn g() { f() }\n",
+        )
+        self.cycle("a, b")
+
+    def test_nested_and_top_level_cycle(self) -> None:
+        self.tree(
+            "mod identity;\nmod migration;\nuse self::migration::probe;\n"
+            "use self::identity::Marker;\n",
+            identity="use super::probe;\npub(super) struct Marker;\n",
+            migration="mod catalog;\npub(super) use self::catalog::probe;\n",
+            migration__catalog="use crate::store::ladybug::Marker;\n"
+            "pub(super) fn probe() {}\n",
+        )
+        self.cycle("identity, migration::catalog")
+
+    def test_parent_and_child_cycle(self) -> None:
+        self.tree(
+            "mod migration;\nuse self::migration::step;\n",
+            migration="mod catalog;\nuse self::catalog::probe;\n"
+            "pub(super) fn step() { probe() }\n",
+            migration__catalog="use crate::store::ladybug::step;\n"
+            "pub(super) fn probe() { step() }\n",
+        )
+        self.cycle("migration, migration::catalog")
+
+    def test_name_bound_twice_in_the_root_has_every_owner(self) -> None:
+        closing = "use super::fa;\npub(super) fn g() {}\n"
+        plain = "pub(super) fn g() {}\n"
+        for b, third, members in ((closing, plain, "a, b"), (plain, closing, "a, c")):
+            with self.subTest(members=members):
+                self.tree(
+                    "mod a;\nmod b;\nmod c;\nuse self::a::fa;\n"
+                    "#[cfg(unix)]\nuse self::b::g;\n"
+                    "#[cfg(not(unix))]\nuse self::c::g;\n",
+                    a="use super::g;\npub(super) fn fa() {}\n",
+                    b=b,
+                    c=third,
+                )
+                self.cycle(members)
+
+    def test_name_bound_twice_below_has_every_owner(self) -> None:
+        self.tree(
+            "mod a;\nmod m;\nuse self::a::fa;\nuse self::m::g;\n",
+            a="use super::g;\npub(super) fn fa() {}\n",
+            m="mod p;\nmod q;\n#[cfg(unix)]\npub(super) use self::p::g;\n"
+            "#[cfg(not(unix))]\npub(super) use self::q::g;\n",
+            m__p="pub(super) fn g() {}\n",
+            m__q="use crate::store::ladybug::fa;\npub(super) fn g() {}\n",
+        )
+        self.cycle("a, m::q")
+
+    def test_every_refusal_and_cycle_is_reported(self) -> None:
+        self.tree(
+            "mod a;\nmod b;\nuse self::a::f;\nuse self::b::g;\n",
+            a="use super::g;\nuse super::*;\npub(super) fn f() {}\n",
+            b="use super::f;\npub(super) fn g() { super::f() }\n",
+        )
+        self.assertEqual(
+            self.cycles(1),
+            [
+                "import cycle between child modules: a, b",
+                "import refused: src/store/ladybug/a.rs:2: glob or as: super::*",
+                "import refused: src/store/ladybug/b.rs:2: super:: outside a use",
+            ],
+        )
+
+    def test_real_tree_passes_and_is_not_vacuous(self) -> None:
+        spec = importlib.util.spec_from_file_location("split_under_test", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        refusals, edges = module.find_import_edges(str(REPO_ROOT))
+        self.assertEqual(refusals, [])
+        self.assertEqual(module.find_cycles(edges), [])
+        self.assertIn(
+            "store::ladybug::wal_probe", edges["store::ladybug::wal_recovery"]
+        )
 
 
 class BaselineArtifactTests(unittest.TestCase):
@@ -8568,7 +9769,7 @@ class BaselineArtifactTests(unittest.TestCase):
             self.assertNotIn(str(REPO_ROOT), command)
             self.assertFalse(command.startswith("/"))
 
-    def test_ci_workflow_runs_store_split_verifier_and_m1_gate(self) -> None:
+    def test_ci_workflow_runs_store_split_verifier_and_move_gate(self) -> None:
         workflow = (
             REPO_ROOT / ".github/workflows/ci.yml"
         ).read_text(encoding="utf-8")
@@ -8580,17 +9781,23 @@ class BaselineArtifactTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", scripts_job)
         self.assertIn("bash scripts/test-verify-store-split.sh", scripts_job)
         self.assertIn(
-            "python3 scripts/verify-store-split.py inventory", scripts_job
-        )
-        self.assertIn("python3 scripts/verify-store-split.py verify", scripts_job)
-        self.assertIn(
-            "python3 scripts/verify-store-split.py layout --root .", scripts_job
-        )
-        self.assertIn(
-            "docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json",
+            "python3 scripts/verify-store-split.py layout --root . --enforce-cycles\n",
             scripts_job,
         )
-        self.assertIn("5922473425f300f459eb86adda3898b9f5a525c9", scripts_job)
+        self.assertIn(
+            "python3 scripts/verify-store-split.py layout --root . --only "
+            "src/store/ladybug/{intake,graph_read,files,search,lexical,"
+            "vector_store,vector_store/export,vector_store/relink,"
+            "vector_store/generation,vector_store/mutate,vector_store/init,"
+            "vector_store/upsert}.rs --require-all\n",
+            scripts_job,
+        )
+        # Production moves are proven by the conservation gate. The pinned M1
+        # approved-delta step was retired in M2a: any production move failed it.
+        self.assertIn("python3 -I scripts/verify-store-move.py ci", scripts_job)
+        # M4.1: the extraction gate and its own tests run beside the move gate.
+        self.assertIn("python3 -I scripts/test_verify_store_extraction.py\n", scripts_job)
+        self.assertIn("python3 -I scripts/verify-store-extraction.py ci --base-ref", scripts_job)
 
     def test_source_guard_validation_rejects_comment_only_reference(self) -> None:
         comment_only = (

@@ -333,6 +333,8 @@ neurostrata-mcp bus-metrics
 
 All `tracing` output goes to **stderr**, never stdout. Stdout is the MCP stdio channel, so a log line there would corrupt the protocol; the process installs one subscriber at startup with ANSI escapes off, and a second install is a no-op. `RUST_LOG` sets the filter. When it is unset or cannot be parsed (for example `RUST_LOG=neurostrata_mcp=lolwut`), the filter falls back to `info` rather than failing startup or going silent.
 
+On Linux and macOS, crash breadcrumbs are files, not log lines: they go to a `crash` folder beside the database ([Crash Recovery & WAL Integrity](ops/crashes.md)).
+
 ```bash
 RUST_LOG=debug neurostrata-mcp status
 ```

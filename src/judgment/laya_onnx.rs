@@ -2859,8 +2859,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Whether this Windows account may not create symlinks (error 1314), which
+    /// the bundle swap needs. Says so past the test harness's output capture.
+    fn symlinks_refused(test: &str) -> bool {
+        #[cfg(windows)]
+        {
+            use std::io::Write as _;
+            let dir = tempfile::tempdir().unwrap();
+            let refused = std::os::windows::fs::symlink_dir("target", dir.path().join("link"))
+                .is_err_and(|e| e.raw_os_error() == Some(1314));
+            if refused {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "SKIPPED {test}: this account may not create symlinks; turn on Windows Developer Mode to run it"
+                );
+            }
+            refused
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = test;
+            false
+        }
+    }
+
     #[tokio::test]
     async fn valid_fetch_replaces_installed_bundle() {
+        if symlinks_refused("valid_fetch_replaces_installed_bundle") {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("ns-fetch-swap-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         local_registry_with_bundle(
@@ -2977,6 +3004,9 @@ mod tests {
 
     #[test]
     fn interrupted_legacy_swap_recovers_installed_bundle() {
+        if symlinks_refused("interrupted_legacy_swap_recovers_installed_bundle") {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("ns-swap-recovery-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let target = root.join("bundle");
@@ -3021,6 +3051,9 @@ mod tests {
 
     #[test]
     fn interrupted_symlink_swap_cleanup_removes_old_content() {
+        if symlinks_refused("interrupted_symlink_swap_cleanup_removes_old_content") {
+            return;
+        }
         // Crash after the target was re-pointed at the new content but before
         // the old content and journal were cleaned up. Recovery must find the
         // complete bundle through the target (not a sibling manifest path) and
@@ -3068,6 +3101,9 @@ mod tests {
 
     #[test]
     fn recover_interrupted_swap_rejects_traversing_old_content() {
+        if symlinks_refused("recover_interrupted_swap_rejects_traversing_old_content") {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("ns-swap-traversal-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -3110,6 +3146,9 @@ mod tests {
 
     #[test]
     fn recover_interrupted_swap_rejects_absolute_old_content() {
+        if symlinks_refused("recover_interrupted_swap_rejects_absolute_old_content") {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("ns-swap-abs-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -3303,6 +3342,9 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_fetches_to_one_target_do_not_interleave() {
+        if symlinks_refused("concurrent_fetches_to_one_target_do_not_interleave") {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("ns-fetch-parallel-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         local_registry_with_bundle(

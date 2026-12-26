@@ -1,0 +1,110 @@
+{
+  "const:store::ladybug::identity::STORE_IDENTITY_DDL": {
+    "STORE_IDENTITY_DDL": "pub(super)"
+  },
+  "enum:store::ladybug::identity::CachedStoreState": {
+    "CachedStoreState": "pub(super)"
+  },
+  "fn:store::ladybug::identity::audit_row_identity_page": {
+    "audit_row_identity_page": "pub(super)"
+  },
+  "fn:store::ladybug::identity::classify_row_identity": {
+    "classify_row_identity": "pub(super)"
+  },
+  "fn:store::ladybug::identity::configured_embedding_descriptor_in": {
+    "configured_embedding_descriptor_in": "pub(super)"
+  },
+  "fn:store::ladybug::identity::db_alias_key": {
+    "db_alias_key": "pub(super)"
+  },
+  "fn:store::ladybug::identity::db_supplied_path": {
+    "db_supplied_path": "pub(super)"
+  },
+  "fn:store::ladybug::identity::log_row_identity_audit": {
+    "log_row_identity_audit": "pub(super)"
+  },
+  "fn:store::ladybug::identity::memory_row_count": {
+    "memory_row_count": "pub(super)"
+  },
+  "fn:store::ladybug::identity::read_store_identity_marker": {
+    "read_store_identity_marker": "pub(super)"
+  },
+  "fn:store::ladybug::identity::read_store_state_for_path": {
+    "read_store_state_for_path": "pub(super)"
+  },
+  "fn:store::ladybug::identity::write_store_identity_marker": {
+    "write_store_identity_marker": "pub(super)"
+  },
+  "impl:store::ladybug::identity::FirstWriteFlip::cached_store_state,set_cached_store_state,flip_store_state_to_data": {
+    "flip_store_state_to_data": "pub(super)"
+  },
+  "impl:store::ladybug::identity::FirstWriteMarker::descriptor,ensure_written_before_first_vector": {
+    "ensure_written_before_first_vector": "pub(super)"
+  },
+  "impl:store::ladybug::identity::LockedUnknownMigration::migrate_data_bearing": {
+    "migrate_data_bearing": "pub(super)"
+  },
+  "impl:store::ladybug::identity::LockedUnknownStamp::cached_store_state,set_cached_store_state,serving_matches_configured,attest_and_stamp,stamp_pristine_identity": {
+    "attest_and_stamp": "pub(super)"
+  },
+  "impl:store::ladybug::identity::RestartToApplyError::new,message": {
+    "new": "pub(super)"
+  },
+  "impl:store::ladybug::identity::StoreIdentityAdoption::cached_store_state,adopt": {
+    "adopt": "pub(super)"
+  },
+  "impl:store::ladybug::identity::VectorIdentityGate::check": {
+    "check": "pub(super)"
+  },
+  "struct:store::ladybug::identity::AuditInFlight": {
+    "AuditInFlight": "pub(super)",
+    ".0": "pub(super)"
+  },
+  "struct:store::ladybug::identity::FirstWriteFlip": {
+    "FirstWriteFlip": "pub(super)",
+    "dimensions": "pub(super)",
+    "embed_config_dir": "pub(super)",
+    "local_path": "pub(super)",
+    "serving": "pub(super)",
+    "skip_identity": "pub(super)",
+    "store_state": "pub(super)"
+  },
+  "struct:store::ladybug::identity::FirstWriteMarker": {
+    "FirstWriteMarker": "pub(super)",
+    "dimensions": "pub(super)",
+    "embed_config_dir": "pub(super)",
+    "fail_write": "pub(super)",
+    "provenance": "pub(super)",
+    "serving": "pub(super)",
+    "skip_identity": "pub(super)"
+  },
+  "struct:store::ladybug::identity::LockedUnknownMigration": {
+    "LockedUnknownMigration": "pub(super)",
+    "dimensions": "pub(super)",
+    "local_path": "pub(super)",
+    "serving": "pub(super)",
+    "store_state": "pub(super)"
+  },
+  "struct:store::ladybug::identity::LockedUnknownStamp": {
+    "LockedUnknownStamp": "pub(super)",
+    "dimensions": "pub(super)",
+    "embed_config_dir": "pub(super)",
+    "local_path": "pub(super)",
+    "serving": "pub(super)",
+    "store_state": "pub(super)"
+  },
+  "struct:store::ladybug::identity::StoreIdentityAdoption": {
+    "StoreIdentityAdoption": "pub(super)",
+    "fail_write": "pub(super)",
+    "local_path": "pub(super)",
+    "store_state": "pub(super)"
+  },
+  "struct:store::ladybug::identity::VectorIdentityGate": {
+    "VectorIdentityGate": "pub(super)",
+    "dimensions": "pub(super)",
+    "embed_config_dir": "pub(super)",
+    "local_path": "pub(super)",
+    "serving": "pub(super)",
+    "store_state": "pub(super)"
+  }
+}

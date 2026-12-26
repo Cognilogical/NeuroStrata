@@ -1058,6 +1058,17 @@ fn cfg_test_child_modules(text: &str) -> std::collections::BTreeSet<String> {
     modules
 }
 
+/// Whether the spawn scan reads a file below `src/store/ladybug` as
+/// production. `rel` is the path below that directory with the `.rs` suffix
+/// removed and separators normalized to `/`. A `#[cfg(test)] mod name;`
+/// child is test code as a whole, so its own file and anything under its
+/// directory are skipped; a production child is still read.
+fn is_test_child_source(rel: &str, test_children: &std::collections::BTreeSet<String>) -> bool {
+    rel.split('/')
+        .next()
+        .is_some_and(|first| test_children.contains(first))
+}
+
 #[test]
 fn cfg_test_child_modules_are_found_and_production_ones_are_not() {
     let text = "/// docs\n#[cfg(test)]\n#[allow(dead_code)]\npub(crate) mod probe;\n\
@@ -1081,6 +1092,39 @@ fn cfg_test_child_modules_are_found_and_production_ones_are_not() {
     // `pub mod` and a blank line between the attribute and the module count.
     let public = "#[cfg(test)]\n\npub mod probe;\n";
     assert!(cfg_test_child_modules(public).contains("probe"));
+}
+
+/// Item 4.2 of the M5.0 preparation design: a `#[cfg(test)] mod name;` child is
+/// test code as a whole, so the spawn scan reads neither its own file nor
+/// anything under its directory, while a production child is still read. `rel`
+/// is a path below `src/store/ladybug` with the `.rs` suffix removed.
+#[test]
+fn nested_files_of_test_modules_are_not_read_as_production() {
+    let children = cfg_test_child_modules("#[cfg(test)]\nmod tests;\nmod migration;\n");
+    // The module's own file, which the walk already skips today.
+    assert!(is_test_child_source("tests", &children));
+    // Anything under its directory, which the walk reads as production today,
+    // so the probe file M5.1 creates would be reported as an unlisted spawn.
+    assert!(is_test_child_source("tests/turn/x", &children));
+    assert!(is_test_child_source("tests/turn/busy_reads", &children));
+    // A production child is still scanned, its own file and anything below it.
+    assert!(!is_test_child_source("migration", &children));
+    assert!(!is_test_child_source("migration/step", &children));
+    assert!(!is_test_child_source("vector_store", &children));
+    assert!(!is_test_child_source("vector_store/export", &children));
+    // A sibling that only shares the prefix is not the child.
+    assert!(!is_test_child_source("tests_helper", &children));
+    assert!(!is_test_child_source("tests_helper/inner", &children));
+
+    // The real root declares `tests` and `migration`, the two cases the walk
+    // must separate once M5.1 creates `src/store/ladybug/tests/`.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/store/ladybug.rs");
+    let root = std::fs::read_to_string(root).expect("read the store root");
+    let real = cfg_test_child_modules(&root);
+    assert!(real.contains("tests"), "{real:?}");
+    assert!(!real.contains("migration"), "{real:?}");
+    assert!(is_test_child_source("tests/turn/x", &real));
+    assert!(!is_test_child_source("migration/step", &real));
 }
 
 /// Every spawn in production code names its store caller, or is listed
@@ -1109,8 +1153,9 @@ fn every_spawned_task_names_its_store_caller() {
             .strip_prefix(root.join("src/store/ladybug"))
             .ok()
             .and_then(|rest| rest.to_str())
-            .and_then(|rest| rest.strip_suffix(".rs"));
-        if child_stem.is_some_and(|stem| test_children.contains(stem)) {
+            .and_then(|rest| rest.strip_suffix(".rs"))
+            .map(|stem| stem.replace('\\', "/"));
+        if child_stem.is_some_and(|stem| is_test_child_source(&stem, &test_children)) {
             continue;
         }
         let text = std::fs::read_to_string(&file).expect("read a source file");

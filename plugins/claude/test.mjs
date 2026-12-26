@@ -17,6 +17,12 @@ import {
   under,
   writeMarker
 } from '../../tests/fixtures/root-marker-layout.mjs'
+import {
+  assertLeanPreToolUse,
+  runHookAgainstRecordingDaemon,
+  sessionReportCall,
+  sessionReportReply
+} from '../../tests/fixtures/hook-runner-daemon.mjs'
 import plugin, {
   detectTaskIntentsLocal,
   parseGuardValidate,
@@ -1610,7 +1616,8 @@ function lifecycleStandIn(mode) {
     let body = ''
     req.on('data', (c) => (body += c))
     req.on('end', () => {
-      if (req.url === '/session/event') {
+      const call = sessionReportCall(body)
+      if (call) {
         if (mode === 'hang') return
         if (typeof mode === 'number') {
           res.writeHead(mode)
@@ -1618,7 +1625,7 @@ function lifecycleStandIn(mode) {
           return
         }
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(mode))
+        res.end(JSON.stringify(sessionReportReply(call.id, mode)))
         return
       }
       res.writeHead(503)
@@ -1732,10 +1739,15 @@ test("a pending report goes out before the agent's own prefixed MCP call", async
     let body = ''
     req.on('data', (c) => (body += c))
     req.on('end', () => {
-      seen.push(req.url === '/session/event' ? JSON.parse(body) : req.url)
-      if (req.url === '/session/event') {
+      const call = sessionReportCall(body)
+      seen.push(call ? call.report : req.url)
+      if (call) {
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+        res.end(
+          JSON.stringify(
+            sessionReportReply(call.id, { ok: true, did: [], skipped: null })
+          )
+        )
         return
       }
       res.writeHead(503)
@@ -1830,4 +1842,20 @@ test('cli-hook truncation cuts on grapheme clusters (F0229)', () => {
   const keptMarks = marked.slice(0, -marker.length)
   assert.equal(keptMarks, base)
   assert.ok(!/[\u0300-\u036f]/.test(keptMarks), 'lone combining mark kept')
+})
+
+test('a PreToolUse through the runner, in the Claude Code spelling, skips the task listing and the capability probe', async () => {
+  // One process per event: the guard resolves the session's task itself.
+  const run = await runHookAgainstRecordingDaemon({
+    runner: RUNNER,
+    event: (root) => ({
+      hook_event_name: 'PreToolUse',
+      session_id: 'ses-claude-lean',
+      cwd: root,
+      tool_name: 'Bash',
+      tool_input: { command: 'cargo build' }
+    }),
+    env: (root) => ({ CLAUDE_PROJECT_DIR: root })
+  })
+  assertLeanPreToolUse(assert, run, 'ses-claude-lean')
 })

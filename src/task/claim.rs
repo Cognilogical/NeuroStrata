@@ -1703,21 +1703,12 @@ mod tests {
         let mut c = claim(100);
         let _ = end_claim(&mut c, EndReason::SessionEnded, &ts(90), None, None);
         revive(&mut c, &ts(50));
-        assert!(is_replayed_end(&c, Some(NOW - 90), false), "the old end");
-        assert!(
-            is_replayed_end(&c, Some(NOW - 90), true),
-            "a new id, still old"
-        );
-        assert!(is_replayed_end(&c, Some(NOW - 50), false), "at the revival");
-        assert!(
-            !is_replayed_end(&c, Some(NOW - 50), true),
-            "a new end in that second"
-        );
-        assert!(!is_replayed_end(&c, Some(NOW - 40), false), "a later end");
-        assert!(
-            !is_replayed_end(&c, None, false),
-            "untimed is not judged here"
-        );
+        assert!(is_replayed_end(&c, Some(NOW - 90), false), "old end");
+        assert!(is_replayed_end(&c, Some(NOW - 90), true), "new id, old");
+        assert!(is_replayed_end(&c, Some(NOW - 50), false), "at revival");
+        assert!(!is_replayed_end(&c, Some(NOW - 50), true), "new in sec");
+        assert!(!is_replayed_end(&c, Some(NOW - 40), false), "later end");
+        assert!(!is_replayed_end(&c, None, false), "untimed not judged");
     }
 
     #[test]
@@ -1731,31 +1722,25 @@ mod tests {
         }
         assert_eq!(c.last_claimed_at, Some(ts(0)));
         assert_eq!(c.earlier_claims.len(), EARLIER_CLAIMS_MAX);
-        assert_eq!(c.earlier_claims.last(), Some(&ts(1)), "the latest stay");
+        assert_eq!(c.earlier_claims.last(), Some(&ts(1)), "latest stay");
         replace_holder(&mut c, holder("B"), &ts(0), EndReason::TakenOver);
-        assert!(
-            c.last_claimed_at.is_none() && c.earlier_claims.is_empty() && c.revived_at.is_none()
-        );
+        assert!(c.last_claimed_at.is_none() && c.earlier_claims.is_empty());
+        assert!(c.revived_at.is_none());
     }
 
     #[test]
     fn a_malformed_or_absent_seen_at_is_stale() {
         let mut c = claim(10);
-        c.seen_at = Some("not a time".into());
-        assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
-        c.seen_at = None;
-        assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
+        for v in [Some("not a time".into()), None] {
+            c.seen_at = v;
+            assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
+        }
     }
 
     #[test]
     fn a_missing_task_row_is_refused_not_read_as_unclaimed() {
-        // A malformed read (metadata.task absent) must not fail open: with a
-        // Null row the gate cannot see a claim, so it refuses instead.
-        assert!(
-            refuse_non_holder(&Value::Null, Some("B"), NOW).is_some(),
-            "an unreadable task row must be refused, not treated as unheld"
-        );
-        // A real unclaimed row keeps main's behavior.
+        // Malformed read (metadata.task absent) must not fail open; refuse.
+        assert!(refuse_non_holder(&Value::Null, Some("B"), NOW).is_some());
         let row = json!({"status": "in_progress"});
         assert!(refuse_non_holder(&row, Some("B"), NOW).is_none());
     }

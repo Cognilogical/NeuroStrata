@@ -219,7 +219,6 @@ pub(crate) fn current_or_default() -> DaemonAddr {
 mod tests {
     use super::*;
     use crate::rebac::tests::{EnvGuard, HomeGuard};
-    use std::fs;
 
     fn resolved(
         cli: Option<&str>,
@@ -400,14 +399,7 @@ mod tests {
     fn live_resolution_reads_the_config_field_and_env_wins_over_it() {
         let _env = crate::test_support::env_test_lock();
         let home = HomeGuard::empty();
-        let config_dir = home.home().join(".config").join("neurostrata");
-        fs::create_dir_all(&config_dir).unwrap();
-        let config_path = config_dir.join("config.json");
-        fs::write(
-            &config_path,
-            r#"{"db_path":"test.db","daemon_addr":"127.0.0.5:34567"}"#,
-        )
-        .unwrap();
+        home.publish_config(r#"{"db_path":"test.db","daemon_addr":"127.0.0.5:34567"}"#);
         let _addr = EnvGuard::unset(ENV_ADDR);
         let _port = EnvGuard::unset(ENV_PORT);
 
@@ -425,13 +417,7 @@ mod tests {
     fn non_loopback_config_is_refused_when_resolved_live() {
         let _env = crate::test_support::env_test_lock();
         let home = HomeGuard::empty();
-        let config_dir = home.home().join(".config").join("neurostrata");
-        fs::create_dir_all(&config_dir).unwrap();
-        fs::write(
-            config_dir.join("config.json"),
-            r#"{"db_path":"test.db","daemon_addr":"0.0.0.0:34343"}"#,
-        )
-        .unwrap();
+        home.publish_config(r#"{"db_path":"test.db","daemon_addr":"0.0.0.0:34343"}"#);
         let _addr = EnvGuard::unset(ENV_ADDR);
         let _port = EnvGuard::unset(ENV_PORT);
 

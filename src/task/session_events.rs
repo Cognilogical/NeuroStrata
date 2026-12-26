@@ -1,4 +1,4 @@
-//! Session lifecycle reports, served as `POST /session/event`.
+//! Session lifecycle reports, served by the MCP tool `neurostrata_session_report`.
 //!
 //! A harness plugin reports that a session started (perhaps replacing an
 //! earlier session in the same harness process, as `/clear` does), ended, or
@@ -58,7 +58,7 @@ const OCCURRED_AT_MAX_CEILING_SECS: i64 = 86_400;
 /// A reason is a short opaque label; a longer one is cut, not refused.
 const REASON_MAX_CHARS: usize = 64;
 /// The `skipped` reason of a report whose folder the namespace does not own;
-/// the route answers it with HTTP 403.
+/// the plugin reads it as a report to drop, not to retry.
 pub const FOLDER_NOT_AUTHORIZED: &str = "folder not authorized";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,19 +261,62 @@ pub fn begin_recall_epoch(
     ledger.begin_session_epoch(&scope, start);
 }
 
-/// The HTTP status for a reply of [`handle_session_event`]: 403 for a folder
-/// the namespace does not own; 503 when the store failed a read or a write,
-/// so the plugin keeps the report and sends it again (a replay of what did
-/// land is a no-op); else 200 (a skipped report is still accepted, so the
-/// plugin does not retry what can never succeed).
-pub fn http_status(reply: &Value) -> u16 {
-    if reply.get("skipped").and_then(Value::as_str) == Some(FOLDER_NOT_AUTHORIZED) {
-        403
-    } else if reply.get("error").is_some_and(|e| !e.is_null()) {
-        503
-    } else {
-        200
+/// Applies one lifecycle report (the `report` argument of
+/// `neurostrata_session_report`): the report itself, then the recall epoch
+/// reset. The report is read leniently: a value that is not an object reads as
+/// `{}`, which is skipped with `missing namespace` and resets nothing, so a
+/// malformed report never fails the hook that sent it.
+pub(crate) async fn handle_report(
+    req: &Value,
+    store: Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
+    principal: &str,
+) -> Value {
+    let empty = json!({});
+    let req = if req.is_object() { req } else { &empty };
+    let event = SessionEvent::from_json(req);
+    let recall_only = req.get("recall_only").and_then(Value::as_bool) == Some(true);
+    if recall_only {
+        // A session the plugin does not report on (a child, another folder):
+        // its recall epoch starts over and nothing else is applied. The
+        // folder check runs first: a report from a folder the namespace does
+        // not own neither resets an epoch nor is applied (F0374).
+        return match report_namespace_checked(&event, &store).await {
+            Ok(resolved_namespace) => {
+                // As the caller, like a tool call: both must reach the
+                // same scope. Resolved to the stored namespace id so the
+                // reset reaches the scope a file touch recorded (#666 V20).
+                crate::server::as_principal(principal, || {
+                    begin_recall_epoch(&event, &resolved_namespace, delivered)
+                });
+                json!({"ok": true, "recall_only": true})
+            }
+            Err(reason) => json!({
+                "ok": reason != FOLDER_NOT_AUTHORIZED,
+                "did": [],
+                "skipped": reason,
+                "recall_only": true,
+            }),
+        };
     }
+    let reply = handle_session_event(event.clone(), store.clone(), principal).await;
+    // The reset runs only for a report the daemon did not refuse: a skipped
+    // report applies nothing, not even an epoch reset (F0374). Resolve to
+    // the stored namespace id so it reaches the scope a file touch recorded
+    // (#666 V20).
+    if reply.get("skipped").is_none_or(Value::is_null) {
+        if let Some(namespace) = event
+            .namespace
+            .as_deref()
+            .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
+        {
+            let resolved_namespace = crate::server::resolve_namespace(&store, namespace).await;
+            crate::server::as_principal(principal, || {
+                begin_recall_epoch(&event, &resolved_namespace, delivered)
+            });
+        }
+    }
+    reply
 }
 
 fn reply(did: Vec<Value>, skipped: Option<&str>) -> Value {
@@ -444,7 +487,8 @@ async fn session_authorized_for_mutation(
         return Ok(false);
     }
     // Propagate scan failures so the caller returns a retryable store error
-    // (503) instead of a skipped 200 that would discard the report.
+    // (an `error` reply, which the plugin keeps) instead of a `skipped` reply
+    // that would discard the report.
     let rows = in_progress_tasks(store, namespace, now).await?;
     // The folder is already authorized for the namespace. Require that the
     // named session actually holds an in-progress claim in this namespace so
@@ -1941,7 +1985,8 @@ pub(crate) fn handoffs_for(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    mod late_end_tests;
     use super::*;
     use crate::guard::testkit::StubEmbedder;
     use crate::traits::{Embedder, MemoryPayload};
@@ -2219,12 +2264,12 @@ mod tests {
 
     /// A store that fails its writes or its listing on demand. With
     /// `fail_write_id` set, only that one task's write fails — the partial
-    /// landing a 503 mid-report produces (P2-12).
-    struct FlakyStore {
-        inner: Arc<dyn VectorStore>,
-        fail_writes: AtomicBool,
-        fail_list: AtomicBool,
-        fail_write_id: std::sync::Mutex<Option<String>>,
+    /// landing an `error` reply mid-report produces (P2-12).
+    pub(crate) struct FlakyStore {
+        pub(crate) inner: Arc<dyn VectorStore>,
+        pub(crate) fail_writes: AtomicBool,
+        pub(crate) fail_list: AtomicBool,
+        pub(crate) fail_write_id: std::sync::Mutex<Option<String>>,
     }
 
     impl crate::traits::AsAny for FlakyStore {
@@ -2476,13 +2521,13 @@ mod tests {
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
         assert_eq!(reply["ok"], json!(false), "{reply}");
-        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(reply["error"].is_string(), "{reply}");
         assert!(claim_of(&f.store, "t-1").await.ended.is_none());
 
         flaky.fail_writes.store(false, Ordering::SeqCst);
         flaky.fail_list.store(true, Ordering::SeqCst);
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
-        assert_eq!(http_status(&reply), 503, "a failed listing: {reply}");
+        assert!(reply["error"].is_string(), "a failed listing: {reply}");
 
         flaky.fail_list.store(false, Ordering::SeqCst);
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 6).await;
@@ -3262,6 +3307,140 @@ mod tests {
         assert!(c.ended.is_none());
     }
 
+    /// The ledger scope a /mcp file touch of `session` reads, as `admin`.
+    fn report_scope(session: &str) -> crate::context::delivered::SessionScope {
+        crate::server::as_principal("admin", || {
+            crate::context::delivered::SessionScope::new(NS, session, None)
+        })
+    }
+
+    /// Marks one key as delivered to `session`, as a file touch would.
+    fn deliver_to(ledger: &crate::context::delivered::DeliveredLedger, session: &str) {
+        use crate::context::delivered::EpochStart;
+        let scope = report_scope(session);
+        ledger.begin_epoch(&scope, EpochStart::Resume);
+        ledger.mark_delivered(&scope, &["m1#abc".to_string()]);
+    }
+
+    fn is_delivered_to(ledger: &crate::context::delivered::DeliveredLedger, s: &str) -> bool {
+        ledger.is_delivered(&report_scope(s), "m1#abc")
+    }
+
+    /// A report that is not an object reads as `{}`: skipped for a missing
+    /// namespace, and the ledger is left alone.
+    #[tokio::test]
+    async fn session_report_malformed_shapes_skip_without_a_reset() {
+        let f = fixture().await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        deliver_to(&ledger, "ses-a");
+        for bad in [json!(null), json!(1), json!("x"), json!([]), json!({})] {
+            let reply = handle_report(&bad, f.store.clone(), &ledger, "admin").await;
+            assert_eq!(reply["skipped"], json!("missing namespace"), "{bad}");
+            assert!(is_delivered_to(&ledger, "ses-a"), "{bad}: ledger changed");
+        }
+    }
+
+    /// A compaction through the report call stores the handoff, keeps the
+    /// claim and empties the session's delivered set.
+    #[tokio::test]
+    async fn session_report_compact_stores_a_handoff_and_clears_the_ledger() {
+        let f = fixture().await;
+        let now = chrono::Utc::now().timestamp();
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        deliver_to(&ledger, "ses-a");
+        let mut ev = event("compact", "ses-a", &f.root());
+        ev["reason"] = json!("manual");
+        let reply = handle_report(&ev, f.store.clone(), &ledger, "admin").await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        let task = task_of(&f.store, "t-1").await;
+        assert!(notes(&task).pop().unwrap().starts_with("handoff (manual, "));
+        assert!(claim_of(&f.store, "t-1").await.ended.is_none());
+        assert!(!is_delivered_to(&ledger, "ses-a"));
+    }
+
+    /// An end through the report call ends the claim; the reply has the
+    /// report reply's fields (ok, did, skipped) and the session's set is
+    /// dropped.
+    #[tokio::test]
+    async fn session_report_end_ends_the_claim_with_the_report_reply() {
+        let f = fixture().await;
+        let now = chrono::Utc::now().timestamp();
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        deliver_to(&ledger, "ses-a");
+        let reply = handle_report(
+            &event("end", "ses-a", &f.root()),
+            f.store.clone(),
+            &ledger,
+            "admin",
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
+        assert!(reply["skipped"].is_null(), "{reply}");
+        assert!(claim_of(&f.store, "t-1").await.ended.is_some());
+        assert!(reply["error"].is_null(), "{reply}");
+    }
+
+    /// A replacing start moves the ended session's claim, answers with
+    /// handoffs as an array of objects, and clears the new session's set.
+    #[tokio::test]
+    async fn session_report_replacement_start_transfers_the_claim() {
+        let f = fixture().await;
+        let now = chrono::Utc::now().timestamp();
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let end = handle_report(
+            &event("end", "ses-a", &f.root()),
+            f.store.clone(),
+            &ledger,
+            "admin",
+        )
+        .await;
+        assert_eq!(end["ok"], json!(true), "{end}");
+        deliver_to(&ledger, "ses-c");
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        start["reason"] = json!("clear");
+        let reply = handle_report(&start, f.store.clone(), &ledger, "admin").await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-c");
+        let handoffs = reply["handoffs"].as_array().expect("handoffs array");
+        assert!(handoffs.iter().all(Value::is_object), "{reply}");
+        assert!(!is_delivered_to(&ledger, "ses-c"));
+    }
+
+    /// A compaction whose write fails for one task answers with an error
+    /// (the plugin retries), still clears the ledger, and a retry that lands
+    /// clears it again.
+    #[tokio::test]
+    async fn session_report_partial_compact_clears_and_a_retry_clears_again() {
+        let f = fixture().await;
+        let now = chrono::Utc::now().timestamp();
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), now).await;
+        seed(&f.store, "t-2", ("ses-a", None), &f.root(), now).await;
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(true),
+            fail_list: AtomicBool::new(false),
+            fail_write_id: std::sync::Mutex::new(None),
+        });
+        let store: Arc<dyn VectorStore> = flaky.clone();
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        deliver_to(&ledger, "ses-a");
+        let mut ev = event("compact", "ses-a", &f.root());
+        ev["reason"] = json!("manual");
+        let reply = handle_report(&ev, store.clone(), &ledger, "admin").await;
+        assert!(reply["error"].is_string(), "{reply}");
+        assert!(!is_delivered_to(&ledger, "ses-a"), "cleared on a partial");
+        flaky.fail_writes.store(false, Ordering::SeqCst);
+        deliver_to(&ledger, "ses-a");
+        let reply = handle_report(&ev, store, &ledger, "admin").await;
+        assert!(reply["error"].is_null(), "{reply}");
+        assert!(!is_delivered_to(&ledger, "ses-a"), "cleared on the retry");
+    }
+
     /// REF-2: an excerpt is untrusted text from another session. It renders
     /// as one quoted line, with the delimiters chat markers are built from
     /// removed and its length reduced to the cross-session cap.
@@ -3304,7 +3483,7 @@ mod tests {
             .count()
     }
 
-    /// A report sent again (a lost answer, a 503 after part of it landed,
+    /// A report sent again (a lost answer, an `error` reply after part of it landed,
     /// two runners flushing one queue) writes its handoff once: for a
     /// compaction, which keeps the claim, and for the end of a claim that was
     /// already stale, which is noted but not ended.
@@ -3765,14 +3944,18 @@ mod tests {
         let mut ev = event("start", "ses-c", &wt);
         ev["replaces"] = json!("ses-a");
         let ok = send(&f, "admin", ev, NOW + 5).await;
-        assert_eq!(http_status(&ok), 200, "{ok}");
+        assert!(ok["error"].is_null() && ok["ok"] == json!(true), "{ok}");
         assert_eq!(claim_of(&f.store, "t-wt").await.holder.session_id, "ses-c");
 
         let foreign = git_repo();
         let fr = foreign.path().to_string_lossy().into_owned();
         seed(&f.store, "t-foreign", ("ses-x", None), &fr, NOW).await;
         let refused = send(&f, "admin", event("end", "ses-x", &fr), NOW + 5).await;
-        assert_eq!(http_status(&refused), 403, "{refused}");
+        assert_eq!(
+            refused["skipped"],
+            json!(FOLDER_NOT_AUTHORIZED),
+            "{refused}"
+        );
         assert_eq!(refused["ok"], json!(false));
         assert!(claim_of(&f.store, "t-foreign").await.ended.is_none());
         assert!(!foreign.path().join(".NeuroStrata").exists());
@@ -3809,7 +3992,7 @@ mod tests {
             let reply = send(&f, "admin", body.clone(), NOW).await;
             assert_eq!(reply["ok"], json!(true), "{body}: {reply}");
             assert_eq!(reply["skipped"], json!(why), "{body}: {reply}");
-            assert_eq!(http_status(&reply), 200);
+            assert!(reply["error"].is_null(), "{body}: {reply}");
         }
     }
 
@@ -5008,516 +5191,6 @@ mod tests {
         assert!(c.ended.is_none(), "still live after the replayed end");
         assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 1);
     }
-
-    /// The plugin keeps an unsent report only while the daemon still trusts
-    /// its occurred_at: past OCCURRED_AT_SKEW_SECS an end or compact report
-    /// is stamped at receipt, after the start that replaced its session, and
-    /// the /clear handover is lost; a start is trusted up to
-    /// OCCURRED_AT_MAX_CEILING_SECS. The values live in two languages, so
-    /// this reads the plugin's constants and keeps each below the daemon's.
-    #[test]
-    fn the_plugin_keeps_a_report_only_while_the_daemon_trusts_its_time() {
-        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/core/index.ts");
-        let src = std::fs::read_to_string(&core).expect("plugins/core/index.ts");
-        let plugin_ms = |name: &str| -> i64 {
-            let decl = format!("export const {name} = ");
-            let at = src
-                .find(&decl)
-                .unwrap_or_else(|| panic!("{name} in plugins/core/index.ts"));
-            let rest = &src[at + decl.len()..];
-            let expr = rest.lines().next().expect("the constant's value");
-            expr.split('*')
-                .map(|n| n.trim().replace('_', "").parse::<i64>().expect(expr))
-                .product()
-        };
-        let ttl_ms = plugin_ms("SESSION_EVENT_PENDING_TTL_MS");
-        assert!(
-            ttl_ms < OCCURRED_AT_SKEW_SECS * 1000,
-            "plugin TTL {ttl_ms} ms must stay below the daemon's {OCCURRED_AT_SKEW_SECS} s"
-        );
-        let start_ttl_ms = plugin_ms("SESSION_EVENT_START_PENDING_TTL_MS");
-        assert!(
-            start_ttl_ms < OCCURRED_AT_MAX_CEILING_SECS * 1000,
-            "plugin start TTL {start_ttl_ms} ms must stay below the daemon's {OCCURRED_AT_MAX_CEILING_SECS} s"
-        );
-    }
-
-    /// An end and the start that replaces it, flushed late (the plugin's
-    /// queue keeps them just under 5 minutes), still hand over: both keep
-    /// their event times, 5 s apart. Their receipt times are 70 s apart,
-    /// past the 60 s grace, so only event time lets the claim move.
-    #[tokio::test]
-    async fn an_end_and_start_flushed_four_minutes_late_still_hand_over() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 200).await;
-        let mut end = event("end", "ses-a", &f.root());
-        end["occurred_at"] = json!(utc(NOW));
-        send(&f, "admin", end, NOW + 220).await;
-        assert_eq!(
-            claim_of(&f.store, "t-1").await.ended.unwrap().at,
-            utc(NOW),
-            "the end is stamped when it happened"
-        );
-        let mut start = event("start", "ses-c", &f.root());
-        start["replaces"] = json!("ses-a");
-        start["occurred_at"] = json!(utc(NOW + 5));
-        let reply = send(&f, "admin", start, NOW + 290).await;
-        let c = claim_of(&f.store, "t-1").await;
-        assert_eq!(c.holder.session_id, "ses-c", "{reply}");
-    }
-
-    /// An end resent with its event_id after the claim revived is the end
-    /// already applied: within the window (timed) and past it (untimed), it
-    /// leaves the claim live. A regression guard for existing behavior (the
-    /// timed check and #922's event_id replay check); the new same-second
-    /// condition is covered by an_end_in_the_revival_second_is_judged_by_its_event_id.
-    #[tokio::test]
-    async fn an_end_resent_with_its_event_id_spares_a_revived_claim() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        let mut first = event("end", "ses-a", &f.root());
-        first["occurred_at"] = json!(utc(NOW + 5));
-        first["event_id"] = json!("evt-1");
-        send(&f, "admin", first.clone(), NOW + 5).await;
-        assert!(claim_of(&f.store, "t-1").await.ended.is_some());
-        let root = f.root();
-        assert!(
-            crate::task::resolve::renew_seen_at(
-                &f.store,
-                NS,
-                "t-1",
-                "ses-a",
-                NOW + 30,
-                Some(root.as_str()),
-                crate::task::claim::ReviveCall::Write,
-            )
-            .await,
-            "the holder's call revives"
-        );
-        for received in [NOW + 290, NOW + 400] {
-            let again = send(&f, "admin", first.clone(), received).await;
-            let c = claim_of(&f.store, "t-1").await;
-            assert!(
-                c.ended.is_none(),
-                "received at +{}: {again}",
-                received - NOW
-            );
-        }
-    }
-
-    /// Stamps are whole seconds: an end in the same second as the revival
-    /// is told apart by its event_id. A new id ends the claim; the id of the
-    /// end already applied does not.
-    #[tokio::test]
-    async fn an_end_in_the_revival_second_is_judged_by_its_event_id() {
-        for (id, ends) in [("evt-2", true), ("evt-1", false)] {
-            let f = fixture().await;
-            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-            let mut first = event("end", "ses-a", &f.root());
-            first["occurred_at"] = json!(utc(NOW + 5));
-            first["event_id"] = json!("evt-1");
-            send(&f, "admin", first, NOW + 5).await;
-            let root = f.root();
-            assert!(
-                crate::task::resolve::renew_seen_at(
-                    &f.store,
-                    NS,
-                    "t-1",
-                    "ses-a",
-                    NOW + 30,
-                    Some(root.as_str()),
-                    crate::task::claim::ReviveCall::Write,
-                )
-                .await,
-                "the holder's call revives"
-            );
-            let mut second = event("end", "ses-a", &root);
-            second["occurred_at"] = json!(utc(NOW + 30));
-            second["event_id"] = json!(id);
-            let reply = send(&f, "admin", second, NOW + 30).await;
-            let c = claim_of(&f.store, "t-1").await;
-            assert_eq!(c.ended.is_some(), ends, "{id}: {reply}");
-        }
-    }
-
-    /// An end whose event id the claim already applied is a replay at any
-    /// stamp. A client clock ahead: the first send's stamp was in the future,
-    /// so it applied untimed; resent once the stamp is trusted, it is later
-    /// than the revival but must not end the revived claim.
-    #[tokio::test]
-    async fn an_applied_event_id_spares_a_revived_claim_whatever_its_stamp() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        let mut first = event("end", "ses-a", &f.root());
-        first["occurred_at"] = json!(utc(NOW + 100));
-        first["event_id"] = json!("evt-1");
-        send(&f, "admin", first.clone(), NOW + 5).await;
-        assert_eq!(
-            claim_of(&f.store, "t-1").await.ended.unwrap().at,
-            utc(NOW + 5),
-            "a future stamp applies at receipt"
-        );
-        let root = f.root();
-        assert!(
-            crate::task::resolve::renew_seen_at(
-                &f.store,
-                NS,
-                "t-1",
-                "ses-a",
-                NOW + 30,
-                Some(root.as_str()),
-                crate::task::claim::ReviveCall::Write,
-            )
-            .await,
-            "the holder's call revives"
-        );
-        let again = send(&f, "admin", first, NOW + 120).await;
-        assert!(claim_of(&f.store, "t-1").await.ended.is_none(), "{again}");
-    }
-
-    /// "New end" is judged per claim. After a partial write (the handoff
-    /// target saved with the event id in its note, the second claim's write
-    /// failed), the retry in the second claim's revival second still ends
-    /// it: that claim never applied the id.
-    #[tokio::test]
-    async fn a_retry_after_a_partial_write_ends_the_claim_that_missed_it() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-        agent_note(&f, "t-1", "ses-a", NOW + 20).await;
-        {
-            let (mut task, vector) = load_task(&f.store, NS, "t-2").await.unwrap();
-            let mut c = claim::read_claim(&task_value(&task)).unwrap();
-            c.revived_at = Some(utc(NOW + 30));
-            c.seen_at = Some(utc(NOW + 30));
-            claim::write_claim(task_obj_mut(&mut task.payload), &c, None);
-            f.store
-                .upsert(NS, "t-2", vector, task.payload)
-                .await
-                .unwrap();
-        }
-        let flaky = Arc::new(FlakyStore {
-            inner: f.store.clone(),
-            fail_writes: AtomicBool::new(false),
-            fail_list: AtomicBool::new(false),
-            fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
-        });
-        let store: Arc<dyn VectorStore> = flaky.clone();
-        let mut body = event("end", "ses-a", &f.root());
-        body["occurred_at"] = json!(utc(NOW + 30));
-        body["event_id"] = json!("evt-1");
-        let end = SessionEvent::from_json(&body);
-        let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 30).await;
-        assert_eq!(http_status(&reply), 503, "{reply}");
-        assert!(
-            claim_of(&f.store, "t-1").await.ended.is_some(),
-            "t-1 landed"
-        );
-        assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 1);
-        assert!(
-            claim_of(&f.store, "t-2").await.ended.is_none(),
-            "t-2 did not"
-        );
-
-        *flaky.fail_write_id.lock().unwrap() = None;
-        let reply = handle_session_event_at(end, store, "admin", NOW + 31).await;
-        assert_eq!(reply["ok"], json!(true), "{reply}");
-        assert!(
-            claim_of(&f.store, "t-2").await.ended.is_some(),
-            "the retry ends the claim that missed the end: {reply}"
-        );
-    }
-
-    /// The untimed variant: two revived claims and an end whose stamp the
-    /// daemon does not trust. After a partial write the retry still ends the
-    /// claim that missed it, judged by that claim's own applied ids and not
-    /// by the event id in the other task's handoff note.
-    #[tokio::test]
-    async fn an_untimed_retry_after_a_partial_write_ends_the_claim_that_missed_it() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-        agent_note(&f, "t-1", "ses-a", NOW + 20).await;
-        for id in ["t-1", "t-2"] {
-            let (mut task, vector) = load_task(&f.store, NS, id).await.unwrap();
-            let mut c = claim::read_claim(&task_value(&task)).unwrap();
-            c.revived_at = Some(utc(NOW + 30));
-            c.seen_at = Some(utc(NOW + 30));
-            claim::write_claim(task_obj_mut(&mut task.payload), &c, None);
-            f.store.upsert(NS, id, vector, task.payload).await.unwrap();
-        }
-        let flaky = Arc::new(FlakyStore {
-            inner: f.store.clone(),
-            fail_writes: AtomicBool::new(false),
-            fail_list: AtomicBool::new(false),
-            fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
-        });
-        let store: Arc<dyn VectorStore> = flaky.clone();
-        let mut body = event("end", "ses-a", &f.root());
-        body["occurred_at"] = json!(utc(NOW + 3600)); // not trusted: untimed
-        body["event_id"] = json!("evt-1");
-        let end = SessionEvent::from_json(&body);
-        let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 40).await;
-        assert_eq!(http_status(&reply), 503, "{reply}");
-        assert!(
-            claim_of(&f.store, "t-1").await.ended.is_some(),
-            "t-1 landed"
-        );
-        assert!(
-            claim_of(&f.store, "t-2").await.ended.is_none(),
-            "t-2 did not"
-        );
-
-        *flaky.fail_write_id.lock().unwrap() = None;
-        let reply = handle_session_event_at(end, store, "admin", NOW + 41).await;
-        assert_eq!(reply["ok"], json!(true), "{reply}");
-        assert!(
-            claim_of(&f.store, "t-2").await.ended.is_some(),
-            "the retry ends the claim that missed the end: {reply}"
-        );
-        assert!(claim_of(&f.store, "t-1").await.ended.is_some());
-    }
-
-    /// An event id longer than the daemon keeps reads as absent, so two ids
-    /// that share their first 128 characters are never taken for one: the
-    /// second, untimed, ends the revived claim as an older plugin's would.
-    #[tokio::test]
-    async fn event_ids_sharing_a_128_character_prefix_are_not_one_replay_key() {
-        let prefix = "e".repeat(128);
-        let first_id = format!("{prefix}-1");
-        let second_id = format!("{prefix}-2");
-        assert!(SessionEvent::from_json(&json!({ "event_id": first_id }))
-            .event_id
-            .is_none());
-        let at_limit = SessionEvent::from_json(&json!({ "event_id": prefix }));
-        assert_eq!(at_limit.event_id.as_deref(), Some(prefix.as_str()));
-
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        let mut first = event("end", "ses-a", &f.root());
-        first["event_id"] = json!(first_id);
-        send(&f, "admin", first, NOW + 5).await;
-        let root = f.root();
-        assert!(
-            crate::task::resolve::renew_seen_at(
-                &f.store,
-                NS,
-                "t-1",
-                "ses-a",
-                NOW + 30,
-                Some(root.as_str()),
-                crate::task::claim::ReviveCall::Write,
-            )
-            .await,
-            "the holder's call revives"
-        );
-        let mut second = event("end", "ses-a", &root);
-        second["event_id"] = json!(second_id);
-        let reply = send(&f, "admin", second, NOW + 40).await;
-        assert!(
-            claim_of(&f.store, "t-1").await.ended.is_some(),
-            "a different id is a new end: {reply}"
-        );
-    }
-
-    /// An identified end that finds the claims stale (the target and
-    /// another) records its id on both without ending them. Once the
-    /// holder's next call renews them, a resend of that end, timed or
-    /// untimed, is a replay and leaves both live.
-    #[tokio::test]
-    async fn an_end_that_finds_stale_claims_still_keeps_them_from_its_resend() {
-        for timed in [true, false] {
-            let f = fixture().await;
-            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 7200).await;
-            seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW - 7200).await;
-            agent_note(&f, "t-1", "ses-a", NOW - 7100).await;
-            let mut end = event("end", "ses-a", &f.root());
-            end["event_id"] = json!("evt-1");
-            if timed {
-                end["occurred_at"] = json!(utc(NOW));
-            }
-            send(&f, "admin", end.clone(), NOW).await;
-            for id in ["t-1", "t-2"] {
-                let c = claim_of(&f.store, id).await;
-                assert!(c.ended.is_none(), "timed={timed} {id}: stale, not ended");
-                assert_eq!(
-                    c.end_event_ids,
-                    vec!["evt-1".to_string()],
-                    "timed={timed} {id}"
-                );
-            }
-            assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 1);
-            let root = f.root();
-            for id in ["t-1", "t-2"] {
-                assert!(
-                    crate::task::resolve::renew_seen_at(
-                        &f.store,
-                        NS,
-                        id,
-                        "ses-a",
-                        NOW + 30,
-                        Some(root.as_str()),
-                        crate::task::claim::ReviveCall::Write,
-                    )
-                    .await,
-                    "timed={timed} {id}: the holder's call renews"
-                );
-            }
-            let again = send(&f, "admin", end, NOW + 60).await;
-            for id in ["t-1", "t-2"] {
-                assert!(
-                    claim_of(&f.store, id).await.ended.is_none(),
-                    "timed={timed} {id}: the resend is a replay: {again}"
-                );
-            }
-        }
-    }
-
-    /// The event id is read exactly as sent and must be plain: whitespace,
-    /// brackets, control characters, non-ASCII or over 128 characters read
-    /// as absent, so no id's note marker can end like another's.
-    #[tokio::test]
-    async fn an_event_id_is_validated_as_sent_and_must_be_plain() {
-        let read = |id: &str| SessionEvent::from_json(&json!({ "event_id": id })).event_id;
-        assert_eq!(read("\u{1}evt"), None, "leading control");
-        assert_eq!(read("evt\u{1}"), None, "trailing control");
-        assert_eq!(read("evt\n"), None, "trailing newline is a control");
-        assert_eq!(read("   "), None, "blank");
-        assert_eq!(
-            read(&format!("{} ", "e".repeat(128))),
-            None,
-            "over-length with a space"
-        );
-        assert_eq!(read(" evt"), None, "leading space");
-        assert_eq!(read("evt "), None, "trailing space");
-        assert_eq!(
-            read("a] [event_id:b"),
-            None,
-            "brackets could alias a marker"
-        );
-        assert_eq!(read("évt"), None, "non-ASCII");
-        assert_eq!(
-            read(&"e".repeat(128)).as_deref(),
-            Some("e".repeat(128).as_str())
-        );
-        assert_eq!(
-            read("6f1c2b9e-3d4a-4b5c-8d7e-0123456789ab").as_deref(),
-            Some("6f1c2b9e-3d4a-4b5c-8d7e-0123456789ab")
-        );
-        assert_eq!(read("evt").as_deref(), Some("evt"));
-    }
-
-    /// An id with brackets reads as absent, so it cannot alias another id's
-    /// note marker and swallow a later report.
-    #[tokio::test]
-    async fn an_event_id_with_brackets_cannot_alias_another() {
-        // An id with brackets would have written a marker ending in
-        // ` [event_id:b]`, and a later report with id `b` would have been
-        // taken for it. It reads as absent, so the later report is written.
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        let mut first = event("compact", "ses-a", &f.root());
-        first["event_id"] = json!("a] [event_id:b");
-        first["occurred_at"] = json!(utc(NOW + 5));
-        first["excerpt"] = json!("First message.");
-        send(&f, "admin", first, NOW + 5).await;
-        let mut second = event("compact", "ses-a", &f.root());
-        second["event_id"] = json!("b");
-        second["occurred_at"] = json!(utc(NOW + 20));
-        second["excerpt"] = json!("Second message.");
-        let reply = send(&f, "admin", second, NOW + 20).await;
-        let task = task_of(&f.store, "t-1").await;
-        assert!(
-            notes(&task).iter().any(|n| n.contains("Second message.")),
-            "the report with id b is written: {reply} {:?}",
-            notes(&task)
-        );
-    }
-
-    /// A compaction resent under its event id after the transcript grew is
-    /// the same report: the accepted handoff stays, and no second is added.
-    #[tokio::test]
-    async fn a_resent_compaction_keeps_its_accepted_handoff() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        let mut compact = event("compact", "ses-a", &f.root());
-        compact["event_id"] = json!("evt-c");
-        compact["occurred_at"] = json!(utc(NOW + 5));
-        compact["excerpt"] = json!("First message.");
-        send(&f, "admin", compact.clone(), NOW + 5).await;
-        compact["excerpt"] = json!("A later message the transcript gained.");
-        let again = send(&f, "admin", compact, NOW + 10).await;
-        let task = task_of(&f.store, "t-1").await;
-        assert_eq!(handoff_count(&task), 1, "{again}");
-        assert!(
-            notes(&task).iter().any(|n| n.contains("First message.")),
-            "the accepted handoff stays: {:?}",
-            notes(&task)
-        );
-    }
-
-    /// A revived claim that got no handoff is still spared a repeated timed
-    /// end report.
-    #[tokio::test]
-    async fn a_replayed_end_spares_a_revived_claim_that_has_no_handoff() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 60).await;
-        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-        let mut end = event("end", "ses-a", &f.root());
-        end["excerpt"] = json!("Done");
-        end["occurred_at"] = json!(utc(NOW + 5));
-        send(&f, "admin", end.clone(), NOW + 5).await;
-        assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 0);
-        let root = f.root();
-        assert!(
-            crate::task::resolve::renew_seen_at(
-                &f.store,
-                NS,
-                "t-1",
-                "ses-a",
-                NOW + 30,
-                Some(root.as_str()),
-                crate::task::claim::ReviveCall::Write,
-            )
-            .await,
-            "the holder's call revives"
-        );
-        let again = send(&f, "admin", end, NOW + 40).await;
-        assert_eq!(again["did"], json!([]), "{again}");
-        assert!(claim_of(&f.store, "t-1").await.ended.is_none());
-    }
-
-    /// An untimed end replayed with its event id spares a revived claim that
-    /// got no handoff on the first end.
-    #[tokio::test]
-    async fn an_untimed_replayed_end_spares_a_revived_claim_that_has_no_handoff() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 60).await;
-        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-        let mut end = event("end", "ses-a", &f.root());
-        end["event_id"] = json!("evt-1");
-        end["excerpt"] = json!("Done");
-        send(&f, "admin", end.clone(), NOW + 5).await;
-        assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 0);
-        let root = f.root();
-        assert!(
-            crate::task::resolve::renew_seen_at(
-                &f.store,
-                NS,
-                "t-1",
-                "ses-a",
-                NOW + 30,
-                Some(root.as_str()),
-                crate::task::claim::ReviveCall::Write,
-            )
-            .await,
-            "the holder's call revives"
-        );
-        let again = send(&f, "admin", end, NOW + 40).await;
-        assert_eq!(again["did"], json!([]), "{again}");
-        assert!(claim_of(&f.store, "t-1").await.ended.is_none());
-    }
-
     /// An untimed second end with a new event id is a real second end after
     /// the claim revived.
     #[tokio::test]
@@ -5831,7 +5504,7 @@ mod tests {
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
-        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(reply["error"].is_string(), "{reply}");
         assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
         assert!(reply["error"].as_str().unwrap().contains("t-2"), "{reply}");
         assert!(
@@ -5871,7 +5544,7 @@ mod tests {
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
         let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
-        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(reply["error"].is_string(), "{reply}");
         assert_eq!(
             handoff_count(&task_of(&f.store, "t-1").await),
             1,
@@ -5949,7 +5622,7 @@ mod tests {
     }
 
     /// P3-15: a start that races the predecessor's in-flight end applies
-    /// nothing, answers retryably (503), and hands over on replay.
+    /// nothing, answers with an `error` reply (kept and retried), and hands over on replay.
     #[tokio::test]
     async fn a_start_racing_an_in_flight_end_is_retried_not_lost() {
         let f = fixture().await;
@@ -5957,7 +5630,7 @@ mod tests {
         let mut start = event("start", "ses-c", &f.root());
         start["replaces"] = json!("ses-a");
         let reply = send(&f, "admin", start.clone(), NOW + 5).await;
-        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(reply["error"].is_string(), "{reply}");
         assert_eq!(reply["did"], json!([]), "{reply}");
         assert_eq!(claim_of(&f.store, "t-1").await.holder.session_id, "ses-a");
 
