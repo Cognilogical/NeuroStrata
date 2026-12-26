@@ -220,7 +220,8 @@ feature branch). Use `--prs-json` when classifying non-`main`-targeted stacks.
 1. Run the classifier (live mode) and capture the markdown report.
 2. Merge **clean** PRs first (serial, rebase each onto current `main`).
 3. For **listed-growth** PRs, require the author to shrink or split (Path A)
-   until net listed growth is 0, or apply Path B owner exception (no row raise).
+   until net listed growth is 0, or apply Path B owner exception (the PR raises
+   the row; red by design until owner approval is recorded; see §3).
 4. For **unlowered-shrink** PRs, require the baseline row be lowered in the same
    PR (set row to the value at current base).
 5. For **new-oversize** PRs, require split below ceiling or an explicit baseline
