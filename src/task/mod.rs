@@ -338,9 +338,7 @@ fn ruling_may_name(row: &MemoryPayload, now: i64) -> bool {
 /// is a caller-facing reply, where `can_read_memory` decides, its admin
 /// bypass included.
 fn reader_may_see(principal: Option<&str>, payload: &MemoryPayload) -> bool {
-    principal.is_none_or(|p| {
-        crate::rebac::can_read_memory(p, &payload.user_id, &payload.metadata)
-    })
+    principal.is_none_or(|p| crate::rebac::can_read_memory(p, &payload.user_id, &payload.metadata))
 }
 
 /// The search deadline. The re-read's floor is reserved *inside* the total
@@ -527,9 +525,7 @@ async fn ruling_candidates(
 ) -> Option<Vec<RulingRelated>> {
     let note = note.filter(|n| !crate::task::intent::detect_ruling_signals(n).is_empty())?;
     Some(
-        match rules_a_ruling_may_change(emb, store, namespace, note, principal, deadline)
-            .await
-        {
+        match rules_a_ruling_may_change(emb, store, namespace, note, principal, deadline).await {
             Ok(rows) => rows,
             Err(e) => {
                 tracing::warn!(error = %e, "ruling nudge: rule search failed; nudge names no rule");

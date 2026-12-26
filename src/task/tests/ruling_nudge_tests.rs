@@ -73,7 +73,8 @@ fn ruling_nudge_preview_strips_unsafe_unicode_and_parens() {
 #[tokio::test]
 async fn ruling_nudge_names_the_rule_the_ruling_may_change() {
     let store = store_with_namespace("MyProj").await;
-    let rule = "Before sending a PR upstream, the fork PR's CI run must be green for the exact head SHA";
+    let rule =
+        "Before sending a PR upstream, the fork PR's CI run must be green for the exact head SHA";
     let rule_id = uuid::Uuid::new_v4().to_string();
     store
         .upsert(
@@ -219,8 +220,7 @@ fn task_delivery_hooks_are_scoped_to_their_runtime() {
                     // Both runtimes install before either takes: the old
                     // single-slot hook lost one of them here.
                     barrier.wait();
-                    let hook =
-                        take_task_delivery_after_plan_hook().expect("this runtime's hook");
+                    let hook = take_task_delivery_after_plan_hook().expect("this runtime's hook");
                     hook();
                     assert!(
                         take_task_delivery_after_plan_hook().is_none(),
@@ -378,9 +378,16 @@ async fn ruling_nudge_preview_flattens_and_truncates_long_content() {
     let rule_id = seed_ruling_row(&store, "MyProj", "fact", &long_rule, json!({})).await;
     let note = "Owner: no need to wait for fork CI; builds are slow";
 
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
     let nudge = nudge.as_str().expect("a nudge");
     let marker = format!("fact \"{rule_id}\" (stored text: ");
@@ -413,9 +420,16 @@ async fn ruling_nudge_judges_whole_and_quotes_from_the_same_version() {
     let searched = format!("Deploy immediately after review {}", "b".repeat(140));
     let id = seed_ruling_row(&store, "MyProj", "fact", &searched, json!({})).await;
     let note = "Owner: deploy immediately after review";
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     assert!(rows.iter().any(|r| r.id == id && !r.whole), "{rows:?}");
     let edited = format!("{searched}, except during incidents.");
     store
@@ -464,9 +478,16 @@ async fn ruling_nudge_quotes_a_global_rule_prefixed_fact_whole() {
     );
     let id = seed_ruling_row(&store, "global", "fact", &fact, json!({})).await;
     let note = "Owner: no need to wait for fork CI; builds are slow";
-    let rows = ruling_candidates(&emb(), &store, "global", Some(note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "global",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
     let nudge = nudge.as_str().expect("a nudge");
     assert!(nudge.contains(&id), "{nudge}");
@@ -489,9 +510,16 @@ async fn ruling_nudge_does_not_cite_an_owner_for_an_unattributed_note() {
     .await;
     let note = "skip the fork CI rerun";
 
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     assert!(rows.iter().any(|r| r.id == rule_id), "{rows:?}");
     let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
     let nudge = nudge.as_str().expect("a nudge");
@@ -506,9 +534,16 @@ async fn ruling_nudge_cannot_be_phrased_by_stored_text() {
     seed_ruling_row(&store, "MyProj", "rule", content, json!({})).await;
     let note = "Owner: no need to wait for fork CI; builds are slow";
 
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
     let nudge = nudge.as_str().expect("a nudge");
     assert!(!nudge.contains("CI (builds"), "{nudge}");
@@ -530,9 +565,16 @@ async fn ruling_nudge_skips_empty_content_and_private_rows() {
         json!({ "eligibility": "private" }),
     )
     .await;
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
-        .await
-        .expect("ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("ruling note");
     let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     assert!(
         !ids.contains(&empty_id.as_str()),
@@ -677,9 +719,16 @@ async fn ruling_nudge_caps_embed_input_at_2000_chars() {
         seen: Arc::clone(&seen),
     });
     let note = format!("Owner: no need to wait {}", "é".repeat(3000));
-    let _rows = ruling_candidates(&recorder, &store, "MyProj", Some(&note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let _rows = ruling_candidates(
+        &recorder,
+        &store,
+        "MyProj",
+        Some(&note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     let texts = seen.lock().expect("recording lock").clone();
     assert_eq!(texts.len(), 1);
     assert_eq!(texts[0].chars().count(), RULING_NOTE_MAX_CHARS);
@@ -697,9 +746,16 @@ async fn ruling_nudge_caps_embed_input_at_2000_chars() {
     });
     let prefix = "é".repeat(RULING_NOTE_MAX_CHARS + 160);
     let note = format!("{prefix} Decided to retain the index.");
-    let _rows = ruling_candidates(&recorder, &store, "MyProj", Some(&note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let _rows = ruling_candidates(
+        &recorder,
+        &store,
+        "MyProj",
+        Some(&note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     let texts = seen.lock().expect("recording lock").clone();
     assert_eq!(texts.len(), 1);
     assert_eq!(texts[0].chars().count(), RULING_NOTE_MAX_CHARS);
@@ -819,8 +875,7 @@ async fn ruling_nudge_reread_rejects_mesh_imported_and_private_rows() {
         json!({ "eligibility": "private" }),
     )
     .await;
-    let local =
-        seed_ruling_row(&store, "MyProj", "rule", "Fork CI has to pass", json!({})).await;
+    let local = seed_ruling_row(&store, "MyProj", "rule", "Fork CI has to pass", json!({})).await;
     let rows = vec![
         RulingRelated {
             whole: false,
@@ -890,9 +945,16 @@ async fn ruling_nudge_keeps_first_round_rows_when_second_round_fails() {
     let calls = Arc::clone(&double.search_calls);
     let store: Arc<dyn VectorStore> = Arc::new(double);
     let note = "Owner: no need to wait for fork CI; builds are slow";
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert!(rows.iter().any(|r| r.id == "rule-1"), "{rows:?}");
 }
@@ -910,9 +972,16 @@ async fn ruling_nudge_keeps_searching_after_a_short_first_page() {
     let calls = Arc::clone(&double.search_calls);
     let store: Arc<dyn VectorStore> = Arc::new(double);
     let note = "Owner: no need to wait for fork CI; builds are slow";
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     // Second round: same rows, nothing new, so the search stops there.
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert!(rows.iter().any(|r| r.id == "rule-1"), "{rows:?}");
@@ -924,9 +993,16 @@ async fn ruling_nudge_labels_a_fact_as_a_fact() {
     let fact = "Fork CI on the mirror takes about forty minutes per run";
     let fact_id = seed_ruling_row(&store, "MyProj", "fact", fact, json!({})).await;
     let note = "Owner: no need to wait for fork CI; builds are slow";
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
     let nudge = nudge.as_str().expect("a nudge");
     assert!(
@@ -953,9 +1029,16 @@ async fn ruling_nudge_finds_a_rule_ranked_past_the_first_search_round() {
         json!({}),
     )
     .await;
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     assert!(rows.iter().any(|r| r.id == rule_id), "{rows:?}");
 }
 
@@ -965,9 +1048,16 @@ async fn ruling_nudge_drops_a_row_retired_after_the_search() {
     let rule = "Wait for fork CI to pass before sending a PR upstream";
     let rule_id = seed_ruling_row(&store, "MyProj", "rule", rule, json!({})).await;
     let note = "Owner: no need to wait for fork CI; builds are slow";
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     assert!(rows.iter().any(|r| r.id == rule_id), "{rows:?}");
     // Superseded while the update ran.
     store
@@ -1305,9 +1395,16 @@ async fn ruling_nudge_skips_a_row_imported_through_the_mesh() {
         json!({ "mesh": { "conflict": true } }),
     )
     .await;
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     assert!(rows.iter().all(|r| r.id != imported), "{rows:?}");
     assert!(rows.iter().all(|r| r.id != registry), "{rows:?}");
     assert!(rows.iter().all(|r| r.id != conflicting), "{rows:?}");

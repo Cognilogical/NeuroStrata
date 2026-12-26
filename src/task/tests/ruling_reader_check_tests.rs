@@ -143,7 +143,11 @@ async fn task_setup_hides_a_restricted_rule_from_a_non_reader() {
         .find(|c| c["existing_id"].as_str() == Some(rule_id.as_str()))
         .unwrap_or_else(|| panic!("the listed reader gets the overlap in conflicts: {alice}"));
     assert_eq!(overlap["kind"].as_str(), Some("suggested_rule_overlap"));
-    assert_eq!(overlap["existing"].as_str(), Some(rule.as_str()), "{overlap}");
+    assert_eq!(
+        overlap["existing"].as_str(),
+        Some(rule.as_str()),
+        "{overlap}"
+    );
 
     std::fs::remove_dir_all(&root).ok();
 }
@@ -189,14 +193,9 @@ async fn ruling_nudge_drops_a_row_restricted_between_the_search_and_the_reread()
         .await
         .expect("restrict the rule");
 
-    let kept = ruling_candidates_still_nameable(
-        &store,
-        "MyProj",
-        rows,
-        Some("bob"),
-        ruling_deadline(),
-    )
-    .await;
+    let kept =
+        ruling_candidates_still_nameable(&store, "MyProj", rows, Some("bob"), ruling_deadline())
+            .await;
     assert!(
         kept.iter().all(|r| r.id != rule_id),
         "a row restricted after the search must not be named: {kept:?}"
