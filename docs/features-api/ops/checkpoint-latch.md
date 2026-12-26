@@ -70,9 +70,11 @@ that one, and it latches if it fails the same way.
 - `ladybug.db` stops growing (nothing is being flushed into it), but the **WAL
   grows** with the writes that arrive, and the 16 MB auto-checkpoint bound no
   longer applies because auto-checkpointing is off.
-- Nothing is lost on a clean restart: the next open replays the WAL. A crash or
-  a hard kill before that replay is the risk — everything since the last
-  successful checkpoint is only in the log.
+- Nothing in the WAL is lost on a clean restart: the next open replays it. A
+  crash or a hard kill before that replay is the risk — everything since the
+  last successful checkpoint is only in the log. The exception is a forced
+  post-commit checkpoint that failed (above): its changes are not in the WAL,
+  so a restart before a CHECKPOINT succeeds drops them.
 - Disk usage is the practical limit. "The WAL grows without the 16 MB bound"
   means until the latch clears, the process restarts, or the disk fills; it does
   not grow forever.
