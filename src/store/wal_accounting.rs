@@ -194,7 +194,7 @@ pub fn wal_checksum(buffer: &[u8]) -> u64 {
         let value = u64::from_ne_bytes(buffer[i * 8..i * 8 + 8].try_into().unwrap());
         result ^= checksum_block(value);
     }
-    if buffer.len() % 8 > 0 {
+    if !buffer.len().is_multiple_of(8) {
         result ^= checksum_remainder(&buffer[blocks * 8..]);
     }
     result
@@ -363,6 +363,7 @@ pub enum AppliedRecords {
 /// `BEGIN`, an incomplete frame — is not evidence, and the count it would
 /// imply is zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum AppliedEvidence {
     /// The walk **proved** a `COMMIT_RECORD`, or the WAL ended in a valid
     /// observed `CHECKPOINT` record: there was committed work the engine could
@@ -667,7 +668,7 @@ pub fn scan_wal_with_cap(bytes: &[u8], cap: u64) -> WalScan {
             return scan;
         }
         let record_length = read_u64(bytes, cursor);
-        if record_length < MIN_RECORD_LEN || record_length > MAX_PLAUSIBLE_RECORD_BYTES {
+        if !(MIN_RECORD_LEN..=MAX_PLAUSIBLE_RECORD_BYTES).contains(&record_length) {
             scan.tail = WalTail::Corrupt;
             return scan;
         }
