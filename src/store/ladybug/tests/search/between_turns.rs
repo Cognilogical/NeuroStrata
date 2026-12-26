@@ -444,3 +444,35 @@ async fn exact_names_skip_the_types_a_search_never_returns() {
         assert_eq!(exact, want);
     }
 }
+
+/// A reader whose access is taken away between the turns no longer gets the
+/// row, nor the row reached only through it; a reader still listed does.
+#[tokio::test]
+async fn a_row_the_reader_lost_access_to_between_its_turns_is_dropped() {
+    for (principal, expected) in [("alice", vec!["other"]), ("bob", vec!["other", "seed"])] {
+        let (_dir, store) = store_with_a_linked_row().await;
+        let request = SearchInnerRequest {
+            principal,
+            ..probe_search(2)
+        };
+        let (found, _) = request_with_a_write_behind_it(&store, request, |conn| {
+            conn.query(
+                "MATCH (m:Memory {id: 'seed'}) \
+                 SET m.metadata = '{\"related_to\": [\"linked\"], \"visible_to\": [\"bob\"]}'",
+            )?;
+            Ok(())
+        })
+        .await;
+        let found = found.unwrap();
+        let mut ids = found_ids(&found.results);
+        ids.retain(|id| *id != "linked");
+        ids.sort_unstable();
+        assert_eq!(ids, expected, "{principal}");
+        if principal == "alice" {
+            assert!(
+                !found_ids(&found.results).contains(&"linked"),
+                "{principal}"
+            );
+        }
+    }
+}
