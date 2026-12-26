@@ -83,7 +83,10 @@ fi
 ALL_CHANGED=$(git diff --name-only "$RANGE" || true)
 GOVERNED_ALT='src/task/machine\.rs|src/task/gate\.rs|src/task/mod\.rs|src/workflow/machine\.rs|src/synaptic_mesh/record\.rs|src/synaptic_mesh/frame\.rs|src/synaptic_mesh/import\.rs|src/synaptic_mesh/reactor\.rs|src/tools/procedure\.rs|src/retention/gate\.rs|src/kernel/mod\.rs'
 GOVERNED_RE="^(${GOVERNED_ALT})$"
-if echo "$ALL_CHANGED" | grep -qE "^(src/formal_kernel\.rs|proofs/|${GOVERNED_ALT})"; then
+# The shell classifier is extracted from the same kernel and proven by the same
+# Lean modules, so a change to either file opens this gate.
+KERNEL_FILES='src/formal_kernel\.rs|src/formal_kernel_shell\.rs'
+if echo "$ALL_CHANGED" | grep -qE "^(${KERNEL_FILES}|proofs/|${GOVERNED_ALT})"; then
     # 1. Standalone Aeneas/rustc check for the extracted kernel, when the extractor is present.
     if [ -f "$ROOT/proofs/scripts/extract-aeneas.sh" ]; then
         bash "$ROOT/proofs/scripts/extract-aeneas.sh" >/dev/null \
@@ -94,7 +97,7 @@ if echo "$ALL_CHANGED" | grep -qE "^(src/formal_kernel\.rs|proofs/|${GOVERNED_AL
         echo "lean-formal-gate: ERROR: forbidden sorry/axiom found in proofs/" >&2
         exit 1
     fi
-    if git diff --diff-filter=D --name-only "$RANGE" | grep -qE '^(proofs/NeuroStrata/.*\.lean|tests/lean_parity_test\.rs|src/formal_kernel\.rs)$'; then
+    if git diff --diff-filter=D --name-only "$RANGE" | grep -qE '^(proofs/NeuroStrata/.*\.lean|tests/lean_parity_test\.rs|src/formal_kernel(_shell)?\.rs)$'; then
         echo "lean-formal-gate: ERROR: deleting formal kernel, Lean proof modules, or parity test suite is forbidden" >&2
         exit 1
     fi

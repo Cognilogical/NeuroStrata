@@ -26,6 +26,7 @@ import {
   spawn,
   spawnSync
 } from 'node:child_process'
+import './shell_exempt_tests.mjs'
 
 // Windows cannot execute a .sh file directly (EFTYPE). Production hook
 // execution uses git's own shell, so resolve Git Bash through `git
@@ -11719,8 +11720,13 @@ describe('isZeroActionExemptShellPayload (read-only / verification commands)', (
     )
     assert.equal(
       f('bash', 'git status | grep foo'),
+      true,
+      'grep is a plainly read-only command'
+    )
+    assert.equal(
+      f('bash', 'git status | xargs rm'),
       false,
-      'grep is not exempt'
+      'a mutating pipe segment keeps the call mutating'
     )
     assert.equal(f('bash', 'echo $(whoami)'), false)
     assert.equal(f('bash', 'echo `date`'), false)
@@ -11873,13 +11879,6 @@ describe('shell-exemption corpus (#314/#315)', () => {
         c.exempt,
         `corpus case: ${c.name} (${c.payload})`
       )
-    }
-    // segment-level parity
-    const seg = mod.isZeroActionExemptShellSegment
-    for (const c of corpus.cases) {
-      // only single-segment cases (no chain operators) are segment-tested
-      if (/[;&|\n]/.test(c.payload.replace(/&&/g, ''))) continue
-      // strip is handled; compare payload-level verdict for single commands
     }
   })
 })
