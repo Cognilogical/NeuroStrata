@@ -118,6 +118,41 @@ else
     pass "ci.yml: self-test step present"
   fi
 
+  # Classifier self-test step (M5): exact step name + exact anchored run line
+  classifier_step=$(extract_step "$ratchet_block" "Source size ratchet classifier self-test")
+  if [ -z "$classifier_step" ]; then
+    fail "ci.yml: could not extract 'Source size ratchet classifier self-test' step"
+  else
+    if ! grep -qE '^        run: python3 -I scripts/classify-ratchet-prs\.py --self-test$' <<< "$classifier_step"; then
+      fail "ci.yml: classifier self-test step missing exact anchored run line"
+    else
+      pass "ci.yml: classifier self-test step has exact anchored run line"
+    fi
+    if ! grep -qE '^        shell: bash$' <<< "$classifier_step"; then
+      fail "ci.yml: classifier self-test step missing 'shell: bash'"
+    else
+      pass "ci.yml: classifier self-test step has shell: bash"
+    fi
+  fi
+
+  # Fleet #1022 P3: each of the 4 run: lines in source-size-ratchet must match
+  # exactly, anchored at end-of-line, so appending `|| true` or any other
+  # bypass fails.
+  # shellcheck disable=SC2016  # literal YAML regex contains $BASE_REF
+  run_line_checks=(
+    '^        run: python3 -I scripts/test_verify_source_size\.py$'
+    '^        run: python3 -I scripts/classify-ratchet-prs\.py --self-test$'
+    '^        run: python3 -I scripts/verify-source-size\.py ci --root \. --baseline docs/features-api/source-size-baseline\.tsv --base-ref "origin/\$BASE_REF"$'
+    '^        run: python3 -I scripts/verify-source-size\.py --root \. --baseline docs/features-api/source-size-baseline\.tsv$'
+  )
+  for pattern in "${run_line_checks[@]}"; do
+    if ! grep -qE "$pattern" <<< "$ratchet_block"; then
+      fail "ci.yml: source-size-ratchet job missing exact anchored run line: $pattern"
+    else
+      pass "ci.yml: anchored run line present: $pattern"
+    fi
+  done
+
   # PR ci check step: exact if: guard before run:, env BASE_REF, "origin/$BASE_REF"
   pr_check_step=$(extract_step "$ratchet_block" "Source size ratchet check")
   if [ -z "$pr_check_step" ]; then
@@ -160,11 +195,13 @@ else
     fi
   fi
 
-  # No continue-on-error: true in the ratchet job
-  if grep -q 'continue-on-error: true' <<< "$ratchet_block"; then
-    fail "ci.yml: source-size-ratchet job must NOT have continue-on-error: true"
+  # Fleet #1022 P3: reject ANY continue-on-error: key in the ratchet job
+  # (not just the literal `continue-on-error: true`), so
+  # `continue-on-error: ${{ true }}` or `continue-on-error: false` also fail.
+  if grep -qE '^[[:space:]]*continue-on-error:' <<< "$ratchet_block"; then
+    fail "ci.yml: source-size-ratchet job must NOT have any continue-on-error: key"
   else
-    pass "ci.yml: no continue-on-error in source-size-ratchet job"
+    pass "ci.yml: no continue-on-error key in source-size-ratchet job"
   fi
 
   # The 3 ratchet steps must NOT be inside the scripts: job

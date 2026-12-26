@@ -545,6 +545,48 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
         self.assertNotIn("continue-on-error: true", block,
                          "source-size-ratchet job must not have continue-on-error: true")
 
+        # Fleet #1022 P3: reject ANY continue-on-error: key (not just the
+        # literal `continue-on-error: true`), so `continue-on-error: ${{ true }}`
+        # or `continue-on-error: false` also fail.
+        self.assertNotRegex(
+            block, r"(?m)^\s*continue-on-error:",
+            "source-size-ratchet job must not have any continue-on-error: key",
+        )
+
+        # Fleet #1022 P3: each run: line in source-size-ratchet must match
+        # exactly, anchored at end-of-line, so appending `|| true` or any
+        # other bypass fails.
+        expected_runs = [
+            r"^        run: python3 -I scripts/test_verify_source_size\.py$",
+            r"^        run: python3 -I scripts/classify-ratchet-prs\.py --self-test$",
+            r'^        run: python3 -I scripts/verify-source-size\.py ci --root \. --baseline docs/features-api/source-size-baseline\.tsv --base-ref "origin/\$BASE_REF"$',
+            r"^        run: python3 -I scripts/verify-source-size\.py --root \. --baseline docs/features-api/source-size-baseline\.tsv$",
+        ]
+        for pattern in expected_runs:
+            self.assertRegex(
+                block, "(?m)" + pattern,
+                f"source-size-ratchet job missing exact anchored run line: {pattern}",
+            )
+
+    def test_ci_workflow_has_classifier_self_test_step(self):
+        """M5: the classifier self-test step must exist with its exact run line."""
+        block = _extract_job_block(self.text, "source-size-ratchet")
+        self.assertTrue(block, "could not extract source-size-ratchet job block")
+        step = _extract_step_block(block, "Source size ratchet classifier self-test")
+        self.assertTrue(
+            step,
+            "could not extract 'Source size ratchet classifier self-test' step",
+        )
+        self.assertRegex(
+            step, r"(?m)^        shell: bash$",
+            "classifier self-test step missing 'shell: bash'",
+        )
+        self.assertRegex(
+            step,
+            r"(?m)^        run: python3 -I scripts/classify-ratchet-prs\.py --self-test$",
+            "classifier self-test step missing exact run line",
+        )
+
     def test_ci_workflow_ratchet_steps_removed_from_scripts_job(self):
         block = _extract_job_block(self.text, "scripts")
         self.assertTrue(block, "could not extract scripts: job block")

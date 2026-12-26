@@ -1,28 +1,33 @@
 # Ratchet governance and PR remediation
 
-Status: draft for review. Governs the promotion of the source-size ratchet from
-steps inside the `scripts (ubuntu)` job to a dedicated top-level CI job
-`source-size-ratchet`, wires it into the `test (ubuntu)` aggregation and the
-main branch ruleset, and defines the recovery playbook for `main`-red states.
-Implements rule `c4ffb8ac` (a ruleset exit must be a measurable predicate on the
-API), rule `17664af6` (CI trust is a property of configuration files, not of a
-passing run), and rule `f821beb2` (governance first: ruleset hardening +
+Status: M0–M3 merged and M2 live ruleset applied. M0 (#1022, `79b65d18`)
+promoted the ratchet to a dedicated `source-size-ratchet` job; M1 (#1020,
+`c49e42f1`) wired it into `test (ubuntu)`; M2 live ruleset `16846790` applied
+and verified (`--live-check` ok); M3 (#1023, `138bb6e6`) added the PR
+classifier and steward playbook. #956 merged at `69a69f56`. M5 (this change)
+adds the classifier self-test CI step, hardens wiring tests against #1022 P3
+bypasses, fixes the #1023 P3 stale-rename wave-order bug, and refreshes this
+spec. Implements rule `c4ffb8ac` (a ruleset exit must be a measurable predicate
+on the API), rule `17664af6` (CI trust is a property of configuration files, not
+of a passing run), and rule `f821beb2` (governance first: ruleset hardening +
 gate-receipt). Tracking tasks: `neurostrata-ac7l` (M0), `neurostrata-thym` (M1);
 epic `neurostrata-u4jh`.
 
-## 1. Verified live state (ground truth on `main` @ `33df9f4d`)
+## 1. Verified live state (ground truth on `main` @ `69a69f56`, snapshot 2026-12-25)
 
-- PR #1017 is merged at `d04883be`. `scripts/verify-source-size.py`,
-  `scripts/test_verify_source_size.py`, `docs/features-api/source-size-baseline.tsv`,
-  and `docs/superpowers/specs/2026-12-25-source-size-ratchet-design.md` all exist
+- PR #1017 merged at `d04883be`; #1022 at `79b65d18`; #1023 at `138bb6e6`;
+  #1020 at `c49e42f1`; #956 at `69a69f56`. `scripts/verify-source-size.py`,
+  `scripts/test_verify_source_size.py`, `scripts/classify-ratchet-prs.py`,
+  `scripts/test_classify_ratchet_prs.py`,
+  `docs/features-api/source-size-baseline.tsv`, and
+  `docs/superpowers/specs/2026-12-25-source-size-ratchet-design.md` all exist
   on `main`.
-- `.github/workflows/ci.yml` currently runs the three `Source size ratchet*`
-  steps inside the `scripts (ubuntu)` job. The `test (ubuntu)` aggregator already
-  has `needs: [..., scripts]`, so the ratchet transitively blocks merges today.
-- PR #956 has a live failure on 4 listed files (listed-growth violations).
-- Ruleset `16846790` on `Cognilogical/NeuroStrata` currently requires
-  `build (ubuntu-latest)`, `test (ubuntu)`, and `gate-receipt` as status checks.
-  It does not yet require a dedicated `source-size-ratchet` context.
+- `.github/workflows/ci.yml` runs the `Source size ratchet*` steps inside the
+  dedicated top-level `source-size-ratchet` job (M0, #1022). The `test (ubuntu)`
+  aggregator has `needs: [..., source-size-ratchet]` (M1, #1020).
+- Ruleset `16846790` on `Cognilogical/NeuroStrata` requires `build (ubuntu-latest)`,
+  `test (ubuntu)`, `gate-receipt`, and `source-size-ratchet` as status checks
+  (M2 live apply, verified via `enforce-main-ruleset.sh --live-check`).
 
 ## 2. Dedicated `source-size-ratchet` CI job contract
 
@@ -35,12 +40,13 @@ context. The contract:
   check context).
 - **Checkout:** `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`
   with `fetch-depth: 0` (the merge base with the base ref must always exist).
-- **Steps (exactly three, in order):**
+- **Steps (exactly four, in order):**
   1. `Source size ratchet self-test` — `python3 -I scripts/test_verify_source_size.py`
-  2. `Source size ratchet check` (PR only, `if: github.event_name == 'pull_request'`)
+  2. `Source size ratchet classifier self-test` — `python3 -I scripts/classify-ratchet-prs.py --self-test`
+  3. `Source size ratchet check` (PR only, `if: github.event_name == 'pull_request'`)
      — passes `BASE_REF: ${{ github.event.pull_request.base.ref }}` via step `env:`, then
      `python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/$BASE_REF"`
-  3. `Source size ratchet check (no base)` (non-PR, `if: github.event_name != 'pull_request'`)
+  4. `Source size ratchet check (no base)` (non-PR, `if: github.event_name != 'pull_request'`)
      — `python3 -I scripts/verify-source-size.py --root . --baseline docs/features-api/source-size-baseline.tsv`
 - **No `continue-on-error: true`** anywhere in the job. The ratchet is a hard gate.
 - **Removed from `scripts:`** — the three `Source size ratchet*` steps are deleted
@@ -70,10 +76,9 @@ context. The contract:
 - **Self-test:** `scripts/test-main-ruleset.sh` — add a negative fixture
   `missing-source-size-ratchet-check` asserting that a ruleset missing the
   `source-size-ratchet` context is rejected.
-- **M2 live `--apply` is owner-gated.** This change only updates the spec,
-  enforcer, and tests. Applying to the live ruleset is a separate,
-  owner-approved action. Until then, the `test (ubuntu)` wiring (section 2)
-  provides the enforcement.
+- **M2 live `--apply` completed.** The live ruleset `16846790` was updated by
+  the owner and verified via `enforce-main-ruleset.sh --live-check` (ok). The
+  `test (ubuntu)` wiring (section 2) remains as defense-in-depth.
 
 ## 4. Classifier and Baseline Steward / `main`-red Recovery Playbook
 
@@ -92,6 +97,10 @@ context. The contract:
      (the layout document's sanctioned exception, judged by reviewers).
 
 ## 5. Path A extraction contract for the 7 listed-growth open PRs
+
+PR table snapshot date: **2026-12-25** (against `main` @ `69a69f56`). This
+table is a point-in-time snapshot and will go stale as PRs merge; re-run the
+classifier for current state.
 
 The following open PRs have listed-growth violations and need extraction or
 shrink before they can merge cleanly under the dedicated job:
@@ -160,7 +169,7 @@ No other file changes.
 
 ## 9. Rollback
 
-Revert the pull request. The dedicated job disappears, the three ratchet steps
+Revert the pull request. The dedicated job disappears, the ratchet steps
 return to `scripts (ubuntu)` (from git history), the ruleset spec reverts, and
-the `test (ubuntu)` wiring reverts. No data is migrated. The live ruleset is
-untouched (M2 is owner-gated and has not been applied).
+the `test (ubuntu)` wiring reverts. No data is migrated. The live ruleset
+`16846790` was applied under M2 and is reverted separately by the owner.
