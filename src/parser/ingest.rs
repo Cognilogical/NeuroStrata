@@ -5410,7 +5410,10 @@ mod tests {
                 .collect();
             got.sort_by(|a, b| a.id.cmp(&b.id));
             want.sort_by(|a, b| a.id.cmp(&b.id));
-            assert_eq!(got, want, "generation {gen}: same rows as the full listing");
+            assert_eq!(
+                got, want,
+                "generation {generation_no}: same rows as the full listing"
+            );
         }
         let first = store
             .generation_summary("probe", 1)
