@@ -36,10 +36,13 @@ export PATH="$KANI_DIR:$PATH"
 work="$(mktemp -d "${TMPDIR:-/tmp}/kani-mutants.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
-# The kernel includes the generated OWL 2 RL rule table by relative path;
-# each mutant copy lives in $work, so keep the table beside it.
+# The kernel includes the generated OWL 2 RL rule table and shell classifier
+# by relative path; each mutant copy lives in $work, so keep them beside it.
 if [ -f "$ROOT/src/owl2rl_kernel_rules_generated.rs" ]; then
     cp "$ROOT/src/owl2rl_kernel_rules_generated.rs" "$work/"
+fi
+if [ -f "$ROOT/src/formal_kernel_shell.rs" ]; then
+    cp "$ROOT/src/formal_kernel_shell.rs" "$work/"
 fi
 
 failures=0

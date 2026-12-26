@@ -130,10 +130,7 @@ async fn guard_validate_lets_read_only_shell_skip_the_mutating_path() {
     let stale_seen =
         (chrono::Utc::now() - chrono::Duration::minutes(10)).format("%Y-%m-%dT%H:%M:%SZ");
     let claim = crate::task::claim::Claim {
-        holder: crate::task::claim::Holder {
-            session_id: "ses_A".to_string(),
-            agent_id: None,
-        },
+        holder: crate::task::claim::Holder::of_caller("ses_A".to_string(), None),
         worktree: Some("/wt/a".to_string()),
         branch: None,
         claimed_at: Some(stale_seen.to_string()),
