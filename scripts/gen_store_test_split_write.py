@@ -1453,6 +1453,7 @@ def _write(module, root, script_dir, info, areas, formatter) -> int:
         registry, supersets = _rewrite_registry(module, root, info, items, renames)
     except (OSError, ValueError, KeyError, AttributeError) as exc:
         raise Refusal(f"unreadable registry {REGISTRY_REL}: {exc}") from exc
+    areas_text = _areas_without(root, areas, deleted)
 
     for rel in sorted(formatted):
         path = root / rel
@@ -1462,7 +1463,7 @@ def _write(module, root, script_dir, info, areas, formatter) -> int:
     for rel in deleted:
         (root / rel).unlink()
 
-    _write_areas(root, areas, deleted)
+    (root / areas).write_text(areas_text, encoding="utf-8")
     _write_json(root / REGISTRY_REL, registry)
     _write_json(
         root / RENAME_MAP_REL,
@@ -1727,35 +1728,37 @@ def _write_json(path: Path, document) -> None:
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
 
 
-def _write_areas(root: Path, areas_rel: str, deleted: list[str]) -> None:
-    """Drop the deleted root test modules from the hand-written areas file.
+def _areas_without(root: Path, areas_rel: str, deleted: list[str]) -> str:
+    """The hand-written areas file without the deleted root test modules.
 
-    The file is edited line by line, not re-serialized, so its layout stays the
-    author's and the diff is the two removed names.
+    Only the array elements are cut from the text, so its layout stays the
+    author's, on one line or many. The result is checked against the parsed
+    document before anything is written.
     """
-    path = root / areas_rel
-    text = path.read_text(encoding="utf-8")
+    text = (root / areas_rel).read_text(encoding="utf-8")
     gone = {rel.rsplit("/", 1)[-1][: -len(".rs")] for rel in deleted}
-    kept = []
-    for line in text.split("\n"):
-        stripped = line.strip().rstrip(",")
-        if stripped.startswith('"') and stripped[1:-1] in gone:
-            continue
-        kept.append(line)
-    # A removed last element leaves the new last one with a trailing comma.
-    for index, line in enumerate(kept):
-        if not line.rstrip().endswith(","):
-            continue
-        following = next(
-            (later.strip() for later in kept[index + 1 :] if later.strip()), ""
-        )
-        if following[:1] in ("]", "}"):
-            kept[index] = line.rstrip()[:-1]
-    updated = "\n".join(kept)
-    document = json.loads(updated)
-    if any(name in gone for name in document["root_test_modules"]):
+
+    def drop(value):
+        if isinstance(value, dict):
+            return {key: drop(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [drop(item) for item in value if item not in list(gone)]
+        return value
+
+    updated = text
+    for name in sorted(gone):
+        element = re.escape(json.dumps(name))
+        # A middle element with its comma, then a last one, then the only one.
+        updated = re.sub(rf"(?<=[\[,])\s*{element}\s*,", "", updated)
+        updated = re.sub(rf",\s*{element}(?=\s*\])", "", updated)
+        updated = re.sub(rf"(?<=\[)\s*{element}\s*(?=\])", "", updated)
+    try:
+        matches = json.loads(updated) == drop(json.loads(text))
+    except ValueError:
+        matches = False
+    if not matches:
         raise Refusal(f"cannot drop the deleted root test modules from {areas_rel}")
-    path.write_text(updated, encoding="utf-8")
+    return updated
 
 
 def _report(root: Path, files: dict[str, str], renames) -> None:

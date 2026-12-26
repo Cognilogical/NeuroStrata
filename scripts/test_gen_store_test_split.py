@@ -1368,6 +1368,13 @@ class WriteRefusals(WriteCase):
                 self.assertIn("registry", output)
                 self.assertEqual(before, self.files())
 
+    def test_write_drops_the_modules_from_a_single_line_areas_file(self):
+        document = self.json(AREAS)
+        write(self.root, {AREAS: json.dumps(document) + "\n"})
+        self.assertWrote(self.write_run())
+        document["root_test_modules"] = ["tests"]
+        self.assertEqual(self.json(AREAS), document)
+
 
 class WriteLineBudget(WriteCase):
     def write_oversized_root(self, statements: int, pin: str) -> None:
