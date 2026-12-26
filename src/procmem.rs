@@ -69,7 +69,7 @@ pub fn sample() -> Sample {
         peak_pagefile_usage: usize,
     }
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
         fn K32GetProcessMemoryInfo(
             process: isize,

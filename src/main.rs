@@ -12293,7 +12293,7 @@ fn rename_noreplace(src: &std::path::Path, dest: &std::path::Path) -> std::io::R
     {
         use std::os::windows::ffi::OsStrExt;
         #[link(name = "kernel32")]
-        extern "system" {
+        unsafe extern "system" {
             fn MoveFileExW(
                 lp_existing_file_name: *const u16,
                 lp_new_file_name: *const u16,
