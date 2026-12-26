@@ -173,9 +173,18 @@ def measure_ref(root, ref):
     assert proc.stdin is not None and proc.stdout is not None
     try:
         for path, oid in wanted:
-            proc.stdin.write((oid + "\n").encode("ascii"))
-        proc.stdin.close()
-        for path, oid in wanted:
+            # Interleave request and response in the same loop: write one OID,
+            # flush, then drain that object's header + data + trailing newline
+            # before sending the next OID. Writing all OIDs up front deadlocks
+            # once both OS pipe buffers fill (parent blocks on stdin.write
+            # while git blocks on stdout.write). git cat-file --batch without
+            # --buffer flushes stdout after each object, so a 41-byte request
+            # followed by an immediate response drain is deadlock-free.
+            try:
+                proc.stdin.write((oid + "\n").encode("ascii"))
+                proc.stdin.flush()
+            except BrokenPipeError:
+                raise FailClosed(f"git cat-file --batch closed stdin unexpectedly at {ref}")
             header = proc.stdout.readline()
             if not header:
                 raise FailClosed(f"unexpected EOF from git cat-file --batch for {path} at {ref}")
@@ -200,10 +209,18 @@ def measure_ref(root, ref):
             if nl != b"\n":
                 raise FailClosed(f"missing trailing newline after blob for {path} at {ref}")
             measured[path] = V.count_lines(data)
+        proc.stdin.close()
         remainder = proc.stdout.read()
         if remainder:
             raise FailClosed(f"unexpected trailing output from git cat-file --batch at {ref}")
     finally:
+        # Close both pipes before wait() so git cannot hang if an exception
+        # broke out mid-loop: closing stdin signals EOF, closing stdout
+        # delivers SIGPIPE on git's next write.
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
         try:
             proc.stdout.close()
         except Exception:
@@ -300,19 +317,25 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
 
         measured = {}
         all_paths = set(base_measured.keys()) | set(head_measured.keys()) | set(mb_measured.keys())
-        # only keep measured source files (measure_ref already filtered) and exclude symlinks by virtue of measure_ref
+        # Project the post-rebase measured set. Tracked 0-line files must be
+        # preserved: dropping them makes rule 4 see a stale row and rule 8 see
+        # a freed rename slot, producing false "clean" the verifier rejects.
         for f in all_paths:
             if not V.is_measured(f):
                 continue
             if f not in changed or blob_oid(root, base_sha, f) == blob_oid(root, head, f):
-                size = base_measured.get(f, 0)
-            else:
-                size = base_measured.get(f, 0) + head_measured.get(f, 0) - mb_measured.get(f, 0)
-            if size > 0:
-                # ensure it's not a symlink at the source we took size from? measure_ref already skipped symlinks,
-                # but a file could be a symlink at one ref and regular at another; keep measured only when we
-                # can determine a real size. size comes from measured maps which exclude symlinks.
-                measured[f] = size
+                # Unchanged by the PR (or byte-identical on base): take base's
+                # version. Only include when base actually tracks the file.
+                if f in base_measured:
+                    measured[f] = base_measured[f]
+            elif f in head_measured:
+                # Changed by the PR and present at head: apply the PR's delta
+                # to base. Clamp at 0 (a file emptied in place projects to 0
+                # lines but is still a tracked file, not a deletion).
+                measured[f] = max(
+                    0,
+                    base_measured.get(f, 0) + head_measured[f] - mb_measured.get(f, 0),
+                )
 
         head_rows = rows_at(root, head, baseline_rel, required=False)
         base_rows = rows_at(root, base_sha, baseline_rel, required=True)

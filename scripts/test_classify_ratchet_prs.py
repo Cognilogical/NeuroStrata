@@ -532,6 +532,11 @@ class ClassifierTestCase(unittest.TestCase):
         """Create a bare origin and a local clone with origin/main."""
         origin = self.root / "origin.git"
         subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True, capture_output=True)
+        # Pin HEAD to refs/heads/main so clones check out main regardless of
+        # init.defaultBranch (otherwise origin/HEAD points at master and
+        # `git clone origin side` checks out nothing -> FileNotFoundError).
+        subprocess.run(["git", "--git-dir", str(origin), "symbolic-ref", "HEAD", "refs/heads/main"],
+                       check=True, capture_output=True)
         local = self.root / "local"
         subprocess.run(["git", "clone", "-q", str(origin), str(local)], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(local), "config", "user.email", "fixture@example.invalid"], check=True)
@@ -563,7 +568,8 @@ class ClassifierTestCase(unittest.TestCase):
         origin, local, base_sha = self._init_fake_origin_repo()
         # create a PR head commit on a side clone and push only the commit object to origin
         side = self.root / "side"
-        subprocess.run(["git", "clone", "-q", str(origin), str(side)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", "-q", "--branch", "main", str(origin), str(side)],
+                       check=True, capture_output=True)
         subprocess.run(["git", "-C", str(side), "config", "user.email", "fixture@example.invalid"], check=True)
         subprocess.run(["git", "-C", str(side), "config", "user.name", "fixture"], check=True)
         (side / "src" / "small.py").write_text("x\n" * 20)
@@ -1417,6 +1423,189 @@ sys.exit(1)
                     self.assertIn("baseRefName", str(ctx.exception))
                 finally:
                     mod.gh_json = old_gh
+
+    # -- Codex P2 findings (TDD red-first) ----------------------------------
+
+    def test_stale_pr_emptied_listed_file_does_not_free_rename_slot(self):
+        # P2 #1: the stale-PR projection does `if size > 0: measured[f] = size`,
+        # which drops any tracked 0-line file. A stale PR that empties a listed
+        # 3200-line a.py in place to 0 bytes (without deleting it) projects
+        # a.py as absent, so rule 8 sees a.py as "removed row frees a slot" and
+        # wrongly approves a new b.py row => false "clean" while the real
+        # verifier rejects with rule 8.
+        self.git("checkout", "-B", "main")
+        self.write("src/a.py", 3200)
+        self.write("src/empty.py", 0)  # 0-byte tracked file
+        self.write_baseline([("src/a.py", 3200)])
+        self.track("src/a.py", "src/empty.py", "baseline.tsv")
+        self.commit("base: a.py listed at 3200, empty.py tracked at 0 bytes")
+
+        # PR branch 1: empty a.py in place (still tracked, 0 bytes), create
+        # b.py at 3200 lines, move the baseline row from a.py to b.py.
+        self.git("checkout", "-b", "pr-emptied")
+        (self.repo / "src" / "a.py").write_text("")  # empty in place, still tracked
+        self.write("src/b.py", 3200)
+        self.write_baseline([("src/b.py", 3200)])
+        head = self.commit_all("empty a.py, add b.py, move baseline row")
+
+        # PR branch 2 (from the same base): empty a.py in place WITHOUT
+        # touching baseline.tsv. The row for a.py stays, and a.py is still a
+        # tracked (0-line) file, so this is unlowered-shrink (rule 7), NOT a
+        # stale-row policy-violation (rule 4).
+        self.git("checkout", "main")
+        self.git("checkout", "-b", "pr-emptied-no-baseline")
+        (self.repo / "src" / "a.py").write_text("")
+        head2 = self.commit_all("empty a.py without touching baseline")
+
+        # Advance main on an unrelated file so needs_rebase=True for both PRs.
+        self.git("checkout", "main")
+        self.write("src/unrelated.py", 10)
+        self.track("src/unrelated.py")
+        self.commit("main advances unrelated")
+
+        # Canonical oracle: the real verifier must reject the PR head (exit 1).
+        self.git("checkout", "pr-emptied")
+        verifier = Path(__file__).with_name("verify-source-size.py")
+        v = subprocess.run(
+            [sys.executable, "-I", str(verifier), "ci", "--root", str(self.repo),
+             "--baseline", str(self.baseline), "--base-ref", "main"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(
+            v.returncode, 1,
+            f"verifier should reject the emptied-a.py tree:\n{v.stdout}\n{v.stderr}",
+        )
+        self.git("checkout", "main")
+
+        # The classifier must agree: policy-violation, never "clean".
+        report = self.parse_json(
+            self.run_classifier(
+                [{"number": 950, "title": "emptied", "head_ref": "pr-emptied",
+                  "head_sha": head, "commits": [head]}]
+            )
+        )
+        pr = report["prs"][0]
+        self.assertTrue(pr["needs_rebase"])
+        self.assertEqual(
+            pr["classification"], "policy-violation",
+            f"emptied listed file must not free a rename slot; got {pr['classification']!r}",
+        )
+        self.assertNotEqual(pr["classification"], "clean")
+        self.assertTrue(pr["violations"], "expected non-empty violations")
+
+        # Sub-case: emptying without touching baseline.tsv is unlowered-shrink.
+        report2 = self.parse_json(
+            self.run_classifier(
+                [{"number": 951, "title": "emptied no baseline", "head_ref": "pr-emptied-no-baseline",
+                  "head_sha": head2, "commits": [head2]}]
+            )
+        )
+        pr2 = report2["prs"][0]
+        self.assertTrue(pr2["needs_rebase"])
+        self.assertEqual(
+            pr2["classification"], "unlowered-shrink",
+            f"emptying a listed file without lowering its row is unlowered-shrink, "
+            f"not stale-row policy-violation; got {pr2['classification']!r}",
+        )
+        self.assertTrue(pr2["unlowered_shrinks"])
+        shrink = pr2["unlowered_shrinks"][0]
+        self.assertEqual(shrink["path"], "src/a.py")
+        self.assertEqual(shrink["head"], 0)
+
+    def test_measure_ref_large_batch_does_not_deadlock(self):
+        # P2 #2: measure_ref writes every OID to proc.stdin before reading
+        # proc.stdout. With enough files both OS pipe buffers (~64 KiB) fill:
+        # the parent blocks on stdin.write while git blocks on stdout.write.
+        # Fix: interleave write+flush with reading each object's response.
+        import importlib.util
+        big_repo = self.root / "bigrepo"
+        big_repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=big_repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "fixture@example.invalid"],
+                       cwd=big_repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "fixture"],
+                       cwd=big_repo, check=True, capture_output=True)
+
+        num_files = 3500  # ~143 KiB stdin OIDs; exceeds OS pipe buffer + Python buffer
+        lines_per_file = 125  # 250 bytes each => ~1 MiB stdout blob data
+        expected = {}
+        for i in range(num_files):
+            rel = f"src/file_{i:04d}.py"
+            p = big_repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x\n" * lines_per_file)
+            expected[rel] = lines_per_file
+        subprocess.run(["git", "add", "-A"], cwd=big_repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", "big batch"],
+                       cwd=big_repo, check=True, capture_output=True)
+
+        child_script = (
+            "import importlib.util, json, sys\n"
+            f"spec = importlib.util.spec_from_file_location('clr', {str(SCRIPT)!r})\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            f"result = mod.measure_ref({str(big_repo)!r}, 'HEAD')\n"
+            "sys.stdout.write(json.dumps(result))\n"
+        )
+        # Pre-fix this deadlocks and raises TimeoutExpired (RED).
+        # Post-fix it completes well within the timeout (GREEN).
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", child_script],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"measure_ref child failed:\n{proc.stderr}")
+        measured = json.loads(proc.stdout)
+        self.assertEqual(len(measured), num_files,
+                         f"expected {num_files} files, got {len(measured)}")
+        for rel, count in expected.items():
+            self.assertEqual(measured.get(rel), count, f"wrong line count for {rel}")
+
+    def test_bare_origin_side_clone_works_under_init_default_branch_master(self):
+        # P2 #3: when init.defaultBranch=master, `git init --bare` leaves
+        # origin.git/HEAD pointing at refs/heads/master, so `git clone origin
+        # side` checks out nothing and writing files raises FileNotFoundError.
+        # Fix: pin origin HEAD to refs/heads/main and clone with --branch main.
+        # This test runs the fixture setup under an env that forces master.
+        import os
+        env = dict(os.environ)
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "init.defaultBranch"
+        env["GIT_CONFIG_VALUE_0"] = "master"
+
+        origin = self.root / "origin_master.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(origin)],
+                       check=True, capture_output=True, env=env)
+        # Pin HEAD to main regardless of init.defaultBranch.
+        subprocess.run(["git", "--git-dir", str(origin), "symbolic-ref", "HEAD", "refs/heads/main"],
+                       check=True, capture_output=True, env=env)
+
+        local = self.root / "local_master"
+        subprocess.run(["git", "clone", "-q", str(origin), str(local)],
+                       check=True, capture_output=True, env=env)
+        subprocess.run(["git", "-C", str(local), "config", "user.email", "fixture@example.invalid"],
+                       check=True, capture_output=True, env=env)
+        subprocess.run(["git", "-C", str(local), "config", "user.name", "fixture"],
+                       check=True, capture_output=True, env=env)
+        (local / "src").mkdir(parents=True, exist_ok=True)
+        (local / "src" / "big_a.py").write_text("x\n" * 3200)
+        (local / "baseline.tsv").write_text("src/big_a.py\t3200\n")
+        subprocess.run(["git", "-C", str(local), "checkout", "-B", "main"],
+                       check=True, capture_output=True, env=env)
+        subprocess.run(["git", "-C", str(local), "add", "-A"],
+                       check=True, capture_output=True, env=env)
+        subprocess.run(["git", "-C", str(local), "commit", "-q", "-m", "base"],
+                       check=True, capture_output=True, env=env)
+        subprocess.run(["git", "-C", str(local), "push", "-q", "-u", "origin", "main"],
+                       check=True, capture_output=True, env=env)
+
+        # Side clone must check out main's tree (not fail with FileNotFoundError).
+        side = self.root / "side_master"
+        subprocess.run(["git", "clone", "-q", "--branch", "main", str(origin), str(side)],
+                       check=True, capture_output=True, env=env)
+        # This write must succeed: src/ exists because main was checked out.
+        (side / "src" / "small.py").write_text("x\n" * 20)
+        self.assertTrue((side / "src" / "small.py").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
