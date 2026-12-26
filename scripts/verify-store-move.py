@@ -182,6 +182,7 @@ _macro_declared = NAMES._macro_declared
 _macro_path = NAMES._macro_path
 _name_clash = NAMES._name_clash
 _order_failures = NAMES._order_failures
+_overridden_failures = NAMES._overridden_failures
 _reference_paths = NAMES._reference_paths
 _references = NAMES._references
 _resident_name_failures = NAMES._resident_name_failures
@@ -1147,6 +1148,11 @@ def _move_failures(moved, base_items, base_tokens, current_items, current_tokens
     # A name the move vacates belongs to the whole tree, not to one destination.
     failures.extend(
         _vacated_failures(
+            moved, base_scope, current_scope, current_items, current_tokens, move
+        )
+    )
+    failures.extend(
+        _overridden_failures(
             moved, base_scope, current_scope, current_items, current_tokens, move
         )
     )
