@@ -1237,6 +1237,24 @@ def _possible_trait(resolved, base_items, current_items, declared_names):
         return False
     return _leaf(resolved) not in declared_names
 
+def _trait_methods(tokens):
+    """The names of the functions a `trait` item declares."""
+    return {
+        tokens[index + 1].text
+        for index, token in enumerate(tokens[:-1])
+        if token.text == "fn" and tokens[index + 1].kind == "ident"
+    }
+
+def _called_names(tokens):
+    """The names an item calls through a receiver or a path."""
+    return {
+        token.text
+        for index, token in enumerate(tokens[1:-1], 1)
+        if token.kind == "ident"
+        and tokens[index - 1].text in (".", "::")
+        and tokens[index + 1].text in ("(", "::")
+    }
+
 def _trait_failures(
     module,
     pairs,
@@ -1245,41 +1263,71 @@ def _trait_failures(
     base_tokens,
     base_items,
     current_items,
+    current_tokens,
     declared_names,
+    move,
 ):
-    """A trait the destination imports and the moved items' modules did not.
+    """A trait in scope at the destination that an item there did not have.
 
-    A trait in scope only changes a method call or a `?`, so an import is
-    harmless when no moved item into the destination contains either. A name an
-    import binds is read by the shadow rule and skipped here.
+    A trait in scope only changes a method call or a `?`, so it is harmless to
+    an item with neither. Two sorts of item end up reading the destination's
+    scope: the moved ones, each asked about the module it left, and the
+    residents, which gain whatever the move declares or imports there. A trait
+    counts however the module holds it, declared or imported.
     """
-    imported = sorted(current_scope.imports(module))
-    if not imported:
-        return []
-    sensitive = [
-        (item, target, _references(base_tokens[item["key"]]))
-        for item, target in pairs
-        if _method_sensitive(base_tokens[item["key"]])
-    ]
+    moved_keys = {target["key"] for _, target in pairs}
+    readers = []
+    for item, target in pairs:
+        tokens = base_tokens[item["key"]]
+        if _method_sensitive(tokens):
+            readers.append((item["module"], target["key"], _references(tokens), False))
+    for key in sorted(current_items):
+        resident = current_items[key]
+        if key in moved_keys or key not in base_scope.items:
+            continue
+        home = resident["module"]
+        if home != module and module not in current_scope.bindings(home)[1]:
+            continue
+        # A resident's names are not read by the shadow rule, so none is skipped.
+        readers.append((home, key, frozenset(), True))
+    before = {}
+    for home, _, _, _ in readers:
+        if home not in before:
+            before[home] = {
+                move.get(path, path) for path in base_scope.bound_targets(home)
+            }
+    traits = {
+        _target_path(item): _trait_methods(current_tokens.get(key, []))
+        for key, item in current_items.items()
+        if item["kind"] == "trait"
+    }
+    called = {
+        key: _called_names(current_tokens.get(key, []))
+        for _, key, _, resident in readers
+        if resident
+    }
     failures = []
-    for name, path in imported:
+    bound = current_scope.bindings(module)[0]
+    for name, path in sorted((n, p) for n, paths in bound.items() for p in paths):
         resolved = current_scope.resolve(path)
-        # Each item is asked about its own module: a trait one source module
-        # imported says nothing about a block that left another.
         exposed = sorted(
-            target["key"]
-            for item, target, references in sensitive
+            key
+            for home, key, references, resident in readers
             if name not in references
-            and resolved not in base_scope.bound_targets(item["module"])
+            and resolved not in before[home]
+            # A resident gains whatever the slice imports for the block it
+            # takes in, so it is held only to a trait the tree declares with a
+            # method the resident calls. An outside trait is not read.
+            and (not resident or traits.get(resolved, set()) & called[key])
         )
         if not exposed:
             continue
         if not _possible_trait(resolved, base_items, current_items, declared_names):
             continue
         failures.append(
-            f"trait import: {module} imports '{path}' as {name}, which the module the "
-            f"block left did not import, and {', '.join(exposed)} calls a method or "
-            "propagates '?', so a trait in scope can change what it resolves to"
+            f"trait import: {module} has '{path}' in scope as {name}, which was not in "
+            f"scope for {', '.join(exposed)} before the move; a method call or '?' "
+            "there can resolve to something else"
         )
     return failures
 

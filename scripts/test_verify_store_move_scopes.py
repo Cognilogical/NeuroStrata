@@ -98,5 +98,60 @@ class TraitPerItemTest(GateCase):
         self.assertFails((code, output), "trait import", "First", "child::two")
 
 
+class TraitInDestinationScopeTest(GateCase):
+    """A trait reaches method calls however the destination came to hold it."""
+
+    PICK = "pub trait %s {\n    fn pick(&self) -> u32;\n}\n"
+    TRAITS = PICK % "First" + "\n" + PICK % "Second"
+
+    def run_move(self, base_files, head_files, name):
+        base = self.make_root("base", base_files[0], base_files[1])
+        head = self.make_root("head", head_files[0], head_files[1])
+        renames = {
+            f"fn:store::ladybug::{name}": f"fn:store::ladybug::child::{name}"
+        }
+        delta = {
+            "additions": self.additions(base, head, moves=tuple(renames.values())),
+            "changes": [],
+        }
+        return self.gate(base, head, renames, delta)
+
+    def test_a_trait_the_destination_declares_is_in_scope_too(self):
+        read = "pub fn read(value: &u8) -> u32 {\n    value.pick()\n}\n"
+        root = "mod child;\n\n" + self.PICK % "Second"
+        child = self.PICK % "First"
+        code, output = self.run_move(
+            (root + "\n" + read, {"child.rs": child}),
+            (root, {"child.rs": child + "\n" + read}),
+            "read",
+        )
+        self.assertFails((code, output), "trait import", "child::First")
+
+    def test_a_trait_the_move_brings_in_reaches_the_residents(self):
+        make = "pub fn make(value: &u8) -> u32 {\n    First::pick(value)\n}\n"
+        root = "mod child;\nmod traits;\n"
+        first = "use traits::First;\n\n"
+        child = (
+            "use super::traits::Second;\n\n"
+            "pub fn read(value: &u8) -> u32 {\n    value.pick()\n}\n"
+        )
+        code, output = self.run_move(
+            (first + root + "\n" + make, {"child.rs": child, "traits.rs": self.TRAITS}),
+            (
+                first + root,
+                {
+                    "child.rs": child.replace(
+                        "Second;\n", "Second;\nuse super::traits::First;\n"
+                    )
+                    + "\n"
+                    + make,
+                    "traits.rs": self.TRAITS,
+                },
+            ),
+            "make",
+        )
+        self.assertFails((code, output), "trait import", "First", "child::read")
+
+
 if __name__ == "__main__":
     unittest.main()
