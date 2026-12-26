@@ -292,6 +292,16 @@ def _load(path, name):
 SPLIT = _load(SPLIT_SCRIPT, "verify_store_split")
 
 
+class BodyRangeTest(unittest.TestCase):
+    def test_a_brace_inside_generics_is_not_read_as_an_angle(self):
+        """`{ N < 3 }` is a const argument; its `<` opens no generic list."""
+        mover = _load(SCRIPT, "move_store_items")
+        tokens = SPLIT.tokenize("impl<const N: usize> Box<{ N < 3 }> { fn target(&self) {} }")
+        first, last = mover._body_range(tokens, "impl")
+        self.assertEqual(tokens[first].text, "fn")
+        self.assertEqual(tokens[last - 1].text, "}")
+
+
 class MoveCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="store-items-"))

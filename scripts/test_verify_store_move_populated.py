@@ -751,6 +751,89 @@ class NameTest(GateCase):
         )
         self.assert_shadowed("'limit'", "store::ladybug::other::limit")
 
+    def test_a_declaration_in_an_inner_block_hides_no_read_outside_it(self):
+        self.case = (
+            "fn limit() -> u32 {\n    1\n}\n",
+            "fn limit() -> u32 {\n    2\n}\n",
+            ["{", "    fn limit() -> u32 {", "        9", "    }", "    limit();", "}", "limit()"],
+        )
+        self.assert_shadowed("'limit'", "store::ladybug::child::limit")
+
+    def test_a_declaration_covers_its_whole_block(self):
+        """An item is in scope for all of its block, before its declaration too."""
+        base, head, renames, delta = self.shadow(
+            "fn limit() -> u32 {\n    1\n}\n",
+            "fn limit() -> u32 {\n    2\n}\n",
+            ["{", "    limit();", "    fn limit() -> u32 {", "        9", "    }", "}", "0"],
+        )
+        code, output = self.gate(base, head, renames, delta)
+        self.assertEqual(code, 0, output)
+
+    PATTERN_FIELD = "struct Pair {\n    limit: u32,\n}\n"
+
+    def test_a_field_name_in_a_let_pattern_binds_nothing(self):
+        """`let Pair { limit: other }` binds `other`; `limit` is the field."""
+        self.case = (
+            "use super::Pair;\n\nfn limit() -> u32 {\n    1\n}\n",
+            self.PATTERN_FIELD + "\nfn limit() -> u32 {\n    2\n}\n",
+            [
+                "let pair = Pair { limit: 0 };",
+                "let Pair { limit: other } = pair;",
+                "limit() + other",
+            ],
+        )
+        self.assert_shadowed("'limit'", "store::ladybug::child::limit")
+
+    def test_the_name_after_a_pattern_field_is_a_binding(self):
+        base, head, renames, delta = self.shadow(
+            "use super::Pair;\n\nconst other: u32 = 2;\n",
+            self.PATTERN_FIELD + "\nconst other: u32 = 1;\n",
+            [
+                "let pair = Pair { limit: 0 };",
+                "let Pair { limit: other } = pair;",
+                "other",
+            ],
+        )
+        code, output = self.gate(base, head, renames, delta)
+        self.assertEqual(code, 0, output)
+
+    def test_the_for_of_a_trait_impl_is_no_loop(self):
+        """`impl Reader for Row { .. }` binds nothing from its body."""
+        self.case = (
+            "const LIMIT: u32 = 2;\n",
+            "const LIMIT: u32 = 1;\n",
+            [
+                "struct Row;",
+                "trait Reader {",
+                "    fn read(&self) -> u32;",
+                "}",
+                "impl Reader for Row {",
+                "    fn read(&self) -> u32 {",
+                "        LIMIT",
+                "    }",
+                "}",
+                "Row.read()",
+            ],
+        )
+        self.assert_shadowed("'LIMIT'", "store::ladybug::child::LIMIT")
+
+    def test_a_raw_const_pointer_declares_no_name(self):
+        """`*const Limit` reads `Limit`; it declares no constant of that name."""
+        self.case = (
+            "type Limit = u64;\n",
+            "type Limit = u32;\n",
+            ["let _pointer: Option<*const Limit> = None;", "0"],
+        )
+        self.assert_shadowed("'Limit'", "store::ladybug::child::Limit")
+
+    def test_a_constant_used_as_a_pattern_is_a_read(self):
+        self.case = (
+            "const LIMIT: u32 = 2;\n",
+            "const LIMIT: u32 = 1;\n",
+            ["if let LIMIT = 1 {", "    return 1;", "}", "0"],
+        )
+        self.assert_shadowed("'LIMIT'", "store::ladybug::child::LIMIT")
+
     def test_a_name_the_destination_does_not_bind_passes(self):
         """The rule refuses a different target, not a name that is only in the source."""
         base, head, renames, delta = self.shadow(
@@ -974,6 +1057,14 @@ class NameTest(GateCase):
         """
         base, head, moved, moved_to, delta = self.write_case(
             "\npub fn Write() -> u32 {\n    0\n}\n"
+        )
+        code, output = self.gate(base, head, {moved: moved_to}, delta)
+        self.assertFails((code, output), "trait import", "std::io::Write")
+
+    def test_a_macro_of_the_imported_name_does_not_hide_a_trait(self):
+        """`macro_rules! Write` is a macro, never the trait `std::io::Write`."""
+        base, head, moved, moved_to, delta = self.write_case(
+            "\nmacro_rules! Write {\n    () => {};\n}\n"
         )
         code, output = self.gate(base, head, {moved: moved_to}, delta)
         self.assertFails((code, output), "trait import", "std::io::Write")

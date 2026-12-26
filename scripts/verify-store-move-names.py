@@ -11,7 +11,7 @@ every name the block reads has to keep the target it had. So this module holds:
   reading a `use` head that names the module's own submodule;
 - the readers that say which names a block reads at all (`_reference_paths`,
   `_use_reference_paths`, `_references`), which of them are local to the block
-  (`_local_names` with the region each binding covers, `_declared_names`), and
+  (`_local_names` with the region each binding covers, `_declared_regions`), and
   which of them write a name instead of reading one (`_reads_name`, with
   `_where_names` for the clause that reads the type it bounds);
 - the rules that compare them: `_shadow_failures`, `_trait_failures`,
@@ -447,6 +447,9 @@ def _local_names(tokens):
             index = max(index, end - 1)
         elif text == "for":
             first, end = _pattern_span(tokens, index + 1)
+            if end >= len(tokens) or tokens[end].text != "in":
+                index += 1  # `impl Trait for Type` or `for<'a>`, not a loop
+                continue
             names = _binding_names(tokens, first, end)
             low, high = _next_block(tokens, end) or (index, index)
             regions.extend((name, low, high) for name, _ in names)
@@ -479,6 +482,12 @@ def _local_names(tokens):
                         token.kind == "ident"
                         and before in ("(", ",", "mut")
                         and following in (":", ",", "")
+                        and not (following == ":" and _inside_braces(inner, 0, position))
+                    ) or (
+                        token.kind == "ident"
+                        and before == ":"
+                        and following in (",", "}")
+                        and _inside_braces(inner, 0, position)
                     ):
                         names.append((token.text, ahead + 1 + position))
                 low, high = _next_block(tokens, close, generics=True) or (close, close)
@@ -534,8 +543,19 @@ def _binding_names(tokens, first, end):
         after = tokens[index + 1].text if index + 1 < len(tokens) else ""
         if before == "::" or after in ("::", "(", "{", "<", "!"):
             continue
+        if after == ":" and _inside_braces(tokens, first, index):
+            continue  # a field of a struct pattern, not the name it binds
+        if token.text.isupper():
+            continue  # a `const` or `static` matched as a pattern, which is a read
         names.append((token.text, index))
     return names
+
+def _inside_braces(tokens, first, index):
+    """Whether tokens[index] sits inside a `{` opened at or after *first*."""
+    depth = 0
+    for token in tokens[first:index]:
+        depth += {"{": 1, "}": -1}.get(token.text, 0)
+    return depth > 0
 
 def _pattern_span(tokens, index):
     """(first, index after) the binding pattern that starts at *index*."""
@@ -678,7 +698,14 @@ def _associated_bodies(tokens):
     return bodies
 
 def _declared_names(tokens):
-    """The names an item declares in its own body, which are not reads of a name.
+    """The names an item declares anywhere in its own body."""
+    return {name for name, _, _ in _declared_regions(tokens)}
+
+def _declared_regions(tokens):
+    """(name, first index, index after) for every name declared in an item body.
+
+    A declaration is in scope for the whole of the block it sits in and no
+    further, so a `fn limit` in an inner block hides no `limit()` outside it.
 
     A nested `fn`, `const`, `static` or `struct` inside a body shadows the module
     scope for the text it covers, so it is not a read. An associated item is not
@@ -696,12 +723,16 @@ def _declared_names(tokens):
         if token.text == "{":
             depth += 1
     bodies = _associated_bodies(tokens)
-    names = set()
+    regions, blocks = [], []
     for index, token in enumerate(tokens):
+        if token.text == "{":
+            blocks.append((index, SPLIT.match_delim(tokens, index)))
+        while blocks and blocks[-1][1] <= index:
+            blocks.pop()
         if token.kind != "ident" or token.text not in DECLARING_KEYWORDS:
             continue
-        if index and tokens[index - 1].text == "'":
-            continue  # a lifetime's `static`, which declares nothing
+        if index and tokens[index - 1].text in ("'", "*"):
+            continue  # a lifetime's `static` or `*const`, which declare nothing
         if any(
             open_index < index < close_index and depths[index] == depths[open_index] + 1
             for open_index, close_index in bodies
@@ -711,8 +742,9 @@ def _declared_names(tokens):
         if token.text == "macro_rules" and ahead < len(tokens) and tokens[ahead].text == "!":
             ahead += 1
         if ahead < len(tokens) and tokens[ahead].kind == "ident":
-            names.add(tokens[ahead].text)
-    return names
+            low, high = blocks[-1] if blocks else (0, len(tokens))
+            regions.append((tokens[ahead].text, low, high))
+    return regions
 
 def _where_names(tokens):
     """Indexes of every `name:` in a `where` clause, so each stays a read.
@@ -753,7 +785,7 @@ def _reads_name(tokens, index, bounded):
     module: `Row { edges: found }` reads `found`, and `edges` is the field the
     destination's `mod edges;` cannot change. A name a declaration introduces is
     not a read of one either, and neither is the name an associated `fn` gives a
-    method, which `_declared_names` leaves out of the item's own names because a
+    method, which `_declared_regions` leaves out of the item's own names because a
     method is not in scope unqualified in its body. `'static` writes the keyword
     as a lifetime's name, so the word has a `'` before it and names nothing: the
     type after it, `&'static Alpha`, is a read.
@@ -761,7 +793,7 @@ def _reads_name(tokens, index, bounded):
     if index and tokens[index - 1].text == "'":
         return False  # a lifetime or a label
     if index and tokens[index - 1].text in DECLARING_KEYWORDS:
-        if not (index >= 2 and tokens[index - 2].text == "'"):
+        if not (index >= 2 and tokens[index - 2].text in ("'", "*")):
             return False
     if index >= 2 and tokens[index - 1].text == "!" and tokens[index - 2].text == "macro_rules":
         return False
@@ -787,14 +819,13 @@ def _reference_paths(tokens):
     headed by `Self` names the item's own type, which no module name stands in
     for, so it keeps the plain-name reading it had before.
     """
-    declared = _declared_names(tokens)
     bounded = _where_names(tokens)
     local = {}
-    for name, low, high in _local_names(tokens):
+    for name, low, high in _local_names(tokens) + _declared_regions(tokens):
         local.setdefault(name, []).append((low, high))
     found = []
     for index, token in enumerate(tokens):
-        if token.kind != "ident" or token.text in KEYWORDS or token.text in declared:
+        if token.kind != "ident" or token.text in KEYWORDS:
             continue
         if any(low <= index < high for low, high in local.get(token.text, ())):
             continue
@@ -1121,11 +1152,13 @@ def _macro_declared(items, tokens):
 
     `tokio::task_local! { static PAUSE: .. }` is one `macro_call` item, and the
     names it declares are inside its tokens, so a `use` of one of them imports an
-    item even though the scanner has no item for it.
+    item even though the scanner has no item for it. A `macro_rules!` definition
+    declares nothing until it is invoked, and its own name is a macro's, which
+    can never be the trait an import names.
     """
     names = set()
     for key, item in sorted(items.items()):
-        if item["kind"] in ("macro_call", "macro_rules"):
+        if item["kind"] == "macro_call":
             names |= _declared_names(tokens.get(key, []))
     return names
 
