@@ -14,7 +14,7 @@ pub async fn handle_get_memory(arguments: Value, store: Arc<dyn VectorStore>) ->
         Some(i) => i,
         None => {
             return "Missing 'id' parameter. Ids are returned by neurostrata_search_memory."
-                .to_string()
+                .to_string();
         }
     };
     let namespace = match arguments.get("namespace").and_then(|v| v.as_str()) {
@@ -41,18 +41,21 @@ pub async fn handle_get_memory(arguments: Value, store: Arc<dyn VectorStore>) ->
 
     match crate::server::lookup_effective_row(store.as_ref(), namespace, id).await {
         Ok(Some((effective_id, _, payload)))
-            if crate::rebac::can_read_memory(
-                &principal,
-                &payload.user_id,
-                &payload.metadata,
-            ) =>
+            if crate::rebac::can_read_memory(&principal, &payload.user_id, &payload.metadata) =>
         {
             let store_clone = store.clone();
             let ns_clone = namespace.to_string();
             let id_clone = effective_id.clone();
             tokio::spawn(crate::store::ladybug::as_current_caller(async move {
-                if let Err(e) = store_clone.increment_access_count(&ns_clone, &id_clone).await {
-                    tracing::warn!("increment_access_count failed for {}:{}: {e}", ns_clone, id_clone);
+                if let Err(e) = store_clone
+                    .increment_access_count(&ns_clone, &id_clone)
+                    .await
+                {
+                    tracing::warn!(
+                        "increment_access_count failed for {}:{}: {e}",
+                        ns_clone,
+                        id_clone
+                    );
                 }
             }));
             if !crate::recall_metrics::record_promotion(namespace, &effective_id) {

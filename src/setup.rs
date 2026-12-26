@@ -120,7 +120,9 @@ fn run_setup_linux(
     if verified {
         run_systemctl(&["enable", "--now", "neurostrata-backup.timer"])?;
     } else {
-        eprintln!("Skipping backup timer: daemon not healthy. Run `neurostrata-mcp setup` again once it's up.");
+        eprintln!(
+            "Skipping backup timer: daemon not healthy. Run `neurostrata-mcp setup` again once it's up."
+        );
     }
 
     println!();
@@ -531,7 +533,9 @@ fn run_setup_windows(
     if schtasks.success() {
         println!("Task Scheduler backup registered (daily 12:00).");
     } else {
-        println!("Note: Task Scheduler backup not registered (may require admin). Run manually if needed.");
+        println!(
+            "Note: Task Scheduler backup not registered (may require admin). Run manually if needed."
+        );
     }
 
     // Verify

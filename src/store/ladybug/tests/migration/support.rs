@@ -1,13 +1,13 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    count_memory, insert_row, memory_ddl, open, query_count, rel_table_ddl, row_location,
-    row_payload, seed, DIMS,
+    DIMS, count_memory, insert_row, memory_ddl, open, query_count, rel_table_ddl, row_location,
+    row_payload, seed,
 };
 
 pub(in crate::store::ladybug::tests) fn memory_ddl_without_namespace() -> String {
     format!(
-            "CREATE NODE TABLE Memory (id STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{DIMS}], name STRING, PRIMARY KEY(id))"
-        )
+        "CREATE NODE TABLE Memory (id STRING, content STRING, user_id STRING, memory_type STRING, agent_name STRING, location STRING, location_lines STRING, metadata STRING, embedding FLOAT[{DIMS}], name STRING, PRIMARY KEY(id))"
+    )
 }
 
 /// A seeded row carrying explicit `content`, so a test can tell two rows
@@ -22,12 +22,12 @@ pub(in crate::store::ladybug::tests) fn insert_row_with_content(
         .map(|ns| format!(", namespace: '{}'", escape_ladybug_string(ns)))
         .unwrap_or_default();
     format!(
-            "CREATE (:Memory {{id: '{}'{namespace}, content: '{}', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: '{}', location_lines: '', metadata: '{{}}', embedding: [0.0,0.0,0.0,0.0], name: 'n-{}'}})",
-            escape_ladybug_string(id),
-            escape_ladybug_string(content),
-            escape_ladybug_string(location),
-            escape_ladybug_string(id),
-        )
+        "CREATE (:Memory {{id: '{}'{namespace}, content: '{}', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: '{}', location_lines: '', metadata: '{{}}', embedding: [0.0,0.0,0.0,0.0], name: 'n-{}'}})",
+        escape_ladybug_string(id),
+        escape_ladybug_string(content),
+        escape_ladybug_string(location),
+        escape_ladybug_string(id),
+    )
 }
 
 pub(in crate::store::ladybug::tests) fn insert_row_as(
@@ -41,14 +41,14 @@ pub(in crate::store::ladybug::tests) fn insert_row_as(
         .map(|ns| format!(", namespace: '{}'", escape_ladybug_string(ns)))
         .unwrap_or_default();
     format!(
-            "CREATE (:Memory {{id: '{}'{namespace}, content: 'content-{}', user_id: '{}', memory_type: 'file', agent_name: 'unknown', location: '{}', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n-{}'}})",
-            escape_ladybug_string(id),
-            escape_ladybug_string(id),
-            escape_ladybug_string(user_id),
-            escape_ladybug_string(&location),
-            escape_ladybug_string(metadata),
-            escape_ladybug_string(id),
-        )
+        "CREATE (:Memory {{id: '{}'{namespace}, content: 'content-{}', user_id: '{}', memory_type: 'file', agent_name: 'unknown', location: '{}', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n-{}'}})",
+        escape_ladybug_string(id),
+        escape_ladybug_string(id),
+        escape_ladybug_string(user_id),
+        escape_ladybug_string(&location),
+        escape_ladybug_string(metadata),
+        escape_ladybug_string(id),
+    )
 }
 
 pub(in crate::store::ladybug::tests) async fn edge_count(store: &LadybugStore) -> i64 {
@@ -464,11 +464,11 @@ pub(in crate::store::ladybug::tests) fn edge_statement(
     source: &str,
 ) -> String {
     format!(
-            "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) CREATE (a)-[:{table} {{source: '{}'}}]->(b)",
-            escape_ladybug_string(from),
-            escape_ladybug_string(to),
-            escape_ladybug_string(source),
-        )
+        "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) CREATE (a)-[:{table} {{source: '{}'}}]->(b)",
+        escape_ladybug_string(from),
+        escape_ladybug_string(to),
+        escape_ladybug_string(source),
+    )
 }
 
 pub(in crate::store::ladybug::tests) async fn outgoing_edge_count(
@@ -625,8 +625,8 @@ pub(in crate::store::ladybug::tests) fn expected_fresh_memory_schema() -> Vec<(S
     ]
 }
 
-pub(in crate::store::ladybug::tests) fn expected_rebuilt_memory_schema(
-) -> Vec<(String, String, bool)> {
+pub(in crate::store::ladybug::tests) fn expected_rebuilt_memory_schema()
+-> Vec<(String, String, bool)> {
     let mut schema = expected_fresh_memory_schema();
     schema.push(("name".to_string(), "STRING".to_string(), false));
     schema

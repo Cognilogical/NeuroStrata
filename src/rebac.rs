@@ -528,29 +528,41 @@ pub(crate) mod tests {
     impl EnvGuard {
         pub(crate) fn set(key: &'static str, val: &str) -> Self {
             let prev = std::env::var(key).ok();
-            std::env::set_var(key, val);
+            unsafe {
+                std::env::set_var(key, val);
+            }
             Self { key, prev }
         }
         pub(crate) fn unset(key: &'static str) -> Self {
             let prev = std::env::var(key).ok();
-            std::env::remove_var(key);
+            unsafe {
+                std::env::remove_var(key);
+            }
             Self { key, prev }
         }
         /// Change the value while keeping the original snapshot for `Drop`.
         pub(crate) fn update(&mut self, val: &str) {
-            std::env::set_var(self.key, val);
+            unsafe {
+                std::env::set_var(self.key, val);
+            }
         }
         /// Remove the key while keeping the original snapshot for `Drop`.
         pub(crate) fn clear(&mut self) {
-            std::env::remove_var(self.key);
+            unsafe {
+                std::env::remove_var(self.key);
+            }
         }
     }
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             if let Some(v) = &self.prev {
-                std::env::set_var(self.key, v);
+                unsafe {
+                    std::env::set_var(self.key, v);
+                }
             } else {
-                std::env::remove_var(self.key);
+                unsafe {
+                    std::env::remove_var(self.key);
+                }
             }
         }
     }
@@ -572,8 +584,12 @@ pub(crate) mod tests {
             let real_home = crate::util::home_dir();
             let prev_home = std::env::var_os("HOME");
             let prev_userprofile = std::env::var_os("USERPROFILE");
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
+            unsafe {
+                std::env::set_var("HOME", &home);
+            }
+            unsafe {
+                std::env::set_var("USERPROFILE", &home);
+            }
             let guard = Self {
                 _dir: dir,
                 home,
@@ -636,14 +652,22 @@ pub(crate) mod tests {
     impl Drop for HomeGuard {
         fn drop(&mut self) {
             if let Some(v) = &self.prev_home {
-                std::env::set_var("HOME", v);
+                unsafe {
+                    std::env::set_var("HOME", v);
+                }
             } else {
-                std::env::remove_var("HOME");
+                unsafe {
+                    std::env::remove_var("HOME");
+                }
             }
             if let Some(v) = &self.prev_userprofile {
-                std::env::set_var("USERPROFILE", v);
+                unsafe {
+                    std::env::set_var("USERPROFILE", v);
+                }
             } else {
-                std::env::remove_var("USERPROFILE");
+                unsafe {
+                    std::env::remove_var("USERPROFILE");
+                }
             }
         }
     }

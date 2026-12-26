@@ -1,8 +1,8 @@
 //! Post-dispatch receipt attribution and claim renewal.
 
 use super::{
-    check_namespace, claim, current_session_id, gate, receipt_ledger_root, resolve, tool_receipts,
-    Status,
+    Status, check_namespace, claim, current_session_id, gate, receipt_ledger_root, resolve,
+    tool_receipts,
 };
 use crate::traits::{SearchResult, VectorStore};
 use std::sync::Arc;

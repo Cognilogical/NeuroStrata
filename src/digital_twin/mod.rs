@@ -1411,11 +1411,7 @@ pub fn compute_twin_reducers(
                 } else {
                     let sum: f64 = values.iter().copied().sum();
                     let a = sum / (values.len() as f64);
-                    if a.is_finite() {
-                        a
-                    } else {
-                        0.0
-                    }
+                    if a.is_finite() { a } else { 0.0 }
                 };
                 derived.insert(reducer_name.clone(), avg);
             }
@@ -1805,16 +1801,20 @@ mod tests {
         pump_vars.insert("temperature".into(), 250.0);
         pump_vars.insert("power_kw".into(), 15.0);
         let pump_warnings = validate_state(&pump_vars, Some(&pump_eff));
-        assert!(pump_warnings
-            .iter()
-            .any(|w| matches!(w, TwinWarning::OutOfBounds { name, .. } if name == "temperature")));
+        assert!(
+            pump_warnings.iter().any(
+                |w| matches!(w, TwinWarning::OutOfBounds { name, .. } if name == "temperature")
+            )
+        );
 
         let mut chiller_vars = BTreeMap::new();
         chiller_vars.insert("temperature".into(), 100.0);
         let chiller_warnings = validate_state(&chiller_vars, Some(&chiller_eff));
-        assert!(chiller_warnings
-            .iter()
-            .any(|w| matches!(w, TwinWarning::OutOfBounds { name, .. } if name == "temperature")));
+        assert!(
+            chiller_warnings.iter().any(
+                |w| matches!(w, TwinWarning::OutOfBounds { name, .. } if name == "temperature")
+            )
+        );
 
         // Missing required interface variable triggers MissingInterfaceVariable.
         let mut missing_temp = BTreeMap::new();

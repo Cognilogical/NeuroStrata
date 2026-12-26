@@ -34,9 +34,9 @@ pub(in crate::store::ladybug::tests) fn check_module_path_components(
         None => {
             if path.is_absolute() {
                 return Err(format!(
-                        "module path is an unanchored absolute path and cannot be checked for symlinks: {}",
-                        path.display()
-                    ));
+                    "module path is an unanchored absolute path and cannot be checked for symlinks: {}",
+                    path.display()
+                ));
             }
             let current = std::env::current_dir()
                 .map_err(|e| format!("module path current directory is unreadable: {e}"))?;

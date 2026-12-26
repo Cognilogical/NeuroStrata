@@ -861,14 +861,15 @@ mod tests {
             "no receipt => canonical unverified_agent tier"
         );
         assert!(!md.to_string().contains("empirical_verified"));
-        assert!(md
-            .get("source_evidence")
-            .unwrap()
-            .get("receipt_ids")
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(
+            md.get("source_evidence")
+                .unwrap()
+                .get("receipt_ids")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

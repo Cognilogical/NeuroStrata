@@ -577,11 +577,7 @@ pub fn tokenize_whitespace(text: &str) -> Vec<String> {
             let token = raw
                 .trim_matches(|c: char| !c.is_alphanumeric())
                 .to_lowercase();
-            if token.is_empty() {
-                None
-            } else {
-                Some(token)
-            }
+            if token.is_empty() { None } else { Some(token) }
         })
         .collect()
 }
@@ -726,11 +722,7 @@ fn eval_query(ns: &NamespaceIndex, key: &str, parsed: &ParsedQuery, n: f64) -> O
             matched = true;
         }
     }
-    if matched {
-        Some(total)
-    } else {
-        None
-    }
+    if matched { Some(total) } else { None }
 }
 
 fn eval_group(ns: &NamespaceIndex, key: &str, group: &[Clause], n: f64) -> Option<f64> {
@@ -791,11 +783,7 @@ fn score_term_clause(ns: &NamespaceIndex, key: &str, raw: &str, n: f64) -> Optio
             }
         }
     }
-    if matched {
-        Some(total)
-    } else {
-        None
-    }
+    if matched { Some(total) } else { None }
 }
 
 fn score_phrase_clause(ns: &NamespaceIndex, key: &str, raw: &str, n: f64) -> Option<f64> {
@@ -824,11 +812,7 @@ fn score_phrase_clause(ns: &NamespaceIndex, key: &str, raw: &str, n: f64) -> Opt
             }
         }
     }
-    if matched {
-        Some(total)
-    } else {
-        None
-    }
+    if matched { Some(total) } else { None }
 }
 
 fn score_term_across_fields(ns: &NamespaceIndex, key: &str, term: &str, n: f64) -> f64 {

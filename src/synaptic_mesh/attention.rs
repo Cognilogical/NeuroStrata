@@ -422,9 +422,11 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert!(drained[0].contains("[NeuroMesh Δ peer="));
         assert!(drained[0].contains("task-77"));
-        assert!(filter
-            .drain_notices_for_mcp_call(&serde_json::json!({ "namespace": "mesh-mcp-ns" }))
-            .is_empty());
+        assert!(
+            filter
+                .drain_notices_for_mcp_call(&serde_json::json!({ "namespace": "mesh-mcp-ns" }))
+                .is_empty()
+        );
 
         // When two explicit sessions share a namespace, a request with session_id="ses-B"
         // must NOT drain session_id="ses-A"'s targeted notices.

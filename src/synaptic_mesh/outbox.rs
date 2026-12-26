@@ -557,7 +557,7 @@ impl Outbox {
                 return Err(format!(
                     "outbox WAL {} could not be read: {e}",
                     wal.display()
-                ))
+                ));
             }
         };
         let text = String::from_utf8_lossy(&bytes);

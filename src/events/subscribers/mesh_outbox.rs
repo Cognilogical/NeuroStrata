@@ -18,7 +18,7 @@ use crate::events::{
     MemorySubscriber, RecursionToken, SubscriberContext, SubscriberError, ThalamicPulse,
 };
 use crate::synaptic_mesh::outbox::{
-    is_shareable_memory_type, Outbox, OutboxEntry, OP_ARCHIVED, OP_CREATED, OP_SUPERSEDED,
+    OP_ARCHIVED, OP_CREATED, OP_SUPERSEDED, Outbox, OutboxEntry, is_shareable_memory_type,
 };
 use crate::traits::MemoryPayload;
 use async_trait::async_trait;
@@ -1189,11 +1189,13 @@ mod tests {
             .await
             .expect_err("a missing row must not be acknowledged");
         assert!(err.to_string().contains("missing"));
-        assert!(Outbox::open(&outbox_dir)
-            .unwrap()
-            .pending()
-            .unwrap()
-            .is_empty());
+        assert!(
+            Outbox::open(&outbox_dir)
+                .unwrap()
+                .pending()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

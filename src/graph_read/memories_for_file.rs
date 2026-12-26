@@ -12,7 +12,7 @@
 //! `GraphRead` implementation call, so the two cannot drift.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The default `memory_types` a `memories_for_file` query asks for.
 pub const DEFAULT_MEMORY_TYPES: [&str; 3] = ["rule", "fact", "procedure"];
@@ -172,11 +172,7 @@ pub fn memory_type_priority(memory_type: &str, metadata: &Value) -> u8 {
             let shaped = ["decision", "topology", "attempt"]
                 .iter()
                 .any(|k| metadata.get(k).map(|v| !v.is_null()).unwrap_or(false));
-            if shaped {
-                2
-            } else {
-                4
-            }
+            if shaped { 2 } else { 4 }
         }
         "procedure" => 3,
         _ => 5,
@@ -257,8 +253,7 @@ pub fn rank_hits(hits: &mut [MemoryHit]) {
 }
 
 /// What a `not_shown` entry says in place of the memory's text.
-pub const NOT_SHOWN_NOTE: &str =
-    "Not shown: it does not fit in this reply. Fetch it with neurostrata_get_memory before relying on it.";
+pub const NOT_SHOWN_NOTE: &str = "Not shown: it does not fit in this reply. Fetch it with neurostrata_get_memory before relying on it.";
 
 /// Characters a harness counts for the line a plugin prints for one memory,
 /// `[NeuroStrata <type> <id>] <text>` plus its newline. Counted in UTF-16

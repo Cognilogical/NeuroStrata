@@ -3,8 +3,11 @@ use crate::store::ladybug::fault_injection;
 #[cfg(test)]
 use crate::store::ladybug::pause_if_armed;
 use crate::store::ladybug::{
-    add_managed_ontology_graph_on_conn, alias_migration_complete, bind_unpinned_own_target,
-    cypher_float_array, drop_managed_ontology_graph_on_conn, edge_provenance_entry, edge_specs,
+    ALIAS_MIGRATION_STATE_TABLE, EdgeProvenanceSource, KnownIds, LadybugStore, MemoryPayload,
+    ONTOLOGY_MEMORY_TYPE, OntologyMetadata, RowResult, StagingMarkerState,
+    TRUSTED_VAULT_IMPORT_MARKER, WriteShapeWarning, add_managed_ontology_graph_on_conn,
+    alias_migration_complete, bind_unpinned_own_target, cypher_float_array,
+    drop_managed_ontology_graph_on_conn, edge_provenance_entry, edge_specs,
     emit_write_shape_warning, ensure_no_dependent_managed_imports_on_conn, escape_ladybug_string,
     estimate_upsert_write_bytes, exact_target_exists, exact_target_in_namespace_exists,
     has_exact_edge_targets, inspect_memory_columns, is_trusted_vault_import,
@@ -15,9 +18,7 @@ use crate::store::ladybug::{
     reject_embedded_namespace, reject_quarantine_namespace, resolve_target_on_write,
     retire_legacy_alias, rollback_or_report, staging_marker_state, strip_vault_provenance,
     table_exists_checked, validate_managed_payload, vector_from_value, write_shape_warnings,
-    zero_vector_str, EdgeProvenanceSource, KnownIds, LadybugStore, MemoryPayload, OntologyMetadata,
-    RowResult, StagingMarkerState, WriteShapeWarning, ALIAS_MIGRATION_STATE_TABLE,
-    ONTOLOGY_MEMORY_TYPE, TRUSTED_VAULT_IMPORT_MARKER,
+    zero_vector_str,
 };
 use anyhow::Result;
 use lbug::Connection;

@@ -20,11 +20,7 @@ pub(crate) const LIFECYCLE_STATES: [formal_kernel::KernelLifecycleState; 4] = [
 ];
 
 pub(crate) fn bool_str(b: bool) -> &'static str {
-    if b {
-        "true"
-    } else {
-        "false"
-    }
+    if b { "true" } else { "false" }
 }
 
 pub(crate) fn connector_post_verdict_tag(v: KernelConnectorPostVerdict) -> &'static str {

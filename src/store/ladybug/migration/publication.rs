@@ -1,3 +1,5 @@
+use crate::store::ladybug::QUARANTINE_NAMESPACE;
+use crate::store::ladybug::RowResult;
 use crate::store::ladybug::escape_ladybug_string;
 #[cfg(test)]
 use crate::store::ladybug::fault_injection;
@@ -12,8 +14,6 @@ use crate::store::ladybug::row_is_qualified_identity;
 use crate::store::ladybug::row_logical_path;
 use crate::store::ladybug::superseded_metadata;
 use crate::store::ladybug::table_exists_checked;
-use crate::store::ladybug::RowResult;
-use crate::store::ladybug::QUARANTINE_NAMESPACE;
 use anyhow::Result;
 use lbug::Connection;
 

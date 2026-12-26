@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    alias_target, count_memory, insert_row, insert_row_with_location, memory_ddl, open,
-    query_count, row_payload, seed, stored_namespace, DIMS,
+    DIMS, alias_target, count_memory, insert_row, insert_row_with_location, memory_ddl, open,
+    query_count, row_payload, seed, stored_namespace,
 };
 use crate::store::ladybug::tests::migration::support::insert_row_with_content;
 
@@ -129,11 +129,13 @@ async fn publishing_archives_a_bare_prefixed_row_and_repoints_its_alias() {
             .is_some(),
         "the superseded bare row is archived into quarantine"
     );
-    assert!(store
-        .get("alpha", "alpha::1::alpha::foo")
-        .await
-        .expect("published lookup")
-        .is_some());
+    assert!(
+        store
+            .get("alpha", "alpha::1::alpha::foo")
+            .await
+            .expect("published lookup")
+            .is_some()
+    );
 }
 
 /// `#11`: a bare `foo` and a bare `alpha::foo` coexist without either
@@ -243,9 +245,11 @@ async fn a_symbol_under_a_prefixed_bare_path_is_updated_in_place() {
         .await
         .expect("migration alias retired");
     store.invalidate_legacy_aliases();
-    assert!(alias_target(&store, "alpha::alpha::foo#fn_bar")
-        .await
-        .is_none());
+    assert!(
+        alias_target(&store, "alpha::alpha::foo#fn_bar")
+            .await
+            .is_none()
+    );
 
     store
         .upsert(

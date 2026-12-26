@@ -164,15 +164,15 @@ pub async fn project_sparql_dataset_with_meta_async(
         if !passes(m) {
             continue;
         }
-        if let Some((_, gen, bare)) = split_scoped_id(&m.id) {
+        if let Some((_, generation_no, bare)) = split_scoped_id(&m.id) {
             best_by_bare
                 .entry(bare.to_string())
                 .and_modify(|g| {
-                    if gen > *g {
-                        *g = gen;
+                    if generation_no > *g {
+                        *g = generation_no;
                     }
                 })
-                .or_insert(gen);
+                .or_insert(generation_no);
         }
     }
 
@@ -238,8 +238,8 @@ pub async fn project_sparql_dataset_with_meta_async(
             }
         }
         match split_scoped_id(&m.id) {
-            Some((_, gen, bare)) => {
-                if best_by_bare.get(&bare).is_some_and(|&g| gen == g) {
+            Some((_, generation_no, bare)) => {
+                if best_by_bare.get(&bare).is_some_and(|&g| generation_no == g) {
                     kept_memories.push(m);
                 }
             }

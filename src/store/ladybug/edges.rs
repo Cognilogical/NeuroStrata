@@ -1,9 +1,9 @@
+use super::RowResult;
 use super::escape_ladybug_string;
 use super::exact_target_exists;
 use super::is_valid_relation_name;
 use super::non_quarantine_predicate;
 use super::resolve_target_on_write;
-use super::RowResult;
 use crate::parser::ingest::is_unpinned_own_target;
 use anyhow::Result;
 use lbug::Connection;
@@ -551,7 +551,12 @@ pub(super) fn create_missing_edges(
             list,
             non_quarantine_predicate("a"),
             non_quarantine_predicate("b"),
-            rel_type, safe_ns, replay.now, replay.generation, safe_extractor, evidence
+            rel_type,
+            safe_ns,
+            replay.now,
+            replay.generation,
+            safe_extractor,
+            evidence
         );
         for row in conn.query(&query)? {
             let row = row.row_result()?;

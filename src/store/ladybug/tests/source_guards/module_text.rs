@@ -252,12 +252,12 @@ fn cfg_test_non_module_items_do_not_satisfy_inline_guards() {
     }
 
     let tree = write_temp_ladybug_tree(
-            "cfg-test-fn-for-testing",
-            &[(
-                "ladybug.rs",
-                "pub fn other() {}\n#[cfg(test)]\nfn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
-            )],
-        );
+        "cfg-test-fn-for-testing",
+        &[(
+            "ladybug.rs",
+            "pub fn other() {}\n#[cfg(test)]\nfn for_testing() {\n    Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size);\n}\n",
+        )],
+    );
     let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
         .expect("production module tree readable");
     let result = check_for_testing_uses_small_max_db_size(&production);
@@ -273,12 +273,12 @@ fn cfg_test_non_module_items_do_not_satisfy_inline_guards() {
     );
 
     let tree = write_temp_ladybug_tree(
-            "cfg-test-const-for-testing",
-            &[(
-                "ladybug.rs",
-                "pub fn other() {}\n#[cfg(test)]\nconst FOR_TESTING: &str = \"pub fn for_testing() { Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); }\";\n",
-            )],
-        );
+        "cfg-test-const-for-testing",
+        &[(
+            "ladybug.rs",
+            "pub fn other() {}\n#[cfg(test)]\nconst FOR_TESTING: &str = \"pub fn for_testing() { Self::with_system_config().max_db_size(max_db_size).buffer_pool_size(buffer_pool_size); }\";\n",
+        )],
+    );
     let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
         .expect("production module tree readable");
     let result = check_for_testing_uses_small_max_db_size(&production);
@@ -290,9 +290,9 @@ fn cfg_test_non_module_items_do_not_satisfy_inline_guards() {
     );
 
     let fake_wal = format!(
-            "pub fn other() {{}}\n#[cfg(test)]\nfn fake_wal_contract() {{\n{}\n}}\n#[cfg(test)]\nconst RENAME: &str = \"std::fs::rename\";\n",
-            wal_recovery_source_fixture()
-        );
+        "pub fn other() {{}}\n#[cfg(test)]\nfn fake_wal_contract() {{\n{}\n}}\n#[cfg(test)]\nconst RENAME: &str = \"std::fs::rename\";\n",
+        wal_recovery_source_fixture()
+    );
     let tree = write_temp_ladybug_tree("cfg-test-fn-wal", &[("ladybug.rs", &fake_wal)]);
     let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
         .expect("production module tree readable");
@@ -373,9 +373,9 @@ fn cfg_test_macro_items_do_not_satisfy_inline_guards() {
     );
 
     let fake_wal = format!(
-            "pub fn other() {{}}\n#[cfg(test)]\ntokio::task_local! {{\n    static FAKE_WAL: () = {{ {} }};\n}}\n",
-            wal_recovery_source_fixture()
-        );
+        "pub fn other() {{}}\n#[cfg(test)]\ntokio::task_local! {{\n    static FAKE_WAL: () = {{ {} }};\n}}\n",
+        wal_recovery_source_fixture()
+    );
     let tree = write_temp_ladybug_tree("cfg-test-macro-wal", &[("ladybug.rs", &fake_wal)]);
     let production = production_ladybug_source_from_tree(&tree.join("ladybug.rs"))
         .expect("production module tree readable");

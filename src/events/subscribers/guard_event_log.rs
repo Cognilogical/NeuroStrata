@@ -28,10 +28,10 @@ use crate::events::{
 };
 use crate::traits::MemoryPayload;
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The `memory_type` that marks a row as a guard audit record rather than a
 /// memory, so a reader can find the trail without guessing from the content.
@@ -2144,9 +2144,11 @@ mod tests {
             assert!(!counted.seen.contains("ctx-ns::guard_event_drop::1::0"));
             assert!(!counted.seen.contains("ctx-ns::guard_event_drop::1::15"));
             assert!(counted.seen.contains("ctx-ns::guard_event_drop::1::16"));
-            assert!(counted
-                .seen
-                .contains(&format!("ctx-ns::guard_event_drop::1::{}", total - 1)));
+            assert!(
+                counted
+                    .seen
+                    .contains(&format!("ctx-ns::guard_event_drop::1::{}", total - 1))
+            );
             assert_eq!(
                 counted.order.front().cloned(),
                 Some("ctx-ns::guard_event_drop::1::16".to_string()),

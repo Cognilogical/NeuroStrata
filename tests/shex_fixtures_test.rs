@@ -210,7 +210,7 @@ ex:S { ex:label xsd:string MaxLength 3 }
 "#,
         conformant: true,
         reason: "Shape passed <http://example.org/a>@ex:S",
-    }
+    },
 ];
 
 /// The triples inside a `Candidate [...]` listing are a set: the engine

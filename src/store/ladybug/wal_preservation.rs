@@ -238,7 +238,9 @@ fn preserve_wal_pair_keeps_both_current_copies_with_retention_one() {
 
     let _env_guard = super::tests::RETENTION_ENV_LOCK.blocking_lock();
     let previous = std::env::var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT").ok();
-    std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "1");
+    unsafe {
+        std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "1");
+    }
 
     let root = fixture("retention-one");
     let db = root.join("retention.lbug");
@@ -279,8 +281,8 @@ fn preserve_wal_pair_keeps_both_current_copies_with_retention_one() {
     );
 
     match previous {
-        Some(value) => std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", value),
-        None => std::env::remove_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT"),
+        Some(value) => unsafe { std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", value) },
+        None => unsafe { std::env::remove_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT") },
     }
     let _ = std::fs::remove_dir_all(&root);
 }

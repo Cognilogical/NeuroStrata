@@ -1,13 +1,3 @@
-use super::active_registry_row_in_conn;
-use super::check_ontology_source_bounds;
-use super::escape_ladybug_string;
-use super::finish_write_tx;
-use super::memory_payload_in_conn;
-use super::parse_ontology_source;
-use super::source_bytes;
-use super::strip_iri_token;
-use super::table_exists_checked;
-use super::write_turn_budget;
 use super::Arc;
 use super::BTreeSet;
 use super::Connection;
@@ -21,15 +11,25 @@ use super::MarkDirtyOnDrop;
 use super::MemoryPayload;
 use super::NamedNode;
 use super::NamespaceProjectionScope;
+use super::ONTOLOGY_MEMORY_TYPE;
 use super::OntologyMetadata;
 use super::OntologySchemaRole;
 use super::PathBuf;
 use super::ProvenancedEdge;
+use super::QUARANTINE_NAMESPACE;
 use super::Result;
 use super::RowResult;
 use super::Value;
-use super::ONTOLOGY_MEMORY_TYPE;
-use super::QUARANTINE_NAMESPACE;
+use super::active_registry_row_in_conn;
+use super::check_ontology_source_bounds;
+use super::escape_ladybug_string;
+use super::finish_write_tx;
+use super::memory_payload_in_conn;
+use super::parse_ontology_source;
+use super::source_bytes;
+use super::strip_iri_token;
+use super::table_exists_checked;
+use super::write_turn_budget;
 #[cfg(test)]
 use crate::store::ladybug::fault_injection;
 #[cfg(test)]
@@ -740,7 +740,7 @@ impl LadybugStore {
                     };
                     let valid_from = format!("{}", row[3]).parse::<i64>().ok();
                     let valid_to = format!("{}", row[4]).parse::<i64>().ok();
-                    let gen = format!("{}", row[5]).parse::<i64>().ok();
+                    let generation_no = format!("{}", row[5]).parse::<i64>().ok();
                     let extractor = match format!("{}", row[6]).as_str() {
                         "" | "null" => None,
                         s => Some(s.to_string()),
@@ -753,7 +753,7 @@ impl LadybugStore {
                             source,
                             valid_from,
                             valid_to,
-                            generation: gen,
+                            generation: generation_no,
                             extractor,
                         }),
                     ));
@@ -839,11 +839,7 @@ pub(super) fn catalog_column_value(row: &[lbug::Value], index: usize) -> String 
     match row.get(index) {
         Some(value) => {
             let text = format!("{value}");
-            if text == "null" {
-                String::new()
-            } else {
-                text
-            }
+            if text == "null" { String::new() } else { text }
         }
         None => String::new(),
     }

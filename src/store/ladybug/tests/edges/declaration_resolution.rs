@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    governs_count, resolve, retired_test_payload, retired_test_store, PROBE_SOURCE,
+    PROBE_SOURCE, governs_count, resolve, retired_test_payload, retired_test_store,
 };
 use serde_json::json;
 
@@ -214,9 +214,9 @@ async fn a_declaration_with_no_node_behind_it_links_nothing() {
     store.init("probe").await.expect("create the schema");
 
     let row = format!(
-            "CREATE (m:Memory {{id: 'rule', namespace: 'probe', content: 'c', user_id: 'u', memory_type: 't', agent_name: 'a', location: '', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0]}})",
-            escape_ladybug_string(r#"{"governs": ["src/never-ingested.rs"]}"#)
-        );
+        "CREATE (m:Memory {{id: 'rule', namespace: 'probe', content: 'c', user_id: 'u', memory_type: 't', agent_name: 'a', location: '', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0]}})",
+        escape_ladybug_string(r#"{"governs": ["src/never-ingested.rs"]}"#)
+    );
     store
         .with_conn(move |conn| {
             conn.query(&row)?;

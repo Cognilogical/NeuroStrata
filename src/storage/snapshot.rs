@@ -821,8 +821,7 @@ pub fn verify_snapshot(dir: &Path) -> Result<SnapshotVerifyReport, SnapshotError
             None => {
                 return Err(SnapshotError::InvalidManifest(format!(
                     "manifest field \"coordinated\" must be a boolean in a version {} snapshot, got {}",
-                    version,
-                    value
+                    version, value
                 )));
             }
         },
@@ -853,7 +852,12 @@ pub fn verify_snapshot(dir: &Path) -> Result<SnapshotVerifyReport, SnapshotError
     if !legacy && recorded_wal_kind.is_none() {
         return Err(SnapshotError::InvalidManifest(format!(
             "version {} snapshot records no wal_kind; version {} manifests must record {}, {}, {} or {}",
-            version, SNAPSHOT_VERSION, WAL_KIND_ACTIVE, WAL_KIND_FROZEN, WAL_KIND_BOTH, WAL_KIND_NONE
+            version,
+            SNAPSHOT_VERSION,
+            WAL_KIND_ACTIVE,
+            WAL_KIND_FROZEN,
+            WAL_KIND_BOTH,
+            WAL_KIND_NONE
         )));
     }
     let wal_kind = match recorded_wal_kind {
@@ -864,7 +868,7 @@ pub fn verify_snapshot(dir: &Path) -> Result<SnapshotVerifyReport, SnapshotError
             return Err(SnapshotError::InvalidManifest(format!(
                 "unrecognized wal_kind {:?}: expected {}, {}, {} or {}",
                 other, WAL_KIND_ACTIVE, WAL_KIND_FROZEN, WAL_KIND_BOTH, WAL_KIND_NONE
-            )))
+            )));
         }
         None => None,
     };
@@ -2175,11 +2179,13 @@ mod tests {
 
         let expired = select_expired_snapshots(&root, 2).unwrap();
         assert_eq!(expired.len(), 1);
-        assert!(expired[0]
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .contains("old1"));
+        assert!(
+            expired[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("old1")
+        );
     }
 
     #[test]

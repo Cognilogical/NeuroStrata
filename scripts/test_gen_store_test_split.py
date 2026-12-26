@@ -1560,7 +1560,7 @@ class WriteFormatting(WriteCase):
             if not rel.endswith(".rs"):
                 continue
             check = subprocess.run(
-                ["rustfmt", "--edition", "2021", "--check", rel],
+                ["rustfmt", "--edition", "2024", "--check", rel],
                 cwd=str(self.root),
                 capture_output=True,
                 text=True,

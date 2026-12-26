@@ -246,10 +246,10 @@ fn upsert_estimate_counts_mentions_and_long_edge_provenance() {
     let meta_delta = estimate_memory_write_bytes(4, "rule-id", "probe", &long)
         - estimate_memory_write_bytes(4, "rule-id", "probe", &short);
     assert!(
-            long_bytes - short_bytes
-                >= meta_delta + prov_delta + (long_target.len() - short_target.len()) as u64,
-            "a long declared target must pay for provenance, not only metadata and target bytes: {short_bytes} -> {long_bytes}"
-        );
+        long_bytes - short_bytes
+            >= meta_delta + prov_delta + (long_target.len() - short_target.len()) as u64,
+        "a long declared target must pay for provenance, not only metadata and target bytes: {short_bytes} -> {long_bytes}"
+    );
 }
 
 /// PR #453 re-review: an action batch materializes payload-declared edges,
@@ -321,10 +321,10 @@ fn action_estimate_counts_payload_declared_edges_and_variable_strings() {
     let meta_delta = estimate_memory_write_bytes(4, "action-row", "probe", &long.payload)
         - estimate_memory_write_bytes(4, "action-row", "probe", &short.payload);
     assert!(
-            long_bytes - declared
-                >= meta_delta + prov_delta + (long_target.len() - short_target.len()) as u64,
-            "a long declared target must pay its edge string costs, not only metadata and provenance: {declared} -> {long_bytes}"
-        );
+        long_bytes - declared
+            >= meta_delta + prov_delta + (long_target.len() - short_target.len()) as u64,
+        "a long declared target must pay its edge string costs, not only metadata and provenance: {declared} -> {long_bytes}"
+    );
 }
 
 /// PR #453 re-review: relinked edges carry both endpoints, not just the

@@ -69,7 +69,7 @@ pub fn sample() -> Sample {
         peak_pagefile_usage: usize,
     }
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
         fn K32GetProcessMemoryInfo(
             process: isize,
@@ -222,11 +222,7 @@ pub fn mark_daemon_process() {
 /// Returns the process role: "daemon" when served by the running daemon, "cli"
 /// when the CLI computes status in-process because the daemon is down.
 fn role_for(is_daemon: bool) -> &'static str {
-    if is_daemon {
-        "daemon"
-    } else {
-        "cli"
-    }
+    if is_daemon { "daemon" } else { "cli" }
 }
 
 /// Turns profiling on for this process: the growth log and the sampler.
@@ -937,17 +933,25 @@ mod tests {
     #[test]
     fn profiling_is_off_unless_asked_for() {
         let _env = PROFILE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var("NEUROSTRATA_PROFILE");
+        unsafe {
+            std::env::remove_var("NEUROSTRATA_PROFILE");
+        }
         assert!(!profile_enabled(), "off by default");
         for off in ["0", "off", "false", ""] {
-            std::env::set_var("NEUROSTRATA_PROFILE", off);
+            unsafe {
+                std::env::set_var("NEUROSTRATA_PROFILE", off);
+            }
             assert!(!profile_enabled(), "{off:?} is not a yes");
         }
         for on in ["1", "true", "on"] {
-            std::env::set_var("NEUROSTRATA_PROFILE", on);
+            unsafe {
+                std::env::set_var("NEUROSTRATA_PROFILE", on);
+            }
             assert!(profile_enabled(), "{on:?} turns it on");
         }
-        std::env::remove_var("NEUROSTRATA_PROFILE");
+        unsafe {
+            std::env::remove_var("NEUROSTRATA_PROFILE");
+        }
         assert!(!profile_enabled());
         // `enable_profile()` is process-wide and one-way, so it is not
         // exercised here: it would leave profiling on for every other test.
@@ -1324,7 +1328,9 @@ mod tests {
     #[test]
     fn the_guard_samples_twice_when_enabled_and_never_when_disabled() {
         let _env = PROFILE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var("NEUROSTRATA_PROFILE");
+        unsafe {
+            std::env::remove_var("NEUROSTRATA_PROFILE");
+        }
         COUNTED_SAMPLES.store(0, Ordering::SeqCst);
         let g = CallGuard::begin_with("t", None, counting_sampler);
         drop(g);
@@ -1333,7 +1339,9 @@ mod tests {
             0,
             "disabled profiling never samples"
         );
-        std::env::set_var("NEUROSTRATA_PROFILE", "1");
+        unsafe {
+            std::env::set_var("NEUROSTRATA_PROFILE", "1");
+        }
         COUNTED_SAMPLES.store(0, Ordering::SeqCst);
         let g = CallGuard::begin_with("t", None, counting_sampler);
         drop(g);
@@ -1342,7 +1350,9 @@ mod tests {
             2,
             "one sample at begin, one at drop"
         );
-        std::env::remove_var("NEUROSTRATA_PROFILE");
+        unsafe {
+            std::env::remove_var("NEUROSTRATA_PROFILE");
+        }
     }
 
     /// The F-10 lazy-label contract: the label closure runs only when
@@ -1352,7 +1362,9 @@ mod tests {
     #[test]
     fn begin_lazy_builds_its_label_only_when_profiling_is_enabled() {
         let _env = PROFILE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var("NEUROSTRATA_PROFILE");
+        unsafe {
+            std::env::remove_var("NEUROSTRATA_PROFILE");
+        }
         let built = std::cell::Cell::new(false);
         let g = CallGuard::begin_lazy(
             || {
@@ -1367,7 +1379,9 @@ mod tests {
             !built.get(),
             "dropping a disabled guard builds nothing either"
         );
-        std::env::set_var("NEUROSTRATA_PROFILE", "1");
+        unsafe {
+            std::env::set_var("NEUROSTRATA_PROFILE", "1");
+        }
         let g = CallGuard::begin_lazy(
             || {
                 built.set(true);
@@ -1377,6 +1391,8 @@ mod tests {
         );
         assert!(built.get(), "enabled profiling builds the label at begin");
         drop(g);
-        std::env::remove_var("NEUROSTRATA_PROFILE");
+        unsafe {
+            std::env::remove_var("NEUROSTRATA_PROFILE");
+        }
     }
 }

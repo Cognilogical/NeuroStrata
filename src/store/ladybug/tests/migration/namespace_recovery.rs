@@ -136,10 +136,12 @@ async fn a_missing_namespace_column_is_added_and_a_scoped_id_recovers_its_namesp
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("legacy.lbug");
     seed(
-            &db,
-            &memory_ddl_without_namespace(),
-            &["CREATE (:Memory {id: 'gamma::3::src/lib.rs', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'src/lib.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})"],
-        );
+        &db,
+        &memory_ddl_without_namespace(),
+        &[
+            "CREATE (:Memory {id: 'gamma::3::src/lib.rs', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'src/lib.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})",
+        ],
+    );
 
     let store = open(&db);
     store.init("gamma").await.expect("open adds the column");

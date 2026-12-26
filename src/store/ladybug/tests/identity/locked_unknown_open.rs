@@ -1,11 +1,11 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    allow_unverified_wal_recovery, plant_corrupted_uncheckpointed_wal, read_sidecar,
+    WAL_ENV_LOCK, allow_unverified_wal_recovery, plant_corrupted_uncheckpointed_wal, read_sidecar,
     restore_model_env, restore_wal_env, serving_descriptor_for, store_state_fixture,
-    store_state_payload, without_model_env, write_embedders_config, WAL_ENV_LOCK,
+    store_state_payload, without_model_env, write_embedders_config,
 };
 use crate::store::ladybug::tests::identity::support::{
-    attestation_node_ddl, physical_embedding_width, with_attestation_conn, ATTESTATION_REL_DDLS,
+    ATTESTATION_REL_DDLS, attestation_node_ddl, physical_embedding_width, with_attestation_conn,
 };
 use serde_json::json;
 

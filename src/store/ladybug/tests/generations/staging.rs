@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    alias_target, count_memory, insert_row, memory_ddl, open, query_count, row_payload, seed,
-    FaultGuard, DIMS,
+    DIMS, FaultGuard, alias_target, count_memory, insert_row, memory_ddl, open, query_count,
+    row_payload, seed,
 };
 use crate::store::ladybug::tests::generations::support::{generation_closed, generation_table_ddl};
 
@@ -107,11 +107,13 @@ async fn a_fresh_staging_marker_keeps_the_generation_scoped_requested_id() {
         .abort_generation("aliasrace", "source-a", generation)
         .await
         .expect("the generation aborts");
-    assert!(store
-        .get("aliasrace", "aliasrace::1::src/main.rs")
-        .await
-        .expect("staged lookup after abort")
-        .is_none());
+    assert!(
+        store
+            .get("aliasrace", "aliasrace::1::src/main.rs")
+            .await
+            .expect("staged lookup after abort")
+            .is_none()
+    );
     let (_, bare) = store
         .get("aliasrace", "src/main.rs")
         .await

@@ -7,9 +7,9 @@ use crate::events::{
 use crate::judgment::DeduplicationChecker;
 use crate::traits::{Embedder, VectorStore};
 use axum::{
+    Json, Router,
     extract::{Query, State},
     routing::{get, post},
-    Json, Router,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -1367,7 +1367,7 @@ async fn drain_mesh_once(
 ) {
     use crate::synaptic_mesh::{
         mesh_service::resolve_node_id,
-        outbox::{outbox_dir_for, Outbox},
+        outbox::{Outbox, outbox_dir_for},
         storage::MeshStorage,
         worker::drain_once,
     };
@@ -6137,9 +6137,11 @@ mod tests {
             reply_json(&mcp_rpc(&state, axum::http::HeaderMap::new(), report_request(body)).await);
         assert_eq!(reply["ok"], true, "the clear: {reply}");
         assert!(!state.delivered.is_delivered(&scope("s1", None), "m1#abc"));
-        assert!(!state
-            .delivered
-            .is_delivered(&scope("s1", Some("a1")), "m1#abc"));
+        assert!(
+            !state
+                .delivered
+                .is_delivered(&scope("s1", Some("a1")), "m1#abc")
+        );
         assert!(state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
         // A recall-only report from a folder the namespace does not own
         // resets nothing: the delivered key is neither dropped from the
@@ -6645,17 +6647,19 @@ mod tests {
             .next_back()
             .expect("a handoff note");
         assert!(last.starts_with("handoff (manual, "), "{last}");
-        assert!(crate::task::claim::read_claim(task)
-            .unwrap()
-            .ended
-            .is_none());
+        assert!(
+            crate::task::claim::read_claim(task)
+                .unwrap()
+                .ended
+                .is_none()
+        );
         assert!(!rig.delivered());
     }
 
     /// Queues one mesh notice for `session` in `ns` on the process-wide
     /// attention filter, which a call naming either one would drain.
     fn queue_mesh_notice(ns: &str, session: &str) {
-        use crate::synaptic_mesh::attention::{global_attention_filter, SessionWorkingSet};
+        use crate::synaptic_mesh::attention::{SessionWorkingSet, global_attention_filter};
         use crate::synaptic_mesh::frame::{MeshFrame, MeshPayloadKind};
         let filter = global_attention_filter();
         filter.register_or_update_session(SessionWorkingSet {
@@ -7350,9 +7354,9 @@ mod tests {
     /// Focused tests for Task 4: daemon watch composition and HTTP parity shims
     mod watch {
         use super::*;
+        use axum::Router;
         use axum::body::Body;
         use axum::http::{Method, Request, StatusCode};
-        use axum::Router;
         use tower::ServiceExt;
 
         fn scratch_root(tag: &str) -> PathBuf {

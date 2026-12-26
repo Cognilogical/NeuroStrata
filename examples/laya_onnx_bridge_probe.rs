@@ -18,7 +18,7 @@
 //! end, so the probe always exercises real verification, real hashing, and
 //! a really measured `max_diff` — never a hardcoded "< 1e-4".
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
 /// The logit grid the parity check runs over.

@@ -333,9 +333,8 @@ fn mesh_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-fn active_mesh_nodes(
-) -> &'static std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::sync::Arc<ActiveMeshNode>>>
-{
+fn active_mesh_nodes()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::sync::Arc<ActiveMeshNode>>> {
     static NODES: std::sync::OnceLock<
         std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::sync::Arc<ActiveMeshNode>>>,
     > = std::sync::OnceLock::new();

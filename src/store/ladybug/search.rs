@@ -1,3 +1,18 @@
+use super::ActiveGenerations;
+use super::DomainMatchMode;
+use super::DomainSearchOutcome;
+use super::HashMap;
+use super::HashSet;
+use super::LadybugStore;
+use super::MAX_NORMATIVE_DISTANCE;
+use super::MemoryPayload;
+use super::NORMATIVE_MEMORY_TYPES;
+use super::QUARANTINE_NAMESPACE;
+use super::RowResult;
+#[cfg(test)]
+use super::SEARCH_PAUSE;
+use super::SearchResult;
+use super::VectorStore;
 use super::annotate_meaning_ranks;
 use super::bare_id_of;
 use super::cypher_float_array;
@@ -14,21 +29,6 @@ use super::reserve_normative_and_expansion_slots;
 use super::reserve_normative_slots;
 use super::row_flag_true;
 use super::split_scoped_id;
-use super::ActiveGenerations;
-use super::DomainMatchMode;
-use super::DomainSearchOutcome;
-use super::HashMap;
-use super::HashSet;
-use super::LadybugStore;
-use super::MemoryPayload;
-use super::RowResult;
-use super::SearchResult;
-use super::VectorStore;
-use super::MAX_NORMATIVE_DISTANCE;
-use super::NORMATIVE_MEMORY_TYPES;
-use super::QUARANTINE_NAMESPACE;
-#[cfg(test)]
-use super::SEARCH_PAUSE;
 use anyhow::Result;
 use lbug::Connection;
 use serde_json::Value;
@@ -874,11 +874,11 @@ pub(super) async fn search_inner_with_prefilter(
                     NORMATIVE_MEMORY_TYPES.contains(&sr.payload.memory_type.as_str())
                         && boosted_distance <= MAX_NORMATIVE_DISTANCE;
                 if let Some(bare) = bare_id_of(&id) {
-                    let gen = split_scoped_id(&id)
+                    let generation_no = split_scoped_id(&id)
                         .map(|(_, g, _)| g)
                         .unwrap_or(0);
                     match best_by_bare.get(&bare) {
-                        Some(&(existing_gen, idx)) if gen > existing_gen => {
+                        Some(&(existing_gen, idx)) if generation_no > existing_gen => {
                             // Supersede the lower-generation entry in place.
                             all_primaries[idx] = sr.clone();
                             if domain_match {
@@ -890,7 +890,7 @@ pub(super) async fn search_inner_with_prefilter(
                                     filtered_primaries.push(sr);
                                 }
                             }
-                            best_by_bare.insert(bare, (gen, idx));
+                            best_by_bare.insert(bare, (generation_no, idx));
                         }
                         Some(_) => {
                             // Existing entry has higher or equal gen; skip.
@@ -898,7 +898,7 @@ pub(super) async fn search_inner_with_prefilter(
                         }
                         None => {
                             let idx = all_primaries.len();
-                            best_by_bare.insert(bare, (gen, idx));
+                            best_by_bare.insert(bare, (generation_no, idx));
                             all_primaries.push(sr.clone());
                             if domain_match {
                                 filtered_primaries.push(sr);

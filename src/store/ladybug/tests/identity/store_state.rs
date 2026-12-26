@@ -149,9 +149,9 @@ async fn upsert_times_out_to_caller_but_committing_task_records_first_data() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(
-            flipped,
-            "the committing task must flip has_data after its write lands, even though the caller timed out"
-        );
+        flipped,
+        "the committing task must flip has_data after its write lands, even though the caller timed out"
+    );
     // The committing task still owns the write turn while it resolves the
     // edge backlog, so a read can legitimately report StoreBusy. Poll the
     // record view until the turn is released instead of asserting that a
@@ -200,9 +200,9 @@ async fn store_state_has_data_is_monotonic_across_delete_and_reinit() {
 
     store.delete("probe", "m1").await.expect("delete");
     assert!(
-            crate::model_choice::store_has_data(&fx.db),
-            "deleting the only memory must not reset has_data: a store that held data stays identity-locked even when emptied"
-        );
+        crate::model_choice::store_has_data(&fx.db),
+        "deleting the only memory must not reset has_data: a store that held data stays identity-locked even when emptied"
+    );
     store.init("probe").await.expect("re-init same instance");
     assert!(crate::model_choice::store_has_data(&fx.db));
     drop(store);

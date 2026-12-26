@@ -258,7 +258,7 @@ pub async fn clear_export_freshness_for_namespace(
         Err(e) => {
             return Err(anyhow::anyhow!(
                 "Failed to read freshness flag for {namespace}: {e}"
-            ))
+            ));
         }
     }
     clear_legacy_export_freshness(store, namespace).await

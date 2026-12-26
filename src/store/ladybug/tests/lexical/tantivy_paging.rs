@@ -29,9 +29,9 @@ async fn tantivy_hydration_backfills_past_dropped_hits() {
     for i in 0..CLEAN {
         let id = format!("clean-{i:04}");
         let payload = tantivy_exclusion_payload(
-                "backfillneedle diluted by a long tail of unrelated filler words that lower this row's score",
-                json!({}),
-            );
+            "backfillneedle diluted by a long tail of unrelated filler words that lower this row's score",
+            json!({}),
+        );
         store
             .upsert("probe", &id, vec![0.0; 4], payload.clone())
             .await

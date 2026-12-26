@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    alias_target, count_memory, insert_row, memory_ddl, open, publication_fixture, row_payload,
-    seed, stored_metadata, stored_namespace, FaultGuard, DIMS,
+    DIMS, FaultGuard, alias_target, count_memory, insert_row, memory_ddl, open,
+    publication_fixture, row_payload, seed, stored_metadata, stored_namespace,
 };
 use crate::store::ladybug::tests::migration::support::{alias_migration_state, table_exists};
 
@@ -80,9 +80,11 @@ async fn an_alias_epoch_bump_on_another_database_does_not_invalidate_this_cache(
     let store = open(&db);
     store.init("alpha").await.expect("legacy store opens");
     store.load_legacy_aliases().await.expect("cache the alias");
-    assert!(store
-        .legacy_aliases_loaded
-        .load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        store
+            .legacy_aliases_loaded
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
 
     let other_dir = tempfile::tempdir().unwrap();
     let other = open(&other_dir.path().join("other.lbug"));

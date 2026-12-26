@@ -1,5 +1,5 @@
 use crate::store::ladybug::{
-    all_active_generations, is_retired_at, LadybugStore, RowResult, QUARANTINE_NAMESPACE,
+    LadybugStore, QUARANTINE_NAMESPACE, RowResult, all_active_generations, is_retired_at,
 };
 use anyhow::Result;
 
@@ -45,8 +45,8 @@ impl LadybugStore {
                 // A generation-scoped node whose `(namespace, generation)` is not
                 // live was superseded: excluded from the export and its edges
                 // dropped below (via `retired_ids`), exactly as `list` does.
-                if let Some((_, gen, _)) = crate::parser::ingest::split_scoped_id(&id) {
-                    if !active_gens.contains(&(namespace.clone(), gen)) {
+                if let Some((_, generation_no, _)) = crate::parser::ingest::split_scoped_id(&id) {
+                    if !active_gens.contains(&(namespace.clone(), generation_no)) {
                         retired_ids.insert(id.clone());
                         continue;
                     }

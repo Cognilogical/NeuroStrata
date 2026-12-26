@@ -4,11 +4,11 @@
 //! only as compatibility copies for the push gate and older readers. This
 //! module is the single reader and writer of them.
 
-use super::gate::{age_of_timestamp, age_secs, STALE_AFTER_SECS};
+use super::gate::{STALE_AFTER_SECS, age_of_timestamp, age_secs};
 use super::machine::Status;
-use crate::formal_kernel::{may_change_status, KernelClaimState, KernelHolderRelation};
+use crate::formal_kernel::{KernelClaimState, KernelHolderRelation, may_change_status};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 /// A holder's repeat claim renews `seen_at` at most this often, so a busy
 /// holder does not rewrite its row on every call.
@@ -1811,7 +1811,7 @@ mod tests {
     #[test]
     fn an_older_daemons_reclaim_by_the_same_session_is_not_taken_over() {
         use crate::formal_kernel::{
-            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+            KernelClaimDecision, KernelTaskStatus, evaluate_claim_decision,
         };
         // A released on this daemon; an older daemon then claimed for A again
         // through the fields only, so the object is ended but the task is held.
@@ -1869,7 +1869,7 @@ mod tests {
     #[test]
     fn an_older_daemons_release_and_reclaim_by_the_same_session_is_a_new_claim() {
         use crate::formal_kernel::{
-            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+            KernelClaimDecision, KernelTaskStatus, evaluate_claim_decision,
         };
         let mut task = Map::new();
         moved(&mut task, "open", "in_progress", 7200);
@@ -1904,7 +1904,7 @@ mod tests {
     #[test]
     fn a_session_ended_claim_resumes_through_its_own_record() {
         use crate::formal_kernel::{
-            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+            KernelClaimDecision, KernelTaskStatus, evaluate_claim_decision,
         };
         let mut task = Map::new();
         let mut c = claim(10);
@@ -2082,7 +2082,7 @@ mod tests {
     #[test]
     fn a_malformed_seen_at_lets_another_session_take_over() {
         use crate::formal_kernel::{
-            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+            KernelClaimDecision, KernelTaskStatus, evaluate_claim_decision,
         };
         let mut task = Map::new();
         let mut c = claim(10);
@@ -2872,7 +2872,7 @@ mod tests {
     #[test]
     fn previous_cycle_stale_end_does_not_block_current_cycle_end() {
         let mut c = claim(10); // claimed_at = ts(10), this cycle
-                               // Stale end record from a previous cycle (ended before this claim started).
+        // Stale end record from a previous cycle (ended before this claim started).
         c.ended = Some(Ended {
             reason: EndReason::SessionEnded,
             at: ts(100), // older than claimed_at
@@ -2888,7 +2888,7 @@ mod tests {
     #[test]
     fn previous_cycle_completed_stale_end_does_not_block_current_cycle_end() {
         let mut c = claim(10); // claimed_at = ts(10), this cycle
-                               // Stale Completed end from a previous cycle.
+        // Stale Completed end from a previous cycle.
         c.ended = Some(Ended {
             reason: EndReason::Completed,
             at: ts(100), // older than claimed_at
@@ -3080,10 +3080,12 @@ mod tests {
             write_claim(&mut task, &claim(10), Some("me"));
             task.insert(
                 "history".into(),
-                json!(moves
-                    .iter()
-                    .map(|(from, to, at)| json!({"from": from, "to": to, "at": at}))
-                    .collect::<Vec<_>>()),
+                json!(
+                    moves
+                        .iter()
+                        .map(|(from, to, at)| json!({"from": from, "to": to, "at": at}))
+                        .collect::<Vec<_>>()
+                ),
             );
             read_claim(&Value::Object(task))
                 .unwrap()

@@ -869,8 +869,8 @@ mod tests {
     impl Drop for NamespaceEnvGuard {
         fn drop(&mut self) {
             match &self.previous {
-                Some(value) => std::env::set_var("NEUROSTRATA_NAMESPACE", value),
-                None => std::env::remove_var("NEUROSTRATA_NAMESPACE"),
+                Some(value) => unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", value) },
+                None => unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") },
             }
         }
     }
@@ -879,8 +879,8 @@ mod tests {
         let lock = crate::daemon::project_root_env_test_lock_blocking();
         let previous = std::env::var_os("NEUROSTRATA_NAMESPACE");
         match value {
-            Some(value) => std::env::set_var("NEUROSTRATA_NAMESPACE", value),
-            None => std::env::remove_var("NEUROSTRATA_NAMESPACE"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE") },
         }
         NamespaceEnvGuard {
             _lock: lock,

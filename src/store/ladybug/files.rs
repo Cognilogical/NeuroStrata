@@ -1,3 +1,16 @@
+use super::ActiveGenerations;
+#[cfg(test)]
+use super::BRIDGE_ENRICHMENT_TEST_ACTIVE;
+#[cfg(test)]
+use super::FormScanCounts;
+use super::GraphMatchKind;
+use super::GraphRead;
+use super::LadybugStore;
+use super::MemoryHit;
+use super::MemoryPayload;
+use super::QUARANTINE_NAMESPACE;
+use super::RowResult;
+use super::VectorStore;
 use super::active_generation_of_source;
 use super::active_generations_checked;
 use super::active_generations_of;
@@ -15,19 +28,6 @@ use super::parse_metadata_or_warn;
 use super::row_source_key;
 use super::split_scoped_id;
 use super::stop_checkpoints_after_pool_failure;
-use super::ActiveGenerations;
-#[cfg(test)]
-use super::FormScanCounts;
-use super::GraphMatchKind;
-use super::GraphRead;
-use super::LadybugStore;
-use super::MemoryHit;
-use super::MemoryPayload;
-use super::RowResult;
-use super::VectorStore;
-#[cfg(test)]
-use super::BRIDGE_ENRICHMENT_TEST_ACTIVE;
-use super::QUARANTINE_NAMESPACE;
 use anyhow::Result;
 use lbug::Connection;
 use serde_json::Value;
@@ -344,14 +344,18 @@ fn discover_candidates(
     let path_indices: HashMap<_, _> = paths.iter().map(String::as_str).zip(0..).collect();
     let query = if let [path] = paths {
         let safe_path = escape_ladybug_string(path);
-        format!("MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.location = '{safe_path}' RETURN m.id")
+        format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.location = '{safe_path}' RETURN m.id"
+        )
     } else {
         let locations = paths
             .iter()
             .map(|path| format!("'{}'", escape_ladybug_string(path)))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.location IN [{locations}] RETURN m.id, m.location")
+        format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.location IN [{locations}] RETURN m.id, m.location"
+        )
     };
     #[cfg(test)]
     scans.check_exact(paths.iter().map(String::as_str))?;
@@ -1493,7 +1497,9 @@ impl LadybugStore {
                 // and make the contention worse, so report busy instead.
                 Err(error) if is_store_busy(&error) => return Err(error),
                 Err(error) => {
-                    tracing::warn!("shared memories_for_file query failed, retrying forms individually: {error}");
+                    tracing::warn!(
+                        "shared memories_for_file query failed, retrying forms individually: {error}"
+                    );
                     None
                 }
             }

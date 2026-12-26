@@ -1280,11 +1280,7 @@ pub struct HybridSlotAllocation {
 }
 
 const fn min_u32(a: u32, b: u32) -> u32 {
-    if a <= b {
-        a
-    } else {
-        b
-    }
+    if a <= b { a } else { b }
 }
 
 /// Computes the normative slot quota: `min(3, ceil(limit / 2))` when `limit >= 3`, else `0`.
@@ -1298,11 +1294,7 @@ pub const fn hybrid_normative_quota(limit: u32) -> u32 {
 
 /// Computes the graph-expansion slot quota: `min(4, limit / 4)` when `limit >= 4`, else `0`.
 pub const fn hybrid_expansion_quota(limit: u32) -> u32 {
-    if limit < 4 {
-        0
-    } else {
-        min_u32(4, limit / 4)
-    }
+    if limit < 4 { 0 } else { min_u32(4, limit / 4) }
 }
 
 /// Pure slot allocator for two-pool reservation (`reserve_normative_and_expansion_slots`).
@@ -2502,11 +2494,7 @@ pub const fn compute_epistemic_coverage_bps(
         return 0;
     }
     let avg = sum_weights / denom;
-    if avg > 10000 {
-        10000
-    } else {
-        avg as u32
-    }
+    if avg > 10000 { 10000 } else { avg as u32 }
 }
 
 /// Returns realization status gap in basis points.
@@ -2559,11 +2547,7 @@ pub const fn compute_frontier_leverage_bps(
         0u64
     };
     let raw = (35 * align + 25 * gap + 20 * conn_bps + 10 * frontier_bps + 10 * cite_bps) / 100;
-    if raw > 10000 {
-        10000
-    } else {
-        raw as u32
-    }
+    if raw > 10000 { 10000 } else { raw as u32 }
 }
 /// The commit evidence a WAL side the engine removed carries (`#228`).
 ///

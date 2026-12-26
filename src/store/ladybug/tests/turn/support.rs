@@ -22,8 +22,8 @@ pub(in crate::store::ladybug::tests) async fn alias_count(store: &LadybugStore) 
 
 pub(in crate::store::ladybug::tests) fn expected_busy_message(operation: &str) -> String {
     format!(
-            "the database is busy: {operation} did not finish within 20ms. No statement was dispatched, so retrying is safe."
-        )
+        "the database is busy: {operation} did not finish within 20ms. No statement was dispatched, so retrying is safe."
+    )
 }
 
 pub(in crate::store::ladybug::tests) async fn wait_until(

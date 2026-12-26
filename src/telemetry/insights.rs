@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparesults::QueryResultsFormat;
 
-use crate::formal_kernel::{evaluate_insight_define, is_memory_valid_at, InsightDefineDecision};
+use crate::formal_kernel::{InsightDefineDecision, evaluate_insight_define, is_memory_valid_at};
 use crate::rebac::{can_read_memory, resolve_principal};
 use crate::registry::{registry_content, registry_metadata, registry_row_id};
 use crate::telemetry::anomaly::MetricKind;
@@ -1057,7 +1057,7 @@ async fn build_series_report(
             .await
         {
             for s in samples {
-                let gen = s
+                let generation_no = s
                     .labels
                     .get("generation")
                     .and_then(|g| g.parse::<u64>().ok());
@@ -1065,7 +1065,7 @@ async fn build_series_report(
                     s.ts,
                     InsightPoint {
                         ts: s.ts,
-                        generation: gen,
+                        generation: generation_no,
                         value: s.value,
                     },
                 );
@@ -1171,8 +1171,8 @@ pub async fn sample_insights_after_ingest(
         .collect();
 
     let mut labels = BTreeMap::new();
-    if let Some(gen) = generation {
-        labels.insert("generation".to_string(), gen.to_string());
+    if let Some(generation_no) = generation {
+        labels.insert("generation".to_string(), generation_no.to_string());
     }
     let now_ts = Utc::now().timestamp();
 
@@ -1257,10 +1257,7 @@ pub async fn execute_insights(
             let query_kind = request
                 .query_kind
                 .ok_or_else(|| "query_kind ('sparql' | 'lexical' | 'ast_calls') is required for action 'define'".to_string())?;
-            let query = request
-                .query
-                .clone()
-                .unwrap_or_default();
+            let query = request.query.clone().unwrap_or_default();
             let def = InsightDefinition {
                 name: raw_name.to_string(),
                 title: request
@@ -1556,10 +1553,11 @@ mod tests {
             .find(|s| s.name == "governance_coverage_pct")
             .unwrap();
         assert!((cov.current_value - 50.0).abs() < 1e-6);
-        assert!(cov
-            .top_offenders
-            .iter()
-            .any(|o| o.contains("src/legacy.rs")));
+        assert!(
+            cov.top_offenders
+                .iter()
+                .any(|o| o.contains("src/legacy.rs"))
+        );
 
         let debt = snap
             .series
@@ -1726,9 +1724,11 @@ mod tests {
         assert!(quota_err.contains("maximum of 16 custom insights"));
 
         // Removing one frees a slot and sample_insights_after_ingest records generation label
-        assert!(remove_custom_insight(&store, ns, "custom-metric-15")
-            .await
-            .unwrap());
+        assert!(
+            remove_custom_insight(&store, ns, "custom-metric-15")
+                .await
+                .unwrap()
+        );
         sample_insights_after_ingest(&store, ns, Some(7)).await;
 
         let series_req = InsightsRequest {
@@ -1749,10 +1749,12 @@ mod tests {
             .await
             .expect("series after ingest sample");
         assert_eq!(series_resp.series.len(), 1);
-        assert!(series_resp.series[0]
-            .points
-            .iter()
-            .any(|p| p.generation == Some(7)));
+        assert!(
+            series_resp.series[0]
+                .points
+                .iter()
+                .any(|p| p.generation == Some(7))
+        );
     }
 
     /// Custom-insight writers read, change and upsert the registry row, so

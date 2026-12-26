@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::ladybug::tests::common::{count_memory, insert_row, open, seed, FaultGuard};
+use crate::store::ladybug::tests::common::{FaultGuard, count_memory, insert_row, open, seed};
 use crate::store::ladybug::tests::migration::support::{
     memory_ddl_without_namespace, namespace_recovery_chunk_rows, namespace_recovery_state,
 };

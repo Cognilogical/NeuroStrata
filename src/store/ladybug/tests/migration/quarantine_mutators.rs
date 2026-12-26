@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::ladybug::tests::common::{
-    insert_row, insert_row_with_location, memory_ddl, open, query_count, rel_table_ddl,
-    row_payload, seed, stored_namespace, DIMS,
+    DIMS, insert_row, insert_row_with_location, memory_ddl, open, query_count, rel_table_ddl,
+    row_payload, seed, stored_namespace,
 };
 use crate::store::ladybug::tests::migration::support::{edge_statement, outgoing_edge_count};
 use serde_json::json;
@@ -28,11 +28,13 @@ async fn a_legacy_tenant_named_quarantine_keeps_its_rows_and_read_paths() {
     );
 
     // The legacy `_quarantine` tenant is an ordinary tenant, untouched.
-    assert!(store
-        .get("_quarantine", "tenant-row")
-        .await
-        .expect("tenant lookup")
-        .is_some());
+    assert!(
+        store
+            .get("_quarantine", "tenant-row")
+            .await
+            .expect("tenant lookup")
+            .is_some()
+    );
     assert_eq!(
         store.list("_quarantine", None, None).await.unwrap().len(),
         1
@@ -45,11 +47,13 @@ async fn a_legacy_tenant_named_quarantine_keeps_its_rows_and_read_paths() {
         hits.iter().any(|hit| hit.id == "tenant-row"),
         "a pre-existing `_quarantine` tenant stays searchable"
     );
-    assert!(store
-        .list_namespaces()
-        .await
-        .unwrap()
-        .contains(&"_quarantine".to_string()));
+    assert!(
+        store
+            .list_namespaces()
+            .await
+            .unwrap()
+            .contains(&"_quarantine".to_string())
+    );
     let graph = store
         .export_graph(false, true, &std::collections::HashMap::new(), None)
         .await
@@ -71,21 +75,27 @@ async fn a_legacy_tenant_named_quarantine_keeps_its_rows_and_read_paths() {
         stored_namespace(&store, "orphan-row").await.as_deref(),
         Some(QUARANTINE_NAMESPACE)
     );
-    assert!(store
-        .list(QUARANTINE_NAMESPACE, None, None)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(store
-        .get(QUARANTINE_NAMESPACE, "orphan-row")
-        .await
-        .unwrap()
-        .is_none());
-    assert!(store
-        .get_quarantined("orphan-row")
-        .await
-        .expect("recovery lookup")
-        .is_some());
+    assert!(
+        store
+            .list(QUARANTINE_NAMESPACE, None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .get(QUARANTINE_NAMESPACE, "orphan-row")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_quarantined("orphan-row")
+            .await
+            .expect("recovery lookup")
+            .is_some()
+    );
     let report = store.last_migration_report().expect("migration report");
     assert_eq!(report.quarantined, 1);
     assert_eq!(report.null_namespace_recovered, 0);
@@ -127,59 +137,85 @@ async fn quarantine_mutators_are_refused_and_preserve_rows_and_edges() {
         "a refused delete keeps the row's edges"
     );
 
-    assert!(store
-        .relocate("orphan", QUARANTINE_NAMESPACE, "alpha")
-        .await
-        .is_err());
-    assert!(store
-        .relocate("orphan", "alpha", QUARANTINE_NAMESPACE)
-        .await
-        .is_err());
+    assert!(
+        store
+            .relocate("orphan", QUARANTINE_NAMESPACE, "alpha")
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .relocate("orphan", "alpha", QUARANTINE_NAMESPACE)
+            .await
+            .is_err()
+    );
     assert!(store.clear_ingested(QUARANTINE_NAMESPACE).await.is_err());
-    assert!(store
-        .increment_metadata_counter(QUARANTINE_NAMESPACE, "orphan", "hits")
-        .await
-        .is_err());
-    assert!(store
-        .increment_access_count(QUARANTINE_NAMESPACE, "orphan")
-        .await
-        .is_err());
-    assert!(store
-        .begin_generation(QUARANTINE_NAMESPACE, "source-a")
-        .await
-        .is_err());
-    assert!(store
-        .publish_generation(QUARANTINE_NAMESPACE, "source-a", 1)
-        .await
-        .is_err());
-    assert!(store
-        .abort_generation(QUARANTINE_NAMESPACE, "source-a", 1)
-        .await
-        .is_err());
-    assert!(store
-        .reconcile_declared_edges(QUARANTINE_NAMESPACE, "orphan", "RELATES_TO", &[])
-        .await
-        .is_err());
-    assert!(store
-        .rebind_declared_edges(QUARANTINE_NAMESPACE, "orphan", "RELATES_TO", &[], &[])
-        .await
-        .is_err());
-    assert!(store
-        .relink_edges(QUARANTINE_NAMESPACE, "source-a")
-        .await
-        .is_err());
-    assert!(store
-        .prune_generations(QUARANTINE_NAMESPACE, 2)
-        .await
-        .is_err());
-    assert!(store
-        .delete_generation(QUARANTINE_NAMESPACE, 1)
-        .await
-        .is_err());
-    assert!(store
-        .repair_namespace_hygiene(QUARANTINE_NAMESPACE)
-        .await
-        .is_err());
+    assert!(
+        store
+            .increment_metadata_counter(QUARANTINE_NAMESPACE, "orphan", "hits")
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .increment_access_count(QUARANTINE_NAMESPACE, "orphan")
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .begin_generation(QUARANTINE_NAMESPACE, "source-a")
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .publish_generation(QUARANTINE_NAMESPACE, "source-a", 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .abort_generation(QUARANTINE_NAMESPACE, "source-a", 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .reconcile_declared_edges(QUARANTINE_NAMESPACE, "orphan", "RELATES_TO", &[])
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .rebind_declared_edges(QUARANTINE_NAMESPACE, "orphan", "RELATES_TO", &[], &[])
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .relink_edges(QUARANTINE_NAMESPACE, "source-a")
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .prune_generations(QUARANTINE_NAMESPACE, 2)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .delete_generation(QUARANTINE_NAMESPACE, 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .repair_namespace_hygiene(QUARANTINE_NAMESPACE)
+            .await
+            .is_err()
+    );
 
     let action_error = store
         .commit_action_batch(

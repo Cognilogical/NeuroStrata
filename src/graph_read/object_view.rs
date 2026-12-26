@@ -4,9 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::digital_twin::{
-    collect_twin_schemas_from_rows, compute_twin_reducers, get_state,
+    TwinAttrValue, TwinWarning, collect_twin_schemas_from_rows, compute_twin_reducers, get_state,
     resolve_effective_twin_schema, validate_attributes, validate_link_constraints, validate_state,
-    TwinAttrValue, TwinWarning,
 };
 use crate::rdf::action::{
     ActionParamSpec, ActionReceiptPayload, ActionTypeDefinition, SubmissionCriterion,
@@ -1157,8 +1156,8 @@ fn find_matching_target_param<'a>(
 mod tests {
     use super::*;
     use crate::rdf::action::{
-        define_action, ActionEffectTemplate, ActionParamSpec, ActionSecurityContext,
-        ActionTypeDefinition, SubmissionCriterion,
+        ActionEffectTemplate, ActionParamSpec, ActionSecurityContext, ActionTypeDefinition,
+        SubmissionCriterion, define_action,
     };
     use crate::store::ladybug::LadybugStore;
     use crate::traits::{Embedder, VectorStore};
@@ -1450,9 +1449,10 @@ mod tests {
             Some("urn:neurostrata:concept:CoolingLoopA")
         );
         assert_eq!(view.schema_id.as_deref(), Some("CoolingLoop"));
-        assert!(view
-            .implemented_interfaces
-            .contains(&"ThermalAsset".to_string()));
+        assert!(
+            view.implemented_interfaces
+                .contains(&"ThermalAsset".to_string())
+        );
 
         let ts = view.twin_state.expect("twin_state present");
         assert_eq!(ts.twin_id, "loop-a");
@@ -1468,14 +1468,16 @@ mod tests {
         assert_eq!(contains[0].id, "twin-pump-1");
 
         // Ancestor rule and failed attempt surfaced in governance
-        assert!(view
-            .governance
-            .governing_rule_ids
-            .contains(&"rule-cooling-dir".to_string()));
-        assert!(view
-            .governance
-            .failed_attempt_ids
-            .contains(&"attempt-1".to_string()));
+        assert!(
+            view.governance
+                .governing_rule_ids
+                .contains(&"rule-cooling-dir".to_string())
+        );
+        assert!(
+            view.governance
+                .failed_attempt_ids
+                .contains(&"attempt-1".to_string())
+        );
 
         // Metric summary attached
         assert_eq!(view.metrics.len(), 1);
@@ -1492,7 +1494,7 @@ mod tests {
 
     #[tokio::test]
     async fn object_view_hydrates_concept_and_thesis_with_derived_skos_metrics() {
-        use crate::rdf::taxonomy::{execute_taxonomy, TaxonomyRequest};
+        use crate::rdf::taxonomy::{TaxonomyRequest, execute_taxonomy};
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = LadybugStore::new(tmp.path().join("db"), 4).expect("store");

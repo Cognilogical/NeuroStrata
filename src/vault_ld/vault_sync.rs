@@ -14,7 +14,7 @@ use crate::rebac;
 use crate::secrets::SecretScanner;
 use crate::traits::{Embedder, SearchResult, VectorStore};
 use crate::vault_ld::{
-    CanvasDocument, CanvasNode, VaultNote, FINGERPRINT_VERSION, VAULT_LD_SHAPES_V1, YAML_LD_CONTEXT,
+    CanvasDocument, CanvasNode, FINGERPRINT_VERSION, VAULT_LD_SHAPES_V1, VaultNote, YAML_LD_CONTEXT,
 };
 
 /// Configuration for a vault sync operation
@@ -2531,10 +2531,11 @@ mod tests {
         .await;
         let out: VaultImportResult = serde_json::from_str(&res).expect("valid result");
         assert!(!out.success);
-        assert!(out
-            .errors
-            .iter()
-            .any(|e| e.to_lowercase().contains("secret")));
+        assert!(
+            out.errors
+                .iter()
+                .any(|e| e.to_lowercase().contains("secret"))
+        );
         assert!(store.list(ns, None, None).await.unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }

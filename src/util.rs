@@ -75,7 +75,7 @@ pub(crate) fn truncate_open_file(file: &std::fs::File, len: u64) -> std::io::Res
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
-extern "system" {
+unsafe extern "system" {
     fn ReOpenFile(
         original: *mut std::ffi::c_void,
         desired_access: u32,

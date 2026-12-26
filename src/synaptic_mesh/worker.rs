@@ -17,16 +17,16 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::manifest::Trust;
 use super::outbox::{
-    is_shareable_memory_type, Outbox, OutboxEntry, OP_ARCHIVED, OP_CREATED, OP_SUPERSEDED,
+    OP_ARCHIVED, OP_CREATED, OP_SUPERSEDED, Outbox, OutboxEntry, is_shareable_memory_type,
 };
 use super::record::{
-    AppliedOrigin, Lifecycle, LifecycleState, MeshRecord, RdfBlock, Relationship,
-    MESH_RECORD_SCHEMA_VERSION,
+    AppliedOrigin, Lifecycle, LifecycleState, MESH_RECORD_SCHEMA_VERSION, MeshRecord, RdfBlock,
+    Relationship,
 };
 use super::storage::MeshStorage;
 use crate::rdf::build_mesh_canonical_nquads;
@@ -1210,7 +1210,7 @@ fn load_existing(path: &Path) -> Result<Option<MeshRecord>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synaptic_mesh::import::{verify_record_signature, SignatureDisposition};
+    use crate::synaptic_mesh::import::{SignatureDisposition, verify_record_signature};
     use crate::synaptic_mesh::outbox::outbox_dir_for;
     use std::process::Command;
 
@@ -1354,7 +1354,9 @@ mod tests {
         fn new() -> Self {
             let lock = BUNDLE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let prior = std::env::var_os("NEUROSTRATA_MESH_BUNDLE_ZSTD");
-            std::env::set_var("NEUROSTRATA_MESH_BUNDLE_ZSTD", "1");
+            unsafe {
+                std::env::set_var("NEUROSTRATA_MESH_BUNDLE_ZSTD", "1");
+            }
             Self { _lock: lock, prior }
         }
     }
@@ -1362,8 +1364,8 @@ mod tests {
     impl Drop for BundleEnvGuard {
         fn drop(&mut self) {
             match &self.prior {
-                Some(value) => std::env::set_var("NEUROSTRATA_MESH_BUNDLE_ZSTD", value),
-                None => std::env::remove_var("NEUROSTRATA_MESH_BUNDLE_ZSTD"),
+                Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MESH_BUNDLE_ZSTD", value) },
+                None => unsafe { std::env::remove_var("NEUROSTRATA_MESH_BUNDLE_ZSTD") },
             }
         }
     }
@@ -2177,11 +2179,13 @@ mod tests {
         assert_eq!(roundtrip[0], record);
 
         let loaded = &roundtrip[0];
-        assert!(loaded
-            .patch
-            .as_ref()
-            .map(|p| !p.is_empty())
-            .unwrap_or(false));
+        assert!(
+            loaded
+                .patch
+                .as_ref()
+                .map(|p| !p.is_empty())
+                .unwrap_or(false)
+        );
     }
 
     // ---- issue #46: sign AFTER preservation + RDF rebuild -----------------

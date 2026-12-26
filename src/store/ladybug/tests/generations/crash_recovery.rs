@@ -1,8 +1,8 @@
 use super::*;
 use crate::store::ladybug::tests::common::PROBE_SOURCE;
 use crate::store::ladybug::tests::generations::support::{
-    non_cas_publication_crash_child, publication_crash_child, CRASH_CHILD_VAR, CRASH_DB_VAR,
-    CRASH_GENERATION_VAR, CRASH_MARKER_VAR, CRASH_PHASE_VAR,
+    CRASH_CHILD_VAR, CRASH_DB_VAR, CRASH_GENERATION_VAR, CRASH_MARKER_VAR, CRASH_PHASE_VAR,
+    non_cas_publication_crash_child, publication_crash_child,
 };
 
 /// A process killed during publication must reopen on either the previous
@@ -96,9 +96,9 @@ async fn process_crash_during_publication_recovers_old_or_committed_generation()
             other => panic!("unknown crash phase {other}"),
         };
         assert_eq!(
-                active, expected,
-                "{phase}: the store must recover the previous or the committed generation, never a torn one"
-            );
+            active, expected,
+            "{phase}: the store must recover the previous or the committed generation, never a torn one"
+        );
         assert_ne!(
             active, 0,
             "{phase}: recovery must never leave zero active generations"

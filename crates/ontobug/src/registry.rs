@@ -69,7 +69,7 @@ impl std::str::FromStr for SchemaRole {
             _ => {
                 return Err(Error::Other(format!(
                     "unknown schema role {s}: one of ontology, shacl, shex"
-                )))
+                )));
             }
         })
     }

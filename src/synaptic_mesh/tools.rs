@@ -10,7 +10,7 @@
 //! calling. A description that only says what the tool does gets discovered
 //! too late — the discovery-lesson rule from 1.8.0.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The six synaptic-mesh tool schemas, in registration order.
 pub fn synaptic_mesh_tool_definitions() -> Vec<Value> {
@@ -231,8 +231,10 @@ mod tests {
             desc.contains("permanent record"),
             "join must disclose permanence: {desc}"
         );
-        assert!(join["inputSchema"]["required"]
-            .as_array()
-            .is_some_and(|r| !r.is_empty()));
+        assert!(
+            join["inputSchema"]["required"]
+                .as_array()
+                .is_some_and(|r| !r.is_empty())
+        );
     }
 }

@@ -55,12 +55,12 @@ async fn load_legacy_aliases_runs_migration_under_migration_write_budget() {
         // successful load is only excusable as a publication race, and a
         // blind retry would hide any other failure behind a second load.
         assert_ne!(
-                store
-                    .legacy_alias_epoch
-                    .load(std::sync::atomic::Ordering::Acquire),
-                epoch_before,
-                "an unloaded cache after a successful load must be an epoch bump, not an arbitrary failure"
-            );
+            store
+                .legacy_alias_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+            epoch_before,
+            "an unloaded cache after a successful load must be an epoch bump, not an arbitrary failure"
+        );
         store
             .load_legacy_aliases()
             .await
@@ -68,12 +68,12 @@ async fn load_legacy_aliases_runs_migration_under_migration_write_budget() {
     }
 
     assert_eq!(
-            store
-                .migration_write_deadline_calls
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "null-namespace recovery and alias refresh must run in one write_with_deadline_migration turn"
-        );
+        store
+            .migration_write_deadline_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "null-namespace recovery and alias refresh must run in one write_with_deadline_migration turn"
+    );
     assert!(
         store
             .legacy_aliases_loaded
@@ -206,8 +206,8 @@ async fn one_turn_migration_holds_writer_turn_for_both_heavy_legs() {
         "the turn hold cannot exceed the whole migration call: held={held:?}, elapsed={elapsed:?}"
     );
     eprintln!(
-            "F0583 measured one-turn migration writer hold: {held:?} for {ROWS} heavy rows (whole call {elapsed:?})"
-        );
+        "F0583 measured one-turn migration writer hold: {held:?} for {ROWS} heavy rows (whole call {elapsed:?})"
+    );
 }
 
 /// Finding 2 (#590): a writer queued behind a held turn must report busy
@@ -288,9 +288,9 @@ async fn long_budget_admitted_write_queue_wait_uses_the_global_bound() {
         "the writer must really wait for the held turn; elapsed={elapsed:?}"
     );
     assert!(
-            elapsed < std::time::Duration::from_secs(1),
-            "queue wait must stay near the global 250ms bound, not the 30s execution budget; elapsed={elapsed:?}"
-        );
+        elapsed < std::time::Duration::from_secs(1),
+        "queue wait must stay near the global 250ms bound, not the 30s execution budget; elapsed={elapsed:?}"
+    );
 
     drop(held);
     store
