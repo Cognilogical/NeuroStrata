@@ -831,12 +831,17 @@ jobs:
       # retained marker. The gate is not pinned to a standing base, so each
       # slice supplies its own files. Because the marker is the only trigger for
       # the conservation check, reviewers must require it on a slice PR.
+      # The gate loads scripts/verify-store-move-names.py for its name rules, so
+      # every command below covers that file too: it is imported by path, and a
+      # missing or broken module fails this step rather than passing silently.
       - name: Store move conservation gate
         shell: bash
         run: |
           set -euo pipefail
           python3 -I scripts/test_move_store_items.py
           python3 -I scripts/test_verify_store_move.py
+          python3 -I scripts/test_verify_store_move_populated.py
+          python3 -I scripts/test_verify_store_move_read_positions.py
           # In a stacked PR `github.base_ref` is the stack's base, not the parent branch.
           python3 -I scripts/verify-store-move.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
 
