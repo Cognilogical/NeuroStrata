@@ -6619,50 +6619,89 @@ async fn build_task_graph_context_with_rules(
 
     // Hybrid seed selection (R2.1): use the hybrid search path rather than raw
     // vector `store.search`, so graph-expanded IDs are available as seeds.
-    let raw_hits = if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
-        lb.search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
-            namespace,
-            vector: vector.to_vec(),
-            limit: 12,
-            include_tasks: false,
-            include_archived: false,
-            include_code_ast: true,
-            domains: &[],
-            query_text: Some(&payload.content),
-            exact: false,
-            search_mode: crate::traits::SearchMode::Hybrid,
-        })
-        .await
-        .map(|o| o.results)
-        .unwrap_or_default()
-    } else {
-        store
-            .search(namespace, vector.to_vec(), 12, false, false)
-            .await
-            .unwrap_or_default()
-    };
+    const TASK_CONTEXT_HIT_LIMIT: usize = 5;
+    const TASK_CONTEXT_FETCH_INITIAL: usize = 12;
+    // A page of rows the block cannot show is not the answer to a request for
+    // five it can: the fetch widens while eligible rows fall short of the
+    // limit. Bounded, because one task reply may not scan a whole namespace:
+    // 12 -> 48 -> 192 -> 768.
+    const TASK_CONTEXT_FETCH_MAX: usize = 768;
+    let mut fetch = TASK_CONTEXT_FETCH_INITIAL;
+    let mut previous_raw_hits = 0usize;
+    let mut eligible_hits: Vec<crate::traits::SearchResult> = Vec::new();
+    loop {
+        let round: anyhow::Result<(Vec<crate::traits::SearchResult>, bool)> =
+            if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
+                lb.search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+                    namespace,
+                    vector: vector.to_vec(),
+                    limit: fetch,
+                    include_tasks: false,
+                    include_archived: false,
+                    include_code_ast: true,
+                    domains: &[],
+                    query_text: Some(&payload.content),
+                    exact: false,
+                    search_mode: crate::traits::SearchMode::Hybrid,
+                })
+                .await
+                .map(|o| (o.results, o.incomplete))
+            } else {
+                store
+                    .search(namespace, vector.to_vec(), fetch, false, false)
+                    .await
+                    .map(|results| (results, false))
+            };
+        let (raw_hits, incomplete) = match round {
+            Ok(pair) => pair,
+            Err(e) => {
+                // A failed wider round keeps the eligible rows the earlier
+                // rounds found instead of discarding them.
+                tracing::warn!(
+                    error = %e,
+                    namespace,
+                    fetch,
+                    "task context search round failed; keeping earlier eligible hits"
+                );
+                break;
+            }
+        };
+        let raw_len = raw_hits.len();
+        eligible_hits = raw_hits
+            .into_iter()
+            .filter(|r| {
+                // Hybrid search runs its lexical legs as admin and its vector leg
+                // without an ACL, so every hit is held to the reader here before
+                // it can reach the reply, the saved block or a derived edge.
+                !(r.id == task_id
+                    || seen_ids.contains(&r.id)
+                    || r.payload.memory_type == "task"
+                    || !rule_hit_is_visible(rules.visibility, &r.payload)
+                    // A Golden Rule arrives whole in the rules block or not at all,
+                    // never as a cut search snippet (also when the rules read failed,
+                    // the caller may not read it, or it lost content deduplication).
+                    || qualifies_as_golden_rule(namespace, &r.payload)
+                    || crate::registry::is_registry_row(&r.payload.metadata)
+                    || crate::handlers::archive_memory::is_archived(&r.payload))
+            })
+            .collect();
+        if eligible_hits.len() >= TASK_CONTEXT_HIT_LIMIT
+            || fetch >= TASK_CONTEXT_FETCH_MAX
+            // A short page, or one that repeated the previous round because the
+            // store returned no more rows, is the end of what this search can
+            // reach. `incomplete` overrides the short page: the store was cut
+            // short, not exhausted.
+            || (!incomplete && (raw_len < fetch || raw_len <= previous_raw_hits))
+        {
+            break;
+        }
+        previous_raw_hits = raw_len;
+        fetch = (fetch * 4).min(TASK_CONTEXT_FETCH_MAX);
+    }
     let mut hits_json = Vec::new();
     // Each line with whether it is a code or doc row: only those may give way
     // to the size.
     let mut kept_hits: Vec<(bool, String)> = Vec::new();
-    let mut eligible_hits: Vec<crate::traits::SearchResult> = raw_hits
-        .into_iter()
-        .filter(|r| {
-            // Hybrid search runs its lexical legs as admin and its vector leg
-            // without an ACL, so every hit is held to the reader here before
-            // it can reach the reply, the saved block or a derived edge.
-            !(r.id == task_id
-                || seen_ids.contains(&r.id)
-                || r.payload.memory_type == "task"
-                || !rule_hit_is_visible(rules.visibility, &r.payload)
-                // A Golden Rule arrives whole in the rules block or not at all,
-                // never as a cut search snippet (also when the rules read failed,
-                // the caller may not read it, or it lost content deduplication).
-                || qualifies_as_golden_rule(namespace, &r.payload)
-                || crate::registry::is_registry_row(&r.payload.metadata)
-                || crate::handlers::archive_memory::is_archived(&r.payload))
-        })
-        .collect();
     // The cut to five below must not drop the rows closest by meaning.
     crate::traits::put_meaning_kept_first(&mut eligible_hits, |_| true);
     for r in eligible_hits {
@@ -6723,7 +6762,7 @@ async fn build_task_graph_context_with_rules(
         });
         crate::rdf::provenance::attach_presentation(&mut entry, &r.payload.metadata, "snippet");
         hits_json.push(entry);
-        if hits_json.len() >= 5 {
+        if hits_json.len() >= TASK_CONTEXT_HIT_LIMIT {
             break;
         }
     }

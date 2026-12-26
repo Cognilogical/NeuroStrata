@@ -874,3 +874,116 @@ async fn related_edges_leave_out_ends_the_caller_may_not_read() {
         "{alice}"
     );
 }
+
+/// Fifteen rows the caller may not read outrank the five readable ones, so a
+/// single page of twelve held none of them: the fetch widens until five
+/// readable rows are found, and no unreadable row reaches the reply.
+#[tokio::test]
+async fn task_context_widens_past_twelve_unreadable_hits() {
+    let store = temp_store().await;
+    store.init("WidenNs").await.expect("init probe");
+    let q = [0.9f32, 0.3, 0.2, 0.1];
+    let row = |content: String, metadata: Value| MemoryPayload {
+        content,
+        user_id: "owner".to_string(),
+        memory_type: "fact".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata,
+    };
+    // Fifteen exact matches for the task text, all restricted to alice.
+    for i in 0..15 {
+        store
+            .upsert(
+                "WidenNs",
+                &format!("restricted-{i:02}"),
+                q.to_vec(),
+                row(
+                    format!("work with restricted snippet alpha secret item {i:02}"),
+                    json!({ "visible_to": ["alice"] }),
+                ),
+            )
+            .await
+            .expect("seed restricted fact");
+    }
+    // Five readable rows further away by meaning than every restricted one.
+    for i in 0..5 {
+        store
+            .upsert(
+                "WidenNs",
+                &format!("readable-{i}"),
+                vec![0.1f32, 0.9, 0.2, 0.1 + 0.01 * i as f32],
+                row(
+                    format!("public readable background note number {i}"),
+                    json!({}),
+                ),
+            )
+            .await
+            .expect("seed readable fact");
+    }
+    let payload = row("work with restricted snippet alpha".to_string(), json!({}));
+    let payload = MemoryPayload {
+        memory_type: "task".to_string(),
+        ..payload
+    };
+
+    // The listed reader sees the page the restricted rows fill.
+    let (ctx_alice, _) = context_with_hit("restricted-00", || {
+        build_task_graph_context_with_delivery_for_principal(
+            &store, "WidenNs", "task-1", &q, &payload, None, "alice",
+        )
+    })
+    .await;
+    let alice_ids = context_hit_ids(&ctx_alice);
+    assert_eq!(
+        alice_ids.len(),
+        5,
+        "all fifteen restricted rows outrank all five readable ones: {ctx_alice}"
+    );
+    assert!(
+        alice_ids.iter().all(|id| id.starts_with("restricted-")),
+        "the listed reader's page is the restricted rows: {alice_ids:?}"
+    );
+
+    // The non-reader gets the readable rows the widening rounds reached, and
+    // no trace of a restricted one.
+    let (ctx_bob, prompt_bob) = context_with_hit("readable-0", || {
+        build_task_graph_context_with_delivery_for_principal(
+            &store, "WidenNs", "task-1", &q, &payload, None, "bob",
+        )
+    })
+    .await;
+    let (ctx_public, prompt_public) = context_with_hit("readable-0", || {
+        build_task_graph_context_public(&store, "WidenNs", "task-1", &q, &payload)
+    })
+    .await;
+    for (ctx, prompt) in [(&ctx_bob, &prompt_bob), (&ctx_public, &prompt_public)] {
+        let text = ctx.to_string();
+        assert!(
+            !text.contains("restricted-") && !text.contains("secret item"),
+            "no restricted row reaches the reply: {ctx}"
+        );
+        assert!(
+            !prompt.contains("restricted-") && !prompt.contains("secret item"),
+            "no restricted row reaches the block: {prompt}"
+        );
+        let ids = context_hit_ids(ctx);
+        assert_eq!(
+            ids.len(),
+            5,
+            "the widening rounds fill the page with readable rows: {ctx}"
+        );
+        for i in 0..5 {
+            let id = format!("readable-{i}");
+            assert!(
+                ids.iter().any(|hit| hit == &id),
+                "every readable row reaches the reply: {ctx}"
+            );
+            assert!(
+                prompt.contains(&id),
+                "every readable row reaches the block: {prompt}"
+            );
+        }
+    }
+}
