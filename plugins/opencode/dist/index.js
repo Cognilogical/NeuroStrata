@@ -1,4 +1,340 @@
 /**
+ * Fail-closed recognition of a single read-only / verification shell segment.
+ * Only an explicit allowlist passes; anything else is treated as mutating.
+ */
+function asShellRecord(value) {
+    return typeof value === 'object' && value !== null
+        ? value
+        : {};
+}
+function stripMatchingQuotes(token) {
+    const t = trimShellBlanks(token);
+    if (t.length >= 2) {
+        const first = t[0];
+        const last = t[t.length - 1];
+        if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+            return t.slice(1, -1);
+        }
+    }
+    return t;
+}
+/** Delete and force tokens that keep a read-only command under the guard.
+ *  Mirrors `src/formal_kernel.rs::has_denied_shell_token`. */
+const DENIED_SHELL_TOKENS = [
+    'force',
+    '--delete',
+    '--dele',
+    '--no-verify',
+    '-X',
+    '-f',
+    '-F',
+    ':refs',
+    '-d'
+];
+function hasDeniedShellToken(segment) {
+    return DENIED_SHELL_TOKENS.some((token) => segment.includes(token));
+}
+/** The blanks bash splits words on. Unicode whitespace (U+00A0, U+0085,
+ *  U+FEFF) stays inside a word, so it never separates or ends one here.
+ *  Mirrors `src/formal_kernel.rs::is_shell_blank`. */
+function isShellBlank(ch) {
+    return ch === ' ' || ch === '\t' || ch === '\n';
+}
+/** Index scan from both ends: an end-anchored blank regex retries from every
+ *  position of a long internal blank run, which is quadratic. Mirrors
+ *  `str::trim_matches(is_shell_blank)` in `src/formal_kernel.rs`. */
+function trimShellBlanks(text) {
+    let start = 0;
+    let end = text.length;
+    while (start < end && isShellBlank(text[start]))
+        start++;
+    while (end > start && isShellBlank(text[end - 1]))
+        end--;
+    return text.slice(start, end);
+}
+const ODD_WHITESPACE = /[\v\f\r\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
+/** Whitespace that is not a shell blank: the union of Rust
+ *  `char::is_whitespace` and JavaScript `\s`, minus space, tab and LF. A
+ *  shell may split words on some of these (PowerShell does on U+00A0), so a
+ *  command holding one is never exempt. Mirrors
+ *  `src/formal_kernel.rs::is_odd_whitespace`. */
+function isOddWhitespace(ch) {
+    return ch.length === 1 && ODD_WHITESPACE.test(ch);
+}
+/** RFC 8259 insignificant whitespace: space, tab, LF, CR. Used only to find
+ *  a JSON envelope. Mirrors `src/formal_kernel.rs::is_json_whitespace`. */
+function isJsonWhitespace(ch) {
+    return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+function trimJsonWhitespace(text) {
+    let start = 0;
+    let end = text.length;
+    while (start < end && isJsonWhitespace(text[start]))
+        start++;
+    while (end > start && isJsonWhitespace(text[end - 1]))
+        end--;
+    return text.slice(start, end);
+}
+/** The only characters a read-only segment may hold besides the blanks that
+ *  separate its words; anything the shell could expand or reinterpret into a
+ *  hidden flag falls outside it. Mirrors
+ *  `src/formal_kernel.rs::is_plain_shell_char`. */
+function isPlainShellChar(ch) {
+    return /^[A-Za-z0-9._\-/=:,@+]$/.test(ch);
+}
+/** Every word of the segment (split on space and tab) is plain text.
+ *  Mirrors `src/formal_kernel.rs::is_plain_shell_segment`. */
+function isPlainShellSegment(segment) {
+    return Array.from(segment).every((ch) => ch === ' ' || ch === '\t' || isPlainShellChar(ch));
+}
+/** find's actions that run commands, delete, or write files. The `-f`
+ *  token denylist masks `-fls` and `-fprint*` today; they stay listed so a
+ *  change to that denylist cannot open them. Mirrors
+ *  `src/formal_kernel.rs::is_find_denied_arg`. */
+export function isFindDeniedArg(arg) {
+    return (['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fls'].includes(arg) ||
+        arg.startsWith('-fprint'));
+}
+/**
+ * Verdict for one segment of a shell command (no chain operators or
+ * redirects; `isZeroActionExemptShellPayload` refuses those first).
+ */
+function isZeroActionExemptShellSegment(segment) {
+    const s = trimShellBlanks(segment);
+    if (s.replace(/&&/g, '').includes('&'))
+        return false;
+    let tokens = s
+        .split(/[ \t\n]+/)
+        .filter(Boolean)
+        .map(stripMatchingQuotes);
+    // Counted, then sliced once, so a long prefix stays linear.
+    let envCount = 0;
+    while (envCount < tokens.length &&
+        /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[envCount]))
+        envCount++;
+    const envPrefixed = envCount > 0;
+    tokens = tokens.slice(envCount);
+    if (tokens.length === 0)
+        return false;
+    const bin = tokens[0].replace(/\\/g, '/').split('/').pop() ?? '';
+    const args = tokens.slice(1);
+    const hasFlag = (flags) => args.some((arg) => flags.some((flag) => arg === flag ||
+        (flag.startsWith('--')
+            ? arg.startsWith(`${flag}=`)
+            : arg.startsWith(flag))));
+    if (bin === 'git') {
+        // An index, not repeated slicing, so a long option run stays linear.
+        let start = 0;
+        while (start < args.length) {
+            const head = args[start];
+            if (head === '-C' || head === '--git-dir' || head === '--work-tree') {
+                start += 2;
+            }
+            else if (head === '--no-pager' ||
+                head === '-P' ||
+                head === '--no-optional-locks' ||
+                head.startsWith('--git-dir=') ||
+                head.startsWith('--work-tree=')) {
+                start += 1;
+            }
+            else {
+                break;
+            }
+        }
+        const rest = args.slice(start);
+        const sub = rest[0];
+        const subArgs = rest.slice(1);
+        // Fail closed on every way to force a push: bundled short flags (-vf,
+        // -uf), forced refspecs (+main), destructive remote operations, --dele*,
+        // --no-verify, and empty-source :refspec. Short bundle d|f is only
+        // checked before '=' and only for a real short cluster (not -oformat).
+        if (sub === 'push') {
+            const isMutatingPush = subArgs.some((a) => {
+                if (a.startsWith('+'))
+                    return true;
+                if (a.startsWith('--force'))
+                    return true;
+                if (a === '--mirror' || a === '--delete' || a === '--prune')
+                    return true;
+                if (a.startsWith('--dele'))
+                    return true;
+                if (a === '--no-verify')
+                    return true;
+                if (a.startsWith(':') && a.length > 1)
+                    return true;
+                if (a.startsWith('-') && !a.startsWith('--')) {
+                    const bundle = a.split('=')[0];
+                    const letters = bundle.slice(1);
+                    // Parse the short-option cluster left-to-right: `-o` (--push-option)
+                    // consumes the rest as its attached value, so only flags appearing
+                    // before it decide mutability (`-fometa` = `-f -o meta`).
+                    for (const ch of letters) {
+                        if (!/[A-Za-z]/.test(ch))
+                            break;
+                        if (ch === 'f' || ch === 'd')
+                            return true;
+                        if (ch === 'o')
+                            break;
+                    }
+                }
+                return false;
+            });
+            if (isMutatingPush)
+                return false;
+        }
+        if ([
+            'push',
+            'pull',
+            'fetch',
+            'status',
+            'log',
+            'diff',
+            'show',
+            'rev-parse'
+        ].includes(sub)) {
+            return !hasFlag([
+                '--output',
+                '-O',
+                '--ext-diff',
+                '--textconv',
+                '--exec',
+                '-x',
+                '--upload-pack',
+                '--receive-pack'
+            ]);
+        }
+        if (sub === 'stash')
+            return ((subArgs[0] === 'list' || subArgs[0] === 'show') &&
+                !hasFlag([
+                    '--output',
+                    '-O',
+                    '--ext-diff',
+                    '--textconv',
+                    '--exec',
+                    '-x',
+                    '--upload-pack',
+                    '--receive-pack'
+                ]));
+        if (sub === 'branch') {
+            return (subArgs.length > 0 &&
+                subArgs.every((arg) => ['--show-current', '-a', '-r', '--list', '-v', '-vv'].includes(arg)));
+        }
+        return false;
+    }
+    if (bin === 'neurostrata-mcp') {
+        if (args[0] === 'task' || args[0] === 'doc-gate')
+            return true;
+        return args[0] === 'synaptic-mesh' && args[1] === 'status';
+    }
+    if (bin === 'cargo') {
+        const rest = args[0]?.startsWith('+') ? args.slice(1) : args;
+        return [
+            'test',
+            'check',
+            'clippy',
+            'bench',
+            'metadata',
+            'tree',
+            'version',
+            '--version'
+        ].includes(rest[0]);
+    }
+    if (bin === 'gh') {
+        if (args[0] === 'pr')
+            return ['view', 'list', 'checks', 'status', 'diff'].includes(args[1]);
+        if (args[0] === 'issue')
+            return ['view', 'list', 'status'].includes(args[1]);
+        if (args[0] === 'run')
+            return ['view', 'list', 'watch'].includes(args[1]);
+        if (args[0] === 'api') {
+            return !hasFlag([
+                '-X',
+                '--method',
+                '-f',
+                '-F',
+                '--field',
+                '--raw-field',
+                '--input'
+            ]);
+        }
+        return false;
+    }
+    if (bin === 'node') {
+        return args.some((arg) => arg === '--test' || arg.endsWith('test.mjs'));
+    }
+    if (bin === 'gate-receipt.sh' || bin === 'check-include-str-targets.sh')
+        return true;
+    if (bin === 'bash') {
+        const next = args[0] ?? '';
+        return (next.endsWith('gate-receipt.sh') ||
+            next.endsWith('check-include-str-targets.sh'));
+    }
+    if (bin === 'rustc')
+        return args[0] === '--version' || args[0] === '-V';
+    // Plainly read-only commands: they print and never write a file. Only
+    // their plainest form is exempt: a bare head, no env-assignment prefix,
+    // only plain characters and no delete or force token. Anything else takes
+    // the guard.
+    const readOnly = ['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'find'];
+    if (readOnly.includes(bin) &&
+        (envPrefixed ||
+            tokens[0] !== bin ||
+            !isPlainShellSegment(s) ||
+            hasDeniedShellToken(s)))
+        return false;
+    if (['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep'].includes(bin))
+        return true;
+    if (bin === 'find')
+        return !args.some(isFindDeniedArg);
+    return false;
+}
+/**
+ * True only for shell tools whose payload is provably read-only/verification.
+ * JSON payloads are unwrapped via `command`/`cmd`; substitutions, any
+ * redirect, and chains containing any mutating segment fail closed.
+ */
+export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
+    if (!['bash', 'shell', 'command', 'exec'].includes(String(actionType).toLowerCase()))
+        return false;
+    let command = payloadOrCommand;
+    // Envelope detection skips JSON whitespace (CR included, so a CRLF before
+    // `{` still unwraps); the command text itself keeps the shell-blank rules.
+    const trimmed = trimJsonWhitespace(payloadOrCommand);
+    if (trimmed.startsWith('{')) {
+        let parsed;
+        try {
+            parsed = asShellRecord(JSON.parse(trimmed));
+        }
+        catch {
+            return false;
+        }
+        // Kept untrimmed: Unicode whitespace stays part of the command, as in
+        // the kernel.
+        const pick = (value) => typeof value === 'string' && trimShellBlanks(value) !== ''
+            ? value
+            : undefined;
+        command = pick(parsed.command) ?? pick(parsed.cmd) ?? '';
+    }
+    // Every arm splits words on shell blanks only, but PowerShell also splits
+    // on Unicode whitespace: `git -C x\u00a0-c\u00a0core.fsmonitor=calc status`
+    // is one word here and a `-c` flag there. Such a command is never exempt.
+    if (Array.from(command).some(isOddWhitespace))
+        return false;
+    if (command.includes('`') || command.includes('$('))
+        return false;
+    const cmd = trimShellBlanks(command);
+    if (!cmd || cmd.includes('>') || cmd.includes('<'))
+        return false;
+    // A lone '&' backgrounds the command; splitting on it would hide the operator.
+    if (cmd.replace(/&&/g, '').includes('&'))
+        return false;
+    const segments = cmd
+        .split(/[;\n|&]+/)
+        .map(trimShellBlanks)
+        .filter(Boolean);
+    return segments.length > 0 && segments.every(isZeroActionExemptShellSegment);
+}
+/**
  * @neurostrata/plugin-core — Shared ESM implementation for all NeuroStrata harness adapters.
  *
  * Zero `require()` calls and zero external npm runtime dependencies. Only Node built-ins
@@ -1793,7 +2129,7 @@ const SESSION_SCOPED_TOOLS = [
  * The NeuroStrata tools that carry the harness session id: every task-scoped
  * call (actions change task status too; scenarios take it for compatibility)
  * plus the graph-first
- * lookups that credit the caller's task. The id is
+ * lookups, whose receipt (and file-lookup ledger row) it records; receipt can renew a claim. The id is
  * the host's own, never a caller-supplied label (#517, #433 point 2).
  */
 const SESSION_STAMPED_TOOLS = [
@@ -1861,7 +2197,7 @@ export function addSessionWorktree(toolName, args, projectDir) {
  * Stamp the harness's own session id on every task-scoped call and graph-first
  * lookup (#433 point 2). A claim records the id, an update carries it even when
  * the agent passed none (a holderless update becomes the caller's claim), a
- * completion attributes its receipt, and a lookup credits the caller's task.
+ * completion attributes its receipt; a lookup records its ledger row and its receipt can renew a claim.
  * A subagent's call also gets the harness's `agent_id` (the daemon's holder
  * check counts it as its session's); without one the call is the session's
  * own, so an agent_id the agent made up is dropped. An OpenCode subagent runs
@@ -2258,12 +2594,11 @@ export function extractToolNames(result) {
 export const SESSION_EVENT_TIMEOUT_MS = 1500;
 /** Reports kept for a retry, oldest dropped first. */
 export const SESSION_EVENT_PENDING_MAX = 10;
-/** A report older than this no longer describes the session; it is dropped. */
-export const SESSION_EVENT_PENDING_TTL_MS = 10 * 60 * 1000;
-/** How far a queued report's stamp may lie ahead of the reader's clock and
- *  still be live (#672 PR #631 P3-18): two runners re-queueing out of
- *  order, or a small clock step, must not drop a live report — but a
- *  far-future stamp is not live, occupies no slot, and never pairs. */
+/** End/compact TTL: below daemon OCCURRED_AT_SKEW_SECS (300s) minus 10s margin. */
+export const SESSION_EVENT_PENDING_TTL_MS = 290 * 1000;
+/** Start TTL: start is trusted longer and opens a recall epoch, so keep 10m. */
+export const SESSION_EVENT_START_PENDING_TTL_MS = 10 * 60 * 1000;
+/** Future skew allowed before a queued stamp is treated as not live. */
 export const SESSION_EVENT_FUTURE_SKEW_MS = 60 * 1000;
 /** The plugin-only MCP tool a lifecycle report is sent as; agents do not
  *  see it in tools/list. */
@@ -2370,37 +2705,49 @@ function pendingPairPartner(a, b) {
 function expendablePendingEvent(e, list) {
     return !list.some((o) => o !== e && pendingPairPartner(e, o));
 }
-/** The pending reports still worth sending, oldest first: a report queued
- *  again after a failure must not go out after one queued meanwhile.
- *  Entries dated beyond the future skew are not live (P3-18). Past the cap
- *  the oldest expendable report the caller owns goes first; reports bound
- *  to another endpoint or token are never evicted and do not count toward
- *  the cap; when every owned report is one half of a pair, the oldest pair
- *  goes wholesale — never one half of a pair while the other stays (P2-4).
- *  `excludeId` removes one report before the cap is applied, so dropping an
- *  over-cap report cannot evict another. */
+/** Event time in epoch ms, matching daemon epoch_of semantics. */
+function eventTimeMs(raw) {
+    if (typeof raw === 'number') {
+        if (!Number.isInteger(raw))
+            return Number.NaN;
+        return Math.abs(raw) > 10_000_000_000 ? raw : raw * 1000;
+    }
+    if (typeof raw !== 'string')
+        return Number.NaN;
+    const s = raw.trim();
+    if (/^[+-]?\d+$/.test(s))
+        return Number(s) * 1000;
+    if (!/^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/.test(s))
+        return Number.NaN;
+    return Date.parse(s.replace(' ', 'T'));
+}
+/** Too old to send: age from older of queued-at and occurred_at, per kind TTL. */
+function pendingEventExpired(e, now) {
+    const happened = eventTimeMs(e.body.occurred_at);
+    const start = Number.isFinite(happened) ? Math.min(e.at, happened) : e.at;
+    const ttl = e.body.kind === 'start'
+        ? SESSION_EVENT_START_PENDING_TTL_MS
+        : SESSION_EVENT_PENDING_TTL_MS;
+    return now - start > ttl;
+}
+/** Live pending reports, oldest first; respects ownership/cap/pair/future-skew rules. */
 function livePendingEvents(raw, now, cap = SESSION_EVENT_PENDING_MAX, excludeId, owned = () => true, protectedId) {
     if (!Array.isArray(raw))
         return [];
-    const live = raw
+    const valid = raw
         .filter((e) => typeof e === 'object' &&
         e !== null &&
         typeof e.at === 'number' &&
         typeof e.body === 'object' &&
         e.body !== null)
-        .map((e, i) => typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` })
-        .filter((e) => e.id !== excludeId &&
+        .map((e, i) => typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` });
+    const live = valid
+        .filter((e) => !(e.id === excludeId && owned(e)) &&
         e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
-        now - e.at <= SESSION_EVENT_PENDING_TTL_MS)
+        !pendingEventExpired(e, now))
         .sort((a, b) => a.at - b.at);
     while (live.filter(owned).length > cap) {
-        // The newest entry is never the expendable one dropped here: a pair's
-        // first half is an orphan only until its second half is queued next,
-        // and dropping it now would lose the pair being built. The just-queued
-        // entry is protected by identity as well, so a future-dated entry that
-        // sorts after it cannot make it the eviction victim. The cap counts
-        // only reports the caller owns: reports bound to another endpoint or
-        // token are never evicted by it and never crowd out its own queue.
+        // Never drop newest/protected entry; evict only owned expendable entries/pairs.
         const protectedAt = (e, k) => k === live.length - 1 || e.id === protectedId;
         const i = live.findIndex((e, k) => !protectedAt(e, k) && owned(e) && expendablePendingEvent(e, live));
         if (i >= 0) {
@@ -2430,38 +2777,34 @@ function livePendingEvents(raw, now, cap = SESSION_EVENT_PENDING_MAX, excludeId,
 function sessionStatePath(projectRoot) {
     return join(projectRoot, '.NeuroStrata', 'active_session.json');
 }
-/**
- * Keeps a report for a retry in `active_session.json` (#467's lock). Its
- * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out. Returns the queued entry, or null
- * when it could not be saved.
- */
+/** Queue report for retry in active_session.json; excerpt is reread from transcript. */
 function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth, cap = SESSION_EVENT_PENDING_MAX, tokenless = false) {
     const owned = (e) => sessionEventOwned(e, auth, tokenless);
     const { excerpt: _notKept, ...stored } = body;
-    // The event time is stamped at queueing (P2-5): a report flushed much
-    // later still carries when it happened, so the daemon's handover grace
-    // survives the delay. (Direct sends stamp it in sendSessionEvent.)
     if (!stored.occurred_at)
         stored.occurred_at = new Date(now).toISOString();
-    const entry = { id: randomUUID(), at: now, body: stored };
+    if (!stored.event_id)
+        stored.event_id = randomUUID();
+    const entry = {
+        id: stored.event_id,
+        at: now,
+        body: stored
+    };
     if (transcriptPath)
         entry.transcript_path = transcriptPath;
     if (auth)
         entry.auth = auth;
+    let kept = false;
     const saved = mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
         const state = current ?? {};
-        return {
-            ...state,
-            pending_events: livePendingEvents([
-                ...(Array.isArray(state.pending_events)
-                    ? state.pending_events
-                    : []),
-                entry
-            ], now, cap, undefined, owned, entry.id)
-        };
+        const pending = livePendingEvents([
+            ...(Array.isArray(state.pending_events) ? state.pending_events : []),
+            entry
+        ], now, cap, undefined, owned, entry.id);
+        kept = pending.some((e) => e === entry);
+        return { ...state, pending_events: pending };
     });
-    return saved ? entry : null;
+    return saved && kept ? entry : null;
 }
 /**
  * Keeps a report for a retry in `active_session.json` (#467's lock). Its
@@ -2471,8 +2814,6 @@ function enqueuePendingSessionEvent(projectRoot, body, now = Date.now(), transcr
 export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), transcriptPath, auth, tokenless = false) {
     return (enqueuePendingSessionEvent(projectRoot, body, now, transcriptPath, auth, SESSION_EVENT_PENDING_MAX, tokenless) !== null);
 }
-/** The live pending reports, oldest first; the file keeps them until the
- *  daemon takes each one, so a runner killed mid-send loses none. */
 function readPendingSessionEvents(projectRoot, now, cap = SESSION_EVENT_PENDING_MAX, owned) {
     let pending = [];
     mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
@@ -2481,9 +2822,6 @@ function readPendingSessionEvents(projectRoot, now, cap = SESSION_EVENT_PENDING_
     });
     return pending;
 }
-/** Removes the report the daemon took (or will never take) from the file.
- *  A drop never trims live reports over the cap, so it never evicts another
- *  report bound to the same or a different endpoint or token. */
 function dropPendingSessionEvent(projectRoot, id, now, owned) {
     mutateSessionFileLocked(projectRoot, sessionStatePath(projectRoot), (current) => {
         if (current === null || !('pending_events' in current))
@@ -2495,9 +2833,6 @@ function dropPendingSessionEvent(projectRoot, id, now, owned) {
         return state;
     });
 }
-/** The report as it is sent: its excerpt read again from the transcript,
- *  and (for entries queued before the stamp existed) its event time from
- *  when it was queued. */
 function pendingBody(e) {
     const excerpt = lastAssistantExcerpt(e.transcript_path);
     const body = e.body.occurred_at
@@ -2505,16 +2840,7 @@ function pendingBody(e) {
         : { ...e.body, occurred_at: new Date(e.at).toISOString() };
     return excerpt ? { ...body, excerpt } : body;
 }
-/**
- * Reads the daemon's answer to one `neurostrata_session_report` call (HTTP
- * 2xx). In order: an envelope that is not a JSON-RPC 2.0 response with this
- * id, a JSON-RPC error or `isError` is unread (200, dropped); the exact
- * text of an older daemon without the tool, alone or with notices after a
- * blank line, is 503 (kept); a first text content that is not a JSON
- * object with a boolean `ok` is unread; `skipped: "folder not authorized"`
- * is 403; a reply `error` that is present and not null is 503. Only the
- * remaining case reads `ok`, and `handoffs` only when `ok` is true.
- */
+/** Decode one neurostrata_session_report reply (200=drop/unread, 403=auth, 503=retry). */
 function decodeSessionReportReply(envelope, id) {
     const unread = { ok: false, status: 200 };
     if (typeof envelope !== 'object' || envelope === null)
@@ -2530,7 +2856,6 @@ function decodeSessionReportReply(envelope, id) {
     if (result.isError)
         return unread;
     const content = result.content;
-    // Only the first content block, and only as text: a notice may follow it.
     const first = Array.isArray(content) ? content[0] : undefined;
     if (typeof first !== 'object' || first === null)
         return unread;
@@ -2569,13 +2894,11 @@ export class NeuroStrataMCPClient {
     token;
     timeoutMs;
     requestId = 0;
-    /** Project folder whose pending lifecycle reports go out before the next
-     *  call; set once a report could not be delivered. */
+    /** Project folder with pending lifecycle reports to flush before next call. */
     pendingRoot = null;
-    /** Lifecycle reports that empty the context, sent but not answered yet. */
+    /** Lifecycle reports that empty context, sent but not answered yet. */
     reportsInFlight = 0;
-    /** The daemon's context epoch last seen per bounded session key. The
-     *  epoch is the daemon's generation counter, not this process's guess:
+    /** Daemon context epoch last seen per bounded session key.
      *  a clear or compaction in another process advances it, so a touch
      *  sends the stale known_epoch and the daemon re-sends what the caller
      *  may have lost (F0373). Empty after a restart: the first touch then
@@ -2596,8 +2919,7 @@ export class NeuroStrataMCPClient {
         this.pendingDaemonAdvisory = null;
         return advisory;
     }
-    /** Sends the reports still queued for the watched folder, if any.
-     *  False when one is still queued afterwards (the daemon is away). */
+    /** Flush queued reports for watched folder; false if any remain. */
     async flushWatchedSessionEvents() {
         if (this.pendingRoot === null)
             return true;
@@ -2607,9 +2929,7 @@ export class NeuroStrataMCPClient {
         await this.flushWatchedSessionEvents();
         const id = ++this.requestId;
         const response = await this.post(buildToolCallRequest(id, name, args));
-        // Compute the tool text once: it is the same payload the error path
-        // throws on, and the daemon's advisory marker lives on the error
-        // channel, so only that channel is scanned (never normal tool output).
+        // Compute tool text once; scan only error channel for advisory marker.
         const text = response.result === undefined || response.result === null
             ? ''
             : (() => {
@@ -2635,15 +2955,8 @@ export class NeuroStrataMCPClient {
         this.pendingDaemonAdvisory = null;
         return text;
     }
-    /**
-     * Sends one lifecycle report as a `neurostrata_session_report` tool call
-     * to the MCP endpoint. Never throws: a daemon that is down or hung gives
-     * `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS (per request),
-     * and an older daemon that does not know the tool gives
-     * `{ok: false, status: 503}`, so the report stays queued.
-     */
+    /** Send one lifecycle report as MCP tool call; never throws. */
     async postSessionEvent(body) {
-        // Any report counts: which ones start a new epoch is the daemon's rule.
         this.reportsInFlight++;
         try {
             return await this.postSessionEventOnce(body);
@@ -2652,12 +2965,7 @@ export class NeuroStrataMCPClient {
             this.reportsInFlight--;
         }
     }
-    /**
-     * Whether the daemon may not know yet that the context was emptied: a
-     * report is still queued after a retry, or one is in flight. A file
-     * touch is then sent stateless, so nothing is held back on the strength
-     * of the old epoch.
-     */
+    /** True when a context-emptying report is queued/in flight, so epoch is unsure. */
     async recallEpochUnsure() {
         await this.flushWatchedSessionEvents();
         return this.pendingRoot !== null || this.reportsInFlight > 0;
@@ -2717,38 +3025,17 @@ export class NeuroStrataMCPClient {
             clearTimeout(timer);
         }
     }
-    /**
-     * Sends a lifecycle report after any earlier ones still pending for
-     * `projectRoot`, keeping order. The report is persisted before it is
-     * posted so a hook killed mid-request leaves it in `pending_events` for
-     * the next start to flush. Once the daemon answers, the exact queued
-     * entry is removed (including a non-retriable answer such as a 401, 403
-     * or 404, or a 2xx the plugin cannot read); only a retriable failure
-     * keeps it queued (no answer, a 5xx, a reply `error`, or an older daemon
-     * that does not know the tool). When the
-     * queue is at its cap, earlier reports go out first so persisting this
-     * one cannot evict a report the daemon can take now. A queue still full
-     * of reports bound to another endpoint or token lets this one sit over
-     * the cap rather than evicting them. When an earlier report
-     * finds the daemon still away, this one stays queued without a second
-     * request, so a hook waits for one timeout at most.
-     */
+    /** Send report after queued ones; persist before post, drop only on non-retriable answer. */
     async sendSessionEvent(rawBody, projectRoot, transcriptPath) {
-        // Every report carries its event time, direct or queued: the daemon
-        // tells a replay (stamped when the event happened) from a later real
-        // end (stamped after a revival) by it, and the grace runs from it.
-        const body = rawBody.occurred_at
-            ? rawBody
-            : { ...rawBody, occurred_at: new Date().toISOString() };
+        // Carry event time + stable identity for replay-vs-real-end detection.
+        const body = {
+            ...rawBody,
+            occurred_at: rawBody.occurred_at || new Date().toISOString(),
+            event_id: rawBody.event_id || randomUUID()
+        };
         const now = Date.now();
         const auth = sessionEventAuthBinding(this.endpoint, this.token);
-        // At the cap, deliver the older queued reports before persisting this
-        // one: enqueueing first would evict a report the daemon can now take.
-        // Reports bound to another endpoint or token are skipped by the flush
-        // and still fill the queue; when the cap is still full after the flush,
-        // this one report is persisted over the cap instead of evicting a
-        // live report the active token cannot send. It is still saved before
-        // posting, so a killed runner loses nothing.
+        // At cap, flush older reports first; if still full of foreign-bound reports, keep over cap.
         let entry = null;
         const pendingAtCap = readPendingSessionEvents(projectRoot, now).length >=
             SESSION_EVENT_PENDING_MAX;
@@ -2770,6 +3057,18 @@ export class NeuroStrataMCPClient {
             if (entry)
                 this.pendingRoot = projectRoot;
             return { ok: false, status: 0 };
+        }
+        // The flush above may have waited on slow answers: a report past the
+        // window is dropped, not sent for the daemon to stamp at receipt.
+        if (pendingEventExpired({ at: now, body }, Date.now())) {
+            console.warn('[NeuroStrata] Dropped expired session report (past daemon trust window)', {
+                kind: body.kind,
+                session_id: body.session_id,
+                event_id: body.event_id
+            });
+            if (entry)
+                dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) => sessionEventOwned(e, auth, !this.token));
+            return { ok: false, status: 410 };
         }
         const result = await this.postSessionEvent(body);
         if (entry) {
@@ -2817,7 +3116,22 @@ export class NeuroStrataMCPClient {
                 continue;
             if (!sessionEventOwned(e, binding, !this.token))
                 continue;
-            const result = await this.postSessionEvent(pendingBody(e));
+            // The body is built first (its excerpt is read from the transcript,
+            // which can stall), then the age is checked right before the send:
+            // slow answers or a slow read may have carried the report past the
+            // daemon's trust window.
+            const body = pendingBody(e);
+            const at = Date.now();
+            if (pendingEventExpired(e, at)) {
+                console.warn('[NeuroStrata] Dropped expired session report (past daemon trust window)', {
+                    kind: e.body?.kind,
+                    session_id: e.body?.session_id,
+                    event_id: e.body?.event_id
+                });
+                dropPendingSessionEvent(projectRoot, e.id, at, owned);
+                continue;
+            }
+            const result = await this.postSessionEvent(body);
             if (!result.ok && sessionEventRetriable(result.status)) {
                 this.pendingRoot = projectRoot;
                 return false;
@@ -6694,222 +7008,6 @@ export function isSubagentEvent(event) {
 export function isCodeExecTool(name) {
     return CODE_EXEC_TOOLS.has(name);
 }
-/**
- * Fail-closed recognition of a single read-only / verification shell segment.
- * Only an explicit allowlist passes; anything else is treated as mutating.
- */
-function stripMatchingQuotes(token) {
-    const t = token.trim();
-    if (t.length >= 2) {
-        const first = t[0];
-        const last = t[t.length - 1];
-        if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-            return t.slice(1, -1);
-        }
-    }
-    return t;
-}
-function isZeroActionExemptShellSegment(segment) {
-    const s = segment.trim();
-    if (s.replace(/&&/g, '').includes('&'))
-        return false;
-    let tokens = s.split(/\s+/).filter(Boolean).map(stripMatchingQuotes);
-    while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
-        tokens = tokens.slice(1);
-    }
-    if (tokens.length === 0)
-        return false;
-    const bin = tokens[0].replace(/\\/g, '/').split('/').pop() ?? '';
-    const args = tokens.slice(1);
-    const hasFlag = (flags) => args.some((arg) => flags.some((flag) => arg === flag ||
-        (flag.startsWith('--')
-            ? arg.startsWith(`${flag}=`)
-            : arg.startsWith(flag))));
-    if (bin === 'git') {
-        let rest = args;
-        while (rest.length > 0) {
-            const head = rest[0];
-            if (head === '-C' || head === '--git-dir' || head === '--work-tree') {
-                rest = rest.slice(2);
-            }
-            else if (head === '--no-pager' ||
-                head === '-P' ||
-                head === '--no-optional-locks' ||
-                head.startsWith('--git-dir=') ||
-                head.startsWith('--work-tree=')) {
-                rest = rest.slice(1);
-            }
-            else {
-                break;
-            }
-        }
-        const sub = rest[0];
-        const subArgs = rest.slice(1);
-        // Fail closed on every way to force a push: bundled short flags (-vf,
-        // -uf), forced refspecs (+main), destructive remote operations, --dele*,
-        // --no-verify, and empty-source :refspec. Short bundle d|f is only
-        // checked before '=' and only for a real short cluster (not -oformat).
-        if (sub === 'push') {
-            const isMutatingPush = subArgs.some((a) => {
-                if (a.startsWith('+'))
-                    return true;
-                if (a.startsWith('--force'))
-                    return true;
-                if (a === '--mirror' || a === '--delete' || a === '--prune')
-                    return true;
-                if (a.startsWith('--dele'))
-                    return true;
-                if (a === '--no-verify')
-                    return true;
-                if (a.startsWith(':') && a.length > 1)
-                    return true;
-                if (a.startsWith('-') && !a.startsWith('--')) {
-                    const bundle = a.split('=')[0];
-                    const letters = bundle.slice(1);
-                    // Parse the short-option cluster left-to-right: `-o` (--push-option)
-                    // consumes the rest as its attached value, so only flags appearing
-                    // before it decide mutability (`-fometa` = `-f -o meta`).
-                    for (const ch of letters) {
-                        if (!/[A-Za-z]/.test(ch))
-                            break;
-                        if (ch === 'f' || ch === 'd')
-                            return true;
-                        if (ch === 'o')
-                            break;
-                    }
-                }
-                return false;
-            });
-            if (isMutatingPush)
-                return false;
-        }
-        if ([
-            'push',
-            'pull',
-            'fetch',
-            'status',
-            'log',
-            'diff',
-            'show',
-            'rev-parse'
-        ].includes(sub)) {
-            return !hasFlag([
-                '--output',
-                '-O',
-                '--ext-diff',
-                '--textconv',
-                '--exec',
-                '-x',
-                '--upload-pack',
-                '--receive-pack'
-            ]);
-        }
-        if (sub === 'stash')
-            return ((subArgs[0] === 'list' || subArgs[0] === 'show') &&
-                !hasFlag([
-                    '--output',
-                    '-O',
-                    '--ext-diff',
-                    '--textconv',
-                    '--exec',
-                    '-x',
-                    '--upload-pack',
-                    '--receive-pack'
-                ]));
-        if (sub === 'branch') {
-            return (subArgs.length > 0 &&
-                subArgs.every((arg) => ['--show-current', '-a', '-r', '--list', '-v', '-vv'].includes(arg)));
-        }
-        return false;
-    }
-    if (bin === 'neurostrata-mcp') {
-        if (args[0] === 'task' || args[0] === 'doc-gate')
-            return true;
-        return args[0] === 'synaptic-mesh' && args[1] === 'status';
-    }
-    if (bin === 'cargo') {
-        const rest = args[0]?.startsWith('+') ? args.slice(1) : args;
-        return [
-            'test',
-            'check',
-            'clippy',
-            'bench',
-            'metadata',
-            'tree',
-            'version',
-            '--version'
-        ].includes(rest[0]);
-    }
-    if (bin === 'gh') {
-        if (args[0] === 'pr')
-            return ['view', 'list', 'checks', 'status', 'diff'].includes(args[1]);
-        if (args[0] === 'issue')
-            return ['view', 'list', 'status'].includes(args[1]);
-        if (args[0] === 'run')
-            return ['view', 'list', 'watch'].includes(args[1]);
-        if (args[0] === 'api') {
-            return !hasFlag([
-                '-X',
-                '--method',
-                '-f',
-                '-F',
-                '--field',
-                '--raw-field',
-                '--input'
-            ]);
-        }
-        return false;
-    }
-    if (bin === 'node') {
-        return args.some((arg) => arg === '--test' || arg.endsWith('test.mjs'));
-    }
-    if (bin === 'gate-receipt.sh' || bin === 'check-include-str-targets.sh')
-        return true;
-    if (bin === 'bash') {
-        const next = args[0] ?? '';
-        return (next.endsWith('gate-receipt.sh') ||
-            next.endsWith('check-include-str-targets.sh'));
-    }
-    if (bin === 'rustc')
-        return args[0] === '--version' || args[0] === '-V';
-    return false;
-}
-/**
- * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirection
- * and chains containing any mutating segment fail closed.
- */
-export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
-    if (!['bash', 'shell', 'command', 'exec'].includes(String(actionType).toLowerCase()))
-        return false;
-    let command = payloadOrCommand;
-    const trimmed = payloadOrCommand.trim();
-    if (trimmed.startsWith('{')) {
-        let parsed;
-        try {
-            parsed = asRecord(JSON.parse(trimmed));
-        }
-        catch {
-            return false;
-        }
-        command = asString(parsed.command) ?? asString(parsed.cmd) ?? '';
-    }
-    const cmd = command.trim();
-    if (!cmd ||
-        cmd.includes('`') ||
-        cmd.includes('$(') ||
-        cmd.includes('>') ||
-        cmd.includes('<'))
-        return false;
-    // A lone '&' backgrounds the command; splitting on it would hide the operator.
-    if (cmd.replace(/&&/g, '').includes('&'))
-        return false;
-    const segments = cmd
-        .split(/[;\n|&]+/)
-        .map((segment) => segment.trim())
-        .filter(Boolean);
-    return segments.length > 0 && segments.every(isZeroActionExemptShellSegment);
-}
 function extractBalancedCallArgs(code, startAfterOpenParen) {
     let depth = 1;
     let quote = null;
@@ -7724,11 +7822,11 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
         ? mcpClient.knownContextEpoch(epochKey)
         : undefined;
     // The caller's worktree, so the daemon reads that checkout's generation
-    // and credits its task, as task_claim's `worktree` does.
+    // and records the lookup in that checkout's session ledger.
     const projectRoot = opts?.projectRoot ?? effectiveProjectRoot(config);
-    // A stateless call still names the host session, so the lookup credits
-    // its claimed task; the daemon neither reads nor records its ledger.
-    const creditOnly = !sessionId && opts?.sessionId
+    // A stateless call still names the host session on the lookup's ledger
+    // row; the daemon neither reads nor records its delivered ledger.
+    const statelessSession = !sessionId && opts?.sessionId
         ? { session_id: opts.sessionId, stateless: true }
         : {};
     const call = {
@@ -7736,7 +7834,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
         trigger: 'file_touch',
         project_root: projectRoot,
         ...session,
-        ...creditOnly
+        ...statelessSession
     };
     const requestId = randomUUID();
     const retryKey = giveBackKey(namespace, session);
@@ -8767,6 +8865,7 @@ export function resetClientForTesting() {
     mcpClient = undefined;
     startHandoffsToShow.clear();
     openCodeSessionsHere.clear();
+    openCodeChildrenElsewhere.clear();
     pluginCtx = null;
     resetState();
 }
@@ -9192,7 +9291,8 @@ export async function sessionCompactionHandler(event, config) {
             namespace: config.namespace,
             session_id: sessionId,
             folder,
-            kind: 'compact'
+            kind: 'compact',
+            ...(sessionParents.has(sessionId) ? { recall_only: true } : {})
         }, folder)
             .catch(() => undefined);
     }
@@ -10152,7 +10252,8 @@ export async function initialize(ctx) {
             // hook reports compactions again.
             const stream = ctx.event.subscribe();
             openCodeSessionStream = true;
-            void watchOpenCodeSessions(stream, projectRoot).finally(() => {
+            const dir = asString(ctx?.location?.directory) ?? projectRoot;
+            void watchOpenCodeSessions(stream, projectRoot, dir).finally(() => {
                 openCodeSessionStream = false;
             });
         }
@@ -10826,23 +10927,17 @@ export async function reportSessionStart(event, env = process.env) {
     }
 }
 /**
- * Maps one OpenCode event-stream event to a lifecycle report for `folder`,
- * or undefined. `session.created` in the folder reports a start that
- * replaces nothing (`/new` opens a new session beside the old one); a
- * subagent's child session (`parentID`) is not reported; its parent is
- * recorded, so its calls count as the parent's ([callerSession]). `session.compaction.ended` reports `compact`;
- * `session.deleted` reports `end`. Both count for any session but one seen
- * starting in another folder or as a child (`notOurs`), or whose event
- * names another folder: a session resumed after the plugin subscribed sends
- * no `session.created`. Plain exit sends no event, so those claims age out.
+ * Maps one OpenCode event-stream event in `sessionDir` to a lifecycle report
+ * for `folder`, or undefined. Child sessions (`parentID`) are recorded under
+ * their parent and not reported. A session resumed after subscription sends
+ * no `session.created`; plain exit sends no event, so claims age out.
  */
-/** Sessions this plugin instance has seen rooted in a folder it serves
- *  (a `session.created` here, or a located lifecycle event here): a
- *  location-less `compact`/`deleted` is only ours for one of these
- *  (#672 PR #631 P2-15) — never-seen sessions are reported under no
- *  folder at all. */
+/** Sessions seen rooted in this folder: location-less events are ours only
+ *  for these (#672 PR #631 P2-15). */
 const openCodeSessionsHere = new Set();
-export function openCodeSessionReport(event, folder, notOurs) {
+/** Subagent sessions starting in another folder: never reported here. */
+const openCodeChildrenElsewhere = new Set();
+export function openCodeSessionReport(event, folder, notOurs, sessionDir = folder) {
     const e = asRecord(event);
     const data = asRecord(e.data);
     const session = asString(data.sessionID);
@@ -10850,23 +10945,26 @@ export function openCodeSessionReport(event, folder, notOurs) {
         return undefined;
     const where = asString(asRecord(data.location).directory) ??
         asString(asRecord(e.location).directory);
-    const elsewhere = where !== undefined && !sameFolder(where, folder);
+    const elsewhere = where !== undefined && !sameFolder(where, sessionDir);
     const base = { namespace: config.namespace, session_id: session, folder };
+    // Naming this folder clears notOurs, unless a child started elsewhere.
+    if (where && !elsewhere && !openCodeChildrenElsewhere.has(session))
+        notOurs.delete(session);
     switch (asString(e.type)) {
         case 'session.created': {
             const parent = asString(data.parentID);
-            // A session id the stream saw end may come back: a created event is the
-            // stream speaking about it again, so its earlier end no longer holds.
+            // A created event speaks about the session again: its end no longer holds.
             endedSessions.delete(session);
             resolvedSessionRoots.delete(session);
             unresolvedSessionLookups.delete(session);
-            // A child session in this folder is a subagent: its calls are sent
-            // as its top session's (see [callerSession]). The location can be
-            // missing from the event, but the parent is still the truth.
+            // A child in this folder is a subagent: its calls go as its top
+            // session's; the parent is the truth even without a location.
             if (parent && !elsewhere) {
                 recordSessionParent(session, parent);
                 keepSessionParent(folder, session, parent);
             }
+            if (parent && elsewhere)
+                openCodeChildrenElsewhere.add(session);
             if (!where || elsewhere || parent) {
                 notOurs.add(session);
                 openCodeSessionsHere.delete(session);
@@ -10881,10 +10979,10 @@ export function openCodeSessionReport(event, folder, notOurs) {
             const report = reason
                 ? { ...base, kind: 'compact', reason }
                 : { ...base, kind: 'compact' };
-            // Not ours (a child, another folder, or a location-less event for a
-            // session never seen here): only its recall epoch starts over, since
-            // its file touches were recorded under its own id.
+            // Not ours (child, other folder, or unseen location-less): only its recall
+            // epoch starts over; its file touches were recorded under its own id.
             if (elsewhere ||
+                sessionParents.has(session) ||
                 notOurs.has(session) ||
                 (!where && !openCodeSessionsHere.has(session))) {
                 notOurs.add(session);
@@ -10894,19 +10992,19 @@ export function openCodeSessionReport(event, folder, notOurs) {
             return report;
         }
         case 'session.deleted':
+            openCodeChildrenElsewhere.delete(session);
+            const notReported = notOurs.delete(session) || sessionParents.has(session);
             endedSessions.add(session);
             boundSessionParentCache(endedSessions);
             resolvedSessionRoots.delete(session);
             unresolvedSessionLookups.delete(session);
             if (!elsewhere && sessionParents.delete(session))
                 keepSessionParent(folder, session, null);
-            if (elsewhere || notOurs.delete(session)) {
+            if (elsewhere || notReported) {
                 openCodeSessionsHere.delete(session);
                 return undefined;
             }
-            // Location-less and never seen here: not ours to end under this
-            // folder (P2-15). A located end, or one for a session seen here,
-            // still reports.
+            // Location-less and never seen here: not ours to end (P2-15).
             if (!where && !openCodeSessionsHere.has(session)) {
                 notOurs.add(session);
                 return undefined;
@@ -10922,19 +11020,18 @@ export function openCodeSessionReport(event, folder, notOurs) {
  * iterable) for the life of the plugin and reports each mapped event. A
  * stream that ends or fails stops the reports, never the plugin.
  */
-export async function watchOpenCodeSessions(stream, folder) {
+export async function watchOpenCodeSessions(stream, folder, sessionDir = folder) {
     const events = stream;
     if (!events || typeof events[Symbol.asyncIterator] !== 'function')
         return;
     loadSessionParents(folder);
     const notOurs = new Set();
-    // Reports go out in order, but the loop never waits on one: a subagent's
-    // session.created must be mapped before its first task call, also while
-    // the daemon is slow to take an earlier report.
+    // Reports go out in order; the loop never waits so a child's created is
+    // mapped before its first call, even with a slow earlier report.
     let sending = Promise.resolve();
     try {
         for await (const event of events) {
-            const body = openCodeSessionReport(event, folder, notOurs);
+            const body = openCodeSessionReport(event, folder, notOurs, sessionDir);
             const client = mcpClient;
             if (!body || !client)
                 continue;
@@ -10954,7 +11051,7 @@ export async function watchOpenCodeSessions(stream, folder) {
     catch {
         // The stream is a convenience: without it OpenCode claims age out.
     }
-    // A caller that awaits the watcher sees every report answered.
+    openCodeSessionStream = false;
     await sending;
 }
 /**

@@ -155,7 +155,8 @@ jobs:
         capability-ledger,
         staged-production,
         remediation-evals,
-        scripts
+        scripts,
+        source-size-ratchet
       ]
     runs-on: ubuntu-latest
     steps:
@@ -170,6 +171,7 @@ jobs:
           STAGED_PRODUCTION: ${{ needs['staged-production'].result }}
           REMEDIATION_EVALS: ${{ needs['remediation-evals'].result }}
           SCRIPTS: ${{ needs.scripts.result }}
+          SOURCE_SIZE_RATCHET: ${{ needs['source-size-ratchet'].result }}
         run: |
           set -euo pipefail
           failed=0
@@ -179,7 +181,8 @@ jobs:
             "capability-ledger=$CAPABILITY_LEDGER" \
             "staged-production=$STAGED_PRODUCTION" \
             "remediation-evals=$REMEDIATION_EVALS" \
-            "scripts=$SCRIPTS"; do
+            "scripts=$SCRIPTS" \
+            "source-size-ratchet=$SOURCE_SIZE_RATCHET"; do
             job="${entry%%=*}"
             result="${entry#*=}"
             if [ "$result" != "success" ]; then
@@ -523,6 +526,7 @@ jobs:
         run: |
           set -euo pipefail
           base_sha="${{ github.event.pull_request.base.sha }}"
+          pr_sha="$(git rev-parse HEAD)"
           git fetch --no-tags --depth=1 origin "$base_sha"
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
@@ -540,21 +544,13 @@ jobs:
           }
           trap cleanup EXIT
           git worktree add --detach "$tmp/wt" "$base_sha"
-          while IFS= read -r -d '' file; do
-            [ -n "$file" ] || continue
-            [ -f "$file" ] || continue
-            mkdir -p "$tmp/wt/$(dirname "$file")"
-            cp -p "$file" "$tmp/wt/$file"
-          done < "$changed_file"
-          cp scripts/check-staged-quality.sh "$tmp/wt/scripts/check-staged-quality.sh"
-          cp scripts/clippy-staged-diagnostics.mjs "$tmp/wt/scripts/clippy-staged-diagnostics.mjs"
+          # Compile-time include_str!/include_bytes! assets (plugins/*/dist/*,
+          # build.rs inputs) and file deletions must match PR HEAD, while
+          # --production-only still restricts Clippy filtering to Rust/Cargo.
+          git -C "$tmp/wt" read-tree -m -u "$base_sha" "$pr_sha"
           cd "$tmp/wt"
-          while IFS= read -r -d '' file; do
-            [ -n "$file" ] || continue
-            [ -f "$file" ] && git add -- "$file"
-          done < "$changed_file"
           echo "production-only gate files:"
-          git diff --cached --name-only
+          git diff --cached --name-only -- '*.rs' 'Cargo.toml' '*/Cargo.toml' 'Cargo.lock' '*/Cargo.lock'
           bash scripts/check-staged-quality.sh --production-only
 
   # Remediation evals exercise the binary and the registered advisory suites.
@@ -806,6 +802,19 @@ jobs:
           python3 -I scripts/test_check_impl_spans.py
           python3 -I scripts/check-impl-spans.py
 
+      # The store test split (#885): the checkers' self-tests, the cfg(test)
+      # boundary rules, and the area index, which must match the tree.
+      - name: Store test split checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I scripts/test_verify_test_rename.py
+          python3 -I scripts/test_verify_suite_coverage.py
+          python3 -I scripts/test_verify_cfg_boundary.py
+          python3 -I scripts/test_verify_store_index.py
+          python3 -I scripts/verify-cfg-boundary.py --root .
+          python3 -I scripts/verify-store-index.py index --root . --areas docs/features-api/store-areas.json --check
+
       # Size budgets for the files milestone M4 created or grew. Every one is
       # required to exist.
       - name: Store split new-file size budgets
@@ -845,22 +854,40 @@ jobs:
           python3 -I scripts/test_verify_store_extraction.py
           python3 -I scripts/verify-store-extraction.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
 
-      # Source-file size ratchet (#1012). The self-test runs first so a drifting
-      # checker fails here; the check then ratchets every tracked source file
-      # against docs/features-api/source-size-baseline.tsv. This job checks out
-      # with fetch-depth: 0, so the merge base with the base ref always exists.
-      # The pull request that introduces the baseline has no baseline file at
-      # its merge base, which the checker reads as empty (spec section 4).
+  # Source-file size ratchet (#1012), promoted to a dedicated job for ~15s
+  # isolated feedback and an explicit ruleset check context. The self-test runs
+  # first so a drifting checker fails here; the check then ratchets every
+  # tracked source file against docs/features-api/source-size-baseline.tsv.
+  # This job checks out with fetch-depth: 0, so the merge base with the base
+  # ref always exists. The pull request that introduces the baseline has no
+  # baseline file at its merge base, which the checker reads as empty
+  # (spec section 4). Wired into test (ubuntu) needs: for zero-gap enforcement
+  # before the live ruleset cutover (M2, owner-gated).
+  source-size-ratchet:
+    name: source-size-ratchet
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
       - name: Source size ratchet self-test
         shell: bash
         run: python3 -I scripts/test_verify_source_size.py
+
+      - name: Source size ratchet classifier self-test
+        shell: bash
+        run: python3 -I scripts/classify-ratchet-prs.py --self-test
 
       # On a push the merge base is HEAD itself, so only a pull request has a
       # base to compare against.
       - name: Source size ratchet check
         if: github.event_name == 'pull_request'
         shell: bash
-        run: python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/${{ github.event.pull_request.base.ref }}"
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/$BASE_REF"
 
       - name: Source size ratchet check (no base)
         if: github.event_name != 'pull_request'

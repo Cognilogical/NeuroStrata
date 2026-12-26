@@ -63,6 +63,9 @@
           },
           {
             "context": "gate-receipt"
+          },
+          {
+            "context": "source-size-ratchet"
           }
         ]
       }
