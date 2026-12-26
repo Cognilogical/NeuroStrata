@@ -6,7 +6,7 @@ section 1 and section 6; tracking issue #1012 (files outside the store). Red-fir
 
 ## Amendment, 2026-12-26: limits are caps, raised by 50%
 
-Rust 2024 formatting lengthens files. The owner approved raising the ceiling from 3,000 to 4,500
+Rust 2024 formatting lengthens files. A repository maintainer approved raising the ceiling from 3,000 to 4,500
 lines and every baseline row by 50% (rounded down). A row is now a cap: a listed file may sit
 anywhere at or under it. Rules 3 and 7 are retired. Rules 1, 2, 4, 5, 6 and 8 are unchanged.
 Sections 1, 7 and 8 below describe the change as first introduced.
