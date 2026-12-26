@@ -91,9 +91,10 @@ the daemon/store and does not report these fields.
 
 `checkpoint_failures` counts periodic and explicit checkpoints that failed,
 including one that could not get the store in time; a skip never moves it.
-When the store has a state file, each failure is also saved there, so the
-count is normally a total across restarts, not only this process. If that save
-fails, only this process's count moves. A store showing one new failure and a
+When the store has a readable state file, each failure is also saved there,
+so the count is normally a total across restarts, not only this process. If
+that save fails, only this process's in-memory count moves, and status shows
+the larger of that and the saved count. A store showing one new failure and a
 large `checkpoint_skips` is latched after a single failed attempt, not
 repeatedly failing.
 
