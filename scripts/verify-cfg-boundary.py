@@ -335,6 +335,7 @@ _ANGLE_KEYWORD_TERMINATORS = {
 }
 _DOUBLE_REF_TYPE_PRECEDERS = {
     "<", ",", ":", "=", "(", "[", "->", "&", "&&", "+",
+    "mut", "const", "dyn", "impl",
 }
 
 
@@ -372,9 +373,20 @@ def _is_generic_angle_open(verifier, tokens, idx: int) -> bool:
             j += 1
         elif text == "&&":
             # `&&` is a double-reference type only in type-prefix position
-            # (after `<`, `,`, `:`, `=`, `(`, `[`, `->`, `&`, `&&`, `+`);
+            # (after `<`, `,`, `:`, `=`, `(`, `[`, `->`, `&`, `&&`, `+`,
+            # `mut`, `const`, `dyn`, `impl`, or a lifetime like `'static`);
             # anywhere else it is a boolean operator and terminates the scan.
-            if not (j > 0 and tokens[j - 1].text in _DOUBLE_REF_TYPE_PRECEDERS):
+            if not (
+                j > 0
+                and (
+                    tokens[j - 1].text in _DOUBLE_REF_TYPE_PRECEDERS
+                    or (
+                        j >= 2
+                        and tokens[j - 2].text == "'"
+                        and tokens[j - 1].kind == "ident"
+                    )
+                )
+            ):
                 return False
             j += 1
         elif text in ("(", "["):

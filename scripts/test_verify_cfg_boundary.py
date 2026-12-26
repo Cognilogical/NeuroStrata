@@ -1364,6 +1364,36 @@ class AngleDepthSkewFailOpen(unittest.TestCase):
             "}\n"
         )
 
+    # --- fix5: lifetime/mut/const/dyn/impl before `&&` false positive ---
+
+    # fix5: `&&` after a lifetime (`&'static &&str`) inside a generic return
+    # type is a double-reference type, so the angle scan must continue and
+    # the directly-gated #[cfg(test)] fn keeps its exemption.
+    def test_fix5_andand_after_lifetime_in_generics_is_double_ref_type(self):
+        self.assert_use_passes(
+            "impl X {\n"
+            "    #[cfg(test)]\n"
+            "    fn f() -> Result<&'static &&str, u8> {\n"
+            "        use super::tests::seed;\n"
+            "        Ok(0)\n"
+            "    }\n"
+            "}\n"
+        )
+
+    # fix5: `&&` after `mut` / `const` (`&mut &&u8`, `*const &&u8`) inside a
+    # generic return type is a double-reference type, so the angle scan must
+    # continue and the directly-gated #[cfg(test)] fn keeps its exemption.
+    def test_fix5_andand_after_mut_const_in_generics_is_double_ref_type(self):
+        self.assert_use_passes(
+            "impl X {\n"
+            "    #[cfg(test)]\n"
+            "    fn f() -> Result<&mut &&u8, *const &&u8> {\n"
+            "        use super::tests::seed;\n"
+            "        Ok(&mut &&0)\n"
+            "    }\n"
+            "}\n"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
