@@ -421,6 +421,27 @@ class Drops(FixtureCase):
         self.assertEqual(len(messages(result, "drop:")), 16, output_of(result))
 
 
+class ExpectedTests(FixtureCase):
+    def test_a_suite_still_expecting_an_old_name_fails(self):
+        old = [old_path(leaf) for leaf in BUSY_READS_LEAVES]
+        new = [new_path(leaf) for leaf in BUSY_READS_LEAVES]
+        head = f"{BIN} {BUSY_READS_MODULE} -- --test-threads=1"
+        world = write_world(
+            self,
+            base_registry=registry({SUITE: suite([BASE_BUSY], old)}),
+            head_registry=registry({SUITE: suite([head], old[:1] + new[1:])}),
+            old=old,
+            new=new,
+            old_ignored=[],
+            new_ignored=[],
+            renames=busy_renames(),
+            supersets=None,
+        )
+        result = world.run()
+        self.assertExit(result, 1)
+        self.assertMentions(result, "stale expected test:", old[0])
+
+
 class Supersets(FixtureCase):
     def test_a_broad_filter_that_gains_a_test_is_undeclared(self):
         world = self.gain_world()
@@ -666,8 +687,189 @@ class RealRegistry(FixtureCase):
     def test_the_live_suite_still_holds_the_sixteen_tests_the_fixtures_split(self):
         suites = json.loads(REGISTRY.read_text(encoding="utf-8"))["suites"]
         live = suites[SUITE]
-        self.assertEqual(live["commands"], [BASE_BUSY])
-        self.assertEqual(set(live["tests"]), {old_path(leaf) for leaf in ALL_LEAVES})
+        for module in (BUSY_READS_MODULE, WRITE_DEADLINE_MODULE):
+            self.assertIn(f"{BIN} {module} -- --test-threads=1", live["commands"])
+        self.assertEqual({name.rsplit("::", 1)[1] for name in live["tests"]}, set(ALL_LEAVES))
+        for name in live["tests"]:
+            self.assertTrue(name.startswith("store::ladybug::tests::turn::"), name)
+
+
+class CommandGrammarLimits(FixtureCase):
+    """cargo accepts one TESTNAME; `=` forms only on value options."""
+
+    def test_two_positional_filters_before_the_separator_are_unusable(self):
+        command = f"{BIN} {OLD_MODULE} extra_filter -- --test-threads=1"
+        world = self.busy_world(head_commands=(command, HEAD_WRITE_DEADLINE))
+        result = world.run()
+        self.assertExit(result, 2)
+        self.assertMentions(result, "more than one positional filter")
+
+    def test_equals_forms_of_flag_options_are_unusable(self):
+        for tail in (
+            f"--exact=true -- --test-threads=1",
+            f"-- --exact=true",
+            f"-- --nocapture=true",
+            f"--locked=true --bin neurostrata-mcp {OLD_MODULE} -- --test-threads=1",
+        ):
+            with self.subTest(tail=tail):
+                if tail.startswith("--locked"):
+                    command = f"cargo test {tail}"
+                else:
+                    command = f"{BIN} {OLD_MODULE} {tail}" if "--exact=true --" in tail else f"{BIN} {OLD_MODULE} {tail}"
+                world = self.busy_world(head_commands=(command, HEAD_WRITE_DEADLINE))
+                result = world.run()
+                self.assertExit(result, 2)
+
+    def test_the_bin_equals_form_targets_the_binary(self):
+        bin_eq = "cargo test --locked --bin=neurostrata-mcp"
+        world = write_world(
+            self,
+            base_registry=registry(
+                {SUITE: suite([f"{bin_eq} {OLD_MODULE} -- --test-threads=1"], [old_path(l) for l in ALL_LEAVES])}
+            ),
+            head_registry=registry(
+                {
+                    SUITE: suite(
+                        [
+                            f"{bin_eq} {BUSY_READS_MODULE} -- --test-threads=1",
+                            f"{bin_eq} {WRITE_DEADLINE_MODULE} -- --test-threads=1",
+                        ],
+                        [new_path(l) for l in ALL_LEAVES],
+                    )
+                }
+            ),
+            old=[old_path(l) for l in ALL_LEAVES],
+            new=[new_path(l) for l in ALL_LEAVES],
+            renames=busy_renames(),
+        )
+        result = world.run()
+        self.assertExit(result, 0)
+        self.assertEqual(coverage_counts(result), (1, 1), output_of(result))
+
+    def test_every_command_in_the_live_registry_parses(self):
+        suites = json.loads(REGISTRY.read_text(encoding="utf-8"))["suites"]
+        for name, suite in suites.items():
+            for command in suite["commands"]:
+                self.checker.parse_command(command)
+
+
+class CommandRetentionAtEqualCount(FixtureCase):
+    """A non-bin base command must be held verbatim whatever the counts."""
+
+    def test_a_non_bin_base_command_dropped_at_equal_count_is_reported(self):
+        old = [old_path(leaf) for leaf in ALL_LEAVES]
+        new = [new_path(leaf) for leaf in ALL_LEAVES]
+        world = write_world(
+            self,
+            base_registry=registry({SUITE: suite([TEST_BIN, BASE_BUSY], old)}),
+            head_registry=registry(
+                {SUITE: suite([HEAD_BUSY_READS, HEAD_WRITE_DEADLINE], new)}
+            ),
+            old=old,
+            new=new,
+            renames=busy_renames(),
+        )
+        result = world.run()
+        self.assertExit(result, 1)
+        self.assertMentions(result, "command removed:", SUITE, "semantic_eval_metrics_test")
+        self.assertEqual(messages(result, "drop:"), [], output_of(result))
+
+
+class IgnoredSupersets(FixtureCase):
+    """The undeclared/stale-superset rules reach the ignored side too."""
+
+    def extra_ignored_world(self, supersets=None):
+        extra = f"{BUSY_READS_MODULE}::extra_ignored_leaf"
+        old = [old_path(leaf) for leaf in ALL_LEAVES]
+        new = [new_path(leaf) for leaf in ALL_LEAVES]
+        return write_world(
+            self,
+            base_registry=registry(
+                {SUITE: suite([BASE_BUSY], old + [OLD_IGNORED_PATH], 1)}
+            ),
+            head_registry=registry(
+                {
+                    SUITE: suite(
+                        [HEAD_BUSY_READS, HEAD_WRITE_DEADLINE],
+                        new + [NEW_IGNORED_PATH, extra],
+                        2,
+                    )
+                }
+            ),
+            old=old,
+            new=new,
+            old_ignored=[OLD_IGNORED_PATH],
+            new_ignored=[NEW_IGNORED_PATH, extra],
+            renames=busy_renames(),
+            supersets=supersets,
+        ), extra
+
+    def test_an_undeclared_ignored_gain_is_reported_and_passes_once_declared(self):
+        world, extra = self.extra_ignored_world()
+        result = world.run()
+        self.assertExit(result, 1)
+        self.assertMentions(result, "undeclared:", extra)
+
+        declared, _ = self.extra_ignored_world(
+            supersets={SUITE: {"tests": [], "ignored": [extra]}}
+        )
+        self.assertExit(declared.run(), 0)
+
+    def test_a_stale_declared_ignored_name_is_reported(self):
+        stale = f"{BUSY_READS_MODULE}::not_gained_ignored"
+        world, _ = self.extra_ignored_world(
+            supersets={SUITE: {"tests": [], "ignored": [stale]}}
+        )
+        result = world.run()
+        self.assertExit(result, 1)
+        self.assertMentions(result, "stale superset:", stale)
+
+
+class StrictJsonInputs(FixtureCase):
+    """Repeated keys and non-UTF-8 inputs are exit 2 without a traceback."""
+
+    def assert_unusable(self, result):
+        self.assertExit(result, 2)
+        self.assertNotIn("Traceback", output_of(result))
+
+    def rewrite_with_dup_key(self, world, flag):
+        path = Path(world.flags[flag])
+        text = path.read_text(encoding="utf-8")
+        path.write_text(
+            text.replace('"version": 1', '"version": 1, "version": 2', 1)
+            if flag in ("--base-registry", "--registry")
+            else text.replace('"renames": {', '"renames": {}, "renames": {', 1)
+            if flag == "--map"
+            else text.replace('"suites": {', '"suites": {}, "suites": {', 1),
+            encoding="utf-8",
+        )
+
+    def test_a_repeated_key_in_a_registry_is_unusable(self):
+        for flag in ("--base-registry", "--registry"):
+            with self.subTest(flag=flag):
+                world = self.busy_world()
+                self.rewrite_with_dup_key(world, flag)
+                self.assert_unusable(world.run())
+
+    def test_a_repeated_key_in_the_map_is_unusable(self):
+        world = self.busy_world()
+        self.rewrite_with_dup_key(world, "--map")
+        self.assert_unusable(world.run())
+
+    def test_a_repeated_key_in_the_supersets_is_unusable(self):
+        world = self.busy_world()
+        self.rewrite_with_dup_key(world, "--supersets")
+        self.assert_unusable(world.run())
+
+    def test_a_non_utf8_map_is_unusable_without_a_traceback(self):
+        world = self.busy_world()
+        Path(world.flags["--map"]).write_bytes(b'{"schema_version": 1, "renames": {"a": "\xff"}}')
+        self.assert_unusable(world.run())
+
+    def test_a_non_utf8_list_is_unusable_without_a_traceback(self):
+        world = self.busy_world()
+        Path(world.flags["--old-list"]).write_bytes(b"m::alpha: test\n\xff\n")
+        self.assert_unusable(world.run())
 
 
 if __name__ == "__main__":

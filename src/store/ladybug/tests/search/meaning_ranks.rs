@@ -1,4 +1,6 @@
 use super::super::*;
+use crate::store::ladybug::tests::common::{result_ids, retired_test_payload};
+use serde_json::json;
 
 fn slot_row(
     id: &str,
@@ -24,7 +26,7 @@ fn ranked(rows: &mut [SearchResult], ranks: &[(&str, usize)]) {
         .iter()
         .map(|(id, rank)| (id.to_string(), (*rank, 0.0)))
         .collect();
-    super::super::annotate_meaning_ranks(rows, &ranks);
+    crate::store::ladybug::meaning_ranks::annotate_meaning_ranks(rows, &ranks);
 }
 
 fn sorted_ids(results: &[SearchResult]) -> Vec<String> {
@@ -36,7 +38,7 @@ fn sorted_ids(results: &[SearchResult]) -> Vec<String> {
 fn kept_ids(results: &[SearchResult]) -> Vec<String> {
     let mut ids: Vec<String> = results
         .iter()
-        .filter(|r| super::super::is_meaning_top(r))
+        .filter(|r| crate::store::ladybug::meaning_ranks::is_meaning_top(r))
         .map(|r| r.id.clone())
         .collect();
     ids.sort();
@@ -293,7 +295,9 @@ async fn hybrid_search_keeps_the_closest_rule_by_meaning() {
         "{:?}",
         result_ids(&page)
     );
-    assert!(page
-        .iter()
-        .any(|r| r.id == "meaning-rule" && super::super::is_meaning_top(r)));
+    assert!(
+        page.iter()
+            .any(|r| r.id == "meaning-rule"
+                && crate::store::ladybug::meaning_ranks::is_meaning_top(r))
+    );
 }

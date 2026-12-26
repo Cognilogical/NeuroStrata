@@ -1,5 +1,5 @@
-use super::super::*;
 use super::*;
+use crate::store::ladybug::tests::common::searchable_store;
 /// A legacy row asked for under both its bare and its qualified id comes
 /// back under each, so a caller checking either spelling finds it; a
 /// failed alias lookup fails the read instead of leaving the row out.
