@@ -74,6 +74,12 @@ and each move may refine the topic names. The root `ladybug.rs` keeps types, `Dr
 own and are covered by the tests of the areas that call them. Tests in other areas can also exercise a file, so
 run the full store tests after changing shared code.
 
+The `search` row is only partly realized. `src/store/ladybug/search.rs` is still one flat file at 1,925 of its
+2,000-line cap, so `src/store/ladybug/meaning_ranks.rs` sits beside it as a temporary sibling: it holds the
+meaning-rank helpers `search.rs` calls (`annotate_meaning_ranks`, `is_meaning_top`, `reserve`) and folds into
+`search/rank.rs` when #886 splits `search.rs`. Its tests already follow the area rule: they live in
+`tests/search/ranking.rs`, and `tests/search.rs` holds the `mod` line for them.
+
 Order of adoption for the store:
 
 1. Tests move into their areas (#885).

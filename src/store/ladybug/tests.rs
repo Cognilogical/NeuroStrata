@@ -1,7 +1,7 @@
 use super::*;
 use crate::traits::memory_vocabulary;
 use serde_json::json;
-mod meaning_rank_tests;
+mod search;
 #[test]
 fn exact_dot_prefilter_matches_array_distance_order_for_unit_vectors() {
     // Unit query and rows: cosine distance is 1 - dot, so array_distance

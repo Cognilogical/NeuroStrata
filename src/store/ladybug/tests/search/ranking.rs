@@ -1,4 +1,4 @@
-use super::*;
+use super::super::*;
 
 fn slot_row(
     id: &str,
@@ -24,7 +24,7 @@ fn ranked(rows: &mut [SearchResult], ranks: &[(&str, usize)]) {
         .iter()
         .map(|(id, rank)| (id.to_string(), (*rank, 0.0)))
         .collect();
-    super::annotate_meaning_ranks(rows, &ranks);
+    super::super::annotate_meaning_ranks(rows, &ranks);
 }
 
 fn sorted_ids(results: &[SearchResult]) -> Vec<String> {
@@ -36,7 +36,7 @@ fn sorted_ids(results: &[SearchResult]) -> Vec<String> {
 fn kept_ids(results: &[SearchResult]) -> Vec<String> {
     let mut ids: Vec<String> = results
         .iter()
-        .filter(|r| super::is_meaning_top(r))
+        .filter(|r| super::super::is_meaning_top(r))
         .map(|r| r.id.clone())
         .collect();
     ids.sort();
@@ -61,7 +61,7 @@ fn reserve_keeps_the_closest_rows_by_meaning_ahead_of_the_quotas() {
             slot_row("c2", "code_ast", 0.70, DirectMatch),
         ]
     };
-    let page = super::reserve_normative_and_expansion_slots(rows(), 5);
+    let page = super::super::reserve_normative_and_expansion_slots(rows(), 5);
     assert_eq!(sorted_ids(&page), ["e1", "r1", "r2", "r3", "r4"]);
     assert!(kept_ids(&page).is_empty());
 
@@ -70,7 +70,7 @@ fn reserve_keeps_the_closest_rows_by_meaning_ahead_of_the_quotas() {
         &mut tagged,
         &[("c2", 1), ("c1", 2), ("r4", 3), ("r1", 4), ("e1", 1)],
     );
-    let page = super::reserve_normative_and_expansion_slots(tagged, 5);
+    let page = super::super::reserve_normative_and_expansion_slots(tagged, 5);
     assert_eq!(sorted_ids(&page), ["c1", "c2", "e1", "r1", "r2"]);
     assert_eq!(
         kept_ids(&page),
@@ -80,7 +80,7 @@ fn reserve_keeps_the_closest_rows_by_meaning_ahead_of_the_quotas() {
     assert_eq!(result_ids(&page)[0], "r1", "the page stays in score order");
 
     // The handler reserves again at the page size: the kept rows survive it.
-    let again = super::reserve_normative_and_expansion_slots(page, 3);
+    let again = super::super::reserve_normative_and_expansion_slots(page, 3);
     assert_eq!(sorted_ids(&again), ["c1", "c2", "r1"]);
 }
 
@@ -102,11 +102,11 @@ fn a_filtered_page_keeps_the_closest_rows_that_are_left() {
         slot_row("doc", "doc_section", 0.55, DirectMatch),
     ];
     ranked(&mut rows, &[("c1", 1), ("doc", 2), ("m3", 3), ("m4", 4)]);
-    let store_page = super::reserve_normative_and_expansion_slots(rows, 100);
+    let store_page = super::super::reserve_normative_and_expansion_slots(rows, 100);
     assert_eq!(kept_ids(&store_page), ["c1", "doc"]);
     let mut filtered = store_page;
     filtered.retain(|r| r.payload.memory_type == "rule");
-    let page = super::reserve_normative_and_expansion_slots(filtered, 5);
+    let page = super::super::reserve_normative_and_expansion_slots(filtered, 5);
     assert_eq!(kept_ids(&page), ["m3", "m4"]);
     assert_eq!(sorted_ids(&page), ["d1", "d2", "d3", "m3", "m4"]);
 }
@@ -127,7 +127,7 @@ fn kept_rules_use_the_normative_places() {
         slot_row("r6", "rule", 0.60, DirectMatch),
     ];
     ranked(&mut rows, &[("r6", 1), ("r5", 2)]);
-    let page = super::reserve_normative_and_expansion_slots(rows, 5);
+    let page = super::super::reserve_normative_and_expansion_slots(rows, 5);
     assert_eq!(sorted_ids(&page), ["c1", "r1", "r2", "r5", "r6"]);
 }
 
@@ -146,7 +146,7 @@ fn kept_rules_leave_the_last_normative_place_to_another_rule() {
         slot_row("r6", "rule", 0.60, DirectMatch),
     ];
     ranked(&mut rows, &[("r6", 1), ("r5", 2)]);
-    let page = super::reserve_normative_and_expansion_slots(rows, 5);
+    let page = super::super::reserve_normative_and_expansion_slots(rows, 5);
     assert_eq!(sorted_ids(&page), ["c1", "c2", "r1", "r5", "r6"]);
 }
 
@@ -164,7 +164,7 @@ fn far_kept_rules_still_use_the_normative_places() {
         slot_row("r6", "rule", 0.86, DirectMatch),
     ];
     ranked(&mut rows, &[("r6", 1), ("r5", 2)]);
-    let page = super::reserve_normative_and_expansion_slots(rows, 5);
+    let page = super::super::reserve_normative_and_expansion_slots(rows, 5);
     assert_eq!(sorted_ids(&page), ["c1", "r1", "r2", "r5", "r6"]);
 }
 
@@ -183,7 +183,7 @@ fn a_graph_twin_keeps_its_place_when_the_direct_twin_is_not_kept() {
         slot_row("hyb::3::code", "code_ast", 0.65, DirectMatch),
     ];
     ranked(&mut rows, &[("r1", 1), ("r2", 2), ("hyb::3::code", 40)]);
-    let page = super::reserve_normative_and_expansion_slots(rows, 5);
+    let page = super::super::reserve_normative_and_expansion_slots(rows, 5);
     let ids = result_ids(&page);
     assert!(ids.contains(&"hyb::2::code".to_string()), "{ids:?}");
     assert!(!ids.contains(&"hyb::3::code".to_string()), "{ids:?}");
@@ -208,14 +208,14 @@ fn a_kept_rows_twin_keeps_its_place_after_dedupe() {
     rows.push(slot_row("hyb::2::code", "code_ast", 0.60, DirectMatch));
     rows.push(slot_row("hyb::3::code", "code_ast", 0.65, DirectMatch));
     ranked(&mut rows, &[("hyb::3::code", 1)]);
-    let page = super::reserve_normative_and_expansion_slots(rows, 5);
+    let page = super::super::reserve_normative_and_expansion_slots(rows, 5);
     assert_eq!(kept_ids(&page), ["hyb::2::code"]);
 
     let mut rows = base();
     rows.push(slot_row("hyb::2::code", "code_ast", 0.05, OneHop));
     rows.push(slot_row("hyb::3::code", "code_ast", 0.65, DirectMatch));
     ranked(&mut rows, &[("hyb::3::code", 1)]);
-    let page = super::reserve_normative_and_expansion_slots(rows, 5);
+    let page = super::super::reserve_normative_and_expansion_slots(rows, 5);
     assert_eq!(kept_ids(&page), ["hyb::3::code"]);
 }
 
@@ -246,7 +246,7 @@ fn reserve_with_limit_one_keeps_meaning_rank_one() {
         slot_row("first", "rule", 0.40, DirectMatch),
     ];
     ranked(&mut rows, &[("first", 1), ("second", 2)]);
-    let page = super::reserve_normative_and_expansion_slots(rows, 1);
+    let page = super::super::reserve_normative_and_expansion_slots(rows, 1);
     assert_eq!(result_ids(&page), ["first"]);
 }
 
@@ -295,5 +295,5 @@ async fn hybrid_search_keeps_the_closest_rule_by_meaning() {
     );
     assert!(page
         .iter()
-        .any(|r| r.id == "meaning-rule" && super::is_meaning_top(r)));
+        .any(|r| r.id == "meaning-rule" && super::super::is_meaning_top(r)));
 }
