@@ -871,3 +871,62 @@ pub(super) fn write_queue_wait_budget() -> std::time::Duration {
         std::time::Duration::from_millis(parse_write_queue_wait_ms(raw.as_deref()))
     })
 }
+
+/// Diagnostic counters for work handed to the engine.
+///
+/// Process-wide on purpose: there is one store per process, and the question
+/// they exist to answer -- does blocking work pile up and never come back -- is
+/// about the process, not about any one call.
+///
+/// `STARTED` minus `FINISHED` is how many engine calls are inside lbug right
+/// now. If that number climbs and does not come down, a deadline that could not
+/// cancel its statement has left the work running, which is the hypothesis these
+/// were added to test.
+pub static ENGINE_CALLS_STARTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub static ENGINE_CALLS_FINISHED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Writes whose caller gave up. The statement may still be running.
+pub static WRITES_ABANDONED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Times the engine refused a second write transaction.
+pub static WRITE_COLLISIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Reads that gave up waiting for the store turn before an engine call began.
+pub static READ_TURNS_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Held by every test that makes a read give up busy, so the test that
+/// counts [`READ_TURNS_BUSY`] sees only its own increment. Async-aware, so
+/// a guard may be held across awaits: each `#[tokio::test]` runs on its own
+/// runtime and thread, and a waiter yields instead of blocking that runtime.
+#[cfg(test)]
+pub(crate) static READ_TURNS_BUSY_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+/// How many engine calls are inside lbug right now.
+pub fn engine_in_flight() -> u64 {
+    ENGINE_CALLS_STARTED
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .saturating_sub(ENGINE_CALLS_FINISHED.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The counters as a line worth logging.
+pub fn engine_stats() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!(
+        "{} in flight ({} started, {} finished), {} abandoned, {} collisions, {} read-turns busy",
+        engine_in_flight(),
+        ENGINE_CALLS_STARTED.load(Relaxed),
+        ENGINE_CALLS_FINISHED.load(Relaxed),
+        WRITES_ABANDONED.load(Relaxed),
+        WRITE_COLLISIONS.load(Relaxed),
+        READ_TURNS_BUSY.load(Relaxed)
+    )
+}
+
+/// How many times a write retries after being refused the write transaction.
+/// Waits are 25ms, 50ms and so on, and the caller's deadline caps the total
+/// regardless, so this only decides how patient a single attempt is.
+pub(super) const WRITE_COLLISION_RETRIES: u32 = 6;

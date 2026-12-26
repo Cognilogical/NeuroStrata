@@ -5,7 +5,6 @@ use super::is_archived;
 use super::is_mesh_conflicting;
 use super::is_registry_row;
 use super::is_retired_at;
-use super::links_by_key;
 use super::parse_metadata_or_warn;
 use super::rows_by_id;
 use super::LadybugStore;
@@ -1392,4 +1391,20 @@ impl LadybugStore {
             "related_memories_truncated": related_truncated,
         }))
     }
+}
+
+/// The links of one row without the text of its neighbors. One start row is an
+/// index lookup; an `IN` list scans the table. `None` when there are more links
+/// than the limit: then the list decides which are kept, as it does for several
+/// start rows, because another plan would keep other links.
+pub(super) fn links_by_key<'a>(
+    conn: &'a Connection,
+    link: &str,
+    start: &str,
+    ns_filter: &str,
+) -> Result<Option<lbug::QueryResult<'a>>> {
+    let start = format!("a.id = '{}'", escape_ladybug_string(start));
+    let limit = RELATED_FETCH_LIMIT + 1;
+    let found = conn.query(&related_links_query(link, &start, ns_filter, "", limit))?;
+    Ok((found.get_num_tuples() as usize <= RELATED_FETCH_LIMIT).then_some(found))
 }
