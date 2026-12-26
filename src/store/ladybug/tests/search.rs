@@ -10,5 +10,6 @@ mod exact_recall;
 mod meaning_ranks;
 mod prefilter;
 mod ranking;
+mod reader_paths;
 mod support;
 mod visibility;

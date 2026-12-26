@@ -189,3 +189,58 @@ async fn an_unreadable_row_takes_no_place_kept_by_meaning() {
     assert!(text.contains("open-rule"), "{text}");
     assert!(!text.contains("secret-"), "{text}");
 }
+
+/// More closer unreadable rows than the first vector scan window holds still
+/// leave bob the readable row further away: the scan widens past them.
+#[tokio::test]
+async fn unreadable_rows_do_not_use_up_the_vector_scan_through_the_handler() {
+    let ns = "probe";
+    let (store, tilt) = store_and_tilt(ns).await;
+    // The handler asks the store for 100 rows, which scans 1000 first; recall
+    // asks for 3 and scans 30. 1010 closer unreadable rows fill both windows.
+    for i in 0..1010 {
+        let mut p = restricted(NO_KEYWORD);
+        p.metadata["domain"] = serde_json::json!("release-flow");
+        let id = format!("secret-{i:04}");
+        store
+            .upsert(ns, &id, tilt(0.0001 * (i + 1) as f32), p)
+            .await
+            .unwrap();
+    }
+    let mut open = payload(NO_KEYWORD);
+    open.metadata = serde_json::json!({ "domain": "release-flow" });
+    store
+        .upsert(ns, "open-rule", tilt(0.3), open)
+        .await
+        .unwrap();
+
+    let args = serde_json::json!({ "namespace": ns, "query": QUERY, "mode": "vector" });
+    let bob = search_as("bob", &store, args.clone()).await;
+    assert!(bob.contains("open-rule"), "{bob}");
+    assert!(!bob.contains("secret-"), "{bob}");
+    let alice = search_as("alice", &store, args).await;
+    assert!(alice.contains("secret-"), "{alice}");
+
+    let root = std::env::temp_dir().join(format!("ns-recall-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let log_args = serde_json::json!({
+        "content": QUERY,
+        "project_root": root.display().to_string(),
+        "tags": ["release-flow"],
+        "namespace": ns,
+    });
+    let reply = crate::server::with_authenticated_principal_for_test(
+        "bob",
+        crate::buffer::handle_append_log(log_args, Arc::new(StubEmbedder), store.clone()),
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&root);
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    let ids: Vec<&str> = parsed["recalled"]
+        .as_array()
+        .expect("recalled field must be present")
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["open-rule"], "{reply}");
+}
