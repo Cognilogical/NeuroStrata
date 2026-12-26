@@ -381,7 +381,7 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
             # independently changed a listed file, project the row linearly
             # (base + head - merge_base) to match the measured projection —
             # copying the head row verbatim would falsely report a raised row
-            # and an unlowered shrink.
+            # and a row below the file.
             mb_rows_cmp = mb_rows if mb_rows is not None else {}
             all_row_paths = set(head_rows.keys()) | set(mb_rows_cmp.keys())
             for rp in all_row_paths:
@@ -454,16 +454,6 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
         if delta > 0:
             listed_growths.append({"path": path, "baseline": bsize, "head": hsize, "delta": delta})
 
-    # Unlowered shrinks reported against the rows being enforced (rows)
-    unlowered_shrinks = []
-    for path, bsize in sorted(rows.items()):
-        hsize = measured.get(path)
-        if hsize is None:
-            continue
-        delta = hsize - bsize
-        if delta < 0 and ref_rows is not None:
-            unlowered_shrinks.append({"path": path, "baseline": bsize, "head": hsize, "delta": delta})
-
     new_oversize = [
         {"path": p, "lines": n} for p, n in sorted(measured.items())
         if p not in rows and n >= CEILING
@@ -514,8 +504,6 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
     explained_counts: dict[str, int] = {}
     for g in listed_growths:
         explained_counts[g["path"]] = explained_counts.get(g["path"], 0) + 1
-    for u in unlowered_shrinks:
-        explained_counts[u["path"]] = explained_counts.get(u["path"], 0) + 1
     for n in new_oversize:
         explained_counts[n["path"]] = explained_counts.get(n["path"], 0) + 1
 
@@ -535,8 +523,6 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
         classification = "policy-violation"
     elif listed_growths:
         classification = "listed-growth"
-    elif unlowered_shrinks:
-        classification = "unlowered-shrink"
     else:
         classification = "clean"
 
@@ -548,7 +534,6 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
         "classification": classification,
         "net_listed_growth": sum(g["delta"] for g in listed_growths),
         "listed_growths": listed_growths,
-        "unlowered_shrinks": unlowered_shrinks,
         "new_oversize_files": new_oversize,
         "violations": [t for _, t in violations],
         "reminders": [t for _, t in reminders],
@@ -629,9 +614,8 @@ def category_rank(classification):
     return {
         "clean": 0,
         "listed-growth": 1,
-        "unlowered-shrink": 2,
-        "new-oversize": 3,
-        "policy-violation": 4,
+        "new-oversize": 2,
+        "policy-violation": 3,
     }.get(classification, 9)
 
 
@@ -845,7 +829,6 @@ def render_markdown(report):
     ]
     for i, pr in enumerate(report["wave_order"], 1):
         notes = [f"{g['path']} +{g['delta']} ({g['baseline']}->{g['head']})" for g in pr.get("listed_growths") or []]
-        notes += [f"unlowered {s['path']} ({s['baseline']}->{s['head']})" for s in pr.get("unlowered_shrinks") or []]
         notes += [f"new oversize {o['path']} ({o['lines']})" for o in pr.get("new_oversize_files") or []]
         if pr.get("needs_rebase"):
             notes.append("needs_rebase")
@@ -875,10 +858,6 @@ def render_markdown(report):
             lines.append("- listed growths:")
             for g in pr["listed_growths"]:
                 lines.append(f"  - `{g['path']}`: baseline {g['baseline']} -> head {g['head']} (delta +{g['delta']})")
-        if pr.get("unlowered_shrinks"):
-            lines.append("- unlowered shrinks:")
-            for s_ in pr["unlowered_shrinks"]:
-                lines.append(f"  - `{s_['path']}`: baseline {s_['baseline']} -> head {s_['head']} (delta {s_['delta']}; lower row to {s_['head']})")
         if pr.get("new_oversize_files"):
             lines.append("- new oversize files:")
             for o in pr["new_oversize_files"]:
