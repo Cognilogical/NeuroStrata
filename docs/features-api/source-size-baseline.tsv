@@ -3,14 +3,14 @@
 # measured when this file was added and sorted by path. Lower a row in the same pull request that
 # shrinks its file; remove the row once the file drops below the ceiling.
 crates/ontobug/src/ladybug.rs	4428
-plugins/core/index.ts	13529
-plugins/core/test.mjs	23003
+plugins/core/index.ts	13301
+plugins/core/test.mjs	23002
 scripts/smoke-test.mjs	3109
 scripts/test_verify_store_split.py	10022
 scripts/verify-store-split.py	4873
 src/daemon.rs	8099
 src/events/bus.rs	3848
-src/formal_kernel.rs	5596
+src/formal_kernel.rs	4943
 src/graphql/mod.rs	3220
 src/ingest_watch.rs	6077
 src/judgment/laya_onnx.rs	6059
@@ -25,7 +25,7 @@ src/rdf/scenario.rs	3402
 src/rdf/taxonomy.rs	14553
 src/registry.rs	3604
 src/root_marker.rs	4082
-src/server.rs	41879
+src/server.rs	41828
 src/store/ladybug.rs	12775
 src/store/ladybug/ontology_projection_tx_tests.rs	4210
 src/store/ladybug/store_migration.rs	9853
@@ -34,10 +34,10 @@ src/store/wal_accounting.rs	3157
 src/synaptic_mesh/import.rs	8237
 src/synaptic_mesh/worker.rs	3829
 src/task/claim.rs	3340
-src/task/harness_plugins.rs	8439
+src/task/harness_plugins.rs	8435
 src/task/mod.rs	51234
 src/task/session_events.rs	6071
 src/vault_ld/vault_sync.rs	6854
-tests/lean_parity_test.rs	3009
+tests/lean_parity_test.rs	3004
 tests/raw_distance_contract.rs	6704
 tests/recall_exact_identifier.rs	7578

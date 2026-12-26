@@ -15,6 +15,8 @@
  *  - Enhancement 2 & 3: buildSubagentContextHeader / injectSubagentPrompt / extractRepoFilePaths / enrichAndInjectSubagentPrompt
  *  - Enhancement 5: shared core architecture across all harness plugins
  */
+import { isFindDeniedArg, isZeroActionExemptShellPayload } from './shell_exempt.js';
+export { isFindDeniedArg, isZeroActionExemptShellPayload };
 export declare const DEFAULT_ENDPOINT = "http://127.0.0.1:34343/mcp";
 export declare const DEFAULT_TOKEN_FILE = "daemon.token";
 export declare const REQUIRED_TOOLS: string[];
@@ -950,12 +952,6 @@ export declare function isSubagentTool(name: string): boolean;
  */
 export declare function isSubagentEvent(event: any): boolean;
 export declare function isCodeExecTool(name: string): boolean;
-/**
- * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirection
- * and chains containing any mutating segment fail closed.
- */
-export declare function isZeroActionExemptShellPayload(actionType: string, payloadOrCommand: string): boolean;
 export interface CodeModeInspection {
     id?: string;
     completedId?: string;
