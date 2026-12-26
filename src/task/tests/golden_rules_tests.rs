@@ -200,7 +200,7 @@ async fn ruling_nudge_quotes_a_rule_and_a_pinned_fact_whole() {
     let store = store_with_namespace("MyProj").await;
     let rule = format!("{head}, except for docs-only changes.");
     let rule_id = seed_ruling_row(&store, "MyProj", "rule", &rule, json!({})).await;
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
+    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
         .await
         .expect("a ruling note");
     let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
@@ -215,7 +215,7 @@ async fn ruling_nudge_quotes_a_rule_and_a_pinned_fact_whole() {
     let store = store_with_namespace("MyProj").await;
     let fact = format!("{head}, except on release branches.");
     let fact_id = seed_ruling_row(&store, "MyProj", "fact", &fact, json!({ "pinned": true })).await;
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
+    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
         .await
         .expect("a ruling note");
     let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
