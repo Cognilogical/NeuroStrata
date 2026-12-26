@@ -1419,3 +1419,6 @@ impl VectorStore for LadybugStore {
         .await
     }
 }
+
+#[cfg(test)]
+mod link_origin_tests;
