@@ -1456,8 +1456,9 @@ pub(super) fn recover_from_wal_failure(
     preserved: &PreservedPair,
 ) -> Result<(Database, OpenProvenance)> {
     use crate::store::wal_accounting::{
-        classify_pair, classify_pair_with_applied, consumed_sides, disposition,
-        emulated_applied_records, Disposition, SideSet, WalAccounting, WalPairBytes,
+        classify_pair, classify_pair_after_failed_lenient_replay, classify_pair_with_applied,
+        consumed_sides, disposition, emulated_applied_records, Disposition, SideSet, WalAccounting,
+        WalPairBytes,
     };
 
     let err_msg = error.to_string();
@@ -1664,12 +1665,19 @@ pub(super) fn recover_from_wal_failure(
             // The verdict was computed from the pre-replay scan and the sizes
             // measured right after the attempt; a failed lenient open does not
             // make it irrelevant (`#207` C3).
-            return match lenient_failure_action(verdict) {
+            //
+            // The disposition of a *failed* lenient replay is computed with
+            // the failed-replay classification (`#1030`): the success-shaped
+            // verdict cannot represent "the replay failed, applied nothing,
+            // and kept a WAL whose scan proves a commit", and classifying
+            // that shape as a replay would discard a proven commit.
+            let failed_verdict = classify_pair_after_failed_lenient_replay(pair, applied);
+            return match lenient_failure_action(failed_verdict) {
                 LenientFailure::Refuse => {
                     let restore = sides_to_restore(pre, post);
                     Err(wal_refusal(
                         local_path,
-                        verdict,
+                        failed_verdict,
                         pre,
                         post,
                         preserved,

@@ -906,7 +906,7 @@ impl WalPairObservation {
 /// entry exists for the per-side table tests and future single-side callers.
 #[allow(dead_code)]
 pub fn classify_side(observation: SideObservation) -> SideVerdict {
-    classify_side_with(observation, false, AppliedRecords::Unavailable)
+    classify_side_with(observation, false, AppliedRecords::Unavailable, false)
 }
 
 /// Maps the accounting's commit evidence onto the formal kernel's closed
@@ -936,6 +936,7 @@ fn classify_side_with(
     observation: SideObservation,
     consumed_by_engine: bool,
     applied: AppliedRecords,
+    failed_lenient_replay: bool,
 ) -> SideVerdict {
     let SideObservation {
         pre,
@@ -1042,6 +1043,21 @@ fn classify_side_with(
                 }
             }
         };
+    }
+    // A lenient replay that *failed* applied nothing the accounting may
+    // claim as a replay (`#1030`): a side that kept its bytes, whose own scan
+    // proves a commit, with an emulated applied count of `None`, is a
+    // committed loss. Survival of the bytes after a failed replay is not
+    // evidence of a replay. The `post > 0` guard keeps every removed side on
+    // exactly the path it takes today, and `proved_commit()` cannot hold for
+    // an unattributable or checksums-off scan, so those cases fall through
+    // unchanged.
+    if failed_lenient_replay
+        && post > 0
+        && matches!(applied, AppliedRecords::None)
+        && scan.proved_commit()
+    {
+        return SideVerdict::CommittedLost { pre_bytes: pre };
     }
     match (evidence, post) {
         (CommitEvidence::Unknown, _) => SideVerdict::Unknown {
@@ -1265,8 +1281,18 @@ pub fn classify_pair_with_applied(
     applied: AppliedRecords,
 ) -> WalAccounting {
     fold_side_verdicts(
-        classify_side_with(pair.active, pair.consumed.covers(WalSide::Active), applied),
-        classify_side_with(pair.frozen, pair.consumed.covers(WalSide::Frozen), applied),
+        classify_side_with(
+            pair.active,
+            pair.consumed.covers(WalSide::Active),
+            applied,
+            false,
+        ),
+        classify_side_with(
+            pair.frozen,
+            pair.consumed.covers(WalSide::Frozen),
+            applied,
+            false,
+        ),
     )
 }
 
@@ -1288,8 +1314,42 @@ pub fn classify_pair_after_failed_open(
     let active_removed = pair.active.pre > 0 && pair.active.post == 0;
     let frozen_removed = pair.frozen.pre > 0 && pair.frozen.post == 0;
     fold_side_verdicts(
-        classify_side_with(pair.active, active_removed, applied),
-        classify_side_with(pair.frozen, frozen_removed, applied),
+        classify_side_with(pair.active, active_removed, applied, false),
+        classify_side_with(pair.frozen, frozen_removed, applied, false),
+    )
+}
+
+/// Measures both sides **after a failed lenient replay** (`#1030`).
+///
+/// A lenient replay that *failed* applied nothing the accounting may claim
+/// as a replay. A side that kept its bytes, whose own scan **proves** a
+/// commit, with an emulated applied count of [`AppliedRecords::None`], is a
+/// committed loss: the engine's refusal to replay (lbug 0.24, LadybugDB
+/// #1719/#1790) keeps the WAL, and survival of the bytes after a *failed*
+/// replay is not evidence of a replay.
+///
+/// The signal is per-side, from that side's own scan. A checksums-off WAL
+/// never proves a commit, so it is never converted by this entry point. A
+/// side that lost every byte is classified exactly as in
+/// [`classify_pair_with_applied`]: the removed-WAL kernel table is reached
+/// on the same terms there.
+pub fn classify_pair_after_failed_lenient_replay(
+    pair: WalPairObservation,
+    applied: AppliedRecords,
+) -> WalAccounting {
+    fold_side_verdicts(
+        classify_side_with(
+            pair.active,
+            pair.consumed.covers(WalSide::Active),
+            applied,
+            true,
+        ),
+        classify_side_with(
+            pair.frozen,
+            pair.consumed.covers(WalSide::Frozen),
+            applied,
+            true,
+        ),
     )
 }
 
@@ -1619,6 +1679,115 @@ mod tests {
             matches!(no_commit, WalAccounting::NothingCommitted { .. }),
             "a lone BEGIN frame commits nothing, so nothing is lost: {no_commit:?}"
         );
+    }
+
+    /// `#1030`: after a **failed lenient replay**, a side that kept its bytes
+    /// and whose scan proves a commit, with nothing applied, is a loss --
+    /// the engine refused the replay and kept the WAL, so byte survival is
+    /// not a replay.
+    #[test]
+    fn a_failed_lenient_replay_that_kept_a_proven_commit_is_a_loss() {
+        let verdict = classify_pair_after_failed_lenient_replay(
+            WalPairObservation::new(
+                SideObservation::empty(),
+                side(942, 942, Some(scan_with_commit())),
+            ),
+            AppliedRecords::None,
+        );
+        assert_eq!(
+            verdict,
+            WalAccounting::CommittedLost {
+                pre_bytes: 942,
+                sides: SideSet::FROZEN
+            }
+        );
+        assert!(!verdict.may_proceed(), "a lost commit must never proceed");
+    }
+
+    /// `#1030`: the failed-lenient rule fires only when the emulation says
+    /// the engine applied nothing. A positive applied count keeps the
+    /// replay verdict.
+    #[test]
+    fn a_failed_lenient_replay_with_an_applied_record_is_still_a_replay() {
+        let verdict = classify_pair_after_failed_lenient_replay(
+            WalPairObservation::new(
+                SideObservation::empty(),
+                side(942, 942, Some(scan_with_commit())),
+            ),
+            AppliedRecords::AtLeastOne,
+        );
+        assert!(
+            matches!(verdict, WalAccounting::Replayed { .. }),
+            "an applied record is positive evidence of a replay: {verdict:?}"
+        );
+    }
+
+    /// `#1030`: a kept side whose walk proves no commit lost nothing the
+    /// accounting may refuse over.
+    #[test]
+    fn a_failed_lenient_replay_that_kept_no_commit_is_still_a_replay() {
+        let verdict = classify_pair_after_failed_lenient_replay(
+            WalPairObservation::new(
+                SideObservation::empty(),
+                side(942, 942, Some(scan_no_commit())),
+            ),
+            AppliedRecords::None,
+        );
+        assert!(
+            matches!(verdict, WalAccounting::Replayed { .. }),
+            "no proved commit, no loss: {verdict:?}"
+        );
+    }
+
+    /// `#1030`: a checksums-off WAL never *proves* a commit, so the
+    /// failed-lenient entry point never converts it -- refusal requires a
+    /// proved commit, the same bar the removed-WAL table uses.
+    #[test]
+    fn a_failed_lenient_replay_cannot_prove_a_checksums_off_commit() {
+        let verdict = classify_pair_after_failed_lenient_replay(
+            WalPairObservation::new(
+                SideObservation::empty(),
+                side(942, 942, Some(scan_checksums_off_commit())),
+            ),
+            AppliedRecords::None,
+        );
+        assert!(
+            matches!(verdict, WalAccounting::Replayed { .. }),
+            "a checksums-off commit is seen, never proved: {verdict:?}"
+        );
+    }
+
+    /// `#1030`: on removed sides (`post == 0`) the failed-lenient table agrees
+    /// with the pair table for every evidence x applied combination -- the
+    /// new rule is guarded to kept sides only, so removed-WAL verdicts do
+    /// not drift.
+    #[test]
+    fn the_failed_lenient_table_agrees_with_the_pair_table_on_removed_sides() {
+        let scans = [
+            scan_with_commit(),
+            scan_with_checkpoint(),
+            scan_no_commit(),
+            scan_checksums_off_commit(),
+            scan_checksums_off_no_commit(),
+            scan_unattributable(),
+            scan_torn_no_commit(),
+        ];
+        let applieds = [
+            AppliedRecords::None,
+            AppliedRecords::AtLeastOne,
+            AppliedRecords::Unavailable,
+        ];
+        for scan in scans {
+            for applied in applieds {
+                let make_pair =
+                    || WalPairObservation::new(SideObservation::empty(), side(942, 0, Some(scan)));
+                assert_eq!(
+                    classify_pair_after_failed_lenient_replay(make_pair(), applied),
+                    classify_pair_with_applied(make_pair(), applied),
+                    "removed sides must not drift (scan {scan:?}, applied {applied:?})"
+                );
+            }
+        }
     }
 
     // ---- checksum port -----------------------------------------------------
