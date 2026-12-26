@@ -3293,11 +3293,19 @@ export class NeuroStrataMCPClient {
     // The flush above may have waited on slow answers: a report past the
     // window is dropped, not sent for the daemon to stamp at receipt.
     if (pendingEventExpired({ at: now, body }, Date.now())) {
+      console.warn(
+        '[NeuroStrata] Dropped expired session report (past daemon trust window)',
+        {
+          kind: body.kind,
+          session_id: body.session_id,
+          event_id: body.event_id
+        }
+      )
       if (entry)
         dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) =>
           sessionEventOwned(e, auth, !this.token)
         )
-      return { ok: false, status: 0 }
+      return { ok: false, status: 410 }
     }
     const result = await this.postSessionEvent(body)
     if (entry) {
@@ -3369,6 +3377,14 @@ export class NeuroStrataMCPClient {
       const body = pendingBody(e)
       const at = Date.now()
       if (pendingEventExpired(e, at)) {
+        console.warn(
+          '[NeuroStrata] Dropped expired session report (past daemon trust window)',
+          {
+            kind: e.body?.kind,
+            session_id: e.body?.session_id,
+            event_id: e.body?.event_id
+          }
+        )
         dropPendingSessionEvent(projectRoot, e.id, at, owned)
         continue
       }

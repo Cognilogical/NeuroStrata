@@ -32,6 +32,11 @@ fn the_plugin_keeps_a_report_only_while_the_daemon_trusts_its_time() {
             .product()
     };
     let ttl_ms = plugin_ms("SESSION_EVENT_PENDING_TTL_MS");
+    assert_eq!(
+        ttl_ms,
+        OCCURRED_AT_SKEW_SECS * 1000 - 10_000,
+        "plugin end/compact TTL must keep a 10 s margin below the daemon's {OCCURRED_AT_SKEW_SECS} s"
+    );
     assert!(
         ttl_ms < OCCURRED_AT_SKEW_SECS * 1000,
         "plugin TTL {ttl_ms} ms must stay below the daemon's {OCCURRED_AT_SKEW_SECS} s"
@@ -337,14 +342,25 @@ async fn an_end_that_finds_stale_claims_still_keeps_them_from_its_resend() {
         if timed {
             end["occurred_at"] = json!(utc(NOW));
         }
+        let seen_before: Vec<_> = {
+            let mut v = Vec::new();
+            for id in ["t-1", "t-2"] {
+                v.push((id, claim_of(&f.store, id).await.seen_at.clone()));
+            }
+            v
+        };
         send(&f, "admin", end.clone(), NOW).await;
-        for id in ["t-1", "t-2"] {
-            let c = claim_of(&f.store, id).await;
+        for (id, seen_at_before) in &seen_before {
+            let c = claim_of(&f.store, *id).await;
             assert!(c.ended.is_none(), "timed={timed} {id}: stale, not ended");
             assert_eq!(
                 c.end_event_ids,
                 vec!["evt-1".to_string()],
                 "timed={timed} {id}"
+            );
+            assert_eq!(
+                &c.seen_at, seen_at_before,
+                "timed={timed} {id}: record-only pass must not renew the lease"
             );
         }
         assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 1);

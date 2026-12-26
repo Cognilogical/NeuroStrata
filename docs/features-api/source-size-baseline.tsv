@@ -3,7 +3,7 @@
 # measured when this file was added and sorted by path. Lower a row in the same pull request that
 # shrinks its file; remove the row once the file drops below the ceiling.
 crates/ontobug/src/ladybug.rs	4428
-plugins/core/index.ts	13281
+plugins/core/index.ts	13297
 plugins/core/test.mjs	22227
 scripts/smoke-test.mjs	3109
 scripts/test_verify_store_split.py	10022

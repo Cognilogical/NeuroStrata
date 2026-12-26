@@ -101,441 +101,105 @@
       "payload": "{\"options\":{\"command\":\"rm -rf /x\"},\"cmd\":\"git status\"}",
       "exempt": true
     },
-    {
-      "name": "duplicate cmd last wins",
-      "payload": "{\"cmd\":\"git status\",\"cmd\":\"git push --force origin main\"}",
-      "exempt": false
-    },
-    {
-      "name": "duplicate cmd last non-string wins",
-      "payload": "{\"cmd\":\"git status\",\"cmd\":42}",
-      "exempt": false
-    },
-    {
-      "name": "empty command falls back to cmd",
-      "payload": "{\"command\":\"\",\"cmd\":\"git status\"}",
-      "exempt": true
-    },
-    {
-      "name": "malformed trailing JSON",
-      "payload": "{\"cmd\":\"git status\"} trailing",
-      "exempt": false
-    },
-    {
-      "name": "push force attached equals",
-      "payload": "git push --force=true origin main",
-      "exempt": false
-    },
-    {
-      "name": "stash list with exec option",
-      "payload": "git stash list --exec=foo",
-      "exempt": false
-    },
-    {
-      "name": "unicode-escaped chain",
-      "payload": "{\"cmd\":\"git status \\u0026\\u0026 rm -rf /\"}",
-      "exempt": false
-    },
-    {
-      "name": "malformed trailing comma",
-      "payload": "{\"cmd\":\"git status\",}",
-      "exempt": false
-    },
-    {
-      "name": "malformed missing separator",
-      "payload": "{\"cmd\":\"git status\" \"x\":\"y\"}",
-      "exempt": false
-    },
-    {
-      "name": "malformed invalid escape",
-      "payload": "{\"cmd\":\"git status \\x\"}",
-      "exempt": false
-    },
-    {
-      "name": "malformed invalid literal",
-      "payload": "{\"cmd\":\"git status\",\"x\":truex}",
-      "exempt": false
-    },
+    { "name": "duplicate cmd last wins", "payload": "{\"cmd\":\"git status\",\"cmd\":\"git push --force origin main\"}", "exempt": false },
+    { "name": "duplicate cmd last non-string wins", "payload": "{\"cmd\":\"git status\",\"cmd\":42}", "exempt": false },
+    { "name": "empty command falls back to cmd", "payload": "{\"command\":\"\",\"cmd\":\"git status\"}", "exempt": true },
+    { "name": "malformed trailing JSON", "payload": "{\"cmd\":\"git status\"} trailing", "exempt": false },
+    { "name": "push force attached equals", "payload": "git push --force=true origin main", "exempt": false },
+    { "name": "stash list with exec option", "payload": "git stash list --exec=foo", "exempt": false },
+    { "name": "unicode-escaped chain", "payload": "{\"cmd\":\"git status \\u0026\\u0026 rm -rf /\"}", "exempt": false },
+    { "name": "malformed trailing comma", "payload": "{\"cmd\":\"git status\",}", "exempt": false },
+    { "name": "malformed missing separator", "payload": "{\"cmd\":\"git status\" \"x\":\"y\"}", "exempt": false },
+    { "name": "malformed invalid escape", "payload": "{\"cmd\":\"git status \\x\"}", "exempt": false },
+    { "name": "malformed invalid literal", "payload": "{\"cmd\":\"git status\",\"x\":truex}", "exempt": false },
     { "name": "read-only ls", "payload": "ls -la", "exempt": true },
     { "name": "read-only cat", "payload": "cat README.md", "exempt": true },
-    {
-      "name": "read-only head",
-      "payload": "head -n 5 src/lib.rs",
-      "exempt": true
-    },
-    {
-      "name": "read-only tail follow keeps the -f check",
-      "payload": "tail -f daemon.log",
-      "exempt": false
-    },
+    { "name": "read-only head", "payload": "head -n 5 src/lib.rs", "exempt": true },
+    { "name": "read-only tail follow keeps the -f check", "payload": "tail -f daemon.log", "exempt": false },
     { "name": "read-only wc", "payload": "wc -l src/lib.rs", "exempt": true },
-    {
-      "name": "read-only grep",
-      "payload": "grep -rn TODO src",
-      "exempt": true
-    },
-    {
-      "name": "read-only find",
-      "payload": "find . -name x -type f",
-      "exempt": true
-    },
-    {
-      "name": "find with a quoted glob stays checked",
-      "payload": "find . -name '*.rs' -type f",
-      "exempt": false
-    },
-    {
-      "name": "read-only find print0 into grep",
-      "payload": "find . -name x -print0 | grep x",
-      "exempt": true
-    },
-    {
-      "name": "absolute ls path stays checked",
-      "payload": "/usr/bin/ls -la",
-      "exempt": false
-    },
+    { "name": "read-only grep", "payload": "grep -rn TODO src", "exempt": true },
+    { "name": "read-only find", "payload": "find . -name x -type f", "exempt": true },
+    { "name": "find with a quoted glob stays checked", "payload": "find . -name '*.rs' -type f", "exempt": false },
+    { "name": "read-only find print0 into grep", "payload": "find . -name x -print0 | grep x", "exempt": true },
+    { "name": "absolute ls path stays checked", "payload": "/usr/bin/ls -la", "exempt": false },
     { "name": "cd then ls", "payload": "cd dir && ls", "exempt": true },
-    {
-      "name": "cd then git status",
-      "payload": "cd src; git status",
-      "exempt": true
-    },
-    {
-      "name": "pipe of read-only commands",
-      "payload": "cat a | grep b | wc -l",
-      "exempt": true
-    },
-    {
-      "name": "stderr to dev null stays checked",
-      "payload": "ls 2>/dev/null",
-      "exempt": false
-    },
-    {
-      "name": "stderr dup to stdout stays checked",
-      "payload": "grep -rn x src 2>&1 | head",
-      "exempt": false
-    },
-    {
-      "name": "git status stderr to dev null stays checked",
-      "payload": "git status 2>/dev/null",
-      "exempt": false
-    },
-    {
-      "name": "ls redirect to file",
-      "payload": "ls > out.txt",
-      "exempt": false
-    },
+    { "name": "cd then git status", "payload": "cd src; git status", "exempt": true },
+    { "name": "pipe of read-only commands", "payload": "cat a | grep b | wc -l", "exempt": true },
+    { "name": "stderr to dev null stays checked", "payload": "ls 2>/dev/null", "exempt": false },
+    { "name": "stderr dup to stdout stays checked", "payload": "grep -rn x src 2>&1 | head", "exempt": false },
+    { "name": "git status stderr to dev null stays checked", "payload": "git status 2>/dev/null", "exempt": false },
+    { "name": "ls redirect to file", "payload": "ls > out.txt", "exempt": false },
     { "name": "cat append to file", "payload": "cat a >> b", "exempt": false },
     { "name": "stderr to file", "payload": "ls 2>err.log", "exempt": false },
     { "name": "input redirect", "payload": "wc -l < f", "exempt": false },
     { "name": "tee in pipe", "payload": "cat a | tee b", "exempt": false },
     { "name": "find delete", "payload": "find . -delete", "exempt": false },
-    {
-      "name": "find exec",
-      "payload": "find . -name x -exec rm {} ;",
-      "exempt": false
-    },
-    {
-      "name": "find execdir",
-      "payload": "find . -execdir touch x ;",
-      "exempt": false
-    },
+    { "name": "find exec", "payload": "find . -name x -exec rm {} ;", "exempt": false },
+    { "name": "find execdir", "payload": "find . -execdir touch x ;", "exempt": false },
     { "name": "find ok", "payload": "find . -ok rm {} ;", "exempt": false },
-    {
-      "name": "find fprint",
-      "payload": "find . -fprint out.txt",
-      "exempt": false
-    },
+    { "name": "find fprint", "payload": "find . -fprint out.txt", "exempt": false },
     { "name": "find fls", "payload": "find . -fls out.txt", "exempt": false },
-    {
-      "name": "find exec plain args",
-      "payload": "find . -exec rm x",
-      "exempt": false
-    },
-    {
-      "name": "find execdir plain args",
-      "payload": "find . -execdir rm x",
-      "exempt": false
-    },
-    {
-      "name": "find ok plain args",
-      "payload": "find . -ok rm x",
-      "exempt": false
-    },
-    {
-      "name": "find okdir plain args",
-      "payload": "find . -okdir rm x",
-      "exempt": false
-    },
-    {
-      "name": "find fls plain target",
-      "payload": "find . -fls out",
-      "exempt": false
-    },
-    {
-      "name": "find fprint plain target",
-      "payload": "find . -fprint out",
-      "exempt": false
-    },
-    {
-      "name": "find fprint0 plain target",
-      "payload": "find . -fprint0 out",
-      "exempt": false
-    },
-    {
-      "name": "find fprintf plain target",
-      "payload": "find . -fprintf out x",
-      "exempt": false
-    },
-    {
-      "name": "command substitution in grep",
-      "payload": "grep x $(rm -rf y)",
-      "exempt": false
-    },
+    { "name": "find exec plain args", "payload": "find . -exec rm x", "exempt": false },
+    { "name": "find execdir plain args", "payload": "find . -execdir rm x", "exempt": false },
+    { "name": "find ok plain args", "payload": "find . -ok rm x", "exempt": false },
+    { "name": "find okdir plain args", "payload": "find . -okdir rm x", "exempt": false },
+    { "name": "find fls plain target", "payload": "find . -fls out", "exempt": false },
+    { "name": "find fprint plain target", "payload": "find . -fprint out", "exempt": false },
+    { "name": "find fprint0 plain target", "payload": "find . -fprint0 out", "exempt": false },
+    { "name": "find fprintf plain target", "payload": "find . -fprintf out x", "exempt": false },
+    { "name": "command substitution in grep", "payload": "grep x $(rm -rf y)", "exempt": false },
     { "name": "backtick in cat", "payload": "cat `rm -rf y`", "exempt": false },
-    {
-      "name": "mutating after read-only",
-      "payload": "ls; rm x",
-      "exempt": false
-    },
-    {
-      "name": "mutating after and-and",
-      "payload": "cd dir && rm -rf x",
-      "exempt": false
-    },
-    {
-      "name": "mutating at pipe end",
-      "payload": "ls | xargs rm",
-      "exempt": false
-    },
-    {
-      "name": "sort output flag",
-      "payload": "sort -o out.txt in.txt",
-      "exempt": false
-    },
+    { "name": "mutating after read-only", "payload": "ls; rm x", "exempt": false },
+    { "name": "mutating after and-and", "payload": "cd dir && rm -rf x", "exempt": false },
+    { "name": "mutating at pipe end", "payload": "ls | xargs rm", "exempt": false },
+    { "name": "sort output flag", "payload": "sort -o out.txt in.txt", "exempt": false },
     { "name": "sed in place", "payload": "sed -i s/a/b/ f", "exempt": false },
     { "name": "echo stays mutating", "payload": "echo hi", "exempt": false },
     { "name": "touch stays mutating", "payload": "touch x", "exempt": false },
-    {
-      "name": "grep fixed strings keeps the -F check",
-      "payload": "grep -F x f",
-      "exempt": false
-    },
-    {
-      "name": "ls directory keeps the -d check",
-      "payload": "ls -d dir",
-      "exempt": false
-    },
-    {
-      "name": "cat of a force-named file stays checked",
-      "payload": "cat force.txt",
-      "exempt": false
-    },
-    {
-      "name": "find with a -depth flag stays checked",
-      "payload": "find . -depth -name x",
-      "exempt": false
-    },
-    {
-      "name": "find exec split by empty quotes",
-      "payload": "find . -ex''ec rm {} +",
-      "exempt": false
-    },
-    {
-      "name": "find exec split by a backslash",
-      "payload": "find . -ex\\ec rm {} +",
-      "exempt": false
-    },
-    {
-      "name": "find exec split by empty quotes without braces",
-      "payload": "find . -ex''ec rm x",
-      "exempt": false
-    },
-    {
-      "name": "find exec split by a backslash without braces",
-      "payload": "find . -ex\\ec rm x",
-      "exempt": false
-    },
-    {
-      "name": "find exec behind an empty expansion without braces",
-      "payload": "find . $X-exec rm x",
-      "exempt": false
-    },
-    {
-      "name": "find ok split by a backslash",
-      "payload": "find . -o\\k rm x",
-      "exempt": false
-    },
-    {
-      "name": "find exec behind an empty expansion",
-      "payload": "find . ${PWD:0:0}-exec rm {} +",
-      "exempt": false
-    },
-    {
-      "name": "find exec built by brace expansion",
-      "payload": "find . -{ex,}ec rm x",
-      "exempt": false
-    },
-    {
-      "name": "grep with a dollar anchor",
-      "payload": "grep x$ f",
-      "exempt": false
-    },
-    {
-      "name": "cat of a quoted token with an inner quote",
-      "payload": "cat 'a'\"b\"'c'",
-      "exempt": false
-    },
-    {
-      "name": "grep double-quoted pattern",
-      "payload": "grep -rn \"TODO later\" src",
-      "exempt": false
-    },
-    {
-      "name": "grep double-quoted single token stays checked",
-      "payload": "grep -rn \"TODO\" src",
-      "exempt": false
-    },
-    {
-      "name": "cat single-quoted file stays checked",
-      "payload": "cat 'README.md'",
-      "exempt": false
-    },
-    {
-      "name": "cat with preload env prefix",
-      "payload": "LD_PRELOAD=./x.so cat a",
-      "exempt": false
-    },
-    {
-      "name": "ls with a locale env prefix",
-      "payload": "LC_ALL=C ls",
-      "exempt": false
-    },
-    {
-      "name": "relative ls path stays checked",
-      "payload": "./ls -la",
-      "exempt": false
-    },
-    {
-      "name": "repo script named cat stays checked",
-      "payload": "bin/cat f",
-      "exempt": false
-    },
-    {
-      "name": "find glob hiding delete",
-      "payload": "find . -?elete",
-      "exempt": false
-    },
-    {
-      "name": "unquoted star glob stays checked",
-      "payload": "ls *.md",
-      "exempt": false
-    },
-    {
-      "name": "find star glob hiding delete",
-      "payload": "find . -*lete",
-      "exempt": false
-    },
-    {
-      "name": "ls home tilde stays checked",
-      "payload": "ls ~",
-      "exempt": false
-    },
-    {
-      "name": "cat plain punctuation stays exempt",
-      "payload": "cat a,b:c@d+e=f.txt",
-      "exempt": true
-    },
-    {
-      "name": "dup then dev null adjacent stays checked",
-      "payload": "ls 2>&1>/dev/null",
-      "exempt": false
-    },
-    {
-      "name": "next line inside quoted grep pattern",
-      "payload": "grep 'a\u0085b' f",
-      "exempt": false
-    },
-    {
-      "name": "nbsp between ls and flag",
-      "payload": "ls\u00a0-la",
-      "exempt": false
-    },
-    {
-      "name": "byte order mark after cat file",
-      "payload": "cat a\ufeff",
-      "exempt": false
-    },
-    {
-      "name": "json byte order mark after cat file",
-      "payload": "{\"command\":\"cat a\ufeff\"}",
-      "exempt": false
-    },
-    {
-      "name": "next line before json payload",
-      "payload": "\u0085{\"cmd\":\"ls\"}",
-      "exempt": false
-    },
-    {
-      "name": "byte order mark before json payload",
-      "payload": "\ufeff{\"cmd\":\"ls\"}",
-      "exempt": false
-    },
-    {
-      "name": "carriage return line feed before json payload",
-      "payload": "\r\n{\"cmd\":\"ls\"}",
-      "exempt": true
-    },
-    {
-      "name": "carriage return before json payload",
-      "payload": "\r{\"cmd\":\"ls\"}",
-      "exempt": true
-    },
-    {
-      "name": "carriage return line feed after json payload",
-      "payload": "{\"cmd\":\"ls\"}\r\n",
-      "exempt": true
-    },
-    {
-      "name": "carriage return before json mutating payload",
-      "payload": "\r\n{\"cmd\":\"rm -rf x\"}",
-      "exempt": false
-    },
-    {
-      "name": "dev null fd redirect after semicolon stays checked",
-      "payload": "ls;2>/dev/null cat a",
-      "exempt": false
-    },
+    { "name": "grep fixed strings keeps the -F check", "payload": "grep -F x f", "exempt": false },
+    { "name": "ls directory keeps the -d check", "payload": "ls -d dir", "exempt": false },
+    { "name": "cat of a force-named file stays checked", "payload": "cat force.txt", "exempt": false },
+    { "name": "find with a -depth flag stays checked", "payload": "find . -depth -name x", "exempt": false },
+    { "name": "find exec split by empty quotes", "payload": "find . -ex''ec rm {} +", "exempt": false },
+    { "name": "find exec split by a backslash", "payload": "find . -ex\\ec rm {} +", "exempt": false },
+    { "name": "find exec split by empty quotes without braces", "payload": "find . -ex''ec rm x", "exempt": false },
+    { "name": "find exec split by a backslash without braces", "payload": "find . -ex\\ec rm x", "exempt": false },
+    { "name": "find exec behind an empty expansion without braces", "payload": "find . $X-exec rm x", "exempt": false },
+    { "name": "find ok split by a backslash", "payload": "find . -o\\k rm x", "exempt": false },
+    { "name": "find exec behind an empty expansion", "payload": "find . ${PWD:0:0}-exec rm {} +", "exempt": false },
+    { "name": "find exec built by brace expansion", "payload": "find . -{ex,}ec rm x", "exempt": false },
+    { "name": "grep with a dollar anchor", "payload": "grep x$ f", "exempt": false },
+    { "name": "cat of a quoted token with an inner quote", "payload": "cat 'a'\"b\"'c'", "exempt": false },
+    { "name": "grep double-quoted pattern", "payload": "grep -rn \"TODO later\" src", "exempt": false },
+    { "name": "grep double-quoted single token stays checked", "payload": "grep -rn \"TODO\" src", "exempt": false },
+    { "name": "cat single-quoted file stays checked", "payload": "cat 'README.md'", "exempt": false },
+    { "name": "cat with preload env prefix", "payload": "LD_PRELOAD=./x.so cat a", "exempt": false },
+    { "name": "ls with a locale env prefix", "payload": "LC_ALL=C ls", "exempt": false },
+    { "name": "relative ls path stays checked", "payload": "./ls -la", "exempt": false },
+    { "name": "repo script named cat stays checked", "payload": "bin/cat f", "exempt": false },
+    { "name": "find glob hiding delete", "payload": "find . -?elete", "exempt": false },
+    { "name": "unquoted star glob stays checked", "payload": "ls *.md", "exempt": false },
+    { "name": "find star glob hiding delete", "payload": "find . -*lete", "exempt": false },
+    { "name": "ls home tilde stays checked", "payload": "ls ~", "exempt": false },
+    { "name": "cat plain punctuation stays exempt", "payload": "cat a,b:c@d+e=f.txt", "exempt": true },
+    { "name": "dup then dev null adjacent stays checked", "payload": "ls 2>&1>/dev/null", "exempt": false },
+    { "name": "next line inside quoted grep pattern", "payload": "grep 'a\u0085b' f", "exempt": false },
+    { "name": "nbsp between ls and flag", "payload": "ls\u00a0-la", "exempt": false },
+    { "name": "byte order mark after cat file", "payload": "cat a\ufeff", "exempt": false },
+    { "name": "json byte order mark after cat file", "payload": "{\"command\":\"cat a\ufeff\"}", "exempt": false },
+    { "name": "next line before json payload", "payload": "\u0085{\"cmd\":\"ls\"}", "exempt": false },
+    { "name": "byte order mark before json payload", "payload": "\ufeff{\"cmd\":\"ls\"}", "exempt": false },
+    { "name": "carriage return line feed before json payload", "payload": "\r\n{\"cmd\":\"ls\"}", "exempt": true },
+    { "name": "carriage return before json payload", "payload": "\r{\"cmd\":\"ls\"}", "exempt": true },
+    { "name": "carriage return line feed after json payload", "payload": "{\"cmd\":\"ls\"}\r\n", "exempt": true },
+    { "name": "carriage return before json mutating payload", "payload": "\r\n{\"cmd\":\"rm -rf x\"}", "exempt": false },
+    { "name": "dev null fd redirect after semicolon stays checked", "payload": "ls;2>/dev/null cat a", "exempt": false },
     { "name": "git status plain", "payload": "git status", "exempt": true },
-    {
-      "name": "rg is not a read-only head",
-      "payload": "rg x src",
-      "exempt": false
-    },
-    {
-      "name": "nbsp hides git config flag in a -C path",
-      "payload": "git -C x\u00a0-c\u00a0core.fsmonitor=calc status",
-      "exempt": false
-    },
-    {
-      "name": "nbsp hides git diff output flag",
-      "payload": "git diff HEAD\u00a0--output=out.txt",
-      "exempt": false
-    },
-    {
-      "name": "nbsp after git status",
-      "payload": "git status\u00a0",
-      "exempt": false
-    },
-    {
-      "name": "json nbsp hides git config flag",
-      "payload": "{\"command\":\"git -C x\\u00a0-c\\u00a0core.fsmonitor=calc status\"}",
-      "exempt": false
-    },
-    {
-      "name": "line separator hides git config flag",
-      "payload": "git -C x\u2028-c\u2028core.fsmonitor=calc status",
-      "exempt": false
-    }
+    { "name": "rg is not a read-only head", "payload": "rg x src", "exempt": false },
+    { "name": "nbsp hides git config flag in a -C path", "payload": "git -C x\u00a0-c\u00a0core.fsmonitor=calc status", "exempt": false },
+    { "name": "nbsp hides git diff output flag", "payload": "git diff HEAD\u00a0--output=out.txt", "exempt": false },
+    { "name": "nbsp after git status", "payload": "git status\u00a0", "exempt": false },
+    { "name": "json nbsp hides git config flag", "payload": "{\"command\":\"git -C x\\u00a0-c\\u00a0core.fsmonitor=calc status\"}", "exempt": false },
+    { "name": "line separator hides git config flag", "payload": "git -C x\u2028-c\u2028core.fsmonitor=calc status", "exempt": false }
   ]
 }

@@ -46,14 +46,13 @@ an unavoidable delta in a listed file cannot reasonably be extracted in the
 same PR (e.g. a correctness/security fix that must land in the over-ceiling
 file and cannot be safely split out). The PR raises the baseline row, which
 **fails Rule 6 in CI by design** (red until reviewed), documents the
-justification and follow-on extraction issue, and lands only with explicit
+justification and follow-up extraction issue, and lands only with explicit
 maintainer/owner approval recorded in the PR. Never raise a row informally to
 get a green check.
 
 Requirements:
-
 - The PR description states **why** the delta cannot be extracted in the same PR
-  and names the follow-on extraction issue.
+  and names the follow-up extraction issue.
 - A maintainer/owner explicitly approves the exception (recorded in the PR).
 - The row raise is visible in CI as a Rule 6 failure — this is intentional and
   is the signal that the exception path is being used. Reviewers must confirm

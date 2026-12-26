@@ -844,8 +844,7 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
   // sent later is stamped at receipt and can land after the start that
   // replaced its session, costing the /clear handover.
   it("a report is kept just under the daemon's 5 minutes, then dropped", async () => {
-    assert.ok(SESSION_EVENT_PENDING_TTL_MS < 300 * 1000)
-    assert.ok(SESSION_EVENT_PENDING_TTL_MS >= 280 * 1000)
+    assert.equal(SESSION_EVENT_PENDING_TTL_MS, 290 * 1000)
     const d = await daemon(200)
     const root = folder()
     try {
@@ -1045,6 +1044,7 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     let clock = Date.now()
     const now = mock.method(Date, 'now', () => clock)
     const realOpen = fsModule.openSync
+    const warn = mock.method(console, 'warn', () => {})
     try {
       queuePendingSessionEvent(
         root,
@@ -1066,10 +1066,17 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       assert.equal(await client.flushSessionEvents(root), true)
       assert.deepEqual(d.reports, [], 'the expired report is not sent')
       assert.deepEqual(pendingOf(root), [])
+      assert.ok(
+        warn.mock.calls.some((c) =>
+          String(c.arguments[0]).includes('Dropped expired session report')
+        ),
+        'drop is logged'
+      )
     } finally {
       fsModule.openSync = realOpen
       syncBuiltinESMExports()
       now.mock.restore()
+      warn.mock.restore()
       d.close()
       rmSync(root, { recursive: true, force: true })
     }
@@ -1078,6 +1085,7 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
   it('an occurred_at in epoch seconds is aged as the daemon reads it', async () => {
     const d = await daemon(200)
     const root = folder()
+    const warn = mock.method(console, 'warn', () => {})
     try {
       const old = String(
         Math.floor(
@@ -1102,10 +1110,17 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         { ...report('end', 'ses-b'), occurred_at: old },
         root
       )
-      assert.equal(sent.ok, false)
+      assert.deepEqual(sent, { ok: false, status: 410 })
       assert.deepEqual(d.reports, [], 'neither stale report is sent')
       assert.deepEqual(pendingOf(root), [])
+      assert.ok(
+        warn.mock.calls.some((c) =>
+          String(c.arguments[0]).includes('Dropped expired session report')
+        ),
+        'drop is logged'
+      )
     } finally {
+      warn.mock.restore()
       d.close()
       rmSync(root, { recursive: true, force: true })
     }
