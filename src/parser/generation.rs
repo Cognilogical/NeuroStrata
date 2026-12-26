@@ -182,7 +182,7 @@ pub fn is_stored_plain_target(
 pub fn exact_target_spellings<'a>(
     namespace: &str,
     declared: &'a str,
-) -> impl Iterator<Item = &'a str> {
+) -> impl Iterator<Item = &'a str> + use<'a> {
     let stripped = declared
         .strip_prefix(namespace)
         .and_then(|rest| rest.strip_prefix(NAMESPACE_SEPARATOR))

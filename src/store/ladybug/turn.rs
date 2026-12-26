@@ -1144,7 +1144,9 @@ impl LadybugStore {
 
     /// Logs a turn while it is still held too long, so a stuck one shows up
     /// even when no other call waits for it. Runs until it is dropped.
-    pub(crate) fn watch_held_turn(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+    pub(crate) fn watch_held_turn(
+        &self,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
         let slot = Arc::clone(&self.turn_holder);
         async move {
             let mut logged = None;
