@@ -988,7 +988,7 @@ def _rustfmt_staged(stage, outputs):
     targets = [str(Path(stage) / rel) for rel in sorted(outputs)]
     try:
         run_ = subprocess.run(
-            ["rustfmt", "--edition", "2021", *targets], capture_output=True, text=True
+            ["rustfmt", "--edition", "2024", *targets], capture_output=True, text=True
         )
     except OSError as exc:
         raise MoveError(f"rustfmt could not run: {exc}") from exc

@@ -4,7 +4,7 @@
 `gen-store-test-split.py write` splits the three large Rust test modules of the
 ladybug store into area folders, in the order 4.5 fixes: emit the area files,
 the area module files, `common/`, the support files and the `mod` lines; delete
-the two extra sources and their root `mod` lines; run `rustfmt --edition 2021`
+the two extra sources and their root `mod` lines; run `rustfmt --edition 2024`
 on every generated or edited file; then write the rename map, the registry
 rewrite, the supersets file, the areas file, the index and the move-gate marker
 triplet.
@@ -1704,7 +1704,7 @@ def _derive_triplet(script_dir: Path, base_root: Path, head_root: Path):
 
 def _format(stage: Path, rels: list[str], formatter: str) -> None:
     result = subprocess.run(
-        [formatter, "--edition", "2021", *rels],
+        [formatter, "--edition", "2024", *rels],
         cwd=str(stage),
         capture_output=True,
         text=True,

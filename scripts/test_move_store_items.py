@@ -675,7 +675,7 @@ class MoveTest(MoveCase):
         self.assertMoved(base, head, config, self.move(base, head, config, "--rustfmt"))
         for rel in (ROOT_REL, CHILD):
             check = subprocess.run(
-                ["rustfmt", "--edition", "2021", "--check", str(head / rel)],
+                ["rustfmt", "--edition", "2024", "--check", str(head / rel)],
                 capture_output=True,
                 text=True,
             )
