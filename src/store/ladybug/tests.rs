@@ -26954,7 +26954,7 @@ mod store_busy {
         assert_eq!(found_ids(&kept), ["probe::src/a.rs"]);
         assert_eq!(kept[0].payload.content, "current");
     }
-
+    mod hygiene_tests;
     /// Lexical search reads its hits in batches. Each must come out as `get`
     /// returns it, past the first batch too, and a legacy row under the id it
     /// is known by.
