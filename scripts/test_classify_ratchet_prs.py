@@ -2,7 +2,7 @@
 """Fixture tests for scripts/classify-ratchet-prs.py (TDD red-first).
 
 Covers the M3 contract:
-- clean / listed-growth / unlowered-shrink / new-oversize classification
+- clean / listed-growth / new-oversize classification
 - stacked-dependency detection (commit SHA containment => depends_on)
 - deterministic wave ordering (clean first, then listed-growth by smallest
   blast radius, honoring stack edges so base PR precedes stacked PR)
@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("classify-ratchet-prs.py")
-CEILING = 3000
+CEILING = 4500
 
 
 class ClassifierTestCase(unittest.TestCase):
@@ -189,20 +189,16 @@ class ClassifierTestCase(unittest.TestCase):
         self.assertEqual(growths["src/big_a.py"]["delta"], 5)
         self.assertEqual(growths["src/big_b.py"]["delta"], 10)
 
-    def test_unlowered_shrink_classified(self):
+    def test_shrink_under_the_limit_is_clean(self):
         self.make_base()
         self.git("checkout", "-b", "pr-unlowered")
-        self.write("src/big_a.py", 3100)  # shrunk but baseline row NOT lowered
+        self.write("src/big_a.py", 3100)  # shrunk, limit kept
         head = self.commit_all("shrink without lowering baseline")
         self.git("checkout", "main")
 
         pr = self._run_single_pr(30, "unlowered", "pr-unlowered", head)
-        self.assertEqual(pr["classification"], "unlowered-shrink")
-        self.assertTrue(pr["unlowered_shrinks"])
-        shrink = pr["unlowered_shrinks"][0]
-        self.assertEqual(shrink["path"], "src/big_a.py")
-        self.assertEqual(shrink["baseline"], 3200)
-        self.assertEqual(shrink["head"], 3100)
+        self.assertEqual(pr["classification"], "clean")
+        self.assertNotIn("unlowered_shrinks", pr)
 
     def test_new_oversize_classified(self):
         self.make_base()
@@ -934,7 +930,7 @@ sys.exit(1)
         self.assertTrue(any("src/big_a.py grew to 3205" in t for t in v2_texts))
         self.assertTrue(any(g["path"] == "src/big_a.py" and g["delta"] == 5 for g in c2["listed_growths"]))
 
-        # Rule 3/7: shrunk without lowering row
+        # Shrunk under the limit, row kept
         self.git("checkout", "-b", "r7")
         self.write("src/big_a.py", 3100)
         h7 = self.commit_all("shrink no lower")
@@ -943,10 +939,8 @@ sys.exit(1)
             [{"number": 307, "title": "r7", "head_ref": "r7", "head_sha": h7, "commits": [h7]}]
         ))["prs"][0]
         self.git("checkout", "main")
-        self.assertEqual(c7["classification"], "unlowered-shrink")
-        v7_out = v7.stdout + v7.stderr
-        self.assertIn("src/big_a.py shrank to 3100", v7_out)
-        self.assertIn("lower the row", v7_out)
+        self.assertEqual(c7["classification"], "clean")
+        self.assertEqual(v7.returncode, 0, v7.stdout + v7.stderr)
 
         # Rule 6: raised row
         self.git("checkout", "-b", "r6")
@@ -1188,29 +1182,6 @@ sys.exit(1)
             self.assertEqual(r["classification"], "new-oversize",
                              f"case 3 (new-oversize): got {r['classification']}")
 
-            # Case 4: unlowered-shrink. Mock returns a violation whose text
-            # contains "shrank to" but NOT "lower the row" — old code keeps it
-            # in other_violations and misclassifies as "policy-violation".
-            # Structural code must return "unlowered-shrink".
-            self.git("checkout", "-b", "pr-sus")
-            self.write("src/big_a.py", 3100)
-            head_us = self.commit_all("shrink no lower")
-            self.git("checkout", "main")
-
-            def mock_shrink_partial_match(measured, rows, ref_rows):
-                # Contains "shrank to" but not "lower the row" — old filter:
-                # `"shrank to" in t and "lower the row" in t` is False, so this
-                # stays in other_violations => old code says "policy-violation".
-                return ([("src/big_a.py", "src/big_a.py shrank to 3100 lines")], [])
-
-            mod.V.evaluate = mock_shrink_partial_match
-            r = mod.classify_pr(
-                self.repo, "baseline.tsv", "main", base_sha,
-                {"number": 904, "title": "t", "head_sha": head_us, "commits": [head_us]},
-            )
-            self.assertEqual(r["classification"], "unlowered-shrink",
-                             f"case 4 (unlowered-shrink): got {r['classification']}")
-
         finally:
             mod.V.evaluate = original_evaluate
 
@@ -1425,7 +1396,7 @@ sys.exit(1)
 
         # PR branch 2 (from the same base): empty a.py in place WITHOUT
         # touching baseline.tsv. The row for a.py stays, and a.py is still a
-        # tracked (0-line) file, so this is unlowered-shrink (rule 7), NOT a
+        # tracked (0-line) file under its limit, so this is clean and NOT a
         # stale-row policy-violation (rule 4).
         self.git("checkout", "main")
         self.git("checkout", "-b", "pr-emptied-no-baseline")
@@ -1468,7 +1439,7 @@ sys.exit(1)
         self.assertNotEqual(pr["classification"], "clean")
         self.assertTrue(pr["violations"], "expected non-empty violations")
 
-        # Sub-case: emptying without touching baseline.tsv is unlowered-shrink.
+        # Sub-case: emptying without touching baseline.tsv stays under the limit.
         report2 = self.parse_json(
             self.run_classifier(
                 [{"number": 951, "title": "emptied no baseline", "head_ref": "pr-emptied-no-baseline",
@@ -1477,15 +1448,7 @@ sys.exit(1)
         )
         pr2 = report2["prs"][0]
         self.assertTrue(pr2["needs_rebase"])
-        self.assertEqual(
-            pr2["classification"], "unlowered-shrink",
-            f"emptying a listed file without lowering its row is unlowered-shrink, "
-            f"not stale-row policy-violation; got {pr2['classification']!r}",
-        )
-        self.assertTrue(pr2["unlowered_shrinks"])
-        shrink = pr2["unlowered_shrinks"][0]
-        self.assertEqual(shrink["path"], "src/a.py")
-        self.assertEqual(shrink["head"], 0)
+        self.assertEqual(pr2["classification"], "clean", pr2)
 
     def test_measure_ref_large_batch_does_not_deadlock(self):
         # P2 #2: measure_ref writes every OID to proc.stdin before reading
@@ -1942,14 +1905,14 @@ sys.exit(1)
              *split_base, "clean", False),
             ([("src/small.rs", 500)], [],
              [("src/small.rs", 550)], None, [("src/small.rs", 100)], [], "clean", False),
-            # new-oversize precedence: mb has src/big.rs at 3050 (row 3050);
-            # main shrinks to 2980 and removes the row; stale PR appends +50
-            # (3100). Projected: 2980 + 3100 - 3050 = 3030 >= 3000, so the
+            # new-oversize precedence: mb has src/big.rs at 4550 (row 4550);
+            # main shrinks to 4480 and removes the row; stale PR appends +50
+            # (4600). Projected: 4480 + 4600 - 4550 = 4530 >= 4500, so the
             # classification is "new-oversize" (which takes precedence over
             # "policy-violation") while still emitting a stale base path
             # violation naming src/big.rs.
-            ([("src/big.rs", 3050)], [("src/big.rs", 3050)],
-             [("src/big.rs", 3100)], None, [("src/big.rs", 2980)], [],
+            ([("src/big.rs", 4550)], [("src/big.rs", 4550)],
+             [("src/big.rs", 4600)], None, [("src/big.rs", 4480)], [],
              "new-oversize", True),
         ]
         for i, (mb, mb_r, pr_f, pr_r, base, base_r, expected, stale) in enumerate(cases):
