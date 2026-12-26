@@ -828,7 +828,8 @@ jobs:
       # "no store slice in this change" and passes, unless it breaks one of the
       # standing rules: a `mod.rs` under src/store/ladybug/, a deleted marker or
       # edited sibling of a retained one, or a re-land of moved source under a
-      # retained marker. The gate is not pinned to a standing base, so each
+      # retained marker. A PR with more than one marker is verified commit by
+      # commit instead, so each slice is one commit and no merge commits. The gate is not pinned to a standing base, so each
       # slice supplies its own files. Because the marker is the only trigger for
       # the conservation check, reviewers must require it on a slice PR.
       # The gate loads scripts/verify-store-move-names.py for its name rules, so
@@ -842,6 +843,7 @@ jobs:
           python3 -I scripts/test_verify_store_move.py
           python3 -I scripts/test_verify_store_move_populated.py
           python3 -I scripts/test_verify_store_move_read_positions.py
+          python3 -I scripts/test_verify_store_move_stacked.py
           # In a stacked PR `github.base_ref` is the stack's base, not the parent branch.
           python3 -I scripts/verify-store-move.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
 
