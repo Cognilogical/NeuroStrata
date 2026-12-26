@@ -41,9 +41,16 @@ async fn ruling_nudge_names_the_closest_rule_found_in_a_later_round() {
         )
         .await;
     }
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     let rows =
         ruling_candidates_still_nameable(&store, "MyProj", rows, None, ruling_deadline()).await;
     let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
@@ -97,9 +104,16 @@ async fn ruling_nudge_keeps_both_closest_rules_when_the_list_fills() {
         )
         .await;
     }
-    let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), None, ruling_deadline())
-        .await
-        .expect("a ruling note");
+    let rows = ruling_candidates(
+        &emb(),
+        &store,
+        "MyProj",
+        Some(note),
+        None,
+        ruling_deadline(),
+    )
+    .await
+    .expect("a ruling note");
     let rows =
         ruling_candidates_still_nameable(&store, "MyProj", rows, None, ruling_deadline()).await;
     let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
