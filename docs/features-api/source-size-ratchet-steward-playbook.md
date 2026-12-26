@@ -223,7 +223,8 @@ feature branch). Use `--prs-json` when classifying non-`main`-targeted stacks.
    until net listed growth is 0, or apply Path B owner exception (the PR raises
    the row; red by design until owner approval is recorded; see §3).
 4. For **unlowered-shrink** PRs, require the baseline row be lowered in the same
-   PR (set row to the value at current base).
+   PR (set the row to the file's measured line count at the rebased PR head, or
+   remove it once below 3,000 lines).
 5. For **new-oversize** PRs, require split below ceiling or an explicit baseline
    entry only as part of the ratchet's governed baseline (never a fresh row above
    ceiling without steward plan).
