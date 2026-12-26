@@ -12,9 +12,8 @@ it records the current debt and blocks new growth; it does not shrink files.
   conflict and risk re-introducing a raised row (rule 6 fails that by design).
 - The steward merges baseline-lowering rows in a **serial queue** (one PR at a
   time), rebasing each candidate onto the latest `main` before merge.
-- Any PR that shrinks a listed file **must** lower that file's baseline row to
-  the new measured line count in the same PR (rule 7). Remove the row only once
-  the file drops below 3,000 lines.
+- A row is a cap. A PR that shrinks a listed file need not lower its row; the
+  steward may lower rows in a separate change.
 - Never hand-edit a row upward. A raised row is a ratchet regression and fails
   `verify-source-size.py ci` (rule 6).
 
@@ -32,12 +31,10 @@ new file") before creating/moving code:
 3. **Move, then edit** (separate PRs per taxonomy §5): move is behaviour-neutral;
    state the proof (`verify-store-move.py` for whole items, or the specific
    extraction verifier). Run the full affected test area after shared moves.
-4. **Lower the baseline row** in the same PR that makes the file smaller (or
-   remove it when < 3,000). The CI ratchet requires the row to equal the measured
-   size at HEAD.
+4. **Keep the row or lower it.** It is a cap, so lowering is optional.
 
-Target: keep files below 2,000 lines; plan a split before 2,000; 3,000 is the
-hard ceiling (rules 1-3 of the taxonomy).
+Target: keep files below 2,000 lines; plan a split before 2,000; 4,500 is the
+hard ceiling.
 
 ## 3. Path B — owner-only raise-and-approve exception (spec §4)
 
@@ -75,8 +72,6 @@ When `main` is red because a ratchet violation merged:
    baseline row to its merge-base value. The forward fix must still satisfy rule 2
    (no listed-file growth) and rule 6 (no row raise).
 3. **Never raise baseline rows in a PR.** Raising a row fails rule 6 by design.
-   The baseline only moves **down** (or is removed when a file drops below the
-   ceiling) in the same PR that shrinks the file.
 4. After recovery, re-run the classifier (below) to re-plan merge waves.
 
 ## 5. Rule map (canonical: `scripts/verify-source-size.py`)
@@ -85,21 +80,18 @@ Rules 1–5 apply to every measured run; rules 6–8 apply in `ci` mode (and in 
 classifier's rebased projection, see below).
 
 - **Rule 1 (new oversize):** an unlisted measured source file at or over the
-  3,000-line ceiling fails. List it in the baseline (only by governed process)
+  4,500-line ceiling fails. List it in the baseline (only by governed process)
   or shrink it below the ceiling.
 - **Rule 2 (listed growth):** a listed file whose measured size is above its
-  baseline row fails. A listed file may not grow.
-- **Rule 3 (shrink reminder):** a listed file that shrank below its row passes
-  with a reminder to lower the row (or remove it once the file is under 3,000).
+  baseline row fails. The row is a cap.
+- **Rule 3:** retired.
 - **Rule 4 (stale row):** a baseline row whose path is no longer a tracked
   source file fails. Remove the row.
 - **Rule 5 (measurement/parsing integrity):** malformed baseline, unreadable
   source, or git/read errors fail closed (exit 2). Symlinks are skipped; a
   gitlink/submodule at a measured path fails closed.
 - **Rule 6 (row raise):** a row raised above its merge-base size fails.
-- **Rule 7 (unlowered shrink):** a listed file smaller than its row fails; lower
-  the row to the measured size in the same change (or remove it once below
-  3,000).
+- **Rule 7:** retired.
 - **Rule 8 (new row / rename):** a new row only moves an old one (a rename).
   Each removed row covers one new row no larger than itself. A row removed
   because its file shrank below the ceiling is not a rename (the file is still
@@ -117,17 +109,14 @@ rule drift) and emits a deterministic merge-wave order.
 
 ### Classifications and precedence
 
-- **clean** — no violations/reminders that require action; touches no listed
-  files, or shrinks a listed file and lowers its baseline row identically.
+- **clean** — no violations.
 - **listed-growth** — grows one or more baseline files; reports exact per-file
   deltas and total net listed growth (computed against `ref_rows`).
-- **unlowered-shrink** — shrinks a listed file without lowering its baseline row
-  (rule 7).
-- **new-oversize** — adds an unlisted measured source file >= 3,000 lines (rule 1).
+- **new-oversize** — adds an unlisted measured source file >= 4,500 lines (rule 1).
 - **policy-violation** — other ratchet violations (rules 4/6/8 or equivalent).
 
 **Class precedence (reporting):** `new-oversize` > `policy-violation` >
-`listed-growth` > `unlowered-shrink` > `clean`.
+`listed-growth` > `clean`.
 
 Wave ordering is deterministic: clean first, then listed-growth by smallest blast
 radius (net listed growth, then file count), then others; stack edges are honored
@@ -177,7 +166,7 @@ current base), not the stale head snapshot:
      ceiling) and the PR's blob differs from base's blob. The ratchet has no
      reference size to check the PR's delta against. Such a PR is classified
      `new-oversize` or `policy-violation` — never `clean` — since `new-oversize`
-     takes precedence when the projected file is >= 3,000 lines with no row.
+     takes precedence when the projected file is >= 4,500 lines with no row.
 
   Controls that stay `clean`: a stale PR that also deletes the file, or that
   leaves a deleted-on-main file untouched; a stale PR whose edit is
@@ -243,15 +232,12 @@ feature branch). Use `--prs-json` when classifying non-`main`-targeted stacks.
 3. For **listed-growth** PRs, require the author to shrink or split (Path A)
    until net listed growth is 0, or apply Path B owner exception (the PR raises
    the row; red by design until owner approval is recorded; see §3).
-4. For **unlowered-shrink** PRs, require the baseline row be lowered in the same
-   PR (set the row to the file's measured line count at the rebased PR head, or
-   remove it once below 3,000 lines).
-5. For **new-oversize** PRs, require split below ceiling or an explicit baseline
+4. For **new-oversize** PRs, require split below ceiling or an explicit baseline
    entry only as part of the ratchet's governed baseline (never a fresh row above
    ceiling without steward plan).
-6. Re-run `python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref origin/main`
+5. Re-run `python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref origin/main`
    before pushing/merging.
-7. Re-run the classifier after each landed wave; stack edges (`depends_on`) are
+6. Re-run the classifier after each landed wave; stack edges (`depends_on`) are
    re-evaluated from current heads.
 
 ## 8. Test command

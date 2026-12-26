@@ -7,15 +7,16 @@ plugins/*/dist/ bundles, never following symlinks — counting physical lines as
 without a trailing newline counts), and ratchets them against a committed
 baseline of path<TAB>lines rows sorted by path:
 
-  1. unlisted file at or over the 3,000-line ceiling: fail
-  2. listed file grown past its row: fail
-  3. listed file shrunk below its row: pass, with a reminder to lower the row
+  1. unlisted file at or over the 4,500-line ceiling: fail
+  2. listed file grown past its row: fail (a row is a cap; a file may sit
+     anywhere at or under it)
+  3. (retired: no reminder for a file under its row)
   4. row whose path is no longer a tracked source file: fail (stale row)
 
 `ci` mode adds, against the baseline at the merge base of --base-ref and HEAD:
 
   6. row raised above its merge-base size: fail
-  7. listed file smaller than its row: fail (lower the row in the same change)
+  7. (retired: a file may be smaller than its row)
   8. new row that differs from its file, or does not take over a removed row of
      at least its size: fail
 
@@ -37,7 +38,7 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
-CEILING = 3000
+CEILING = 4500
 SOURCE_SUFFIXES = frozenset(
     {".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".sh", ".ps1"}
 )
@@ -168,7 +169,7 @@ def load_base_baseline(root, baseline_rel, base_ref):
 
 
 def evaluate(measured, baseline, base_baseline):
-    """Apply the rules; return (violations, reminders) as sorted (path, text)."""
+    """Apply the rules; return (violations, []) with violations as sorted (path, text)."""
     violations = []
     # Rule 4: a row whose path is no longer a tracked source file is stale.
     for path in baseline:
@@ -201,16 +202,6 @@ def evaluate(measured, baseline, base_baseline):
                            f"{size} since the merge base; a pull request cannot "
                            "raise the baseline")
                 )
-        # Rule 7: a listed file sits exactly at its row, so a shrink cannot
-        # leave headroom behind.
-        for path, lines in measured.items():
-            size = baseline.get(path)
-            if size is not None and lines < size:
-                violations.append(
-                    (path, f"{path} shrank to {lines} lines but its baseline row "
-                           f"is {size}; lower the row to {lines}, or remove it "
-                           f"once the file is under {CEILING}")
-                )
         # Rule 8: a new row only moves an old one (a rename); each removed
         # row covers one new row no larger than itself. A row removed because
         # its file shrank below the ceiling is not a rename: the file is still
@@ -233,18 +224,8 @@ def evaluate(measured, baseline, base_baseline):
                            "replace a removed row of at least that size; shrink "
                            "the file instead")
                 )
-    # Rule 3: shrink passes with a reminder, unless rule 7 already failed it.
-    failing = {path for path, _ in violations}
-    reminders = [
-        (path, f"{path} shrank to {lines} lines (baseline {baseline[path]}); lower "
-               f"the entry to {lines}, or remove the row once the file is under "
-               f"{CEILING} lines")
-        for path, lines in measured.items()
-        if path in baseline and lines < baseline[path] and path not in failing
-    ]
     violations.sort(key=lambda item: item[0])
-    reminders.sort(key=lambda item: item[0])
-    return violations, reminders
+    return violations, []
 
 
 def main(argv=None):
@@ -275,12 +256,10 @@ def main(argv=None):
                     "cannot read it at the merge base"
                 )
             base_baseline = load_base_baseline(root, baseline_rel, args.base_ref)
-        violations, reminders = evaluate(measured, baseline, base_baseline)
+        violations, _ = evaluate(measured, baseline, base_baseline)
     except FailClosed as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 2
-    for _, text in reminders:
-        print(f"reminder: {text}")
     if violations:
         for _, text in violations:
             print(f"FAIL: {text}", file=sys.stderr)

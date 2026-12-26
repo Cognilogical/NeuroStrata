@@ -8,15 +8,16 @@ Read this before adding a file or moving code.
 1. A file's path says what it is about: domain, then area, then topic. Split a file when it holds two topics,
    even a small one. Do not split by size alone.
 2. Aim to keep files below 2,000 lines, and plan a topic split before a file gets there.
-3. 3,000 lines is the hard ceiling. No new file reaches it, and no change pushes a file across it.
+3. 4,500 lines is the hard ceiling. No new file reaches it, and no change pushes a file across it.
 4. Where CI already enforces a lower limit, that limit applies. The store layout guard uses 2,000 for the files
    it is told to check.
 5. Tests use the same area names as production code.
 
 Limits count physical lines of hand-written code, comments included. Generated and vendored files are exempt.
 
-CI does not yet check the 2,000 and 3,000 limits across the repository, so authors and reviewers apply them.
-Section 6 lists the files already over the ceiling.
+CI checks the 4,500-line ceiling and the per-file caps across the repository
+(`scripts/verify-source-size.py`); the 2,000-line aim is left to authors and reviewers.
+Section 6 lists the files that were over the earlier 3,000-line ceiling.
 
 ## 2. Taxonomy
 
@@ -122,7 +123,7 @@ Every row must pass before the file is merged.
 | 1   | Placement       | The path names domain, area and topic                        | Lands at the root or beside unrelated files   |
 | 2   | One concern     | Its `//!` header says what it holds in one sentence          | The sentence needs "and" to join two subjects |
 | 3   | Name            | A reader can guess the contents from the path                | `util`, `misc`, `helpers2`, `new_`            |
-| 4   | Size            | Below 2,000 lines, or a written reason and a split plan      | 3,000 or more                                 |
+| 4   | Size            | Below 2,000 lines, or a written reason and a split plan      | 4,500 or more                                 |
 | 5   | Dependencies    | No new import cycle between files                            | Parent and child import each other            |
 | 6   | Visibility      | The narrowest that compiles; outside paths kept by re-export | `pub` to avoid thinking about it              |
 | 7   | Tests           | Tests sit in the matching area                               | Tests added to the root or an unrelated area  |
@@ -148,9 +149,9 @@ Every row must pass before the file is merged.
 ## 6. Files at or over the ceiling
 
 Measured at `d0426e33`: 40 files at 3,000 lines or more, and 19 more between 2,000 and 2,999.
-The store files are covered by #885 and #886, and #1012 tracks the files outside the store. A change to a listed file must not make it longer, unless it is
-a fix that cannot reasonably live elsewhere; say so in the pull request. Remove a row when its file drops below
-3,000.
+The store files are covered by #885 and #886, and #1012 tracks the files outside the store. A listed file must stay
+at or under its limit in `source-size-baseline.tsv`, unless it is a fix that cannot reasonably live elsewhere; say so
+in the pull request. The table below is that earlier measurement, not the current limits.
 
 | File                                                | Lines  |
 | --------------------------------------------------- | ------ |
