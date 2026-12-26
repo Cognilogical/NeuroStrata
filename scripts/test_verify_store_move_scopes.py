@@ -189,5 +189,40 @@ class TraitReachTest(GateCase):
         self.assertFails((code, output), "trait lost", "Second")
 
 
+class TraitMemberTest(GateCase):
+    """An associated constant resolves by the trait scope as a method does."""
+
+    def move_read(self, body, destination, source_traits, other="pub fn o() {}\n"):
+        read = "pub fn read() -> u32 {\n    %s\n}\n" % body
+        root = "mod child;\nmod other;\n\n" + source_traits
+        files = {"child.rs": destination, "other.rs": other}
+        base = self.make_root("base", root + "\n" + read, files)
+        head = self.make_root(
+            "head", root, dict(files, **{"child.rs": destination + "\n" + read})
+        )
+        moved, moved_to = "fn:store::ladybug::read", "fn:store::ladybug::child::read"
+        return self.gate(
+            base,
+            head,
+            {moved: moved_to},
+            {"additions": self.additions(base, head, moves=(moved_to,)), "changes": []},
+        )
+
+    def test_an_associated_constant_reads_the_trait_scope(self):
+        trait = "pub trait %s {\n    const PICK: u32;\n}\n"
+        code, output = self.move_read("u8::PICK", trait % "First", trait % "Second")
+        self.assertFails((code, output), "trait import", "child::First")
+
+    def test_every_anonymous_import_of_a_group_is_in_scope(self):
+        trait = "pub trait %s {\n    fn pick(&self) -> u32;\n}\n"
+        code, output = self.move_read(
+            "0u8.pick()",
+            "use super::other::{First as _, Second as _};\n",
+            "pub trait Third {\n    fn pick(&self) -> u32;\n}\n",
+            other=trait % "First" + "\n" + trait % "Second",
+        )
+        self.assertFails((code, output), "trait import", "other::First")
+
+
 if __name__ == "__main__":
     unittest.main()

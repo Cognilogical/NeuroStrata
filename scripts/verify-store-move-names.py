@@ -275,7 +275,7 @@ def _group_close(texts, index):
                 return position
     return len(texts) - 1
 
-def _walk_use(texts, module, bound, globs, prefix=()):
+def _walk_use(texts, module, bound, globs, prefix=(), anonymous=None):
     """Collect one `use` path's bound names and the globs it names."""
     path, index = list(prefix), 0
     while index < len(texts):
@@ -284,7 +284,7 @@ def _walk_use(texts, module, bound, globs, prefix=()):
             close = _group_close(texts, index)
             for part in _split_use_groups(texts[index + 1 : close]):
                 if part:
-                    _walk_use(part, module, bound, globs, path)
+                    _walk_use(part, module, bound, globs, path, anonymous)
             index = close + 1
             path = list(prefix)
             continue
@@ -305,6 +305,8 @@ def _walk_use(texts, module, bound, globs, prefix=()):
             name = texts[index + 1] if index + 1 < len(texts) else None
             if name:
                 bound[name] = _use_path(module, path)
+                if name == "_" and anonymous is not None:
+                    anonymous.append(bound[name])
             index += 2
             path = list(prefix)
             continue
@@ -315,6 +317,15 @@ def _walk_use(texts, module, bound, globs, prefix=()):
             bound[path[-2]] = _use_path(module, path[:-1])
         else:
             bound[path[-1]] = _use_path(module, path)
+
+def _anonymous_imports(module, tokens):
+    """Every path one `use` imports `as _`, which `_use_bindings` keys alike."""
+    texts = [token.text for token in _item_tokens_only(tokens)]
+    if "use" in texts:
+        texts = texts[texts.index("use") + 1 :]
+    found = []
+    _walk_use(texts, module, {}, [], anonymous=found)
+    return found
 
 def _use_bindings(module, tokens):
     """({bound name: path}, [glob module]) for one `use` item.
@@ -983,7 +994,8 @@ class _Scope:
                     names.setdefault(_leaf(item_key), set()).add(_target_path(item))
                 elif item["kind"] == "use":
                     bound, targets = _use_bindings(module, self.tokens.get(item_key, []))
-                    for name, path in bound.items():
+                    anonymous = _anonymous_imports(module, self.tokens.get(item_key, []))
+                    for name, path in list(bound.items()) + [("_", p) for p in anonymous]:
                         path = _qualify(module, path, self.modules)
                         names.setdefault(name, set()).add(path)
                         imported.add((name, path))
@@ -1238,21 +1250,26 @@ def _possible_trait(resolved, base_items, current_items, declared_names):
     return _leaf(resolved) not in declared_names
 
 def _trait_methods(tokens):
-    """The names of the functions a `trait` item declares."""
+    """The names of the members a `trait` item declares."""
     return {
         tokens[index + 1].text
         for index, token in enumerate(tokens[:-1])
-        if token.text == "fn" and tokens[index + 1].kind == "ident"
+        if token.text in ("fn", "const", "type") and tokens[index + 1].kind == "ident"
     }
 
 def _called_names(tokens):
-    """The names an item calls through a receiver or a path."""
+    """The names an item reads as members, through a receiver or a path."""
     return {
         token.text
-        for index, token in enumerate(tokens[1:-1], 1)
-        if token.kind == "ident"
-        and tokens[index - 1].text in (".", "::")
-        and tokens[index + 1].text in ("(", "::")
+        for index, token in enumerate(tokens)
+        if index
+        and token.kind == "ident"
+        and (
+            tokens[index - 1].text == "::"
+            or tokens[index - 1].text == "."
+            and index + 1 < len(tokens)
+            and tokens[index + 1].text in ("(", "::")
+        )
     }
 
 def _in_scope(scope, module):
