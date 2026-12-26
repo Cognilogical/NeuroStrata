@@ -773,6 +773,226 @@ class BlockLevelUseImports(unittest.TestCase):
         self.assertIn("test import in production file", result.stderr)
 
 
+# ---------------------------------------------------------------------------
+# Fail-open delimiter scope (Findings 1+2): a #[cfg(test)] attribute read
+# inside a delimiter group must not gate the enclosing block. Each pending
+# attribute is dropped at a `,` or `;` at its own delimiter depth, or when
+# its enclosing delimiter closes. A `;` inside `[u8; 4]` at a deeper depth
+# must never clear an item-level pending #[cfg(test)].
+# ---------------------------------------------------------------------------
+
+
+class FailOpenDelimiterScope(unittest.TestCase):
+    """#[cfg(test)] on a parameter, generic, match arm, field or array
+    element must not exempt a `use` in the enclosing block."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tree = Path(self._tmp.name) / "repo"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write_tree(self) -> None:
+        write_cfg_boundary_tree(self.tree)
+
+    def assert_use_fails(self, turn_body: str) -> None:
+        self.write_tree()
+        write(self.tree, "src/store/ladybug/turn.rs", turn_body)
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("test import in production file", result.stderr)
+
+    def assert_use_passes(self, turn_body: str) -> None:
+        self.write_tree()
+        write(self.tree, "src/store/ladybug/turn.rs", turn_body)
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_cfg_test_on_fn_parameter_does_not_gate_the_body(self):
+        self.assert_use_fails(
+            "pub fn f(#[cfg(test)] probe: u8) {\n"
+            "    use super::tests::seed;\n"
+            "}\n"
+        )
+
+    def test_cfg_test_on_generic_parameter_does_not_gate_the_body(self):
+        self.assert_use_fails(
+            "pub fn f<#[cfg(test)] T>() {\n"
+            "    use super::tests::seed;\n"
+            "}\n"
+        )
+
+    def test_cfg_test_on_match_arm_does_not_gate_the_next_arm(self):
+        self.assert_use_fails(
+            "pub fn f(x: u8) {\n"
+            "    match x {\n"
+            "        #[cfg(test)]\n"
+            "        1 => (),\n"
+            "        _ => {\n"
+            "            use super::tests::seed;\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+
+    def test_cfg_test_on_struct_field_does_not_gate_the_next_field(self):
+        self.assert_use_fails(
+            "pub fn f() {\n"
+            "    S {\n"
+            "        #[cfg(test)]\n"
+            "        probe: 1,\n"
+            "        b: {\n"
+            "            use super::tests::seed;\n"
+            "            2\n"
+            "        },\n"
+            "    };\n"
+            "}\n"
+        )
+
+    def test_cfg_test_on_array_element_does_not_gate_the_next_element(self):
+        self.assert_use_fails(
+            "pub fn f() {\n"
+            "    [\n"
+            "        #[cfg(test)]\n"
+            "        1,\n"
+            "        {\n"
+            "            use super::tests::seed;\n"
+            "            2\n"
+            "        },\n"
+            "    ];\n"
+            "}\n"
+        )
+
+    def test_item_level_cfg_test_survives_array_semicolon_in_param(self):
+        self.assert_use_passes(
+            "#[cfg(test)]\n"
+            "fn g(x: [u8; 4]) {\n"
+            "    use super::tests::seed;\n"
+            "}\n"
+        )
+
+    def test_item_level_cfg_test_survives_array_semicolon_in_return(self):
+        self.assert_use_passes(
+            "#[cfg(test)]\n"
+            "fn helper() -> [u8; 1] {\n"
+            "    use super::tests::seed;\n"
+            "    [0]\n"
+            "}\n"
+        )
+
+    def test_item_level_cfg_test_survives_nested_generics(self):
+        self.assert_use_passes(
+            "#[cfg(test)]\n"
+            "fn h(x: Vec<Option<[u8; 2]>>) {\n"
+            "    use super::tests::seed;\n"
+            "}\n"
+        )
+
+    def test_item_level_cfg_test_survives_where_clause_array(self):
+        self.assert_use_passes(
+            "#[cfg(test)]\n"
+            "fn w(x: u8) -> u8\n"
+            "where\n"
+            "    u8: Into<[u8; 1]>,\n"
+            "{\n"
+            "    use super::tests::seed;\n"
+            "    x\n"
+            "}\n"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Nested #[cfg(test)] mod (Finding 3): a #[cfg(test)] mod <name>; declared
+# at any depth under src/store/ladybug/ marks its file as a test file.
+# Non-cfg(test) mod declarations are NOT marked; stray test files still fail.
+# ---------------------------------------------------------------------------
+
+
+class NestedCfgTestMod(unittest.TestCase):
+    """A #[cfg(test)] mod declared inside a non-root module file counts."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tree = Path(self._tmp.name) / "repo"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write_tree(self) -> None:
+        write_cfg_boundary_tree(self.tree)
+
+    def test_nested_cfg_test_mod_file_is_recognized_as_a_test_file(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN + "\n#[cfg(test)]\nmod sub_tests;\n",
+        )
+        write(
+            self.tree,
+            "src/store/ladybug/turn/sub_tests.rs",
+            "use super::super::tests::seed;\n\n#[test]\nfn nested_works() {\n    assert_eq!(seed(), 1);\n}\n",
+        )
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_nested_non_cfg_mod_with_test_attribute_still_fails(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN + "\nmod prod_sub;\n",
+        )
+        write(
+            self.tree,
+            "src/store/ladybug/turn/prod_sub.rs",
+            "#[test]\nfn stray() {}\n",
+        )
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(
+            "test attribute in production file: src/store/ladybug/turn/prod_sub.rs",
+            result.stderr,
+        )
+
+    def test_doubly_nested_cfg_test_mod_is_recognized(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN + "\n#[cfg(test)]\nmod level1;\n",
+        )
+        write(
+            self.tree,
+            "src/store/ladybug/turn/level1.rs",
+            "#[cfg(test)]\nmod level2;\n",
+        )
+        write(
+            self.tree,
+            "src/store/ladybug/turn/level1/level2.rs",
+            "#[test]\nfn deep_works() {}\n",
+        )
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_stray_unmounted_test_file_still_fails(self):
+        self.write_tree()
+        # No mod declaration mounts this file; it must not be treated as a
+        # test file even though its name ends in _tests.
+        write(
+            self.tree,
+            "src/store/ladybug/turn/stray_tests.rs",
+            "#[test]\nfn stray() {}\n",
+        )
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(
+            "test attribute in production file: src/store/ladybug/turn/stray_tests.rs",
+            result.stderr,
+        )
+
+
 class StrictJsonSiteFiles(unittest.TestCase):
     """A repeated key or non-UTF-8 site file is exit 2, without a traceback."""
 

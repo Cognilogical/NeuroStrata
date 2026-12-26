@@ -154,24 +154,31 @@ def _build_module_files(items) -> dict[str, set[str]]:
     return module_files
 
 
-def _root_test_modules(verifier, items, tokens_by_key) -> set[str]:
-    """Module paths of #[cfg(test)] mod declarations at ROOT scope of
-    ladybug.rs. A mod nested inside another mod (module deeper than
-    store::ladybug) does not count: its leaf name must not exempt the
-    unrelated production file of the same name."""
-    result: set[str] = set()
+def _cfg_test_modules(verifier, items, tokens_by_key) -> dict[str, str]:
+    """Map each #[cfg(test)] mod declaration's full module path to the file
+    that declares it, at ANY depth under src/store/ladybug/ (not just root
+    scope of ladybug.rs).
+
+    A mod nested inside another module DOES count: its full module path
+    (parent :: name) is the key, so only the file(s) holding that exact
+    module's items are exempted — never an unrelated production file that
+    happens to share the leaf name. A wider gate such as any(test, ..)
+    also builds in production and does not count.
+    """
+    result: dict[str, str] = {}
     for item in items:
-        if item["kind"] != "mod" or item["file"] != ROOT_REL:
+        if item["kind"] != "mod":
             continue
-        if item["module"] != ROOT_MODULE:
+        if item["file"] != ROOT_REL and not item["file"].startswith(
+            CHILD_DIR_REL + "/"
+        ):
             continue
         tokens = tokens_by_key[item["key"]]
         for body in _iter_attr_bodies(verifier, tokens):
-            # A wider gate such as any(test, ..) also builds in production.
             if not _is_exact_cfg_test(body):
                 continue
-            name = _norm(verifier, item["key"].rsplit("::", 1)[-1])
-            result.add(f"{ROOT_MODULE}::{name}")
+            mod_path = item["key"][len("mod:") :]
+            result[mod_path] = item["file"]
             break
     return result
 
@@ -184,17 +191,19 @@ def _test_file_set(verifier, items, tokens_by_key) -> set[str]:
     for item in items:
         if verifier._is_test_module_file(item["file"]):
             test_files.add(item["file"])
-    # Files of root #[cfg(test)] modules.
-    for mod_path in _root_test_modules(verifier, items, tokens_by_key):
-        # An inline module's items sit in the root file, which stays production.
-        test_files.update(module_files.get(mod_path, set()) - {ROOT_REL})
+    # Files of #[cfg(test)] modules at any depth. An inline module's items
+    # sit in the declaring file, which stays production.
+    for mod_path, declaring_file in _cfg_test_modules(
+        verifier, items, tokens_by_key
+    ).items():
+        test_files.update(module_files.get(mod_path, set()) - {declaring_file})
     return test_files
 
 
 def _test_module_prefixes(verifier, items, tokens_by_key) -> list[str]:
     """Module path prefixes that name a test module."""
     prefixes = {TESTS_MODULE}
-    prefixes.update(_root_test_modules(verifier, items, tokens_by_key))
+    prefixes.update(_cfg_test_modules(verifier, items, tokens_by_key).keys())
     return sorted(prefixes)
 
 
@@ -320,37 +329,113 @@ def _shown_use_path(path: tuple[str, ...]) -> str:
 def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes) -> list[str]:
     """Every `use` in the file — module level and inside any block — that
     names a test module, unless the use or an enclosing item is gated exactly
-    cfg(test)."""
+    cfg(test).
+
+    Each pending attribute records the delimiter depth at which it was read.
+    A pending attribute is dropped when a `,` or `;` appears at its exact
+    depth, or when its enclosing delimiter (`)`, `]`, `>`, `}`) closes. This
+    way a `#[cfg(test)]` on a parameter, generic, match arm, struct field or
+    array element never gates the enclosing block, while a `;` inside
+    `[u8; 4]` at a deeper depth never clears an item-level pending attribute.
+    """
     errors: list[str] = []
     frames: list[list] = []  # [gate_exact_cfg_test, mod_name_or_None]
-    pending: list = []  # attribute bodies seen since the last item
+    # Each entry is (attr_body, depth) where depth = len(delim_stack) + angle_depth
+    # at the moment the attribute was read.
+    pending: list[tuple[list, int]] = []
     pending_mod: str | None = None
     modstack = list(base_module)
+    delim_stack: list[str] = []  # opening ( [ {
+    angle_depth = 0  # < > counter (generics; comparisons may skew it harmlessly)
     i = 0
     n = len(tokens)
+
+    def current_depth() -> int:
+        return len(delim_stack) + angle_depth
+
+    def drop_at_depth(depth: int) -> None:
+        """Drop pending attributes sitting exactly at *depth* (`, ` or `;`)."""
+        nonlocal pending
+        pending = [(body, d) for body, d in pending if d != depth]
+
+    def drop_deeper_than(depth: int) -> None:
+        """Drop pending attributes enclosed by a delimiter that just closed."""
+        nonlocal pending
+        pending = [(body, d) for body, d in pending if d <= depth]
+
     while i < n:
         tok = tokens[i]
         if tok.text == "#" and i + 1 < n and tokens[i + 1].text == "[":
             close = verifier.match_delim(tokens, i + 1)
-            pending.append(tokens[i + 2 : close - 1])
+            pending.append((tokens[i + 2 : close - 1], current_depth()))
             i = close
             continue
+        if tok.text == "(":
+            delim_stack.append("(")
+            i += 1
+            continue
+        if tok.text == "[":
+            delim_stack.append("[")
+            i += 1
+            continue
+        if tok.text == "<":
+            angle_depth += 1
+            i += 1
+            continue
+        if tok.text == ">":
+            if angle_depth > 0:
+                angle_depth -= 1
+                drop_deeper_than(current_depth())
+            i += 1
+            continue
+        if tok.text == ")":
+            if delim_stack and delim_stack[-1] == "(":
+                delim_stack.pop()
+                drop_deeper_than(current_depth())
+            i += 1
+            continue
+        if tok.text == "]":
+            if delim_stack and delim_stack[-1] == "[":
+                delim_stack.pop()
+                drop_deeper_than(current_depth())
+            i += 1
+            continue
         if tok.text == "{":
-            gate = any(_is_exact_cfg_test(body) for body in pending)
+            depth = current_depth()
+            # Only an attribute at this exact depth gates the block being
+            # opened; attributes inside a parameter list or generic group
+            # sit at a deeper depth and do not leak out.
+            gate = any(
+                _is_exact_cfg_test(body) for body, d in pending if d == depth
+            )
             frames.append([gate, pending_mod])
             if pending_mod is not None:
                 modstack.append(pending_mod)
+            delim_stack.append("{")
             pending = []
             pending_mod = None
             i += 1
             continue
         if tok.text == "}":
+            if delim_stack and delim_stack[-1] == "{":
+                delim_stack.pop()
             if frames:
                 _gate, name = frames.pop()
                 if name is not None and modstack and modstack[-1] == name:
                     modstack.pop()
+            drop_deeper_than(current_depth())
             pending = []
             pending_mod = None
+            i += 1
+            continue
+        if tok.text == ",":
+            # A `,` at depth 0 separates where-clause predicates or tops a
+            # use tree; it does not end an item-level attribute's scope.
+            # Only a `,` inside a delimiter group (depth > 0) drops a
+            # pending attribute at that depth.
+            depth = current_depth()
+            if depth > 0:
+                drop_at_depth(depth)
             i += 1
             continue
         if (
@@ -383,9 +468,10 @@ def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes
                     leaves, _ = verifier._use_tree(words, words.index("use") + 1, ())
                 except Exception:
                     leaves = []
-                exempt = any(_is_exact_cfg_test(body) for body in pending) or any(
-                    frame[0] for frame in frames
-                )
+                depth = current_depth()
+                exempt = any(
+                    _is_exact_cfg_test(body) for body, d in pending if d == depth
+                ) or any(frame[0] for frame in frames)
                 module = "::".join(modstack)
                 for path, _renamed in leaves:
                     resolved = _resolve_use_path(module, tuple(path))
@@ -403,7 +489,7 @@ def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes
             i = j + 1
             continue
         if tok.text == ";":
-            pending = []
+            drop_at_depth(current_depth())
             i += 1
             continue
         i += 1

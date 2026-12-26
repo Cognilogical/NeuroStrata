@@ -152,11 +152,12 @@ python3 -I scripts/verify-cfg-boundary.py --root . \
   [--out SITES.json] [--expect CFG_DELTA.json] [--base SITES.json]
 ```
 
-Here a **test file** is one under `tests.rs` or `tests/**` (`:3997-4002`), or the file of a root `#[cfg(test)]`
-module (the list in 4.4); the sibling test files are therefore test files. A **root test module** is a
-`#[cfg(test)] mod name;` declared at root scope of `ladybug.rs` — one nested inside another mod does not count,
-whatever its leaf name. The gate is exactly
-`cfg(test)` (`cfg(test,)` included), and an inline module does not make `ladybug.rs` a test file.
+Here a **test file** is one under `tests.rs` or `tests/**` (`:3997-4002`), or the file of a `#[cfg(test)]`
+module declared at any depth under `src/store/ladybug/`; the sibling test files are therefore test files. A
+**cfg(test) module** is a `#[cfg(test)] mod name;` declared at any scope in the store tree — its full module
+path (parent :: name) marks only the file(s) holding that exact module's items as test files, never an
+unrelated production file that shares the leaf name. The gate is exactly
+`cfg(test)` (`cfg(test,)` included), and an inline module does not make its declaring file a test file.
 
 A **site** is `(path, item key)` for every item whose attributes carry a `cfg` predicate mentioning `test` at any
 depth, predicate whitespace-collapsed; keys come from the existing scan (`:936-968`), e.g.
@@ -165,7 +166,10 @@ depth, predicate whitespace-collapsed; keys come from the existing scan (`:936-9
 test module (`super::tests`, `crate::store::ladybug::tests`) — tests may import tests, production may not — and the
 `use` is read wherever it sits, module level or inside a fn body, const block or other block, with `self::super::…`
 resolved and no trailing `::self` printed, exempting only code gated exactly `cfg(test)`, the use itself or an
-enclosing module; every
+enclosing module. A pending `#[cfg(test)]` attribute is scoped to the delimiter depth where it was read: it is
+dropped at a `,` or `;` at that exact depth, or when its enclosing delimiter (`)`, `]`, `>`, `}`) closes, so an
+attribute on a parameter, generic, match arm, struct field or array element never gates the enclosing block,
+while a `;` inside `[u8; 4]` at a deeper depth never clears an item-level attribute; every
 site's key resolves. `include!` anywhere in the store tree is refused (exit 1). Delta rules with `--expect`: the current set equals the file's `sites`
 as a set and in canonical `(path, item)` order, and a site present on both sides must carry the same `cfg` text
 (`cfg changed: <item>`); with `--base`, `changes` describes exactly the difference. Site file:
