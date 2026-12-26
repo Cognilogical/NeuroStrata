@@ -16285,6 +16285,17 @@ pub async fn handle_task_setup(
     // contradiction is visible BEFORE anything is accepted, and real overlap
     // lands in conflicts[] rather than in a flat suggestion list.
     let mut enriched_rules: Vec<Value> = Vec::new();
+    // A scoped caller's readable rows are backfilled past the unreadable ones
+    // (fleet P3, `4ee42395`): cutting at the requested page before the
+    // visibility filter let three unreadable rows hide a fourth readable
+    // overlapping rule from `similar_existing` and `conflicts`. The stored
+    // list still caps at the limit, but only after a row is known readable.
+    const TASK_SETUP_SIMILAR_LIMIT: usize = 3;
+    let search_limit = if reply_principal.is_some() {
+        TASK_SETUP_SIMILAR_LIMIT * 4
+    } else {
+        TASK_SETUP_SIMILAR_LIMIT
+    };
     for rule in &rules {
         let mut r = rule.clone();
         let content = rule
@@ -16294,7 +16305,10 @@ pub async fn handle_task_setup(
             .to_string();
         let mut similar: Vec<Value> = Vec::new();
         match emb.embed(&content).await {
-            Ok(vec) => match store.search(&namespace, vec, 3, false, false).await {
+            Ok(vec) => match store
+                .search(&namespace, vec, search_limit, false, false)
+                .await
+            {
                 Ok(hits) => {
                     for hit in hits {
                         // A row this caller may not read is not quoted at all:
@@ -16317,12 +16331,17 @@ pub async fn handle_task_setup(
                         }));
                         if hit.payload.memory_type == "rule" {
                             conflicts.push(json!({
-                            "kind": "suggested_rule_overlap",
-                            "suggestion": content,
-                            "existing_id": hit.id,
-                            "existing": preview,
-                            "resolution": "review both; supersede the stale one instead of accepting a contradiction",
-                        }));
+                                "kind": "suggested_rule_overlap",
+                                "suggestion": content,
+                                "existing_id": hit.id,
+                                "existing": preview,
+                                "resolution": "review both; supersede the stale one instead of accepting a contradiction",
+                            }));
+                        }
+                        // Cap after the readable rows are recorded, so the row
+                        // that fills the page also reaches `conflicts`.
+                        if similar.len() >= TASK_SETUP_SIMILAR_LIMIT {
+                            break;
                         }
                     }
                 }
