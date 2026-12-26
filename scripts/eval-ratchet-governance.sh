@@ -95,7 +95,7 @@ else
   fi
 
   # Extract the source-size-ratchet job block and check within it
-  ratchet_block=$(awk '/^  source-size-ratchet:/{found=1} found{print} found && /^  [a-z]/{if (!/source-size-ratchet/) exit}' "$WORKFLOW" | head -60)
+  ratchet_block=$(awk '/^  source-size-ratchet:/{found=1} found{print} found && /^  [a-z]/{if (!/source-size-ratchet/) exit}' "$WORKFLOW")
 
   # fetch-depth: 0 in the new job's checkout
   if ! grep -q 'fetch-depth: 0' <<< "$ratchet_block"; then
@@ -117,6 +117,46 @@ else
   else
     pass "ci.yml: self-test step present"
   fi
+
+  # Classifier self-test step (M5): exact step name + exact anchored run line
+  classifier_step=$(extract_step "$ratchet_block" "Source size ratchet classifier self-test")
+  if [ -z "$classifier_step" ]; then
+    fail "ci.yml: could not extract 'Source size ratchet classifier self-test' step"
+  else
+    if ! grep -qE '^        run: python3 -I scripts/classify-ratchet-prs\.py --self-test$' <<< "$classifier_step"; then
+      fail "ci.yml: classifier self-test step missing exact anchored run line"
+    else
+      pass "ci.yml: classifier self-test step has exact anchored run line"
+    fi
+    if ! grep -qE '^        shell: bash$' <<< "$classifier_step"; then
+      fail "ci.yml: classifier self-test step missing 'shell: bash'"
+    else
+      pass "ci.yml: classifier self-test step has shell: bash"
+    fi
+    if grep -qE '^[[:space:]]*["'\'']?if["'\'']?[[:space:]]*:' <<< "$classifier_step"; then
+      fail "ci.yml: classifier self-test step must be unconditional (no if:)"
+    else
+      pass "ci.yml: classifier self-test step is unconditional (no if:)"
+    fi
+  fi
+
+  # Fleet #1022 P3: each of the 4 run: lines in source-size-ratchet must match
+  # exactly, anchored at end-of-line, so appending `|| true` or any other
+  # bypass fails.
+  # shellcheck disable=SC2016  # literal YAML regex contains $BASE_REF
+  run_line_checks=(
+    '^        run: python3 -I scripts/test_verify_source_size\.py$'
+    '^        run: python3 -I scripts/classify-ratchet-prs\.py --self-test$'
+    '^        run: python3 -I scripts/verify-source-size\.py ci --root \. --baseline docs/features-api/source-size-baseline\.tsv --base-ref "origin/\$BASE_REF"$'
+    '^        run: python3 -I scripts/verify-source-size\.py --root \. --baseline docs/features-api/source-size-baseline\.tsv$'
+  )
+  for pattern in "${run_line_checks[@]}"; do
+    if ! grep -qE "$pattern" <<< "$ratchet_block"; then
+      fail "ci.yml: source-size-ratchet job missing exact anchored run line: $pattern"
+    else
+      pass "ci.yml: anchored run line present: $pattern"
+    fi
+  done
 
   # PR ci check step: exact if: guard before run:, env BASE_REF, "origin/$BASE_REF"
   pr_check_step=$(extract_step "$ratchet_block" "Source size ratchet check")
@@ -160,14 +200,18 @@ else
     fi
   fi
 
-  # No continue-on-error: true in the ratchet job
-  if grep -q 'continue-on-error: true' <<< "$ratchet_block"; then
-    fail "ci.yml: source-size-ratchet job must NOT have continue-on-error: true"
+  # Fleet #1022 P3 + M5-B P2 #2: reject ANY continue-on-error key in the
+  # ratchet job — quoted, spaced, or flow YAML included — so
+  # `"continue-on-error": true`, `continue-on-error : true`,
+  # `{ name: x, continue-on-error: true }`, or `continue-on-error: ${{ true }}`
+  # all fail.
+  if grep -qE "continue-on-error[\"']?[[:space:]]*:" <<< "$ratchet_block"; then
+    fail "ci.yml: source-size-ratchet job must NOT have any continue-on-error key"
   else
-    pass "ci.yml: no continue-on-error in source-size-ratchet job"
+    pass "ci.yml: no continue-on-error key in source-size-ratchet job"
   fi
 
-  # The 3 ratchet steps must NOT be inside the scripts: job
+  # Ratchet steps must NOT be inside the scripts: job
   scripts_block=$(awk '/^  scripts:/{found=1} found{print} found && /^  [a-z]/{if (!/scripts:/) exit}' "$WORKFLOW")
   if grep -q 'Source size ratchet' <<< "$scripts_block"; then
     fail "ci.yml: 'Source size ratchet' steps still present inside scripts: job (must be removed)"
@@ -176,7 +220,7 @@ else
   fi
 
   # test: job needs source-size-ratchet — must be inside the needs: [...] list specifically
-  test_block=$(awk '/^  test:/{found=1} found{print} found && /^  [a-z]/{if (!/test:/) exit}' "$WORKFLOW" | head -60)
+  test_block=$(awk '/^  test:/{found=1} found{print} found && /^  [a-z]/{if (!/test:/) exit}' "$WORKFLOW")
   needs_block=$(awk '/^    needs:/{f=1} f{print} f && /^      \]/{exit}' <<< "$test_block")
   if [ -z "$needs_block" ]; then
     fail "ci.yml: test: job has no extractable needs: [...] block"

@@ -304,6 +304,7 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
     head = resolve_head(root, pr)
     mb = merge_base(root, base_sha, head)
     needs_rebase = (mb != base_sha)
+    stale_moved_paths = []
 
     if not needs_rebase:
         measured = measure_ref(root, head)
@@ -315,6 +316,18 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
         head_measured = measure_ref(root, head)
         mb_measured = measure_ref(root, mb)
         changed = changed_paths(root, mb, head)
+
+        # Fleet #1023 P3: a stale PR that edits a measured file which existed
+        # at the merge base but is no longer present on base (renamed, moved,
+        # split, or deleted by main) cannot be verified by rebased projection.
+        # Flag each such path so the PR is never ordered into the clean wave.
+        stale_moved_paths = sorted(
+            f for f in changed
+            if V.is_measured(f)
+            and f in mb_measured
+            and f not in base_measured
+            and f in head_measured
+        )
 
         measured = {}
         all_paths = set(base_measured.keys()) | set(head_measured.keys()) | set(mb_measured.keys())
@@ -391,6 +404,19 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
 
     violations, reminders = V.evaluate(measured, rows, ref_rows)
 
+    # Fleet #1023 P3: append a clear violation per stale moved path so the
+    # report names exactly which paths need a rebase before the ratchet can
+    # be verified.
+    for p in stale_moved_paths:
+        violations.append((
+            p,
+            f"stale base path: {p} existed at merge base and was edited by the PR, "
+            f"but is no longer present on base (moved, renamed, or deleted); "
+            f"rebase required to verify ratchet",
+        ))
+    if stale_moved_paths:
+        violations.sort(key=lambda item: item[0])
+
     # Compute net listed growth against ref_rows (not raised rows) so a raised row cannot hide growth.
     ref_for_growth = ref_rows if ref_rows is not None else {}
     listed_growths = []
@@ -449,7 +475,9 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
                 unauthorized_new_row = True
                 break
 
-    has_policy_violation = stale_row or raised_row or unauthorized_new_row
+    has_policy_violation = (
+        stale_row or raised_row or unauthorized_new_row or bool(stale_moved_paths)
+    )
 
     # Fail-closed backstop: per path, compare actual V.evaluate violations
     # against structurally explained non-policy categories. Any path with more
