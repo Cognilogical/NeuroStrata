@@ -14,9 +14,7 @@
     "wal_preservation",
     "fault_injection",
     "alias_race_hook",
-    "managed_projection_probe",
-    "store_migration",
-    "ontology_projection_tx_tests"
+    "managed_projection_probe"
   ],
   "areas": {
     "action_batch": {
@@ -57,7 +55,7 @@
     },
     "hygiene": {
       "test": "src/store/ladybug/tests/hygiene",
-      "production": ["src/store/ladybug.rs"]
+      "production": ["src/store/ladybug.rs", "src/store/ladybug/hygiene.rs"]
     },
     "identity": {
       "test": "src/store/ladybug/tests/identity",
@@ -137,6 +135,9 @@
         "src/store/ladybug/vector_store/upsert.rs",
         "src/store/ladybug/vector_store/init.rs",
         "src/store/ladybug/vector_store.rs"
+      ],
+      "mounted_test_modules": [
+        "src/store/ladybug/vector_store/link_origin_tests.rs"
       ]
     },
     "wal_recovery": {

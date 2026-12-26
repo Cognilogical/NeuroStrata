@@ -1,0 +1,604 @@
+{
+  "schema_version": 1,
+  "unused": {
+    "src/store/ladybug/tests/action_batch/identity.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/action_batch/legacy_rows.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/action_batch/row_state.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/checkpoint.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/common.rs": [
+      "AtomicBool",
+      "Ordering",
+      "crate::traits::memory_vocabulary",
+      "std::sync::mpsc"
+    ],
+    "src/store/ladybug/tests/common/ontology_projection.rs": [
+      "ONTOLOGY_MEMORY_TYPE",
+      "managed_source_graphs",
+      "namespace_projection_scope",
+      "ontology_projection_document",
+      "tempfile::TempDir"
+    ],
+    "src/store/ladybug/tests/common/store_migration.rs": [
+      "crate::store::ladybug::tests::common::ontology_projection::generation_row_count"
+    ],
+    "src/store/ladybug/tests/edges.rs": ["crate::traits::memory_vocabulary"],
+    "src/store/ladybug/tests/edges/declaration_resolution.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/edges/known_ids.rs": [
+      "crate::store::ladybug::tests::common::resolve",
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/edges/provenance.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/edges/vocabulary.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/edges/write_shape.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/export/database.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/export/graph.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/export/no_open.rs": [
+      "crate::store::ladybug::tests::common::store_migration::open",
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/files/census.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/files/census_folded.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/files/fallback.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/files/forms_bridges.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/files/forms_recall.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/files/governs.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/files/stubs.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/files/support.rs": [
+      "crate::store::ladybug::tests::common::store_migration::seed",
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/generations/crash_recovery.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/generations/delete.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/generations/publication.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/generations/recovery_versions.rs": [
+      "crate::store::ladybug::tests::common::ontology_projection::generation_row_count",
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/generations/retention.rs": [
+      "crate::store::ladybug::tests::common::store_migration::seed",
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/generations/rollback_faults.rs": [
+      "crate::store::ladybug::tests::common::ontology_projection::generation_row_count",
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/generations/rollback_markers.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/generations/snapshot_fail_closed.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/generations/staging.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/generations/support.rs": [
+      "crate::traits::memory_vocabulary",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/generations/visibility.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/graph_read/episode_siblings.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/graph_read/evidence_paths.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/graph_read/expansion_budget.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/graph_read/listing.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/graph_read/neighborhood.rs": [
+      "crate::store::ladybug::tests::common::store_migration::seed",
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/graph_read/related_links.rs": [
+      "crate::store::ladybug::tests::common::store_migration::seed",
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/graph_read/support.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/hygiene/repair.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/hygiene/repair_concurrency.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/hygiene/shape_and_stamping.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/identity/data_bearing.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/identity/descriptor.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/identity/first_write.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/identity/locked_unknown_open.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/identity/locked_unknown_stamp.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/identity/serving_adoption.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/identity/store_state.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/identity/support.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/intake.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/lexical/acl.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/lexical/batch_reads.rs": [
+      "AtomicBool",
+      "Ordering",
+      "serde_json::json",
+      "std::sync::mpsc"
+    ],
+    "src/store/ladybug/tests/lexical/continuation.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/lexical/generation_visibility.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/lexical/hybrid.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/lexical/hydration_backstop.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/lexical/index.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/lexical/paging_offsets.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/lexical/paging_truncation.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/lexical/pointer_scoping.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/lexical/support.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/lexical/tantivy_exclusion.rs": [
+      "crate::store::ladybug::tests::common::ontology_projection::registry_payload",
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/lexical/tantivy_ownership.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/lexical/tantivy_paging.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/limits/admission.rs": [
+      "crate::traits::memory_vocabulary",
+      "open",
+      "seed"
+    ],
+    "src/store/ladybug/tests/limits/cap_lock.rs": [
+      "crate::store::ladybug::tests::common::store_migration::open",
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/limits/estimates.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/limits/size_cap.rs": [
+      "crate::store::ladybug::tests::common::store_migration::seed",
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/migration/alias_delete.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/alias_publication.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/bare_prefixed.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/forged_claims.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/ledger_collisions.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/legacy_alias_cache.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/legacy_alias_ledger.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/legacy_alias_reads.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/namespace_recovery.rs": [
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/pre_init_writes.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/primary_key_rebuild.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/quarantine_leaks.rs": [
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/quarantine_mutators.rs": [
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/quarantine_rows.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/rebuild_ledger.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/rebuild_values.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/recovery_chunks.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/recovery_ledger.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/migration/support.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/mutate.rs": ["crate::traits::memory_vocabulary"],
+    "src/store/ladybug/tests/ontology.rs": [
+      "ONTOLOGY_MEMORY_TYPE",
+      "managed_source_graphs",
+      "namespace_projection_scope",
+      "ontology_projection_document",
+      "serde_json::json",
+      "tempfile::TempDir"
+    ],
+    "src/store/ladybug/tests/ontology/batch_projection.rs": [
+      "ONTOLOGY_MEMORY_TYPE",
+      "managed_source_graphs",
+      "namespace_projection_scope",
+      "ontology_projection_document",
+      "serde_json::json",
+      "tempfile::TempDir"
+    ],
+    "src/store/ladybug/tests/ontology/catalog_read.rs": [
+      "ONTOLOGY_MEMORY_TYPE",
+      "crate::traits::memory_vocabulary",
+      "managed_source_graphs",
+      "namespace_projection_scope",
+      "ontology_projection_document",
+      "tempfile::TempDir"
+    ],
+    "src/store/ladybug/tests/ontology/reconcile.rs": [
+      "ONTOLOGY_MEMORY_TYPE",
+      "managed_source_graphs",
+      "namespace_projection_scope",
+      "ontology_projection_document",
+      "serde_json::json",
+      "tempfile::TempDir"
+    ],
+    "src/store/ladybug/tests/ontology/reconcile_review.rs": [
+      "ONTOLOGY_MEMORY_TYPE",
+      "managed_source_graphs",
+      "ontology_projection_document",
+      "tempfile::TempDir"
+    ],
+    "src/store/ladybug/tests/ontology/record_refusals.rs": [
+      "ONTOLOGY_MEMORY_TYPE",
+      "crate::store::ladybug::tests::common::ontology_projection::registry_payload",
+      "ontology_projection_document",
+      "tempfile::TempDir"
+    ],
+    "src/store/ladybug/tests/ontology/refresh.rs": [
+      "ONTOLOGY_MEMORY_TYPE",
+      "crate::traits::memory_vocabulary",
+      "managed_source_graphs",
+      "namespace_projection_scope",
+      "ontology_projection_document",
+      "registry_payload",
+      "tempfile::TempDir"
+    ],
+    "src/store/ladybug/tests/ontology/reserved_namespaces.rs": [
+      "ONTOLOGY_MEMORY_TYPE",
+      "managed_source_graphs",
+      "namespace_projection_scope",
+      "ontology_projection_document",
+      "serde_json::json",
+      "tempfile::TempDir"
+    ],
+    "src/store/ladybug/tests/ontology/support.rs": ["managed_source_graphs"],
+    "src/store/ladybug/tests/ontology/upsert_projection.rs": [
+      "ONTOLOGY_MEMORY_TYPE",
+      "managed_source_graphs",
+      "namespace_projection_scope",
+      "ontology_projection_document",
+      "serde_json::json",
+      "tempfile::TempDir"
+    ],
+    "src/store/ladybug/tests/ontology/write_hooks.rs": [
+      "ONTOLOGY_MEMORY_TYPE",
+      "alias_target",
+      "ontology_projection_document",
+      "registry_payload",
+      "seed",
+      "tempfile::TempDir"
+    ],
+    "src/store/ladybug/tests/records.rs": ["crate::traits::memory_vocabulary"],
+    "src/store/ladybug/tests/records/legacy_rows.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/records/machine_records.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/relink.rs": [
+      "crate::store::ladybug::tests::common::store_migration::seed",
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/relink/mention_scope.rs": [
+      "crate::traits::memory_vocabulary",
+      "resolve"
+    ],
+    "src/store/ladybug/tests/relink/replay.rs": [
+      "crate::store::ladybug::tests::common::ontology_projection::rule_payload",
+      "crate::traits::memory_vocabulary",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/search.rs": [
+      "AtomicBool",
+      "Ordering",
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "std::sync::mpsc",
+      "std::time::Duration"
+    ],
+    "src/store/ladybug/tests/search/between_turns.rs": [
+      "AtomicBool",
+      "Ordering",
+      "std::sync::mpsc"
+    ],
+    "src/store/ladybug/tests/search/domain_filter.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/search/exact_recall.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/search/prefilter.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/search/ranking.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/search/visibility.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/source_guards/attribute_syntax.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/attributes.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/cfg_items.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/control_flow.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/engine_config.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/inline_generics.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/inline_modules.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/inline_statements.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/inline_tails.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/lexeme_failures.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/macro_paths.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/module_declarations.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/module_text.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/module_tree.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json",
+      "super::*"
+    ],
+    "src/store/ladybug/tests/source_guards/support.rs": [
+      "crate::store::ladybug::tests::common::store_migration::open",
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/source_guards/support/part2.rs": [
+      "crate::store::ladybug::tests::common::store_migration::open",
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/source_guards/support/part3.rs": [
+      "crate::store::ladybug::tests::common::store_migration::open",
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/source_guards/support/part4.rs": [
+      "crate::store::ladybug::tests::common::store_migration::open",
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/source_guards/wal_census.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/turn.rs": [
+      "AtomicBool",
+      "Ordering",
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/turn/busy_reads.rs": [
+      "AtomicBool",
+      "std::sync::mpsc"
+    ],
+    "src/store/ladybug/tests/turn/busy_retry.rs": [
+      "AtomicBool",
+      "SCAN_FORM_A",
+      "SCAN_FORM_B",
+      "crate::traits::memory_vocabulary",
+      "seed_form_scan_fixture",
+      "serde_json::json",
+      "std::sync::mpsc"
+    ],
+    "src/store/ladybug/tests/turn/migration_budget.rs": [
+      "serde_json::json",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/turn/write_deadline.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/upsert/identity.rs": [
+      "crate::traits::memory_vocabulary",
+      "std::path::Path"
+    ],
+    "src/store/ladybug/tests/wal_recovery.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/wal_recovery/preservation.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/wal_recovery/provenance.rs": [
+      "crate::traits::memory_vocabulary"
+    ],
+    "src/store/ladybug/tests/wal_recovery/strict_mode.rs": [
+      "crate::store::ladybug::tests::common::store_migration::seed",
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ],
+    "src/store/ladybug/tests/wal_recovery/unverified_replay.rs": [
+      "crate::traits::memory_vocabulary",
+      "serde_json::json"
+    ]
+  }
+}

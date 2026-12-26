@@ -161,6 +161,11 @@ class FixtureCase(unittest.TestCase):
         self.assertTrue(message.startswith(prefix), message)
         return message
 
+    def assert_unusable(self, result):
+        self.assertEqual(result.returncode, 2, self.output(result))
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertTrue(self.output(result).strip(), "exit 2 must say what is unusable")
+
 
 class Clean(FixtureCase):
     def test_three_renames_pass(self):
@@ -282,10 +287,7 @@ class Rules(FixtureCase):
 
 
 class UnusableInput(FixtureCase):
-    def assert_unusable(self, result):
-        self.assertEqual(result.returncode, 2, self.output(result))
-        self.assertNotIn("Traceback", result.stderr)
-        self.assertTrue(self.output(result).strip(), "exit 2 must say what is unusable")
+    """Exit 2 for input that cannot be used."""
 
     def test_a_name_repeated_inside_one_list_is_unusable(self):
         self.install(
@@ -369,6 +371,54 @@ class Cli(FixtureCase):
         self.assertEqual(result.returncode, 2, self.output(result))
         self.assertNotIn("Traceback", result.stderr)
         self.assertTrue(self.output(result).strip())
+
+
+class IgnoredListRules(FixtureCase):
+    """unmapped/added also cover the ignored lists."""
+
+    def test_an_old_ignored_name_with_no_map_entry_is_unmapped(self):
+        ignored = "store::ladybug::tests::ignored_with_no_map_entry"
+        self.install(
+            old=[A_OLD],
+            new=[A_NEW],
+            old_ignored=[ignored],
+            renames={A_OLD: A_NEW},
+        )
+        result = self.verify()
+        self.assert_rule_failed(result, f"error: unmapped: {ignored}")
+
+    def test_a_new_ignored_name_no_entry_targets_is_added_even_off_the_runnable_list(self):
+        added = "store::ladybug::tests::new_ignored_never_ran"
+        self.install(
+            old=[A_OLD],
+            new=[A_NEW],
+            new_ignored=[added],
+            renames={A_OLD: A_NEW},
+        )
+        result = self.verify()
+        self.assert_rule_failed(result, f"error: added: {added}")
+
+
+class StrictJsonInputs(FixtureCase):
+    """A repeated key in the map, or non-UTF-8 input, is exit 2."""
+
+    def test_a_repeated_key_in_the_map_is_unusable(self):
+        self.install(old=[A_OLD], new=[A_NEW], renames={A_OLD: A_NEW})
+        self.map.write_text(
+            '{"schema_version": 1, "renames": {"a": "b", "a": "c"}}\n',
+            encoding="utf-8",
+        )
+        self.assert_unusable(self.verify())
+
+    def test_a_non_utf8_map_is_unusable_without_a_traceback(self):
+        self.install(old=[A_OLD], new=[A_NEW], renames={A_OLD: A_NEW})
+        self.map.write_bytes(b'{"schema_version": 1, "renames": {"a": "\xff"}}')
+        self.assert_unusable(self.verify())
+
+    def test_a_non_utf8_list_is_unusable_without_a_traceback(self):
+        self.install(old=[A_OLD], new=[A_NEW], renames={A_OLD: A_NEW})
+        self.old.write_bytes(b"store::ladybug::tests::a: test\n\xff\n")
+        self.assert_unusable(self.verify())
 
 
 if __name__ == "__main__":

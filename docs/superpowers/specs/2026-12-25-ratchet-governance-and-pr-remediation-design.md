@@ -1,17 +1,24 @@
 # Ratchet governance and PR remediation
 
-Status: M0–M4 merged and M2 live ruleset applied. PR #1022 (`79b65d18`) landed
+Status: M0–M5 merged and M2 live ruleset applied. PR #1022 (`79b65d18`) landed
 BOTH M0 (dedicated `source-size-ratchet` job, spec, eval harness) AND M1
 (`test (ubuntu)` `needs:` wiring + ruleset `16846790` spec/enforcer/tests).
 M2 applied live ruleset `16846790` (`--live-check` ok). M3 (PR #1023,
 `138bb6e6`) added the classifier + steward playbook. M4 Wave 1 (PR #956,
-`69a69f56`) merged. M5 (this PR) wires the unconditional classifier
-`--self-test` step, hardens CI gates, fixes stale-rename wave-order detection,
-and refreshes this spec. Implements rule `c4ffb8ac` (a ruleset exit must be a
-measurable predicate on the API), rule `17664af6` (CI trust is a property of
-configuration files, not of a passing run), and rule `f821beb2` (governance
-first: ruleset hardening + gate-receipt). Tracking tasks: `neurostrata-ac7l`
-(M0), `neurostrata-thym` (M1); epic `neurostrata-u4jh`.
+`69a69f56`) merged. M5 (PR #1026, `18a063a4`) merged on `main`: wires the
+unconditional classifier `--self-test` step, hardens `continue-on-error` key
+rejection and classifier `if:` enforcement, and adds `stale_moved_paths`
+detection. This follow-up branch
+(`ci/harden-ratchet-wiring-and-split-detection`) adds `shell: bash` enforcement
+across all 4 run steps, `defaults:` and YAML indirection rejection, exact
+2-`if:` / 4-`shell:` / 4-`run:` invariants (including flow-YAML and
+dash-prefixed keys and non-truncating job extraction), `stale_removed_row_paths`
+split detection, and the §5 batch-2 snapshot clarification. Implements rule
+`c4ffb8ac` (a ruleset exit must be a measurable predicate on the API), rule
+`17664af6` (CI trust is a property of configuration files, not of a passing
+run), and rule `f821beb2` (governance first: ruleset hardening + gate-receipt).
+Tracking tasks: `neurostrata-ac7l` (M0), `neurostrata-thym` (M1); epic
+`neurostrata-u4jh`.
 
 ## 1. Verified live state (ground truth on `main` @ `69a69f56`, snapshot 2026-12-25)
 
@@ -51,6 +58,14 @@ context. The contract:
 - **No `continue-on-error` key anywhere in the job (quoted, spaced, or flow YAML
   included).** The ratchet is a hard gate. The classifier self-test step is
   unconditional (no `if:` guard).
+- **Every run step uses `shell: bash`** — exactly 4 `shell: bash` lines, one per
+  run step. No `shell: "true {0}"` replacement, duplicate, or quoted/flow variant.
+- **No `defaults:` key on the job** (plain, quoted, spaced, or flow YAML) — a
+  job-level `defaults: run: shell:` would silently bypass every step's shell.
+- **Only the 2 expected `if:` guards** — `if: github.event_name == 'pull_request'`
+  on the PR check step and `if: github.event_name != 'pull_request'` on the
+  no-base check step. No `if:` on the job, on Checkout, or on either self-test
+  step.
 - **Removed from `scripts:`** — the three `Source size ratchet*` steps are deleted
   from the `scripts (ubuntu)` job. They are not duplicated.
 - **Wired into `test (ubuntu)`:** `source-size-ratchet` is added to `test.needs`,
@@ -102,10 +117,8 @@ context. The contract:
 Snapshot date: **2026-12-25**. This is a historical record, not live state —
 run `scripts/classify-ratchet-prs.py` for current PR classifications.
 
-- **M4 Wave 1:** PR #956 merged at `69a69f56`, remediating its 4 listed files
-  with growth.
-- **Batch 2:** PRs #999, #1001, #1005, #1008, #1006, and #950 were remediated
-  to zero net listed growth (via Path A extraction or shrink-and-lower).
+- **M4 Wave 1 (merged on `main`):** PR #956 merged at `69a69f56`, remediating its 4 listed files with growth.
+- **Batch 2 (remediated on their PR branches, not yet merged as of `69a69f56`):** PRs #999, #1001, #1005, #1008, #1006, and #950 were remediated on their branches to zero net listed growth (via Path A extraction or shrink-and-lower).
 
 "Path A extraction" means: split the growth out of the listed file into a new
 file (which starts under the ceiling), or shrink the listed file and lower its
@@ -125,7 +138,11 @@ the live `verify-source-size.py ci` check against `origin/main`. It checks:
    `name: source-size-ratchet`, `fetch-depth: 0`, the self-test step, the
    unconditional classifier `--self-test` step (no `if:`), the PR `ci` check,
    the push no-base check, no `continue-on-error` key anywhere (quoted, spaced,
-   or flow YAML included), and the job is NOT duplicated inside `scripts:`.
+   or flow YAML included), no `defaults:` key, exactly 4 `shell: bash` lines
+   (one per run step), exactly the 2 expected `if:` guards, and the job is NOT
+   duplicated inside `scripts:`. The `ratchet_block` extraction stops ONLY at
+   the next top-level job header (not on 2-space `#` comments), while comment
+   lines are stripped before key checks.
 2. `test:` job has `source-size-ratchet` in `needs:`, the `SOURCE_SIZE_RATCHET`
    env var, and the loop entry.
 3. `scripts/main-ruleset.json` requires `source-size-ratchet`.
@@ -150,15 +167,27 @@ the live `verify-source-size.py ci` check against `origin/main`. It checks:
 - `scripts/test_verify_source_size.py` (add workflow-wiring unit test)
 - `docs/superpowers/specs/2026-12-25-source-size-ratchet-design.md` (update sections 2, 7, 9)
 
-### M5 (this PR, `ci/wire-classifier-self-test`) — 7 files
+### M5 (PR #1026, `18a063a4`, merged on `main`) — 7 files
 
-- `.github/workflows/ci.yml` (classifier self-test step)
-- `scripts/eval-ratchet-governance.sh` (unconditional `if:` check, hardened `continue-on-error` rejection, drop `head -60` truncation)
-- `scripts/test_verify_source_size.py` (hardened regexes, mutant-regression test, `if:` assertion)
-- `scripts/classify-ratchet-prs.py` (stale-rename wave-order fix, wording)
-- `scripts/test_classify_ratchet_prs.py` (stale-rename tests, pin cases c+d)
-- `docs/features-api/source-size-ratchet-steward-playbook.md` (wording)
+- `.github/workflows/ci.yml` (added the unconditional classifier `--self-test` step with `shell: bash`)
+- `scripts/eval-ratchet-governance.sh` (classifier self-test step checks: exact run line, `shell: bash`, no `if:`; hardened `continue-on-error` key rejection via unanchored grep catching quoted/spaced/flow-YAML forms; dropped `| head -60` truncation from `ratchet_block` and `test:` block extraction)
+- `scripts/test_verify_source_size.py` (shared production assertion helpers `_assert_no_continue_on_error_key` and `_assert_classifier_step_valid`; `_mutant_text` helper; mutant-regression test `test_ci_workflow_rejects_continue_on_error_and_if_mutants` wiring mutant rejection through the same production assertions)
+- `scripts/classify-ratchet-prs.py` (stale-rename wave-order fix: `stale_moved_paths` detection for measured files present at merge base but moved, renamed, or deleted on base)
+- `scripts/test_classify_ratchet_prs.py` (stale-rename tests with controls: edited-renamed, deleted-renamed, untouched-deleted, brand-new-file, non-measured-renamed)
+- `docs/features-api/source-size-ratchet-steward-playbook.md` (stale base path rule for absent-on-base files + controls)
 - `docs/superpowers/specs/2026-12-25-ratchet-governance-and-pr-remediation-design.md` (this refresh)
+
+### Follow-up branch (`ci/harden-ratchet-wiring-and-split-detection`) — 6 files
+
+Static-audit hardenings and split-removed-row detection closing the #1026
+follow-up findings:
+
+- `scripts/test_verify_source_size.py` (`_extract_job_block` non-truncation: stops only at the next top-level job key, never at a 2-space `#` comment; `_non_comment_lines` comment-stripping helper; `_replace_in_step` and `_remove_line_in_step` mutant-construction helpers; `_assert_no_defaults_key` rejecting any `defaults:` key; `_assert_no_yaml_indirection` rejecting explicit keys, anchors, aliases, tags, and merge keys; `_assert_only_expected_if_keys` enforcing exactly the 2 expected `if:` guards; `_assert_all_run_steps_use_bash_shell` enforcing exact 4 `shell: bash` / 4 `run:` lines; flow-YAML mid-line key and dash-prefixed sequence-item key detection via `re.search`; mutant-regression tests `test_ci_workflow_rejects_shell_defaults_and_if_mutants`, `test_ci_workflow_rejects_yaml_indirection_flow_key_and_duplicate_run_mutants`, and `test_ci_workflow_rejects_inner_comment_truncation_mutants`)
+- `scripts/eval-ratchet-governance.sh` (non-truncating `awk` job-block extraction stopping only at the next top-level job key; bash mirrors for `defaults:` rejection, YAML indirection rejection, exact `if:`/`shell:`/`run:` key invariants, and dash-prefixed sequence-item key detection; `grep -qxF`/`grep -nxF` whole-line exactness in `assert_if_before_run`)
+- `scripts/classify-ratchet-prs.py` (split-removed-row detection: `stale_removed_row_paths` for files whose merge-base baseline row was removed on base with differing blobs)
+- `scripts/test_classify_ratchet_prs.py` (`_run_single_pr` helper; isolated per-subtest repo directories eliminating fixture leak; split-removed-row tests with controls, including a test case pinning pre-existing `new-oversize` precedence when projected size >= 3000 lines with no baseline row)
+- `docs/features-api/source-size-ratchet-steward-playbook.md` (§6 removed-row classification wording updated)
+- `docs/superpowers/specs/2026-12-25-ratchet-governance-and-pr-remediation-design.md` (Status, §5, §6, and §7 synced to ground truth)
 
 No other file changes.
 
@@ -167,15 +196,18 @@ No other file changes.
 1. `bash scripts/eval-ratchet-governance.sh` exits 0.
 2. `/bin/bash scripts/eval-ratchet-governance.sh --with-classifier` exits 0.
 3. `python3 -I scripts/test_verify_source_size.py` — all fixtures pass, including
-   the new `test_ci_workflow_has_dedicated_source_size_ratchet_job` and
-   `test_ci_workflow_rejects_continue_on_error_and_if_mutants`.
+   `test_ci_workflow_has_dedicated_source_size_ratchet_job`,
+   `test_ci_workflow_rejects_continue_on_error_and_if_mutants`, and
+   `test_ci_workflow_rejects_shell_defaults_and_if_mutants`.
 4. `python3 -I scripts/classify-ratchet-prs.py --self-test` — passes.
-5. `python3 -I scripts/test_classify_ratchet_prs.py` — all fixtures pass.
+5. `python3 -I scripts/test_classify_ratchet_prs.py` — all fixtures pass, including
+   `test_stale_pr_removed_row_on_base_reports_stale_base_path`.
 6. `bash scripts/test-main-ruleset.sh` — all checks pass, including the new
    `missing-source-size-ratchet-check` negative fixture.
 7. `bash scripts/enforce-main-ruleset.sh --spec-check` — passes.
 8. `python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref origin/main` — passes.
-9. `git diff --check` clean; `git stash list` empty.
+9. `shellcheck scripts/eval-ratchet-governance.sh` — clean.
+10. `git diff --check` clean; `git stash list` empty.
 
 ## 9. Rollback
 

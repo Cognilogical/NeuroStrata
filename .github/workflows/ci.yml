@@ -802,6 +802,19 @@ jobs:
           python3 -I scripts/test_check_impl_spans.py
           python3 -I scripts/check-impl-spans.py
 
+      # The store test split (#885): the checkers' self-tests, the cfg(test)
+      # boundary rules, and the area index, which must match the tree.
+      - name: Store test split checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I scripts/test_verify_test_rename.py
+          python3 -I scripts/test_verify_suite_coverage.py
+          python3 -I scripts/test_verify_cfg_boundary.py
+          python3 -I scripts/test_verify_store_index.py
+          python3 -I scripts/verify-cfg-boundary.py --root .
+          python3 -I scripts/verify-store-index.py index --root . --areas docs/features-api/store-areas.json --check
+
       # Size budgets for the files milestone M4 created or grew. Every one is
       # required to exist.
       - name: Store split new-file size budgets
