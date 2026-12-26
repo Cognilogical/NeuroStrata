@@ -14,15 +14,13 @@
     "wal_preservation",
     "fault_injection",
     "alias_race_hook",
-    "managed_projection_probe"
+    "managed_projection_probe",
+    "test_support"
   ],
   "areas": {
     "action_batch": {
       "test": "src/store/ladybug/tests/action_batch",
-      "production": [
-        "src/store/ladybug/action_batch.rs",
-        "src/store/ladybug.rs"
-      ]
+      "production": ["src/store/ladybug/action_batch.rs"]
     },
     "checkpoint": {
       "test": "src/store/ladybug/tests/checkpoint.rs",
@@ -47,10 +45,7 @@
     },
     "files": {
       "test": "src/store/ladybug/tests/files",
-      "production": [
-        "src/store/ladybug/files.rs",
-        "src/store/ladybug/test_support.rs"
-      ]
+      "production": ["src/store/ladybug/files.rs", "src/store/ladybug.rs"]
     },
     "generations": {
       "test": "src/store/ladybug/tests/generations",
@@ -126,7 +121,6 @@
       "production": [
         "src/store/ladybug/rows.rs",
         "src/store/ladybug/records.rs",
-        "src/store/ladybug.rs",
         "src/store/ladybug/vector_store.rs"
       ]
     },
