@@ -95,7 +95,7 @@ else
   fi
 
   # Extract the source-size-ratchet job block and check within it
-  ratchet_block=$(awk '/^  source-size-ratchet:/{found=1} found{print} found && /^  [a-z]/{if (!/source-size-ratchet/) exit}' "$WORKFLOW" | head -60)
+  ratchet_block=$(awk '/^  source-size-ratchet:/{found=1} found{print} found && /^  [a-z]/{if (!/source-size-ratchet/) exit}' "$WORKFLOW")
 
   # fetch-depth: 0 in the new job's checkout
   if ! grep -q 'fetch-depth: 0' <<< "$ratchet_block"; then
@@ -132,6 +132,11 @@ else
       fail "ci.yml: classifier self-test step missing 'shell: bash'"
     else
       pass "ci.yml: classifier self-test step has shell: bash"
+    fi
+    if grep -qE '^[[:space:]]*["'\'']?if["'\'']?[[:space:]]*:' <<< "$classifier_step"; then
+      fail "ci.yml: classifier self-test step must be unconditional (no if:)"
+    else
+      pass "ci.yml: classifier self-test step is unconditional (no if:)"
     fi
   fi
 
@@ -195,11 +200,13 @@ else
     fi
   fi
 
-  # Fleet #1022 P3: reject ANY continue-on-error: key in the ratchet job
-  # (not just the literal `continue-on-error: true`), so
-  # `continue-on-error: ${{ true }}` or `continue-on-error: false` also fail.
-  if grep -qE '^[[:space:]]*continue-on-error:' <<< "$ratchet_block"; then
-    fail "ci.yml: source-size-ratchet job must NOT have any continue-on-error: key"
+  # Fleet #1022 P3 + M5-B P2 #2: reject ANY continue-on-error key in the
+  # ratchet job — quoted, spaced, or flow YAML included — so
+  # `"continue-on-error": true`, `continue-on-error : true`,
+  # `{ name: x, continue-on-error: true }`, or `continue-on-error: ${{ true }}`
+  # all fail.
+  if grep -qE "continue-on-error[\"']?[[:space:]]*:" <<< "$ratchet_block"; then
+    fail "ci.yml: source-size-ratchet job must NOT have any continue-on-error key"
   else
     pass "ci.yml: no continue-on-error key in source-size-ratchet job"
   fi

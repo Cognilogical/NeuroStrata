@@ -411,7 +411,7 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
         violations.append((
             p,
             f"stale base path: {p} existed at merge base and was edited by the PR, "
-            f"but is no longer present on base (moved, split, or deleted); "
+            f"but is no longer present on base (moved, renamed, or deleted); "
             f"rebase required to verify ratchet",
         ))
     if stale_moved_paths:

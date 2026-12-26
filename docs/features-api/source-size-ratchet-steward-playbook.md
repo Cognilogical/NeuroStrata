@@ -165,7 +165,7 @@ current base), not the stale head snapshot:
   rebase (the projection is evaluated against current base rows/ref rows).
 - **Stale base path rule (Fleet #1023):** when a stale PR edits a measured
   file that existed at the merge base but is no longer present on base
-  (renamed, moved, split, or deleted by `main`), the rebased projection cannot
+  (moved, renamed, or deleted by `main`), the rebased projection cannot
   be verified. Each such path is flagged as a `stale base path` policy
   violation and the PR is classified `policy-violation` — never `clean`. A
   stale PR that also deletes the file, or that leaves a deleted-on-main file

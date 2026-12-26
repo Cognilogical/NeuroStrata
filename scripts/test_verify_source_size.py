@@ -541,16 +541,14 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
                          r"docs/features-api/source-size-baseline\.tsv\s*$",
                          "no-base step missing push no-base check")
 
-        # No continue-on-error: true in this job
-        self.assertNotIn("continue-on-error: true", block,
-                         "source-size-ratchet job must not have continue-on-error: true")
-
-        # Fleet #1022 P3: reject ANY continue-on-error: key (not just the
-        # literal `continue-on-error: true`), so `continue-on-error: ${{ true }}`
-        # or `continue-on-error: false` also fail.
+        # Fleet #1022 P3 + M5-B P2 #2: reject ANY continue-on-error key
+        # (quoted, spaced, or flow YAML included), so
+        # `"continue-on-error": true`, `continue-on-error : true`,
+        # `{ name: x, continue-on-error: true }`, or `continue-on-error: ${{ true }}`
+        # all fail.
         self.assertNotRegex(
-            block, r"(?m)^\s*continue-on-error:",
-            "source-size-ratchet job must not have any continue-on-error: key",
+            block, r"""continue-on-error["']?\s*:""",
+            "source-size-ratchet job must not contain any continue-on-error key",
         )
 
         # Fleet #1022 P3: each run: line in source-size-ratchet must match
@@ -586,6 +584,45 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
             r"(?m)^        run: python3 -I scripts/classify-ratchet-prs\.py --self-test$",
             "classifier self-test step missing exact run line",
         )
+        self.assertNotRegex(
+            step, r"""(?m)^\s*["']?if["']?\s*:""",
+            "classifier self-test step must be unconditional (no if:)",
+        )
+
+    def test_ci_workflow_rejects_continue_on_error_and_if_mutants(self):
+        """M5-B P2 #2 mutant regression: the hardened regexes must reject
+        quoted, spaced, and flow-YAML continue-on-error keys and any if: guard
+        on the classifier self-test step."""
+        coe_pattern = r"""continue-on-error["']?\s*:"""
+        if_pattern = r"""(?m)^\s*["']?if["']?\s*:"""
+        # continue-on-error mutants — all must match (i.e. be rejected)
+        coe_mutants = [
+            "continue-on-error: true",
+            '"continue-on-error": true',
+            "continue-on-error : true",
+            "{ name: x, continue-on-error: true }",
+            "continue-on-error: ${{ true }}",
+            "'continue-on-error': false",
+        ]
+        for mutant in coe_mutants:
+            with self.subTest(mutant=mutant):
+                self.assertRegex(
+                    mutant, coe_pattern,
+                    f"hardened regex must reject continue-on-error mutant: {mutant!r}",
+                )
+        # if: mutants on the classifier step — all must match (i.e. be rejected)
+        if_mutants = [
+            "        if: false",
+            "        if: github.event_name == 'pull_request'",
+            '        "if": false',
+            "        if : false",
+        ]
+        for mutant in if_mutants:
+            with self.subTest(mutant=mutant):
+                self.assertRegex(
+                    mutant, if_pattern,
+                    f"hardened regex must reject if: mutant: {mutant!r}",
+                )
 
     def test_ci_workflow_ratchet_steps_removed_from_scripts_job(self):
         block = _extract_job_block(self.text, "scripts")

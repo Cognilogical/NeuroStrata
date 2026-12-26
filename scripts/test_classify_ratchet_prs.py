@@ -1905,6 +1905,81 @@ sys.exit(1)
             f"got {pr['classification']!r} violations={pr['violations']}",
         )
 
+    def test_stale_pr_adding_brand_new_file_is_clean(self):
+        # M5-B P3 #4 case (c): a stale PR that adds a brand-new measured file
+        # (absent at merge-base and on base) is NOT a stale base path — the
+        # file never existed at merge-base, so there is nothing unverifiable.
+        self.git("checkout", "-B", "main")
+        self.write("src/existing.rs", 10)
+        self.write_baseline([])
+        self.track("src/existing.rs", "baseline.tsv")
+        self.commit("base: existing.rs only")
+
+        self.git("checkout", "-b", "pr-stale-newfile")
+        self.write("src/brand_new.rs", 50)  # brand-new file, not at merge-base
+        head = self.commit_all("PR adds brand_new.rs")
+
+        self.git("checkout", "main")
+        self.write("src/other.rs", 5)
+        self.commit_all("main advances independently")
+
+        report = self.parse_json(
+            self.run_classifier(
+                [{"number": 973, "title": "stale newfile", "head_ref": "pr-stale-newfile",
+                  "head_sha": head, "commits": [head]}]
+            )
+        )
+        pr = report["prs"][0]
+        self.assertTrue(pr["needs_rebase"])
+        self.assertEqual(
+            pr["classification"], "clean",
+            f"stale PR adding a brand-new file should be clean; "
+            f"got {pr['classification']!r} violations={pr['violations']}",
+        )
+        self.assertFalse(
+            any("stale base path" in v for v in pr.get("violations", [])),
+            f"brand-new file must NOT be flagged as stale base path; "
+            f"got: {pr.get('violations')}",
+        )
+
+    def test_stale_pr_editing_non_measured_file_renamed_on_main_is_clean(self):
+        # M5-B P3 #4 case (d): a stale PR that edits a non-measured .md file
+        # which main renamed away is NOT a stale base path — .md is not a
+        # measured extension, so the ratchet never tracks it.
+        self.git("checkout", "-B", "main")
+        self.write("docs/guide.md", 20)
+        self.write("src/app.rs", 10)
+        self.write_baseline([])
+        self.track("docs/guide.md", "src/app.rs", "baseline.tsv")
+        self.commit("base: guide.md (non-measured) + app.rs")
+
+        self.git("checkout", "-b", "pr-stale-md")
+        self.write("docs/guide.md", 30)  # PR edits the .md file
+        head = self.commit_all("PR edits guide.md")
+
+        self.git("checkout", "main")
+        self.git("mv", "docs/guide.md", "docs/manual.md")
+        self.commit_all("main renames guide.md -> manual.md")
+
+        report = self.parse_json(
+            self.run_classifier(
+                [{"number": 974, "title": "stale md", "head_ref": "pr-stale-md",
+                  "head_sha": head, "commits": [head]}]
+            )
+        )
+        pr = report["prs"][0]
+        self.assertTrue(pr["needs_rebase"])
+        self.assertEqual(
+            pr["classification"], "clean",
+            f"stale PR editing a non-measured .md renamed on main should be clean; "
+            f"got {pr['classification']!r} violations={pr['violations']}",
+        )
+        self.assertFalse(
+            any("stale base path" in v for v in pr.get("violations", [])),
+            f"non-measured .md must NOT be flagged as stale base path; "
+            f"got: {pr.get('violations')}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
