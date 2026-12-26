@@ -1,4 +1,3 @@
-use super::bare_id_of;
 use super::MAX_NORMATIVE_DISTANCE;
 use crate::traits::SearchResult;
 

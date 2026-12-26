@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use lbug::{Connection, Database, SystemConfig};
-use oxrdf::{GraphName, GraphNameRef, NamedNode};
+#[cfg(test)]
+use oxrdf::GraphNameRef;
+use oxrdf::{GraphName, NamedNode};
 
 use crate::parser::ingest::{is_unpinned_own_target, split_scoped_id};
 use crate::store::ontology_catalog::{
@@ -22,6 +24,7 @@ use crate::traits::{
 };
 
 mod hygiene;
+#[cfg(test)]
 use self::hygiene::hygiene_meta;
 
 #[cfg(test)]
@@ -391,6 +394,7 @@ mod ontology;
 mod records;
 mod rows;
 mod search;
+#[cfg(test)]
 mod test_support;
 mod turn;
 mod vector_store;
@@ -409,24 +413,26 @@ pub fn reserve_normative_and_expansion_slots(
 #[cfg(test)]
 use self::alias_race_hook::pause_if_armed;
 #[cfg(test)]
+pub(crate) use self::turn::current_store_caller;
+#[cfg(test)]
 pub(crate) use self::turn::store_busy_error_for_test;
+#[cfg(test)]
+pub use self::turn::store_busy_message;
 #[cfg(test)]
 pub(crate) use self::turn::StoreCaller;
 #[cfg(test)]
 use self::turn::{
     annotate_store_busy, read_holder, TurnHolder, BUSY_WARN_INTERVAL, LONG_TURN_WARN, MAX_TAG_CHARS,
 };
-pub(crate) use self::turn::{
-    as_current_caller, current_store_caller, in_background, with_store_caller,
-};
-use self::turn::{
-    bounded, wait_for_turn, warn_if_still_held, HolderMark, HolderSlot, StoreTurn, READ_TURN_BUDGET,
-};
-pub use self::turn::{is_store_busy, store_busy_message, BusyRetry};
+pub(crate) use self::turn::{as_current_caller, in_background, with_store_caller};
+use self::turn::{bounded, HolderSlot, READ_TURN_BUDGET};
+pub use self::turn::{is_store_busy, BusyRetry};
 #[cfg(test)]
 pub use self::turn::{
     is_store_busy_pre_dispatch, StoreBusy, BUSY_READ_ATTEMPTS, BUSY_RETRY_WINDOW,
 };
+#[cfg(test)]
+use self::turn::{wait_for_turn, warn_if_still_held, HolderMark, StoreTurn};
 use self::wal_probe::{try_wal_pair_sizes, wal_pair_sizes, WalSide};
 
 use self::checkpoint::{
@@ -613,19 +619,27 @@ use self::files::LINKED_FILES_ID_BATCH;
 #[cfg(test)]
 use self::graph_read::fetch_related_subgraph;
 use self::graph_read::is_active_id;
+#[cfg(test)]
 use self::graph_read::related_links_query;
+#[cfg(test)]
 use self::graph_read::RELATED_FETCH_LIMIT;
 #[cfg(test)]
 use self::lexical::hydrate_lexical_hits;
+#[cfg(test)]
 use self::lexical::lexical_rows;
+#[cfg(test)]
 use self::lexical::revalidate_lexical_results;
 pub(crate) use self::lexical::revalidate_lexical_snapshot_page;
 pub(crate) use self::lexical::search_lexical_paged;
+#[cfg(test)]
 use self::lexical::take_lexical_row;
+#[cfg(test)]
 use self::lexical::LexicalHydrationOptions;
+#[cfg(test)]
 use self::lexical::RevalidateRequest;
 #[cfg(test)]
 use self::lexical::LEXICAL_ROWS_PER_TURN;
+#[cfg(test)]
 use self::lexical::MAX_LEXICAL_SCAN_ROWS;
 #[cfg(test)]
 use self::search::dot_product;
