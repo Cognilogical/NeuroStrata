@@ -3883,7 +3883,11 @@ pub(crate) async fn task_payload_without_retired_entries(
         maybe_global.into_iter().collect()
     } else {
         match store.get_many(&["global"], &maybe_global).await {
-            Ok(found) => found.into_iter().map(|(id, _)| id).collect(),
+            Ok(found) => found
+                .into_iter()
+                .filter(|(_, row)| qualifies_as_golden_rule("global", row))
+                .map(|(id, _)| id)
+                .collect(),
             Err(_) => {
                 unchecked = maybe_global.iter().cloned().collect();
                 maybe_global.into_iter().collect()
