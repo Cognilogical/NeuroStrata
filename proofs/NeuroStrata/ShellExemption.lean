@@ -1,8 +1,9 @@
 namespace NeuroStrata.ShellExemption
 
 /-- A total, deterministic model of the shell-exemption decision. The Rust
-    implementation in `src/formal_kernel.rs::evaluate_shell_exemption` is the
-    executable source of truth; this Lean counterpart exists to discharge the
+    implementation in `src/formal_kernel_shell.rs::evaluate_shell_exemption`
+    (re-exported by `src/formal_kernel.rs`) is the executable source of truth;
+    this Lean counterpart exists to discharge the
     totality and determinism obligations for the gate. It is a coarse token
     denylist. Rust applies the same tokens to the read-only heads
     (`has_denied_shell_token`), so `tail -f`, `grep -F` and `ls -d` stay under
