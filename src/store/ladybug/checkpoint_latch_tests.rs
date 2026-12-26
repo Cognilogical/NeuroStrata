@@ -23,7 +23,7 @@ async fn a_checkpoint_out_of_pool_is_not_retried() {
                     c.query(
                         "CREATE NODE TABLE M (id STRING, content STRING, meta STRING, emb FLOAT[256], PRIMARY KEY (id))",
                     )?;
-                    for start in (0..8000).step_by(2000) {
+                    for start in (0..16000).step_by(2000) {
                         c.query(&format!(
                             "UNWIND range({start}, {}) AS k CREATE (:M {{id: 'id' + string(k), \
                              content: 'content number ' + string(k) + ' lorem ipsum dolor sit amet', \
@@ -38,7 +38,7 @@ async fn a_checkpoint_out_of_pool_is_not_retried() {
                 .await
                 .unwrap();
     }
-    let store = LadybugStore::with_system_config(&path, 4, pool(32)).unwrap();
+    let store = LadybugStore::with_system_config(&path, 4, pool(8)).unwrap();
     store
             .with_conn(|c| {
                 // Many small transactions with no checkpoint between them.
@@ -102,6 +102,22 @@ async fn a_checkpoint_out_of_pool_is_not_retried() {
     // flat 1 MiB bound no longer fits. The latch behaviour this test
     // guards — failed checkpoints are not retried — is unchanged;
     // only the per-attempt cost grew.
+    //
+    // On lbug 0.24.1 the original fixture (8,000 seeded rows, 32 MB
+    // reopen pool) no longer exercises the latch at all: the engine
+    // checkpoints the whole WAL inside the pool, every attempt
+    // succeeds, and the count assertion above fails on its own
+    // premise. The fixture is recalibrated to 16,000 seeded rows and
+    // an 8 MB reopen pool — the smallest joint sizing at which the
+    // first checkpoint attempt genuinely exhausts the pool (rows
+    // alone at 32 MB or 16 MB, and the pool alone at 8,000 rows,
+    // each leave every attempt succeeding, measured with an
+    // instrumented sweep of this fixture). At the recalibrated
+    // sizing the measured growth over the 8 failed attempts is
+    // 0 bytes: the first attempt fails before it writes anything and
+    // the latch turns every later attempt into a skip. The bound
+    // keeps its form as an upper guard — growth beyond it would mean
+    // a retry wrote megabytes the latch exists to prevent.
     assert!(
         grown < 8 * 768 * 1024,
         "ladybug.db grew {grown} bytes over failed checkpoints"
