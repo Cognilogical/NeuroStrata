@@ -131,6 +131,7 @@ class FixtureTree(unittest.TestCase):
         self.write(
             STORE_ROOT,
             text(
+                "#[cfg(test)]",
                 "mod tests;",
                 "mod turn;",
                 "",
@@ -193,6 +194,94 @@ class FixtureTree(unittest.TestCase):
 class CleanTree(FixtureTree):
     """The whole tree passes, through both command forms."""
 
+    def mount_from_turn(self, claim=True):
+        doc = clean_areas()
+        if claim:
+            doc["areas"]["turn"]["mounted_test_modules"] = [
+                "src/store/ladybug/turn/link_tests.rs"
+            ]
+        self.build_clean(doc)
+        path = self.root / "src/store/ladybug/turn.rs"
+        path.write_text(
+            path.read_text(encoding="utf-8") + "\n#[cfg(test)]\nmod link_tests;\n",
+            encoding="utf-8",
+        )
+        self.write(
+            "src/store/ladybug/turn/link_tests.rs",
+            text("#[test]", "fn probe() {}"),
+        )
+        return run_cli("index", "--root", str(self.root), "--areas", str(self.areas_path),
+                       "--out", str(self.index_path))
+
+    def test_a_test_module_mounted_by_a_child_file_is_claimed_and_listed(self):
+        result = self.mount_from_turn()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        index = self.index_path.read_text(encoding="utf-8")
+        self.assertIn("src/store/ladybug/turn/link_tests.rs", index)
+
+    def test_an_unclaimed_mounted_test_module_fails(self):
+        result = self.mount_from_turn(claim=False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("unmapped test file", result.stdout + result.stderr)
+
+    def test_a_claim_that_nothing_mounts_fails(self):
+        doc = clean_areas()
+        doc["areas"]["turn"]["mounted_test_modules"] = ["src/store/ladybug/turn.rs"]
+        self.build_clean(doc)
+        result = run_cli("index", "--root", str(self.root), "--areas", str(self.areas_path),
+                         "--out", str(self.index_path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("unmapped test file", result.stdout + result.stderr)
+
+    def index_again(self):
+        return run_cli("index", "--root", str(self.root), "--areas", str(self.areas_path),
+                       "--out", str(self.index_path))
+
+    def test_a_mounted_test_module_listed_in_production_fails(self):
+        self.mount_from_turn()
+        doc = json.loads(self.areas_path.read_text(encoding="utf-8"))
+        doc["areas"]["turn"]["production"].append("src/store/ladybug/turn/link_tests.rs")
+        self.areas_path.write_text(json.dumps(doc), encoding="utf-8")
+        result = self.index_again()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("mounted test module", result.stdout + result.stderr)
+
+    def test_a_malformed_mounted_test_modules_entry_is_unusable_input(self):
+        for bad in (["src/store/ladybug/turn.rs", 42], "src/store/ladybug/turn.rs"):
+            doc = clean_areas()
+            doc["areas"]["turn"]["mounted_test_modules"] = bad
+            self.build_clean(doc)
+            result = self.index_again()
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_mount_inside_a_macro_body_is_not_a_mount(self):
+        self.mount_from_turn()
+        path = self.root / "src/store/ladybug/turn.rs"
+        source = path.read_text(encoding="utf-8").replace(
+            "#[cfg(test)]\nmod link_tests;\n",
+            "macro_rules! m ( () => ( #[cfg(test)] mod link_tests; ); );\n",
+        )
+        path.write_text(source, encoding="utf-8")
+        result = self.index_again()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("is not a mounted test module", result.stdout + result.stderr)
+
+    def test_a_mounted_module_in_its_own_folder_is_a_test_file(self):
+        doc = clean_areas()
+        doc["areas"]["turn"]["mounted_test_modules"] = [
+            "src/store/ladybug/turn/link_tests/mod.rs"
+        ]
+        self.build_clean(doc)
+        path = self.root / "src/store/ladybug/turn.rs"
+        path.write_text(
+            path.read_text(encoding="utf-8") + "\n#[cfg(test)]\nmod link_tests;\n",
+            encoding="utf-8",
+        )
+        self.write("src/store/ladybug/turn/link_tests/mod.rs", text("#[test]", "fn probe() {}"))
+        result = self.index_again()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_the_out_form_writes_the_index_and_exits_zero(self):
         self.build_clean()
         target = self.elsewhere / "store-index.md"
@@ -207,6 +296,14 @@ class CleanTree(FixtureTree):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(written.is_file())
+
+    def test_the_index_ends_with_one_newline(self):
+        self.build_clean()
+        result = run_cli("index", "--root", str(self.root), "--areas", str(self.areas_path),
+                         "--out", str(self.index_path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = self.index_path.read_bytes()
+        self.assertTrue(written.endswith(b"\n") and not written.endswith(b"\n\n"), written[-20:])
 
     def test_two_out_runs_are_byte_identical(self):
         self.build_clean()
@@ -307,6 +404,7 @@ class SharedAndModuleFiles(FixtureTree):
 TEST_SPELLINGS = (
     '#[tokio::test(flavor = "current_thread")]',
     "#[::tokio::test]",
+    "#[r#test]",
 )
 
 
@@ -377,6 +475,7 @@ class Mapping(FixtureTree):
         self.write(
             STORE_ROOT,
             text(
+                "#[cfg(test)]",
                 "mod tests;",
                 "mod turn;",
                 "",
@@ -456,6 +555,199 @@ class UnusableInput(FixtureTree):
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 2, output)
         self.assertTrue(output.strip(), "exit 2 must say why")
+
+
+class RootModuleScope(FixtureTree):
+    """Root test modules are root-scope `#[cfg(test)] mod name;` declarations."""
+
+    def test_a_nested_cfg_test_mod_is_not_a_root_test_module(self):
+        self.build_clean()
+        self.write(
+            STORE_ROOT,
+            text(
+                "#[cfg(test)]",
+                "mod tests;",
+                "mod turn;",
+                "",
+                "#[cfg(test)]",
+                "mod store_identity;",
+                "",
+                "mod outer {",
+                "    #[cfg(test)]",
+                "    mod hidden;",
+                "}",
+            ),
+        )
+        self.write(
+            "src/store/ladybug/outer/hidden.rs",
+            text("#[test]", "fn hidden_one() {}"),
+        )
+        doc = clean_areas()
+        doc["areas"]["store"]["production"].append("src/store/ladybug/outer/hidden.rs")
+        self.write_areas(doc)
+        self.assert_out_clean()
+
+    def test_a_listed_root_test_module_that_is_not_declared_fails(self):
+        self.build_clean()
+        doc = clean_areas()
+        doc["root_test_modules"].append("ghost")
+        self.write_areas(doc)
+        self.assert_out_rule("root test module not declared")
+
+    def test_a_cfg_test_comma_root_mod_is_a_root_test_module(self):
+        self.build_clean()
+        self.write(
+            STORE_ROOT,
+            text(
+                "#[cfg(test,)]",
+                "mod tests;",
+                "mod turn;",
+                "",
+                "#[cfg(test)]",
+                "mod store_identity;",
+            ),
+        )
+        self.assert_out_clean()
+
+    def test_a_raw_cfg_root_mod_is_a_root_test_module(self):
+        self.build_clean()
+        self.write(
+            STORE_ROOT,
+            text(
+                "#[r#cfg(test)]",
+                "mod tests;",
+                "mod turn;",
+                "",
+                "#[cfg(test)]",
+                "mod store_identity;",
+            ),
+        )
+        self.assert_out_clean()
+
+
+class UnscannableSources(FixtureTree):
+    """include! and #[path] hide source from the scanners: exit 2."""
+
+    def test_an_include_macro_in_the_store_tree_is_unusable(self):
+        self.build_clean()
+        self.write(
+            "src/store/ladybug/turn.rs",
+            text("pub fn turn_open() {}", 'include!("gen.rs");'),
+        )
+        result = self.run_out()
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, output)
+        self.assertIn("include!", output)
+        self.assertNotIn("Traceback", output)
+
+    def test_an_include_macro_inside_a_fn_body_is_unusable(self):
+        self.build_clean()
+        self.write(
+            "src/store/ladybug/turn.rs",
+            text("pub fn turn_open() -> i32 {", '    include!("gen.rs");', "    1", "}"),
+        )
+        result = self.run_out()
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, output)
+        self.assertIn("include!", output)
+
+    def test_a_path_attribute_in_the_store_tree_is_unusable(self):
+        self.build_clean()
+        self.write(
+            STORE_ROOT,
+            text(
+                "#[cfg(test)]",
+                '#[path = "tests.rs"]',
+                "mod tests;",
+                "mod turn;",
+                "",
+                "#[cfg(test)]",
+                "mod store_identity;",
+            ),
+        )
+        result = self.run_out()
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, output)
+        self.assertIn("#[path]", output)
+        self.assertNotIn("Traceback", output)
+
+
+class StrictJsonAreas(FixtureTree):
+    """A repeated key or non-UTF-8 areas file is exit 2 without a traceback."""
+
+    def test_a_repeated_key_in_the_areas_file_is_unusable(self):
+        self.build_clean()
+        doc = json.dumps(clean_areas(), indent=2) + "\n"
+        self.write(AREAS, doc.replace('"schema_version": 1', '"schema_version": 1, "schema_version": 2', 1))
+        result = self.run_out()
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, output)
+        self.assertIn("repeated", output)
+        self.assertNotIn("Traceback", output)
+
+    def test_a_non_utf8_areas_file_is_unusable(self):
+        self.build_clean()
+        self.areas_path.write_bytes(b'{"schema_version": 1, "areas": {}, "m": "\xff"}')
+        result = self.run_out()
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 2, output)
+        self.assertNotIn("Traceback", output)
+
+
+class ModuleRootRuleNames(FixtureTree):
+    """A test attribute in the module root is `test in module root`."""
+
+    def test_a_test_attribute_in_the_module_root_fails_under_its_own_rule(self):
+        self.build_clean()
+        self.write(MODULE_ROOT, text("#[test]", "fn root_test() {}"))
+        self.assert_rule(self.run_out(), 1, "test in module root")
+
+    def test_a_module_root_over_the_byte_limit_fails(self):
+        self.build_clean()
+        self.write(MODULE_ROOT, "x" * (BYTE_LIMIT + 1) + "\n")
+        self.assert_out_rule("oversize")
+
+
+class UntestedNameKinds(FixtureTree):
+    """`refused untested` also collects macro_rules! and union names."""
+
+    def untested_tree(self, legacy_source, test_source):
+        self.build_clean()
+        self.write("src/store/ladybug/legacy.rs", legacy_source)
+        self.write("src/store/ladybug/tests/turn/one.rs", test_source)
+        doc = clean_areas()
+        doc["areas"]["turn"]["untested"] = [
+            {"path": "src/store/ladybug/legacy.rs", "reason": "no test names it"}
+        ]
+        self.write_areas(doc)
+
+    def test_a_macro_rules_name_named_by_a_test_is_refused(self):
+        self.untested_tree(
+            text("macro_rules! legacy_marker {", "    () => {};", "}"),
+            text("#[test]", "fn turn_one_marks_the_area() {", "    legacy_marker!();", "}"),
+        )
+        self.assert_out_rule("refused untested")
+
+    def test_a_union_name_named_by_a_test_is_refused(self):
+        self.untested_tree(
+            text("pub union LegacyUnion {", "    a: u32,", "    b: f32,", "}"),
+            text("#[test]", "fn turn_one_marks_the_area() {", "    let u: LegacyUnion;", "}"),
+        )
+        self.assert_out_rule("refused untested")
+
+
+class RootTestModuleFileInProduction(FixtureTree):
+    """A root test module's file may not be listed in production."""
+
+    def test_a_root_test_module_file_listed_in_production_fails(self):
+        self.build_clean()
+        doc = clean_areas()
+        doc["areas"]["store"]["production"].append("src/store/ladybug/store_identity.rs")
+        self.write_areas(doc)
+        result = self.run_out()
+        output = result.stdout + result.stderr
+        self.assert_rule(result, 1, "unmapped production")
+        self.assertIn("store_identity", output)
 
 
 if __name__ == "__main__":

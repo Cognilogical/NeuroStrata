@@ -33,11 +33,29 @@ only; checks never run cargo.
 from __future__ import annotations
 
 import argparse
-import json
+import importlib.util
 import sys
 from pathlib import Path
 
 TEST_SUFFIX = ": test"
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def _load_attrs():
+    """The shared strict-JSON loader, imported by path (python3 -I scripts/..)."""
+    module = sys.modules.get("store_rust_attrs")
+    if module is not None:
+        return module
+    spec = importlib.util.spec_from_file_location(
+        "store_rust_attrs", SCRIPT_DIR / "store_rust_attrs.py"
+    )
+    if spec is None or spec.loader is None:
+        raise FileNotFoundError(f"cannot import store_rust_attrs: {SCRIPT_DIR}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["store_rust_attrs"] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 class UnusableInput(Exception):
@@ -48,15 +66,20 @@ def load_list(path: str, *, allow_empty: bool) -> list[str]:
     """Parse a cargo `-- --list` capture into test names.
 
     Only lines ending in `: test` carry a name; the suffix is stripped and
-    every other line (cargo's count footer) is ignored.
+    every other line (cargo's count footer) is ignored. The file must be
+    valid UTF-8.
     """
     file = Path(path)
     if not file.is_file():
         raise UnusableInput(f"missing list: {path}")
     try:
-        text = file.read_text(encoding="utf-8")
+        raw = file.read_bytes()
     except OSError as exc:
         raise UnusableInput(f"cannot read list {path}: {exc}") from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise UnusableInput(f"list {path} is not valid UTF-8: {exc}") from exc
 
     names: list[str] = []
     for line in text.splitlines():
@@ -75,14 +98,15 @@ def load_list(path: str, *, allow_empty: bool) -> list[str]:
 
 
 def load_map(path: str) -> dict[str, str]:
-    """Load the rename map and return its `renames` object."""
+    """Load the rename map and return its `renames` object (strict JSON)."""
     file = Path(path)
     if not file.is_file():
         raise UnusableInput(f"missing map: {path}")
+    attrs = _load_attrs()
     try:
-        document = json.loads(file.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
-        raise UnusableInput(f"malformed map {path}: {exc}") from exc
+        document = attrs.load_strict_json(file, "map")
+    except attrs.StrictJsonError as exc:
+        raise UnusableInput(str(exc)) from exc
 
     if not isinstance(document, dict) or "renames" not in document:
         raise UnusableInput(f"malformed map {path}: missing 'renames'")
@@ -109,8 +133,12 @@ def verify(
     old_set = set(old_names)
     new_set = set(new_names)
 
-    # Each old name has one entry.
-    for name in old_names:
+    # Each old name has one entry — runnable and ignored alike.
+    seen_olds: set[str] = set()
+    for name in list(old_names) + list(old_ignored):
+        if name in seen_olds:
+            continue
+        seen_olds.add(name)
         if name not in renames:
             errors.append(f"unmapped: {name}")
 
@@ -135,9 +163,15 @@ def verify(
         if target is not None and target not in new_set:
             errors.append(f"dropped: {old} -> {target}")
 
-    # Every new name is some target.
+    # Every new name is some target — runnable and ignored alike, so a
+    # new-ignored name no entry targets is `added` even when it is absent
+    # from the runnable list.
     targets = set(renames.values())
-    for name in new_names:
+    seen_new: set[str] = set()
+    for name in list(new_names) + list(new_ignored):
+        if name in seen_new:
+            continue
+        seen_new.add(name)
         if name not in targets:
             errors.append(f"added: {name}")
 
