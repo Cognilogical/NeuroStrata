@@ -18,6 +18,7 @@ import {
   resolveConfig,
   resolveHookProjectDir,
   resolveProjectRoot,
+  recordWorkingSetFrameDelivered,
   runWorkingSetTurnBoundary,
   stampHarnessSessionId,
   upsertWorkingSetFrame,
@@ -701,8 +702,20 @@ function createOpenClawShim() {
         )
         // Deliver only when the boundary says the frame went out: a turn
         // that changed nothing must not rewrite the sink (F0595).
-        if (result.changed && result.frame)
+        if (result.changed && result.frame) {
           upsertWorkingSetFrame(turn, result.frame)
+          // The delivered rules mark moves the window of rules that do not
+          // fit, so each later turn shows the next ones whole.
+          await recordWorkingSetFrameDelivered(
+            scope,
+            result.goldenFingerprint,
+            {
+              // This host reports no compaction or clear: after the last
+              // window the rules start over, so none stays out of view.
+              wrapAtRest: true
+            }
+          )
+        }
       } catch {
         // Turn-boundary GC is fail-soft.
       }

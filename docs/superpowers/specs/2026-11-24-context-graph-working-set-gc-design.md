@@ -24,7 +24,8 @@ NeuroStrata changes the memory hierarchy:
 - A deterministic Generational Garbage Collector performs mark, sweep,
   pointer stubbing, and page-fault re-expansion without model calls.
 
-The rendered working set has a fixed `4096` UTF-8-byte cap. Full memory and
+The rendered working set has a fixed `4096` UTF-8-byte cap for every line
+that is not a Golden Rule (whole rules may pass it, §11.1). Full memory and
 graph evidence remains in the persistent heap. Eviction removes full content
 from L1, never from LadybugDB. Per-turn collection work is independent of
 transcript length: non-immortal collections are capped, and the immortal prefix
@@ -160,7 +161,7 @@ harness event
   -> mark touched roots and resolve page faults through ReBAC-filtered reads
   -> record eligible inspection output (the result itself stays whole)
   -> run deterministic mark-sweep
-  -> render one frame <= 4096 UTF-8 bytes
+  -> render one frame <= 4096 UTF-8 bytes beside its whole rules
   -> atomically merge working_set into active_session.json
   -> replace or emit the frame only when its fingerprint changes
 ```
@@ -218,7 +219,7 @@ stubs, tool stubs, and digests are reconstructible or safely forgettable.
 removes both, and a tool stub never remains without its digest.
 
 The immortal set is bounded by the active session's Golden Rule list, not by
-transcript length. Frame overflow uses the manifest projection in §11.1.
+transcript length. Frame overflow uses the rule window in §11.1.
 
 ### 6.3 Core Interfaces
 
@@ -621,7 +622,9 @@ Validation rules:
 - Numeric fields are non-negative safe integers bounded by `u32::MAX`.
 - `max_frame_bytes` must equal `4096`; no other value is accepted.
 - `max_idle_turns` is `0..30`; default `3`.
-- `used_frame_bytes <= 4096`.
+- `used_frame_bytes` is a `u32`. It passes 4,096 only when a whole Golden
+  Rule leads the frame (step 6 of §11.1); state with such a count is still
+  valid and saved.
 - `active_turn_id` is null or a control-free string of at most 128 UTF-8 bytes.
 - `recent_event_ids` has at most 128 unique control-free strings, each at most
   256 UTF-8 bytes, ordered newest first.
@@ -1012,16 +1015,20 @@ Rules:
 4. Add a line only when it fits completely. Continue scanning so a smaller
    subsequent line may use unused space.
 5. Shorten a pinned or young summary before omitting its line.
-6. If immortal content alone exhausts the frame, shorten each rule projection
-   while retaining its stable ID. If minimum projections still do not fit, emit
-   one deterministic manifest line:
-
-```text
-[NeuroStrata Golden Rule Manifest] count=<N> | ids_sha256=<64hex> | expand:neurostrata_get_snapshot
-```
-
-7. Never emit a frame larger than `4096` UTF-8 bytes.
-8. Fingerprint is SHA-256 over the exact final frame UTF-8 bytes.
+6. If the rules do not all fit, show a window of whole rules in list order
+   and name the rest in a `[NeuroStrata Golden Rules Not Shown]` line; a rule
+   is never shortened (superseded: this step used to shorten each rule
+   projection, and later fell back to a `[NeuroStrata Golden Rule Manifest]`
+   line, now removed). The window always leads with one whole rule, even
+   when that rule alone passes the budget, and the next window starts after
+   the last rule shown (`wsDecideRuleWindow`).
+7. The `4096` UTF-8 byte budget bounds every line that is not a rule: a frame
+   passes it only by the whole rules it carries. When the task headers alone
+   overflow, they are dropped for that frame, never a rule.
+8. Fingerprint is SHA-256 over the exact final frame UTF-8 bytes. A lean
+   render (`omitGoldenRules`) returns the full frame's fingerprint, so leaving
+   out rules already delivered does not change the frame's identity; the
+   injection gate records the SHA-256 of the lean text it sends.
 
 Immortal means retained in working state. Frame projection may be compacted;
 the node is never demoted or removed.
@@ -1046,20 +1053,20 @@ state (`task_header`, `PinnedRoot`, `YoungGen`, `edges`, `EvictedStub`,
 - Contains zero turn counters, zero epoch counters, and zero task headers so
   its UTF-8 bytes and SHA-256 `fingerprint` are invariant across turns unless
   the Golden Rule set itself changes.
-- Bounded to `WORKING_SET_TIER0_MAX_BYTES = 3072` UTF-8 bytes. The other 1,024
-  bytes of the frame limit are kept for the task header and the handoff line;
-  header values are bounded after escaping, so an escape-heavy header cannot
-  spend the handoff's share. Roots, young gen, edges and stubs get what is
-  left, which can be nothing.
-- Each rule is shown whole, in list order, and the choice does not rotate, so
-  the text stays identical between calls. One line names those that do not fit:
+- Carries every rule the session file holds, whole, with no byte cap. Only
+  `WORKING_SET_TIER0_MAX_BYTES = 3072` of it is charged to the delta frame,
+  so the other 1,024 bytes of the frame limit stay for the task header and
+  the handoff line; header values are bounded after escaping, so an
+  escape-heavy header cannot spend the handoff's share. Roots, young gen,
+  edges and stubs get what is left, which can be nothing.
+- Each rule is shown whole, in list order, and the text stays identical
+  between calls. One line names the rules the session file names or counts
+  but does not carry:
   `[NeuroStrata Golden Rules Not Shown] count=<N> | ids:<id>,... | expand:<...>`.
   The `ids:` manifest is capped at `GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512`
-  UTF-8 bytes and ends with `...` when capped. `expand:` names
-  `neurostrata_get_memory (namespace <ns>, else global)` when every listed id is
-  a fetchable memory id, `neurostrata_get_snapshot` when every listed id is
-  opaque (or the manifest is capped), and both with per-tool counts when the
-  manifest mixes fetchable memory ids and ids only a snapshot explains.
+  UTF-8 bytes and ends with `...` when capped. `expand:` always names
+  `neurostrata_get_snapshot`, which sends every rule whole; an id alone does
+  not say which namespace holds the rule, so the line names no lookup by id.
 
 2. **`renderWorkingSetDeltaFrame(state, activeSession, options)`**:
    - Canonical layout when `omitImmortalRules: true`:
@@ -1076,8 +1083,9 @@ state (`task_header`, `PinnedRoot`, `YoungGen`, `edges`, `EvictedStub`,
 [NeuroStrata End Active Context]
 ```
 
-- Bounded so `tier0.usedBytes + delta.usedBytes <= WORKING_SET_MAX_FRAME_BYTES`
-  (`4096` UTF-8 bytes).
+- Bounded so the delta's lines that are not rules, plus the 3,072 bytes
+  charged for tier 0, stay within `WORKING_SET_MAX_FRAME_BYTES` (`4096` UTF-8
+  bytes); rules are never cut to fit.
 
 ### 11.3 Tier 1 Quantized Stride Window Folding (`projectWorkingSetMessages`)
 
@@ -1497,7 +1505,8 @@ The core suite verifies:
 - a non-fitting or failed expansion remains a stub;
 - age `3` retains and age `4` demotes with default TTL;
 - pressure demotion reduces charged bytes and preserves current pinned roots;
-- rendered UTF-8 frame length never exceeds `4096`;
+- rendered UTF-8 frame length never exceeds `4096` except by whole Golden
+  Rules;
 - unchanged fingerprints cause no event mutation or hook context;
 - changed fingerprints replace exactly one mutable prior frame;
 - every read result stays whole, repeats included;
@@ -1539,7 +1548,8 @@ Installer tests verify:
 2. Rust and Lean emit identical ordered `3833`-row parity output.
 3. The TypeScript mirror matches the Rust decision table on the full boundary
    corpus.
-4. Every rendered frame is at most `4096` UTF-8 bytes.
+4. Every rendered frame is at most `4096` UTF-8 bytes, except by the whole
+   Golden Rules it carries.
 5. Golden Rules and the active-task header are never demoted or removed.
 6. Page-fault re-expansion restores full young-generation content through
    ReBAC-filtered daemon reads.

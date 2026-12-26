@@ -1020,6 +1020,16 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "let producer = tokio::task::spawn_blocking(move || {",
             "the blocking producer walks and parses files",
         ),
+        (
+            "src/task/tests/ruling_nudge_tests.rs",
+            "std::thread::spawn(move || {",
+            "a test thread with its own runtime, to show hooks stay per runtime",
+        ),
+        (
+            "src/task/tests/ruling_nudge_tests.rs",
+            "tokio::spawn(async move {",
+            "a test double that clears its busy flag after a delay",
+        ),
     ];
 
 /// Child modules a file declares as `#[cfg(test)] mod name;`. Their files are
