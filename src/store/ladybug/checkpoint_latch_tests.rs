@@ -69,6 +69,8 @@ async fn a_checkpoint_out_of_pool_is_not_retried() {
             failed_writes += 1;
         }
     }
+    let cfg = crate::storage::StorageHygieneConfig::default();
+    let status_before = crate::storage::compute_storage_status(&path, &cfg);
     let mut failed_checkpoints = 0;
     for _ in 0..4 {
         if store.checkpoint().await.is_err() {
@@ -84,6 +86,7 @@ async fn a_checkpoint_out_of_pool_is_not_retried() {
             failed_checkpoints += 1;
         }
     }
+    let status_after = crate::storage::compute_storage_status(&path, &cfg);
     let grown = size() - before;
     eprintln!(
         "grew {grown} bytes; {failed_writes} writes and {failed_checkpoints} checkpoints failed"
@@ -91,6 +94,34 @@ async fn a_checkpoint_out_of_pool_is_not_retried() {
     assert_eq!(
         failed_checkpoints, 8,
         "the WAL fit the pool; nothing was tested"
+    );
+    assert!(
+        store.checkpoints.is_stopped(),
+        "the first failed checkpoint must latch"
+    );
+    assert!(
+        status_after.checkpoints_stopped,
+        "status must report the latch"
+    );
+    assert_eq!(
+        status_after.checkpoint_failures,
+        status_before.checkpoint_failures + 1,
+        "only the first attempt may fail; the latch turns the rest into skips"
+    );
+    assert_eq!(
+        status_after.checkpoint_skips,
+        status_before.checkpoint_skips + 7,
+        "the seven latched attempts must be counted as skips"
+    );
+    assert_eq!(
+        setting(&store, "auto_checkpoint").await,
+        "false",
+        "the latch must turn auto-checkpoint off"
+    );
+    assert_eq!(
+        setting(&store, "force_checkpoint_on_close").await,
+        "false",
+        "the latch must turn checkpoint-on-close off"
     );
     assert!(
         failed_writes <= 1,

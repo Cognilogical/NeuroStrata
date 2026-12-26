@@ -219,13 +219,10 @@ fn a_failed_open_classifies_a_removed_side_as_a_loss_and_a_surviving_side_as_not
 /// not a replay.
 #[test]
 fn a_failed_lenient_replay_that_kept_a_proven_commit_is_a_loss() {
-    let verdict = classify_pair_after_failed_lenient_replay(
-        WalPairObservation::new(
-            SideObservation::empty(),
-            side(942, 942, Some(scan_with_commit())),
-        ),
-        AppliedRecords::None,
-    );
+    let verdict = classify_pair_after_failed_lenient_replay(WalPairObservation::new(
+        SideObservation::empty(),
+        side(942, 942, Some(scan_with_commit())),
+    ));
     assert_eq!(
         verdict,
         WalAccounting::CommittedLost {
@@ -236,21 +233,73 @@ fn a_failed_lenient_replay_that_kept_a_proven_commit_is_a_loss() {
     assert!(!verdict.may_proceed(), "a lost commit must never proceed");
 }
 
-/// `#1030`: the failed-lenient rule fires only when the emulation says
-/// the engine applied nothing. A positive applied count keeps the
-/// replay verdict.
+/// `#1030` F2: a kept **active** side whose walk proves a commit is a
+/// committed loss too; the failed-lenient guard is not frozen-only.
 #[test]
-fn a_failed_lenient_replay_with_an_applied_record_is_still_a_replay() {
-    let verdict = classify_pair_after_failed_lenient_replay(
-        WalPairObservation::new(
-            SideObservation::empty(),
-            side(942, 942, Some(scan_with_commit())),
-        ),
-        AppliedRecords::AtLeastOne,
+fn a_failed_lenient_replay_on_a_kept_active_side_is_a_loss() {
+    let verdict = classify_pair_after_failed_lenient_replay(WalPairObservation::new(
+        side(942, 942, Some(scan_with_commit())),
+        SideObservation::empty(),
+    ));
+    assert_eq!(
+        verdict,
+        WalAccounting::CommittedLost {
+            pre_bytes: 942,
+            sides: SideSet::ACTIVE
+        }
     );
-    assert!(
-        matches!(verdict, WalAccounting::Replayed { .. }),
-        "an applied record is positive evidence of a replay: {verdict:?}"
+    assert!(!verdict.may_proceed(), "a lost commit must never proceed");
+}
+
+/// `#1030` F2: a frozen side removed after an observed CHECKPOINT is a
+/// replay, but a kept active side whose walk proves a commit still outranks
+/// it as a committed loss.
+#[test]
+fn a_kept_active_commit_outranks_a_frozen_checkpoint_replay() {
+    let verdict = classify_pair_after_failed_lenient_replay(WalPairObservation::new(
+        side(942, 942, Some(scan_with_commit())),
+        side(942, 0, Some(scan_with_checkpoint())),
+    ));
+    assert_eq!(
+        verdict,
+        WalAccounting::CommittedLost {
+            pre_bytes: 942,
+            sides: SideSet::ACTIVE
+        }
+    );
+}
+
+/// `#1030` F2: a mixed pair with a foreign side and a kept side whose walk
+/// proves a commit is a committed loss, not a foreign-only quarantine.
+#[test]
+fn a_kept_commit_outranks_a_foreign_peer() {
+    let mixed = classify_pair_after_failed_lenient_replay(WalPairObservation::new(
+        foreign_side(942, 942),
+        side(942, 942, Some(scan_with_commit())),
+    ));
+    assert_eq!(
+        mixed,
+        WalAccounting::CommittedLost {
+            pre_bytes: 942,
+            sides: SideSet::FROZEN
+        }
+    );
+}
+
+/// A lone foreign side with no kept proven commit stays a foreign WAL for
+/// arm D's quarantine.
+#[test]
+fn a_solo_foreign_side_stays_a_foreign_wal() {
+    let verdict = classify_pair_after_failed_lenient_replay(WalPairObservation::new(
+        SideObservation::empty(),
+        foreign_side(942, 942),
+    ));
+    assert_eq!(
+        verdict,
+        WalAccounting::ForeignWal {
+            pre_bytes: 942,
+            sides: SideSet::FROZEN
+        }
     );
 }
 
@@ -258,13 +307,10 @@ fn a_failed_lenient_replay_with_an_applied_record_is_still_a_replay() {
 /// accounting may refuse over.
 #[test]
 fn a_failed_lenient_replay_that_kept_no_commit_is_still_a_replay() {
-    let verdict = classify_pair_after_failed_lenient_replay(
-        WalPairObservation::new(
-            SideObservation::empty(),
-            side(942, 942, Some(scan_no_commit())),
-        ),
-        AppliedRecords::None,
-    );
+    let verdict = classify_pair_after_failed_lenient_replay(WalPairObservation::new(
+        SideObservation::empty(),
+        side(942, 942, Some(scan_no_commit())),
+    ));
     assert!(
         matches!(verdict, WalAccounting::Replayed { .. }),
         "no proved commit, no loss: {verdict:?}"
@@ -276,21 +322,102 @@ fn a_failed_lenient_replay_that_kept_no_commit_is_still_a_replay() {
 /// proved commit, the same bar the removed-WAL table uses.
 #[test]
 fn a_failed_lenient_replay_cannot_prove_a_checksums_off_commit() {
-    let verdict = classify_pair_after_failed_lenient_replay(
-        WalPairObservation::new(
-            SideObservation::empty(),
-            side(942, 942, Some(scan_checksums_off_commit())),
-        ),
-        AppliedRecords::None,
-    );
+    let verdict = classify_pair_after_failed_lenient_replay(WalPairObservation::new(
+        SideObservation::empty(),
+        side(942, 942, Some(scan_checksums_off_commit())),
+    ));
     assert!(
         matches!(verdict, WalAccounting::Replayed { .. }),
         "a checksums-off commit is seen, never proved: {verdict:?}"
     );
 }
 
+/// `#1030` F3: a walk that saw a commit frame but cannot prove it -- a
+/// corrupt tail, or a checksums-on walk whose frames did not all verify --
+/// must refuse rather than fall through to `Replayed`. Monotonicity: adding
+/// a commit or a corrupt tail can never turn a refusal into a proceed.
+#[test]
+fn a_failed_lenient_replay_is_monotone_over_checksums_tail_and_commit() {
+    let rows: [(&str, bool, bool, bool, &str); 8] = [
+        (
+            "checksums-on clean no-commit",
+            true,
+            false,
+            false,
+            "replayed",
+        ),
+        (
+            "checksums-on clean commit",
+            true,
+            false,
+            true,
+            "committed_lost",
+        ),
+        (
+            "checksums-on corrupt no-commit",
+            true,
+            true,
+            false,
+            "unknown",
+        ),
+        ("checksums-on corrupt commit", true, true, true, "unknown"),
+        (
+            "checksums-off clean no-commit",
+            false,
+            false,
+            false,
+            "replayed",
+        ),
+        ("checksums-off clean commit", false, false, true, "replayed"),
+        (
+            "checksums-off corrupt no-commit",
+            false,
+            true,
+            false,
+            "unknown",
+        ),
+        ("checksums-off corrupt commit", false, true, true, "unknown"),
+    ];
+    let mut results = Vec::new();
+    for (name, checksums, corrupt_tail, commit, expected) in rows {
+        let mut types = vec![BEGIN_TRANSACTION_RECORD_TYPE];
+        if commit {
+            types.push(COMMIT_RECORD_TYPE);
+        }
+        if corrupt_tail {
+            types.push(0xAA);
+        }
+        let scan = scan_wal(&wal(checksums, &types));
+        let verdict = classify_pair_after_failed_lenient_replay(WalPairObservation::new(
+            SideObservation::empty(),
+            side(942, 942, Some(scan)),
+        ));
+        assert_eq!(verdict.slug(), expected, "{name}");
+        results.push(verdict.slug());
+    }
+    let refuses = |slug: &str| !matches!(slug, "replayed" | "nothing_committed");
+    for base in [0usize, 4] {
+        for (no_commit, commit) in [(0, 1), (2, 3)] {
+            if refuses(results[base + no_commit]) {
+                assert!(
+                    refuses(results[base + commit]),
+                    "adding a commit turned a refusal into a proceed"
+                );
+            }
+        }
+        for (clean, corrupt) in [(0, 2), (1, 3)] {
+            if refuses(results[base + clean]) {
+                assert!(
+                    refuses(results[base + corrupt]),
+                    "adding a corrupt tail turned a refusal into a proceed"
+                );
+            }
+        }
+    }
+}
+
 /// `#1030`: on removed sides (`post == 0`) the failed-lenient table agrees
-/// with the pair table for every evidence x applied combination -- the
+/// with the pair table (which receives [`AppliedRecords::None`]) -- the
 /// new rule is guarded to kept sides only, so removed-WAL verdicts do
 /// not drift.
 #[test]
@@ -304,21 +431,14 @@ fn the_failed_lenient_table_agrees_with_the_pair_table_on_removed_sides() {
         scan_unattributable(),
         scan_torn_no_commit(),
     ];
-    let applieds = [
-        AppliedRecords::None,
-        AppliedRecords::AtLeastOne,
-        AppliedRecords::Unavailable,
-    ];
     for scan in scans {
-        for applied in applieds {
-            let make_pair =
-                || WalPairObservation::new(SideObservation::empty(), side(942, 0, Some(scan)));
-            assert_eq!(
-                classify_pair_after_failed_lenient_replay(make_pair(), applied),
-                classify_pair_with_applied(make_pair(), applied),
-                "removed sides must not drift (scan {scan:?}, applied {applied:?})"
-            );
-        }
+        let make_pair =
+            || WalPairObservation::new(SideObservation::empty(), side(942, 0, Some(scan)));
+        assert_eq!(
+            classify_pair_after_failed_lenient_replay(make_pair()),
+            classify_pair_with_applied(make_pair(), AppliedRecords::None),
+            "removed sides must not drift (scan {scan:?})"
+        );
     }
 }
 
@@ -524,11 +644,20 @@ fn scan_calls_an_unknown_record_type_corrupt() {
 }
 
 #[test]
-fn scan_keeps_a_proven_commit_when_the_tail_is_corrupt() {
+fn scan_keeps_commit_evidence_but_not_proof_when_the_tail_is_corrupt() {
     let scan = scan_wal(&wal(true, &[1, 2, 0xAA]));
     assert_eq!(scan.commits, 1);
     assert_eq!(scan.tail, WalTail::Corrupt);
     assert_eq!(scan.commit_evidence(), CommitEvidence::Some);
+    assert_eq!(scan.frames_parsed, 2);
+    assert_eq!(
+        scan.verified_frames, 3,
+        "the corrupt frame's trailer verified before its type was rejected"
+    );
+    assert!(
+        !scan.proved_commit(),
+        "a corrupt tail makes the commit evidence unprovable (#1030 F3)"
+    );
 }
 
 #[test]

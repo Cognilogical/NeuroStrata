@@ -1046,19 +1046,35 @@ fn classify_side_with(
         };
     }
     // A lenient replay that *failed* applied nothing the accounting may
-    // claim as a replay (`#1030`): a side that kept its bytes, whose own scan
-    // proves a commit, with an emulated applied count of `None`, is a
-    // committed loss. Survival of the bytes after a failed replay is not
-    // evidence of a replay. The `post > 0` guard keeps every removed side on
-    // exactly the path it takes today, and `proved_commit()` cannot hold for
-    // an unattributable or checksums-off scan, so those cases fall through
-    // unchanged.
-    if failed_lenient_replay
-        && post > 0
-        && matches!(applied, AppliedRecords::None)
-        && scan.proved_commit()
-    {
-        return SideVerdict::CommittedLost { pre_bytes: pre };
+    // claim as a replay (`#1030`): a side that kept its bytes and whose own
+    // scan proves a commit is a committed loss. Survival of the bytes after
+    // a failed replay is not evidence of a replay. The `post > 0` guard keeps
+    // every removed side on exactly the path it takes today, and
+    // `proved_commit()` cannot hold for an unattributable or checksums-off
+    // scan, so those cases fall through unchanged.
+    if failed_lenient_replay && post > 0 {
+        if scan.proved_commit() {
+            return SideVerdict::CommittedLost { pre_bytes: pre };
+        }
+        // `#1030` F3: a walk that saw a commit frame but cannot prove it — a
+        // corrupt tail, or a checksums-on scan whose frames did not all
+        // verify — must refuse rather than fall through to `Replayed`. A
+        // sound checksums-off walk stays on the replay path below: a
+        // checksums-off WAL never proves a commit.
+        if matches!(evidence, CommitEvidence::Some)
+            && (matches!(scan.tail, WalTail::Corrupt)
+                || matches!(
+                    scan.header,
+                    HeaderRead::Readable {
+                        checksums: true,
+                        ..
+                    }
+                ))
+        {
+            return SideVerdict::Unknown {
+                reason: UnknownReason::UnverifiableWal,
+            };
+        }
     }
     match (evidence, post) {
         (CommitEvidence::Unknown, _) => SideVerdict::Unknown {
@@ -1323,32 +1339,31 @@ pub fn classify_pair_after_failed_open(
 /// Measures both sides **after a failed lenient replay** (`#1030`).
 ///
 /// A lenient replay that *failed* applied nothing the accounting may claim
-/// as a replay. A side that kept its bytes, whose own scan **proves** a
-/// commit, with an emulated applied count of [`AppliedRecords::None`], is a
-/// committed loss: the engine's refusal to replay (lbug 0.24, LadybugDB
-/// #1719/#1790) keeps the WAL, and survival of the bytes after a *failed*
-/// replay is not evidence of a replay.
+/// as a replay, so this entry point always classifies with
+/// [`AppliedRecords::None`]. A side that kept its bytes and whose own scan
+/// **proves** a commit is a committed loss: the engine's refusal to replay
+/// (lbug 0.24, LadybugDB #1719/#1790) keeps the WAL, and survival of the
+/// bytes after a *failed* replay is not evidence of a replay.
 ///
-/// The signal is per-side, from that side's own scan. A checksums-off WAL
-/// never proves a commit, so it is never converted by this entry point. A
-/// side that lost every byte is classified exactly as in
-/// [`classify_pair_with_applied`]: the removed-WAL kernel table is reached
-/// on the same terms there.
-pub fn classify_pair_after_failed_lenient_replay(
-    pair: WalPairObservation,
-    applied: AppliedRecords,
-) -> WalAccounting {
+/// Each side contributes its own pre-replay scan evidence; there is no
+/// pair-level applied signal, so a proven commit on one side can never turn
+/// the other side's loss into a replay. A checksums-off WAL never proves a
+/// commit, so it is never converted by this entry point. A side that lost
+/// every byte is classified exactly as in [`classify_pair_with_applied`] with
+/// [`AppliedRecords::None`]: the removed-WAL kernel table is reached on the
+/// same terms there.
+pub fn classify_pair_after_failed_lenient_replay(pair: WalPairObservation) -> WalAccounting {
     fold_side_verdicts(
         classify_side_with(
             pair.active,
             pair.consumed.covers(WalSide::Active),
-            applied,
+            AppliedRecords::None,
             true,
         ),
         classify_side_with(
             pair.frozen,
             pair.consumed.covers(WalSide::Frozen),
-            applied,
+            AppliedRecords::None,
             true,
         ),
     )
