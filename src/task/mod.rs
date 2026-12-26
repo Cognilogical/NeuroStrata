@@ -16,6 +16,8 @@ pub mod machine;
 pub mod precheck;
 pub mod push_namespaces;
 pub mod receipt;
+mod receipt_renewal;
+pub use receipt_renewal::record_tool_receipt_renewing_in;
 pub mod resolve;
 pub mod routing;
 pub mod session_events;
@@ -8354,13 +8356,9 @@ async fn record_graph_query_inner(
             guard.push((ns.clone(), tool_name.to_string(), query_hint.to_string()));
         }
     }
-    // This runs on every graph-first lookup. It used to list the WHOLE
-    // namespace each time (+50 to +300 MB per call in the daemon log); name only the rows it needs: the task rows, the
-    // registry row by its fixed id, and directory rows only when the registry
-    // row has no project root.
-    let Ok(rows) = store.list(&ns, None, Some("task")).await else {
-        return;
-    };
+    // This runs on every graph-first lookup, so it reads only the rows it
+    // needs: the registry row by its fixed id, directory rows only when the
+    // registry row has no project root, and the task rows only to count.
     let now = chrono::Utc::now().timestamp();
     // A search hint is free text written to the task's recent_queries stamp
     // and the session ledger. The #411 amendment scrubs free text rather than
@@ -8446,6 +8444,19 @@ async fn record_graph_query_inner(
     // under the per-task claim lock from the claim path so concurrent dispatches
     // cannot lose increments across their `.await` points.
     if count_task {
+        // A failed listing skips only the count; the ledger row below is
+        // still written, so the pre-commit check keeps the lookup.
+        let rows = match store.list(&ns, None, Some("task")).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(
+                    namespace = %ns,
+                    error = %e,
+                    "graph lookup not counted on a task: listing tasks failed"
+                );
+                Vec::new()
+            }
+        };
         if let Some(r) = rows
             .iter()
             .filter(|r| gate::is_task(r) && gate::task_status(r) == Status::InProgress)
@@ -8516,7 +8527,7 @@ async fn record_graph_query_inner(
         // NOTE (spec §6 R6.2): this is the PRE-dispatch legacy path. It writes
         // only the legacy `queries[]` row + the single task stamp above; it must
         // NOT write an `events[]` receipt, because no outcome exists yet. Receipts
-        // are written exclusively by `record_tool_receipt` after the handler returns.
+        // are written exclusively by `record_tool_receipt_renewing_in` after the handler returns.
         tool_receipts::mutate_session_ledger(&ledger_path, &ns, |doc| {
             if let Some(arr) = doc.get_mut("queries").and_then(|v| v.as_array_mut()) {
                 // Legacy rows stay for compatibility; every quality-metric
@@ -8550,108 +8561,6 @@ pub(crate) fn current_session_id() -> String {
     SESSION_ID
         .get_or_init(|| format!("local-{}", uuid::Uuid::new_v4()))
         .clone()
-}
-
-/// Record a fully-specified POST-DISPATCH receipt. This is the ONLY function
-/// that writes `events[]` receipts; every outcome field comes from the real
-/// handler response. It keeps a caller-supplied `task_id` for attribution and
-/// otherwise falls back to the stable active in-progress task, then bumps the
-/// additive-only `tool_invocations` counter. Legacy
-/// `queries[]` rows and the `graph_queries_count`/`graph_queried` stamps belong
-/// exclusively to the handler-internal recorders. Receipts stay in the local
-/// JSON ledger — never memory rows, so no ReBAC or mesh surface sees them.
-pub async fn record_tool_receipt(
-    store: &Arc<dyn VectorStore>,
-    mut fields: tool_receipts::ReceiptFields,
-    caller_root: Option<&str>,
-) {
-    if check_namespace(&fields.namespace).is_err() {
-        return;
-    }
-    let ns = crate::server::resolve_namespace(store, &fields.namespace).await;
-
-    // Review fix round 2: ATTRIBUTION ONLY. Never touch `graph_queries_count`,
-    // `graph_queried` or `recent_queries`; those belong exclusively to the
-    // handler-internal recorders, and bumping them here double-counts a dispatch.
-    //
-    // Panel C15: a non-empty `fields.task_id` is the caller's real task context
-    // and always wins. The generic MCP dispatch forwards no task id, but it does
-    // carry a session id and a caller root. When no id is supplied, attribute the
-    // receipt to the task that actually made the call: with a session, the one
-    // resolver `handle_guard_validate` and the snapshot also ask; without one,
-    // worktree > lowest-id, the lowest id
-    // winning within a tier, so attribution stays deterministic regardless of
-    // the order `store.list` returned. Receipt attribution is telemetry only (never a
-    // gate/quota), so this sharpens accuracy without opening any work.
-    if fields.task_id.is_empty() {
-        let now = chrono::Utc::now().timestamp();
-        if let Ok(rows) = store.list(&ns, None, Some("task")).await {
-            let is_active = |r: &SearchResult| {
-                gate::is_task(r)
-                    && !gate::is_retired(&r.payload.metadata, now)
-                    && gate::task_status(r) == Status::InProgress
-            };
-            let pick = |matches: &dyn Fn(&SearchResult) -> bool| {
-                rows.iter()
-                    .filter(|r| is_active(r) && matches(r))
-                    .min_by(|a, b| a.id.cmp(&b.id))
-                    .map(|r| r.id.clone())
-            };
-            // The process-local id stands in for a call that named no session.
-            let session = fields.session_id.trim();
-            let session =
-                (!session.is_empty() && session != current_session_id()).then_some(session);
-            let worktree = caller_root.map(str::trim).filter(|w| !w.is_empty());
-            let attributed = match session {
-                // A call that names its session asks the one resolver.
-                Some(session_id) => {
-                    let caller = resolve::Caller {
-                        session_id,
-                        folder: worktree,
-                        agent_id: None,
-                    };
-                    let own = resolve::active_task_for(&rows, &caller, is_active);
-                    if let Some(row) = own
-                        .filter(|r| resolve::renewal_due(r, &caller, now, claim::ReviveCall::Write))
-                    {
-                        resolve::renew_seen_at(
-                            store,
-                            &ns,
-                            &row.id,
-                            session_id,
-                            now,
-                            worktree,
-                            claim::ReviveCall::Write,
-                        )
-                        .await;
-                    }
-                    own.map(|r| r.id.clone())
-                }
-                None => worktree
-                    .and_then(|w| pick(&|r| gate::task_in_worktree(r, w)))
-                    .or_else(|| pick(&|_| true)),
-            };
-            if let Some(id) = attributed {
-                fields.task_id = id;
-            }
-        }
-    }
-
-    // Resolve the ledger root: explicit caller root, then the namespace
-    // registry/directory roots, then cwd walked up to a worktree marker.
-    // Review fix round 2: this recorder writes ONLY the
-    // versioned `events[]` receipt and the additive `tool_invocations`
-    // counter. Legacy `queries[]` rows belong exclusively to the handler-
-    // internal ledger recorders, so none are written here.
-    let Some(root) = receipt_ledger_root(caller_root, store, &ns).await else {
-        return;
-    };
-    let ledger_path = root.join(".NeuroStrata/session_queries.json");
-    let tool = fields.tool.clone();
-    tool_receipts::mutate_session_ledger(&ledger_path, &ns, |doc| {
-        tool_receipts::append_event(doc, fields.to_value());
-        tool_receipts::bump_tool_invocation(doc, &tool);
-    });
 }
 
 // ── tool: neurostrata_task_create ──────────────────────────────────────────
@@ -14993,8 +14902,8 @@ pub(crate) fn is_current_hook(content: &str, kind: HookKind) -> bool {
     hook_marker_sha(content).as_deref() == Some(kind.scaffold_sha256().as_str())
 }
 
-/// The scaffolded `pre-commit` hook: records the module-query ledger and
-/// stamps `graph_queried` on the active task before any commit lands.
+/// The scaffolded `pre-commit` hook: warns when a staged file has no recorded
+/// lookup in the session ledger. It writes no task row.
 pub(crate) const SCAFFOLDED_PRE_COMMIT_HOOK: &str = r#"#!/bin/bash
 # NeuroStrata pre-commit hook — scaffolded by neurostrata-bootstrap.
 #
@@ -18002,7 +17911,7 @@ mod tests {
             "q",
             "r",
         );
-        record_tool_receipt(&store, fields, None).await;
+        record_tool_receipt_renewing_in(&store, fields, None, None).await;
 
         let ledger = worktree.join(".NeuroStrata").join("session_queries.json");
         assert!(
@@ -19321,7 +19230,7 @@ exit 0
     }
 
     /// Review fix round 2: one graph-tool dispatch must not double-count the
-    /// task counters. `record_tool_receipt` attributes the receipt to the active
+    /// task counters. `record_tool_receipt_renewing_in` attributes the receipt to the active
     /// in-progress task but must leave `graph_queries_count`, `graph_queried`,
     /// `recent_queries` and legacy `queries[]` untouched — those belong solely
     /// to the handler-internal ledger recorders.
@@ -19391,7 +19300,8 @@ exit 0
         // tempdir instead of walking out to the enclosing worktree root.
         std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
         let caller_root = tmp.path().to_str().unwrap().to_string();
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         // Counters and task metadata must be byte-identical after recording.
         let after = store
@@ -19403,7 +19313,7 @@ exit 0
             .metadata;
         assert_eq!(
             after, before,
-            "record_tool_receipt must not mutate task counters"
+            "record_tool_receipt_renewing_in must not mutate task counters"
         );
 
         // Attribution still lands on the receipt, and no legacy row is written.
@@ -19618,7 +19528,8 @@ exit 0
             1,
         );
         assert!(fields.task_id.is_empty());
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         let ledger: Value = serde_json::from_str(
             &std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json"))
@@ -19706,7 +19617,8 @@ exit 0
             1,
         );
         assert!(fields.task_id.is_empty());
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         assert_eq!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -19756,7 +19668,8 @@ exit 0
             false,
             1,
         );
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         assert_eq!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -19806,7 +19719,8 @@ exit 0
             false,
             1,
         );
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         assert_eq!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -19850,7 +19764,8 @@ exit 0
             false,
             1,
         );
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         assert_ne!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -19886,7 +19801,8 @@ exit 0
             1,
         );
         fields.task_id = "explicit-task".to_string();
-        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+        record_tool_receipt_renewing_in(&store, fields, Some(&caller_root), Some(&caller_root))
+            .await;
 
         assert_eq!(
             receipt_attributed_task(&tmp).as_deref(),
@@ -25545,7 +25461,13 @@ exit 0
             "q",
             "r",
         );
-        record_tool_receipt(&store, fields, Some(nowhere.to_str().unwrap())).await;
+        record_tool_receipt_renewing_in(
+            &store,
+            fields,
+            Some(nowhere.to_str().unwrap()),
+            Some(nowhere.to_str().unwrap()),
+        )
+        .await;
         std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
         assert!(!nowhere.join(".NeuroStrata").exists());
         assert!(!ledger_at(&home).exists());
