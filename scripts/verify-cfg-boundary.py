@@ -156,16 +156,26 @@ def _build_module_files(items) -> dict[str, set[str]]:
 
 
 def _cfg_test_modules(verifier, items, tokens_by_key) -> dict[str, str]:
-    """(module path -> declaring file) for every #[cfg(test)] mod declaration,
-    in the root or in a child file. The full path names the module, so a test
-    module's leaf name never exempts an unrelated production file."""
+    """Map each #[cfg(test)] mod declaration's full module path to the file
+    that declares it, at ANY depth under src/store/ladybug/ (not just root
+    scope of ladybug.rs).
+
+    A mod nested inside another module DOES count: its full module path
+    (parent :: name) is the key, so only the file(s) holding that exact
+    module's items are exempted — never an unrelated production file that
+    happens to share the leaf name. A wider gate such as any(test, ..)
+    also builds in production and does not count.
+    """
     result: dict[str, str] = {}
     for item in items:
         if item["kind"] != "mod":
             continue
+        if item["file"] != ROOT_REL and not item["file"].startswith(
+            CHILD_DIR_REL + "/"
+        ):
+            continue
         tokens = tokens_by_key[item["key"]]
         for body in _iter_attr_bodies(verifier, tokens):
-            # A wider gate such as any(test, ..) also builds in production.
             if not _is_exact_cfg_test(body):
                 continue
             name = _norm(verifier, item["key"].rsplit("::", 1)[-1])
@@ -182,17 +192,19 @@ def _test_file_set(verifier, items, tokens_by_key) -> set[str]:
     for item in items:
         if verifier._is_test_module_file(item["file"]):
             test_files.add(item["file"])
-    # Files of #[cfg(test)] modules.
-    for mod_path, declared_in in _cfg_test_modules(verifier, items, tokens_by_key).items():
-        # An inline module's items sit in the declaring file, which stays production.
-        test_files.update(module_files.get(mod_path, set()) - {declared_in})
+    # Files of #[cfg(test)] modules at any depth. An inline module's items
+    # sit in the declaring file, which stays production.
+    for mod_path, declaring_file in _cfg_test_modules(
+        verifier, items, tokens_by_key
+    ).items():
+        test_files.update(module_files.get(mod_path, set()) - {declaring_file})
     return test_files
 
 
 def _test_module_prefixes(verifier, items, tokens_by_key) -> list[str]:
     """Module path prefixes that name a test module."""
     prefixes = {TESTS_MODULE}
-    prefixes.update(_cfg_test_modules(verifier, items, tokens_by_key))
+    prefixes.update(_cfg_test_modules(verifier, items, tokens_by_key).keys())
     return sorted(prefixes)
 
 
@@ -315,40 +327,262 @@ def _shown_use_path(path: tuple[str, ...]) -> str:
     return "::".join(parts)
 
 
+_ANGLE_TERMINATORS = {
+    ";", "{", "}", ")", "]", "=>", "||",
+}
+_ANGLE_KEYWORD_TERMINATORS = {
+    "let", "return", "use", "pub", "mod", "struct", "enum", "trait",
+    "match", "if", "else", "while", "for", "loop",
+}
+_DOUBLE_REF_TYPE_PRECEDERS = {
+    "<", ",", ":", "=", "(", "[", "->", "&", "&&", "+",
+    "mut", "const", "dyn", "impl",
+}
+
+
+def _is_generic_angle_open(verifier, tokens, idx: int) -> bool:
+    """Whether the `<` at *idx* opens a generic parameter list.
+
+    Scans forward from the `<`, skipping balanced `(...)` and `[...]` groups
+    via `match_delim`, tracking nested `<` vs `>`/`>=`/`>>=`. Returns True
+    only if a matching closer is reached before any statement, expression or
+    match-arm terminator — so a comparison like `a < b` is not mistaken for
+    a generic open.
+    """
+    depth = 1
+    j = idx + 1
+    n = len(tokens)
+    while j < n:
+        text = tokens[j].text
+        if text == "<":
+            depth += 1
+            j += 1
+        elif text == ">":
+            depth -= 1
+            if depth <= 0:
+                return True
+            j += 1
+        elif text == ">=":
+            depth -= 1
+            if depth <= 0:
+                return True
+            j += 1
+        elif text == ">>=":
+            depth -= 2
+            if depth <= 0:
+                return True
+            j += 1
+        elif text == "&&":
+            # `&&` is a double-reference type only in type-prefix position
+            # (after `<`, `,`, `:`, `=`, `(`, `[`, `->`, `&`, `&&`, `+`,
+            # `mut`, `const`, `dyn`, `impl`, or a lifetime like `'static`);
+            # anywhere else it is a boolean operator and terminates the scan.
+            if not (
+                j > 0
+                and (
+                    tokens[j - 1].text in _DOUBLE_REF_TYPE_PRECEDERS
+                    or (
+                        j >= 2
+                        and tokens[j - 2].text == "'"
+                        and tokens[j - 1].kind == "ident"
+                    )
+                )
+            ):
+                return False
+            j += 1
+        elif text in ("(", "["):
+            try:
+                j = verifier.match_delim(tokens, j)
+            except Exception:
+                return False
+        elif text in _ANGLE_TERMINATORS:
+            return False
+        elif tokens[j].kind == "ident" and text in _ANGLE_KEYWORD_TERMINATORS:
+            # `for<'a>` (HRTB) and `use<'a>` (precise capture) are valid
+            # inside generic angle brackets; only bare `for` / `use`
+            # keywords terminate the scan.
+            if (
+                text in ("for", "use")
+                and j + 1 < n
+                and tokens[j + 1].text == "<"
+            ):
+                j += 1
+            else:
+                return False
+        else:
+            j += 1
+    return False
+
+
 def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes) -> list[str]:
     """Every `use` in the file — module level and inside any block — that
     names a test module, unless the use or an enclosing item is gated exactly
-    cfg(test)."""
+    cfg(test). Checks `use` imports only, not qualified path expressions.
+
+    Angle depth and where-clause state are scoped per delimiter frame:
+    `delim_stack` holds the open `(` `[` `{`, and `angle_stack` /
+    `where_stack` hold one entry per frame plus one outer entry (invariant:
+    `len(angle_stack) == len(where_stack) == len(delim_stack) + 1`). Each
+    pending attribute records `(body, delim_depth, angle_depth)` at the moment
+    it was read. A `<` increments the top angle depth only when a lookahead
+    confirms a matching generic closer before any statement terminator, so
+    comparison operators never skew scoping. `>`, `>=` and `>>=` close angle
+    depth; `;` and `{`/`}` reset it. A `,` inside a generic group or a
+    non-where delimiter group drops attributes at that exact scope, while a
+    `,` in a where clause at any brace depth preserves them.
+    """
     errors: list[str] = []
     frames: list[list] = []  # [gate_exact_cfg_test, mod_name_or_None]
-    pending: list = []  # attribute bodies seen since the last item
+    # Each entry is (attr_body, delim_depth, angle_depth) at read time.
+    pending: list[tuple[list, int, int]] = []
     pending_mod: str | None = None
     modstack = list(base_module)
+    delim_stack: list[str] = []  # opening ( [ {
+    angle_stack: list[int] = [0]
+    where_stack: list[bool] = [False]
     i = 0
     n = len(tokens)
+
     while i < n:
         tok = tokens[i]
         if tok.text == "#" and i + 1 < n and tokens[i + 1].text == "[":
             close = verifier.match_delim(tokens, i + 1)
-            pending.append(tokens[i + 2 : close - 1])
+            pending.append(
+                (tokens[i + 2 : close - 1], len(delim_stack), angle_stack[-1])
+            )
             i = close
             continue
+        if tok.text == "(":
+            delim_stack.append("(")
+            angle_stack.append(0)
+            where_stack.append(False)
+            i += 1
+            continue
+        if tok.text == "[":
+            delim_stack.append("[")
+            angle_stack.append(0)
+            where_stack.append(False)
+            i += 1
+            continue
+        if tok.text == "<":
+            if _is_generic_angle_open(verifier, tokens, i):
+                angle_stack[-1] += 1
+            i += 1
+            continue
+        if tok.text == ">":
+            if angle_stack[-1] > 0:
+                angle_stack[-1] -= 1
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if not (pdd == len(delim_stack) and pad > angle_stack[-1])
+                ]
+            i += 1
+            continue
+        if tok.text == ">=":
+            if angle_stack[-1] > 0:
+                angle_stack[-1] -= 1
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if not (pdd == len(delim_stack) and pad > angle_stack[-1])
+                ]
+            i += 1
+            continue
+        if tok.text == ">>=":
+            if angle_stack[-1] > 0:
+                angle_stack[-1] = max(0, angle_stack[-1] - 2)
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if not (pdd == len(delim_stack) and pad > angle_stack[-1])
+                ]
+            i += 1
+            continue
+        if tok.text == ")":
+            if delim_stack and delim_stack[-1] == "(":
+                delim_stack.pop()
+                angle_stack.pop()
+                where_stack.pop()
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if pdd <= len(delim_stack)
+                ]
+            i += 1
+            continue
+        if tok.text == "]":
+            if delim_stack and delim_stack[-1] == "[":
+                delim_stack.pop()
+                angle_stack.pop()
+                where_stack.pop()
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if pdd <= len(delim_stack)
+                ]
+            i += 1
+            continue
+        if tok.text == "where":
+            where_stack[-1] = True
+            i += 1
+            continue
         if tok.text == "{":
-            gate = any(_is_exact_cfg_test(body) for body in pending)
+            dd = len(delim_stack)
+            # Only an attribute at this exact delimiter depth with no angle
+            # depth gates the block being opened; attributes inside a
+            # parameter list or generic group sit deeper and do not leak out.
+            gate = any(
+                _is_exact_cfg_test(body)
+                for body, pdd, pad in pending
+                if pdd == dd and pad == 0
+            )
+            angle_stack[-1] = 0
+            where_stack[-1] = False
             frames.append([gate, pending_mod])
             if pending_mod is not None:
                 modstack.append(pending_mod)
+            delim_stack.append("{")
+            angle_stack.append(0)
+            where_stack.append(False)
             pending = []
             pending_mod = None
             i += 1
             continue
         if tok.text == "}":
+            if delim_stack and delim_stack[-1] == "{":
+                delim_stack.pop()
+                angle_stack.pop()
+                where_stack.pop()
             if frames:
                 _gate, name = frames.pop()
                 if name is not None and modstack and modstack[-1] == name:
                     modstack.pop()
+            angle_stack[-1] = 0
+            where_stack[-1] = False
             pending = []
             pending_mod = None
+            i += 1
+            continue
+        if tok.text == ",":
+            if angle_stack[-1] > 0:
+                # Inside a generic parameter list: a `,` separates generic
+                # parameters and drops attributes at this exact scope.
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if not (pdd == len(delim_stack) and pad == angle_stack[-1])
+                ]
+            elif delim_stack and not where_stack[-1]:
+                # Inside a delimiter group outside a where clause: a `,`
+                # separates parameters, fields or elements at this depth.
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if not (pdd == len(delim_stack) and pad == 0)
+                ]
+            # Otherwise the `,` separates where-clause predicates or tops a
+            # use tree; it does not end an item-level attribute's scope.
             i += 1
             continue
         if (
@@ -371,6 +605,11 @@ def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes
             continue
         # `use<..>` is a capture bound on a return type, not an import.
         if tok.text == "use" and i + 1 < n and tokens[i + 1].text != "<":
+            exempt = any(
+                _is_exact_cfg_test(body)
+                for body, pdd, pad in pending
+                if pdd == len(delim_stack) and pad == 0
+            ) or any(frame[0] for frame in frames)
             j = i + 1
             while j < n and tokens[j].text != ";":
                 j += 1
@@ -380,10 +619,11 @@ def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes
                 try:
                     leaves, _ = verifier._use_tree(words, words.index("use") + 1, ())
                 except Exception:
+                    if not exempt:
+                        errors.append(
+                            f"unparseable use in production file: {rel}:{tok.line}"
+                        )
                     leaves = []
-                exempt = any(_is_exact_cfg_test(body) for body in pending) or any(
-                    frame[0] for frame in frames
-                )
                 module = "::".join(modstack)
                 for path, _renamed in leaves:
                     resolved = _resolve_use_path(module, tuple(path))
@@ -398,10 +638,18 @@ def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes
                             f"{resolved}"
                         )
             pending = []
+            angle_stack[-1] = 0
+            where_stack[-1] = False
             i = j + 1
             continue
         if tok.text == ";":
-            pending = []
+            pending = [
+                (body, pdd, pad)
+                for body, pdd, pad in pending
+                if pdd != len(delim_stack)
+            ]
+            angle_stack[-1] = 0
+            where_stack[-1] = False
             i += 1
             continue
         i += 1
