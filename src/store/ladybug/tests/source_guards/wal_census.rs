@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::ladybug::tests::source_guards::support::read_ladybug_module_tree;
+use crate::store::ladybug::tests::source_guards::module_discovery::read_ladybug_module_tree;
 use crate::store::ladybug::tests::source_guards::{
     check_wal_recovery_modules_contract, check_wal_recovery_source_contract,
     production_ladybug_negative_source_from_tree, production_ladybug_negative_sources,

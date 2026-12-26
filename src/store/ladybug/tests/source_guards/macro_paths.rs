@@ -1,8 +1,12 @@
+use super::cfg_attributes::cfg_path_sep_end;
+use super::rust_lexemes::{
+    bare_keyword_at, matching_delim_end, normalized_raw_ident, rust_ident_end, skip_rust_trivia,
+    skip_rust_ws,
+};
 use crate::store::ladybug::tests::source_guards::{
     check_for_testing_uses_small_max_db_size, check_wal_recovery_source_contract,
     production_ladybug_negative_sources, production_ladybug_source_from_tree,
-    production_ladybug_sources, production_macro_invocation_end, wal_recovery_source_fixture,
-    write_temp_ladybug_tree,
+    production_ladybug_sources, wal_recovery_source_fixture, write_temp_ladybug_tree,
 };
 
 #[test]
@@ -279,4 +283,204 @@ fn cfg_test_type_position_macro_braces_are_stripped_with_item_body() {
         neg_err.contains("malformed"),
         "negative: expected malformed error, got: {neg_err}"
     );
+}
+
+pub(in crate::store::ladybug::tests) fn is_rust_non_path_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "Self"
+            | "static"
+            | "struct"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+    )
+}
+
+pub(in crate::store::ladybug::tests) fn is_valid_macro_path_segment(
+    raw: &str,
+    is_final: bool,
+) -> bool {
+    if let Some(stripped) = raw.strip_prefix("r#") {
+        !matches!(stripped, "self" | "super" | "crate" | "Self")
+    } else if is_rust_non_path_keyword(raw) {
+        false
+    } else {
+        !(is_final && matches!(raw, "self" | "super" | "crate"))
+    }
+}
+
+pub(in crate::store::ladybug::tests) fn is_validated_macro_path(segments: &[String]) -> bool {
+    let Some(last) = segments.last().map(String::as_str) else {
+        return false;
+    };
+    if !matches!(
+        last,
+        "format"
+            | "format_args"
+            | "vec"
+            | "concat"
+            | "println"
+            | "print"
+            | "eprintln"
+            | "eprint"
+            | "write"
+            | "writeln"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "matches"
+            | "panic"
+            | "unreachable"
+            | "todo"
+            | "dbg"
+    ) {
+        return false;
+    }
+    segments.len() == 1 || segments[0] == "std" || segments[0] == "core"
+}
+
+pub(in crate::store::ladybug::tests) fn skip_production_macro_rules_definition(
+    bytes: &[u8],
+    start: usize,
+) -> Result<Option<usize>, String> {
+    if !bare_keyword_at(bytes, start, b"macro_rules") {
+        return Ok(None);
+    }
+    let mut j = skip_rust_trivia(bytes, start + "macro_rules".len())?;
+    if bytes.get(j) != Some(&b'!') {
+        return Ok(None);
+    }
+    j = skip_rust_trivia(bytes, j + 1)?;
+    let Some(name_end) = rust_ident_end(bytes, j) else {
+        return Err(format!(
+            "malformed macro_rules definition missing name at byte {start}"
+        ));
+    };
+    j = skip_rust_trivia(bytes, name_end)?;
+    let (open, close) = match bytes.get(j) {
+        Some(b'{') => (b'{', b'}'),
+        Some(b'(') => (b'(', b')'),
+        Some(b'[') => (b'[', b']'),
+        _ => {
+            return Err(format!(
+                "malformed macro_rules definition missing delimiter at byte {start}"
+            ));
+        }
+    };
+    let mut end = matching_delim_end(bytes, j, open, close)?
+        .ok_or_else(|| format!("unclosed macro_rules definition at byte {start}"))?;
+    let after = skip_rust_ws(bytes, end);
+    if bytes.get(after) == Some(&b';') {
+        end = after + 1;
+    }
+    Ok(Some(end))
+}
+
+pub(in crate::store::ladybug::tests) fn production_macro_invocation_end(
+    bytes: &[u8],
+    start: usize,
+) -> Result<Option<(usize, Vec<String>)>, String> {
+    if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        return Ok(None);
+    }
+    if start >= 2
+        && bytes[start - 1] == b'#'
+        && bytes[start - 2] == b'r'
+        && (start == 2 || !(bytes[start - 3].is_ascii_alphanumeric() || bytes[start - 3] == b'_'))
+    {
+        return Ok(None);
+    }
+    let Some(ident_end) = rust_ident_end(bytes, start) else {
+        return Ok(None);
+    };
+    let first_raw = String::from_utf8_lossy(&bytes[start..ident_end]).into_owned();
+    if !is_valid_macro_path_segment(&first_raw, false) {
+        return Ok(None);
+    }
+    let mut last_raw = first_raw;
+    let mut segments = vec![normalized_raw_ident(&bytes[start..ident_end])];
+    let mut j = ident_end;
+    loop {
+        let sep = skip_rust_trivia(bytes, j)?;
+        if let Some(next) = cfg_path_sep_end(bytes, sep) {
+            if let Some(end) = rust_ident_end(bytes, next) {
+                let raw = String::from_utf8_lossy(&bytes[next..end]).into_owned();
+                if !is_valid_macro_path_segment(&raw, false) {
+                    return Ok(None);
+                }
+                segments.push(normalized_raw_ident(&bytes[next..end]));
+                last_raw = raw;
+                j = end;
+                continue;
+            }
+        }
+        j = sep;
+        break;
+    }
+    if !is_valid_macro_path_segment(&last_raw, true) {
+        return Ok(None);
+    }
+    let bang = skip_rust_trivia(bytes, j)?;
+    if bytes.get(bang) != Some(&b'!') {
+        return Ok(None);
+    }
+    let delim = skip_rust_trivia(bytes, bang + 1)?;
+    let (open, close) = match bytes.get(delim) {
+        Some(b'{') => (b'{', b'}'),
+        Some(b'(') => (b'(', b')'),
+        Some(b'[') => (b'[', b']'),
+        _ => return Ok(None),
+    };
+    let mut end = matching_delim_end(bytes, delim, open, close)?
+        .ok_or_else(|| format!("unclosed macro invocation at byte {start}"))?;
+    let after = skip_rust_ws(bytes, end);
+    if bytes.get(after) == Some(&b';') {
+        end = after + 1;
+    }
+    Ok(Some((end, segments)))
 }

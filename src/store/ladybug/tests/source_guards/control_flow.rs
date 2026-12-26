@@ -1,4 +1,4 @@
-use crate::store::ladybug::tests::source_guards::support::strip_rust_comments;
+use crate::store::ladybug::tests::source_guards::source_masking::strip_rust_comments;
 use crate::store::ladybug::tests::source_guards::{
     check_for_testing_uses_small_max_db_size, check_wal_recovery_modules_contract,
     production_ladybug_negative_sources, production_ladybug_sources, wal_recovery_source_fixture,

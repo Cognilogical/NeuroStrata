@@ -58,7 +58,10 @@ VIS = "pub(in crate::store::ladybug::tests)"
 LINE_LIMIT = 2000
 BYTE_LIMIT = 120_000
 SMALL_HELPER_LINES = 100
-CHUNK_LINES = 1200
+# A generated file above this many lines has to be split by topic, not by count.
+FILE_LINE_BUDGET = 1200
+# A topic file is named for its concern: a `snake_case` noun, never a number.
+TOPIC_NAME = re.compile(r"[a-z][a-z0-9_]*")
 RENAME_MAP_REL = "docs/superpowers/plans/2026-12-20-ladybug-test-rename-map.json"
 SUPERSETS_REL = "docs/superpowers/plans/2026-12-25-ladybug-m51-suite-supersets.json"
 REGISTRY_REL = "eval/registry.json"
@@ -270,6 +273,24 @@ def _test_file(info, destination: str) -> str:
     return f"{TESTS_DIR}/{parts[0]}/{parts[1]}.rs"
 
 
+def _topic_file(info, key: str, pin: str) -> str:
+    """The `<area>/<topic>.rs` a helper pin names, for helpers too many for one.
+
+    A topic is a `snake_case` noun for the concern, so a numbered name is not a
+    topic: `turn/part2` would put the numbered split back under another name.
+    """
+    area, _, topic = pin.partition("/")
+    if area not in info["area_shapes"]:
+        raise Refusal(f"bad helper pin: {key} -> {pin}: no such area")
+    if info["area_shapes"][area]:
+        raise Refusal(
+            f"bad helper pin: {key} -> {pin}: {area} is one file and holds no topic"
+        )
+    if TOPIC_NAME.fullmatch(topic) is None or topic[-1].isdigit():
+        raise Refusal(f"bad helper pin: {key} -> {pin}: {topic} is not a topic name")
+    return f"{TESTS_DIR}/{area}/{topic}.rs"
+
+
 def _reach(items: list[Item], table: dict) -> dict[str, set[str]]:
     """The areas that reach each item, directly or through another item."""
     by_name: dict[str, list[Item]] = {}
@@ -331,6 +352,10 @@ def _place(info, items: list[Item]) -> None:
     the move"). A lock and the helpers `tests.rs` re-exports to the sibling
     modules go to `common/`: that re-export is written at the top of `tests`,
     so the name has to sit in a module every branch of `tests` can name.
+
+    A `helpers` pin names the file outright: `common`, an area, or an area's
+    topic as `<area>/<topic>`, which is how a set of helpers too big for one
+    file is split by concern instead of by line count.
     """
     table = info["table"]
     pins = table.get("helpers", {})
@@ -350,6 +375,8 @@ def _place(info, items: list[Item]) -> None:
                 item.target = _common_file(item.file, info["module_root"])
             elif pin in area_shapes:
                 helper_areas.append((item, pin))
+            elif "/" in pin:
+                item.target = _topic_file(info, item.key, pin)
             else:
                 raise Refusal(f"bad helper pin: {item.key} -> {pin}")
             continue
@@ -728,7 +755,7 @@ def _render(gen, info, items: list[Item]) -> dict[str, str]:
             files.setdefault(f"{TESTS_DIR}/common.rs", [])
 
     _settle_imports(items, files)
-    _chunk_oversized(files)
+    _refuse_oversized(files)
     _check_name_clashes(files)
     deps = _resolve_imports(items, files)
     deps, routed = _route_imports(files, deps)
@@ -767,32 +794,23 @@ def _render(gen, info, items: list[Item]) -> dict[str, str]:
     return rendered
 
 
-def _chunk_oversized(files: dict[str, list[Item]]) -> None:
-    """Split any generated file over the chunk budget into `<stem>/partN.rs`.
+def _refuse_oversized(files: dict[str, list[Item]]) -> None:
+    """Refuse a generated file the split would push past the line budget.
 
-    Source order is kept, so an item keeps the neighbours it had in the source
-    file; the parts carry no theme of their own.
+    Cutting one file into `<stem>/partN.rs` would be a size-only split: the parts
+    carry no theme, their names say nothing about the concern, and the numbered
+    folder sits below topic level. So the file is named and the run stops; the
+    plan gives it topics, either by splitting the test destinations or by a
+    `helpers` pin such as `source_guards/rust_lexemes`.
     """
     for rel in sorted(files):
-        body = files[rel]
-        if sum(item.lines() for item in body) <= CHUNK_LINES:
+        lines = sum(item.lines() for item in files[rel])
+        if lines <= FILE_LINE_BUDGET:
             continue
-        chunks: list[list[Item]] = [[]]
-        used = 0
-        for item in body:
-            if chunks[-1] and used + item.lines() > CHUNK_LINES:
-                chunks.append([])
-                used = 0
-            chunks[-1].append(item)
-            used += item.lines()
-        if len(chunks) == 1:
-            continue
-        files[rel] = chunks[0]
-        for index, chunk in enumerate(chunks[1:], start=2):
-            part = f"{rel[: -len('.rs')]}/part{index}.rs"
-            for item in chunk:
-                item.target = part
-            files[part] = chunk
+        raise Refusal(
+            f"{rel} would hold {lines} lines, over the {FILE_LINE_BUDGET}-line "
+            "budget: give it topics, not part numbers"
+        )
 
 
 def _child_modules(rel: str, files: dict, info) -> list[str]:

@@ -1369,6 +1369,130 @@ class WriteRefusals(WriteCase):
                 self.assertEqual(before, self.files())
 
 
+class WriteLineBudget(WriteCase):
+    def write_oversized_root(self, statements: int, pin: str) -> None:
+        """Write the module root with one helper of *statements* body lines."""
+        body = "".join(f"    let _v{index} = {index};\n" for index in range(statements))
+        write(
+            self.root,
+            {
+                MODULE_ROOT: MODULE_ROOT_FILE.replace(
+                    "fn seed_form_scan_fixture() -> u32 {\n    1\n}\n",
+                    f"fn seed_form_scan_fixture() -> u32 {{\n{body}    1\n}}\n",
+                )
+            },
+        )
+        table = json.loads((self.root / TABLE).read_text(encoding="utf-8"))
+        table["helpers"] = {HELPER: pin}
+        write(self.root, {TABLE: json.dumps(table, indent=2) + "\n"})
+
+    def test_a_generated_file_over_the_line_budget_is_refused_by_name(self):
+        """A size-only split into `partN.rs` is not a way out of the budget."""
+        self.write_oversized_root(1300, "turn")
+        before = self.files()
+        code, output = self.write_run()
+        self.assertEqual(code, 1, output)
+        self.assertIn("src/store/ladybug/tests/turn/support.rs", output)
+        self.assertIn("1200", output)
+        self.assertNotIn("part2", output)
+        self.assertEqual(before, self.files())
+
+    def test_a_topic_pin_does_not_lift_the_line_budget(self):
+        """A topic file is one file: the budget still applies to it."""
+        self.write_oversized_root(1300, "turn/seed_fixtures")
+        before = self.files()
+        code, output = self.write_run()
+        self.assertEqual(code, 1, output)
+        self.assertIn("src/store/ladybug/tests/turn/seed_fixtures.rs", output)
+        self.assertEqual(before, self.files())
+
+    def test_topic_pins_split_helpers_too_big_for_one_file(self):
+        """Two helpers, each under the budget, in two topics of one area."""
+        self.write_oversized_root(700, "turn/seed_fixtures")
+        path = self.root / MODULE_ROOT
+        other = "".join(f"    let _w{index} = {index};\n" for index in range(700))
+        path.write_text(
+            path.read_text(encoding="utf-8")
+            + f"\nfn seed_other_fixture() -> u32 {{\n{other}    2\n}}\n",
+            encoding="utf-8",
+        )
+        table = json.loads((self.root / TABLE).read_text(encoding="utf-8"))
+        table["helpers"] = {
+            HELPER: "turn/seed_fixtures",
+            "fn:store::ladybug::tests::seed_other_fixture": "turn/scan_fixtures",
+        }
+        write(self.root, {TABLE: json.dumps(table, indent=2) + "\n"})
+        self.assertWrote(self.write_run())
+        self.assertIn(
+            "fn seed_form_scan_fixture() -> u32 {",
+            self.text("src/store/ladybug/tests/turn/seed_fixtures.rs"),
+        )
+        self.assertIn(
+            "fn seed_other_fixture() -> u32 {",
+            self.text("src/store/ladybug/tests/turn/scan_fixtures.rs"),
+        )
+        turn = self.text("src/store/ladybug/tests/turn.rs")
+        for line in ("mod scan_fixtures;", "mod seed_fixtures;"):
+            self.assertIn(line, turn)
+
+    def test_a_file_at_the_line_budget_is_written(self):
+        self.write_oversized_root(1000, "turn")
+        self.assertWrote(self.write_run())
+        self.assertIn(
+            "fn seed_form_scan_fixture()",
+            self.text("src/store/ladybug/tests/turn/support.rs"),
+        )
+
+
+class HelperPinTopics(WriteCase):
+    def pin(self, destination: str) -> None:
+        table = json.loads((self.root / TABLE).read_text(encoding="utf-8"))
+        table["helpers"] = {HELPER: destination}
+        write(self.root, {TABLE: json.dumps(table, indent=2) + "\n"})
+
+    def test_a_helper_pin_can_name_a_topic_file(self):
+        """A set of helpers too big for one file is named for its concern."""
+        self.pin("turn/seed_fixtures")
+        self.assertWrote(self.write_run())
+        rel = "src/store/ladybug/tests/turn/seed_fixtures.rs"
+        self.assertIn("fn seed_form_scan_fixture() -> u32 {", self.text(rel))
+        self.assertIn("mod seed_fixtures;", self.text("src/store/ladybug/tests/turn.rs"))
+        self.assertNotIn("mod seed_fixtures;", self.text(MODULE_ROOT))
+        basics = self.text("src/store/ladybug/tests/turn/basics.rs")
+        self.assertNotIn("fn seed_form_scan_fixture", basics)
+        self.assertIn(
+            "use crate::store::ladybug::tests::turn::seed_fixtures::seed_form_scan_fixture;",
+            basics,
+        )
+
+    def test_a_helper_pin_naming_a_topic_of_a_one_file_area_is_refused(self):
+        self.pin("checkpoint/rules")
+        before = self.files()
+        code, output = self.write_run()
+        self.assertEqual(code, 1, output)
+        self.assertIn("bad helper pin", output)
+        self.assertIn("checkpoint/rules", output)
+        self.assertEqual(before, self.files())
+
+    def test_a_helper_pin_naming_a_numbered_topic_is_refused(self):
+        for destination in ("turn/part2", "turn/helpers_2", "turn/Mod"):
+            with self.subTest(destination=destination):
+                self.pin(destination)
+                before = self.files()
+                code, output = self.write_run()
+                self.assertEqual(code, 1, output)
+                self.assertIn("bad helper pin", output)
+                self.assertEqual(before, self.files())
+
+    def test_a_helper_pin_naming_an_unknown_area_is_refused(self):
+        self.pin("nowhere/rules")
+        before = self.files()
+        code, output = self.write_run()
+        self.assertEqual(code, 1, output)
+        self.assertIn("bad helper pin", output)
+        self.assertEqual(before, self.files())
+
+
 class WriteFormatting(WriteCase):
     def test_every_rust_file_is_left_rustfmt_clean(self):
         write(

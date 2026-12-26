@@ -1,6 +1,8 @@
-use crate::store::ladybug::tests::source_guards::support::{
-    char_literal_end, check_module_path_components, read_ladybug_module_tree, strip_rust_comments,
+use crate::store::ladybug::tests::source_guards::module_discovery::{
+    check_module_path_components, read_ladybug_module_tree,
 };
+use crate::store::ladybug::tests::source_guards::rust_lexemes::char_literal_end;
+use crate::store::ladybug::tests::source_guards::source_masking::strip_rust_comments;
 use crate::store::ladybug::tests::source_guards::{
     production_ladybug_source_from_tree, wal_recovery_source_fixture, write_temp_ladybug_tree,
 };

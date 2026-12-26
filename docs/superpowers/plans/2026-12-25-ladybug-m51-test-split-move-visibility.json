@@ -32,22 +32,22 @@
   "const:store::ladybug::tests::ontology::support::OWL": {
     "OWL": "pub(incrate::store::ladybug::tests)"
   },
-  "const:store::ladybug::tests::source_guards::support::part4::WAL_RECOVERY_NEEDLES": {
+  "const:store::ladybug::tests::source_guards::source_contracts::WAL_RECOVERY_NEEDLES": {
     "WAL_RECOVERY_NEEDLES": "pub(incrate::store::ladybug::tests)"
   },
-  "enum:store::ladybug::tests::source_guards::support::CfgValue": {
+  "enum:store::ladybug::tests::source_guards::cfg_attributes::CfgValue": {
     "CfgValue": "pub(incrate::store::ladybug::tests)"
   },
-  "enum:store::ladybug::tests::source_guards::support::part2::CfgDeclContext": {
+  "enum:store::ladybug::tests::source_guards::cfg_scan_state::CfgDeclContext": {
     "CfgDeclContext": "pub(incrate::store::ladybug::tests)"
   },
-  "enum:store::ladybug::tests::source_guards::support::part2::CfgDelimKind": {
+  "enum:store::ladybug::tests::source_guards::cfg_scan_state::CfgDelimKind": {
     "CfgDelimKind": "pub(incrate::store::ladybug::tests)"
   },
-  "enum:store::ladybug::tests::source_guards::support::part2::CfgPendingDecl": {
+  "enum:store::ladybug::tests::source_guards::cfg_scan_state::CfgPendingDecl": {
     "CfgPendingDecl": "pub(incrate::store::ladybug::tests)"
   },
-  "enum:store::ladybug::tests::source_guards::support::part4::GuardTokKind": {
+  "enum:store::ladybug::tests::source_guards::guard_tokens::GuardTokKind": {
     "GuardTokKind": "pub(incrate::store::ladybug::tests)"
   },
   "fn:store::ladybug::tests::common::allow_unverified_wal_recovery": {
@@ -506,248 +506,248 @@
   "fn:store::ladybug::tests::search::supersede_generation": {
     "supersede_generation": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::bytes_contain_ident": {
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::bytes_contain_ident": {
     "bytes_contain_ident": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::cfg_attribute_bracket": {
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::cfg_attribute_bracket": {
     "cfg_attribute_bracket": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::cfg_path_sep_end": {
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::cfg_path_sep_end": {
     "cfg_path_sep_end": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::cfg_test_macro_invocation_end": {
-    "cfg_test_macro_invocation_end": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::cfg_test_tail_continuation_start": {
-    "cfg_test_tail_continuation_start": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::char_literal_end": {
-    "char_literal_end": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::check_module_path_components": {
-    "check_module_path_components": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::find_item_block_or_semi_end": {
-    "find_item_block_or_semi_end": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::find_item_semi_end": {
-    "find_item_semi_end": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::is_benign_cfg_attr_segment": {
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::is_benign_cfg_attr_segment": {
     "is_benign_cfg_attr_segment": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::is_cfg_attribute_start": {
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::is_cfg_attribute_start": {
     "is_cfg_attribute_start": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::is_non_executable_attribute": {
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::is_non_executable_attribute": {
     "is_non_executable_attribute": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::keyword_at": {
-    "keyword_at": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::label_keyword_before_quote": {
-    "label_keyword_before_quote": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::matching_delim_end": {
-    "matching_delim_end": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::normal_string_end": {
-    "normal_string_end": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::parse_benign_non_test_cfg_attr": {
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::parse_benign_non_test_cfg_attr": {
     "parse_benign_non_test_cfg_attr": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::parse_cfg_attribute_end": {
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::parse_cfg_attribute_end": {
     "parse_cfg_attribute_end": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::parse_cfg_byte_expr": {
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::parse_cfg_byte_expr": {
     "parse_cfg_byte_expr": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::part2::cfg_test_binary_op_len": {
-    "cfg_test_binary_op_len": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part2::cfg_test_simple_comma_terminated": {
-    "cfg_test_simple_comma_terminated": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part2::cfg_test_statement_start": {
-    "cfg_test_statement_start": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part2::cfg_test_statement_start_binary_op": {
-    "cfg_test_statement_start_binary_op": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part2::collect_test_subtree_external_modules": {
-    "collect_test_subtree_external_modules": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part2::consume_cfg_test_block_tail": {
-    "consume_cfg_test_block_tail": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part2::find_cfg_test_control_body_start": {
-    "find_cfg_test_control_body_start": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part2::is_union_item_header": {
-    "is_union_item_header": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part2::next_depth0_is_fat_arrow": {
-    "next_depth0_is_fat_arrow": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part2::previous_non_ws_byte": {
-    "previous_non_ws_byte": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part2::skip_cfg_test_angle_group": {
-    "skip_cfg_test_angle_group": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part2::skip_cfg_test_operand": {
-    "skip_cfg_test_operand": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part2::skip_cfg_test_type": {
-    "skip_cfg_test_type": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::bare_keyword_at": {
-    "bare_keyword_at": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::find_cfg_test_statement_end": {
-    "find_cfg_test_statement_end": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::inline_mod_keyword_at": {
-    "inline_mod_keyword_at": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::is_excluded_module_path": {
-    "is_excluded_module_path": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::is_rust_non_path_keyword": {
-    "is_rust_non_path_keyword": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::is_valid_macro_path_segment": {
-    "is_valid_macro_path_segment": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::is_validated_macro_path": {
-    "is_validated_macro_path": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::module_child_base": {
-    "module_child_base": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::module_logical_depth": {
-    "module_logical_depth": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::module_logical_path": {
-    "module_logical_path": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::normalized_raw_ident": {
-    "normalized_raw_ident": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::parse_cfg_test_item": {
-    "parse_cfg_test_item": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::production_ladybug_negative_sources": {
-    "production_ladybug_negative_sources": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::production_ladybug_sources": {
-    "production_ladybug_sources": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::production_macro_invocation_end": {
-    "production_macro_invocation_end": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::resolve_test_only_external_modules": {
-    "resolve_test_only_external_modules": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::skip_production_macro_rules_definition": {
-    "skip_production_macro_rules_definition": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::strip_cfg_test_modules_from_code": {
-    "strip_cfg_test_modules_from_code": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::strip_cfg_test_modules_from_code_with_macro_mode": {
-    "strip_cfg_test_modules_from_code_with_macro_mode": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::strip_cfg_test_modules_from_code_with_macro_mode_and_prod": {
-    "strip_cfg_test_modules_from_code_with_macro_mode_and_prod": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part3::strip_cfg_test_range": {
-    "strip_cfg_test_range": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::check_for_testing_uses_small_max_db_size": {
-    "check_for_testing_uses_small_max_db_size": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::check_wal_recovery_modules_contract": {
-    "check_wal_recovery_modules_contract": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::check_wal_recovery_source_contract": {
-    "check_wal_recovery_source_contract": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::check_wal_recovery_source_contract_with_negative": {
-    "check_wal_recovery_source_contract_with_negative": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::guard_count_sequence": {
-    "guard_count_sequence": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::guard_find_sequence": {
-    "guard_find_sequence": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::guard_matching_brace_end": {
-    "guard_matching_brace_end": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::guard_needle_tokens": {
-    "guard_needle_tokens": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::guard_tokens": {
-    "guard_tokens": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::guard_tokens_contain": {
-    "guard_tokens_contain": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::mask_rust_literals_and_comments": {
-    "mask_rust_literals_and_comments": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::matching_brace_end_in_code": {
-    "matching_brace_end_in_code": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::production_ladybug_negative_source_from_tree": {
-    "production_ladybug_negative_source_from_tree": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::production_ladybug_source_from_tree": {
-    "production_ladybug_source_from_tree": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::production_ladybug_sources_with_macro_mode": {
-    "production_ladybug_sources_with_macro_mode": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::wal_recovery_source_fixture": {
-    "wal_recovery_source_fixture": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::part4::write_temp_ladybug_tree": {
-    "write_temp_ladybug_tree": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::raw_string_end": {
-    "raw_string_end": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::read_ladybug_module_tree": {
-    "read_ladybug_module_tree": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::reject_test_subtree_path_attribute": {
-    "reject_test_subtree_path_attribute": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::rust_ident_end": {
-    "rust_ident_end": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::rust_literal_end": {
-    "rust_literal_end": "pub(incrate::store::ladybug::tests)"
-  },
-  "fn:store::ladybug::tests::source_guards::support::scan_cfg_attr_emitted_attr_end": {
+  "fn:store::ladybug::tests::source_guards::cfg_attributes::scan_cfg_attr_emitted_attr_end": {
     "scan_cfg_attr_emitted_attr_end": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::skip_rust_trivia": {
+  "fn:store::ladybug::tests::source_guards::cfg_test_block::consume_cfg_test_block_tail": {
+    "consume_cfg_test_block_tail": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_block::find_cfg_test_control_body_start": {
+    "find_cfg_test_control_body_start": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_block::next_depth0_is_fat_arrow": {
+    "next_depth0_is_fat_arrow": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_operand_skip::cfg_test_binary_op_len": {
+    "cfg_test_binary_op_len": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_operand_skip::cfg_test_statement_start_binary_op": {
+    "cfg_test_statement_start_binary_op": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_operand_skip::is_union_item_header": {
+    "is_union_item_header": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_operand_skip::skip_cfg_test_angle_group": {
+    "skip_cfg_test_angle_group": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_operand_skip::skip_cfg_test_operand": {
+    "skip_cfg_test_operand": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_operand_skip::skip_cfg_test_type": {
+    "skip_cfg_test_type": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_statement::cfg_test_macro_invocation_end": {
+    "cfg_test_macro_invocation_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_statement::cfg_test_simple_comma_terminated": {
+    "cfg_test_simple_comma_terminated": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_statement::cfg_test_statement_start": {
+    "cfg_test_statement_start": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_statement::cfg_test_tail_continuation_start": {
+    "cfg_test_tail_continuation_start": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_statement::find_cfg_test_statement_end": {
+    "find_cfg_test_statement_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_stripping::parse_cfg_test_item": {
+    "parse_cfg_test_item": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_stripping::strip_cfg_test_modules_from_code": {
+    "strip_cfg_test_modules_from_code": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_stripping::strip_cfg_test_modules_from_code_with_macro_mode": {
+    "strip_cfg_test_modules_from_code_with_macro_mode": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_stripping::strip_cfg_test_modules_from_code_with_macro_mode_and_prod": {
+    "strip_cfg_test_modules_from_code_with_macro_mode_and_prod": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::cfg_test_stripping::strip_cfg_test_range": {
+    "strip_cfg_test_range": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::guard_count_sequence": {
+    "guard_count_sequence": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::guard_find_sequence": {
+    "guard_find_sequence": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::guard_matching_brace_end": {
+    "guard_matching_brace_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::guard_needle_tokens": {
+    "guard_needle_tokens": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::guard_tokens": {
+    "guard_tokens": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::guard_tokens_contain": {
+    "guard_tokens_contain": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::guard_tokens::matching_brace_end_in_code": {
+    "matching_brace_end_in_code": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::macro_paths::is_rust_non_path_keyword": {
+    "is_rust_non_path_keyword": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::macro_paths::is_valid_macro_path_segment": {
+    "is_valid_macro_path_segment": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::macro_paths::is_validated_macro_path": {
+    "is_validated_macro_path": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::macro_paths::production_macro_invocation_end": {
+    "production_macro_invocation_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::macro_paths::skip_production_macro_rules_definition": {
+    "skip_production_macro_rules_definition": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::module_discovery::check_module_path_components": {
+    "check_module_path_components": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::module_discovery::read_ladybug_module_tree": {
+    "read_ladybug_module_tree": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::module_discovery::walk_ladybug_module_dir": {
+    "walk_ladybug_module_dir": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::is_excluded_module_path": {
+    "is_excluded_module_path": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::module_child_base": {
+    "module_child_base": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::module_logical_depth": {
+    "module_logical_depth": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::module_logical_path": {
+    "module_logical_path": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::production_ladybug_negative_source_from_tree": {
+    "production_ladybug_negative_source_from_tree": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::production_ladybug_negative_sources": {
+    "production_ladybug_negative_sources": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::production_ladybug_source_from_tree": {
+    "production_ladybug_source_from_tree": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::production_ladybug_sources": {
+    "production_ladybug_sources": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::production_sources::production_ladybug_sources_with_macro_mode": {
+    "production_ladybug_sources_with_macro_mode": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_items::find_item_block_or_semi_end": {
+    "find_item_block_or_semi_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_items::find_item_semi_end": {
+    "find_item_semi_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::bare_keyword_at": {
+    "bare_keyword_at": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::char_literal_end": {
+    "char_literal_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::inline_mod_keyword_at": {
+    "inline_mod_keyword_at": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::keyword_at": {
+    "keyword_at": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::label_keyword_before_quote": {
+    "label_keyword_before_quote": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::matching_delim_end": {
+    "matching_delim_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::normal_string_end": {
+    "normal_string_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::normalized_raw_ident": {
+    "normalized_raw_ident": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::previous_non_ws_byte": {
+    "previous_non_ws_byte": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::raw_string_end": {
+    "raw_string_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::rust_ident_end": {
+    "rust_ident_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::rust_literal_end": {
+    "rust_literal_end": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::skip_rust_trivia": {
     "skip_rust_trivia": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::skip_rust_ws": {
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::skip_rust_ws": {
     "skip_rust_ws": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::starts_with_bytes_at": {
+  "fn:store::ladybug::tests::source_guards::rust_lexemes::starts_with_bytes_at": {
     "starts_with_bytes_at": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::strip_rust_comments": {
+  "fn:store::ladybug::tests::source_guards::source_contracts::check_for_testing_uses_small_max_db_size": {
+    "check_for_testing_uses_small_max_db_size": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_contracts::check_wal_recovery_modules_contract": {
+    "check_wal_recovery_modules_contract": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_contracts::check_wal_recovery_source_contract": {
+    "check_wal_recovery_source_contract": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_contracts::check_wal_recovery_source_contract_with_negative": {
+    "check_wal_recovery_source_contract_with_negative": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_fixtures::wal_recovery_source_fixture": {
+    "wal_recovery_source_fixture": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_fixtures::write_temp_ladybug_tree": {
+    "write_temp_ladybug_tree": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_masking::mask_rust_literals_and_comments": {
+    "mask_rust_literals_and_comments": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::source_masking::strip_rust_comments": {
     "strip_rust_comments": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::source_guards::support::walk_ladybug_module_dir": {
-    "walk_ladybug_module_dir": "pub(incrate::store::ladybug::tests)"
+  "fn:store::ladybug::tests::source_guards::test_subtree_modules::collect_test_subtree_external_modules": {
+    "collect_test_subtree_external_modules": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::test_subtree_modules::reject_test_subtree_path_attribute": {
+    "reject_test_subtree_path_attribute": "pub(incrate::store::ladybug::tests)"
+  },
+  "fn:store::ladybug::tests::source_guards::test_subtree_modules::resolve_test_only_external_modules": {
+    "resolve_test_only_external_modules": "pub(incrate::store::ladybug::tests)"
   },
   "fn:store::ladybug::tests::turn::alias_count": {
     "alias_count": "pub(incrate::store::ladybug::tests)"
@@ -779,7 +779,7 @@
     "marker_phase": "pub(incrate::store::ladybug::tests)",
     "pointer_value": "pub(incrate::store::ladybug::tests)"
   },
-  "impl:store::ladybug::tests::source_guards::support::part2::CfgDelimFrame::new": {
+  "impl:store::ladybug::tests::source_guards::cfg_scan_state::CfgDelimFrame::new": {
     "new": "pub(incrate::store::ladybug::tests)"
   },
   "static:store::ladybug::tests::common::CAP_ENV_LOCK": {
@@ -819,7 +819,7 @@
     ".0": "pub(crate)",
     "ScenarioEmbedder": "pub(incrate::store::ladybug::tests)"
   },
-  "struct:store::ladybug::tests::source_guards::support::part2::CfgDelimFrame": {
+  "struct:store::ladybug::tests::source_guards::cfg_scan_state::CfgDelimFrame": {
     "CfgDelimFrame": "pub(incrate::store::ladybug::tests)",
     "enum_expect_variant_brace": "pub(incrate::store::ladybug::tests)",
     "enum_in_discriminant": "pub(incrate::store::ladybug::tests)",
@@ -828,7 +828,7 @@
     "kind": "pub(incrate::store::ladybug::tests)",
     "pending_decl": "pub(incrate::store::ladybug::tests)"
   },
-  "struct:store::ladybug::tests::source_guards::support::part4::GuardTok": {
+  "struct:store::ladybug::tests::source_guards::guard_tokens::GuardTok": {
     "GuardTok": "pub(incrate::store::ladybug::tests)",
     "kind": "pub(incrate::store::ladybug::tests)",
     "text": "pub(incrate::store::ladybug::tests)"
