@@ -59,10 +59,7 @@ pub(crate) fn is_meaning_top(r: &SearchResult) -> bool {
 ///    (`OneHop`, `EpisodeSibling`, `Governs2hop`), prioritizing `GOVERNS` edges.
 /// 3. Remaining Slots filled in ascending hybrid distance order across all leftover
 ///    candidates, deduplicated by logical ID (`bare_id_of`).
-pub fn reserve_normative_and_expansion_slots(
-    candidates: Vec<SearchResult>,
-    limit: usize,
-) -> Vec<SearchResult> {
+pub(super) fn reserve(candidates: Vec<SearchResult>, limit: usize) -> Vec<SearchResult> {
     if limit == 0 {
         return Vec::new();
     }

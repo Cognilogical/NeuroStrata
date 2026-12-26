@@ -25,8 +25,8 @@ src/rdf/scenario.rs	3402
 src/rdf/taxonomy.rs	14553
 src/registry.rs	3604
 src/root_marker.rs	4082
-src/server.rs	42214
-src/store/ladybug.rs	12679
+src/server.rs	42021
+src/store/ladybug.rs	12685
 src/store/ladybug/ontology_projection_tx_tests.rs	4210
 src/store/ladybug/store_migration.rs	9853
 src/store/ladybug/tests.rs	37236

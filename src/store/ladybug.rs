@@ -7618,7 +7618,13 @@ mod wal_recovery;
 pub(crate) use self::meaning_ranks::annotate_meaning_ranks;
 #[cfg(test)]
 pub(crate) use self::meaning_ranks::is_meaning_top;
-pub use self::meaning_ranks::reserve_normative_and_expansion_slots;
+
+pub fn reserve_normative_and_expansion_slots(
+    candidates: Vec<SearchResult>,
+    limit: usize,
+) -> Vec<SearchResult> {
+    self::meaning_ranks::reserve(candidates, limit)
+}
 
 #[cfg(test)]
 use self::alias_race_hook::pause_if_armed;
