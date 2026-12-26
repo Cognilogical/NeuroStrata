@@ -1241,15 +1241,22 @@ pub trait VectorStore: Send + Sync + AsAny {
         &self,
         request: DomainSearchRequest<'_>,
     ) -> Result<DomainSearchOutcome> {
+        // Over-fetch so rows the principal may not read do not crowd out
+        // readable ones, then cut the page after the read check.
+        let fetch = request
+            .limit
+            .saturating_mul(4)
+            .min(request.limit.saturating_add(256));
         let mut results = self
             .search(
                 request.namespace,
                 request.vector,
-                request.limit,
+                fetch,
                 request.include_tasks,
                 request.include_archived,
             )
             .await?;
+        let filled = results.len() >= fetch;
         results.retain(|r| {
             crate::rebac::can_read_memory(
                 request.principal,
@@ -1257,10 +1264,12 @@ pub trait VectorStore: Send + Sync + AsAny {
                 &r.payload.metadata,
             )
         });
+        let incomplete = filled && results.len() < request.limit;
+        results.truncate(request.limit);
         Ok(DomainSearchOutcome {
             results,
             mode: DomainMatchMode::Vector,
-            incomplete: false,
+            incomplete,
         })
     }
 
@@ -1940,3 +1949,6 @@ mod tests {
         assert!(!is_reserved_ingest_destination("project__neurostrata"));
     }
 }
+
+#[cfg(test)]
+mod search_with_domain_default_tests;
