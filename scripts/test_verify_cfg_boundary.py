@@ -1239,18 +1239,101 @@ class AngleDepthSkewFailOpen(unittest.TestCase):
                 )
 
     # N3: an unparseable `use` in non-exempt production code must fail closed
-    # (exit 1) rather than silently returning leaves = [].
+    # with the exact "unparseable use in production file" diagnostic rather
+    # than silently returning leaves = [].  Uses a stub verifier whose
+    # _use_tree raises RuntimeError to exercise the fail-closed path directly.
     def test_n3_unparseable_use_in_production_fails_closed(self):
-        self.write_tree()
-        write(
-            self.tree,
-            "src/store/ladybug/turn.rs",
-            CFG_BOUNDARY_TURN + "\npub fn f() {\n    use crate::store::ladybug::tests::{;\n}\n",
+        import importlib.util
+
+        script_path = Path(__file__).with_name("verify-cfg-boundary.py")
+        spec = importlib.util.spec_from_file_location("vcb_n3", script_path)
+        vcb = importlib.util.module_from_spec(spec)
+        sys.modules["vcb_n3"] = vcb
+        spec.loader.exec_module(vcb)
+
+        real = vcb.load_verifier()
+
+        class _StubVerifier:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def _use_tree(self, *args, **kwargs):
+                raise RuntimeError("stub: unparseable use tree")
+
+        tokens = real.tokenize(
+            "pub fn f() {\n    use super::tests::seed;\n}\n"
         )
-        result = run_cfg_boundary(self.tree)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        errors = vcb._walk_file_uses(
+            _StubVerifier(),
+            "src/store/ladybug/turn.rs",
+            ["store", "ladybug", "turn"],
+            tokens,
+            ["store::ladybug::tests"],
+        )
+        self.assertTrue(errors, "expected at least one error")
         self.assertTrue(
-            result.stderr.startswith("error: "), result.stderr
+            any("unparseable use in production file" in e for e in errors),
+            errors,
+        )
+
+    # --- fix3: Haiku B-1 fail-open with for<'a> and && inside generics ---
+
+    # B-1a (fix3): for<'a> HRTB inside a generic parameter list must not
+    # terminate the angle scan — the #[cfg(test)] on the generic parameter
+    # must not gate the fn body.
+    def test_fix3_b1a_for_hrtb_in_generics_does_not_gate_body(self):
+        self.assert_use_fails(
+            "fn f<#[cfg(test)] T: for<'a> Tr<'a>>(x: T) {\n"
+            "    use super::tests::seed;\n"
+            "}\n"
+        )
+
+    # B-1b (fix3): && double-reference type inside a generic parameter list
+    # must not terminate the angle scan.
+    def test_fix3_b1b_double_ref_in_generics_does_not_gate_body(self):
+        self.assert_use_fails(
+            "fn f<#[cfg(test)] T: Tr<&&u8>>(x: T) {\n"
+            "    use super::tests::seed;\n"
+            "}\n"
+        )
+
+    # Iceman FP (fix3): for<'a> HRTB inside an impl fn return type must not
+    # cause the directly-gated #[cfg(test)] fn to lose its exemption.
+    def test_fix3_iceman_for_hrtb_in_impl_return_type_is_exempt(self):
+        self.assert_use_passes(
+            "impl X {\n"
+            "    #[cfg(test)]\n"
+            "    fn f() -> Result<Box<dyn for<'a> Fn(&'a str)>, E> {\n"
+            "        use super::tests::seed;\n"
+            "    }\n"
+            "}\n"
+        )
+
+    # fix3: impl Trait inside a generic return type inside an impl must not
+    # cause the directly-gated #[cfg(test)] fn to lose its exemption.
+    def test_fix3_impl_trait_in_generic_return_type_is_exempt(self):
+        self.assert_use_passes(
+            "impl X {\n"
+            "    #[cfg(test)]\n"
+            "    fn f() -> Result<Option<impl Iterator<Item = u8>>, E> {\n"
+            "        use super::tests::seed;\n"
+            "    }\n"
+            "}\n"
+        )
+
+    # N1 (fix3): a production `use` naming an item from an inline
+    # #[cfg(test)] mod declared in the same file must fail.
+    def test_fix3_n1_production_use_of_inline_cfg_test_mod_fails(self):
+        self.assert_use_fails(
+            "#[cfg(test)]\n"
+            "mod inline_helpers {\n"
+            "    pub fn seed() -> i32 { 1 }\n"
+            "}\n"
+            "\n"
+            "pub fn prod() -> i32 {\n"
+            "    use self::inline_helpers::seed;\n"
+            "    seed()\n"
+            "}\n"
         )
 
 

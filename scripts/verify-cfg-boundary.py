@@ -327,10 +327,10 @@ def _shown_use_path(path: tuple[str, ...]) -> str:
 
 
 _ANGLE_TERMINATORS = {
-    ";", "{", "}", ")", "]", "=>", "&&", "||",
+    ";", "{", "}", ")", "]", "=>", "||",
 }
 _ANGLE_KEYWORD_TERMINATORS = {
-    "let", "return", "use", "pub", "mod", "struct", "enum", "trait", "impl",
+    "let", "return", "use", "pub", "mod", "struct", "enum", "trait",
     "match", "if", "else", "while", "for", "loop",
 }
 
@@ -375,7 +375,17 @@ def _is_generic_angle_open(verifier, tokens, idx: int) -> bool:
         elif text in _ANGLE_TERMINATORS:
             return False
         elif tokens[j].kind == "ident" and text in _ANGLE_KEYWORD_TERMINATORS:
-            return False
+            # `for<'a>` (HRTB) and `use<'a>` (precise capture) are valid
+            # inside generic angle brackets; only bare `for` / `use`
+            # keywords terminate the scan.
+            if (
+                text in ("for", "use")
+                and j + 1 < n
+                and tokens[j + 1].text == "<"
+            ):
+                j += 1
+            else:
+                return False
         else:
             j += 1
     return False
@@ -527,11 +537,6 @@ def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes
                     modstack.pop()
             angle_stack[-1] = 0
             where_stack[-1] = False
-            pending = [
-                (body, pdd, pad)
-                for body, pdd, pad in pending
-                if pdd <= len(delim_stack)
-            ]
             pending = []
             pending_mod = None
             i += 1
