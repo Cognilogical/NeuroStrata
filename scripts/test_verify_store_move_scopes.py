@@ -153,5 +153,41 @@ class TraitInDestinationScopeTest(GateCase):
         self.assertFails((code, output), "trait import", "First", "child::read")
 
 
+class TraitReachTest(GateCase):
+    """However a call is written and however a trait arrives or leaves."""
+
+    PICK = "pub trait %s {\n    fn pick(&self) -> u32;\n}\n"
+
+    def move_read(self, call, destination, extra=None, head_import=True):
+        read = "pub fn read(value: &u8) -> u32 {\n    %s\n}\n" % call
+        root = "mod child;\nmod other;\n\n" + self.PICK % "Second"
+        files = {"child.rs": destination, "other.rs": extra or "pub fn o() {}\n"}
+        base = self.make_root("base", root + "\n" + read, files)
+        head = self.make_root(
+            "head", root, dict(files, **{"child.rs": destination + "\n" + read})
+        )
+        moved, moved_to = "fn:store::ladybug::read", "fn:store::ladybug::child::read"
+        return self.gate(
+            base,
+            head,
+            {moved: moved_to},
+            {"additions": self.additions(base, head, moves=(moved_to,)), "changes": []},
+        )
+
+    def test_an_associated_function_call_reads_the_trait_scope(self):
+        code, output = self.move_read("u8::pick(value)", self.PICK % "First")
+        self.assertFails((code, output), "trait import", "child::First")
+
+    def test_a_trait_the_destination_takes_through_a_glob_is_in_scope(self):
+        code, output = self.move_read(
+            "value.pick()", "use super::other::*;\n", extra=self.PICK % "First"
+        )
+        self.assertFails((code, output), "trait import", "First")
+
+    def test_a_trait_the_move_takes_away_is_refused(self):
+        code, output = self.move_read("value.pick()", "pub fn c() {}\n")
+        self.assertFails((code, output), "trait lost", "Second")
+
+
 if __name__ == "__main__":
     unittest.main()
