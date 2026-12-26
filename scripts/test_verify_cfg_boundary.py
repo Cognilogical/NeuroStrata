@@ -1336,6 +1336,34 @@ class AngleDepthSkewFailOpen(unittest.TestCase):
             "}\n"
         )
 
+    # --- fix4: Haiku Finding 1 — `&&` boolean operator terminates the
+    # angle lookahead outside type-prefix position ---
+
+    # fix4 Finding 1 exact repro: `a < b && c` inside an array element —
+    # the `&&` is a boolean operator, not a double-reference type, so the
+    # `<` lookahead must terminate and the #[cfg(test)] must not gate the
+    # next array element's block.
+    def test_fix4_andand_boolean_operator_terminates_angle_lookahead(self):
+        self.assert_use_fails(
+            "pub fn prod(a: u8, b: u8, c: bool, d: u8) -> [bool; 2] {\n"
+            "    [#[cfg(test)] a < b && c, d > { use super::tests::seed; 0 }]\n"
+            "}\n"
+        )
+
+    # fix4: `&&` after `,` inside a generic parameter list is a
+    # double-reference type (Result<u8, &&str>), so the angle scan must
+    # continue and the directly-gated #[cfg(test)] fn keeps its exemption.
+    def test_fix4_andand_after_comma_in_generics_is_double_ref_type(self):
+        self.assert_use_passes(
+            "impl X {\n"
+            "    #[cfg(test)]\n"
+            "    fn f() -> Result<u8, &&str> {\n"
+            "        use super::tests::seed;\n"
+            "        Ok(0)\n"
+            "    }\n"
+            "}\n"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
