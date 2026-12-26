@@ -324,17 +324,20 @@ export interface SessionEventBody {
     occurred_at?: string;
     /** Only the daemon's recall epoch starts over; nothing else is applied. */
     recall_only?: boolean;
+    /** The report's identity, the same on every send of it: once its
+     *  occurred_at is too old for the daemon to trust, an end resent after a
+     *  revival is still known as the end already applied, not a new one. */
+    event_id?: string;
 }
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export declare const SESSION_EVENT_TIMEOUT_MS = 1500;
 /** Reports kept for a retry, oldest dropped first. */
 export declare const SESSION_EVENT_PENDING_MAX = 10;
-/** A report older than this no longer describes the session; it is dropped. */
+/** End/compact TTL: below daemon OCCURRED_AT_SKEW_SECS (300s) minus 10s margin. */
 export declare const SESSION_EVENT_PENDING_TTL_MS: number;
-/** How far a queued report's stamp may lie ahead of the reader's clock and
- *  still be live (#672 PR #631 P3-18): two runners re-queueing out of
- *  order, or a small clock step, must not drop a live report — but a
- *  far-future stamp is not live, occupies no slot, and never pairs. */
+/** Start TTL: start is trusted longer and opens a recall epoch, so keep 10m. */
+export declare const SESSION_EVENT_START_PENDING_TTL_MS: number;
+/** Future skew allowed before a queued stamp is treated as not live. */
 export declare const SESSION_EVENT_FUTURE_SKEW_MS: number;
 /** A handoff note the daemon shows a starting session. */
 export interface SessionHandoff {
@@ -368,13 +371,11 @@ export declare class NeuroStrataMCPClient {
     private readonly token;
     private readonly timeoutMs;
     private requestId;
-    /** Project folder whose pending lifecycle reports go out before the next
-     *  call; set once a report could not be delivered. */
+    /** Project folder with pending lifecycle reports to flush before next call. */
     private pendingRoot;
-    /** Lifecycle reports that empty the context, sent but not answered yet. */
+    /** Lifecycle reports that empty context, sent but not answered yet. */
     private reportsInFlight;
-    /** The daemon's context epoch last seen per bounded session key. The
-     *  epoch is the daemon's generation counter, not this process's guess:
+    /** Daemon context epoch last seen per bounded session key.
      *  a clear or compaction in another process advances it, so a touch
      *  sends the stale known_epoch and the daemon re-sends what the caller
      *  may have lost (F0373). Empty after a restart: the first touch then
@@ -391,24 +392,12 @@ export declare class NeuroStrataMCPClient {
     });
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
-    /** Sends the reports still queued for the watched folder, if any.
-     *  False when one is still queued afterwards (the daemon is away). */
+    /** Flush queued reports for watched folder; false if any remain. */
     flushWatchedSessionEvents(): Promise<boolean>;
     callTool(name: string, args: unknown): Promise<string>;
-    /**
-     * Sends one lifecycle report as a `neurostrata_session_report` tool call
-     * to the MCP endpoint. Never throws: a daemon that is down or hung gives
-     * `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS (per request),
-     * and an older daemon that does not know the tool gives
-     * `{ok: false, status: 503}`, so the report stays queued.
-     */
+    /** Send one lifecycle report as MCP tool call; never throws. */
     postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
-    /**
-     * Whether the daemon may not know yet that the context was emptied: a
-     * report is still queued after a retry, or one is in flight. A file
-     * touch is then sent stateless, so nothing is held back on the strength
-     * of the old epoch.
-     */
+    /** True when a context-emptying report is queued/in flight, so epoch is unsure. */
     recallEpochUnsure(): Promise<boolean>;
     /** The daemon's context epoch this process last saw for a session, if
      *  any. Unknown after a restart: the touch then sends no known_epoch and
@@ -421,22 +410,7 @@ export declare class NeuroStrataMCPClient {
      *  through callTool, which flushes pending reports first. One abort
      *  covers the headers and the body. */
     private postSessionEventOnce;
-    /**
-     * Sends a lifecycle report after any earlier ones still pending for
-     * `projectRoot`, keeping order. The report is persisted before it is
-     * posted so a hook killed mid-request leaves it in `pending_events` for
-     * the next start to flush. Once the daemon answers, the exact queued
-     * entry is removed (including a non-retriable answer such as a 401, 403
-     * or 404, or a 2xx the plugin cannot read); only a retriable failure
-     * keeps it queued (no answer, a 5xx, a reply `error`, or an older daemon
-     * that does not know the tool). When the
-     * queue is at its cap, earlier reports go out first so persisting this
-     * one cannot evict a report the daemon can take now. A queue still full
-     * of reports bound to another endpoint or token lets this one sit over
-     * the cap rather than evicting them. When an earlier report
-     * finds the daemon still away, this one stays queued without a second
-     * request, so a hook waits for one timeout at most.
-     */
+    /** Send report after queued ones; persist before post, drop only on non-retriable answer. */
     sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each

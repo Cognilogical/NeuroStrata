@@ -158,7 +158,17 @@ impl SessionEvent {
                 .unwrap_or(false),
             excerpt: text("excerpt"),
             occurred_at: epoch_of(v.get("occurred_at")),
-            event_id: text("event_id"),
+            // The id is the replay key, compared whole and kept in handoff
+            // notes as ` [event_id:<id>]`. Only ASCII letters, digits and
+            // `.`, `_`, `:` and `-` are accepted (a UUID fits), at most 128:
+            // whitespace, brackets or control characters could make one id's
+            // marker end like another's, so such an id reads as absent and
+            // the report is judged like an older plugin's.
+            event_id: v
+                .get("event_id")
+                .and_then(Value::as_str)
+                .filter(|id| valid_event_id(id))
+                .map(str::to_string),
         }
     }
 }
@@ -811,42 +821,48 @@ fn quoted_excerpt(excerpt: &str) -> String {
     format!("\"{}\"", cut(neutral.trim(), HANDOFF_EXCERPT_MAX_CHARS))
 }
 
-/// The bounded, control-stripped event identity written into a handoff note.
+/// The longest event id the daemon accepts; a longer one reads as absent.
+const EVENT_ID_MAX_CHARS: usize = 128;
+
+/// Whether `id` is an event id the daemon accepts: 1 to 128 ASCII letters,
+/// digits, `.`, `_`, `:` or `-`.
+fn valid_event_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= EVENT_ID_MAX_CHARS
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// The event identity written into a handoff note and kept on the claim.
+/// `SessionEvent::from_json` already refused an over-long id or one with
+/// control characters, so for a report this returns the id unchanged.
 fn safe_event_id(event_id: &str) -> String {
     event_id
         .chars()
         .filter(|c| !c.is_control())
-        .take(128)
+        .take(EVENT_ID_MAX_CHARS)
         .collect()
 }
 
-/// Whether any task the session holds already carries a handoff note for this
-/// untimed end event: a repeated end report must spare a revived claim even
-/// when that claim got no handoff on the first report.
-fn session_saw_event(rows: &[SearchResult], session: &str, event_id: &str) -> bool {
-    let safe = safe_event_id(event_id);
-    if safe.is_empty() {
+/// Whether `task` already carries a handoff note by `session` marked with
+/// this event id.
+fn task_has_event_note(task: &Value, session: &str, event_id: &str) -> bool {
+    if event_id.is_empty() {
         return false;
     }
-    let suffix = format!(" [event_id:{safe}]");
-    rows.iter().any(|row| {
-        row.payload
-            .metadata
-            .get("task")
-            .and_then(|task| task.get("history"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|entry| {
-                entry.get("session").and_then(Value::as_str) == Some(session)
-                    && entry
-                        .get("note")
-                        .and_then(Value::as_str)
-                        .is_some_and(|note| {
-                            note.starts_with("handoff (") && note.ends_with(&suffix)
-                        })
-            })
-    })
+    let suffix = format!(" [event_id:{event_id}]");
+    task.get("history")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|entry| {
+            entry.get("session").and_then(Value::as_str) == Some(session)
+                && entry
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .is_some_and(|note| note.starts_with("handoff (") && note.ends_with(&suffix))
+        })
 }
 
 impl Handoff<'_> {
@@ -1446,9 +1462,6 @@ async fn note_session_tasks(
     } else {
         worked_on(&rows, session, &at)
     };
-    let saw_event = handoff
-        .event_id
-        .is_some_and(|event_id| session_saw_event(&rows, session, event_id));
     let mut rows = rows;
     // The handoff target first: a harness that exits can drop the request
     // after the first write, and a replay lands the remaining ends.
@@ -1503,6 +1516,15 @@ async fn note_session_tasks(
                         .and_then(handoff_parts)
                         .is_some_and(|(_, stamp, _)| stamp == at);
             }
+            // A report sent again under its event id is the same report even
+            // when its text changed (a compaction's excerpt is read again
+            // from a transcript that grew): this task's own note with that
+            // id makes it a repeat, so the accepted handoff stays.
+            if !repeat {
+                if let Some(id) = handoff.event_id.filter(|s| !s.is_empty()) {
+                    repeat = task_has_event_note(&value, session, &safe_event_id(id));
+                }
+            }
         }
         // A replayed end from before the claim's latest revival or claim cycle
         // is ignored: it must not re-end a claim that is active again. An
@@ -1519,22 +1541,38 @@ async fn note_session_tasks(
         let saw_claim_event = safe_end_event
             .as_deref()
             .is_some_and(|event_id| claim::saw_end_event(&held, event_id));
+        // An end whose event id this claim already applied is a replay at any
+        // stamp: a client clock ahead can make a resent end look later than
+        // the revival. One with an id this claim has not applied is a new
+        // end, even in the revival's own second (stamps are whole seconds).
+        // Both are judged from this claim's own ids and notes, never the
+        // session's other tasks, timed or untimed: after a partial write the
+        // claim that missed the end must still take it on the retry.
+        let new_end_event = safe_end_event.is_some() && !saw_claim_event;
         let replayed_end = end
-            && (claim::is_replayed_end(&held, event_at)
+            && (saw_claim_event
+                || claim::is_replayed_end(&held, event_at, new_end_event)
                 || (event_at.is_none()
                     && held.revived_at.is_some()
                     && safe_end_event.is_some()
-                    && (saw_claim_event || repeat || saw_event)));
+                    && repeat));
         let ending = end && live && !replayed_end;
-        if !is_target && !ending {
+        // Every held claim an identified end reaches keeps its id, even one
+        // it does not end (stale, or a replay): a stale claim renewed by its
+        // holder's next call reads as live, and a resend of this end must
+        // still be a replay. Only the id is recorded; neither `ended` nor the
+        // lease changes. A legacy claim has no place for it and is skipped.
+        let record_event = end && !ending && !held.legacy && !saw_claim_event;
+        let record_event = record_event.then_some(safe_end_event.as_deref()).flatten();
+        if !is_target && !ending && record_event.is_none() {
             continue;
         }
-        if repeat && !ending {
+        if repeat && !ending && record_event.is_none() {
             continue;
         }
         let write_handoff =
             is_target && !repeat && !replayed_end && replaces_handoff(&value, w.now);
-        if !write_handoff && !ending {
+        if !write_handoff && !ending && record_event.is_none() {
             continue;
         }
         let mut noted = if write_handoff {
@@ -1627,12 +1665,19 @@ async fn note_session_tasks(
                 }
             }
             claim::write_claim(task_obj_mut(&mut noted.payload), &held, None);
+        } else if let Some(event_id) = record_event {
+            claim::note_end_event(&mut held, event_id);
+            claim::write_claim(task_obj_mut(&mut noted.payload), &held, None);
         }
         keep_legacy_lease(&task, &mut noted);
         let task = noted;
         if let Err(e) = save_task(w.store, w.namespace, &task.id, vector, task.payload).await {
             tracing::warn!("session {session}: handoff on {} not saved: {e}", task.id);
             w.did.failed.push(format!("{}: {e}", task.id));
+            continue;
+        }
+        if !write_handoff && !ending {
+            // Only the event id was recorded: nothing to report.
             continue;
         }
         let mut entry = Map::new();
@@ -1941,6 +1986,7 @@ pub(crate) fn handoffs_for(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod late_end_tests;
     use super::*;
     use crate::guard::testkit::StubEmbedder;
     use crate::traits::{Embedder, MemoryPayload};
@@ -5145,69 +5191,6 @@ pub(crate) mod tests {
         assert!(c.ended.is_none(), "still live after the replayed end");
         assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 1);
     }
-
-    /// A revived claim that got no handoff is still spared a repeated timed
-    /// end report.
-    #[tokio::test]
-    async fn a_replayed_end_spares_a_revived_claim_that_has_no_handoff() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 60).await;
-        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-        let mut end = event("end", "ses-a", &f.root());
-        end["excerpt"] = json!("Done");
-        end["occurred_at"] = json!(utc(NOW + 5));
-        send(&f, "admin", end.clone(), NOW + 5).await;
-        assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 0);
-        let root = f.root();
-        assert!(
-            crate::task::resolve::renew_seen_at(
-                &f.store,
-                NS,
-                "t-1",
-                "ses-a",
-                NOW + 30,
-                Some(root.as_str()),
-                crate::task::claim::ReviveCall::Write,
-            )
-            .await,
-            "the holder's call revives"
-        );
-        let again = send(&f, "admin", end, NOW + 40).await;
-        assert_eq!(again["did"], json!([]), "{again}");
-        assert!(claim_of(&f.store, "t-1").await.ended.is_none());
-    }
-
-    /// An untimed end replayed with its event id spares a revived claim that
-    /// got no handoff on the first end.
-    #[tokio::test]
-    async fn an_untimed_replayed_end_spares_a_revived_claim_that_has_no_handoff() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW - 60).await;
-        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-        let mut end = event("end", "ses-a", &f.root());
-        end["event_id"] = json!("evt-1");
-        end["excerpt"] = json!("Done");
-        send(&f, "admin", end.clone(), NOW + 5).await;
-        assert_eq!(handoff_count(&task_of(&f.store, "t-1").await), 0);
-        let root = f.root();
-        assert!(
-            crate::task::resolve::renew_seen_at(
-                &f.store,
-                NS,
-                "t-1",
-                "ses-a",
-                NOW + 30,
-                Some(root.as_str()),
-                crate::task::claim::ReviveCall::Write,
-            )
-            .await,
-            "the holder's call revives"
-        );
-        let again = send(&f, "admin", end, NOW + 40).await;
-        assert_eq!(again["did"], json!([]), "{again}");
-        assert!(claim_of(&f.store, "t-1").await.ended.is_none());
-    }
-
     /// An untimed second end with a new event id is a real second end after
     /// the claim revived.
     #[tokio::test]
