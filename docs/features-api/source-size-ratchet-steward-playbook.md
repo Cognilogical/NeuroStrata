@@ -163,14 +163,27 @@ current base), not the stale head snapshot:
   (projection is approximate for those files).
 - **Pre-ratchet rebase-projection note:** rules 6–8 apply as they would after
   rebase (the projection is evaluated against current base rows/ref rows).
-- **Stale base path rule (Fleet #1023):** when a stale PR edits a measured
-  file that existed at the merge base but is no longer present on base
-  (moved, renamed, or deleted by `main`), the rebased projection cannot
-  be verified. Each such path is flagged as a `stale base path` policy
-  violation and the PR is classified `policy-violation` — never `clean`. A
-  stale PR that also deletes the file, or that leaves a deleted-on-main file
-  untouched, remains `clean` (there is nothing unverifiable in the post-rebase
-  state).
+- **Stale base path rule (#1023 + #1026):** when a stale PR edits a
+  measured file that existed at the merge base but can no longer be verified
+  against current base, the rebased projection is untrustworthy. Two cases
+  are flagged as `stale base path` policy violations and the PR is classified
+  `policy-violation` — never `clean`:
+
+  1. **Absent on base** (#1023): the file existed at the merge base but
+     is no longer present on base (moved, renamed, or deleted by `main`).
+  2. **Merge-base baseline row removed on base** (#1026): the file still
+     exists on base and at the PR head, but its merge-base baseline row was
+     removed on base (because `main` split the file or shrank it below the
+     ceiling) and the PR's blob differs from base's blob. The ratchet has no
+     reference size to check the PR's delta against. Such a PR is classified
+     `new-oversize` or `policy-violation` — never `clean` — since `new-oversize`
+     takes precedence when the projected file is >= 3,000 lines with no row.
+
+  Controls that stay `clean`: a stale PR that also deletes the file, or that
+  leaves a deleted-on-main file untouched; a stale PR whose edit is
+  byte-identical to base's version of the file; a stale PR that edits a file
+  which was never in the merge-base baseline (non-baseline file); a stale PR
+  that edits a non-measured file (e.g. `.md`).
 
 The report emits `needs_rebase`, `merge_base`, `base_sha`, `approximate`, and
 `duplicate_of` in JSON and surfaces `needs_rebase`/`duplicate_of` in markdown.
