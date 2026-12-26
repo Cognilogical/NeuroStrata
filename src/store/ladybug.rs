@@ -22,7 +22,7 @@ use crate::traits::{
 };
 
 mod hygiene;
-use self::hygiene::{hygiene_meta, hygiene_meta_archived};
+use self::hygiene::hygiene_meta;
 
 /// Seam over lbug's `QueryResult` item type: 0.22.3 yields `Vec<Value>`
 /// directly, 0.23.1 yields a `Result` over the row, whose error type
@@ -3043,6 +3043,11 @@ impl HygieneView for LiveView<'_, '_> {
             }
         }
     }
+}
+
+/// Whether row metadata marks the row archived.
+fn hygiene_meta_archived(meta_str: &str) -> bool {
+    self::hygiene::hygiene_meta_archived_inner(meta_str)
 }
 
 /// Plans the repair of one row from data already in memory, and appends the

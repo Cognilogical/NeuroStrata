@@ -15,7 +15,7 @@ pub(crate) fn hygiene_meta(meta_str: &str) -> Option<Value> {
 }
 
 /// Whether row metadata marks the row archived.
-pub(crate) fn hygiene_meta_archived(meta_str: &str) -> bool {
+pub(crate) fn hygiene_meta_archived_inner(meta_str: &str) -> bool {
     serde_json::from_str::<Value>(meta_str)
         .ok()
         .and_then(|m| m.get("archived").and_then(|v| v.as_bool()))
