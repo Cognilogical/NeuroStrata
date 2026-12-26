@@ -1793,7 +1793,7 @@ const SESSION_SCOPED_TOOLS = [
  * The NeuroStrata tools that carry the harness session id: every task-scoped
  * call (actions change task status too; scenarios take it for compatibility)
  * plus the graph-first
- * lookups that credit the caller's task. The id is
+ * lookups, whose receipt (and file-lookup ledger row) it records; receipt can renew a claim. The id is
  * the host's own, never a caller-supplied label (#517, #433 point 2).
  */
 const SESSION_STAMPED_TOOLS = [
@@ -1861,7 +1861,7 @@ export function addSessionWorktree(toolName, args, projectDir) {
  * Stamp the harness's own session id on every task-scoped call and graph-first
  * lookup (#433 point 2). A claim records the id, an update carries it even when
  * the agent passed none (a holderless update becomes the caller's claim), a
- * completion attributes its receipt, and a lookup credits the caller's task.
+ * completion attributes its receipt; a lookup records its ledger row and its receipt can renew a claim.
  * A subagent's call also gets the harness's `agent_id` (the daemon's holder
  * check counts it as its session's); without one the call is the session's
  * own, so an agent_id the agent made up is dropped. An OpenCode subagent runs
@@ -7724,11 +7724,11 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
         ? mcpClient.knownContextEpoch(epochKey)
         : undefined;
     // The caller's worktree, so the daemon reads that checkout's generation
-    // and credits its task, as task_claim's `worktree` does.
+    // and records the lookup in that checkout's session ledger.
     const projectRoot = opts?.projectRoot ?? effectiveProjectRoot(config);
-    // A stateless call still names the host session, so the lookup credits
-    // its claimed task; the daemon neither reads nor records its ledger.
-    const creditOnly = !sessionId && opts?.sessionId
+    // A stateless call still names the host session on the lookup's ledger
+    // row; the daemon neither reads nor records its delivered ledger.
+    const statelessSession = !sessionId && opts?.sessionId
         ? { session_id: opts.sessionId, stateless: true }
         : {};
     const call = {
@@ -7736,7 +7736,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
         trigger: 'file_touch',
         project_root: projectRoot,
         ...session,
-        ...creditOnly
+        ...statelessSession
     };
     const requestId = randomUUID();
     const retryKey = giveBackKey(namespace, session);
@@ -11395,7 +11395,7 @@ function createOpenClawShim() {
                 {
                     projectRoot: sessionProjectDir,
                     stateless: true,
-                    // Credits the host session's claimed task.
+                    // Names the host session on the ledger row and receipt; the receipt can renew its claim.
                     sessionId: activeSessionId
                 });
                 const snippets = recalls.flatMap((r) => r.snippets);
