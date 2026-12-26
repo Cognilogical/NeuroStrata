@@ -15,6 +15,8 @@
  *  - Enhancement 2 & 3: buildSubagentContextHeader / injectSubagentPrompt / extractRepoFilePaths / enrichAndInjectSubagentPrompt
  *  - Enhancement 5: shared core architecture across all harness plugins
  */
+import { isFindDeniedArg, isZeroActionExemptShellPayload } from './shell_exempt.js';
+export { isFindDeniedArg, isZeroActionExemptShellPayload };
 export declare const DEFAULT_ENDPOINT = "http://127.0.0.1:34343/mcp";
 export declare const DEFAULT_TOKEN_FILE = "daemon.token";
 export declare const REQUIRED_TOOLS: string[];
@@ -1005,12 +1007,6 @@ export declare function isSubagentTool(name: string): boolean;
  */
 export declare function isSubagentEvent(event: any): boolean;
 export declare function isCodeExecTool(name: string): boolean;
-/**
- * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirection
- * and chains containing any mutating segment fail closed.
- */
-export declare function isZeroActionExemptShellPayload(actionType: string, payloadOrCommand: string): boolean;
 export interface CodeModeInspection {
     id?: string;
     completedId?: string;
@@ -1418,13 +1414,13 @@ export declare function writeSessionHandoff(event: Record<string, unknown>, env?
  * reply, whose `handoffs` the start frame shows. Never throws.
  */
 export declare function reportSessionStart(event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<SessionEventResult | undefined>;
-export declare function openCodeSessionReport(event: unknown, folder: string, notOurs: Set<string>): SessionEventBody | undefined;
+export declare function openCodeSessionReport(event: unknown, folder: string, notOurs: Set<string>, sessionDir?: string): SessionEventBody | undefined;
 /**
  * Reads OpenCode's event stream (`ctx.event.subscribe()` returns an async
  * iterable) for the life of the plugin and reports each mapped event. A
  * stream that ends or fails stops the reports, never the plugin.
  */
-export declare function watchOpenCodeSessions(stream: unknown, folder: string): Promise<void>;
+export declare function watchOpenCodeSessions(stream: unknown, folder: string, sessionDir?: string): Promise<void>;
 /**
  * A hook runner's lifecycle step, the same on every runner: SessionEnd and
  * PreCompact report the handoff; SessionStart reports the start and returns

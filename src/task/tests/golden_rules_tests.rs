@@ -1273,3 +1273,56 @@ async fn restricted_pinned_fact_does_not_leak_into_task_context_hits() {
     }
     assert!(!prompt.contains("secret pinned fact content"), "{prompt}");
 }
+
+/// Same-id ordinary global fact must not promote an unpinned project rule to golden.
+#[tokio::test]
+async fn task_payload_keeps_entry_when_global_same_id_fact_is_not_golden() {
+    use crate::guard::testkit::MockStore;
+    let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+    store.init("probe").await.unwrap();
+    store.init("global").await.unwrap();
+    let p = |t: &str, c: &str, m: Value| MemoryPayload {
+        content: c.into(),
+        user_id: "kenton".into(),
+        memory_type: t.into(),
+        agent_name: None,
+        location: "src/a.rs".into(),
+        location_lines: String::new(),
+        metadata: m,
+    };
+    store
+        .upsert(
+            "probe",
+            "shared-id",
+            vec![0.1; 4],
+            p("rule", "project rule", json!({"source":"owner 2026-11-07"})),
+        )
+        .await
+        .unwrap();
+    store
+        .upsert(
+            "global",
+            "shared-id",
+            vec![0.2; 4],
+            p("fact", "ordinary global fact", json!({})),
+        )
+        .await
+        .unwrap();
+    let block = [
+        "- Namespace: `probe` | Task ID: `probe-t1` | Goal: Fix the deploy",
+        TASK_BLOCK_ENTRIES_HEADER,
+        "  - [rule] `shared-id` (src/a.rs): project rule entry",
+        TASK_BLOCK_BRIDGES_HEADER,
+        "  - shared-id -> src/a.rs -> other-id",
+        "- Mandatory Graph-First Lookup Rule: ...",
+    ]
+    .join("\n");
+    let mut task = p("task", "", json!({"task":{"status":"in_progress"}}));
+    task.metadata["task"]["subagent_prompt_injection"] = json!(block);
+    assert_eq!(
+        task_payload_without_retired_entries(&store, "probe", &task)
+            .await
+            .metadata["task"]["subagent_prompt_injection"],
+        json!(block)
+    );
+}

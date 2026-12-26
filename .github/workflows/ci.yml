@@ -526,6 +526,7 @@ jobs:
         run: |
           set -euo pipefail
           base_sha="${{ github.event.pull_request.base.sha }}"
+          pr_sha="$(git rev-parse HEAD)"
           git fetch --no-tags --depth=1 origin "$base_sha"
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
@@ -543,21 +544,13 @@ jobs:
           }
           trap cleanup EXIT
           git worktree add --detach "$tmp/wt" "$base_sha"
-          while IFS= read -r -d '' file; do
-            [ -n "$file" ] || continue
-            [ -f "$file" ] || continue
-            mkdir -p "$tmp/wt/$(dirname "$file")"
-            cp -p "$file" "$tmp/wt/$file"
-          done < "$changed_file"
-          cp scripts/check-staged-quality.sh "$tmp/wt/scripts/check-staged-quality.sh"
-          cp scripts/clippy-staged-diagnostics.mjs "$tmp/wt/scripts/clippy-staged-diagnostics.mjs"
+          # Compile-time include_str!/include_bytes! assets (plugins/*/dist/*,
+          # build.rs inputs) and file deletions must match PR HEAD, while
+          # --production-only still restricts Clippy filtering to Rust/Cargo.
+          git -C "$tmp/wt" read-tree -m -u "$base_sha" "$pr_sha"
           cd "$tmp/wt"
-          while IFS= read -r -d '' file; do
-            [ -n "$file" ] || continue
-            [ -f "$file" ] && git add -- "$file"
-          done < "$changed_file"
           echo "production-only gate files:"
-          git diff --cached --name-only
+          git diff --cached --name-only -- '*.rs' 'Cargo.toml' '*/Cargo.toml' 'Cargo.lock' '*/Cargo.lock'
           bash scripts/check-staged-quality.sh --production-only
 
   # Remediation evals exercise the binary and the registered advisory suites.
@@ -869,6 +862,10 @@ jobs:
       - name: Source size ratchet self-test
         shell: bash
         run: python3 -I scripts/test_verify_source_size.py
+
+      - name: Source size ratchet classifier self-test
+        shell: bash
+        run: python3 -I scripts/classify-ratchet-prs.py --self-test
 
       # On a push the merge base is HEAD itself, so only a pull request has a
       # base to compare against.

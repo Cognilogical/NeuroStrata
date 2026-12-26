@@ -22,6 +22,8 @@ import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstat
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { isFindDeniedArg, isZeroActionExemptShellPayload } from './shell_exempt.js';
+export { isFindDeniedArg, isZeroActionExemptShellPayload };
 // ──────────────────────────────────────────────────────────────────────
 // Configuration
 // ──────────────────────────────────────────────────────────────────────
@@ -6734,222 +6736,6 @@ export function isSubagentEvent(event) {
 export function isCodeExecTool(name) {
     return CODE_EXEC_TOOLS.has(name);
 }
-/**
- * Fail-closed recognition of a single read-only / verification shell segment.
- * Only an explicit allowlist passes; anything else is treated as mutating.
- */
-function stripMatchingQuotes(token) {
-    const t = token.trim();
-    if (t.length >= 2) {
-        const first = t[0];
-        const last = t[t.length - 1];
-        if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-            return t.slice(1, -1);
-        }
-    }
-    return t;
-}
-function isZeroActionExemptShellSegment(segment) {
-    const s = segment.trim();
-    if (s.replace(/&&/g, '').includes('&'))
-        return false;
-    let tokens = s.split(/\s+/).filter(Boolean).map(stripMatchingQuotes);
-    while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
-        tokens = tokens.slice(1);
-    }
-    if (tokens.length === 0)
-        return false;
-    const bin = tokens[0].replace(/\\/g, '/').split('/').pop() ?? '';
-    const args = tokens.slice(1);
-    const hasFlag = (flags) => args.some((arg) => flags.some((flag) => arg === flag ||
-        (flag.startsWith('--')
-            ? arg.startsWith(`${flag}=`)
-            : arg.startsWith(flag))));
-    if (bin === 'git') {
-        let rest = args;
-        while (rest.length > 0) {
-            const head = rest[0];
-            if (head === '-C' || head === '--git-dir' || head === '--work-tree') {
-                rest = rest.slice(2);
-            }
-            else if (head === '--no-pager' ||
-                head === '-P' ||
-                head === '--no-optional-locks' ||
-                head.startsWith('--git-dir=') ||
-                head.startsWith('--work-tree=')) {
-                rest = rest.slice(1);
-            }
-            else {
-                break;
-            }
-        }
-        const sub = rest[0];
-        const subArgs = rest.slice(1);
-        // Fail closed on every way to force a push: bundled short flags (-vf,
-        // -uf), forced refspecs (+main), destructive remote operations, --dele*,
-        // --no-verify, and empty-source :refspec. Short bundle d|f is only
-        // checked before '=' and only for a real short cluster (not -oformat).
-        if (sub === 'push') {
-            const isMutatingPush = subArgs.some((a) => {
-                if (a.startsWith('+'))
-                    return true;
-                if (a.startsWith('--force'))
-                    return true;
-                if (a === '--mirror' || a === '--delete' || a === '--prune')
-                    return true;
-                if (a.startsWith('--dele'))
-                    return true;
-                if (a === '--no-verify')
-                    return true;
-                if (a.startsWith(':') && a.length > 1)
-                    return true;
-                if (a.startsWith('-') && !a.startsWith('--')) {
-                    const bundle = a.split('=')[0];
-                    const letters = bundle.slice(1);
-                    // Parse the short-option cluster left-to-right: `-o` (--push-option)
-                    // consumes the rest as its attached value, so only flags appearing
-                    // before it decide mutability (`-fometa` = `-f -o meta`).
-                    for (const ch of letters) {
-                        if (!/[A-Za-z]/.test(ch))
-                            break;
-                        if (ch === 'f' || ch === 'd')
-                            return true;
-                        if (ch === 'o')
-                            break;
-                    }
-                }
-                return false;
-            });
-            if (isMutatingPush)
-                return false;
-        }
-        if ([
-            'push',
-            'pull',
-            'fetch',
-            'status',
-            'log',
-            'diff',
-            'show',
-            'rev-parse'
-        ].includes(sub)) {
-            return !hasFlag([
-                '--output',
-                '-O',
-                '--ext-diff',
-                '--textconv',
-                '--exec',
-                '-x',
-                '--upload-pack',
-                '--receive-pack'
-            ]);
-        }
-        if (sub === 'stash')
-            return ((subArgs[0] === 'list' || subArgs[0] === 'show') &&
-                !hasFlag([
-                    '--output',
-                    '-O',
-                    '--ext-diff',
-                    '--textconv',
-                    '--exec',
-                    '-x',
-                    '--upload-pack',
-                    '--receive-pack'
-                ]));
-        if (sub === 'branch') {
-            return (subArgs.length > 0 &&
-                subArgs.every((arg) => ['--show-current', '-a', '-r', '--list', '-v', '-vv'].includes(arg)));
-        }
-        return false;
-    }
-    if (bin === 'neurostrata-mcp') {
-        if (args[0] === 'task' || args[0] === 'doc-gate')
-            return true;
-        return args[0] === 'synaptic-mesh' && args[1] === 'status';
-    }
-    if (bin === 'cargo') {
-        const rest = args[0]?.startsWith('+') ? args.slice(1) : args;
-        return [
-            'test',
-            'check',
-            'clippy',
-            'bench',
-            'metadata',
-            'tree',
-            'version',
-            '--version'
-        ].includes(rest[0]);
-    }
-    if (bin === 'gh') {
-        if (args[0] === 'pr')
-            return ['view', 'list', 'checks', 'status', 'diff'].includes(args[1]);
-        if (args[0] === 'issue')
-            return ['view', 'list', 'status'].includes(args[1]);
-        if (args[0] === 'run')
-            return ['view', 'list', 'watch'].includes(args[1]);
-        if (args[0] === 'api') {
-            return !hasFlag([
-                '-X',
-                '--method',
-                '-f',
-                '-F',
-                '--field',
-                '--raw-field',
-                '--input'
-            ]);
-        }
-        return false;
-    }
-    if (bin === 'node') {
-        return args.some((arg) => arg === '--test' || arg.endsWith('test.mjs'));
-    }
-    if (bin === 'gate-receipt.sh' || bin === 'check-include-str-targets.sh')
-        return true;
-    if (bin === 'bash') {
-        const next = args[0] ?? '';
-        return (next.endsWith('gate-receipt.sh') ||
-            next.endsWith('check-include-str-targets.sh'));
-    }
-    if (bin === 'rustc')
-        return args[0] === '--version' || args[0] === '-V';
-    return false;
-}
-/**
- * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirection
- * and chains containing any mutating segment fail closed.
- */
-export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
-    if (!['bash', 'shell', 'command', 'exec'].includes(String(actionType).toLowerCase()))
-        return false;
-    let command = payloadOrCommand;
-    const trimmed = payloadOrCommand.trim();
-    if (trimmed.startsWith('{')) {
-        let parsed;
-        try {
-            parsed = asRecord(JSON.parse(trimmed));
-        }
-        catch {
-            return false;
-        }
-        command = asString(parsed.command) ?? asString(parsed.cmd) ?? '';
-    }
-    const cmd = command.trim();
-    if (!cmd ||
-        cmd.includes('`') ||
-        cmd.includes('$(') ||
-        cmd.includes('>') ||
-        cmd.includes('<'))
-        return false;
-    // A lone '&' backgrounds the command; splitting on it would hide the operator.
-    if (cmd.replace(/&&/g, '').includes('&'))
-        return false;
-    const segments = cmd
-        .split(/[;\n|&]+/)
-        .map((segment) => segment.trim())
-        .filter(Boolean);
-    return segments.length > 0 && segments.every(isZeroActionExemptShellSegment);
-}
 function extractBalancedCallArgs(code, startAfterOpenParen) {
     let depth = 1;
     let quote = null;
@@ -8807,6 +8593,7 @@ export function resetClientForTesting() {
     mcpClient = undefined;
     startHandoffsToShow.clear();
     openCodeSessionsHere.clear();
+    openCodeChildrenElsewhere.clear();
     pluginCtx = null;
     resetState();
 }
@@ -9240,7 +9027,8 @@ export async function sessionCompactionHandler(event, config) {
             namespace: config.namespace,
             session_id: sessionId,
             folder,
-            kind: 'compact'
+            kind: 'compact',
+            ...(sessionParents.has(sessionId) ? { recall_only: true } : {})
         }, folder)
             .catch(() => undefined);
     }
@@ -10200,7 +9988,8 @@ export async function initialize(ctx) {
             // hook reports compactions again.
             const stream = ctx.event.subscribe();
             openCodeSessionStream = true;
-            void watchOpenCodeSessions(stream, projectRoot).finally(() => {
+            const dir = asString(ctx?.location?.directory) ?? projectRoot;
+            void watchOpenCodeSessions(stream, projectRoot, dir).finally(() => {
                 openCodeSessionStream = false;
             });
         }
@@ -10874,23 +10663,17 @@ export async function reportSessionStart(event, env = process.env) {
     }
 }
 /**
- * Maps one OpenCode event-stream event to a lifecycle report for `folder`,
- * or undefined. `session.created` in the folder reports a start that
- * replaces nothing (`/new` opens a new session beside the old one); a
- * subagent's child session (`parentID`) is not reported; its parent is
- * recorded, so its calls count as the parent's ([callerSession]). `session.compaction.ended` reports `compact`;
- * `session.deleted` reports `end`. Both count for any session but one seen
- * starting in another folder or as a child (`notOurs`), or whose event
- * names another folder: a session resumed after the plugin subscribed sends
- * no `session.created`. Plain exit sends no event, so those claims age out.
+ * Maps one OpenCode event-stream event in `sessionDir` to a lifecycle report
+ * for `folder`, or undefined. Child sessions (`parentID`) are recorded under
+ * their parent and not reported. A session resumed after subscription sends
+ * no `session.created`; plain exit sends no event, so claims age out.
  */
-/** Sessions this plugin instance has seen rooted in a folder it serves
- *  (a `session.created` here, or a located lifecycle event here): a
- *  location-less `compact`/`deleted` is only ours for one of these
- *  (#672 PR #631 P2-15) — never-seen sessions are reported under no
- *  folder at all. */
+/** Sessions seen rooted in this folder: location-less events are ours only
+ *  for these (#672 PR #631 P2-15). */
 const openCodeSessionsHere = new Set();
-export function openCodeSessionReport(event, folder, notOurs) {
+/** Subagent sessions starting in another folder: never reported here. */
+const openCodeChildrenElsewhere = new Set();
+export function openCodeSessionReport(event, folder, notOurs, sessionDir = folder) {
     const e = asRecord(event);
     const data = asRecord(e.data);
     const session = asString(data.sessionID);
@@ -10898,23 +10681,26 @@ export function openCodeSessionReport(event, folder, notOurs) {
         return undefined;
     const where = asString(asRecord(data.location).directory) ??
         asString(asRecord(e.location).directory);
-    const elsewhere = where !== undefined && !sameFolder(where, folder);
+    const elsewhere = where !== undefined && !sameFolder(where, sessionDir);
     const base = { namespace: config.namespace, session_id: session, folder };
+    // Naming this folder clears notOurs, unless a child started elsewhere.
+    if (where && !elsewhere && !openCodeChildrenElsewhere.has(session))
+        notOurs.delete(session);
     switch (asString(e.type)) {
         case 'session.created': {
             const parent = asString(data.parentID);
-            // A session id the stream saw end may come back: a created event is the
-            // stream speaking about it again, so its earlier end no longer holds.
+            // A created event speaks about the session again: its end no longer holds.
             endedSessions.delete(session);
             resolvedSessionRoots.delete(session);
             unresolvedSessionLookups.delete(session);
-            // A child session in this folder is a subagent: its calls are sent
-            // as its top session's (see [callerSession]). The location can be
-            // missing from the event, but the parent is still the truth.
+            // A child in this folder is a subagent: its calls go as its top
+            // session's; the parent is the truth even without a location.
             if (parent && !elsewhere) {
                 recordSessionParent(session, parent);
                 keepSessionParent(folder, session, parent);
             }
+            if (parent && elsewhere)
+                openCodeChildrenElsewhere.add(session);
             if (!where || elsewhere || parent) {
                 notOurs.add(session);
                 openCodeSessionsHere.delete(session);
@@ -10929,10 +10715,10 @@ export function openCodeSessionReport(event, folder, notOurs) {
             const report = reason
                 ? { ...base, kind: 'compact', reason }
                 : { ...base, kind: 'compact' };
-            // Not ours (a child, another folder, or a location-less event for a
-            // session never seen here): only its recall epoch starts over, since
-            // its file touches were recorded under its own id.
+            // Not ours (child, other folder, or unseen location-less): only its recall
+            // epoch starts over; its file touches were recorded under its own id.
             if (elsewhere ||
+                sessionParents.has(session) ||
                 notOurs.has(session) ||
                 (!where && !openCodeSessionsHere.has(session))) {
                 notOurs.add(session);
@@ -10942,19 +10728,19 @@ export function openCodeSessionReport(event, folder, notOurs) {
             return report;
         }
         case 'session.deleted':
+            openCodeChildrenElsewhere.delete(session);
+            const notReported = notOurs.delete(session) || sessionParents.has(session);
             endedSessions.add(session);
             boundSessionParentCache(endedSessions);
             resolvedSessionRoots.delete(session);
             unresolvedSessionLookups.delete(session);
             if (!elsewhere && sessionParents.delete(session))
                 keepSessionParent(folder, session, null);
-            if (elsewhere || notOurs.delete(session)) {
+            if (elsewhere || notReported) {
                 openCodeSessionsHere.delete(session);
                 return undefined;
             }
-            // Location-less and never seen here: not ours to end under this
-            // folder (P2-15). A located end, or one for a session seen here,
-            // still reports.
+            // Location-less and never seen here: not ours to end (P2-15).
             if (!where && !openCodeSessionsHere.has(session)) {
                 notOurs.add(session);
                 return undefined;
@@ -10970,19 +10756,18 @@ export function openCodeSessionReport(event, folder, notOurs) {
  * iterable) for the life of the plugin and reports each mapped event. A
  * stream that ends or fails stops the reports, never the plugin.
  */
-export async function watchOpenCodeSessions(stream, folder) {
+export async function watchOpenCodeSessions(stream, folder, sessionDir = folder) {
     const events = stream;
     if (!events || typeof events[Symbol.asyncIterator] !== 'function')
         return;
     loadSessionParents(folder);
     const notOurs = new Set();
-    // Reports go out in order, but the loop never waits on one: a subagent's
-    // session.created must be mapped before its first task call, also while
-    // the daemon is slow to take an earlier report.
+    // Reports go out in order; the loop never waits so a child's created is
+    // mapped before its first call, even with a slow earlier report.
     let sending = Promise.resolve();
     try {
         for await (const event of events) {
-            const body = openCodeSessionReport(event, folder, notOurs);
+            const body = openCodeSessionReport(event, folder, notOurs, sessionDir);
             const client = mcpClient;
             if (!body || !client)
                 continue;
@@ -11002,7 +10787,7 @@ export async function watchOpenCodeSessions(stream, folder) {
     catch {
         // The stream is a convenience: without it OpenCode claims age out.
     }
-    // A caller that awaits the watcher sees every report answered.
+    openCodeSessionStream = false;
     await sending;
 }
 /**

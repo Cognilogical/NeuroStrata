@@ -1497,6 +1497,84 @@ test('opencode /new reports a start that replaces nothing', async () => {
   }
 })
 
+test('opencode: the hook reports a compaction once the stream has closed, also while a report is unanswered', async () => {
+  const reports = []
+  const held = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const call = sessionReportCall(body)
+      const reply = call
+        ? sessionReportReply(call.id, { ok: true, did: [], skipped: null })
+        : { jsonrpc: '2.0', id: 1, result: { tools: [] } }
+      const send = () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(reply))
+      }
+      if (call) reports.push(call.report)
+      // The start is left unanswered until the compaction hook has run.
+      if (call?.report?.kind === 'start') held.push(send)
+      else send()
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const root = canonicalTempDir('ns-opencode-closed-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const sessionHooks = new Map()
+    await plugin.setup({
+      directory: root,
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: {
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        subscribe: () =>
+          stream([
+            {
+              type: 'session.created',
+              location: { directory: root },
+              data: { sessionID: 'ses_c', location: { directory: root } }
+            },
+            {
+              type: 'session.created',
+              location: { directory: root },
+              data: { sessionID: 'ses_kid', parentID: 'ses_c' }
+            }
+          ])
+      }
+    })
+    await settle(reports, 1)
+    const compacting = sessionHooks.get('compaction')({ sessionID: 'ses_c' })
+    // The unanswered start is still queued, so the hook sends it again first,
+    // before the first one is answered.
+    await settle(reports, 2)
+    assert.equal(reports.length, 2)
+    held.forEach((send) => send())
+    await compacting
+    await sessionHooks.get('compaction')({ sessionID: 'ses_kid' })
+    assert.deepEqual(
+      reports.map((r) => [r.kind, r.session_id, r.recall_only]),
+      [
+        ['start', 'ses_c', undefined],
+        ['start', 'ses_c', undefined],
+        ['compact', 'ses_c', undefined],
+        ['compact', 'ses_kid', true]
+      ]
+    )
+  } finally {
+    server.closeAllConnections()
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('an opencode session sees the handoffs its start reply names', async () => {
   const note = 'handoff (end, 2026-12-08T10:00:00Z): status in_progress.'
   const server = http.createServer((req, res) => {
@@ -1616,6 +1694,211 @@ test('opencode reports compaction and deletion of a session it did not see start
         ['end', 'ses_r', 'deleted', undefined]
       ]
     )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// OpenCode's `project.canonical` is the main checkout, while events name the
+// folder the session runs in: a linked worktree, or a folder in the checkout.
+for (const [where, sub] of [
+  ['a linked worktree', null],
+  ['a subfolder of the checkout', 'src']
+])
+  test(`opencode reports compaction and deletion of a session in ${where}`, async () => {
+    const daemon = await lifecycleDaemon()
+    const root = canonicalTempDir('ns-opencode-main-')
+    const directory = sub
+      ? join(root, sub)
+      : canonicalTempDir('ns-opencode-linked-')
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    if (sub) mkdirSync(directory)
+    try {
+      const compacted = (sessionID, dir) => ({
+        type: 'session.compaction.ended',
+        location: { directory: dir },
+        data: { sessionID, reason: 'manual' }
+      })
+      const created = (sessionID, dir, parentID) => ({
+        type: 'session.created',
+        location: { directory: dir },
+        data: { sessionID, parentID, location: { directory: dir } }
+      })
+      await plugin.setup({
+        location: { directory, project: { canonical: root } },
+        config: {
+          endpoint: daemon.endpoint,
+          namespace: 'LifecycleNs',
+          bearerToken: 't'
+        },
+        event: {
+          subscribe: () =>
+            stream([
+              compacted('ses_w', directory),
+              // The stream carries every folder's events. A session in the
+              // main checkout has its own plugin instance to report it.
+              compacted('ses_main', root),
+              compacted('ses_x', tmpdir()),
+              { type: 'session.deleted', data: { sessionID: 'ses_main' } },
+              { type: 'session.deleted', data: { sessionID: 'ses_w' } },
+              created('ses_new', directory),
+              created('ses_sub', directory, 'ses_new'),
+              created('ses_main2', root)
+            ])
+        }
+      })
+      await settle(daemon.reports, 5)
+      assert.deepEqual(
+        daemon.reports.map((r) => [r.kind, r.session_id, r.recall_only]),
+        [
+          ['compact', 'ses_w', undefined],
+          ['compact', 'ses_main', true],
+          ['compact', 'ses_x', true],
+          ['end', 'ses_w', undefined],
+          ['start', 'ses_new', undefined]
+        ]
+      )
+      const file = join(root, '.NeuroStrata', 'active_session.json')
+      assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).session_parents, {
+        ses_sub: 'ses_new'
+      })
+      // The session file with the claim's proof is in the main checkout.
+      assert.ok(daemon.reports.every((r) => r.folder === root))
+    } finally {
+      daemon.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+      if (!sub) rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+test('opencode matches events on the project folder when the context names no session folder', async () => {
+  const daemon = await lifecycleDaemon()
+  const root = canonicalTempDir('ns-opencode-nodir-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const compacted = (sessionID, directory) => ({
+      type: 'session.compaction.ended',
+      location: { directory },
+      data: { sessionID, reason: 'manual' }
+    })
+    await plugin.setup({
+      location: { project: { canonical: root } },
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        subscribe: () =>
+          stream([compacted('ses_here', root), compacted('ses_x', tmpdir())])
+      }
+    })
+    await settle(daemon.reports, 2)
+    assert.deepEqual(
+      daemon.reports.map((r) => [
+        r.kind,
+        r.session_id,
+        r.folder,
+        r.recall_only
+      ]),
+      [
+        ['compact', 'ses_here', root, undefined],
+        ['compact', 'ses_x', root, true]
+      ]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode reports a session as ours once an event places it here, and never a known subagent', async () => {
+  const daemon = await lifecycleDaemon()
+  const root = canonicalTempDir('ns-opencode-placed-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  // The parent map an earlier load of the plugin kept: the resumed subagent
+  // sends no session.created.
+  writeFileSync(
+    join(root, '.NeuroStrata', 'active_session.json'),
+    JSON.stringify({
+      session_parents: { ses_sub: 'ses_top', ses_sub2: 'ses_top' }
+    })
+  )
+  try {
+    const compacted = (sessionID, directory) => ({
+      type: 'session.compaction.ended',
+      ...(directory ? { location: { directory } } : {}),
+      data: { sessionID, reason: 'auto' }
+    })
+    const childElsewhere = (sessionID) => ({
+      type: 'session.created',
+      location: { directory: tmpdir() },
+      data: { sessionID, parentID: 'ses_far' }
+    })
+    const deleted = (sessionID, directory) => ({
+      type: 'session.deleted',
+      ...(directory ? { location: { directory } } : {}),
+      data: { sessionID }
+    })
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        subscribe: () =>
+          stream([
+            compacted('ses_late'),
+            compacted('ses_late', root),
+            deleted('ses_late'),
+            compacted('ses_moved', tmpdir()),
+            compacted('ses_moved', root),
+            deleted('ses_moved'),
+            compacted('ses_ended', tmpdir()),
+            deleted('ses_ended', root),
+            compacted('ses_sub', root),
+            deleted('ses_sub'),
+            deleted('ses_sub2', root),
+            // A subagent that started in another folder and moved here, long
+            // after many others started there.
+            childElsewhere('ses_sub3'),
+            ...Array.from({ length: 600 }, (_, i) =>
+              childElsewhere(`ses_far${i}`)
+            ),
+            compacted('ses_sub3', root),
+            deleted('ses_sub3'),
+            compacted('ses_last', root)
+          ])
+      }
+    })
+    await settle(daemon.reports, 11)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id, r.recall_only]),
+      [
+        ['compact', 'ses_late', true],
+        ['compact', 'ses_late', undefined],
+        ['end', 'ses_late', undefined],
+        ['compact', 'ses_moved', true],
+        ['compact', 'ses_moved', undefined],
+        ['end', 'ses_moved', undefined],
+        ['compact', 'ses_ended', true],
+        ['end', 'ses_ended', undefined],
+        ['compact', 'ses_sub', true],
+        ['compact', 'ses_sub3', true],
+        ['compact', 'ses_last', undefined]
+      ]
+    )
+    const file = join(root, '.NeuroStrata', 'active_session.json')
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).session_parents, {})
   } finally {
     daemon.close()
     resetModuleState()

@@ -46,14 +46,13 @@ an unavoidable delta in a listed file cannot reasonably be extracted in the
 same PR (e.g. a correctness/security fix that must land in the over-ceiling
 file and cannot be safely split out). The PR raises the baseline row, which
 **fails Rule 6 in CI by design** (red until reviewed), documents the
-justification and follow-on extraction issue, and lands only with explicit
+justification and follow-up extraction issue, and lands only with explicit
 maintainer/owner approval recorded in the PR. Never raise a row informally to
 get a green check.
 
 Requirements:
-
 - The PR description states **why** the delta cannot be extracted in the same PR
-  and names the follow-on extraction issue.
+  and names the follow-up extraction issue.
 - A maintainer/owner explicitly approves the exception (recorded in the PR).
 - The row raise is visible in CI as a Rule 6 failure — this is intentional and
   is the signal that the exception path is being used. Reviewers must confirm
@@ -164,6 +163,14 @@ current base), not the stale head snapshot:
   (projection is approximate for those files).
 - **Pre-ratchet rebase-projection note:** rules 6–8 apply as they would after
   rebase (the projection is evaluated against current base rows/ref rows).
+- **Stale base path rule (Fleet #1023):** when a stale PR edits a measured
+  file that existed at the merge base but is no longer present on base
+  (moved, renamed, or deleted by `main`), the rebased projection cannot
+  be verified. Each such path is flagged as a `stale base path` policy
+  violation and the PR is classified `policy-violation` — never `clean`. A
+  stale PR that also deletes the file, or that leaves a deleted-on-main file
+  untouched, remains `clean` (there is nothing unverifiable in the post-rebase
+  state).
 
 The report emits `needs_rebase`, `merge_base`, `base_sha`, `approximate`, and
 `duplicate_of` in JSON and surfaces `needs_rebase`/`duplicate_of` in markdown.
