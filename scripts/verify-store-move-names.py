@@ -1255,6 +1255,19 @@ def _called_names(tokens):
         and tokens[index + 1].text in ("(", "::")
     }
 
+def _in_scope(scope, module):
+    """Every path a module can name a trait by: declared, imported or globbed."""
+    found, pending, seen = set(), [module], set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        names, globs = scope.bindings(current)[:2]
+        found |= {scope.resolve(path) for paths in names.values() for path in paths}
+        pending.extend(glob for glob in globs if _in_store(glob))
+    return found
+
 def _trait_failures(
     module,
     pairs,
@@ -1267,20 +1280,23 @@ def _trait_failures(
     declared_names,
     move,
 ):
-    """A trait in scope at the destination that an item there did not have.
+    """The traits in scope for an item landing or living at the destination.
 
-    A trait in scope only changes a method call or a `?`, so it is harmless to
-    an item with neither. Two sorts of item end up reading the destination's
-    scope: the moved ones, each asked about the module it left, and the
-    residents, which gain whatever the move declares or imports there. A trait
-    counts however the module holds it, declared or imported.
+    A trait in scope decides what a method call or an associated-function call
+    resolves to, so each caller there is compared with the scope it had. The
+    moved items are asked about the module they left, and the residents about
+    the destination as it was. A trait the tree declares is read by its method
+    names, gained or lost. A path the tree declares nothing at may be a trait,
+    so it is held against a moved item that calls anything at all.
     """
     moved_keys = {target["key"] for _, target in pairs}
     readers = []
     for item, target in pairs:
         tokens = base_tokens[item["key"]]
-        if _method_sensitive(tokens):
-            readers.append((item["module"], target["key"], _references(tokens), False))
+        readers.append(
+            (item["module"], target["key"], _references(tokens), _called_names(tokens),
+             _method_sensitive(tokens), False)
+        )
     for key in sorted(current_items):
         resident = current_items[key]
         if key in moved_keys or key not in base_scope.items:
@@ -1288,37 +1304,56 @@ def _trait_failures(
         home = resident["module"]
         if home != module and module not in current_scope.bindings(home)[1]:
             continue
+        tokens = current_tokens.get(key, [])
         # A resident's names are not read by the shadow rule, so none is skipped.
-        readers.append((home, key, frozenset(), True))
-    before = {}
-    for home, _, _, _ in readers:
-        if home not in before:
-            before[home] = {
-                move.get(path, path) for path in base_scope.bound_targets(home)
-            }
+        readers.append((home, key, frozenset(), _called_names(tokens), False, True))
     traits = {
         _target_path(item): _trait_methods(current_tokens.get(key, []))
         for key, item in current_items.items()
         if item["kind"] == "trait"
     }
-    called = {
-        key: _called_names(current_tokens.get(key, []))
-        for _, key, _, resident in readers
-        if resident
-    }
+    after = _in_scope(current_scope, module)
+    before = {}
+    for home, *_ in readers:
+        if home not in before:
+            before[home] = {move.get(path, path) for path in _in_scope(base_scope, home)}
     failures = []
+    for path, methods in sorted(traits.items()):
+        gained = sorted(
+            key
+            for home, key, _, called, _, _ in readers
+            if path in after and path not in before[home] and methods & called
+        )
+        lost = sorted(
+            key
+            for home, key, _, called, _, _ in readers
+            if path not in after and path in before[home] and methods & called
+        )
+        if gained:
+            failures.append(
+                f"trait import: {module} has '{path}' in scope, which was not in scope "
+                f"for {', '.join(gained)} before the move; a call there can resolve "
+                "to something else"
+            )
+        if lost:
+            failures.append(
+                f"trait lost: '{path}' was in scope for {', '.join(lost)} and is not in "
+                f"{module}; a call there can resolve to something else"
+            )
     bound = current_scope.bindings(module)[0]
     for name, path in sorted((n, p) for n, paths in bound.items() for p in paths):
         resolved = current_scope.resolve(path)
+        if resolved in traits:
+            continue
         exposed = sorted(
             key
-            for home, key, references, resident in readers
-            if name not in references
+            for home, key, references, called, sensitive, resident in readers
+            # A resident gains whatever the slice imports for the block it takes
+            # in, types included, so an outside path is not held against it.
+            if not resident
+            and (sensitive or called)
+            and name not in references
             and resolved not in before[home]
-            # A resident gains whatever the slice imports for the block it
-            # takes in, so it is held only to a trait the tree declares with a
-            # method the resident calls. An outside trait is not read.
-            and (not resident or traits.get(resolved, set()) & called[key])
         )
         if not exposed:
             continue
