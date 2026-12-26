@@ -11290,7 +11290,7 @@ impl LadybugStore {
             .mention_symbol_ids(namespace)
             .await
             .map_err(|e| e.to_string())?;
-        let known = crate::store::ladybug::KnownIds::new(ids.iter().map(|s| s.as_str()));
+        let known = KnownIds::new(ids.iter().map(|s| s.as_str()));
         let mut mentions =
             crate::mention::detect_mentions(&payload.content, &payload.location, &known);
         // Exclude every spelling the row may be known by: the caller's raw
