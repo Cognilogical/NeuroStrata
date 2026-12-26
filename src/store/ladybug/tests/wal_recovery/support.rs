@@ -1,5 +1,3 @@
-use super::*;
-
 pub(in crate::store::ladybug::tests) fn write_wal_header(
     path: &std::path::Path,
     checksums: bool,

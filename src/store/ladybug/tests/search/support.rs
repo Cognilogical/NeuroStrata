@@ -1,5 +1,4 @@
 use super::*;
-use crate::store::ladybug::parse_metadata_or_warn;
 
 pub(in crate::store::ladybug::tests) async fn search_with_prefilter_override(
     store: &LadybugStore,
