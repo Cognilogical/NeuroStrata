@@ -76,11 +76,23 @@ fn ruling_inert(text: &str, max: usize) -> String {
 /// stored text as an escaped preview inside a labeled data region. Both the id
 /// and the text are store data and go through [`ruling_inert`] (F0450).
 pub(super) fn ruling_preview(r: &RulingRelated) -> String {
+    if r.id_only {
+        return format!(
+            "{} {:?} (a Golden Rule; read it whole with neurostrata_get_memory)",
+            r.memory_type,
+            ruling_inert(&r.id, RULING_ID_MAX_CHARS)
+        );
+    }
+    let text_max = if r.whole {
+        usize::MAX
+    } else {
+        RULING_RULE_PREVIEW_CHARS
+    };
     format!(
         "{} {:?} (stored text: {:?})",
         r.memory_type,
         ruling_inert(&r.id, RULING_ID_MAX_CHARS),
-        ruling_inert(&r.content, RULING_RULE_PREVIEW_CHARS)
+        ruling_inert(&r.content, text_max)
     )
 }
 

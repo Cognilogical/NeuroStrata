@@ -1520,7 +1520,7 @@ def _collect_child_rs_files(root: Path, child_dir: Path) -> list[Path]:
                 raise VerifierError(f"symlink is not followed: {rel}")
             if stat.S_ISDIR(st.st_mode):
                 visit(path)
-            elif stat.S_ISREG(st.st_mode) and entry.name.endswith(".rs"):
+            elif stat.S_ISREG(st.st_mode) and entry.name.lower().endswith(".rs"):
                 found.append(path)
 
     visit(child_dir)
@@ -3881,7 +3881,7 @@ def _walk_ladybug_children(root: Path, violations: list[dict]) -> list[Path]:
             if entry.is_dir(follow_symlinks=False):
                 visit(path)
                 continue
-            if entry.is_file(follow_symlinks=False) and entry.name.endswith(
+            if entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(
                 ".rs"
             ):
                 children.append(path)

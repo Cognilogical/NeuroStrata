@@ -59,6 +59,11 @@ MOVED_TO = "fn:store::ladybug::child::alpha_one"
 
 BASE_COMMIT = "6abfec6c"
 
+# Kinds that bind a name of their own, which a `use` can bring back into the root.
+NAMED_KINDS = frozenset(
+    {"const", "enum", "fn", "static", "struct", "trait", "type", "union"}
+)
+
 # The three M2a spans of the real tree at `BASE_COMMIT`, as (first, last) item
 # keys. Each span is cut from `ladybug.rs` by the lines its items occupy.
 SPANS = (
@@ -342,14 +347,6 @@ class GateCase(unittest.TestCase):
             args += ["--visibility", str(visibility_path)]
         return run(args)
 
-    def assertFails(self, result, *needles):
-        code, output = result
-        self.assertNotEqual(code, 0, f"gate passed unexpectedly:\n{output}")
-        for needle in needles:
-            self.assertIn(needle, output)
-
-
-class GateTest(GateCase):
     # -- fixtures ---------------------------------------------------------
     def make_root(self, name, main, children=None):
         root = self.tmp / name
@@ -408,6 +405,14 @@ class GateTest(GateCase):
                 )
         return entries
 
+    def assertFails(self, result, *needles):
+        code, output = result
+        self.assertNotEqual(code, 0, f"gate passed unexpectedly:\n{output}")
+        for needle in needles:
+            self.assertIn(needle, output)
+
+
+class GateTest(GateCase):
     def green(self):
         base = self.make_root("base", BASE_MAIN)
         head = self.make_root("head", HEAD_MAIN, {"child.rs": CHILD})
@@ -608,27 +613,6 @@ class GateTest(GateCase):
         )
         self.assertEqual(code, 0, output)
         self.assertIn("change: struct:store::ladybug::Alpha", output)
-
-    # -- rule 5: destination module ---------------------------------------
-    def test_move_into_populated_module_fails(self):
-        base = self.make_root(
-            "base",
-            BASE_MAIN.replace("mod child;", "")
-            + "\nmod child;\n",
-            {"child.rs": "pub fn child_item() -> u32 {\n    0\n}\n"},
-        )
-        head = self.make_root(
-            "head",
-            HEAD_MAIN,
-            {"child.rs": CHILD + "\npub fn child_item() -> u32 {\n    0\n}\n"},
-        )
-        code, output = self.gate(
-            base,
-            head,
-            {MOVED: MOVED_TO},
-            {"additions": self.additions(base, head, moves=(MOVED_TO,)), "changes": []},
-        )
-        self.assertFails((code, output), "populated module", "store::ladybug::child")
 
     # -- rule 7: module declaration chain ---------------------------------
     def test_orphan_module_file_fails(self):
@@ -1885,11 +1869,28 @@ class RealTreeTest(GateCase):
         cut = spans[0][0] - 1
         (head / "src" / "store" / "ladybug.rs").write_text(
             "".join(kept[:cut])
-            + "mod turn;\n\npub(crate) use turn::StoreBusy;\n"
+            + "mod turn;\n\nuse self::turn::{" + ", ".join(self.moved_names(spans)) + "};\n"
             + "".join(kept[cut:]),
             encoding="utf-8",
         )
         return head, spans
+
+    def moved_names(self, spans):
+        """The names the moved spans bind, which the root has to bind again.
+
+        The root's own `impl` blocks still call these, so the slice re-exports
+        them: a move that left the names behind would not compile.
+        """
+        names = set()
+        for item in self.items:
+            if item["module"] != "store::ladybug":
+                continue
+            if not any(start <= item["line"] <= end for start, end in spans):
+                continue
+            if item["kind"] not in NAMED_KINDS:
+                continue
+            names.add(item["key"].rsplit("::", 1)[-1])
+        return sorted(names)
 
     def test_real_m2a_spans_move_is_conserved(self):
         head, spans = self.build_head()
@@ -2624,6 +2625,7 @@ class CiModeTest(GateCase):
 
     def test_added_renaming_import_fails(self):
         self.assertImportRejected(child="use std::fmt::Write as Sink;\n" + CHILD)
+
 
 def run(args, cwd=None):
     proc = subprocess.run(

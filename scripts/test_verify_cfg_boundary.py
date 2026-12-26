@@ -89,6 +89,7 @@ EXPECTED_ROOT_TEST_MODULES = (
     "fault_injection",
     "alias_race_hook",
     "managed_projection_probe",
+    "test_support",
 )
 
 

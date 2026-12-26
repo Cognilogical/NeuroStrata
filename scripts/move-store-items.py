@@ -29,13 +29,48 @@ Config (JSON):
       ],
       "file_imports": {
         "src/store/ladybug/identity.rs": ["use super::escape_ladybug_string;"]
+      },
+      "dropped_imports": {                           # optional; the compiler's answer
+        "src/store/ladybug/identity.rs": ["use super::RowResult;"]
+      },
+      "cfg_test_imports": {
+        "src/store/ladybug/identity.rs": ["use super::PathBuf;"],
+        "src/store/ladybug.rs": ["pub(crate) use self::ontology::OntobugOnConn;"]
       }
     }
 
 ``import`` selects one row of the plan's import table and emits both halves: the
 root statement, and the ``migration.rs`` re-export for a file under
-``migration/``. ``file_imports`` are the destination file's own imports: one-line
-``use`` statements, in the order given.
+``migration/``. That root statement is also what keeps a name the move vacates
+bound where it was read: a block that leaves the root takes ``helper`` with it,
+and the root's own callers, and every ``use super::helper`` that reached it
+through the root, still resolve through the re-export. A move that leaves such a
+reader behind without one is refused by the gate rather than written.
+``file_imports`` are the destination file's own imports: one-line ``use``
+statements, in the order given; they are what gives a moved ``impl`` the trait
+and the type its header names.
+
+A moved block takes every name it read with it, so a slice's import list is the
+union of what its items might name, and only the compiler knows which of those
+lines the result keeps. ``dropped_imports`` and ``cfg_test_imports`` record that
+answer per file, and the tool emits neither line as planned: a statement in
+``dropped_imports`` is not emitted at all, and one in ``cfg_test_imports`` is
+emitted behind ``#[cfg(test)]``. A line the compiler reports unused in the
+production build alone belongs in the second list, because the test build is the
+one that reads it, and deleting it there would break that build instead. Root
+re-export statements — the ``import`` forms' other half — are recorded the same
+way, under ``src/store/ladybug.rs``; a re-export nothing reads is dead in both
+builds, so it goes, and one only the test build names is gated. A recorded
+statement must name one line the run emits, in one list only, without its own
+``#[cfg(test)]`` gate; anything else is refused rather than ignored.
+
+A target file that already exists and whose module the base tree declares is a
+populated destination: the slice is appended after the file's own lines, so every
+item the file already holds keeps its text, its key and its hash, the ordinals of
+its ``use`` items do not move, and a file that holds only comments keeps them. A
+target file whose module the base tree does not declare is refused: adding the
+declaration would load a file that was never compiled, and its items would be
+already-unreachable code.
 
 Placement follows the plan's declaration and file rules. Every emitted module
 declaration is a bare ``mod <name>;``, with no visibility, attribute or ``///``
@@ -58,10 +93,10 @@ copy first, so a refused run leaves the tree unchanged. Writes under ``--root``
 refuse a symlink on any path component.
 
 Refused, because a slice must not guess: an item key absent from the base
-inventory, a key listed twice, a target whose module held items at base, an
-existing target file, a target under ``mod.rs``, an item kind that is not a
-named item, a visibility on an ``impl``, a member that matches no declaration or
-more than one, a visibility that removes nothing, a hash change not explained by
+inventory, a key listed twice, a target under ``mod.rs``, an existing target file
+whose module the base tree does not declare, an item kind that is not a named
+item, a visibility on an ``impl``, a member that matches no declaration or more
+than one, a visibility that removes nothing, a hash change not explained by
 visibility tokens alone (including one from changed module context), an
 unexpected non-``mod``, non-``use`` item in the result, a result that breaks the
 module import rule or has an import cycle, and a symlink in the written tree.
@@ -110,14 +145,34 @@ IMPORT_FORMS = {
     "pub_use": ("pub use", "pub use"),
     "pub_crate_use": ("pub(crate) use", "pub(crate) use"),
     "cfg_test_pub_use": ("#[cfg(test)] pub use", "#[cfg(test)] pub use"),
+    "cfg_test_pub_crate_use": (
+        "#[cfg(test)] pub(crate) use",
+        "#[cfg(test)] pub(crate) use",
+    ),
     "none": (None, None),
 }
 DEFAULT_IMPORT = "none"
 DEFAULT_REASON = "visibility"
 VISIBILITY = re.compile(r"^(?:pub|pub\(.+\))?$")
+# The compiler's answer, recorded per file: the statements it reports unused in
+# both builds go, and the ones only the production build does not keep are
+# gated. A recorded statement names no gate of its own; the list applies it.
+DROPPED_IMPORTS = "dropped_imports"
+CFG_TEST_IMPORTS = "cfg_test_imports"
+CFG_TEST = "#[cfg(test)] "
+RECORDED_IMPORT = re.compile(r"^(?:pub(?:\([^()]*\))? )?use .+;$")
 IMPORT_LINE = re.compile(r"^(?:#\[cfg\(test\)\] )?(?:pub(?:\([^()]*\))? )?use .+;$")
 TARGET_FILE = re.compile(r"^src/store/ladybug/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.rs$")
-TOP_KEYS = frozenset({"items", "file_imports", "reason", "mod_anchor"})
+TOP_KEYS = frozenset(
+    {
+        "items",
+        "file_imports",
+        "reason",
+        "mod_anchor",
+        DROPPED_IMPORTS,
+        CFG_TEST_IMPORTS,
+    }
+)
 ITEM_KEYS = frozenset({"key", "file", "visibility", "members", "import"})
 MODIFIERS = frozenset({"default", "unsafe", "async", "const", "extern"})
 
@@ -138,6 +193,8 @@ def _load(name, filename):
 # shape. Both are read, never re-implemented here.
 SPLIT = _load("verify_store_split", "verify-store-split.py")
 GATE = _load("verify_store_move", "verify-store-move.py")
+# Kinds a `use` can name, so a destination's import of one can be redundant.
+IMPORTABLE_KINDS = GATE.BINDING_KINDS - {"macro_rules"}
 
 
 def _strict_object(pairs):
@@ -222,6 +279,7 @@ def load_config(path):
     return {
         "items": items,
         "imports": _normalize_imports(doc.get("file_imports"), targets),
+        "recorded": _normalize_recorded(doc, targets),
         "reason": reason,
         "mod_anchor": anchor,
     }
@@ -291,6 +349,59 @@ def _normalize_imports(raw, targets):
             block.append(line.strip())
         out[rel] = block
     return out
+
+
+def _normalize_recorded(doc, targets):
+    """{file: {statement: "drop" | "cfg_test"}} from the compiler's answer.
+
+    A statement is recorded as the plan would emit it, without a gate of its
+    own: the list is what applies the gate, so a record that already carries one
+    is refused instead of quietly gated twice. Only a file the move writes can
+    hold a recorded line, and the root is one of them: its re-export statements
+    are imports nothing else names.
+    """
+    allowed = targets | {STORE_ROOT_REL}
+    recorded = {}
+    for key, action in ((DROPPED_IMPORTS, "drop"), (CFG_TEST_IMPORTS, "cfg_test")):
+        raw = doc.get(key)
+        if raw is None:
+            continue
+        if not isinstance(raw, dict):
+            raise MoveError(f"malformed config: '{key}' must be an object")
+        for rel, lines in raw.items():
+            if rel not in allowed:
+                raise MoveError(
+                    f"recorded imports for {rel}: no item in the config targets "
+                    f"that file, and it is not {STORE_ROOT_REL}"
+                )
+            if not isinstance(lines, list):
+                raise MoveError(
+                    f"recorded imports for {rel}: expected a list of use statements"
+                )
+            table = recorded.setdefault(rel, {})
+            for line in lines:
+                if not isinstance(line, str) or not RECORDED_IMPORT.match(line.strip()):
+                    raise MoveError(
+                        f"recorded import for {rel}: not a one-line use "
+                        f"statement: {line!r}"
+                    )
+                statement = line.strip()
+                if statement.startswith(CFG_TEST):
+                    raise MoveError(
+                        f"recorded import for {rel}: {statement!r} carries "
+                        f"{CFG_TEST.strip()}; record the statement the plan emits"
+                    )
+                if statement in table:
+                    if table[statement] == action:
+                        raise MoveError(
+                            f"recorded import for {rel}: {statement} is listed twice"
+                        )
+                    raise MoveError(
+                        f"recorded import for {rel}: {statement} is in both lists; "
+                        "a line is dropped or gated, not both"
+                    )
+                table[statement] = action
+    return recorded
 
 
 def _scan(root):
@@ -425,7 +536,7 @@ def _body_range(tokens, label):
     angle = 0
     while index < len(tokens):
         text = tokens[index].text
-        if text in ("(", "["):
+        if text in ("(", "[") or (text == "{" and angle > 0):
             index = SPLIT.match_delim(tokens, index)
             continue
         if text == "<":
@@ -730,6 +841,59 @@ def _lines(uses):
     return [line for _, _, line in sorted(uses)]
 
 
+class _Recorded:
+    """The recorded lists, applied to the import lines one run emits.
+
+    ``emit`` answers with the line as it goes into the file: ``None`` for a
+    drop, the gated line for a gate, and the plan's own line otherwise. A record
+    that names no line this run emits is refused by ``finish``, so a list left
+    behind by an earlier tree cannot quietly stop applying, and every line is
+    asked for exactly once.
+    """
+
+    def __init__(self, recorded):
+        self.table = {rel: dict(table) for rel, table in recorded.items()}
+        self.used = set()
+
+    def emit(self, rel, line):
+        statement = line.strip()
+        gated = statement.startswith(CFG_TEST)
+        base = statement[len(CFG_TEST) :] if gated else statement
+        action = self.table.get(rel, {}).get(base)
+        if action is None:
+            return line
+        self.used.add((rel, base))
+        if action == "drop":
+            return None
+        if gated:
+            raise MoveError(
+                f"recorded import for {rel}: {base} is already gated by the plan; "
+                "record it as dropped instead"
+            )
+        return CFG_TEST + base
+
+    def finish(self):
+        for rel, table in sorted(self.table.items()):
+            for statement in sorted(table):
+                if (rel, statement) in self.used:
+                    continue
+                raise MoveError(
+                    f"recorded import for {rel}: {statement} is recorded, but this "
+                    "move emits no such import"
+                )
+
+
+def _recorded_lines(recorded, rel, uses):
+    """`_lines`, with the recorded lists applied to each statement."""
+    return _recorded_imports(recorded, rel, _lines(uses))
+
+
+def _recorded_imports(recorded, rel, imports):
+    """`file_imports`, with the recorded lists applied to each statement."""
+    lines = (recorded.emit(rel, line) for line in imports)
+    return [line for line in lines if line is not None]
+
+
 def _state(files, base_root, rel):
     if rel not in files:
         if b"\r\n" in (base_root / rel).read_bytes():
@@ -845,7 +1009,11 @@ def _require_gate_pass(base_root, stage, derived):
         ("--move-map", {"renames": derived["renames"]}),
         (
             "--delta",
-            {"additions": derived["additions"], "changes": derived["changes"]},
+            {
+                "additions": derived["additions"],
+                "changes": derived["changes"],
+                "removals": derived["removals"],
+            },
         ),
         ("--visibility", derived["visibility"]),
     )
@@ -866,6 +1034,49 @@ def _require_gate_pass(base_root, stage, derived):
         raise MoveError(
             "result fails the conservation gate: " + errors.getvalue().strip()
         )
+
+
+def _redundant_imports(entries, base_items, base_tokens):
+    """{file: [the `use` item]} for the destination imports a move makes redundant.
+
+    `use super::row_flag_true;` in an area file and a `fn row_flag_true` that
+    lands beside it are one name bound twice, so the import has to go with the
+    move. Only the import of the moved item itself: one `use` whose single bound
+    name is the item's name, at the path the item had in its own module. A glob
+    binds no name the gate can read, and `as _` binds none at all, so neither is
+    taken for one.
+
+    The import has to resolve to the moved item, not to its name. A module and a
+    leaf name are not an item: `use super::Alpha;` can name the `struct Alpha`
+    that supplied a type a resident signature reads, and a `fn Alpha` that moves
+    in is another item under that name, so taking the import out loses the type.
+    So the path the import names must be declared by one base item and no other.
+    A `pub use` re-exports the name for the modules that read it, so removing it
+    is a change of its own; the line stays and the gate refuses the collision.
+    """
+    uses = {}
+    for other in base_items:
+        if other["kind"] == "use":
+            uses.setdefault(other["module"], []).append(other)
+    found = {}
+    for entry in entries:
+        item, module = entry["item"], entry["module"]
+        if module == STORE_MODULE or item["kind"] not in IMPORTABLE_KINDS:
+            continue
+        path = f"{item['module']}::{_name(item)}"
+        if len([o for o in base_items if GATE._target_path(o) == path]) != 1:
+            continue
+        for use in uses.get(module, []):
+            if GATE._visibility_records(base_tokens[use["key"]]):
+                continue
+            bound, globs = GATE._use_bindings(module, base_tokens[use["key"]])
+            if globs or len(bound) != 1:
+                continue
+            name, target = next(iter(bound.items()))
+            if name != _name(item) or target != path:
+                continue
+            found.setdefault(use["file"], []).append(use)
+    return found
 
 
 def build(base_root, out_root, config, rustfmt=False):
@@ -899,21 +1110,7 @@ def build(base_root, out_root, config, rustfmt=False):
             )
         entries.append({**spec, "item": item})
 
-    groups = {}
-    for entry in entries:
-        groups.setdefault(entry["file"], []).append(entry)
-    for rel, group in sorted(groups.items()):
-        module = group[0]["module"]
-        if any(item["module"] == module for item in base_items):
-            raise MoveError(
-                f"populated target module: {module} holds items in the base tree"
-            )
-        base_exists, _ = _check_no_symlink(base_root, rel, "--base")
-        out_exists, out_info = _check_no_symlink(out_root, rel, "--root")
-        if base_exists or out_exists:
-            if out_exists and stat.S_ISLNK(out_info.st_mode):
-                raise MoveError(f"target file is a symlink: {rel}")
-            raise MoveError(f"target file exists: {rel}")
+    recorded = _Recorded(config["recorded"])
 
     existing, inline = {STORE_MODULE}, set()
     for item in base_items:
@@ -923,6 +1120,32 @@ def build(base_root, out_root, config, rustfmt=False):
         existing.add(path)
         if _module_close(base_root, item, base_tokens)[0] == "{":
             inline.add(path)
+
+    groups, appended = {}, set()
+    for entry in entries:
+        groups.setdefault(entry["file"], []).append(entry)
+    for rel, group in sorted(groups.items()):
+        module = group[0]["module"]
+        base_exists, _ = _check_no_symlink(base_root, rel, "--base")
+        out_exists, out_info = _check_no_symlink(out_root, rel, "--root")
+        if not base_exists and not out_exists:
+            continue
+        if out_exists and stat.S_ISLNK(out_info.st_mode):
+            raise MoveError(f"target file is a symlink: {rel}")
+        if not base_exists:
+            raise MoveError(
+                f"target file exists: {rel} is in --root only; every output is built "
+                "from --base"
+            )
+        if module not in existing:
+            raise MoveError(
+                f"target file exists: {rel} is not a module the base tree declares; "
+                "a populated destination is a module it already loads"
+            )
+        # Any file the base tree declares keeps its own lines, whether or not it
+        # holds an item yet: a file that holds only comments is still a file
+        # somebody wrote, and the slice goes after it.
+        appended.add(rel)
     declarations, planned = {}, set()
     for module in sorted({entry["module"] for entry in entries}):
         node = module
@@ -970,6 +1193,15 @@ def build(base_root, out_root, config, rustfmt=False):
         source_texts[item["file"]] = state["text"]
         tokens = base_tokens[item["key"]]
         intervals.setdefault(item["file"], []).append((tokens[0].start, tokens[-1].end))
+    # A destination that already imports the item cannot keep the line: the
+    # import and the block would bind one name twice. It is the move that makes
+    # the import redundant, and only the import of this item itself goes.
+    redundant = _redundant_imports(entries, base_items, base_tokens)
+    for rel, uses in sorted(redundant.items()):
+        _state(files, base_root, rel)
+        for use in uses:
+            tokens = base_tokens[use["key"]]
+            intervals.setdefault(rel, []).append((tokens[0].start, tokens[-1].end))
     for rel, spans in intervals.items():
         _remove_intervals(files[rel], spans)
 
@@ -1007,7 +1239,8 @@ def build(base_root, out_root, config, rustfmt=False):
             else:
                 anchor = _before_first_item(base_items, base_tokens)
         _insert(root, anchor - 1, 0, pad, block)
-    if root_uses:
+    root_lines = _recorded_lines(recorded, STORE_ROOT_REL, root_uses)
+    if root_lines:
         anchor = _last_end(
             base_root, base_items, base_tokens, STORE_ROOT_REL, STORE_MODULE, ("use",)
         )
@@ -1024,14 +1257,14 @@ def build(base_root, out_root, config, rustfmt=False):
             )
             or _before_first_item(base_items, base_tokens)
         )
-        _insert(root, anchor - 1, 1, True, _lines(root_uses))
+        _insert(root, anchor - 1, 1, True, root_lines)
 
     created = {}
     for rel, leaves in sorted(declarations.items()):
         if rel == STORE_ROOT_REL:
             continue
         block = [f"mod {leaf};" for leaf in sorted(leaves)]
-        uses = _lines(module_uses.get(rel, []))
+        uses = _recorded_lines(recorded, rel, module_uses.get(rel, []))
         base_has, _ = _check_no_symlink(base_root, rel, "--base")
         out_has, _ = _check_no_symlink(out_root, rel, "--root")
         if not base_has and not out_has:
@@ -1062,12 +1295,24 @@ def build(base_root, out_root, config, rustfmt=False):
     for rel, group in sorted(groups.items()):
         # A parent that also receives items keeps its `mod` and re-export lines.
         blocks = list(created.get(rel, []))
-        imports = config["imports"].get(rel, [])
+        imports = _recorded_imports(recorded, rel, config["imports"].get(rel, []))
         if imports:
             blocks.append(imports)
         for entry in group:
             blocks.append(_emit_item(entry, base_tokens, source_texts))
-        outputs[rel] = _assemble(blocks)
+        if rel in appended:
+            # An existing destination keeps its own lines: the slice follows
+            # them, so every resident item keeps its text, its key and its hash.
+            state = _state(files, base_root, rel)
+            for order, block in enumerate(blocks):
+                _insert(state, len(state["lines"]) - 1, 2 + order, True, block)
+            outputs[rel] = _render(state)
+        else:
+            outputs[rel] = _assemble(blocks)
+
+    # Every recorded statement must have named a line this run emits: a list
+    # that has drifted from the config would otherwise stop applying silently.
+    recorded.finish()
 
     for rel, text in sorted(outputs.items()):
         exists, info = _check_no_symlink(out_root, rel, "--root")
@@ -1086,6 +1331,15 @@ def build(base_root, out_root, config, rustfmt=False):
         "base_items": base_items,
         "base_tokens": base_tokens,
         "by_key": by_key,
+        "removals": [
+            {
+                "key": use["key"],
+                "from_hash": use["hash"],
+                "reason": f"{use['module']} imports the item the move puts there",
+            }
+            for _, uses in sorted(redundant.items())
+            for use in uses
+        ],
         "files": sorted(set(created) | set(files) | set(groups)),
         "items": sorted(groups),
         "outputs": outputs,
@@ -1291,6 +1545,7 @@ def artifacts(result, after_items, after_tokens, config):
         "renames": dict(sorted(renames.items())),
         "additions": additions,
         "changes": changes,
+        "removals": result["removals"],
         "visibility": dict(sorted(visibility.items())),
     }
 
@@ -1353,7 +1608,11 @@ def run(base, root, config, map_path, delta_path, visibility_path, rustfmt=False
         (map_path, {"renames": derived["renames"]}),
         (
             delta_path,
-            {"additions": derived["additions"], "changes": derived["changes"]},
+            {
+                "additions": derived["additions"],
+                "changes": derived["changes"],
+                "removals": derived["removals"],
+            },
         ),
         (visibility_path, derived["visibility"]),
     )
@@ -1411,11 +1670,14 @@ def main(argv=None):
         print(f"moved: {old_key} -> {new_key}")
     for key in derived["additions"]:
         print(f"added: {key['key']}")
+    for entry in derived["removals"]:
+        print(f"removed: {entry['key']}")
     for file_rel in result["items"]:
         print(f"wrote: {file_rel}")
     print(
         f"move-store-items: OK ({len(derived['renames'])} moved, "
-        f"{len(derived['additions'])} added, {len(derived['changes'])} changed)"
+        f"{len(derived['additions'])} added, {len(derived['changes'])} changed, "
+        f"{len(derived['removals'])} removed)"
     )
     return 0
 

@@ -5,14 +5,27 @@ A green run proves: (1) every base item appears exactly once, at its mapped key,
 with the same token hash, unless a `changes` entry names both hashes; (2) a
 listed change differs only in visibility tokens, at declaration position; (3)
 the only new items are `mod` and `use` items, each listed with its hash; (4) no
-current item is claimed twice; (5) a moved item lands in a module that held no
-items at base; (6) every move-map, addition and change entry is used; (7) every
-receiving module is declared by a `mod` chain from `store::ladybug`, and each
-link is a `mod x;` that loads a file rather than an inline `mod x { }`; (8) a
-newly added destination `mod` carries no attributes and no visibility; (9) a
-moved item keeps the module gate (`#[cfg(..)]`, `#![cfg(..)]`) it had at base; (10) no `mod.rs` sits
-under `src/store/ladybug/`; (11) every `pub` group in declaration position is
-the base list with the `--visibility` file applied, exactly.
+current item is claimed twice; (5) a move lands where it can be proved harmless:
+every item the destination held at base is still conserved, no moved item takes a
+key the base tree holds, every name the moved body reads binds to a target that
+was in scope where the body was — whether the destination binds it as an item, a
+`use` leaf, a glob or a trait import — every reader that stays behind still
+resolves a name the move vacates to the path the item now has, an `impl` header's
+trait and type are in scope where the block lands, no two moved items bind one
+name or one method in one destination, a `macro_rules!` lands ahead of every block
+of its file that expands it, and no `macro_rules!` is appended to a module that
+held items at base; (6) every move-map entry moves the item — a key that keeps the item's
+module is refused, apart from a macro call whose key tail moved with the calls
+beside it — and every move-map, addition and change entry is used; (7) every
+receiving module is
+declared by a `mod` chain from `store::ladybug`, and each link is a `mod x;`
+that loads a file rather than an inline `mod x { }`; (8) a newly added
+destination `mod` carries no attributes and no visibility; (9) a moved item
+keeps the module gate (`#[cfg(..)]`, `#![cfg(..)]`) it had at base; (10) no
+`mod.rs` sits under `src/store/ladybug/`; (11) every `pub` group in declaration
+position is the base list with the `--visibility` file applied, exactly, and a
+record the move leaves token for token alone may not change the module it is
+visible in.
 
 Rule 11 records each `pub` group as (offset, name, visibility). The offset
 counts the tokens the visibility-stripped stream keeps, so a record is pinned to
@@ -25,6 +38,14 @@ of its own; or failing both the following token. A raw identifier such as
 directly after `pub` restricts the visibility only when it starts `crate`,
 `self`, `super` or `in`; `pub (u8, u8)` is a plain `pub` on a tuple type.
 
+Rule 11 reads tokens, and tokens are not what a visibility means: `pub(super)`
+in the store root reaches `store`, and the same `pub(super)` in a child reaches
+`store::ladybug`. A record that moves with its tokens unchanged is therefore
+compared as the module it resolves to, and refused when that module changed —
+unless the slice rewrote the visibility, in which case the file states the
+record and the narrowing is a decision somebody wrote down rather than a silent
+one.
+
 `--visibility` is required in both modes, so rule 11 cannot be switched off.
 
 `--base` is a source root: the tree the slice starts from. A manifest is not
@@ -36,8 +57,19 @@ Anything added outside them is invisible to this gate, and is left to the
 reviewer and the compiler.
 
 `verify-store-split.py` parses and hashes the items; this script never
-re-implements that parser. Name, trait-method and macro resolution stay with
-`rustc`, clippy, the tests and two reviewers who read every listed addition.
+re-implements that parser. What a moved body's free names mean is checked one
+name at a time against the two modules (rule 5) and nothing beyond that: a name
+neither module binds, a local that shadows one — a local covers the text it is
+declared in, and no more — what a macro expands to and every type-level question
+stay with `rustc`, clippy, the tests and the two reviewers who read every listed
+addition.
+
+`verify-store-move-names.py` carries rule 5 and rule 2's name half: the
+`_Scope` a module's bindings are read from and the shadow, trait-import, glob,
+name-clash and impl-collision rules that compare them. This file loads it by
+path and re-exports every name it defines, because other scripts load this file
+the same way and call them here, and it takes the tokenizer from that module so
+both halves read one `Token` class.
 
     verify-store-move.py --base <root> --root . \
         --move-map <map.json> --delta <delta.json> --visibility <visibility.json>
@@ -55,6 +87,11 @@ key is a rename target of a retained marker, present at HEAD and absent at the
 merge base while the merge base has its old key again, unless a marker of this
 change names it. A modified marker whose
 `renames` did not change arms nothing.
+
+A change that arms more than one marker is verified commit by commit instead,
+each commit against its parent with every rule above, so a slice is one commit
+and carries at most one marker. Such a change may not contain merge commits; the
+merge ref a pull request run checks out is read through to the branch.
 
 A change that arms no marker fails when a base item leaves its file and another
 file that is not `cfg(test)` gains it: the same kind with the same key apart from
@@ -81,9 +118,10 @@ MARKER = re.compile(r"^docs/superpowers/plans/[^/]+-move-map\.json$")
 SIBLING = re.compile(
     r"^docs/superpowers/plans/[^/]+-move-(?:delta|visibility)\.json$"
 )
-STORE_MODULE = "store::ladybug"
 ADDED_KINDS = ("mod", "use")
 REMOVABLE_KINDS = ("mod", "use")
+# Kinds whose item key carries a per-module ordinal rather than a name.
+ORDINAL_KINDS = frozenset({"use", "extern"})
 GATE_IDENTS = frozenset({"cfg", "cfg_attr", "path"})
 CHANGE_FIELDS = {"from_key", "to_key", "from_hash", "to_hash", "reason"}
 REMOVAL_FIELDS = {"key", "from_hash", "reason"}
@@ -110,15 +148,53 @@ class MoveError(Exception):
     pass
 
 
-def _load_split():
-    path = Path(__file__).resolve().with_name("verify-store-split.py")
-    spec = importlib.util.spec_from_file_location("verify_store_split", path)
+def _load_names():
+    """The name rules, from the sibling module this gate shares them with.
+
+    A move is checked for what it does to a name as well as for what it does to
+    item text, and that reading is a module of its own so neither file outgrows
+    the size ceiling. Every name below is re-exported because other scripts load
+    this file by path and call them here, and the tokenizer comes from that
+    module so both halves see one `Token` class.
+    """
+    path = Path(__file__).resolve().with_name("verify-store-move-names.py")
+    spec = importlib.util.spec_from_file_location("verify_store_move_names", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-SPLIT = _load_split()
+NAMES = _load_names()
+SPLIT = NAMES.SPLIT
+_angle_close = NAMES._angle_close
+_attribute_start = NAMES._attribute_start
+_bare = NAMES._bare
+_binding_text = NAMES._binding_text
+_collision_failures = NAMES._collision_failures
+_glob_failures = NAMES._glob_failures
+_impl_failures = NAMES._impl_failures
+_impl_header_failures = NAMES._impl_header_failures
+_item_tokens_only = NAMES._item_tokens_only
+_key_path = NAMES._key_path
+_key_tail = NAMES._key_tail
+_leaf = NAMES._leaf
+_macro_declared = NAMES._macro_declared
+_macro_path = NAMES._macro_path
+_name_clash = NAMES._name_clash
+_order_failures = NAMES._order_failures
+_overridden_failures = NAMES._overridden_failures
+_reference_paths = NAMES._reference_paths
+_references = NAMES._references
+_resident_name_failures = NAMES._resident_name_failures
+_resolved_module = NAMES._resolved_module
+_Scope = NAMES._Scope
+_shadow_failures = NAMES._shadow_failures
+_target_path = NAMES._target_path
+_trait_failures = NAMES._trait_failures
+_use_bindings = NAMES._use_bindings
+_vacated_failures = NAMES._vacated_failures
+BINDING_KINDS = NAMES.BINDING_KINDS
+STORE_MODULE = NAMES.STORE_MODULE
 
 
 def _strict_object(pairs):
@@ -255,19 +331,8 @@ def load_base(path):
     return _scan(path)
 
 
-def _bare(text):
-    """An identifier without its raw prefix: `r#cfg` names `cfg`."""
-    return text[2:] if text.startswith("r#") else text
 
 
-def _attribute_start(tokens, index):
-    """Index of the `[` of an attribute starting at *index*, else `None`."""
-    if tokens[index].text != "#":
-        return None
-    bracket = index + 1
-    if bracket < len(tokens) and tokens[bracket].text == "!":
-        bracket += 1
-    return bracket if bracket < len(tokens) and tokens[bracket].text == "[" else None
 
 
 def _signature_commas(tokens):
@@ -382,22 +447,6 @@ def _restriction(tokens, index):
     return first.kind == "ident" and _bare(first.text) in RESTRICTIONS
 
 
-def _angle_close(tokens, index):
-    """The index after the `>` that closes the `<` at *index*."""
-    depth, cursor = 0, index
-    while cursor < len(tokens):
-        text = tokens[cursor].text
-        if text == "<":
-            depth += 1
-        elif text == ">":
-            depth -= 1
-            if depth == 0:
-                return cursor + 1
-        elif text in ("(", "[", "{"):
-            cursor = SPLIT.match_delim(tokens, cursor)
-            continue
-        cursor += 1
-    return cursor
 
 
 def _field_lead(tokens, start, end):
@@ -594,6 +643,73 @@ def _visibility_failures(entries, base_tokens, current_tokens, claimed):
     return failures
 
 
+def _visibility_scope(module, visibility):
+    """The module a visibility is read from, which is not what its tokens say.
+
+    `pub` and `pub(crate)` reach the whole crate wherever they are written; `pub`
+    with no restriction is private to the module; and `pub(super)` and
+    `pub(in ..)` are read from the module the item sits in, so the same tokens
+    name another module one level down.
+    """
+    visibility = _compact(visibility)
+    if visibility == "" or visibility == "pub(self)":
+        return module
+    if visibility == "pub" or visibility == "pub(crate)":
+        return ""
+    if visibility == "pub(super)":
+        return module.rpartition("::")[0]
+    inner = visibility[len("pub(in") : -1]
+    return _resolved_module(module, tuple(inner.split("::")))
+
+
+def _scope_text(scope):
+    return scope or "the crate root"
+
+
+def _resolved_visibility_failures(moved, base_tokens, current_tokens):
+    """Rule 11 read as a scope: `pub(super)` names another module once it moves.
+
+    Rule 11 compares the tokens of every `pub` group, and the same tokens are
+    another visibility a level down: `pub(super)` in the store root reaches
+    `store`, and the same `pub(super)` in a child reaches `store::ladybug`. So a
+    move that narrows — or widens — a scope-relative visibility beside tokens that
+    did not change is invisible to it, and to the reviewer reading a diff where
+    nothing changed. Each record whose tokens are the same on both sides is
+    compared as the module it resolves to instead, and refused with both modules
+    named. A record the slice rewrote is rule 11's: the visibility file states it,
+    so the narrowing is a decision somebody wrote down.
+    """
+    failures = []
+    for item, target in moved:
+        if item["module"] == target["module"]:
+            continue
+        before = {
+            (offset, name): visibility
+            for offset, name, visibility in _visibility_records(base_tokens[item["key"]])
+        }
+        after = {
+            (offset, name): visibility
+            for offset, name, visibility in _visibility_records(current_tokens[target["key"]])
+        }
+        for (offset, name), visibility in sorted(before.items()):
+            landed = after.get((offset, name))
+            if landed is None:
+                continue  # rule 11 reports a record the move did not bring along
+            if _compact(landed) != _compact(visibility):
+                continue  # a rewritten visibility is stated in the visibility file
+            was = _visibility_scope(item["module"], visibility)
+            now = _visibility_scope(target["module"], landed)
+            if was == now:
+                continue
+            failures.append(
+                f"visibility scope: {target['key']} declares {landed} at @{offset} in "
+                f"{target['module']}, which reaches {_scope_text(now)}, where {visibility} "
+                f"in {item['module']} reached {_scope_text(was)}; a scope-relative "
+                "visibility may not change what it means when the item moves"
+            )
+    return failures
+
+
 def _mod_rs_failures(root):
     """Rule 10: no `mod.rs` below `src/store/ladybug/`, which the layout scan allows."""
     child = Path(root) / SPLIT.LAYOUT_CHILD_DIR_REL
@@ -680,9 +796,6 @@ def _test_only(item, items, tokens):
     )
 
 
-def _key_tail(item):
-    """The item key without its kind and module."""
-    return item["key"][len(f"{item['kind']}:{item['module']}::") :]
 
 
 def _unmarked_moves(base_path, head_path):
@@ -754,24 +867,6 @@ def _import_failure(item, tokens, base_modules):
     )
 
 
-def _item_tokens_only(tokens):
-    """*tokens* without attributes and macro bodies, which declare no module."""
-    kept, index = [], 0
-    while index < len(tokens):
-        bracket = _attribute_start(tokens, index)
-        if bracket is not None:
-            index = SPLIT.match_delim(tokens, bracket)
-            continue
-        if tokens[index].text == "!":
-            index += 1
-            if index < len(tokens) and tokens[index].kind == "ident":
-                index += 1  # the name in `macro_rules! name`
-            if index < len(tokens) and tokens[index].text in ("(", "[", "{"):
-                index = SPLIT.match_delim(tokens, index)
-            continue
-        kept.append(tokens[index])
-        index += 1
-    return kept
 
 
 def _inline_mods(root, items, item_tokens):
@@ -822,6 +917,280 @@ def _unreachable(items, inline):
     return lost
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def _macro_renumbers(base, current, unresolved, claimed):
+    """{base key: current key} for a macro call whose key tail moved, not its text.
+
+    A macro call's key ends in the discriminator and ordinal the other calls of
+    its module decide, so a call that stays put is renumbered when a neighbour
+    arrives or leaves. The pair is the same call when the path up to the bang
+    and the hash both match; paired in key order, so nothing depends on which key
+    the scanner handed out first.
+    """
+    wanted = {}
+    for key in sorted(unresolved):
+        item = base[key]
+        if item["kind"] == "macro_call":
+            wanted.setdefault((_macro_path(key), item["hash"]), []).append(key)
+    pairs = {}
+    for key in sorted(current):
+        item = current[key]
+        if item["kind"] != "macro_call" or key in claimed:
+            continue
+        bucket = wanted.get((_macro_path(key), item["hash"]))
+        if bucket:
+            pairs[bucket.pop(0)] = key
+    return pairs
+
+
+def _populated_failures(item, target):
+    """Why a move into a populated destination still changes what compiles.
+
+    A destination that held items at base keeps every conservation guarantee the
+    other rules carry: its residents are base items like any other, so rules 1, 2
+    and 11 check them, and rule 9 checks the destination's gate. What a populated
+    destination adds is order. A `macro_rules!` is scoped to the text that follows
+    it in its own file, so appending one under items that precede it, or putting
+    the block that uses it before the definition, is a change the gate cannot see.
+    Refused rather than guessed at.
+    """
+    if item["kind"] != "macro_rules":
+        return []
+    return [
+        f"macro ordering: {target['key']} is a macro_rules item and moves into "
+        f"{target['module']}, which holds items at base; a macro_rules! is scoped to "
+        "the text after it in its own file, so its order cannot be proved"
+    ]
+
+
+def _rename_failures(renames, base, current, covered):
+    """A move-map entry must move the item.
+
+    An entry that keeps the item's module claims a move it did not make, whatever
+    the kind: a private rename is not a move, and a renumbered resident of a
+    populated destination is indistinguishable from a moved one.
+
+    `use` and `extern` items are keyed by their ordinal in their module
+    (`use:<module>::import#N`, `extern:<module>::foreign#N`), so a rename that
+    keeps the module changes no text at all. A macro call is the one key whose
+    tail its neighbours decide, so a call that keeps its module, its path and its
+    hash moved only its discriminator and is the call it was.
+
+    The second rule is the first one at a key the base tree already holds: a
+    resident item keeps its key, so a moved item may not claim it, unless the
+    item that holds it is removed by this change.
+    """
+    failures = []
+    for old_key, new_key in sorted(renames.items()):
+        before, after = base.get(old_key), current.get(new_key)
+        if before is None or after is None:
+            continue  # rule 1 reports the missing or unlisted item
+        if after["module"] != before["module"]:
+            if new_key in base and new_key not in renames and new_key not in covered:
+                failures.append(
+                    f"name collision: {old_key} lands on {new_key}, which the base "
+                    "tree holds; a resident item keeps its key"
+                )
+            continue
+        if (
+            before["kind"] == "macro_call"
+            and _macro_path(old_key) == _macro_path(new_key)
+            and before["hash"] == after["hash"]
+        ):
+            continue  # the discriminator moved, the call did not
+        if before["kind"] in ORDINAL_KINDS:
+            failures.append(
+                f"renumbered item: {old_key} -> {new_key} keeps its module "
+                f"{before['module']}, so an ordinal moved and the item reads as moved "
+                "while its text is the base text; a resident item keeps its key"
+            )
+        else:
+            failures.append(
+                f"in place: {old_key} -> {new_key} keeps the item's module "
+                f"{before['module']}; a move-map entry has to move the item, and a "
+                "rename in place is invisible to every other rule"
+            )
+    return failures
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def _move_failures(moved, base_items, base_tokens, current_items, current_tokens):
+    """Every check a destination needs, one destination at a time.
+
+    *moved* is each base item beside the current item it became.
+    """
+    failures = []
+    if not moved:
+        return failures
+    base_scope = _Scope(base_items, base_tokens)
+    current_scope = _Scope(current_items, current_tokens)
+    moved_keys = {target["key"] for _, target in moved}
+    move = {_key_path(item["key"]): _key_path(target["key"]) for item, target in moved}
+    declared_names = _macro_declared(base_items, base_tokens) | _macro_declared(
+        current_items, current_tokens
+    )
+    by_destination = {}
+    for item, target in moved:
+        by_destination.setdefault(target["module"], []).append((item, target))
+    for module in sorted(by_destination):
+        pairs = sorted(by_destination[module], key=lambda pair: pair[1]["key"])
+        for item, target in pairs:
+            failures.extend(
+                _shadow_failures(
+                    item,
+                    target,
+                    base_scope,
+                    current_scope,
+                    base_tokens,
+                    move,
+                )
+            )
+            failures.extend(
+                _glob_failures(item, target, base_tokens, current_tokens)
+            )
+            failures.extend(_impl_failures(item, target, current_items, current_tokens))
+            failures.extend(
+                _impl_header_failures(item, target, base_scope, current_scope, base_tokens)
+            )
+            failures.extend(_order_failures(item, target, current_items, current_tokens))
+        failures.extend(
+            _trait_failures(
+                module,
+                pairs,
+                base_scope,
+                current_scope,
+                base_tokens,
+                base_items,
+                current_items,
+                current_tokens,
+                declared_names,
+                move,
+            )
+        )
+        failures.extend(_collision_failures(pairs, current_tokens))
+        failures.extend(
+            _resident_name_failures(pairs, current_items, current_tokens, moved_keys)
+        )
+    # A name the move vacates belongs to the whole tree, not to one destination.
+    failures.extend(
+        _vacated_failures(
+            moved, base_scope, current_scope, current_items, current_tokens, move
+        )
+    )
+    failures.extend(
+        _overridden_failures(
+            moved, base_scope, current_scope, current_items, current_tokens, move
+        )
+    )
+    return failures
+
+
+def _claimed_name_failures(item, current, use_names):
+    """An added import may not bind a name the module already binds.
+
+    `use super::Alpha;` in a module that declares `struct Alpha` is E0255, and two
+    imports of one name in one module are E0252. A destination that held items at
+    base holds names of its own.
+    """
+    bound, _ = use_names.get(item["key"], ({}, []))
+    failures = []
+    for name in sorted(bound):
+        for key in sorted(current):
+            other = current[key]
+            if other["module"] != item["module"] or key == item["key"]:
+                continue
+            if other["kind"] == "use":
+                if name in use_names.get(key, ({}, []))[0]:
+                    failures.append(
+                        f"name collision: {item['key']} and {key} both import {name} in "
+                        f"{item['module']}; one module binds one name"
+                    )
+                continue
+            if other["kind"] not in BINDING_KINDS or _leaf(key) != name:
+                continue
+            failures.append(
+                f"name collision: {item['key']} imports {name}, which {key} declares in "
+                f"{item['module']}; one module binds one name"
+            )
+    return failures
+
+
 def _declaration_failures(dest, current, base_keys, tokens, inline):
     """Rules 7 and 8: the receiving module is declared by `mod x;`, unattributed."""
     failures, chain = [], dest
@@ -854,8 +1223,88 @@ def _declaration_failures(dest, current, base_keys, tokens, inline):
     return failures
 
 
+def _module_declaration(module, items):
+    """The `mod` item that declares *module*, or `None` for the store root."""
+    if module == STORE_MODULE:
+        return None
+    parent, _, leaf = module.rpartition("::")
+    return items.get(f"mod:{parent}::{leaf}")
+
+
+def _redundant_import(key, item, base, base_tokens, current, renames):
+    """The move that makes this `use` redundant, or `None`.
+
+    `use super::row_flag_true;` in an area file and a `fn row_flag_true` that
+    moves in beside it are one name bound twice, so the import has to go with the
+    move. Only that import: the removal names the module a move lands in, binds
+    one name, and that name is the moved item's, at the path the item had. A glob
+    binds no name the gate can read, and `as _` binds none at all.
+
+    The import has to resolve to the moved item itself. A module and a leaf name
+    are not an item: `use super::Alpha;` names the `struct Alpha` that supplied
+    the type a resident signature reads, and a `fn Alpha` that moves in is
+    another item under the same name, so removing the import for it loses the
+    type. So the path the import names must be declared by one base item and no
+    other, and that item is the one that moves.
+
+    A `pub use` re-exports the name for the modules that read it, so removing it
+    is a change of its own and is refused here.
+    """
+    module = item["module"]
+    bound, globs = _use_bindings(item["module"], base_tokens.get(key, []))
+    if module == STORE_MODULE or globs or len(bound) != 1:
+        return None
+    name, path = next(iter(bound.items()))
+    if name == "_" or _visibility_records(base_tokens.get(key, [])):
+        return None
+    if len({other["key"] for other in base.values() if _target_path(other) == path}) != 1:
+        return None  # the path names more than one item, or none the gate reads
+    for old_key, new_key in sorted(renames.items()):
+        before, after = base.get(old_key), current.get(new_key)
+        if before is None or after is None:
+            continue
+        if after["module"] != module or after["kind"] not in BINDING_KINDS:
+            continue
+        if _leaf(after["key"]) != name:
+            continue
+        if path != _target_path(before):
+            continue
+        return old_key, new_key
+    return None
+
+
+def _use_renumbers(base, current, shifted):
+    """{base use key: current use key} for the uses a removed import renumbers.
+
+    Removing one `use` moves every later one in its module down an ordinal, so
+    their keys change while their text does not. Each base `use` is paired with
+    the first current one in that module of the same text, so an import the slice
+    appends at the end pairs with nothing and keeps the ordinary rules: a `use`
+    inserted ahead of a resident one still reads as renumbered.
+    """
+    pairs = {}
+    for module in sorted(shifted):
+        base_keys = sorted(
+            key
+            for key, other in base.items()
+            if other["kind"] == "use" and other["module"] == module and key not in shifted[module]
+        )
+        remaining = sorted(
+            key
+            for key, other in current.items()
+            if other["kind"] == "use" and other["module"] == module
+        )
+        for old in base_keys:
+            for position, new in enumerate(remaining):
+                if current[new]["hash"] == base[old]["hash"]:
+                    pairs[old] = new
+                    del remaining[position]
+                    break
+    return pairs
+
+
 def _removal_failures(removals, renames, additions, changes, base, base_tokens, current, current_items, current_tokens):
-    """Validate each `removals` entry; return (failures, covered base keys).
+    """Validate each `removals` entry; return (failures, covered base keys, shifts).
 
     An entry covers its own item only: whatever else a removed module held
     still has to be accounted for by a rename or a change.
@@ -864,11 +1313,14 @@ def _removal_failures(removals, renames, additions, changes, base, base_tokens, 
     in neither `renames` nor `changes` nor `additions`, its `from_hash` matches
     the base item, and no current item has that key. A `mod` entry additionally
     requires the module to be test-only at base with no current item in it or
-    below. A `use` entry
-    requires its enclosing module to be test-only at base and empty at head; the
-    root is never emptied, so a root `use` is refused.
+    below. A `use` entry requires its enclosing module to be test-only at base
+    and empty at head, or — in a production module that holds items — to be the
+    destination's own redundant import of an item that moves there, which the
+    move cannot land beside. That second case renumbers the later `use` items of
+    the module, so it is returned in *shifts*. The root is never emptied, so a
+    root `use` is refused.
     """
-    failures, covered = [], set()
+    failures, covered, shifts = [], set(), {}
     for key in sorted(removals):
         entry = removals[key]
         item = base.get(key)
@@ -891,7 +1343,14 @@ def _removal_failures(removals, renames, additions, changes, base, base_tokens, 
                 f"the base item hash {item['hash']}"
             )
             valid = False
-        if key in current:
+        redundant = (
+            _redundant_import(key, item, base, base_tokens, current, renames)
+            if item["kind"] == "use"
+            else None
+        )
+        # A removed `use` leaves its ordinal to the item that moved up into it,
+        # so the key is only proof of the item when the text is the same.
+        if key in current and (redundant is None or current[key]["hash"] == item["hash"]):
             failures.append(f"removal {key}: item is still present at head")
             valid = False
         if item["kind"] not in REMOVABLE_KINDS:
@@ -917,6 +1376,19 @@ def _removal_failures(removals, renames, additions, changes, base, base_tokens, 
                 valid = False
         else:  # kind == "use"
             module = item["module"]
+            if redundant is not None:
+                declaration = _module_declaration(module, base)
+                if declaration is not None and _test_only(declaration, base, base_tokens):
+                    failures.append(
+                        f"removal {key}: enclosing module {module} is test-only at base; "
+                        "a redundant import of a moved item is removed from production code "
+                        "only, where the move is what makes it redundant"
+                    )
+                    valid = False
+                elif valid:
+                    covered.add(key)
+                    shifts.setdefault(module, set()).add(key)
+                continue
             if module == STORE_MODULE:
                 failures.append(
                     f"removal {key}: a root use cannot be removed; the root is never emptied"
@@ -942,7 +1414,7 @@ def _removal_failures(removals, renames, additions, changes, base, base_tokens, 
                     valid = False
         if valid:
             covered.add(key)
-    return failures, covered
+    return failures, covered, shifts
 
 
 def verify(base_path, root, renames, additions, changes, removals, visibility):
@@ -954,18 +1426,32 @@ def verify(base_path, root, renames, additions, changes, removals, visibility):
         raise MoveError("duplicate item key in the current tree")
     base_modules = {item["module"] for item in base_items}
     failures, claimed, used, destinations = _mod_rs_failures(root), {}, set(), set()
+    moved = []
 
-    removal_failures, covered = _removal_failures(
+    removal_failures, covered, shifted = _removal_failures(
         removals, renames, additions, changes,
         base, base_tokens, current, current_items, current_tokens,
     )
     failures.extend(removal_failures)
+    # A redundant import's removal moves every later `use` in its module down an
+    # ordinal: the text is the base text, so the item is conserved, not moved.
+    renumbered_uses = _use_renumbers(base, current, shifted)
+    # A macro call whose module gains or loses a call is renumbered, so the key
+    # the base tree holds for one that stays put is not the key it has now. The
+    # pairing excludes every key a move-map entry names and every key that is a
+    # resident: a renumber always lands on a key the base tree does not hold.
+    renumbers = _macro_renumbers(
+        base,
+        current,
+        [key for key in base if key not in renames and key not in covered],
+        set(renames.values()) | set(base),
+    )
 
     for item in sorted(base_items, key=lambda entry: entry["key"]):
         if item["key"] in covered:
             continue
         old_key = item["key"]
-        new_key = renames.get(old_key, old_key)
+        new_key = renames.get(old_key, renumbered_uses.get(old_key, old_key))
         change = changes.get(old_key)
         if change is not None:
             used.add(("changes", old_key))
@@ -977,48 +1463,56 @@ def verify(base_path, root, renames, additions, changes, removals, visibility):
                 continue
         target = current.get(new_key)
         if target is None:
+            renumbered = renumbers.get(old_key)
+            if renumbered is not None:
+                target = current[renumbered]
+        if target is None:
             failures.append(f"missing item: {new_key} (base item {old_key})")
             continue
-        if new_key in claimed:
-            failures.append(f"duplicate item: {new_key} is claimed by both {claimed[new_key]} and {old_key}")
+        key = target["key"]
+        if key in claimed:
+            failures.append(f"duplicate item: {key} is claimed by both {claimed[key]} and {old_key}")
             continue
-        claimed[new_key] = old_key
-        if new_key != old_key:
+        claimed[key] = old_key
+        if key != old_key and old_key in renames:
             used.add(("renames", old_key))
         if change is not None:
             if item["hash"] != change["from_hash"]:
                 failures.append(f"change {old_key}: from_hash does not match the base tree (base has {item['hash']})")
             elif target["hash"] != change["to_hash"]:
-                failures.append(f"change {new_key}: to_hash does not match the current tree (tree has {target['hash']})")
+                failures.append(f"change {key}: to_hash does not match the current tree (tree has {target['hash']})")
             elif target["hash"] == item["hash"]:
-                failures.append(f"stale change: {new_key} still has its base hash")
-            elif not current_tokens.get(new_key):
-                failures.append(f"change {new_key}: cannot read the current tokens")
-            elif strip_visibility(base_tokens[old_key]) != strip_visibility(current_tokens[new_key]):
+                failures.append(f"stale change: {key} still has its base hash")
+            elif not current_tokens.get(key):
+                failures.append(f"change {key}: cannot read the current tokens")
+            elif strip_visibility(base_tokens[old_key]) != strip_visibility(current_tokens[key]):
                 failures.append(
-                    f"change {new_key}: base and current items differ beyond visibility tokens"
+                    f"change {key}: base and current items differ beyond visibility tokens"
                 )
         elif target["hash"] != item["hash"]:
             failures.append(
-                f"changed item: {new_key} hashes to {target['hash']}, the base item to "
+                f"changed item: {key} hashes to {target['hash']}, the base item to "
                 f"{item['hash']}, and the delta lists no change for it"
             )
         if target["module"] != item["module"]:
+            moved.append((item, target))
             destinations.add(target["module"])
             if target["module"] in base_modules:
-                failures.append(
-                    f"populated module: {new_key} moves into {target['module']}, which held "
-                    "items in the base tree"
-                )
+                failures.extend(_populated_failures(item, target))
             source_gate = _module_gate(item["module"], base, base_tokens)
             dest_gate = _module_gate(target["module"], current, current_tokens)
             if source_gate is not None and dest_gate is not None and source_gate != dest_gate:
                 failures.append(
-                    f"gated module: {new_key} moves from {item['module']} into "
+                    f"gated module: {key} moves from {item['module']} into "
                     f"{target['module']}, gated by {' '.join(dest_gate)}, while the source "
                     f"module is gated by {' '.join(source_gate) or 'nothing'}"
                 )
 
+    use_names = {
+        key: _use_bindings(item["module"], current_tokens.get(key, []))
+        for key, item in current.items()
+        if item["kind"] == "use"
+    }
     for item in current_items:
         key = item["key"]
         if key in claimed:
@@ -1039,10 +1533,13 @@ def verify(base_path, root, renames, additions, changes, removals, visibility):
             failure = _import_failure(item, current_tokens[key], base_modules)
             if failure:
                 failures.append(failure)
+            failures.extend(_claimed_name_failures(item, current, use_names))
 
     for old_key in sorted(renames):
         if ("renames", old_key) not in used:
             failures.append(f"unused move-map entry: {old_key} -> {renames[old_key]} (not a base item that moved)")
+    failures.extend(_rename_failures(renames, base, current, covered))
+    failures.extend(_move_failures(moved, base, base_tokens, current, current_tokens))
     for key in sorted(additions):
         if ("additions", key) not in used:
             failures.append(f"unused addition: {key} (not an added item in the tree)")
@@ -1063,6 +1560,7 @@ def verify(base_path, root, renames, additions, changes, removals, visibility):
     failures.extend(
         _visibility_failures(visibility, base_tokens, current_tokens, claimed)
     )
+    failures.extend(_resolved_visibility_failures(moved, base_tokens, current_tokens))
 
     if failures:
         for failure in failures:
@@ -1085,10 +1583,10 @@ def _git(root, *args):
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True)
 
 
-def _name_status(root, merge_base):
+def _name_status(root, merge_base, head="HEAD"):
     """(status, path) for every path that differs, unrenamed and unquoted."""
     raw = _git(
-        root, "diff", "--name-status", "-z", "--no-renames", merge_base, "HEAD"
+        root, "diff", "--name-status", "-z", "--no-renames", merge_base, head
     ).stdout
     fields = raw.split("\0")
     return [
@@ -1108,13 +1606,13 @@ def _archive(root, revision, dest):
     return dest
 
 
-def _head_files(root):
+def _head_files(root, head="HEAD"):
     """Every path at HEAD, read from the tree and not the worktree.
 
     `-z` keeps git from quoting a path that is not plain ASCII, which would hide
     a nested `mod.rs` and a marker from the checks below.
     """
-    listing = _git(root, "ls-tree", "-r", "-z", "--name-only", "HEAD").stdout
+    listing = _git(root, "ls-tree", "-r", "-z", "--name-only", head).stdout
     return [path for path in listing.split("\0") if path]
 
 
@@ -1252,13 +1750,14 @@ def _reland_failures(retained, head_dir, base_dir, new_markers, added):
     return failures
 
 
-def run_ci(base_ref, root):
-    root = Path(root).resolve()
-    merge_base = _git(root, "merge-base", base_ref, "HEAD").stdout.strip()
-    if not merge_base:
-        raise MoveError(f"no merge base between {base_ref} and HEAD")
-    statuses = _name_status(root, merge_base)
-    listing = _head_files(root)
+def _verify_range(root, merge_base, head, split=None):
+    """Verify what *head* changes against *merge_base* as one move slice.
+
+    A range that arms more than one marker is handed to *split*, which verifies
+    it commit by commit; without it, as for a single commit, it is refused.
+    """
+    statuses = _name_status(root, merge_base, head)
+    listing = _head_files(root, head)
     nested = _nested_mod_rs(listing)
     if nested:
         raise MoveError(
@@ -1282,7 +1781,7 @@ def run_ci(base_ref, root):
         print("no store slice in this change")
         return 0
     with tempfile.TemporaryDirectory(prefix="store-move-ci-") as tmp:
-        head_dir = _archive(root, "HEAD", Path(tmp) / "head")
+        head_dir = _archive(root, head, Path(tmp) / "head")
         base_dir = None
         # A modified marker arms the gate only when its renames changed.
         new_markers = [path for path, status in markers.items() if status == "A"]
@@ -1295,6 +1794,12 @@ def run_ci(base_ref, root):
                 if load_move_map(base_dir / path) != load_move_map(head_dir / path)
             )
         new_markers.sort()
+        if len(new_markers) > 1:
+            if split is not None:
+                return split()
+            raise MoveError(
+                f"more than one move-map marker in this change: {new_markers}"
+            )
         retained = [
             path for path in _retained_markers(listing) if path not in new_markers
         ]
@@ -1316,10 +1821,6 @@ def run_ci(base_ref, root):
         if not new_markers:
             print("no store slice in this change")
             return 0
-        if len(new_markers) > 1:
-            raise MoveError(
-                f"more than one move-map marker in this change: {new_markers}"
-            )
         marker = new_markers[0]
         stem = marker[: -len("-move-map.json")]
         delta_rel = stem + "-move-delta.json"
@@ -1340,6 +1841,62 @@ def run_ci(base_ref, root):
             removals,
             visibility=load_visibility(head_dir / visibility_rel),
         )
+
+
+def _pull_request_tip(root, base_ref):
+    """The commit under test: HEAD, or the branch side of a pull request's merge ref.
+
+    A pull request run checks out a merge of the branch into the base. Its first
+    parent is on the base, so the branch's own commits end at the second.
+    """
+    parents = _git(root, "rev-list", "--parents", "-n", "1", "HEAD").stdout.split()[1:]
+    if len(parents) == 2:
+        on_base = subprocess.run(
+            ["git", "-C", str(root), "merge-base", "--is-ancestor", parents[0], base_ref],
+            capture_output=True,
+        )
+        if on_base.returncode == 0:
+            return parents[1]
+    return "HEAD"
+
+
+def _verify_commits(root, base_ref):
+    """Verify each commit of the change against its parent, oldest first.
+
+    This is what one pull request per commit would check, so a change may stack
+    several slices as long as each commit carries at most one of them.
+    """
+    tip = _pull_request_tip(root, base_ref)
+    merge_base = _git(root, "merge-base", base_ref, tip).stdout.strip()
+    commits = [
+        line.split()
+        for line in _git(
+            root, "rev-list", "--reverse", "--topo-order", "--parents",
+            f"{merge_base}..{tip}",
+        ).stdout.splitlines()
+    ]
+    merges = [commit for commit, *parents in commits if len(parents) != 1]
+    if merges:
+        raise MoveError(
+            f"merge commit {merges[0][:12]} in a change with more than one move-map "
+            "marker: each commit is verified against its parent, so rebase onto the base"
+        )
+    for commit, parent in commits:
+        print(f"commit {commit[:12]}:", flush=True)
+        if _verify_range(root, parent, commit):
+            print(f"FAIL: commit {commit[:12]} does not verify", file=sys.stderr)
+            return 1
+    return 0
+
+
+def run_ci(base_ref, root):
+    root = Path(root).resolve()
+    merge_base = _git(root, "merge-base", base_ref, "HEAD").stdout.strip()
+    if not merge_base:
+        raise MoveError(f"no merge base between {base_ref} and HEAD")
+    return _verify_range(
+        root, merge_base, "HEAD", split=lambda: _verify_commits(root, base_ref)
+    )
 
 
 def main(argv=None):
