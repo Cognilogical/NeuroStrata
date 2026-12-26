@@ -379,14 +379,15 @@ pub fn validate_epistemic_metadata(
             if let (Some(gb), Some(vb)) = (
                 resolve_str(metadata, "generated_by"),
                 resolve_str(metadata, "verified_by"),
-            ) {
-                if !gb.trim().is_empty() && !vb.trim().is_empty() && gb == vb {
-                    warnings.push(ProvenanceWarning {
+            ) && !gb.trim().is_empty()
+                && !vb.trim().is_empty()
+                && gb == vb
+            {
+                warnings.push(ProvenanceWarning {
                         target: "metadata".to_string(),
                         field: "verified_by".to_string(),
                         message: "autonomous agent claim requires generated_by != verified_by (self-verification rejected)".to_string(),
                     });
-                }
             }
         }
         EpistemicTier::Unverified => {}
@@ -443,15 +444,15 @@ pub fn validate_epistemic_metadata(
 
     // Freshness SLA: a malformed stale_after is a validation warning (the
     // gate separately skips it as advisory rather than coercing epoch 0).
-    if let Some(value) = resolve_field(metadata, "stale_after") {
-        if stale_after_parse(value, 0).is_none() {
-            warnings.push(ProvenanceWarning {
-                target: "metadata".to_string(),
-                field: "stale_after".to_string(),
-                message: "stale_after must be an RFC3339 timestamp or a non-negative Unix epoch"
-                    .to_string(),
-            });
-        }
+    if let Some(value) = resolve_field(metadata, "stale_after")
+        && stale_after_parse(value, 0).is_none()
+    {
+        warnings.push(ProvenanceWarning {
+            target: "metadata".to_string(),
+            field: "stale_after".to_string(),
+            message: "stale_after must be an RFC3339 timestamp or a non-negative Unix epoch"
+                .to_string(),
+        });
     }
 
     warnings
@@ -742,25 +743,25 @@ pub fn project_memory_rdf_star(
         }
     }
     // supersedes / superseded_by provenance relations (not opaque JSON)
-    if let Some(sup) = payload.metadata.get("supersedes") {
-        if let Some(sval) = sup.as_str() {
-            base.push(Quad {
-                subject: s.clone(),
-                predicate: NamedNode::new_unchecked(PROV_WAS_DERIVED_FROM.to_string()),
-                object: Term::NamedNode(NamedNode::new_unchecked(sval.to_string())),
-                graph_name: graph.clone(),
-            });
-        }
+    if let Some(sup) = payload.metadata.get("supersedes")
+        && let Some(sval) = sup.as_str()
+    {
+        base.push(Quad {
+            subject: s.clone(),
+            predicate: NamedNode::new_unchecked(PROV_WAS_DERIVED_FROM.to_string()),
+            object: Term::NamedNode(NamedNode::new_unchecked(sval.to_string())),
+            graph_name: graph.clone(),
+        });
     }
-    if let Some(sup_by) = payload.metadata.get("superseded_by") {
-        if let Some(sval) = sup_by.as_str() {
-            base.push(Quad {
-                subject: s.clone(),
-                predicate: NamedNode::new_unchecked(PROV_WAS_INVALIDATED_BY.to_string()),
-                object: Term::NamedNode(NamedNode::new_unchecked(sval.to_string())),
-                graph_name: graph.clone(),
-            });
-        }
+    if let Some(sup_by) = payload.metadata.get("superseded_by")
+        && let Some(sval) = sup_by.as_str()
+    {
+        base.push(Quad {
+            subject: s.clone(),
+            predicate: NamedNode::new_unchecked(PROV_WAS_INVALIDATED_BY.to_string()),
+            object: Term::NamedNode(NamedNode::new_unchecked(sval.to_string())),
+            graph_name: graph.clone(),
+        });
     }
 
     // rdf:type Memory
@@ -810,15 +811,15 @@ pub fn project_memory_rdf_star(
             graph_name: b.graph_name.clone(),
         });
         // provenance fields
-        if let Some(src) = &prov.source {
-            if !src.trim().is_empty() {
-                quads.push(Quad {
-                    subject: assertion_subj.clone(),
-                    predicate: NamedNode::new_unchecked(ns_predicate("source")),
-                    object: Term::Literal(Literal::new_typed_literal(src.clone(), xsd_str.clone())),
-                    graph_name: b.graph_name.clone(),
-                });
-            }
+        if let Some(src) = &prov.source
+            && !src.trim().is_empty()
+        {
+            quads.push(Quad {
+                subject: assertion_subj.clone(),
+                predicate: NamedNode::new_unchecked(ns_predicate("source")),
+                object: Term::Literal(Literal::new_typed_literal(src.clone(), xsd_str.clone())),
+                graph_name: b.graph_name.clone(),
+            });
         }
         quads.push(Quad {
             subject: assertion_subj.clone(),
@@ -946,15 +947,15 @@ pub fn project_edge_rdf_star(
         object: triple_term,
         graph_name: graph_name.clone(),
     });
-    if let Some(src) = &prov.source {
-        if !src.trim().is_empty() {
-            quads.push(Quad {
-                subject: assertion_subj.clone(),
-                predicate: ns_predicate("source"),
-                object: Term::Literal(Literal::new_typed_literal(src.clone(), xsd_str.clone())),
-                graph_name: graph_name.clone(),
-            });
-        }
+    if let Some(src) = &prov.source
+        && !src.trim().is_empty()
+    {
+        quads.push(Quad {
+            subject: assertion_subj.clone(),
+            predicate: ns_predicate("source"),
+            object: Term::Literal(Literal::new_typed_literal(src.clone(), xsd_str.clone())),
+            graph_name: graph_name.clone(),
+        });
     }
     quads.push(Quad {
         subject: assertion_subj.clone(),

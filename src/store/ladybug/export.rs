@@ -225,15 +225,15 @@ impl LadybugStore {
         if let Some(parent) = dir.parent() {
             let keep = Self::configured_snapshot_retention_count();
             let expired = crate::storage::snapshot::select_expired_snapshots(parent, keep);
-            if let Ok(expired) = expired {
-                if !expired.is_empty() {
-                    tracing::debug!("{} expired snapshots eligible for pruning", expired.len());
-                }
+            if let Ok(expired) = expired
+                && !expired.is_empty()
+            {
+                tracing::debug!("{} expired snapshots eligible for pruning", expired.len());
             }
-            if std::env::var("NEUROSTRATA_PRUNE_SNAPSHOTS").is_ok() {
-                if let Err(e) = crate::storage::snapshot::prune_expired_snapshots(parent, keep) {
-                    tracing::warn!("prune_expired_snapshots failed: {e}");
-                }
+            if std::env::var("NEUROSTRATA_PRUNE_SNAPSHOTS").is_ok()
+                && let Err(e) = crate::storage::snapshot::prune_expired_snapshots(parent, keep)
+            {
+                tracing::warn!("prune_expired_snapshots failed: {e}");
             }
         }
         Ok(())

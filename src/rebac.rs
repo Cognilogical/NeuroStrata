@@ -226,12 +226,12 @@ pub fn validate_visible_to(vt: &Value) -> Vec<String> {
                     "visible_to[{idx}].principal must be a non-empty string"
                 ));
             }
-            if let Some(role) = obj.get("role").and_then(|v| v.as_str()) {
-                if !matches!(role, "viewer" | "editor" | "owner") {
-                    errs.push(format!(
-                        "visible_to[{idx}].role must be viewer, editor, or owner"
-                    ));
-                }
+            if let Some(role) = obj.get("role").and_then(|v| v.as_str())
+                && !matches!(role, "viewer" | "editor" | "owner")
+            {
+                errs.push(format!(
+                    "visible_to[{idx}].role must be viewer, editor, or owner"
+                ));
             }
         } else {
             errs.push(format!(
@@ -247,42 +247,39 @@ pub fn extract_resource_owner(user_id: &str, metadata: &Value) -> String {
     if !user_id.is_empty() {
         return user_id.to_string();
     }
-    if let Some(s) = metadata.get("user_id").and_then(|v| v.as_str()) {
-        if !s.is_empty() {
-            return s.to_string();
-        }
+    if let Some(s) = metadata.get("user_id").and_then(|v| v.as_str())
+        && !s.is_empty()
+    {
+        return s.to_string();
     }
     if let Some(s) = metadata
         .get("mesh")
         .and_then(|v| v.get("created_by"))
         .and_then(|v| v.as_str())
+        && !s.is_empty()
     {
-        if !s.is_empty() {
-            return s.to_string();
-        }
+        return s.to_string();
     }
     if let Some(s) = metadata
         .get("lifecycle")
         .and_then(|v| v.get("created_by"))
         .and_then(|v| v.as_str())
+        && !s.is_empty()
     {
-        if !s.is_empty() {
-            return s.to_string();
-        }
+        return s.to_string();
     }
     if let Some(s) = metadata
         .get("mesh")
         .and_then(|v| v.get("verified_signer_did"))
         .and_then(|v| v.as_str())
+        && !s.is_empty()
     {
-        if !s.is_empty() {
-            return s.to_string();
-        }
+        return s.to_string();
     }
-    if let Some(s) = metadata.get("verified_signer_did").and_then(|v| v.as_str()) {
-        if !s.is_empty() {
-            return s.to_string();
-        }
+    if let Some(s) = metadata.get("verified_signer_did").and_then(|v| v.as_str())
+        && !s.is_empty()
+    {
+        return s.to_string();
     }
     String::new()
 }

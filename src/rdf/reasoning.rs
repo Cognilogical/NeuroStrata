@@ -803,15 +803,15 @@ impl AuditGraph {
             return;
         };
         let i = self.all.len();
-        if let Some(v) = self.by_pred.get_mut(t.predicate.as_str()) {
-            if v.last() == Some(&i) {
-                v.pop();
-            }
+        if let Some(v) = self.by_pred.get_mut(t.predicate.as_str())
+            && v.last() == Some(&i)
+        {
+            v.pop();
         }
-        if let Some(v) = self.by_subject.get_mut(&t.subject) {
-            if v.last() == Some(&i) {
-                v.pop();
-            }
+        if let Some(v) = self.by_subject.get_mut(&t.subject)
+            && v.last() == Some(&i)
+        {
+            v.pop();
         }
     }
 
@@ -949,13 +949,13 @@ fn audit_cax_eqc(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             }
         }
         // Orientation 2: t.object-class is the axiom subject (symmetric).
-        if let Some(t_obj_nb) = term_to_nb(&t.object) {
-            if ax.subject == t_obj_nb {
-                let c1 = ax.object.clone();
-                for m in g.triples_with_pred(RDF_TYPE) {
-                    if member_nb(m) == &t.subject && m.object == c1 {
-                        cand.push(vec![ax.clone(), m.clone()]);
-                    }
+        if let Some(t_obj_nb) = term_to_nb(&t.object)
+            && ax.subject == t_obj_nb
+        {
+            let c1 = ax.object.clone();
+            for m in g.triples_with_pred(RDF_TYPE) {
+                if member_nb(m) == &t.subject && m.object == c1 {
+                    cand.push(vec![ax.clone(), m.clone()]);
                 }
             }
         }
@@ -1030,12 +1030,12 @@ fn audit_prp_eqp(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             }
         }
         // Direction B: (t.pred, eqp, B) ; member predicate B.
-        if ax.subject == oxrdf::NamedOrBlankNode::NamedNode(t.predicate.clone()) {
-            if let Some(p_other) = term_named(&ax.object) {
-                for m in g.triples_with_pred(p_other.as_str()) {
-                    if member_nb(m) == &t.subject && m.object == t.object {
-                        cand.push(vec![ax.clone(), m.clone()]);
-                    }
+        if ax.subject == oxrdf::NamedOrBlankNode::NamedNode(t.predicate.clone())
+            && let Some(p_other) = term_named(&ax.object)
+        {
+            for m in g.triples_with_pred(p_other.as_str()) {
+                if member_nb(m) == &t.subject && m.object == t.object {
+                    cand.push(vec![ax.clone(), m.clone()]);
                 }
             }
         }
@@ -1057,12 +1057,12 @@ fn audit_prp_inv(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             }
         }
         // Case 2: ax=(P, inverseOf, q); m=(x, q, y).
-        if ax.subject == oxrdf::NamedOrBlankNode::NamedNode(t.predicate.clone()) {
-            if let Some(q) = term_named(&ax.object) {
-                for m in g.triples_with_pred(q.as_str()) {
-                    if member_nb(m) == &t_obj_nb && m.object == nb_to_term(&t.subject) {
-                        cand.push(vec![ax.clone(), m.clone()]);
-                    }
+        if ax.subject == oxrdf::NamedOrBlankNode::NamedNode(t.predicate.clone())
+            && let Some(q) = term_named(&ax.object)
+        {
+            for m in g.triples_with_pred(q.as_str()) {
+                if member_nb(m) == &t_obj_nb && m.object == nb_to_term(&t.subject) {
+                    cand.push(vec![ax.clone(), m.clone()]);
                 }
             }
         }
@@ -3112,11 +3112,11 @@ fn restrict_to_rdfs_profile(
         if !keep.contains(&nt_triple(t)) {
             continue;
         }
-        if let Some(step) = audit_step(&graph, t) {
-            if is_rdfs_profile_rule(&step.rule) {
-                inferred.push(t.clone());
-                steps.push(step);
-            }
+        if let Some(step) = audit_step(&graph, t)
+            && is_rdfs_profile_rule(&step.rule)
+        {
+            inferred.push(t.clone());
+            steps.push(step);
         }
     }
     (inferred, steps)

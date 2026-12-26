@@ -92,7 +92,7 @@ fn clean_diff_path(raw: &str) -> String {
 }
 
 fn parse_hunk_range_token(token: &str) -> Option<(u32, u32)> {
-    let digits = token.trim_start_matches(|c: char| c == '-' || c == '+');
+    let digits = token.trim_start_matches(['-', '+']);
     if let Some((start_s, len_s)) = digits.split_once(',') {
         let start = start_s.parse::<u32>().ok()?;
         let len = len_s.parse::<u32>().ok()?;
@@ -184,7 +184,8 @@ pub fn parse_unified_diff_spans(diff_text: &str) -> (Vec<ChangedFileSpan>, bool)
 
     // Also scan standard `--- ` / `+++ ` / `@@ ` headers so multi-file diffs that
     // omit `diff --git` separators or have compact hunk bodies never drop files.
-    let mut seen_file_hunks: BTreeSet<(String, Option<(u32, u32)>, Option<(u32, u32)>)> = spans
+    type FileHunkKey = (String, Option<(u32, u32)>, Option<(u32, u32)>);
+    let mut seen_file_hunks: BTreeSet<FileHunkKey> = spans
         .iter()
         .map(|s| (s.path.clone(), s.old_lines, s.new_lines))
         .collect();
@@ -251,15 +252,15 @@ fn is_superseded_or_archived(meta: &Value) -> bool {
     {
         return true;
     }
-    if let Some(vt) = meta.get("valid_to") {
-        if !vt.is_null() {
-            if let Some(s) = vt.as_str() {
-                if !s.is_empty() {
-                    return true;
-                }
-            } else if vt.as_i64().is_some() {
+    if let Some(vt) = meta.get("valid_to")
+        && !vt.is_null()
+    {
+        if let Some(s) = vt.as_str() {
+            if !s.is_empty() {
                 return true;
             }
+        } else if vt.as_i64().is_some() {
+            return true;
         }
     }
     false
@@ -370,15 +371,15 @@ fn span_intersects_symbol(span: &ChangedFileSpan, sym_range: Option<(u32, u32)>)
     let Some(sr) = sym_range else {
         return true;
     };
-    if let Some(nr) = span.new_lines {
-        if ranges_overlap(nr, sr) {
-            return true;
-        }
+    if let Some(nr) = span.new_lines
+        && ranges_overlap(nr, sr)
+    {
+        return true;
     }
-    if let Some(or) = span.old_lines {
-        if ranges_overlap(or, sr) {
-            return true;
-        }
+    if let Some(or) = span.old_lines
+        && ranges_overlap(or, sr)
+    {
+        return true;
     }
     span.new_lines.is_none() && span.old_lines.is_none()
 }
@@ -419,10 +420,10 @@ fn is_test_or_doc_item(
             return true;
         }
     }
-    if let Some(body) = content {
-        if body.contains("#[test]") || body.contains("#[tokio::test") {
-            return true;
-        }
+    if let Some(body) = content
+        && (body.contains("#[test]") || body.contains("#[tokio::test"))
+    {
+        return true;
     }
     false
 }
@@ -488,10 +489,9 @@ fn extract_dependency_ids(meta: &Value) -> BTreeSet<String> {
                     .get("target_id")
                     .or_else(|| item.get("id"))
                     .and_then(|v| v.as_str())
+                    && !id.is_empty()
                 {
-                    if !id.is_empty() {
-                        out.insert(id.to_string());
-                    }
+                    out.insert(id.to_string());
                 }
             }
         }
@@ -512,10 +512,9 @@ fn extract_caller_ids(meta: &Value) -> BTreeSet<String> {
                     .get("caller_id")
                     .or_else(|| item.get("id"))
                     .and_then(|v| v.as_str())
+                    && !id.is_empty()
                 {
-                    if !id.is_empty() {
-                        out.insert(id.to_string());
-                    }
+                    out.insert(id.to_string());
                 }
             }
         }
@@ -698,10 +697,10 @@ fn order_nodes_callee_first(
         let caller_pos = pos_of[&caller_orig];
         if let Some(callees) = callees_in_diff_idx.get(&caller_orig) {
             for &callee_orig in callees {
-                if let Some(&callee_pos) = pos_of.get(&callee_orig) {
-                    if callee_pos != caller_pos {
-                        graph.add_edge(graph_nodes[callee_pos], graph_nodes[caller_pos], ());
-                    }
+                if let Some(&callee_pos) = pos_of.get(&callee_orig)
+                    && callee_pos != caller_pos
+                {
+                    graph.add_edge(graph_nodes[callee_pos], graph_nodes[caller_pos], ());
                 }
             }
         }
@@ -824,7 +823,7 @@ pub async fn execute_diff_tour(
         if let Some(raw_calls) = row.payload.metadata.get("calls").and_then(|v| v.as_array()) {
             for c in raw_calls.iter().filter_map(|v| v.as_str()) {
                 let terminal = c
-                    .rsplit(|ch: char| ch == ':' || ch == '.')
+                    .rsplit([':', '.'])
                     .next()
                     .unwrap_or(c)
                     .to_ascii_lowercase();
@@ -1017,17 +1016,17 @@ pub async fn execute_diff_tour(
         };
         if let Some(callees) = symbol_callees.get(rid) {
             for callee_id in callees {
-                if let Some(&target_idx) = row_id_to_staged_idx.get(callee_id) {
-                    if target_idx != idx {
-                        callees_in_diff_idx
-                            .entry(idx)
-                            .or_default()
-                            .insert(target_idx);
-                        callers_in_diff_idx
-                            .entry(target_idx)
-                            .or_default()
-                            .insert(idx);
-                    }
+                if let Some(&target_idx) = row_id_to_staged_idx.get(callee_id)
+                    && target_idx != idx
+                {
+                    callees_in_diff_idx
+                        .entry(idx)
+                        .or_default()
+                        .insert(target_idx);
+                    callers_in_diff_idx
+                        .entry(target_idx)
+                        .or_default()
+                        .insert(idx);
                 }
             }
         }

@@ -529,10 +529,10 @@ impl LadybugStore {
         let namespace = namespace.to_string();
         let id = id.to_string();
         let mut candidates = vec![id.clone()];
-        if let Some(aliased) = aliased {
-            if aliased != id {
-                candidates.push(aliased);
-            }
+        if let Some(aliased) = aliased
+            && aliased != id
+        {
+            candidates.push(aliased);
         }
         self.with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
@@ -541,13 +541,12 @@ impl LadybugStore {
                 let query = format!("MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' RETURN m.embedding, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", safe_ns, safe_id);
                 let mut result = conn.query(&query)?;
                 let Some(row) = result.next().map(|r| r.row_result()).transpose()? else { continue };
-                if index == 0 {
-                    if let Some(error) = &alias_error {
+                if index == 0
+                    && let Some(error) = &alias_error {
                         tracing::warn!(
                             "legacy alias lookup failed during read; the direct row answered: {error:#}"
                         );
                     }
-                }
                 let vec = vector_from_value(&row[0])?;
                 let content: String = format!("{}", row[1]);
                 let uid: String = format!("{}", row[2]);

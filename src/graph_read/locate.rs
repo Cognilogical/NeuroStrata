@@ -128,15 +128,15 @@ fn is_superseded_or_archived(meta: &Value) -> bool {
     {
         return true;
     }
-    if let Some(vt) = meta.get("valid_to") {
-        if !vt.is_null() {
-            if let Some(s) = vt.as_str() {
-                if !s.is_empty() {
-                    return true;
-                }
-            } else if vt.as_i64().is_some() {
+    if let Some(vt) = meta.get("valid_to")
+        && !vt.is_null()
+    {
+        if let Some(s) = vt.as_str() {
+            if !s.is_empty() {
                 return true;
             }
+        } else if vt.as_i64().is_some() {
+            return true;
         }
     }
     false
@@ -426,10 +426,9 @@ fn extract_dependency_ids(meta: &Value) -> BTreeSet<String> {
                     .get("target_id")
                     .or_else(|| item.get("id"))
                     .and_then(|v| v.as_str())
+                    && !id.is_empty()
                 {
-                    if !id.is_empty() {
-                        out.insert(id.to_string());
-                    }
+                    out.insert(id.to_string());
                 }
             }
         }
@@ -450,10 +449,9 @@ fn extract_caller_ids(meta: &Value) -> BTreeSet<String> {
                     .get("caller_id")
                     .or_else(|| item.get("id"))
                     .and_then(|v| v.as_str())
+                    && !id.is_empty()
                 {
-                    if !id.is_empty() {
-                        out.insert(id.to_string());
-                    }
+                    out.insert(id.to_string());
                 }
             }
         }
@@ -762,33 +760,33 @@ pub async fn execute_locate(
                 }
             }
         }
-        if let Some(emb) = embedder {
-            if let Ok(vec) = emb.embed(&query).await {
-                let hyb_limit = (slot_plan.normative_taken
-                    + slot_plan.expansion_taken
-                    + slot_plan.remaining_taken) as usize;
-                if let Ok(hyb_outcome) = ls
-                    .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
-                        namespace: &namespace,
-                        vector: vec,
-                        limit: hyb_limit.max(fetch_limit),
-                        include_tasks: false,
-                        include_archived: false,
-                        include_code_ast: true,
-                        domains: &[],
-                        query_text: Some(&query),
-                        exact: false,
-                        search_mode: SearchMode::Hybrid,
-                    })
-                    .await
-                {
-                    for (rank, hit) in hyb_outcome.results.iter().enumerate() {
-                        if rows_by_id.contains_key(&hit.id) {
-                            *rrf_scores.entry(hit.id.clone()).or_insert(0.0) += rrf_gain(rank);
-                            let reasons = match_reasons.entry(hit.id.clone()).or_default();
-                            if !reasons.iter().any(|r| r == "semantic vector") {
-                                reasons.push("semantic vector".to_string());
-                            }
+        if let Some(emb) = embedder
+            && let Ok(vec) = emb.embed(&query).await
+        {
+            let hyb_limit = (slot_plan.normative_taken
+                + slot_plan.expansion_taken
+                + slot_plan.remaining_taken) as usize;
+            if let Ok(hyb_outcome) = ls
+                .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+                    namespace: &namespace,
+                    vector: vec,
+                    limit: hyb_limit.max(fetch_limit),
+                    include_tasks: false,
+                    include_archived: false,
+                    include_code_ast: true,
+                    domains: &[],
+                    query_text: Some(&query),
+                    exact: false,
+                    search_mode: SearchMode::Hybrid,
+                })
+                .await
+            {
+                for (rank, hit) in hyb_outcome.results.iter().enumerate() {
+                    if rows_by_id.contains_key(&hit.id) {
+                        *rrf_scores.entry(hit.id.clone()).or_insert(0.0) += rrf_gain(rank);
+                        let reasons = match_reasons.entry(hit.id.clone()).or_default();
+                        if !reasons.iter().any(|r| r == "semantic vector") {
+                            reasons.push("semantic vector".to_string());
                         }
                     }
                 }
@@ -827,14 +825,14 @@ pub async fn execute_locate(
                 }
             }
         }
-        if let Some(scip_sym) = extract_scip_symbol(row) {
-            if scip_sym.to_ascii_lowercase().contains(&q_lower) {
-                bonus += 0.25;
-                match_reasons
-                    .entry(row.id.clone())
-                    .or_default()
-                    .push("SCIP symbol match".to_string());
-            }
+        if let Some(scip_sym) = extract_scip_symbol(row)
+            && scip_sym.to_ascii_lowercase().contains(&q_lower)
+        {
+            bonus += 0.25;
+            match_reasons
+                .entry(row.id.clone())
+                .or_default()
+                .push("SCIP symbol match".to_string());
         }
         if let Some(p) = extract_span_path(row) {
             let p_lower = p.to_ascii_lowercase();

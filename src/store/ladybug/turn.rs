@@ -315,10 +315,10 @@ impl HolderMark {
 }
 
 fn warn_if_long_turn(released: Option<TurnHolder>) {
-    if let Some(holder) = released {
-        if holder.since.elapsed() > LONG_TURN_WARN {
-            tracing::warn!("long store turn: {}", holder.describe_full());
-        }
+    if let Some(holder) = released
+        && holder.since.elapsed() > LONG_TURN_WARN
+    {
+        tracing::warn!("long store turn: {}", holder.describe_full());
     }
 }
 

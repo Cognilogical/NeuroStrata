@@ -133,16 +133,16 @@ fn is_cached(out_path: &Path, target_sha256: &str, expected_size: Option<u64>) -
             return false;
         }
     };
-    if let Some(expected_size) = expected_size {
-        if data.len() as u64 != expected_size {
-            tracing::warn!(
-                "cached model at {} has size {}, expected {}; treating as stale",
-                out_path.display(),
-                data.len(),
-                expected_size
-            );
-            return false;
-        }
+    if let Some(expected_size) = expected_size
+        && data.len() as u64 != expected_size
+    {
+        tracing::warn!(
+            "cached model at {} has size {}, expected {}; treating as stale",
+            out_path.display(),
+            data.len(),
+            expected_size
+        );
+        return false;
     }
     let actual = Sha256::digest(&data);
     hex_encode(&actual) == target_sha256

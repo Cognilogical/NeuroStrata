@@ -220,14 +220,14 @@ pub(in crate::store::ladybug) fn reconcile_publication_journaled(
             staged_rows.push(id.clone());
         }
     }
-    if !staged_rows.is_empty() {
-        if let Err(error) = conn.query("MATCH (a:LegacyIdAlias) RETURN a.canonical_id LIMIT 1") {
-            let message = error.to_string().to_lowercase();
-            if message.contains("does not exist") || message.contains("not found") {
-                migrate_legacy_id_aliases(conn)?;
-            } else {
-                return Err(error.into());
-            }
+    if !staged_rows.is_empty()
+        && let Err(error) = conn.query("MATCH (a:LegacyIdAlias) RETURN a.canonical_id LIMIT 1")
+    {
+        let message = error.to_string().to_lowercase();
+        if message.contains("does not exist") || message.contains("not found") {
+            migrate_legacy_id_aliases(conn)?;
+        } else {
+            return Err(error.into());
         }
     }
     for scoped_id in staged_rows {

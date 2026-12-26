@@ -591,11 +591,11 @@ pub async fn collect_merged_scenario_rows_and_edges(
         let staged_upsert = scenario.staged_upserts.contains_key(&id);
         match resolve_scenario_row(live_present, staged_retired, staged_upsert) {
             ScenarioRowVisibility::VisibleStaged => {
-                if let Some(payload) = scenario.staged_upserts.get(&id) {
-                    if is_active_payload(payload, now_ts) {
-                        visible_ids.insert(id.clone());
-                        merged_rows.push((id, payload.clone()));
-                    }
+                if let Some(payload) = scenario.staged_upserts.get(&id)
+                    && is_active_payload(payload, now_ts)
+                {
+                    visible_ids.insert(id.clone());
+                    merged_rows.push((id, payload.clone()));
                 }
             }
             ScenarioRowVisibility::VisibleLive => {
@@ -676,38 +676,37 @@ fn evaluate_staged_warnings(
                 })
                 .or_else(|| payload.metadata.get("schema_id"))
                 .and_then(|v| v.as_str());
-            if let Some(sid) = schema_id {
-                if let Some(schema) = twin_schemas.get(sid) {
-                    let eff =
-                        crate::digital_twin::resolve_effective_twin_schema(schema, &twin_schemas);
-                    let vars = extract_twin_variables_map(payload);
-                    let mut warnings = crate::digital_twin::validate_state(&vars, Some(&eff));
-                    let attrs: BTreeMap<String, TwinAttrValue> = payload
-                        .metadata
-                        .get("twin")
-                        .and_then(|t| t.get("attributes"))
-                        .or_else(|| {
-                            payload
-                                .metadata
-                                .get("digital_twin")
-                                .and_then(|t| t.get("attributes"))
-                        })
-                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                        .unwrap_or_default();
-                    warnings.extend(crate::digital_twin::validate_attributes(&attrs, Some(&eff)));
-                    let twin_id = extract_twin_id_for_row(row_id, payload);
-                    warnings.extend(crate::digital_twin::validate_link_constraints(
-                        row_id,
-                        &twin_id,
-                        payload,
-                        &eff,
-                        merged_rows,
-                        &prov_edges,
-                        &twin_schemas,
-                    ));
-                    if !warnings.is_empty() {
-                        twin_warnings.entry(twin_id).or_default().extend(warnings);
-                    }
+            if let Some(sid) = schema_id
+                && let Some(schema) = twin_schemas.get(sid)
+            {
+                let eff = crate::digital_twin::resolve_effective_twin_schema(schema, &twin_schemas);
+                let vars = extract_twin_variables_map(payload);
+                let mut warnings = crate::digital_twin::validate_state(&vars, Some(&eff));
+                let attrs: BTreeMap<String, TwinAttrValue> = payload
+                    .metadata
+                    .get("twin")
+                    .and_then(|t| t.get("attributes"))
+                    .or_else(|| {
+                        payload
+                            .metadata
+                            .get("digital_twin")
+                            .and_then(|t| t.get("attributes"))
+                    })
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                warnings.extend(crate::digital_twin::validate_attributes(&attrs, Some(&eff)));
+                let twin_id = extract_twin_id_for_row(row_id, payload);
+                warnings.extend(crate::digital_twin::validate_link_constraints(
+                    row_id,
+                    &twin_id,
+                    payload,
+                    &eff,
+                    merged_rows,
+                    &prov_edges,
+                    &twin_schemas,
+                ));
+                if !warnings.is_empty() {
+                    twin_warnings.entry(twin_id).or_default().extend(warnings);
                 }
             }
         }
@@ -816,11 +815,11 @@ pub async fn stage_scenario_memory(
         let fp = current_live_fingerprint(store, namespace, &target_id, now_ts).await?;
         new_fps.insert(target_id.clone(), fp);
     }
-    if let Some(ref rid) = retire_id {
-        if !current_state.base_fingerprints.contains_key(rid) {
-            let fp = current_live_fingerprint(store, namespace, rid, now_ts).await?;
-            new_fps.insert(rid.clone(), fp);
-        }
+    if let Some(ref rid) = retire_id
+        && !current_state.base_fingerprints.contains_key(rid)
+    {
+        let fp = current_live_fingerprint(store, namespace, rid, now_ts).await?;
+        new_fps.insert(rid.clone(), fp);
     }
 
     let mut meta_obj = if metadata.is_object() {
@@ -847,10 +846,10 @@ pub async fn stage_scenario_memory(
     };
 
     let mut proposed = vec![(target_id.clone(), Some(payload.clone()))];
-    if let Some(ref rid) = retire_id {
-        if rid != &target_id {
-            proposed.push((rid.clone(), None));
-        }
+    if let Some(ref rid) = retire_id
+        && rid != &target_id
+    {
+        proposed.push((rid.clone(), None));
     }
     refuse_task_rows(store, namespace, proposed, ScenarioStep::Stage).await?;
 
@@ -916,16 +915,14 @@ async fn resolve_scenario_or_live_twin_row(
 
     // 2. Check live store (unless staged_retirements masks it)
     use crate::traits::VectorStore;
-    if !scenario.staged_retirements.contains(twin_id) {
-        if let Some((_vec, p)) = store
+    if !scenario.staged_retirements.contains(twin_id)
+        && let Some((_vec, p)) = store
             .get(namespace, twin_id)
             .await
             .map_err(|e| format!("failed to read twin '{twin_id}': {e}"))?
-        {
-            if is_active_payload(&p, now_ts) {
-                return Ok(Some((twin_id.to_string(), p, true)));
-            }
-        }
+        && is_active_payload(&p, now_ts)
+    {
+        return Ok(Some((twin_id.to_string(), p, true)));
     }
 
     let rows = store
@@ -1071,17 +1068,17 @@ pub async fn stage_scenario_twin(
             now_ts,
         );
 
-    if let Some(ref sid) = schema_id {
-        if let Some(meta_obj) = next_payload.metadata.as_object_mut() {
-            if let Some(t) = meta_obj.get_mut("twin").and_then(|v| v.as_object_mut()) {
-                t.insert("schema_id".to_string(), serde_json::json!(sid));
-            }
-            if let Some(dt) = meta_obj
-                .get_mut("digital_twin")
-                .and_then(|v| v.as_object_mut())
-            {
-                dt.insert("schema_id".to_string(), serde_json::json!(sid));
-            }
+    if let Some(ref sid) = schema_id
+        && let Some(meta_obj) = next_payload.metadata.as_object_mut()
+    {
+        if let Some(t) = meta_obj.get_mut("twin").and_then(|v| v.as_object_mut()) {
+            t.insert("schema_id".to_string(), serde_json::json!(sid));
+        }
+        if let Some(dt) = meta_obj
+            .get_mut("digital_twin")
+            .and_then(|v| v.as_object_mut())
+        {
+            dt.insert("schema_id".to_string(), serde_json::json!(sid));
         }
     }
     if let Some(ref attrs) = attributes {
@@ -1151,12 +1148,11 @@ async fn resolve_scenario_or_live_row(
     is_twin_lookup: bool,
     now_ts: i64,
 ) -> Result<Option<(String, MemoryPayload, bool)>, String> {
-    if is_twin_lookup {
-        if let Some(found) =
+    if is_twin_lookup
+        && let Some(found) =
             resolve_scenario_or_live_twin_row(store, namespace, scenario, raw_id, now_ts).await?
-        {
-            return Ok(Some(found));
-        }
+    {
+        return Ok(Some(found));
     }
     if let Some(p) = scenario.staged_upserts.get(raw_id) {
         return Ok(Some((raw_id.to_string(), p.clone(), false)));
@@ -1169,10 +1165,9 @@ async fn resolve_scenario_or_live_row(
         .get(namespace, raw_id)
         .await
         .map_err(|e| format!("failed to read row '{raw_id}': {e}"))?
+        && is_active_payload(&p, now_ts)
     {
-        if is_active_payload(&p, now_ts) {
-            return Ok(Some((raw_id.to_string(), p, true)));
-        }
+        return Ok(Some((raw_id.to_string(), p, true)));
     }
     Ok(None)
 }
@@ -1316,17 +1311,15 @@ pub async fn apply_action_in_scenario(
             },
             "string" => match raw_val.as_str() {
                 Some(s) => {
-                    if let Some(allowed) = &spec.in_values {
-                        if !allowed.iter().any(|a| a == s) {
-                            submission_failures.push(ActionSubmissionFailure {
-                                code: "invalid_enum_value".to_string(),
-                                target: name.clone(),
-                                message: format!(
-                                    "parameter '{name}' is not in allowed enum values"
-                                ),
-                            });
-                            continue;
-                        }
+                    if let Some(allowed) = &spec.in_values
+                        && !allowed.iter().any(|a| a == s)
+                    {
+                        submission_failures.push(ActionSubmissionFailure {
+                            code: "invalid_enum_value".to_string(),
+                            target: name.clone(),
+                            message: format!("parameter '{name}' is not in allowed enum values"),
+                        });
+                        continue;
                     }
                     bound_params.insert(name.clone(), serde_json::Value::String(s.to_string()));
                     if let Ok(var) = oxrdf::Variable::new(name.as_str()) {
@@ -2095,18 +2088,16 @@ pub async fn commit_scenario(
                 .get(namespace, row_id)
                 .await
                 .map_err(|e| format!("failed to read live row '{row_id}' for ReBAC check: {e}"))?
+                && is_active_payload(&live_payload, now_ts)
+                && !crate::rebac::can_execute_action_on_row(
+                    &effective_principal,
+                    &live_payload.user_id,
+                    "editor",
+                    &live_payload.metadata,
+                )
             {
-                if is_active_payload(&live_payload, now_ts)
-                    && !crate::rebac::can_execute_action_on_row(
-                        &effective_principal,
-                        &live_payload.user_id,
-                        "editor",
-                        &live_payload.metadata,
-                    )
-                {
-                    rebac_authorized = false;
-                    break;
-                }
+                rebac_authorized = false;
+                break;
             }
         }
     }
@@ -2162,21 +2153,20 @@ pub async fn commit_scenario(
             .get(namespace, rid)
             .await
             .map_err(|e| format!("failed to read row '{rid}' during scenario commit: {e}"))?
+            && is_active_payload(&live_payload, now_ts)
         {
-            if is_active_payload(&live_payload, now_ts) {
-                if !live_payload.metadata.is_object() {
-                    live_payload.metadata = serde_json::json!({});
-                }
-                if let Some(meta) = live_payload.metadata.as_object_mut() {
-                    meta.insert("valid_to".to_string(), serde_json::json!(now_ts));
-                }
-                writes.push(crate::rdf::action::StagedMemoryWrite {
-                    id: rid.clone(),
-                    vector: vec,
-                    payload: live_payload,
-                });
-                committed_retirements.push(rid.clone());
+            if !live_payload.metadata.is_object() {
+                live_payload.metadata = serde_json::json!({});
             }
+            if let Some(meta) = live_payload.metadata.as_object_mut() {
+                meta.insert("valid_to".to_string(), serde_json::json!(now_ts));
+            }
+            writes.push(crate::rdf::action::StagedMemoryWrite {
+                id: rid.clone(),
+                vector: vec,
+                payload: live_payload,
+            });
+            committed_retirements.push(rid.clone());
         }
     }
 

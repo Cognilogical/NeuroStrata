@@ -509,6 +509,7 @@ async fn evaluate_query(
 
 /// Execute a parsed fixture using the production budgets. The fixture digest
 /// is taken over its canonical serialization.
+#[allow(dead_code)]
 pub async fn run_fixture(fixture: &CompetencyFixture) -> Result<CompetencyReceipt> {
     let canonical = serde_json::to_vec(fixture)?;
     run_with_limits(fixture, &Limits::default(), &canonical).await

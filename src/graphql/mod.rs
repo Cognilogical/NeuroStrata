@@ -634,28 +634,22 @@ pub fn execute_on_records(
                                         for inner in &sf.selection_set.items {
                                             if let graphql_parser::query::Selection::Field(inf) =
                                                 inner
+                                                && !allowed_edge_fields.contains(inf.name)
                                             {
-                                                if !allowed_edge_fields.contains(inf.name) {
-                                                    has_unknown_root = true;
-                                                    unknown_selection_errors.push(format!(
-                                                        "unknown field {}",
-                                                        inf.name
-                                                    ));
-                                                }
+                                                has_unknown_root = true;
+                                                unknown_selection_errors
+                                                    .push(format!("unknown field {}", inf.name));
                                             }
                                         }
                                     } else if sname == "pageInfo" {
                                         for inner in &sf.selection_set.items {
                                             if let graphql_parser::query::Selection::Field(inf) =
                                                 inner
+                                                && !allowed_pageinfo_fields.contains(inf.name)
                                             {
-                                                if !allowed_pageinfo_fields.contains(inf.name) {
-                                                    has_unknown_root = true;
-                                                    unknown_selection_errors.push(format!(
-                                                        "unknown field {}",
-                                                        inf.name
-                                                    ));
-                                                }
+                                                has_unknown_root = true;
+                                                unknown_selection_errors
+                                                    .push(format!("unknown field {}", inf.name));
                                             }
                                         }
                                     }
@@ -711,10 +705,10 @@ pub fn execute_on_records(
                         root_selections += 1;
                         let mut requested_first: i64 = 20;
                         for (k, v) in &f.arguments {
-                            if *k == "first" {
-                                if let Some(n) = resolve_arg_i32(v, var_map) {
-                                    requested_first = n as i64;
-                                }
+                            if *k == "first"
+                                && let Some(n) = resolve_arg_i32(v, var_map)
+                            {
+                                requested_first = n as i64;
                             }
                         }
                         // Count the rows this root will actually materialize:
@@ -819,10 +813,10 @@ pub fn execute_on_records(
                         if root_name == "memory" {
                             let mut id_arg = "".to_string();
                             for (k, v) in &f.arguments {
-                                if *k == "id" {
-                                    if let Some(s) = resolve_arg_id(v, var_map) {
-                                        id_arg = s;
-                                    }
+                                if *k == "id"
+                                    && let Some(s) = resolve_arg_id(v, var_map)
+                                {
+                                    id_arg = s;
                                 }
                             }
                             // Also read namespace argument

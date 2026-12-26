@@ -867,8 +867,7 @@ impl LadybugStore {
                         if let Some(by) = metadata
                             .get("superseded_by")
                             .and_then(|v| v.as_str())
-                        {
-                            if !by.is_empty()
+                            && !by.is_empty()
                                 && !crate::registry::is_registry_row(&metadata)
                                 && is_active_id(by, &active_gens)
                                 && !seen.contains(by)
@@ -923,7 +922,6 @@ impl LadybugStore {
                                     }
                                 }
                             }
-                        }
                     }
                 }
 

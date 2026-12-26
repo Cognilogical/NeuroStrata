@@ -62,10 +62,10 @@ pub(in crate::store::ladybug) fn logical_path_in_namespace<'a>(
     let Some(rest) = id.strip_prefix(&prefix) else {
         return id;
     };
-    if let Some(second) = rest.find(crate::parser::ingest::NAMESPACE_SEPARATOR) {
-        if rest[..second].parse::<u64>().is_ok() {
-            return &rest[second + crate::parser::ingest::NAMESPACE_SEPARATOR.len()..];
-        }
+    if let Some(second) = rest.find(crate::parser::ingest::NAMESPACE_SEPARATOR)
+        && rest[..second].parse::<u64>().is_ok()
+    {
+        return &rest[second + crate::parser::ingest::NAMESPACE_SEPARATOR.len()..];
     }
     rest
 }
@@ -421,10 +421,11 @@ fn collect_edge_namespaces(
     for row in rows {
         let row = row.row_result()?;
         for index in 0..if has_source { 2 } else { 1 } {
-            if let Some(lbug::Value::String(value)) = row.get(index) {
-                if !value.is_empty() && value != QUARANTINE_NAMESPACE {
-                    out.insert(value.clone());
-                }
+            if let Some(lbug::Value::String(value)) = row.get(index)
+                && !value.is_empty()
+                && value != QUARANTINE_NAMESPACE
+            {
+                out.insert(value.clone());
             }
         }
     }
@@ -472,12 +473,11 @@ fn quarantined_metadata(raw: Option<&str>, id: &str) -> String {
         });
         // An unparseable legacy value is evidence, not garbage: keep the raw
         // bytes so an operator can still recover what the row used to hold.
-        if parsed.is_none() {
-            if let Some(raw) = raw {
-                if !raw.trim().is_empty() {
-                    quarantine["raw_metadata"] = Value::String(raw.to_string());
-                }
-            }
+        if parsed.is_none()
+            && let Some(raw) = raw
+            && !raw.trim().is_empty()
+        {
+            quarantine["raw_metadata"] = Value::String(raw.to_string());
         }
         object.insert("quarantine".to_string(), quarantine);
     }
@@ -832,20 +832,19 @@ pub(in crate::store::ladybug) fn migrate_null_namespaces(
         // ...corroborated by a known two-segment namespace prefix. A bare path
         // that merely begins with the prefix (see `row_is_bare_with_namespace_prefix`)
         // is not structural evidence.
-        if let Some(prefix) = crate::graph_read::traversal::extract_namespace_prefix(&id) {
-            if known_namespaces.contains(prefix)
-                && !row_is_bare_with_namespace_prefix(&id, prefix, location.as_deref())
-            {
-                owner = match owner {
-                    StructuralOwner::None => StructuralOwner::Unique(prefix.to_string()),
-                    StructuralOwner::Unique(current) if current == prefix => {
-                        StructuralOwner::Unique(current)
-                    }
-                    // Any disagreement (including Ambiguous already) is
-                    // ambiguity: never pick a winner by accident.
-                    _ => StructuralOwner::Ambiguous,
-                };
-            }
+        if let Some(prefix) = crate::graph_read::traversal::extract_namespace_prefix(&id)
+            && known_namespaces.contains(prefix)
+            && !row_is_bare_with_namespace_prefix(&id, prefix, location.as_deref())
+        {
+            owner = match owner {
+                StructuralOwner::None => StructuralOwner::Unique(prefix.to_string()),
+                StructuralOwner::Unique(current) if current == prefix => {
+                    StructuralOwner::Unique(current)
+                }
+                // Any disagreement (including Ambiguous already) is
+                // ambiguity: never pick a winner by accident.
+                _ => StructuralOwner::Ambiguous,
+            };
         }
 
         let resolved = if protected {

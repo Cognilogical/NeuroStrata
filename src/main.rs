@@ -2322,10 +2322,10 @@ fn surface_pending_model_choice() {
 /// no database path to follow, so the breadcrumbs go to the config
 /// directory itself.
 fn crash_dir() -> std::path::PathBuf {
-    if let Ok(config) = Config::from_default_path() {
-        if let Some(parent) = config.db_path.parent() {
-            return parent.join("crash");
-        }
+    if let Ok(config) = Config::from_default_path()
+        && let Some(parent) = config.db_path.parent()
+    {
+        return parent.join("crash");
     }
     crate::util::home_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -3261,18 +3261,17 @@ where
     // namespace already applies here, and that refusal installs nothing (no
     // hooks, no plugins). Decide that before installing hooks so moving the
     // hook install earlier does not leave hooks behind on that refusal.
-    if let Ok(ns) = &namespace {
-        if let Ok(Some(found)) = crate::root_marker::find_root_marker(root) {
-            if !found.config.namespace.eq_ignore_ascii_case(ns) {
-                report.err.push(
-                    SetupMarker::OtherNamespace(found.config.namespace.clone())
-                        .message(ns, root)
-                        .unwrap_or_default(),
-                );
-                report.code = 1;
-                return report;
-            }
-        }
+    if let Ok(ns) = &namespace
+        && let Ok(Some(found)) = crate::root_marker::find_root_marker(root)
+        && !found.config.namespace.eq_ignore_ascii_case(ns)
+    {
+        report.err.push(
+            SetupMarker::OtherNamespace(found.config.namespace.clone())
+                .message(ns, root)
+                .unwrap_or_default(),
+        );
+        report.code = 1;
+        return report;
     }
     // Install the hooks BEFORE publishing a marker. A linked worktree whose
     // hooks cannot be installed must not be left with a marker and a cache
@@ -3590,14 +3589,12 @@ async fn direct_report(
 /// itself stays absolute, so its root node is named the way the GUI names it.
 fn cli_ingest_root(dir: &str) -> String {
     let path = std::path::Path::new(dir);
-    if path.is_absolute() {
-        if let Ok(cwd) = std::env::current_dir() {
-            if let Ok(rest) = path.strip_prefix(&cwd) {
-                if !rest.as_os_str().is_empty() {
-                    return rest.to_string_lossy().to_string();
-                }
-            }
-        }
+    if path.is_absolute()
+        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(rest) = path.strip_prefix(&cwd)
+        && !rest.as_os_str().is_empty()
+    {
+        return rest.to_string_lossy().to_string();
     }
     dir.to_string()
 }
@@ -10738,20 +10735,19 @@ fn resolved_daemon_addr() -> crate::daemon_addr::DaemonAddr {
 /// -- for the destructive-class commands -- the operator token (DR-5).
 fn daemon_auth_headers(with_operator: bool) -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(token) = daemon::read_token_file("daemon.token") {
-        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token)) {
-            headers.insert(reqwest::header::AUTHORIZATION, val);
-        }
+    if let Some(token) = daemon::read_token_file("daemon.token")
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token))
+    {
+        headers.insert(reqwest::header::AUTHORIZATION, val);
     }
-    if with_operator {
-        if let Some(operator) = daemon::read_token_file("operator.token") {
-            if let Ok(val) = reqwest::header::HeaderValue::from_str(&operator) {
-                headers.insert(
-                    reqwest::header::HeaderName::from_static("x-neurostrata-operator"),
-                    val,
-                );
-            }
-        }
+    if with_operator
+        && let Some(operator) = daemon::read_token_file("operator.token")
+        && let Ok(val) = reqwest::header::HeaderValue::from_str(&operator)
+    {
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-neurostrata-operator"),
+            val,
+        );
     }
     headers
 }
@@ -11279,10 +11275,10 @@ impl RestoreJournal {
                     }
                 }
                 ["i", index] => {
-                    if let Ok(index) = index.parse() {
-                        if let Some(member) = journal.member(index) {
-                            member.installed = true;
-                        }
+                    if let Ok(index) = index.parse()
+                        && let Some(member) = journal.member(index)
+                    {
+                        member.installed = true;
                     }
                 }
                 ["set", count] => journal.expected = count.parse().ok(),
@@ -12807,13 +12803,13 @@ fn copy_snapshot_into_place_verified(
         }
         // The rename landed and was verified: record it, so replay completes
         // rather than re-checks this member (P2-6).
-        if identity.is_some() {
-            if let Err(e) = append_restore_journal(&stage_dir, &format!("i {index}")) {
-                rollback(index + 1);
-                return Err(anyhow::anyhow!(
-                    "could not record the installed restore member: {e}; rolling the restore back"
-                ));
-            }
+        if identity.is_some()
+            && let Err(e) = append_restore_journal(&stage_dir, &format!("i {index}"))
+        {
+            rollback(index + 1);
+            return Err(anyhow::anyhow!(
+                "could not record the installed restore member: {e}; rolling the restore back"
+            ));
         }
         #[cfg(test)]
         restore_commit_hook::hit(stage_parent, "installed", index, &member.dest);
@@ -13861,12 +13857,11 @@ async fn run() -> anyhow::Result<()> {
                 };
                 let receipt = crate::bench::run_benchmarks(&cfg).await?;
                 println!("{}", serde_json::to_string_pretty(&receipt)?);
-                if fail_on_regression {
-                    if let Some(cmp) = &receipt.comparison {
-                        if !cmp.passed {
-                            std::process::exit(1);
-                        }
-                    }
+                if fail_on_regression
+                    && let Some(cmp) = &receipt.comparison
+                    && !cmp.passed
+                {
+                    std::process::exit(1);
                 }
             }
             Commands::SemanticEval {
@@ -14409,10 +14404,10 @@ async fn run() -> anyhow::Result<()> {
                                 std::process::exit(1);
                             }
                         };
-                        if vector_store.is_dirty() {
-                            if let Err(e) = vector_store.checkpoint().await {
-                                tracing::warn!("task import checkpoint failed: {e}");
-                            }
+                        if vector_store.is_dirty()
+                            && let Err(e) = vector_store.checkpoint().await
+                        {
+                            tracing::warn!("task import checkpoint failed: {e}");
                         }
                         res
                     };
@@ -15895,12 +15890,11 @@ async fn run() -> anyhow::Result<()> {
                         // operator who has confirmed the export is current
                         // can flip the flag's `dirty` field to false; the
                         // gate trusts the flag, not its own clock.
-                        if clear {
-                            if let Err(e) = crate::events::clear_export_freshness(&*vector_store).await
+                        if clear
+                            && let Err(e) = crate::events::clear_export_freshness(&*vector_store).await
                             {
                                 eprintln!("Warning: failed to clear export freshness: {e}");
                             }
-                        }
                         if let Err(why) =
                             crate::events::check_export_freshness(&*vector_store).await
                         {
@@ -16229,10 +16223,10 @@ async fn run() -> anyhow::Result<()> {
                     // this inner catch-all can never see it.
                     | Commands::Learn { .. } => unreachable!(),
                 }
-                if vector_store.is_dirty() {
-                    if let Err(e) = vector_store.checkpoint().await {
-                        tracing::warn!("final CLI checkpoint failed: {e}");
-                    }
+                if vector_store.is_dirty()
+                    && let Err(e) = vector_store.checkpoint().await
+                {
+                    tracing::warn!("final CLI checkpoint failed: {e}");
                 }
             }
         }

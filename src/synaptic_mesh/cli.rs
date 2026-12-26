@@ -312,12 +312,16 @@ pub fn handle_synaptic_mesh_command(
 
 /// Retained live NeuroMesh P2P transport + reactor runtime for a `base_root`.
 pub struct ActiveMeshNode {
+    #[allow(dead_code)]
     pub mesh_id: String,
+    #[allow(dead_code)]
     pub epoch: u64,
+    #[allow(dead_code)]
     pub node_did: String,
     pub bind_addr: std::net::SocketAddr,
     pub transport: std::sync::Arc<super::p2p::P2pMeshTransport>,
     pub reactor: std::sync::Arc<super::reactor::MeshReactor>,
+    #[allow(dead_code)]
     pub outbox: std::sync::Arc<super::outbox::Outbox>,
 }
 
@@ -362,6 +366,7 @@ where
     rx.recv().expect("neuromesh runtime task failed")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_active_mesh_node(
     bind: &str,
     mesh_id: String,

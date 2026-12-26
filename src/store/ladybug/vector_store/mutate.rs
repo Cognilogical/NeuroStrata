@@ -98,11 +98,10 @@ impl LadybugStore {
             if canonical_id != raw_id {
                 candidates.push(canonical_id.clone());
             }
-            if let Some(stored) = stored_id.as_ref() {
-                if !candidates.contains(stored) {
+            if let Some(stored) = stored_id.as_ref()
+                && !candidates.contains(stored) {
                     candidates.push(stored.clone());
                 }
-            }
             let mut found = None;
             for candidate in &candidates {
                 if exists(candidate)? {

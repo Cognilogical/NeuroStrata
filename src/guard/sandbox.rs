@@ -404,10 +404,10 @@ impl SandboxEvaluator {
 
     async fn detect_engine() -> (String, bool) {
         // Prefer podman (per AGENTS.md: ALWAYS use podman, NEVER use docker)
-        if let Ok(output) = Command::new("podman").arg("--version").output().await {
-            if output.status.success() {
-                return ("podman".to_string(), true);
-            }
+        if let Ok(output) = Command::new("podman").arg("--version").output().await
+            && output.status.success()
+        {
+            return ("podman".to_string(), true);
         }
 
         // No fallback to docker per project constraints

@@ -282,12 +282,11 @@ impl Drop for LadybugStore {
             );
             return;
         }
-        if dirty {
-            if let Ok(conn) = Connection::new(&self.db) {
-                if let Err(e) = conn.query("CHECKPOINT;") {
-                    tracing::warn!("LadybugStore drop CHECKPOINT failed: {e}");
-                }
-            }
+        if dirty
+            && let Ok(conn) = Connection::new(&self.db)
+            && let Err(e) = conn.query("CHECKPOINT;")
+        {
+            tracing::warn!("LadybugStore drop CHECKPOINT failed: {e}");
         }
     }
 }

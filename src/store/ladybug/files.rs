@@ -387,10 +387,10 @@ fn discover_candidates(
         if logical == path {
             form.files.push(id.clone());
             form.matches.push((id, GraphMatchKind::ExactFile));
-        } else if let Some(sym) = symbol {
-            if is_symbol_of(logical, path, sym) {
-                form.matches.push((id, GraphMatchKind::ExactSymbol));
-            }
+        } else if let Some(sym) = symbol
+            && is_symbol_of(logical, path, sym)
+        {
+            form.matches.push((id, GraphMatchKind::ExactSymbol));
         }
     }
 
@@ -1536,10 +1536,8 @@ impl LadybugStore {
             }
         }
 
-        if !any_success {
-            if let Some(e) = first_error {
-                return Err(e);
-            }
+        if !any_success && let Some(e) = first_error {
+            return Err(e);
         }
 
         // Global merge: rank the whole candidate pool, dedup by id keeping the

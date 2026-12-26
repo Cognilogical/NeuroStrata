@@ -567,10 +567,10 @@ fn write_claude_config(project_root: &Path, namespace: &str) -> bool {
     let Ok(text) = serde_json::to_string_pretty(&doc) else {
         return false;
     };
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return false;
-        }
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
     }
     let unchanged = std::fs::read_to_string(&path).is_ok_and(|existing| existing == text);
     if !unchanged && write_atomically(&path, &text).is_err() {
@@ -890,10 +890,10 @@ fn repair_claude_hooks(
                 someone_elses_runner = true;
             }
         }
-        if let Some(ns) = parsed.and_then(|(ns, _)| ns) {
-            if !all_baked.iter().any(|b| b.eq_ignore_ascii_case(&ns)) {
-                all_baked.push(ns);
-            }
+        if let Some(ns) = parsed.and_then(|(ns, _)| ns)
+            && !all_baked.iter().any(|b| b.eq_ignore_ascii_case(&ns))
+        {
+            all_baked.push(ns);
         }
     });
     let baked = all_baked.first().cloned();
@@ -923,10 +923,10 @@ fn repair_claude_hooks(
         ));
     }
     for_each_claude_hook(hooks, |hook| {
-        if let Some((ns, repaired)) = parts(hook) {
-            if ns.is_none() || config_ok {
-                hook["command"] = Value::String(repaired);
-            }
+        if let Some((ns, repaired)) = parts(hook)
+            && (ns.is_none() || config_ok)
+        {
+            hook["command"] = Value::String(repaired);
         }
     });
     (config_ok || baked.is_none()) && !someone_elses_runner
@@ -1104,10 +1104,11 @@ fn hook_command_runners(command: &str) -> Vec<String> {
     let parsers: [LiteralParser; 2] = [posix_literal_value, powershell_literal_value];
     let mut paths: Vec<String> = Vec::new();
     for parse in parsers {
-        if let Some((path, rest)) = parse(quoted) {
-            if rest.trim().is_empty() && !paths.contains(&path) {
-                paths.push(path);
-            }
+        if let Some((path, rest)) = parse(quoted)
+            && rest.trim().is_empty()
+            && !paths.contains(&path)
+        {
+            paths.push(path);
         }
     }
     paths
@@ -1458,10 +1459,10 @@ fn exclude_local_file(project_root: &Path, rel: &str) {
     if refuse_symlink_components(&symlink_root, &exclude).is_err() {
         return;
     }
-    if let Some(parent) = exclude.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
+    if let Some(parent) = exclude.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
     }
     let anchored = format!("/{rel}");
     let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
@@ -2680,10 +2681,8 @@ pub fn auto_install_detected_plugins(
         let needs_write = std::fs::read_to_string(path)
             .map(|existing| existing != content)
             .unwrap_or(true);
-        if needs_write {
-            if let Err(e) = std::fs::write(path, content) {
-                warnings.push(format!("{label} {}: {e}", path.display()));
-            }
+        if needs_write && let Err(e) = std::fs::write(path, content) {
+            warnings.push(format!("{label} {}: {e}", path.display()));
         }
     };
 
@@ -2804,20 +2803,18 @@ fn sync_skills_and_agent_rules(
             warnings.push(format!("skip symlinked path {}: {e}", path.display()));
             return false;
         }
-        if let Some(parent) = path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                warnings.push(format!("create skill/agent dir {}: {e}", parent.display()));
-                return false;
-            }
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            warnings.push(format!("create skill/agent dir {}: {e}", parent.display()));
+            return false;
         }
         let needs_write = std::fs::read_to_string(path)
             .map(|existing| existing != content)
             .unwrap_or(true);
-        if needs_write {
-            if let Err(e) = write_atomically(path, content) {
-                warnings.push(format!("write skill/agent file {}: {e}", path.display()));
-                return false;
-            }
+        if needs_write && let Err(e) = write_atomically(path, content) {
+            warnings.push(format!("write skill/agent file {}: {e}", path.display()));
+            return false;
         }
         true
     };
@@ -3147,40 +3144,36 @@ fn wire_harness_config(
                 //    empty, remove the key entirely. Clean configs are left
                 //    untouched (never created, never populated with the plugin path).
                 let oc_cfg = project_root.join(".opencode/opencode.json");
-                if oc_cfg.exists() {
-                    if let Ok(raw) = std::fs::read_to_string(&oc_cfg) {
-                        if let Ok(mut doc) = serde_json::from_str::<Value>(&raw) {
-                            if let Some(obj) = doc.as_object_mut() {
-                                let mut changed = false;
-                                let mut remove_plugins = false;
-                                if let Some(plugins) =
-                                    obj.get_mut("plugins").and_then(|v| v.as_array_mut())
-                                {
-                                    let before = plugins.len();
-                                    plugins.retain(|v| {
-                                        v.as_str()
-                                            .map(|s| {
-                                                s != "./.NeuroStrata/plugins/opencode/dist/index.js"
-                                                    && s != ".NeuroStrata/plugins/opencode/dist/index.js"
-                                            })
-                                            .unwrap_or(true)
-                                    });
-                                    if plugins.len() != before {
-                                        changed = true;
-                                    }
-                                    if plugins.is_empty() {
-                                        remove_plugins = true;
-                                    }
-                                }
-                                if remove_plugins {
-                                    obj.remove("plugins");
-                                    changed = true;
-                                }
-                                if changed {
-                                    let _ = write_json_if_changed(&oc_cfg, &doc);
-                                }
-                            }
+                if oc_cfg.exists()
+                    && let Ok(raw) = std::fs::read_to_string(&oc_cfg)
+                    && let Ok(mut doc) = serde_json::from_str::<Value>(&raw)
+                    && let Some(obj) = doc.as_object_mut()
+                {
+                    let mut changed = false;
+                    let mut remove_plugins = false;
+                    if let Some(plugins) = obj.get_mut("plugins").and_then(|v| v.as_array_mut()) {
+                        let before = plugins.len();
+                        plugins.retain(|v| {
+                            v.as_str()
+                                .map(|s| {
+                                    s != "./.NeuroStrata/plugins/opencode/dist/index.js"
+                                        && s != ".NeuroStrata/plugins/opencode/dist/index.js"
+                                })
+                                .unwrap_or(true)
+                        });
+                        if plugins.len() != before {
+                            changed = true;
                         }
+                        if plugins.is_empty() {
+                            remove_plugins = true;
+                        }
+                    }
+                    if remove_plugins {
+                        obj.remove("plugins");
+                        changed = true;
+                    }
+                    if changed {
+                        let _ = write_json_if_changed(&oc_cfg, &doc);
                     }
                 }
 
@@ -3238,11 +3231,10 @@ fn wire_harness_config(
                     if let Some(d) = std::fs::read_to_string(&cfg_path)
                         .ok()
                         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        && d.is_object()
                     {
-                        if d.is_object() {
-                            doc = d;
-                            write_doc = true;
-                        }
+                        doc = d;
+                        write_doc = true;
                     }
                 } else {
                     write_doc = true;
@@ -3385,17 +3377,16 @@ fn wire_harness_config(
                     // settings' env block; hook commands stay plain. Reading back the
                     // plugin config keeps this consistent with an older install's
                     // baked namespace and adds nothing when that write failed.
-                    if may_add {
-                        if let (Some(persisted), Some(obj)) =
+                    if may_add
+                        && let (Some(persisted), Some(obj)) =
                             (claude_config_namespace(project_root), doc.as_object_mut())
-                        {
-                            let env = obj.entry("env".to_string()).or_insert_with(|| json!({}));
-                            if let Some(env_obj) = env.as_object_mut() {
-                                env_obj.insert(
-                                    "NEUROSTRATA_NAMESPACE".to_string(),
-                                    Value::String(persisted),
-                                );
-                            }
+                    {
+                        let env = obj.entry("env".to_string()).or_insert_with(|| json!({}));
+                        if let Some(env_obj) = env.as_object_mut() {
+                            env_obj.insert(
+                                "NEUROSTRATA_NAMESPACE".to_string(),
+                                Value::String(persisted),
+                            );
                         }
                     }
                     return write_json_if_changed(&cfg_path, &doc);

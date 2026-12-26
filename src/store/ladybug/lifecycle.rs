@@ -367,18 +367,17 @@ impl LadybugStore {
     ) -> Result<Option<String>> {
         if let Some((scoped_namespace, generation, _)) =
             crate::parser::generation::split_scoped_id(requested_id)
+            && scoped_namespace == namespace
         {
-            if scoped_namespace == namespace {
-                if self.is_staging_generation(namespace, generation).await {
-                    return Ok(None);
-                }
-                let namespace = namespace.to_string();
-                if self
-                    .with_conn(move |conn| generation_is_closed(conn, &namespace, generation))
-                    .await?
-                {
-                    return Ok(None);
-                }
+            if self.is_staging_generation(namespace, generation).await {
+                return Ok(None);
+            }
+            let namespace = namespace.to_string();
+            if self
+                .with_conn(move |conn| generation_is_closed(conn, &namespace, generation))
+                .await?
+            {
+                return Ok(None);
             }
         }
         let canonical_id = crate::parser::ingest::qualified_id(

@@ -191,19 +191,17 @@ pub async fn project_sparql_dataset_with_meta_async(
                 .get("digital_twin")
                 .or_else(|| m.payload.metadata.get("twin"))
                 .and_then(|v| v.as_object())
-            {
-                if let Some(tid) = dt
+                && let Some(tid) = dt
                     .get("id")
                     .or_else(|| dt.get("twin_id"))
                     .and_then(|v| v.as_str())
-                {
-                    let ver = dt.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
-                    let entry = best_twin_row_by_twin_id
-                        .entry(tid.to_string())
-                        .or_insert_with(|| (ver, m.id.clone()));
-                    if ver >= entry.0 {
-                        *entry = (ver, m.id.clone());
-                    }
+            {
+                let ver = dt.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+                let entry = best_twin_row_by_twin_id
+                    .entry(tid.to_string())
+                    .or_insert_with(|| (ver, m.id.clone()));
+                if ver >= entry.0 {
+                    *entry = (ver, m.id.clone());
                 }
             }
         }
@@ -216,26 +214,22 @@ pub async fn project_sparql_dataset_with_meta_async(
         if !passes(m) {
             continue;
         }
-        if !include_retired && m.payload.memory_type == "digital_twin" {
-            if let Some(dt) = m
+        if !include_retired
+            && m.payload.memory_type == "digital_twin"
+            && let Some(dt) = m
                 .payload
                 .metadata
                 .get("digital_twin")
                 .or_else(|| m.payload.metadata.get("twin"))
                 .and_then(|v| v.as_object())
-            {
-                if let Some(tid) = dt
-                    .get("id")
-                    .or_else(|| dt.get("twin_id"))
-                    .and_then(|v| v.as_str())
-                {
-                    if let Some((_, best_id)) = best_twin_row_by_twin_id.get(tid) {
-                        if best_id != &m.id {
-                            continue;
-                        }
-                    }
-                }
-            }
+            && let Some(tid) = dt
+                .get("id")
+                .or_else(|| dt.get("twin_id"))
+                .and_then(|v| v.as_str())
+            && let Some((_, best_id)) = best_twin_row_by_twin_id.get(tid)
+            && best_id != &m.id
+        {
+            continue;
         }
         match split_scoped_id(&m.id) {
             Some((_, generation_no, bare)) => {
@@ -300,18 +294,18 @@ pub async fn project_sparql_dataset_with_meta_async(
                 }
             }
         }
-        if let Some(ref view) = tax_view {
-            if payload.memory_type == "concept" {
-                crate::rdf::projection::reconcile_concept_quads_with_view(
-                    &m.id,
-                    &payload,
-                    namespace,
-                    crate::rdf::types::Tier::Domain,
-                    0,
-                    view,
-                    &mut qs,
-                );
-            }
+        if let Some(ref view) = tax_view
+            && payload.memory_type == "concept"
+        {
+            crate::rdf::projection::reconcile_concept_quads_with_view(
+                &m.id,
+                &payload,
+                namespace,
+                crate::rdf::types::Tier::Domain,
+                0,
+                view,
+                &mut qs,
+            );
         }
         for q in qs {
             dataset.insert(&q);
@@ -402,18 +396,18 @@ pub async fn project_scenario_sparql_dataset_async(
                 }
             }
         }
-        if let Some(ref view) = tax_view {
-            if payload.memory_type == "concept" {
-                crate::rdf::projection::reconcile_concept_quads_with_view(
-                    id,
-                    payload,
-                    namespace,
-                    crate::rdf::types::Tier::Domain,
-                    0,
-                    view,
-                    &mut qs,
-                );
-            }
+        if let Some(ref view) = tax_view
+            && payload.memory_type == "concept"
+        {
+            crate::rdf::projection::reconcile_concept_quads_with_view(
+                id,
+                payload,
+                namespace,
+                crate::rdf::types::Tier::Domain,
+                0,
+                view,
+                &mut qs,
+            );
         }
         for q in qs {
             dataset.insert(&q);
@@ -1113,25 +1107,25 @@ pub async fn execute_scenario_action_ask(
 /// `NEUROSTRATA_SPARQL_MAX_DATASET_QUADS`, `NEUROSTRATA_SPARQL_MAX_ALGEBRA_NODES`).
 pub fn get_sparql_config() -> SparqlConfig {
     let mut config = SparqlConfig::default();
-    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_TIMEOUT_MS") {
-        if let Ok(ms) = v.trim().parse::<u64>() {
-            config.timeout_ms = ms;
-        }
+    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_TIMEOUT_MS")
+        && let Ok(ms) = v.trim().parse::<u64>()
+    {
+        config.timeout_ms = ms;
     }
-    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_MAX_SOLUTIONS") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            config.max_solutions = n;
-        }
+    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_MAX_SOLUTIONS")
+        && let Ok(n) = v.trim().parse::<usize>()
+    {
+        config.max_solutions = n;
     }
-    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_MAX_DATASET_QUADS") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            config.max_dataset_quads = n;
-        }
+    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_MAX_DATASET_QUADS")
+        && let Ok(n) = v.trim().parse::<usize>()
+    {
+        config.max_dataset_quads = n;
     }
-    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_MAX_ALGEBRA_NODES") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            config.max_algebra_nodes = n;
-        }
+    if let Ok(v) = std::env::var("NEUROSTRATA_SPARQL_MAX_ALGEBRA_NODES")
+        && let Ok(n) = v.trim().parse::<usize>()
+    {
+        config.max_algebra_nodes = n;
     }
     config
 }

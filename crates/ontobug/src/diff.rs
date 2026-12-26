@@ -383,12 +383,12 @@ fn diff_snapshots(old: &OntologySnapshot, new: &OntologySnapshot) -> OntologyDif
             label.clone(),
             comment.clone(),
             kind.clone(),
-            datatypes_of(&new, iri),
+            datatypes_of(new, iri),
         );
         let before = old
             .properties
             .get(iri)
-            .map(|(l, c, k)| (l.clone(), c.clone(), k.clone(), datatypes_of(&old, iri)));
+            .map(|(l, c, k)| (l.clone(), c.clone(), k.clone(), datatypes_of(old, iri)));
         match before {
             None => {
                 d.added_properties.insert(OntologyPropertyDiff {
@@ -396,7 +396,7 @@ fn diff_snapshots(old: &OntologySnapshot, new: &OntologySnapshot) -> OntologyDif
                     kind: kind.clone(),
                     label: label.clone(),
                     comment: comment.clone(),
-                    range_datatypes: datatypes_of(&new, iri),
+                    range_datatypes: datatypes_of(new, iri),
                 });
             }
             Some(b) if b != after => {
@@ -405,7 +405,7 @@ fn diff_snapshots(old: &OntologySnapshot, new: &OntologySnapshot) -> OntologyDif
                     kind: kind.clone(),
                     label: label.clone(),
                     comment: comment.clone(),
-                    range_datatypes: datatypes_of(&new, iri),
+                    range_datatypes: datatypes_of(new, iri),
                 });
             }
             Some(_) => {}
@@ -418,7 +418,7 @@ fn diff_snapshots(old: &OntologySnapshot, new: &OntologySnapshot) -> OntologyDif
                 kind: kind.clone(),
                 label: label.clone(),
                 comment: comment.clone(),
-                range_datatypes: datatypes_of(&old, iri),
+                range_datatypes: datatypes_of(old, iri),
             });
         }
     }

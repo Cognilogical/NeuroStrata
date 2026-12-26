@@ -41,15 +41,15 @@ impl JudgmentProvider for HeuristicJudgmentProvider {
                 .ok()
                 .filter(|k| !k.is_empty());
 
-            if let (Some(new_key), Some(cand_key)) = (&new_key, &cand_key) {
-                if new_key == cand_key {
-                    judgments.push(DuplicateJudgment {
-                        existing_memory_id: cand.id.clone(),
-                        confidence: 1.0,
-                        reason: Some("canonical-key-match".to_string()),
-                    });
-                    continue;
-                }
+            if let (Some(new_key), Some(cand_key)) = (&new_key, &cand_key)
+                && new_key == cand_key
+            {
+                judgments.push(DuplicateJudgment {
+                    existing_memory_id: cand.id.clone(),
+                    confidence: 1.0,
+                    reason: Some("canonical-key-match".to_string()),
+                });
+                continue;
             }
 
             // Compute token-set Jaccard similarity

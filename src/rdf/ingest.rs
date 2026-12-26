@@ -213,6 +213,7 @@ pub struct IngestOutcome {
     pub id: String,
     pub turtle: String,
     pub triple_count: usize,
+    #[allow(dead_code)]
     pub memory_payload: MemoryPayload,
 }
 
@@ -305,7 +306,7 @@ fn valid_double(s: &str) -> bool {
         return true;
     }
     let body = strip_sign(s);
-    let exp_at = body.find(|c| c == 'e' || c == 'E');
+    let exp_at = body.find(['e', 'E']);
     let (mantissa, exponent) = match exp_at {
         Some(i) => (&body[..i], Some(&body[i + 1..])),
         None => (body, None),
@@ -984,24 +985,24 @@ async fn retarget_sibling_references<S: VectorStore + ?Sized>(
                     let mut rewritten: Vec<Value> = Vec::with_capacity(arr.len());
                     let mut arr_changed = false;
                     for item in arr.iter() {
-                        if let Some(raw) = item.as_str() {
-                            if is_sibling(raw) {
-                                arr_changed = true;
-                                let replacement = if raw.contains("::") {
-                                    format!("{namespace}::{primary_id}")
-                                } else {
-                                    primary_id.to_string()
-                                };
-                                if replacement != candidate_id
-                                    && replacement != format!("{namespace}::{candidate_id}")
-                                    && !rewritten
-                                        .iter()
-                                        .any(|v| v.as_str() == Some(replacement.as_str()))
-                                {
-                                    rewritten.push(Value::String(replacement));
-                                }
-                                continue;
+                        if let Some(raw) = item.as_str()
+                            && is_sibling(raw)
+                        {
+                            arr_changed = true;
+                            let replacement = if raw.contains("::") {
+                                format!("{namespace}::{primary_id}")
+                            } else {
+                                primary_id.to_string()
+                            };
+                            if replacement != candidate_id
+                                && replacement != format!("{namespace}::{candidate_id}")
+                                && !rewritten
+                                    .iter()
+                                    .any(|v| v.as_str() == Some(replacement.as_str()))
+                            {
+                                rewritten.push(Value::String(replacement));
                             }
+                            continue;
                         }
                         if !rewritten.iter().any(|v| v == item) {
                             rewritten.push(item.clone());
@@ -1016,16 +1017,16 @@ async fn retarget_sibling_references<S: VectorStore + ?Sized>(
                 }
             }
 
-            if let Some(Value::String(sup)) = meta_obj.get("superseded_by").cloned() {
-                if is_sibling(&sup) {
-                    let replacement = if sup.contains("::") {
-                        format!("{namespace}::{primary_id}")
-                    } else {
-                        primary_id.to_string()
-                    };
-                    meta_obj.insert("superseded_by".to_string(), Value::String(replacement));
-                    changed = true;
-                }
+            if let Some(Value::String(sup)) = meta_obj.get("superseded_by").cloned()
+                && is_sibling(&sup)
+            {
+                let replacement = if sup.contains("::") {
+                    format!("{namespace}::{primary_id}")
+                } else {
+                    primary_id.to_string()
+                };
+                meta_obj.insert("superseded_by".to_string(), Value::String(replacement));
+                changed = true;
             }
 
             for (decl_id, meta_key, target_id) in &edge_additions {

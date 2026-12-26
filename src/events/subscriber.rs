@@ -118,6 +118,7 @@ impl<'a> SubscriberContext<'a> {
     /// whole struct: a downstream `SubscriberContext { store, namespace, ts }`
     /// literal keeps compiling. Durable identity is task-local state instead
     /// of a public field, so adding durability did not break that API.
+    #[allow(dead_code)]
     pub fn new(store: &'a dyn VectorStore, namespace: &'a str, ts: i64) -> Self {
         Self {
             store,

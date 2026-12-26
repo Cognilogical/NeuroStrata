@@ -807,41 +807,37 @@ async fn evaluate_custom_insight(
             let valid_by_id: HashMap<&str, &SearchResult> =
                 valid_rows.iter().map(|r| (r.id.as_str(), *r)).collect();
 
-            if as_of.is_none() {
-                if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+            if as_of.is_none()
+                && let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
                     .downcast_ref::<crate::store::LadybugStore>()
-                {
-                    if let Ok(hits) = ls
-                        .search_lexical(crate::traits::LexicalSearchRequest {
-                            namespace,
-                            query: &def.query,
-                            limit: 500,
-                            include_tasks: false,
-                            include_archived: false,
-                            domains: &[],
-                            principal: "admin",
-                            fuzzy_max_distance: 0,
-                        })
-                        .await
-                    {
-                        for hit in hits.results {
-                            if let Some(r) = valid_by_id.get(hit.id.as_str()) {
-                                if !prefix_forms.is_empty() {
-                                    let p = extract_node_path(r).unwrap_or_default();
-                                    if !crate::search::row_matches_prefix_forms(
-                                        &p,
-                                        &r.payload.metadata,
-                                        prefix_forms,
-                                    ) {
-                                        continue;
-                                    }
-                                }
-                                if matched_ids.insert(r.id.clone()) && offenders.len() < 10 {
-                                    let label =
-                                        extract_node_path(r).unwrap_or_else(|| r.id.clone());
-                                    offenders.push(label);
-                                }
+                && let Ok(hits) = ls
+                    .search_lexical(crate::traits::LexicalSearchRequest {
+                        namespace,
+                        query: &def.query,
+                        limit: 500,
+                        include_tasks: false,
+                        include_archived: false,
+                        domains: &[],
+                        principal: "admin",
+                        fuzzy_max_distance: 0,
+                    })
+                    .await
+            {
+                for hit in hits.results {
+                    if let Some(r) = valid_by_id.get(hit.id.as_str()) {
+                        if !prefix_forms.is_empty() {
+                            let p = extract_node_path(r).unwrap_or_default();
+                            if !crate::search::row_matches_prefix_forms(
+                                &p,
+                                &r.payload.metadata,
+                                prefix_forms,
+                            ) {
+                                continue;
                             }
+                        }
+                        if matched_ids.insert(r.id.clone()) && offenders.len() < 10 {
+                            let label = extract_node_path(r).unwrap_or_else(|| r.id.clone());
+                            offenders.push(label);
                         }
                     }
                 }
@@ -970,26 +966,20 @@ async fn evaluate_custom_insight(
             else {
                 return (0.0, Vec::new());
             };
-            if let Ok(parsed) = serde_json::from_str::<Value>(&json_str) {
-                if let Some(bindings) = parsed
+            if let Ok(parsed) = serde_json::from_str::<Value>(&json_str)
+                && let Some(bindings) = parsed
                     .get("results")
                     .and_then(|r| r.get("bindings"))
                     .and_then(|b| b.as_array())
-                {
-                    if let Some(first) = bindings.first() {
-                        if let Some(val_str) = first
-                            .get("value")
-                            .and_then(|v| v.get("value"))
-                            .and_then(|v| v.as_str())
-                        {
-                            if let Ok(num) = val_str.parse::<f64>() {
-                                if num.is_finite() {
-                                    return (num, Vec::new());
-                                }
-                            }
-                        }
-                    }
-                }
+                && let Some(first) = bindings.first()
+                && let Some(val_str) = first
+                    .get("value")
+                    .and_then(|v| v.get("value"))
+                    .and_then(|v| v.as_str())
+                && let Ok(num) = val_str.parse::<f64>()
+                && num.is_finite()
+            {
+                return (num, Vec::new());
             }
             (count as f64, Vec::new())
         }
@@ -1354,10 +1344,10 @@ pub async fn execute_insights(
             let mut series = Vec::new();
             let no_prefix_forms: Vec<String> = Vec::new();
             for (slug, title) in BUILTIN_INSIGHTS {
-                if let Some(target) = filter_name {
-                    if target != slug {
-                        continue;
-                    }
+                if let Some(target) = filter_name
+                    && target != slug
+                {
+                    continue;
                 }
                 let report = build_series_report(
                     store,
@@ -1379,10 +1369,10 @@ pub async fn execute_insights(
             }
 
             for def in &custom_defs {
-                if let Some(target) = filter_name {
-                    if target != def.name {
-                        continue;
-                    }
+                if let Some(target) = filter_name
+                    && target != def.name
+                {
+                    continue;
                 }
                 let prefix_forms = resolve_insight_prefix_forms(
                     def,
@@ -1408,12 +1398,12 @@ pub async fn execute_insights(
                 series.push(report);
             }
 
-            if let Some(target) = filter_name {
-                if series.is_empty() {
-                    return Err(format!(
-                        "unknown insight '{target}' in namespace '{namespace}'"
-                    ));
-                }
+            if let Some(target) = filter_name
+                && series.is_empty()
+            {
+                return Err(format!(
+                    "unknown insight '{target}' in namespace '{namespace}'"
+                ));
             }
 
             crate::task::record_graph_query(

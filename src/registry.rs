@@ -411,13 +411,13 @@ pub fn validate_domain_entries(entries: &[Value]) -> Result<(), String> {
 
     // Parent references must resolve to a declared slug.
     for (slug, parent) in &parent_of {
-        if let Some(p) = parent {
-            if !slugs.contains(p) {
-                return Err(format!(
-                    "parent '{}' of '{}' is not a declared slug",
-                    p, slug
-                ));
-            }
+        if let Some(p) = parent
+            && !slugs.contains(p)
+        {
+            return Err(format!(
+                "parent '{}' of '{}' is not a declared slug",
+                p, slug
+            ));
         }
     }
 
@@ -430,10 +430,10 @@ pub fn validate_domain_entries(entries: &[Value]) -> Result<(), String> {
                 return Err(format!("cycle detected in domain DAG at '{}'", node));
             }
             cur = parent_of.get(&node).cloned().flatten();
-            if let Some(next) = &cur {
-                if !slugs.contains(next) {
-                    break;
-                }
+            if let Some(next) = &cur
+                && !slugs.contains(next)
+            {
+                break;
             }
         }
     }
@@ -516,11 +516,11 @@ pub async fn check_domain(
         }
     };
     // If array contained non-strings, reject.
-    if let Value::Array(arr) = raw_domain {
-        if arr.iter().any(|v| !v.is_string()) {
-            let registered = read_domains(store, namespace).await.unwrap_or_default();
-            return Err(non_string_rejection(namespace, raw_domain, &registered));
-        }
+    if let Value::Array(arr) = raw_domain
+        && arr.iter().any(|v| !v.is_string())
+    {
+        let registered = read_domains(store, namespace).await.unwrap_or_default();
+        return Err(non_string_rejection(namespace, raw_domain, &registered));
     }
 
     let mut slugs: Vec<String> = Vec::new();
@@ -1398,10 +1398,10 @@ pub async fn enrichment_fail_owned(
             Err(e) => return Err(e.to_string()),
         };
     let mut state = enrichment_state(&payload.metadata);
-    if let Some(holder) = holder {
-        if state.get("lock_holder").and_then(|v| v.as_str()) != Some(holder) {
-            return Ok(());
-        }
+    if let Some(holder) = holder
+        && state.get("lock_holder").and_then(|v| v.as_str()) != Some(holder)
+    {
+        return Ok(());
     }
     let mut telemetry = state
         .get("telemetry")

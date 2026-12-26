@@ -397,10 +397,11 @@ fn field_local_name_once(raw: &str) -> &str {
     // Prefixed name (prefix:local) or non-hierarchical IRI (urn:...): the
     // local segment follows the final ':'. Hierarchical IRIs without a
     // fragment take the final path segment.
-    if let Some((prefix, rest)) = trimmed.split_once(':') {
-        if !rest.starts_with("//") && !prefix.contains('/') {
-            return rest.rsplit(':').next().unwrap_or(rest);
-        }
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && !rest.starts_with("//")
+        && !prefix.contains('/')
+    {
+        return rest.rsplit(':').next().unwrap_or(rest);
     }
     // Only a hierarchical IRI has a path to strip; an opaque label keeps its
     // '/' characters so re-normalization is a no-op.
@@ -636,15 +637,15 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
         if let Some(src_val) = meta.get("source") {
             if let Some(s) = src_val.as_str().filter(|s| !s.trim().is_empty()) {
                 emit_str(&mut triples, "source", s);
-            } else if let Some(obj) = src_val.as_object() {
-                if !obj.is_empty() {
-                    let serialized = serde_json::to_string(src_val).unwrap_or_default();
-                    if !serialized.is_empty() {
-                        emit_str(&mut triples, "source", &serialized);
-                    }
+            } else if let Some(obj) = src_val.as_object()
+                && !obj.is_empty()
+            {
+                let serialized = serde_json::to_string(src_val).unwrap_or_default();
+                if !serialized.is_empty() {
+                    emit_str(&mut triples, "source", &serialized);
                 }
-                // empty object: unusable provenance, omit (fail closed).
             }
+            // empty object: unusable provenance, omit (fail closed).
             // null/blank string/number/bool/array: unusable provenance, omit.
         }
         // missing source key: omit (fail closed). Never fabricate "structured-source".
@@ -1029,13 +1030,13 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
         }
     }
 
-    if let Some(attempt) = payload.metadata.get("attempt") {
-        if !attempt.is_object() {
-            out.push(ShaclViolation {
-                field: "metadata.attempt".to_string(),
-                why: "must be an object".to_string(),
-            });
-        }
+    if let Some(attempt) = payload.metadata.get("attempt")
+        && !attempt.is_object()
+    {
+        out.push(ShaclViolation {
+            field: "metadata.attempt".to_string(),
+            why: "must be an object".to_string(),
+        });
     }
 
     // Required fields per memory_type (F18).
@@ -1103,13 +1104,14 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
                     why: "trigger is required for a procedure".to_string(),
                 });
             }
-            if let Some(pc) = payload.metadata.get("performance_count") {
-                if !pc.is_i64() && !pc.is_u64() {
-                    out.push(ShaclViolation {
-                        field: "metadata.performance_count".to_string(),
-                        why: "performance_count must be an integer".to_string(),
-                    });
-                }
+            if let Some(pc) = payload.metadata.get("performance_count")
+                && !pc.is_i64()
+                && !pc.is_u64()
+            {
+                out.push(ShaclViolation {
+                    field: "metadata.performance_count".to_string(),
+                    why: "performance_count must be an integer".to_string(),
+                });
             }
         }
         "task" => {
@@ -1309,16 +1311,16 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
                         why: "definition is required and must be a non-empty string".to_string(),
                     });
                 }
-                if let Some(rs) = c.get("realization_status").and_then(|v| v.as_str()) {
-                    if !matches!(
+                if let Some(rs) = c.get("realization_status").and_then(|v| v.as_str())
+                    && !matches!(
                         rs,
                         "unknown" | "unimplemented" | "partial" | "implemented" | "external_only"
-                    ) {
-                        out.push(ShaclViolation {
+                    )
+                {
+                    out.push(ShaclViolation {
                             field: "metadata.concept.realization_status".to_string(),
                             why: "realization_status must be unknown, unimplemented, partial, implemented, or external_only".to_string(),
                         });
-                    }
                 }
             }
             _ => out.push(ShaclViolation {

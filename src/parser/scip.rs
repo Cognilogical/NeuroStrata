@@ -33,18 +33,15 @@ pub fn extract_terminal_symbol_name(scip_symbol: &str) -> Option<String> {
     if scip::symbol::is_local_symbol(scip_symbol) {
         return None;
     }
-    if let Ok(parsed) = scip::symbol::parse_symbol(scip_symbol) {
-        if let Some(last) = parsed.descriptors.last() {
-            if !last.name.is_empty() {
-                return Some(last.name.clone());
-            }
-        }
+    if let Ok(parsed) = scip::symbol::parse_symbol(scip_symbol)
+        && let Some(last) = parsed.descriptors.last()
+        && !last.name.is_empty()
+    {
+        return Some(last.name.clone());
     }
     // Fallback for non-standard symbol strings: strip trailing punctuation and take last segment.
     let trimmed = scip_symbol.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
-    let tail = trimmed
-        .rsplit(|c: char| matches!(c, '/' | '#' | '.' | ':' | ' '))
-        .next()?;
+    let tail = trimmed.rsplit(['/', '#', '.', ':', ' ']).next()?;
     if tail.is_empty() {
         None
     } else {
@@ -304,15 +301,15 @@ pub async fn ingest_scip_bytes(
     // exists in `scip_def_to_node_id`.
     for (impl_node_id, trait_scip_syms) in &node_scip_implements {
         for trait_sym in trait_scip_syms {
-            if let Some(trait_node_id) = scip_def_to_node_id.get(trait_sym) {
-                if impl_node_id != trait_node_id {
-                    let inserted = scip_edges_by_caller
-                        .entry(impl_node_id.clone())
-                        .or_default()
-                        .insert(trait_node_id.clone());
-                    if inserted {
-                        report.edges_created += 1;
-                    }
+            if let Some(trait_node_id) = scip_def_to_node_id.get(trait_sym)
+                && impl_node_id != trait_node_id
+            {
+                let inserted = scip_edges_by_caller
+                    .entry(impl_node_id.clone())
+                    .or_default()
+                    .insert(trait_node_id.clone());
+                if inserted {
+                    report.edges_created += 1;
                 }
             }
         }

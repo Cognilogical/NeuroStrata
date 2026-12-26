@@ -1266,10 +1266,10 @@ impl RootRegistry for StoreRegistry {
     }
 
     async fn finish(&self) {
-        if self.checkpoint {
-            if let Err(e) = self.store.checkpoint().await {
-                tracing::warn!("checkpoint after the root marker write failed: {e}");
-            }
+        if self.checkpoint
+            && let Err(e) = self.store.checkpoint().await
+        {
+            tracing::warn!("checkpoint after the root marker write failed: {e}");
         }
     }
 }
@@ -1785,14 +1785,14 @@ pub(crate) async fn root_set_with(
         let old_file = old_dir.join(ROOT_CONFIG_REL);
         // Async checks stay outside the critical section: a std MutexGuard is
         // !Send and must not be held across `.await`.
-        if let Ok(Some(now)) = usable_cached_root(registry, ns).await {
-            if same_root(&now, old_dir) {
-                lines.push(format!(
+        if let Ok(Some(now)) = usable_cached_root(registry, ns).await
+            && same_root(&now, old_dir)
+        {
+            lines.push(format!(
                     "Kept the old marker {}: the cached root of {ns} is that folder again (another `root set` changed it).",
                     old_file.display()
                 ));
-                continue;
-            }
+            continue;
         }
         // Re-read, then unlink under the same lock marker writers take, so a
         // concurrent `root set` cannot replace this marker between the check

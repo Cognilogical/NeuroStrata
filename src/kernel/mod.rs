@@ -575,8 +575,8 @@ impl AgentKernel {
         let snapshot = connector
             .snapshot_write_back(&connector_pool_id, &pointer.pointer_uri)
             .await?;
-        if let Some(snapshot) = &snapshot {
-            if let Err(e) = self
+        if let Some(snapshot) = &snapshot
+            && let Err(e) = self
                 .memory
                 .register_pool_writeback(
                     namespace,
@@ -586,21 +586,20 @@ impl AgentKernel {
                     principal,
                 )
                 .await
-            {
-                // Review 700fdbe0#r4650486569: the effect mutated this
-                // kernel's connector, but it is not durable. Restore the
-                // pre-effect state so a reused kernel cannot leak the
-                // rejected write or replay its receipt.
-                let _ = connector
-                    .rollback_write_back(
-                        &connector_pool_id,
-                        &pointer.pointer_uri,
-                        &snapshot.prior_records,
-                        &snapshot.idempotency,
-                    )
-                    .await;
-                return Err(e);
-            }
+        {
+            // Review 700fdbe0#r4650486569: the effect mutated this
+            // kernel's connector, but it is not durable. Restore the
+            // pre-effect state so a reused kernel cannot leak the
+            // rejected write or replay its receipt.
+            let _ = connector
+                .rollback_write_back(
+                    &connector_pool_id,
+                    &pointer.pointer_uri,
+                    &snapshot.prior_records,
+                    &snapshot.idempotency,
+                )
+                .await;
+            return Err(e);
         }
         // #350: the retry key is durable even for connectors that persist
         // their own records, so the next kernel can answer the same triple

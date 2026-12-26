@@ -180,13 +180,13 @@ pub(crate) fn copy_regular_file_create_new_0600(
             ),
         ));
     }
-    if let Ok(dst_meta) = std::fs::symlink_metadata(dst) {
-        if dst_meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!("refusing to write through symlink destination {:?}", dst),
-            ));
-        }
+    if let Ok(dst_meta) = std::fs::symlink_metadata(dst)
+        && dst_meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("refusing to write through symlink destination {:?}", dst),
+        ));
     }
 
     #[cfg(unix)]
@@ -254,13 +254,13 @@ pub(super) fn restore_regular_file_no_follow(
             format!("refusing to restore from non-regular or symlink source {src:?}"),
         ));
     }
-    if let Ok(dst_meta) = std::fs::symlink_metadata(dst) {
-        if dst_meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("refusing to restore through symlink destination {dst:?}"),
-            ));
-        }
+    if let Ok(dst_meta) = std::fs::symlink_metadata(dst)
+        && dst_meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to restore through symlink destination {dst:?}"),
+        ));
     }
 
     #[cfg(unix)]
@@ -390,10 +390,9 @@ fn preserve_wal_side(
         if let (Some(src_hash), Some(prev_hash)) = (
             sha256_regular_file(&wal_file),
             sha256_regular_file(candidate),
-        ) {
-            if src_hash == prev_hash {
-                return Ok(Some(candidate.clone()));
-            }
+        ) && src_hash == prev_hash
+        {
+            return Ok(Some(candidate.clone()));
         }
     }
 
@@ -782,12 +781,12 @@ fn open_after_quarantine(
     for attempt in 0..3 {
         let mut moved = false;
         for side in [WalSide::Active, WalSide::Frozen] {
-            if pending.contains(wal_side_set(side)) {
-                if let Some(set_aside) = quarantine_wal_side(local_path, side, pending_foreign)? {
-                    eprintln!("{}", set_aside.message);
-                    quarantined.push(set_aside.artifact);
-                    moved = true;
-                }
+            if pending.contains(wal_side_set(side))
+                && let Some(set_aside) = quarantine_wal_side(local_path, side, pending_foreign)?
+            {
+                eprintln!("{}", set_aside.message);
+                quarantined.push(set_aside.artifact);
+                moved = true;
             }
         }
         if !moved && attempt > 0 {
@@ -1626,10 +1625,10 @@ pub(super) fn recover_from_wal_failure(
     };
     // Captured immediately after the open and before any CHECKPOINT/reopen/rename.
     let post = wal_pair_sizes(local_path);
-    if let Err(e) = &lenient {
-        if let Some(side) = foreign_side_from_error(&e.to_string(), local_path) {
-            foreign = foreign.union(wal_side_set(side));
-        }
+    if let Err(e) = &lenient
+        && let Some(side) = foreign_side_from_error(&e.to_string(), local_path)
+    {
+        foreign = foreign.union(wal_side_set(side));
     }
     // A frozen WAL that a successful open removed was consumed by the engine;
     // the active side never is (`consumed_sides` owns that rule).

@@ -30,10 +30,10 @@ fn token_config_dir() -> PathBuf {
             return dir;
         }
     }
-    if let Ok(val) = std::env::var("NEUROSTRATA_TOKEN_DIR") {
-        if !val.trim().is_empty() {
-            return PathBuf::from(val);
-        }
+    if let Ok(val) = std::env::var("NEUROSTRATA_TOKEN_DIR")
+        && !val.trim().is_empty()
+    {
+        return PathBuf::from(val);
     }
     #[cfg(test)]
     {
@@ -126,16 +126,17 @@ fn generate_token() -> String {
 #[cfg(unix)]
 fn tighten_token_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    if let Ok(metadata) = std::fs::metadata(path) {
-        if metadata.permissions().mode() & 0o077 != 0 {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .inspect_err(|e| {
-                    tracing::warn!(
-                        "failed to tighten token file permissions on {}: {e}",
-                        path.display()
-                    );
-                });
-        }
+    if let Ok(metadata) = std::fs::metadata(path)
+        && metadata.permissions().mode() & 0o077 != 0
+    {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).inspect_err(
+            |e| {
+                tracing::warn!(
+                    "failed to tighten token file permissions on {}: {e}",
+                    path.display()
+                );
+            },
+        );
     }
 }
 
@@ -149,13 +150,13 @@ fn load_or_create_token_file(path: &Path) -> String {
         }
     }
     let token = generate_token();
-    if let Some(dir) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            tracing::warn!(
-                "failed to create token file directory {}: {e}",
-                dir.display()
-            );
-        }
+    if let Some(dir) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        tracing::warn!(
+            "failed to create token file directory {}: {e}",
+            dir.display()
+        );
     }
     #[cfg(unix)]
     {
@@ -503,13 +504,13 @@ pub(crate) struct BuildInfo {
 pub(crate) fn exe_fingerprint() -> (u64, u64) {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut len = 0u64;
-    if let Ok(path) = std::env::current_exe() {
-        if let Ok(bytes) = std::fs::read(&path) {
-            len = bytes.len() as u64;
-            for b in bytes {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
-            }
+    if let Ok(path) = std::env::current_exe()
+        && let Ok(bytes) = std::fs::read(&path)
+    {
+        len = bytes.len() as u64;
+        for b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
     }
     (hash, len)
@@ -817,10 +818,10 @@ const EVENT_OUTBOX_DIR_ENV: &str = "NEUROSTRATA_EVENT_OUTBOX_DIR";
 /// directory per bus, so a test binary never reads or writes the operator's
 /// real outbox and parallel tests cannot replay each other's entries.
 fn event_outbox_dir() -> Result<PathBuf, String> {
-    if let Ok(val) = std::env::var(EVENT_OUTBOX_DIR_ENV) {
-        if !val.trim().is_empty() {
-            return Ok(PathBuf::from(val));
-        }
+    if let Ok(val) = std::env::var(EVENT_OUTBOX_DIR_ENV)
+        && !val.trim().is_empty()
+    {
+        return Ok(PathBuf::from(val));
     }
     #[cfg(test)]
     {
@@ -833,10 +834,10 @@ fn event_outbox_dir() -> Result<PathBuf, String> {
     }
     #[cfg(not(test))]
     {
-        if let Ok(config) = crate::config::Config::from_default_path() {
-            if let Some(parent) = config.db_path.parent() {
-                return Ok(parent.join("event-outbox"));
-            }
+        if let Ok(config) = crate::config::Config::from_default_path()
+            && let Some(parent) = config.db_path.parent()
+        {
+            return Ok(parent.join("event-outbox"));
         }
         if let Some(home) = crate::util::home_dir() {
             return Ok(home
@@ -1378,13 +1379,13 @@ async fn drain_mesh_once(
             // already re-resolves it, but captures must not keep flowing to a
             // mesh the project left.
             let epoch = MeshStorage::open(&dir).map(|m| m.manifest().epoch).ok();
-            if let Some(epoch) = epoch {
-                if bound.as_ref() != Some(&(mesh_id, epoch)) {
-                    let capture = crate::events::MeshCapture { mesh_id, epoch };
-                    bus.set_mesh_binding(capture);
-                    bus.refresh_mesh_subscriber(capture, &outbox_dir_for(&dir));
-                    *bound = Some((mesh_id, epoch));
-                }
+            if let Some(epoch) = epoch
+                && bound.as_ref() != Some(&(mesh_id, epoch))
+            {
+                let capture = crate::events::MeshCapture { mesh_id, epoch };
+                bus.set_mesh_binding(capture);
+                bus.refresh_mesh_subscriber(capture, &outbox_dir_for(&dir));
+                *bound = Some((mesh_id, epoch));
             }
             dir
         }
@@ -1863,10 +1864,10 @@ async fn handle_get_graph(
     let anchor_override =
         crate::source_context::scoped_anchor_override(anchor_root, query.source_id.as_deref());
 
-    if query.clear {
-        if let Err(e) = crate::events::clear_export_freshness(state.vector_store.as_ref()).await {
-            eprintln!("Warning: failed to clear export freshness: {e}");
-        }
+    if query.clear
+        && let Err(e) = crate::events::clear_export_freshness(state.vector_store.as_ref()).await
+    {
+        eprintln!("Warning: failed to clear export freshness: {e}");
     }
 
     // VectorStore exposes no namespaced graph read, so this serves
@@ -1899,12 +1900,12 @@ async fn handle_get_graph(
 
     if let Some(nodes) = data.get("nodes").and_then(|n| n.as_array()) {
         for node in nodes {
-            if let Some(n_ns) = node.get("namespace").and_then(|ns| ns.as_str()) {
-                if n_ns == "global" || n_ns == ns {
-                    filtered_nodes.push(node.clone());
-                    if let Some(id) = node.get("id").and_then(|i| i.as_str()) {
-                        allowed_ids.insert(id.to_string());
-                    }
+            if let Some(n_ns) = node.get("namespace").and_then(|ns| ns.as_str())
+                && (n_ns == "global" || n_ns == ns)
+            {
+                filtered_nodes.push(node.clone());
+                if let Some(id) = node.get("id").and_then(|i| i.as_str()) {
+                    allowed_ids.insert(id.to_string());
                 }
             }
         }
@@ -2102,10 +2103,10 @@ async fn handle_export_graph(
     let anchor_override =
         crate::source_context::scoped_anchor_override(anchor_root, req.source_id.as_deref());
 
-    if req.clear {
-        if let Err(e) = crate::events::clear_export_freshness(state.vector_store.as_ref()).await {
-            eprintln!("Warning: failed to clear export freshness: {e}");
-        }
+    if req.clear
+        && let Err(e) = crate::events::clear_export_freshness(state.vector_store.as_ref()).await
+    {
+        eprintln!("Warning: failed to clear export freshness: {e}");
     }
 
     let data = state

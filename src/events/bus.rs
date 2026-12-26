@@ -320,10 +320,10 @@ impl Queue {
             let Some(pos) = items.iter().position(|queued| queued.delivery.is_none()) else {
                 break;
             };
-            if let Some(mut dropped) = items.remove(pos) {
-                if let Some(tx) = dropped.confirm_tx.take() {
-                    let _ = tx.send(false);
-                }
+            if let Some(mut dropped) = items.remove(pos)
+                && let Some(tx) = dropped.confirm_tx.take()
+            {
+                let _ = tx.send(false);
             }
             evicted += 1;
             lossy -= 1;
@@ -1004,23 +1004,23 @@ impl ThalamicBus {
         confirm_tx: Option<oneshot::Sender<bool>>,
     ) {
         self.metrics.events_emitted.fetch_add(1, Ordering::Relaxed);
-        if let Some(ref d) = delivery {
-            if self.queue.durable_len() >= MAX_DURABLE_QUEUED {
-                // The append already made this durable. Leave it in the outbox and
-                // let the dispatcher's top-up load it when capacity frees; a new
-                // enqueue here would grow memory without bound under sustained
-                // publish load. Release the preload reservation so top-up can pick
-                // this delivery up once capacity frees.
-                self.inflight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&(d.generation, d.seq));
-                tracing::debug!(
-                    "durable queue at {} entries; delivery left in the outbox for top-up",
-                    MAX_DURABLE_QUEUED
-                );
-                return;
-            }
+        if let Some(ref d) = delivery
+            && self.queue.durable_len() >= MAX_DURABLE_QUEUED
+        {
+            // The append already made this durable. Leave it in the outbox and
+            // let the dispatcher's top-up load it when capacity frees; a new
+            // enqueue here would grow memory without bound under sustained
+            // publish load. Release the preload reservation so top-up can pick
+            // this delivery up once capacity frees.
+            self.inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(d.generation, d.seq));
+            tracing::debug!(
+                "durable queue at {} entries; delivery left in the outbox for top-up",
+                MAX_DURABLE_QUEUED
+            );
+            return;
         }
         match self.queue.push(
             QueuedPulse {
@@ -1336,14 +1336,14 @@ fn note_delivery(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key);
-        if let Some(outbox) = &deps.outbox {
-            if let Err(err) = outbox.advance(identity.class, identity.seq) {
-                tracing::error!(
-                    class = identity.class.as_str(),
-                    seq = identity.seq,
-                    "outbox offset advance failed: {err}; the entry will be redelivered"
-                );
-            }
+        if let Some(outbox) = &deps.outbox
+            && let Err(err) = outbox.advance(identity.class, identity.seq)
+        {
+            tracing::error!(
+                class = identity.class.as_str(),
+                seq = identity.seq,
+                "outbox offset advance failed: {err}; the entry will be redelivered"
+            );
         }
     } else {
         tracing::warn!(
@@ -1684,56 +1684,55 @@ async fn dispatch(context: DispatchContext) {
         // permanently failing subscriber cannot hot-loop the dispatcher, while
         // a transient failure recovers quickly. Detached retries settle on
         // their own task; `note_delivery` owns the slot, offset and backoff (#13).
-        if main_failed {
-            if let Some(identity) = delivery {
-                let key = (identity.generation, identity.seq);
-                let attempts = {
-                    let mut backoff = deps.retry_backoff.lock().unwrap_or_else(|e| e.into_inner());
-                    let count = backoff.entry(key).or_insert(0);
-                    *count = count.saturating_add(1);
-                    *count
-                };
-                metrics.durable_retries.fetch_add(1, Ordering::Relaxed);
-                let _ = bp_tx.send(BackpressureEvent::DurableRetry {
-                    class: identity.class.as_str(),
-                    seq: identity.seq,
-                    attempts,
-                });
-                let shift = attempts.min(6);
-                // A permanently failing entry is retired instead of retried
-                // forever: its dead-letter line is synced before the sequence
-                // is acknowledged, so the entry is set aside, never lost.
-                let mut retired = false;
-                if dead_letter_after > 0 && attempts >= dead_letter_after {
-                    if let Some(outbox) = deps.outbox.as_ref() {
-                        match outbox.dead_letter(identity.class, identity.seq, attempts) {
-                            Ok(_) => {
-                                deps.retry_backoff
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&key);
-                                tracing::error!(
-                                    class = identity.class.as_str(),
-                                    seq = identity.seq,
-                                    attempts,
-                                    "durable entry dead-lettered after repeated delivery failures"
-                                );
-                                retired = true;
-                            }
-                            Err(err) => tracing::error!(
-                                class = identity.class.as_str(),
-                                seq = identity.seq,
-                                "dead-lettering the durable entry failed: {err}; it stays pending"
-                            ),
-                        }
+        if main_failed && let Some(identity) = delivery {
+            let key = (identity.generation, identity.seq);
+            let attempts = {
+                let mut backoff = deps.retry_backoff.lock().unwrap_or_else(|e| e.into_inner());
+                let count = backoff.entry(key).or_insert(0);
+                *count = count.saturating_add(1);
+                *count
+            };
+            metrics.durable_retries.fetch_add(1, Ordering::Relaxed);
+            let _ = bp_tx.send(BackpressureEvent::DurableRetry {
+                class: identity.class.as_str(),
+                seq: identity.seq,
+                attempts,
+            });
+            let shift = attempts.min(6);
+            // A permanently failing entry is retired instead of retried
+            // forever: its dead-letter line is synced before the sequence
+            // is acknowledged, so the entry is set aside, never lost.
+            let mut retired = false;
+            if dead_letter_after > 0
+                && attempts >= dead_letter_after
+                && let Some(outbox) = deps.outbox.as_ref()
+            {
+                match outbox.dead_letter(identity.class, identity.seq, attempts) {
+                    Ok(_) => {
+                        deps.retry_backoff
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key);
+                        tracing::error!(
+                            class = identity.class.as_str(),
+                            seq = identity.seq,
+                            attempts,
+                            "durable entry dead-lettered after repeated delivery failures"
+                        );
+                        retired = true;
                     }
+                    Err(err) => tracing::error!(
+                        class = identity.class.as_str(),
+                        seq = identity.seq,
+                        "dead-lettering the durable entry failed: {err}; it stays pending"
+                    ),
                 }
-                if !retired {
-                    let pause = RETRY_PAUSE
-                        .saturating_mul(1u32 << shift)
-                        .min(MAX_RETRY_PAUSE);
-                    tokio::time::sleep(pause).await;
-                }
+            }
+            if !retired {
+                let pause = RETRY_PAUSE
+                    .saturating_mul(1u32 << shift)
+                    .min(MAX_RETRY_PAUSE);
+                tokio::time::sleep(pause).await;
             }
         }
         // The pulse is done: every registered subscriber got an invocation or

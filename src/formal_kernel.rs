@@ -714,22 +714,21 @@ pub const fn compute_procedure_next_due(
     session_cadence: Option<i64>,
     sessions_since_last_fire: Option<i64>,
 ) -> i64 {
-    if let (Some(days), Some(last)) = (day_cadence, last_performed_at) {
-        if days > 0 {
-            return last.saturating_add(days.saturating_mul(PROCEDURE_DAY_SECONDS));
-        }
+    if let (Some(days), Some(last)) = (day_cadence, last_performed_at)
+        && days > 0
+    {
+        return last.saturating_add(days.saturating_mul(PROCEDURE_DAY_SECONDS));
     }
-    if let (Some(n_sessions), Some(last)) = (session_cadence, last_performed_at) {
-        if n_sessions > 1 {
-            let raw_elapsed = match sessions_since_last_fire {
-                Some(s) => s,
-                None => n_sessions - 1,
-            };
-            let sessions_elapsed = if raw_elapsed < 0 { 0 } else { raw_elapsed };
-            return last.saturating_add(
-                sessions_elapsed.saturating_mul(PROCEDURE_SESSION_ESTIMATE_SECONDS),
-            );
-        }
+    if let (Some(n_sessions), Some(last)) = (session_cadence, last_performed_at)
+        && n_sessions > 1
+    {
+        let raw_elapsed = match sessions_since_last_fire {
+            Some(s) => s,
+            None => n_sessions - 1,
+        };
+        let sessions_elapsed = if raw_elapsed < 0 { 0 } else { raw_elapsed };
+        return last
+            .saturating_add(sessions_elapsed.saturating_mul(PROCEDURE_SESSION_ESTIMATE_SECONDS));
     }
     now
 }

@@ -60,6 +60,7 @@ impl std::error::Error for ReactorApplyError {}
 
 #[derive(Debug, Clone)]
 struct TwinVarCell {
+    #[allow(dead_code)]
     value: f64,
     lamport_ts: u64,
     origin_node_id: String,
@@ -136,6 +137,7 @@ impl MeshReactor {
     }
 
     /// Mark `id` as a sovereign local private row that can never be overwritten by mesh peers.
+    #[allow(dead_code)]
     pub fn register_local_private_id(&self, id: &str) {
         if let Ok(mut set) = self.local_private_ids.lock() {
             set.insert(id.to_string());
@@ -567,6 +569,7 @@ impl MeshReactor {
     }
 
     /// Snapshot the current merged variable map and version for a Digital Twin.
+    #[allow(dead_code)]
     pub fn get_twin_state(&self, twin_id: &str) -> Option<(u64, BTreeMap<String, f64>)> {
         let twins = self.twins.lock().ok()?;
         let state = twins.get(twin_id)?;
@@ -579,6 +582,7 @@ impl MeshReactor {
     }
 
     /// Snapshot the current merged JSON state for a distributed Central Executive task.
+    #[allow(dead_code)]
     pub fn get_task_state(&self, task_id: &str) -> Option<serde_json::Value> {
         self.tasks.lock().ok()?.get(task_id).cloned()
     }
@@ -589,6 +593,7 @@ impl MeshReactor {
     }
 
     /// Request missing frames from the underlying transport for `hello`.
+    #[allow(dead_code)]
     pub async fn request_transport_catchup(
         &self,
         hello: SyncHello,
@@ -651,13 +656,13 @@ fn merge_task_json(
         .get("status")
         .and_then(|v| v.as_str())
         .unwrap_or("open");
-    if task_status_rank(old_status) > task_status_rank(new_status) {
-        if let Some(obj) = merged.as_object_mut() {
-            obj.insert(
-                "status".to_string(),
-                serde_json::Value::String(old_status.to_string()),
-            );
-        }
+    if task_status_rank(old_status) > task_status_rank(new_status)
+        && let Some(obj) = merged.as_object_mut()
+    {
+        obj.insert(
+            "status".to_string(),
+            serde_json::Value::String(old_status.to_string()),
+        );
     }
     if let (Some(old_notes), Some(new_notes)) = (
         existing.get("notes").and_then(|v| v.as_array()),

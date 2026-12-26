@@ -469,17 +469,16 @@ impl Trainer {
                 .map(|root| root.join("dataset").join(version));
             let train_jsonl = self.runtime.model_cache.join("train.jsonl");
             let mut training_examples = read_training_examples(&train_jsonl);
-            if training_examples.is_empty() {
-                if let Some(dir) = &dataset_dir {
-                    // Gold-adjudicated pairs first; fall back to the proxy
-                    // calibration/train partitions when gold files are empty.
-                    for fallback_file in
-                        ["gold_calibration.jsonl", "calibration.jsonl", "train.jsonl"]
-                    {
-                        training_examples = read_training_examples(&dir.join(fallback_file));
-                        if !training_examples.is_empty() {
-                            break;
-                        }
+            if training_examples.is_empty()
+                && let Some(dir) = &dataset_dir
+            {
+                // Gold-adjudicated pairs first; fall back to the proxy
+                // calibration/train partitions when gold files are empty.
+                for fallback_file in ["gold_calibration.jsonl", "calibration.jsonl", "train.jsonl"]
+                {
+                    training_examples = read_training_examples(&dir.join(fallback_file));
+                    if !training_examples.is_empty() {
+                        break;
                     }
                 }
             }

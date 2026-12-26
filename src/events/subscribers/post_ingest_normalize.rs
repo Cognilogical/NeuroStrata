@@ -92,14 +92,14 @@ pub(crate) fn normalize_payload_metadata(
         };
         for item in arr.iter_mut() {
             let Value::String(s) = item else { continue };
-            if let Some((own, _, _)) = crate::parser::ingest::split_scoped_id(s) {
-                if own == namespace {
-                    if let Some(unpinned) = crate::parser::ingest::unpinned_target(s) {
-                        *item = Value::String(unpinned);
-                        changed = true;
-                    }
-                    continue;
+            if let Some((own, _, _)) = crate::parser::ingest::split_scoped_id(s)
+                && own == namespace
+            {
+                if let Some(unpinned) = crate::parser::ingest::unpinned_target(s) {
+                    *item = Value::String(unpinned);
+                    changed = true;
                 }
+                continue;
             }
             if known.contains(s.as_str()) {
                 continue;
