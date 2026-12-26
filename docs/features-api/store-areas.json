@@ -136,11 +136,8 @@
         "src/store/ladybug/vector_store/init.rs",
         "src/store/ladybug/vector_store.rs"
       ],
-      "untested": [
-        {
-          "path": "src/store/ladybug/vector_store/link_origin_tests.rs",
-          "reason": "test module that vector_store.rs mounts with cfg(test); Phase T moves it under tests/"
-        }
+      "mounted_test_modules": [
+        "src/store/ladybug/vector_store/link_origin_tests.rs"
       ]
     },
     "wal_recovery": {

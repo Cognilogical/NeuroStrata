@@ -194,6 +194,45 @@ class FixtureTree(unittest.TestCase):
 class CleanTree(FixtureTree):
     """The whole tree passes, through both command forms."""
 
+    def mount_from_turn(self, claim=True):
+        doc = clean_areas()
+        if claim:
+            doc["areas"]["turn"]["mounted_test_modules"] = [
+                "src/store/ladybug/turn/link_tests.rs"
+            ]
+        self.build_clean(doc)
+        path = self.root / "src/store/ladybug/turn.rs"
+        path.write_text(
+            path.read_text(encoding="utf-8") + "\n#[cfg(test)]\nmod link_tests;\n",
+            encoding="utf-8",
+        )
+        self.write(
+            "src/store/ladybug/turn/link_tests.rs",
+            text("#[test]", "fn probe() {}"),
+        )
+        return run_cli("index", "--root", str(self.root), "--areas", str(self.areas_path),
+                       "--out", str(self.index_path))
+
+    def test_a_test_module_mounted_by_a_child_file_is_claimed_and_listed(self):
+        result = self.mount_from_turn()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        index = self.index_path.read_text(encoding="utf-8")
+        self.assertIn("src/store/ladybug/turn/link_tests.rs", index)
+
+    def test_an_unclaimed_mounted_test_module_fails(self):
+        result = self.mount_from_turn(claim=False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("unmapped test file", result.stdout + result.stderr)
+
+    def test_a_claim_that_nothing_mounts_fails(self):
+        doc = clean_areas()
+        doc["areas"]["turn"]["mounted_test_modules"] = ["src/store/ladybug/turn.rs"]
+        self.build_clean(doc)
+        result = run_cli("index", "--root", str(self.root), "--areas", str(self.areas_path),
+                         "--out", str(self.index_path))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("unmapped test file", result.stdout + result.stderr)
+
     def test_the_out_form_writes_the_index_and_exits_zero(self):
         self.build_clean()
         target = self.elsewhere / "store-index.md"
@@ -208,6 +247,14 @@ class CleanTree(FixtureTree):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(written.is_file())
+
+    def test_the_index_ends_with_one_newline(self):
+        self.build_clean()
+        result = run_cli("index", "--root", str(self.root), "--areas", str(self.areas_path),
+                         "--out", str(self.index_path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        written = self.index_path.read_bytes()
+        self.assertTrue(written.endswith(b"\n") and not written.endswith(b"\n\n"), written[-20:])
 
     def test_two_out_runs_are_byte_identical(self):
         self.build_clean()

@@ -220,7 +220,12 @@ def find_root_cfg_test_mods(root: Path) -> list[str]:
     ladybug_path = root / STORE_ROOT_REL
     if not ladybug_path.is_file():
         return []
-    text = ladybug_path.read_text(encoding="utf-8")
+    return _cfg_test_file_mods(ladybug_path)
+
+
+def _cfg_test_file_mods(path: Path) -> list[str]:
+    """The `#[cfg(test)] mod x;` declarations at brace depth 0 of one file."""
+    text = path.read_text(encoding="utf-8")
     tokens = tokenize(text)
     mods: list[str] = []
     i = 0
@@ -466,6 +471,16 @@ def check_rules(root: Path, areas_doc: dict) -> list[RuleFailure]:
         if candidate in rel_files:
             root_test_module_files[mod_name] = candidate
 
+    # A child file may mount its own test module: that file is a test file.
+    mounted_test_files: set[str] = set()
+    for rel, path in rel_files.items():
+        if rel in (STORE_ROOT_REL, module_root_rel) or _is_under_tests_dir(rel):
+            continue
+        for mod_name in _cfg_test_file_mods(path):
+            candidate = f"{rel[:-len('.rs')]}/{mod_name}.rs"
+            if candidate in rel_files:
+                mounted_test_files.add(candidate)
+
     test_files_under_tests: list[str] = []  # rel paths under tests/
     production_files: list[str] = []  # rel paths that are production
 
@@ -476,8 +491,27 @@ def check_rules(root: Path, areas_doc: dict) -> list[RuleFailure]:
             test_files_under_tests.append(rel)
         elif rel in root_test_module_files.values():
             pass  # claimed by root_test_modules
+        elif rel in mounted_test_files:
+            pass  # claimed by an area's mounted_test_modules
         else:
             production_files.append(rel)
+
+    # -- Rule: every mounted test module is claimed by exactly one area ------
+    claims: dict[str, list[str]] = {}
+    for name, area in areas.items():
+        for rel in area.get("mounted_test_modules", []):
+            claims.setdefault(rel, []).append(name)
+    for rel in sorted(mounted_test_files - set(claims)):
+        failures.append(RuleFailure("unmapped test file", rel))
+    for rel, names in sorted(claims.items()):
+        if rel not in mounted_test_files:
+            failures.append(
+                RuleFailure("unmapped test file", f"{rel} is not a mounted test module")
+            )
+        elif len(names) > 1:
+            failures.append(
+                RuleFailure("two areas", f"{rel} claimed by {', '.join(sorted(names))}")
+            )
 
     # -- Rule: every file under tests/** in exactly one area's test subtree --
     area_test_subtrees: dict[str, list[str]] = {}  # area name -> list of test file rels
@@ -552,7 +586,11 @@ def check_rules(root: Path, areas_doc: dict) -> list[RuleFailure]:
             )
 
     # -- Rule: every test file within size limits ----------------------------
-    all_test_files = set(test_files_under_tests) | set(root_test_module_files.values())
+    all_test_files = (
+        set(test_files_under_tests)
+        | set(root_test_module_files.values())
+        | mounted_test_files
+    )
     for rel in sorted(all_test_files):
         path = root / rel
         if not path.is_file():
@@ -696,6 +734,11 @@ def generate_index(root: Path, areas_doc: dict) -> str:
                 lines.append(f"  - `{s}`")
         else:
             lines.append("- Sibling modules: none")
+        mounted = area.get("mounted_test_modules", [])
+        if mounted:
+            lines.append("- Mounted test modules:")
+            for p in sorted(mounted):
+                lines.append(f"  - `{p}`")
         untested = area.get("untested", [])
         if untested:
             lines.append("- Untested:")
@@ -704,7 +747,7 @@ def generate_index(root: Path, areas_doc: dict) -> str:
         else:
             lines.append("- Untested: none")
         lines.append("")
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines).rstrip("\n") + "\n"
 
 
 # ---------------------------------------------------------------------------
