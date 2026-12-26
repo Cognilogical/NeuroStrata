@@ -320,6 +320,18 @@ pub(super) enum CheckpointRun {
     Attempted(Result<()>),
 }
 
+/// Whether a checkpoint is skipped before it waits for the connection: the
+/// latch is set and its one probe is spent. Checking only under the lock
+/// would let a busy store turn a skip into a failed attempt (#211).
+/// [`guarded_checkpoint`] checks again under the lock.
+pub(super) fn skips_before_admission(latch: &CheckpointLatch) -> bool {
+    if !latch.is_stopped() || latch.probe.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    latch.record_skip();
+    true
+}
+
 /// Our CHECKPOINT, skipped once checkpoints are stopped and stopping them on
 /// a failure that latches. Runs under the connection lock, so a write that
 /// stopped them while this waited is seen.

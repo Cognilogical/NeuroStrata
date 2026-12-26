@@ -634,6 +634,13 @@ impl VectorStore for LadybugStore {
         // survive, and clearing afterwards would drop its mark.
         let had_writes = self.dirty.take();
 
+        if super::checkpoint::skips_before_admission(&self.checkpoints) {
+            if had_writes {
+                self.dirty.mark();
+            }
+            anyhow::bail!("{}", self.checkpoints.skip_message());
+        }
+
         // The duration and success of every real checkpoint is recorded so
         // `compute_storage_status` reports actual hygiene, not constants.
         let started = std::time::Instant::now();

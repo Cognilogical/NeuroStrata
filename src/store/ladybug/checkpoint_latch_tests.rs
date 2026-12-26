@@ -222,6 +222,42 @@ async fn a_skipped_checkpoint_counts_as_a_skip_not_a_failure() {
     );
 }
 
+/// A busy store must not turn a latched skip into a failed attempt: the
+/// skip is decided before the checkpoint waits for the turn (#211).
+#[tokio::test]
+async fn a_latched_checkpoint_behind_a_held_turn_is_a_skip() {
+    use crate::traits::VectorStore;
+    let _guard = counter_lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let cfg = crate::storage::StorageHygieneConfig::default();
+    let latch = store.checkpoints.clone();
+    store
+        .with_conn(move |conn| {
+            stop_checkpoints_after_failure(conn, &latch, &pool_error(), true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let before = crate::storage::compute_storage_status(&path, &cfg);
+
+    let held = Arc::clone(&store.write_lock).lock_owned().await;
+    let err = store
+        .checkpoint()
+        .await
+        .expect_err("a latched checkpoint must be skipped");
+    drop(held);
+
+    assert!(super::checkpoint::is_checkpoint_skip(&err), "{err}");
+    let after = crate::storage::compute_storage_status(&path, &cfg);
+    assert_eq!(after.checkpoint_skips, before.checkpoint_skips + 1);
+    assert_eq!(
+        after.checkpoint_failures, before.checkpoint_failures,
+        "no CHECKPOINT ran behind the held turn, so no failure is counted"
+    );
+}
+
 /// #211: a checkpoint that fits while the latch is set puts the engine's
 /// checkpointing back and clears the latch.
 #[tokio::test]
