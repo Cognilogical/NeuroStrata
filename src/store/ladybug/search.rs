@@ -530,6 +530,9 @@ pub(super) async fn search_inner_with_prefilter(
     // filter/trim in Rust. The multiplier bounds cost: at most
     // FETCH_MULTIPLIER * limit rows are scanned from the engine.
     const FETCH_MULTIPLIER: usize = 10;
+    // A widened vector scan reads at most this many times the first window,
+    // and never less than the cap the lexical path widens to.
+    const MAX_SCAN_WIDENING: usize = 4;
     let fetch_limit = limit * FETCH_MULTIPLIER;
     let (turn_namespace, turn_domain_keys, turn_query_text, turn_row_filter) = (
         namespace.clone(),
@@ -751,13 +754,78 @@ pub(super) async fn search_inner_with_prefilter(
                 None => String::new(),
             };
 
-            let search_query = format!(
-                "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}]{} RETURN m.id, array_distance(m.embedding, {}) AS dist ORDER BY dist ASC, m.id ASC LIMIT {}",
-                safe_ns, excluded_types_str, prefilter_clause, vec_str, fetch_limit
-            );
+            // Rows the caller may not read, and other filtered rows, still fill
+            // the engine's LIMIT. When a full page holds fewer eligible rows than
+            // the limit, the window doubles up to `max_window`, as the
+            // lexical path widens; a page still full at the cap is reported as
+            // incomplete. The opt-in prefilter already fixed its id set, so it
+            // is not widened.
+            let max_window = fetch_limit
+                .saturating_mul(MAX_SCAN_WIDENING)
+                .max(super::lexical::MAX_LEXICAL_SCAN_ROWS);
+            let mut window = fetch_limit;
+            let mut hydrated: HashMap<String, MemoryPayload> = HashMap::new();
+            let (scan_full, ranked) = loop {
+                let search_query = format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}]{} RETURN m.id, array_distance(m.embedding, {}) AS dist ORDER BY dist ASC, m.id ASC LIMIT {}",
+                    safe_ns, excluded_types_str, prefilter_clause, vec_str, window
+                );
 
-            let result = conn.query(&search_query)?;
-            let result_count = result.get_num_tuples() as usize;
+                let result = conn.query(&search_query)?;
+                let result_count = result.get_num_tuples() as usize;
+                let mut ranked: Vec<(String, f32)> = Vec::with_capacity(result_count);
+                for row in result {
+                    let row = row.row_result()?;
+                    let id: String = format!("{}", row[0]);
+                    let sql_distance: Option<f32> = match &row[1] {
+                        lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => Some(*f),
+                        lbug::Value::Double(d) if d.is_finite() && *d >= 0.0 => Some(*d as f32),
+                        _ => None,
+                    };
+                    // The prefilter owns the distance when active: map the exact
+                    // dot product to `1 - dot` (unit vectors), never the SQL value.
+                    let distance: f32 = if let Some(scores) = &prefilter_scores {
+                        match scores.get(&id) {
+                            Some(dot) => 1.0 - dot.clamp(-1.0, 1.0),
+                            None => continue,
+                        }
+                    } else {
+                        match sql_distance {
+                            Some(d) => d,
+                            None => continue,
+                        }
+                    };
+                    ranked.push((id, distance));
+                }
+                let scan_full = result_count >= window;
+                if !scan_full || window >= max_window || prefilter_scores.is_some() {
+                    break (scan_full, ranked);
+                }
+                let mut eligible = 0usize;
+                for page in ranked.chunks(primary_keep_cap.max(20)) {
+                    let missing: Vec<&str> = page
+                        .iter()
+                        .map(|(id, _)| id.as_str())
+                        .filter(|id| !hydrated.contains_key(*id))
+                        .collect();
+                    if !missing.is_empty() {
+                        hydrated.extend(rows_by_id(conn, Some(&namespace), missing)?);
+                    }
+                    eligible += page
+                        .iter()
+                        .filter(|(id, _)| {
+                            hydrated.get(id).is_some_and(|p| !row_filter.excludes(p, now))
+                        })
+                        .count();
+                    if eligible >= limit {
+                        break;
+                    }
+                }
+                if eligible >= limit {
+                    break (scan_full, ranked);
+                }
+                window = window.saturating_mul(2).min(max_window);
+            };
             let mut all_primaries = Vec::new();
             let mut filtered_primaries = Vec::new();
             let mut normative_count: usize = 0;
@@ -765,39 +833,25 @@ pub(super) async fn search_inner_with_prefilter(
             // for each logical id. Maps bare_id -> (generation, index in all_primaries).
             let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
 
-            let mut ranked: Vec<(String, f32)> = Vec::with_capacity(result_count);
-            for row in result {
-                let row = row.row_result()?;
-                let id: String = format!("{}", row[0]);
-                let sql_distance: Option<f32> = match &row[1] {
-                    lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => Some(*f),
-                    lbug::Value::Double(d) if d.is_finite() && *d >= 0.0 => Some(*d as f32),
-                    _ => None,
-                };
-                // The prefilter owns the distance when active: map the exact
-                // dot product to `1 - dot` (unit vectors), never the SQL value.
-                let distance: f32 = if let Some(scores) = &prefilter_scores {
-                    match scores.get(&id) {
-                        Some(dot) => 1.0 - dot.clamp(-1.0, 1.0),
-                        None => continue,
-                    }
-                } else {
-                    match sql_distance {
-                        Some(d) => d,
-                        None => continue,
-                    }
-                };
-                ranked.push((id, distance));
-            }
-
             // The loop below usually stops well before the last ranked row, so
             // whole rows are read a page at a time, as it reaches them.
             let pages = ranked.chunks(primary_keep_cap.max(20)).flat_map(|page| {
-                match rows_by_id(conn, Some(&namespace), page.iter().map(|(id, _)| id.as_str())) {
+                let missing: Vec<&str> = page
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .filter(|id| !hydrated.contains_key(*id))
+                    .collect();
+                let fetched = if missing.is_empty() {
+                    Ok(HashMap::new())
+                } else {
+                    rows_by_id(conn, Some(&namespace), missing)
+                };
+                match fetched {
                     Ok(mut rows) => page
                         .iter()
                         .filter_map(|(id, distance)| {
-                            Some(Ok((id.clone(), *distance, rows.remove(id)?)))
+                            let payload = hydrated.remove(id).or_else(|| rows.remove(id))?;
+                            Some(Ok((id.clone(), *distance, payload)))
                         })
                         .collect(),
                     Err(e) => vec![Err(e)],
@@ -1053,7 +1107,7 @@ pub(super) async fn search_inner_with_prefilter(
                 vec_rank_by_id,
                 lex_rank_by_id,
                 mode,
-                result_count >= fetch_limit,
+                scan_full,
                 active,
                 now,
             ))
@@ -1274,11 +1328,14 @@ pub(super) async fn search_inner_with_prefilter(
                         && (reaches(&active, id, payload)
                             || !(ranked || reaches(&picked_active, id, payload)))
                 });
-                // A retired node in the middle of a path invalidates only that path.
+                // A retired node in the middle of a path invalidates only that path,
+                // and so does one the caller may not read: its id would be shown.
                 let live_via: std::collections::HashSet<String> =
                     rows_by_id(conn, None, via_ids.iter().map(String::as_str))?
                         .into_iter()
-                        .filter(|(_, payload)| !is_retired_at(&payload.metadata, now))
+                        .filter(|(_, payload)| {
+                            !is_retired_at(&payload.metadata, now) && !row_filter.unreadable(payload)
+                        })
                         .map(|(id, _)| id)
                         .collect();
 
