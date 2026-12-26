@@ -834,17 +834,25 @@ def _render_module_root(info, items: list[Item], files: dict, super_imports: dic
         }
     )
     header.sort(key=lambda line: (line != "use super::*;", line))
-    # The root is never pruned: the gate conserves every base item it holds, and
-    # a root `use` cannot be listed as a removal, so an unused-import record for
-    # this file is refused before a run starts.
-    for home, names in sorted(super_imports.get(MODULE_ROOT_REL, {}).items()):
-        header.append(f"use {_module_path_parts(home)}::{{{', '.join(names)}}};")
     areas = sorted(
         rel[len(TESTS_DIR) + 1 : -len(".rs")]
         for rel in files
         if _is_prefix_dir_of(rel, TESTS_DIR)
     )
+    # The root is never pruned: the gate conserves every base item it holds, and
+    # a root `use` cannot be listed as a removal, so an unused-import record for
+    # this file is refused before a run starts. The residents therefore keep
+    # their ordinals as their keys, and a binding the split adds is a group of
+    # its own: rustfmt sorts the group an import sits in, so one appended to
+    # theirs would land ahead of a resident and renumber it, which the move gate
+    # reads as a move the split did not make.
+    appended = [
+        f"use {_module_path_parts(home)}::{{{', '.join(names)}}};"
+        for home, names in sorted(super_imports.get(MODULE_ROOT_REL, {}).items())
+    ]
     chunks = ["\n".join(header)]
+    if appended:
+        chunks.append("\n".join(appended))
     if areas:
         chunks.append("\n".join(f"mod {name};" for name in areas))
     reexports = _reexported_modules(info, items)

@@ -962,8 +962,8 @@ tokio::task_local! {
         found = set(item_keys)
         for expected in (
             "use:store::ladybug::import#1",
-            "trait:store::ladybug::RowResult",
-            "trait:store::ladybug::HygieneView",
+            "trait:store::ladybug::rows::RowResult",
+            "trait:store::ladybug::hygiene::HygieneView",
             "type:store::ladybug::turn::HolderSlot",
             "macro_call:store::ladybug::tokio::task_local!",
             "macro_call:store::ladybug::turn::tokio::task_local!",
@@ -9781,7 +9781,7 @@ class BaselineArtifactTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", scripts_job)
         self.assertIn("bash scripts/test-verify-store-split.sh", scripts_job)
         self.assertIn(
-            "python3 scripts/verify-store-split.py layout --root . --enforce-cycles\n",
+            "python3 scripts/verify-store-split.py layout --root . --enforce --enforce-cycles --config docs/features-api/store-layout.json\n",
             scripts_job,
         )
         self.assertIn(

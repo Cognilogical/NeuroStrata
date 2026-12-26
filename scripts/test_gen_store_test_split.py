@@ -959,6 +959,35 @@ class WriteLayout(WriteCase):
         root = self.text(MODULE_ROOT)
         self.assertIn("use crate::store::ladybug::LadybugStore;", root)
 
+    def test_the_parent_binding_lands_in_its_own_group_after_the_residents(self):
+        """An import appended ahead of a resident renumbers it, and the gate refuses that.
+
+        The root keeps the two `use` lines it had, so a binding the split adds
+        after them has to survive rustfmt's sort: its own group, with the
+        residents' text and therefore their ordinals untouched.
+        """
+        write(
+            self.root,
+            {
+                SIBLING_SOURCE: (
+                    "use super::*;\n\n"
+                    "#[test]\n"
+                    "fn migrates_legacy_rows() {\n"
+                    "    let _ = super::LadybugStore::count(&super::LadybugStore { count: 1 });\n"
+                    "}\n"
+                )
+            },
+        )
+        self.assertWrote(self.write_run())
+        root = self.text(MODULE_ROOT)
+        self.assertIn(
+            "use super::*;\n"
+            "use serde_json::json;\n"
+            "\n"
+            "use crate::store::ladybug::LadybugStore;\n",
+            root,
+        )
+
     def test_a_tuple_struct_field_gets_crate_visibility_on_one_line(self):
         """The longer visibility makes rustfmt wrap the list and add a comma."""
         write(

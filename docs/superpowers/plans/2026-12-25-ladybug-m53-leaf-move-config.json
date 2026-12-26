@@ -1,0 +1,129 @@
+{
+  "reason": "M5.3 shared helpers: leaf modules before the areas",
+  "items": [
+    {
+      "key": "trait:store::ladybug::RowResult",
+      "file": "src/store/ladybug/rows.rs",
+      "import": "pub_crate_use"
+    },
+    {
+      "key": "impl:store::ladybug::RowResult for Vec < lbug :: Value >::row_result",
+      "file": "src/store/ladybug/rows.rs"
+    },
+    {
+      "key": "impl:store::ladybug::< E > RowResult for std :: result :: Result < Vec < lbug :: Value > , E > where E : std :: error :: Error + Send + Sync + ' static ,::row_result",
+      "file": "src/store/ladybug/rows.rs"
+    },
+    {
+      "key": "fn:store::ladybug::parse_metadata_or_warn",
+      "file": "src/store/ladybug/rows.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    },
+    {
+      "key": "fn:store::ladybug::extract_row_updated_at_epoch",
+      "file": "src/store/ladybug/rows.rs",
+      "import": "pub_crate_use"
+    },
+    {
+      "key": "fn:store::ladybug::row_flag_true",
+      "file": "src/store/ladybug/rows.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    },
+    {
+      "key": "fn:store::ladybug::publication_version_of",
+      "file": "src/store/ladybug/rows.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    },
+    {
+      "key": "const:store::ladybug::NORMATIVE_MEMORY_TYPES",
+      "file": "src/store/ladybug/normative.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    },
+    {
+      "key": "fn:store::ladybug::normative_slot_limit",
+      "file": "src/store/ladybug/normative.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    },
+    {
+      "key": "fn:store::ladybug::reserve_normative_slots",
+      "file": "src/store/ladybug/normative.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    },
+    {
+      "key": "fn:store::ladybug::bare_id_of",
+      "file": "src/store/ladybug/rows.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    },
+    {
+      "key": "fn:store::ladybug::known_id_namespace",
+      "file": "src/store/ladybug/rows.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    },
+    {
+      "key": "fn:store::ladybug::known_path_candidate",
+      "file": "src/store/ladybug/rows.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    },
+    {
+      "key": "fn:store::ladybug::norm_path",
+      "file": "src/store/ladybug/rows.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    },
+    {
+      "key": "fn:store::ladybug::cypher_float_array",
+      "file": "src/store/ladybug/rows.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    },
+    {
+      "key": "fn:store::ladybug::escape_ladybug_string",
+      "file": "src/store/ladybug/rows.rs",
+      "import": "pub_crate_use"
+    },
+    {
+      "key": "fn:store::ladybug::is_valid_relation_name",
+      "file": "src/store/ladybug/rows.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    },
+    {
+      "key": "const:store::ladybug::QUARANTINE_NAMESPACE",
+      "file": "src/store/ladybug/rows.rs",
+      "import": "pub_use"
+    },
+    {
+      "key": "fn:store::ladybug::reject_quarantine_namespace",
+      "file": "src/store/ladybug/rows.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    },
+    {
+      "key": "fn:store::ladybug::reject_embedded_namespace",
+      "file": "src/store/ladybug/rows.rs",
+      "visibility": "pub(super)",
+      "import": "use"
+    }
+  ],
+  "file_imports": {
+    "src/store/ladybug/normative.rs": [
+      "use super::MAX_NORMATIVE_DISTANCE;",
+      "use super::bare_id_of;",
+      "use crate::traits::SearchResult;"
+    ],
+    "src/store/ladybug/rows.rs": [
+      "use anyhow::Result;",
+      "use crate::parser::ingest::split_scoped_id;",
+      "use serde_json::Value;"
+    ]
+  }
+}
