@@ -201,6 +201,10 @@
       "hash": "e1c4ed3b48d6835adde8c8827aa0487158158f0a514259c75c8d1c545bed605d"
     },
     {
+      "key": "mod:store::ladybug::tests::hygiene::restricted_metadata",
+      "hash": "e1c4ed3b48d6835adde8c8827aa0487158158f0a514259c75c8d1c545bed605d"
+    },
+    {
       "key": "mod:store::ladybug::tests::hygiene::shape_and_stamping",
       "hash": "e1c4ed3b48d6835adde8c8827aa0487158158f0a514259c75c8d1c545bed605d"
     },
@@ -1171,6 +1175,14 @@
     {
       "key": "use:store::ladybug::tests::hygiene::repair_concurrency::import#3",
       "hash": "9cce9348b569760974801eefb2f382b9a4b932d4c185da4bf841dd7f8291c994"
+    },
+    {
+      "key": "use:store::ladybug::tests::hygiene::restricted_metadata::import#1",
+      "hash": "0eca7714ec2db8a85b9c80e239d7f712a8b268fe0cd5696b60a0d62ef77c0fef"
+    },
+    {
+      "key": "use:store::ladybug::tests::hygiene::restricted_metadata::import#2",
+      "hash": "f2db36de058ad94b79d803f33e1eadbbc480049138a7cc1259214d5e8fbdae31"
     },
     {
       "key": "use:store::ladybug::tests::hygiene::shape_and_stamping::import#1",
@@ -5346,6 +5358,27 @@
       "reason": "visibility"
     },
     {
+      "from_key": "fn:store::ladybug::tests::store_busy::hygiene_tests::get_many_answers_every_spelling_and_fails_on_a_failed_alias_lookup",
+      "to_key": "fn:store::ladybug::tests::hygiene::restricted_metadata::get_many_answers_every_spelling_and_fails_on_a_failed_alias_lookup",
+      "from_hash": "c90bbb6c13e66b71ffc6ccd0c66d29441315690127257da9f3c3aa48725873cf",
+      "to_hash": "841174f985fdd4decab3dcc7a7e0557f1e3931bcdf20111b6e6750968ae1cbcf",
+      "reason": "visibility"
+    },
+    {
+      "from_key": "fn:store::ladybug::tests::store_busy::hygiene_tests::repair_hygiene_leaves_unreadable_metadata_alone",
+      "to_key": "fn:store::ladybug::tests::hygiene::restricted_metadata::repair_hygiene_leaves_unreadable_metadata_alone",
+      "from_hash": "6b15533af51affd6a73fb14cfd7d9870c4dce48b18e67e072e96d793d1e423a4",
+      "to_hash": "c812264c0dc66fe83a7f0e2593572068ffb0a8b2f4f9123c470968d2695ece85",
+      "reason": "visibility"
+    },
+    {
+      "from_key": "fn:store::ladybug::tests::store_busy::hygiene_tests::repair_hygiene_still_repairs_empty_and_null_metadata",
+      "to_key": "fn:store::ladybug::tests::hygiene::restricted_metadata::repair_hygiene_still_repairs_empty_and_null_metadata",
+      "from_hash": "6d7d48229255d878dfba3f763bb289306fcac948728faca4742dcb2bfced08fd",
+      "to_hash": "d241af0ebcbe00ad78fe83b9f925be1745d4b64a03158a929c57641a70b7d021",
+      "reason": "visibility"
+    },
+    {
       "from_key": "fn:store::ladybug::tests::store_busy::lexical_rows_read_in_batches_are_the_rows_get_returns",
       "to_key": "fn:store::ladybug::tests::lexical::batch_reads::lexical_rows_read_in_batches_are_the_rows_get_returns",
       "from_hash": "7c3734502ca4b1cfd4203283b77149c16d101646dcc4c50fd2cf6fa9907fb99e",
@@ -5795,6 +5828,11 @@
       "reason": "absent from the split tree"
     },
     {
+      "key": "mod:store::ladybug::tests::store_busy::hygiene_tests",
+      "from_hash": "1f8e0853e684001ca8a5d9890ccf041080ee86abee2ca2e3262c733d79c7168b",
+      "reason": "absent from the split tree"
+    },
+    {
       "key": "mod:store::ladybug::tests::topology",
       "from_hash": "a2b11eb60bbfed2e4e486a1f1dff815cd4df0c17392e9e1c765634c429ce245c",
       "reason": "absent from the split tree"
@@ -5837,6 +5875,16 @@
     {
       "key": "use:store::ladybug::tests::attempt::import#1",
       "from_hash": "8d91786bb813994bc0588eabac9b7dbc151abba231b6d7cbccbb8e586f6aa195",
+      "reason": "absent from the split tree"
+    },
+    {
+      "key": "use:store::ladybug::tests::store_busy::hygiene_tests::import#1",
+      "from_hash": "369b090f2368b3bd0f3ac4f6ed6a7589afdbbff3e8129f5d32f6ee140ca657fa",
+      "reason": "absent from the split tree"
+    },
+    {
+      "key": "use:store::ladybug::tests::store_busy::hygiene_tests::import#2",
+      "from_hash": "9cc58f0cdd0e691865ef647b06503f11486cdf1ed43c8fb51b85fee75978ef75",
       "reason": "absent from the split tree"
     },
     {
