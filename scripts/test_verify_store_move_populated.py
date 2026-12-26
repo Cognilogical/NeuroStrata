@@ -2847,5 +2847,54 @@ class VisibilityScopeTest(GateCase):
         self.assertEqual(code, 0, output)
 
 
+class ResidentReaderTest(GateCase):
+    """An item that lands beside a resident may override what a glob gave it."""
+
+    ROOT = "mod area;\nmod child;\n\npub fn limit() -> u32 {\n    1\n}\n"
+    AREA = "pub fn area_item() -> u32 {\n    0\n}\n"
+    LIMIT = "pub fn limit() -> u32 {\n    2\n}\n"
+    READ = "pub fn read() -> u32 {\n    limit()\n}\n"
+    MOVED = "fn:store::ladybug::area::limit"
+    MOVED_TO = "fn:store::ladybug::child::limit"
+
+    def moved_beside(self, child, root=None, area=None):
+        root = root or self.ROOT
+        base = self.make_root(
+            "base",
+            root,
+            {"area.rs": area or self.AREA + "\n" + self.LIMIT, "child.rs": child},
+        )
+        head = self.make_root(
+            "head",
+            root,
+            {"area.rs": self.AREA, "child.rs": child + "\n" + self.LIMIT},
+        )
+        return self.gate(
+            base,
+            head,
+            {self.MOVED: self.MOVED_TO},
+            {
+                "additions": self.additions(base, head, moves=(self.MOVED_TO,)),
+                "changes": [],
+            },
+        )
+
+    def test_a_moved_item_may_not_override_a_residents_glob(self):
+        code, output = self.moved_beside("use super::*;\n\n" + self.READ)
+        self.assertFails((code, output), "name shadowed", "'limit'", "child::read")
+
+    def test_nor_one_read_through_an_inner_module(self):
+        inner = "mod inner {\n    use super::*;\n\n    pub fn read() -> u32 {\n        limit()\n    }\n}\n"
+        code, output = self.moved_beside("use super::*;\n\n" + inner)
+        self.assertFails((code, output), "name shadowed", "'limit'")
+
+    def test_a_resident_that_reads_the_moved_item_through_a_glob_passes(self):
+        """The control: the glob named the moved item, so nothing changes."""
+        code, output = self.moved_beside(
+            "use super::area::*;\n\n" + self.READ, root="mod area;\nmod child;\n"
+        )
+        self.assertEqual(code, 0, output)
+
+
 if __name__ == "__main__":
     unittest.main()

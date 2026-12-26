@@ -16,7 +16,7 @@ every name the block reads has to keep the target it had. So this module holds:
   `_where_names` for the clause that reads the type it bounds);
 - the rules that compare them: `_shadow_failures`, `_trait_failures`,
   `_glob_failures`, `_name_clash` with `_resident_name_failures` and
-  `_collision_failures`, `_impl_failures`, `_impl_header_failures`,
+  `_collision_failures`, `_overridden_failures`, `_impl_failures`, `_impl_header_failures`,
   `_order_failures`, and `_vacated_failures`, which reads what a move takes out
   of a module rather than what it brings to one.
 
@@ -1145,6 +1145,44 @@ def _vacated_failures(pairs, base_scope, current_scope, current_items, current_t
                 f"{key} still reads it in {module}; bind it there again (a `use` of "
                 f"{landed}) or move the reader too"
             )
+    return failures
+
+def _overridden_failures(pairs, base_scope, current_scope, current_items, current_tokens, move):
+    """A moved item may not override the name a resident already reads.
+
+    A resident reading `limit()` through a glob compiles beside a `fn limit`
+    that lands in its module and reads the new one from then on, because an
+    item wins over a glob. No import or declaration collides, so every resident
+    reader of a moved name is resolved in both trees: where it reaches the moved
+    item now, it has to have reached it before.
+    """
+    moved_keys = {target["key"] for _, target in pairs}
+    landed = {}
+    for _, target in pairs:
+        if target["kind"] in BINDING_KINDS:
+            landed.setdefault(_leaf(target["key"]), []).append(
+                (_key_path(target["key"]), target["key"])
+            )
+    failures = []
+    for key in sorted(current_items):
+        reader = current_items[key]
+        if key in moved_keys or key not in base_scope.items or reader["kind"] == "use":
+            continue
+        for prefix, name in _reference_paths(current_tokens.get(key, [])):
+            if name not in landed:
+                continue
+            module = _resolved_module(reader["module"], prefix)
+            before = {
+                move.get(path, path) for path in base_scope.targets(name, module)
+            }
+            after = current_scope.targets(name, module)
+            for path, moved_key in landed[name]:
+                if path in after and path not in before:
+                    failures.append(
+                        f"name shadowed: {key} reads '{name}', which {moved_key} "
+                        f"binds where it lands; before the move {module} read "
+                        f"{_binding_text(module, before)}"
+                    )
     return failures
 
 def _macro_declared(items, tokens):
