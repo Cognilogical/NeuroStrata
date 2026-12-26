@@ -238,18 +238,12 @@ impl GuardValidator {
                     };
 
                     match &mut verdict {
-                        ValidateVerdict::SandboxReject {
-                            constraints: ref mut c,
-                            ..
-                        } => {
+                        ValidateVerdict::SandboxReject { constraints: c, .. } => {
                             if c.is_empty() {
                                 *c = constraints;
                             }
                         }
-                        ValidateVerdict::DeterministicReject {
-                            constraints: ref mut c,
-                            ..
-                        } => {
+                        ValidateVerdict::DeterministicReject { constraints: c, .. } => {
                             if c.is_empty() {
                                 *c = constraints;
                             }
