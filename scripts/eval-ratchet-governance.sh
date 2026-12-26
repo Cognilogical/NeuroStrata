@@ -48,14 +48,15 @@ extract_step() {
 }
 
 # Assert the exact `if:` guard line exists in a step block and precedes the run line.
+# Use exact whole-line match (-x) so a substring or mid-line match fails.
 assert_if_before_run() {
   local step_block="$1" if_line="$2" run_substr="$3" label="$4"
-  if ! grep -qF "$if_line" <<< "$step_block"; then
+  if ! grep -qxF "$if_line" <<< "$step_block"; then
     fail "$label missing exact guard line: ${if_line#"${if_line%%[![:space:]]*}"}"
     return
   fi
   local if_line_no run_line_no
-  if_line_no=$(grep -nF "$if_line" <<< "$step_block" | head -1 | cut -d: -f1)
+  if_line_no=$(grep -nxF "$if_line" <<< "$step_block" | head -1 | cut -d: -f1)
   run_line_no=$(grep -nF "$run_substr" <<< "$step_block" | head -1 | cut -d: -f1)
   if [ -z "$run_line_no" ]; then
     fail "$label missing run line containing: $run_substr"
@@ -94,8 +95,14 @@ else
     pass "ci.yml: job name is source-size-ratchet"
   fi
 
-  # Extract the source-size-ratchet job block and check within it
-  ratchet_block=$(awk '/^  source-size-ratchet:/{found=1} found{print} found && /^  [a-z]/{if (!/source-size-ratchet/) exit}' "$WORKFLOW")
+  # Extract the source-size-ratchet job block; stop ONLY at the next top-level
+  # job key (2-space-indented `key:`), never at a 2-space `#` comment inside
+  # the job — such a comment must not truncate the block and hide bypass keys.
+  # Comment lines are stripped later via ratchet_non_comment before key checks.
+  ratchet_block=$(awk '/^  source-size-ratchet:/{found=1; print; next} found && /^  [a-zA-Z0-9_-]+:/{exit} found{print}' "$WORKFLOW")
+
+  # Non-comment lines of the ratchet block (comment lines cannot carry keys).
+  ratchet_non_comment=$(grep -vE '^[[:space:]]*#' <<< "$ratchet_block" || true)
 
   # fetch-depth: 0 in the new job's checkout
   if ! grep -q 'fetch-depth: 0' <<< "$ratchet_block"; then
@@ -118,7 +125,7 @@ else
     pass "ci.yml: self-test step present"
   fi
 
-  # Classifier self-test step (M5): exact step name + exact anchored run line
+  # Classifier self-test step: exact step name + exact anchored run line
   classifier_step=$(extract_step "$ratchet_block" "Source size ratchet classifier self-test")
   if [ -z "$classifier_step" ]; then
     fail "ci.yml: could not extract 'Source size ratchet classifier self-test' step"
@@ -133,16 +140,16 @@ else
     else
       pass "ci.yml: classifier self-test step has shell: bash"
     fi
-    if grep -qE '^[[:space:]]*["'\'']?if["'\'']?[[:space:]]*:' <<< "$classifier_step"; then
+    if grep -qE '^[[:space:]]*(-[[:space:]]+)?["'\'']?if["'\'']?[[:space:]]*:' <<< "$classifier_step"; then
       fail "ci.yml: classifier self-test step must be unconditional (no if:)"
     else
       pass "ci.yml: classifier self-test step is unconditional (no if:)"
     fi
   fi
 
-  # Fleet #1022 P3: each of the 4 run: lines in source-size-ratchet must match
-  # exactly, anchored at end-of-line, so appending `|| true` or any other
-  # bypass fails.
+  # Each of the 4 run: lines in source-size-ratchet must match exactly,
+  # anchored at end-of-line, so appending `|| true` or any other bypass
+  # fails. See #1022.
   # shellcheck disable=SC2016  # literal YAML regex contains $BASE_REF
   run_line_checks=(
     '^        run: python3 -I scripts/test_verify_source_size\.py$'
@@ -181,6 +188,12 @@ else
     else
       pass "ci.yml: PR check step uses --base-ref \"origin/\$BASE_REF\""
     fi
+
+    if ! grep -qE '^        shell: bash$' <<< "$pr_check_step"; then
+      fail "ci.yml: PR check step missing 'shell: bash'"
+    else
+      pass "ci.yml: PR check step has shell: bash"
+    fi
   fi
 
   # Push no-base step: exact if: guard before run:, escaped-dot regex
@@ -198,17 +211,104 @@ else
     else
       pass "ci.yml: push no-base check present"
     fi
+
+    if ! grep -qE '^        shell: bash$' <<< "$no_base_step"; then
+      fail "ci.yml: no-base step missing 'shell: bash'"
+    else
+      pass "ci.yml: no-base step has shell: bash"
+    fi
   fi
 
-  # Fleet #1022 P3 + M5-B P2 #2: reject ANY continue-on-error key in the
-  # ratchet job — quoted, spaced, or flow YAML included — so
-  # `"continue-on-error": true`, `continue-on-error : true`,
-  # `{ name: x, continue-on-error: true }`, or `continue-on-error: ${{ true }}`
-  # all fail.
+  # Reject ANY continue-on-error key in the ratchet job — quoted, spaced, or
+  # flow YAML included — so `"continue-on-error": true`,
+  # `continue-on-error : true`, `{ name: x, continue-on-error: true }`, or
+  # `continue-on-error: ${{ true }}` all fail. See #1022.
   if grep -qE "continue-on-error[\"']?[[:space:]]*:" <<< "$ratchet_block"; then
     fail "ci.yml: source-size-ratchet job must NOT have any continue-on-error key"
   else
     pass "ci.yml: no continue-on-error key in source-size-ratchet job"
+  fi
+
+  # Reject ANY defaults: key in the ratchet job (plain, quoted, spaced, flow
+  # YAML, or dash-prefixed sequence-item) — a job-level `defaults: run:
+  # shell: "true {0}"` would silently bypass every step's shell. See #1026.
+  if grep -qE '(^[[:space:]]*-[[:space:]]+|^|[{,])[[:space:]]*["'\'']?defaults["'\'']?[[:space:]]*:' <<< "$ratchet_non_comment"; then
+    fail "ci.yml: source-size-ratchet job must NOT have any defaults: key"
+  else
+    pass "ci.yml: no defaults: key in source-size-ratchet job"
+  fi
+
+  # Reject YAML indirection — explicit keys (`? key` / `: value`), anchors
+  # (`&a`), aliases (`*a`), tags (`!str`), and merge keys (`<<:`). Must NOT
+  # false-match `!=` in `github.event_name != 'pull_request'`.
+  if grep -qE '(^[[:space:]]*(\?([[:space:]]|$)|:([[:space:]]|$)|<<[[:space:]]*:)|(^|[[:space:],{])([&*][A-Za-z0-9_-]+|![A-Za-z0-9_!<>-]+))' <<< "$ratchet_non_comment"; then
+    fail "ci.yml: source-size-ratchet job must NOT contain YAML indirection (explicit keys, anchors, aliases, tags, or merge keys)"
+  else
+    pass "ci.yml: no YAML indirection in source-size-ratchet job"
+  fi
+
+  # The only if: key lines allowed are the two expected event guards. Any
+  # extra if: (on the job, on Checkout, on a self-test step, a duplicate, or
+  # a dash-prefixed sequence-item key) fails. See #1026.
+  if_lines=$(grep -E '(^[[:space:]]*-[[:space:]]+|^|[{,])[[:space:]]*["'\'']?if["'\'']?[[:space:]]*:' <<< "$ratchet_non_comment" || true)
+  expected_if_lines="        if: github.event_name == 'pull_request'
+        if: github.event_name != 'pull_request'"
+  if [ "$if_lines" != "$expected_if_lines" ]; then
+    fail "ci.yml: source-size-ratchet job must have exactly the 2 expected if: guards; got: $(echo "$if_lines" | tr '\n' '|')"
+  else
+    pass "ci.yml: exactly the 2 expected if: guards present"
+  fi
+
+  # Every shell: key line must be exactly `        shell: bash` (4
+  # occurrences). A `shell: "true {0}"` replacement, duplicate, quoted/flow
+  # variant, or dash-prefixed sequence-item key fails. See #1026.
+  shell_lines=$(grep -E '(^[[:space:]]*-[[:space:]]+|^|[{,])[[:space:]]*["'\'']?shell["'\'']?[[:space:]]*:' <<< "$ratchet_non_comment" || true)
+  expected_shell_lines="        shell: bash
+        shell: bash
+        shell: bash
+        shell: bash"
+  if [ "$shell_lines" != "$expected_shell_lines" ]; then
+    fail "ci.yml: source-size-ratchet job must have exactly 4 '        shell: bash' lines; got: $(echo "$shell_lines" | tr '\n' '|')"
+  else
+    pass "ci.yml: exactly 4 'shell: bash' lines present"
+  fi
+
+  # Enforce exactly the 4 expected run: key lines, in order. A duplicate
+  # `run: true`, any extra/missing run: key, or a dash-prefixed
+  # sequence-item key fails.
+  run_key_lines=$(grep -E '(^[[:space:]]*-[[:space:]]+|^|[{,])[[:space:]]*["'\'']?run["'\'']?[[:space:]]*:' <<< "$ratchet_non_comment" || true)
+  # shellcheck disable=SC2016  # literal YAML text contains $BASE_REF
+  expected_run_key_lines='        run: python3 -I scripts/test_verify_source_size.py
+        run: python3 -I scripts/classify-ratchet-prs.py --self-test
+        run: python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/$BASE_REF"
+        run: python3 -I scripts/verify-source-size.py --root . --baseline docs/features-api/source-size-baseline.tsv'
+  if [ "$run_key_lines" != "$expected_run_key_lines" ]; then
+    fail "ci.yml: source-size-ratchet job must have exactly the 4 expected run: lines; got: $(echo "$run_key_lines" | tr '\n' '|')"
+  else
+    pass "ci.yml: exactly the 4 expected run: lines present"
+  fi
+
+  # The self-test step must carry `shell: bash`, its exact anchored run:
+  # line, and zero if: keys (it must be unconditional). See #1026.
+  self_test_step=$(extract_step "$ratchet_block" "Source size ratchet self-test")
+  if [ -z "$self_test_step" ]; then
+    fail "ci.yml: could not extract 'Source size ratchet self-test' step"
+  else
+    if ! grep -qE '^        shell: bash$' <<< "$self_test_step"; then
+      fail "ci.yml: self-test step missing 'shell: bash'"
+    else
+      pass "ci.yml: self-test step has shell: bash"
+    fi
+    if ! grep -qE '^        run: python3 -I scripts/test_verify_source_size\.py$' <<< "$self_test_step"; then
+      fail "ci.yml: self-test step missing exact anchored run line"
+    else
+      pass "ci.yml: self-test step has exact anchored run line"
+    fi
+    if grep -qE '(^[[:space:]]*-[[:space:]]+|^|[{,])[[:space:]]*["'\'']?if["'\'']?[[:space:]]*:' <<< "$self_test_step"; then
+      fail "ci.yml: self-test step must be unconditional (no if:)"
+    else
+      pass "ci.yml: self-test step is unconditional (no if:)"
+    fi
   fi
 
   # Ratchet steps must NOT be inside the scripts: job

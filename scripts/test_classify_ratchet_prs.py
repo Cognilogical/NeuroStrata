@@ -118,6 +118,16 @@ class ClassifierTestCase(unittest.TestCase):
         self.assertOk(result)
         return json.loads(result.stdout)
 
+    def _run_single_pr(self, number, title, head_ref, head):
+        """Run the classifier for one PR; return its result dict."""
+        report = self.parse_json(
+            self.run_classifier(
+                [{"number": number, "title": title, "head_ref": head_ref,
+                  "head_sha": head, "commits": [head]}]
+            )
+        )
+        return report["prs"][0]
+
     # -- base repo fixture -------------------------------------------------
 
     def make_base(self):
@@ -144,12 +154,7 @@ class ClassifierTestCase(unittest.TestCase):
         head = self.commit_all("touch small")
         self.git("checkout", "main")
 
-        report = self.parse_json(
-            self.run_classifier(
-                [{"number": 10, "title": "clean", "head_ref": "pr-clean", "head_sha": head, "commits": [head]}]
-            )
-        )
-        pr = report["prs"][0]
+        pr = self._run_single_pr(10, "clean", "pr-clean", head)
         self.assertEqual(pr["number"], 10)
         self.assertEqual(pr["classification"], "clean")
         self.assertEqual(pr["net_listed_growth"], 0)
@@ -163,12 +168,7 @@ class ClassifierTestCase(unittest.TestCase):
         head = self.commit_all("shrink and lower")
         self.git("checkout", "main")
 
-        report = self.parse_json(
-            self.run_classifier(
-                [{"number": 11, "title": "clean shrink", "head_ref": "pr-clean-shrink", "head_sha": head, "commits": [head]}]
-            )
-        )
-        pr = report["prs"][0]
+        pr = self._run_single_pr(11, "clean shrink", "pr-clean-shrink", head)
         self.assertEqual(pr["classification"], "clean")
         self.assertEqual(pr["net_listed_growth"], 0)
 
@@ -180,12 +180,7 @@ class ClassifierTestCase(unittest.TestCase):
         head = self.commit_all("grow listed")
         self.git("checkout", "main")
 
-        report = self.parse_json(
-            self.run_classifier(
-                [{"number": 20, "title": "growth", "head_ref": "pr-growth", "head_sha": head, "commits": [head]}]
-            )
-        )
-        pr = report["prs"][0]
+        pr = self._run_single_pr(20, "growth", "pr-growth", head)
         self.assertEqual(pr["classification"], "listed-growth")
         self.assertEqual(pr["net_listed_growth"], 15)
         growths = {g["path"]: g for g in pr["listed_growths"]}
@@ -201,12 +196,7 @@ class ClassifierTestCase(unittest.TestCase):
         head = self.commit_all("shrink without lowering baseline")
         self.git("checkout", "main")
 
-        report = self.parse_json(
-            self.run_classifier(
-                [{"number": 30, "title": "unlowered", "head_ref": "pr-unlowered", "head_sha": head, "commits": [head]}]
-            )
-        )
-        pr = report["prs"][0]
+        pr = self._run_single_pr(30, "unlowered", "pr-unlowered", head)
         self.assertEqual(pr["classification"], "unlowered-shrink")
         self.assertTrue(pr["unlowered_shrinks"])
         shrink = pr["unlowered_shrinks"][0]
@@ -221,12 +211,7 @@ class ClassifierTestCase(unittest.TestCase):
         head = self.commit_all("add oversize")
         self.git("checkout", "main")
 
-        report = self.parse_json(
-            self.run_classifier(
-                [{"number": 40, "title": "oversize", "head_ref": "pr-oversize", "head_sha": head, "commits": [head]}]
-            )
-        )
-        pr = report["prs"][0]
+        pr = self._run_single_pr(40, "oversize", "pr-oversize", head)
         self.assertEqual(pr["classification"], "new-oversize")
         overs = [o["path"] for o in pr["new_oversize_files"]]
         self.assertIn("src/new_huge.py", overs)
@@ -408,12 +393,7 @@ class ClassifierTestCase(unittest.TestCase):
         head = self.commit_all("grow big_a")
         self._advance_main_shrink_big_a(3150)
 
-        report = self.parse_json(
-            self.run_classifier(
-                [{"number": 51, "title": "stale growth", "head_ref": "pr-stale-growth", "head_sha": head, "commits": [head]}]
-            )
-        )
-        pr = report["prs"][0]
+        pr = self._run_single_pr(51, "stale growth", "pr-stale-growth", head)
         self.assertEqual(pr["classification"], "listed-growth")
         self.assertTrue(pr["needs_rebase"])
         self.assertEqual(pr["net_listed_growth"], 20)
@@ -431,12 +411,7 @@ class ClassifierTestCase(unittest.TestCase):
         self.write("src/big_a.py", 3250)
         self.write_baseline([("src/big_a.py", 3250), ("src/big_b.py", 3100)])
         self.commit_all("main lands same change")
-        report = self.parse_json(
-            self.run_classifier(
-                [{"number": 52, "title": "identical", "head_ref": "pr-identical", "head_sha": head, "commits": [head]}]
-            )
-        )
-        pr = report["prs"][0]
+        pr = self._run_single_pr(52, "identical", "pr-identical", head)
         self.assertEqual(pr["classification"], "clean")
         self.assertEqual(pr["net_listed_growth"], 0)
         self.assertTrue(pr["needs_rebase"])
@@ -1606,10 +1581,10 @@ sys.exit(1)
         (side / "src" / "small.py").write_text("x\n" * 20)
         self.assertTrue((side / "src" / "small.py").is_file())
 
-    # -- Fleet review findings (TDD red-first) ------------------------------
+    # -- Review findings (TDD red-first) -------------------------------------
 
     def test_self_test_flag_invokes_test_suite_and_fails_closed_if_missing(self):
-        # Fleet P2 #A: #1022's eval-ratchet-governance.sh runs
+        # #1022's eval-ratchet-governance.sh runs
         # `python3 -I scripts/classify-ratchet-prs.py --self-test`, which
         # currently exits 2 (unrecognized arguments). Add a --self-test flag
         # that invokes the test suite via subprocess and propagates its exit
@@ -1647,7 +1622,7 @@ sys.exit(1)
         self.assertIn("FAIL", stderr_buf.getvalue())
 
     def test_stale_pr_independent_shrinks_project_row_and_stay_clean(self):
-        # Fleet P2 #B: when both main and a stale PR independently shrink the
+        # When both main and a stale PR independently shrink the
         # same listed file, the row projection must match the measured
         # projection (base + head - merge_base) instead of copying the head
         # row verbatim, which falsely reports policy-violation.
@@ -1760,7 +1735,7 @@ sys.exit(1)
             )
 
     def test_read_baseline_text_at_ref_fails_closed_on_git_error(self):
-        # Fleet P3 #C: read_baseline_text_at_ref currently swallows real git
+        # read_baseline_text_at_ref currently swallows real git
         # errors (rc != 0 from ls-tree, or FailClosed from git show) and
         # returns None, silently disabling rules 6-8. It must fail closed.
         import importlib.util
@@ -1791,10 +1766,10 @@ sys.exit(1)
                         mod.read_baseline_text_at_ref(self.repo, "abc123", "baseline.tsv")
 
 
-    # -- Fleet #1023 P3: stale-rename wave-order fix (TDD red-first) ---------
+    # -- Stale-rename wave-order fix (#1023, TDD red-first) ------------------
 
     def test_stale_pr_editing_file_renamed_on_main_reports_stale_base_path(self):
-        # Fleet #1023 P3: src/big.rs 4000 lines (row 4000); PR appends 50
+        # #1023: src/big.rs 4000 lines (row 4000); PR appends 50
         # lines (head 4050); main renames src/big.rs -> src/big2.rs and moves
         # the row. The stale PR edits a path that no longer exists on base,
         # so the rebased projection cannot be verified — must NOT be clean.
@@ -1813,13 +1788,7 @@ sys.exit(1)
         self.write_baseline([("src/big2.rs", 4000)])
         self.commit_all("main renames big.rs -> big2.rs, moves row")
 
-        report = self.parse_json(
-            self.run_classifier(
-                [{"number": 970, "title": "stale rename", "head_ref": "pr-stale-rename",
-                  "head_sha": head, "commits": [head]}]
-            )
-        )
-        pr = report["prs"][0]
+        pr = self._run_single_pr(970, "stale rename", "pr-stale-rename", head)
         self.assertTrue(pr["needs_rebase"])
         self.assertNotEqual(
             pr["classification"], "clean",
@@ -1838,7 +1807,7 @@ sys.exit(1)
         )
 
     def test_stale_pr_deleting_file_renamed_on_main_stays_clean(self):
-        # Fleet #1023 control: a stale PR that ALSO deletes the file main
+        # #1023 control: a stale PR that ALSO deletes the file main
         # renamed away remains clean — the post-rebase state has no big.rs
         # on either side, so there is nothing unverifiable.
         self.git("checkout", "-B", "main")
@@ -1857,13 +1826,7 @@ sys.exit(1)
         self.write_baseline([("src/big2.rs", 4000)])
         self.commit_all("main renames big.rs -> big2.rs, moves row")
 
-        report = self.parse_json(
-            self.run_classifier(
-                [{"number": 971, "title": "stale delete", "head_ref": "pr-stale-delete",
-                  "head_sha": head, "commits": [head]}]
-            )
-        )
-        pr = report["prs"][0]
+        pr = self._run_single_pr(971, "stale delete", "pr-stale-delete", head)
         self.assertTrue(pr["needs_rebase"])
         self.assertEqual(
             pr["classification"], "clean",
@@ -1872,7 +1835,7 @@ sys.exit(1)
         )
 
     def test_stale_pr_leaving_deleted_on_main_file_untouched_stays_clean(self):
-        # Fleet #1023 control: a stale PR that does NOT touch a file main
+        # #1023 control: a stale PR that does NOT touch a file main
         # deleted remains clean — the file is not in `changed`, so it cannot
         # be a stale moved path.
         self.git("checkout", "-B", "main")
@@ -1891,13 +1854,7 @@ sys.exit(1)
         self.write_baseline([])
         self.commit_all("main deletes big.rs and removes row")
 
-        report = self.parse_json(
-            self.run_classifier(
-                [{"number": 972, "title": "stale untouched", "head_ref": "pr-stale-untouched",
-                  "head_sha": head, "commits": [head]}]
-            )
-        )
-        pr = report["prs"][0]
+        pr = self._run_single_pr(972, "stale untouched", "pr-stale-untouched", head)
         self.assertTrue(pr["needs_rebase"])
         self.assertEqual(
             pr["classification"], "clean",
@@ -1906,7 +1863,7 @@ sys.exit(1)
         )
 
     def test_stale_pr_adding_brand_new_file_is_clean(self):
-        # M5-B P3 #4 case (c): a stale PR that adds a brand-new measured file
+        # Case (c): a stale PR that adds a brand-new measured file
         # (absent at merge-base and on base) is NOT a stale base path — the
         # file never existed at merge-base, so there is nothing unverifiable.
         self.git("checkout", "-B", "main")
@@ -1923,13 +1880,7 @@ sys.exit(1)
         self.write("src/other.rs", 5)
         self.commit_all("main advances independently")
 
-        report = self.parse_json(
-            self.run_classifier(
-                [{"number": 973, "title": "stale newfile", "head_ref": "pr-stale-newfile",
-                  "head_sha": head, "commits": [head]}]
-            )
-        )
-        pr = report["prs"][0]
+        pr = self._run_single_pr(973, "stale newfile", "pr-stale-newfile", head)
         self.assertTrue(pr["needs_rebase"])
         self.assertEqual(
             pr["classification"], "clean",
@@ -1943,7 +1894,7 @@ sys.exit(1)
         )
 
     def test_stale_pr_editing_non_measured_file_renamed_on_main_is_clean(self):
-        # M5-B P3 #4 case (d): a stale PR that edits a non-measured .md file
+        # Case (d): a stale PR that edits a non-measured .md file
         # which main renamed away is NOT a stale base path — .md is not a
         # measured extension, so the ratchet never tracks it.
         self.git("checkout", "-B", "main")
@@ -1961,13 +1912,7 @@ sys.exit(1)
         self.git("mv", "docs/guide.md", "docs/manual.md")
         self.commit_all("main renames guide.md -> manual.md")
 
-        report = self.parse_json(
-            self.run_classifier(
-                [{"number": 974, "title": "stale md", "head_ref": "pr-stale-md",
-                  "head_sha": head, "commits": [head]}]
-            )
-        )
-        pr = report["prs"][0]
+        pr = self._run_single_pr(974, "stale md", "pr-stale-md", head)
         self.assertTrue(pr["needs_rebase"])
         self.assertEqual(
             pr["classification"], "clean",
@@ -1979,6 +1924,61 @@ sys.exit(1)
             f"non-measured .md must NOT be flagged as stale base path; "
             f"got: {pr.get('violations')}",
         )
+
+    # -- Stale PR edits file whose merge-base baseline row main removed (#1026) --
+
+    def test_stale_pr_removed_row_on_base_reports_stale_base_path(self):
+        # (mb_files, mb_rows, pr_files, pr_rows, base_files, base_rows, expected, stale)
+        split_base = ([("src/big.rs", 100), ("src/big_x.rs", 3900)], [("src/big_x.rs", 3900)])
+        cases = [
+            ([("src/big.rs", 4000)], [("src/big.rs", 4000)],
+             [("src/big.rs", 4050)], None, *split_base, "policy-violation", True),
+            ([("src/big.rs", 4000)], [("src/big.rs", 4000)],
+             [("src/big.rs", 3900)], [("src/big.rs", 3900)], *split_base, "policy-violation", True),
+            ([("src/big.rs", 4000), ("src/other.rs", 10)], [("src/big.rs", 4000)],
+             [("src/other.rs", 20)], None, *split_base, "clean", False),
+            ([("src/big.rs", 4000)], [("src/big.rs", 4000)],
+             [("src/big.rs", 100), ("src/big_x.rs", 3900)], [("src/big_x.rs", 3900)],
+             *split_base, "clean", False),
+            ([("src/small.rs", 500)], [],
+             [("src/small.rs", 550)], None, [("src/small.rs", 100)], [], "clean", False),
+            # new-oversize precedence: mb has src/big.rs at 3050 (row 3050);
+            # main shrinks to 2980 and removes the row; stale PR appends +50
+            # (3100). Projected: 2980 + 3100 - 3050 = 3030 >= 3000, so the
+            # classification is "new-oversize" (which takes precedence over
+            # "policy-violation") while still emitting a stale base path
+            # violation naming src/big.rs.
+            ([("src/big.rs", 3050)], [("src/big.rs", 3050)],
+             [("src/big.rs", 3100)], None, [("src/big.rs", 2980)], [],
+             "new-oversize", True),
+        ]
+        for i, (mb, mb_r, pr_f, pr_r, base, base_r, expected, stale) in enumerate(cases):
+            with self.subTest(case=i):
+                # Fresh per-subtest repo directory eliminates the fixture
+                # leak from `read-tree --empty` + `clean -fdxq`.
+                self.repo = self.root / f"case{i}"
+                self.repo.mkdir()
+                self.baseline = self.repo / "baseline.tsv"
+                self.git("init", "-q")
+                self.git("config", "user.email", "fixture@example.invalid")
+                self.git("config", "user.name", "fixture")
+                self.git("checkout", "-B", "main")
+                for f, n in mb: self.write(f, n)
+                self.write_baseline(mb_r)
+                self.git("add", "-A"); self.commit("mb")
+                self.git("checkout", "-B", "pr")
+                for f, n in pr_f: self.write(f, n)
+                if pr_r is not None: self.write_baseline(pr_r)
+                head = self.commit_all("pr")
+                self.git("checkout", "main")
+                for f, n in base: self.write(f, n)
+                self.write_baseline(base_r)
+                self.commit_all("base")
+                pr = self._run_single_pr(980 + i, f"c{i}", "pr", head)
+                self.assertTrue(pr["needs_rebase"])
+                self.assertEqual(pr["classification"], expected)
+                if stale:
+                    self.assertTrue(any("stale base path" in v and "src/big.rs" in v for v in pr["violations"]))
 
 
 if __name__ == "__main__":

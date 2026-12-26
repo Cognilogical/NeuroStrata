@@ -439,8 +439,9 @@ def _extract_job_block(text, job_id):
         return ""
     block = [lines[start]]
     for line in lines[start + 1:]:
-        # Next top-level job starts at 2-space indent with a non-space char
-        if line.startswith("  ") and not line.startswith("    ") and line.strip():
+        # Stop ONLY at the next top-level job key (2-space indent, key: value).
+        # A 2-space `#` comment inside the job must NOT truncate the block.
+        if re.match(r"^  [A-Za-z0-9_-]+:", line):
             break
         block.append(line)
     return "\n".join(block)
@@ -495,38 +496,126 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
     # contract tests and the mutant-rejection test call these exact methods,
     # so a regex literal can never drift between them.
 
+    def _non_comment_lines(self, block):
+        """Return the lines of block with comment lines stripped."""
+        return [line for line in block.splitlines() if not line.lstrip().startswith("#")]
+
     def _assert_no_continue_on_error_key(self, block):
-        """Fleet #1022 P3 + M5-B P2 #2: reject ANY continue-on-error key
-        (quoted, spaced, or flow YAML included), so
-        `"continue-on-error": true`, `continue-on-error : true`,
-        `{ name: x, continue-on-error: true }`, or `continue-on-error: ${{ true }}`
-        all fail."""
+        """Reject ANY continue-on-error key (quoted, spaced, or flow YAML
+        included), so `"continue-on-error": true`,
+        `continue-on-error : true`, `{ name: x, continue-on-error: true }`,
+        or `continue-on-error: ${{ true }}` all fail. See #1022."""
         self.assertNotRegex(
             block, r"""continue-on-error["']?\s*:""",
             "source-size-ratchet job must not contain any continue-on-error key",
         )
 
-    def _assert_classifier_step_valid(self, block):
-        """M5: the classifier self-test step must exist with its exact run
-        line, `shell: bash`, and no `if:` guard (it must be unconditional)."""
-        step = _extract_step_block(block, "Source size ratchet classifier self-test")
-        self.assertTrue(
-            step,
-            "could not extract 'Source size ratchet classifier self-test' step",
-        )
-        self.assertRegex(
-            step, r"(?m)^        shell: bash$",
-            "classifier self-test step missing 'shell: bash'",
-        )
-        self.assertRegex(
-            step,
-            r"(?m)^        run: python3 -I scripts/classify-ratchet-prs\.py --self-test$",
-            "classifier self-test step missing exact run line",
-        )
+    def _assert_no_defaults_key(self, block):
+        """Reject ANY defaults: key on the job (plain, quoted, spaced, flow
+        YAML, or dash-prefixed sequence-item), so a job-level
+        `defaults: run: shell: "true {0"}` bypass fails. See #1026."""
         self.assertNotRegex(
-            step, r"""(?m)^\s*["']?if["']?\s*:""",
-            "classifier self-test step must be unconditional (no if:)",
+            "\n".join(self._non_comment_lines(block)),
+            r"""(?m)(?:^\s*(?:-\s+)?|[{,]\s*)["']?defaults["']?\s*:""",
+            "source-size-ratchet job must not contain any defaults key",
         )
+
+    def _assert_no_yaml_indirection(self, block):
+        """Reject YAML explicit keys (`? key` / `: value`), anchors (`&a`),
+        aliases (`*a`), tags (`!str`), and merge keys (`<<:`). These
+        indirection mechanisms can smuggle bypass keys past line-anchored
+        regex checks. Must NOT false-match `!=` in
+        `github.event_name != 'pull_request'`."""
+        self.assertNotRegex(
+            "\n".join(self._non_comment_lines(block)),
+            r"(?m)(?:^\s*(?:\?(?:\s|$)|:(?:\s|$)|<<\s*:)|(?:^|[\s,{])(?:[&*][A-Za-z0-9_-]+|![A-Za-z0-9_!<>-]+))",
+            "source-size-ratchet job must not contain YAML indirection "
+            "(explicit keys, anchors, aliases, tags, or merge keys)",
+        )
+
+    def _assert_only_expected_if_keys(self, block):
+        """The only if: keys allowed in the job are the two expected event
+        guards on the check steps. Any extra if: (on the job, on Checkout,
+        on a self-test step, a duplicate, a flow-YAML mid-line key like
+        `- { name: x, if: false }`, or a dash-prefixed sequence-item key
+        like `      - if: false`) fails. See #1026."""
+        if_lines = [
+            line for line in self._non_comment_lines(block)
+            if re.search(r"""(?:^\s*(?:-\s+)?|[{,]\s*)["']?if["']?\s*:""", line)
+        ]
+        self.assertEqual(
+            if_lines,
+            ["        if: github.event_name == 'pull_request'",
+             "        if: github.event_name != 'pull_request'"],
+            "source-size-ratchet job must have exactly the 2 expected if: guards",
+        )
+
+    def _assert_all_run_steps_use_bash_shell(self, block):
+        """Every shell: key line in the job must be exactly
+        `        shell: bash` (4 occurrences), every run: key line must be
+        exactly one of the 4 expected run: lines (no duplicate `run: true`),
+        each run step must carry `shell: bash` and its exact anchored run:
+        line, and both self-test steps must be unconditional (no if: key).
+        Flow-YAML mid-line keys and dash-prefixed sequence-item keys are
+        caught via re.search. See #1026."""
+        shell_lines = [
+            line for line in self._non_comment_lines(block)
+            if re.search(r"""(?:^\s*(?:-\s+)?|[{,]\s*)["']?shell["']?\s*:""", line)
+        ]
+        self.assertEqual(
+            shell_lines, ["        shell: bash"] * 4,
+            "source-size-ratchet job must have exactly 4 '        shell: bash' lines",
+        )
+        # Enforce exactly the 4 expected run: key lines, in order.
+        # A duplicate `run: true` or any extra/missing run: key fails.
+        run_lines = [
+            line for line in self._non_comment_lines(block)
+            if re.search(r"""(?:^\s*(?:-\s+)?|[{,]\s*)["']?run["']?\s*:""", line)
+        ]
+        self.assertEqual(
+            run_lines,
+            [
+                "        run: python3 -I scripts/test_verify_source_size.py",
+                "        run: python3 -I scripts/classify-ratchet-prs.py --self-test",
+                '        run: python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/$BASE_REF"',
+                "        run: python3 -I scripts/verify-source-size.py --root . --baseline docs/features-api/source-size-baseline.tsv",
+            ],
+            "source-size-ratchet job must have exactly the 4 expected run: lines",
+        )
+        expected = [
+            ("Source size ratchet self-test",
+             r"(?m)^        run: python3 -I scripts/test_verify_source_size\.py$"),
+            ("Source size ratchet classifier self-test",
+             r"(?m)^        run: python3 -I scripts/classify-ratchet-prs\.py --self-test$"),
+            ("Source size ratchet check",
+             r'(?m)^        run: python3 -I scripts/verify-source-size\.py ci --root \. --baseline docs/features-api/source-size-baseline\.tsv --base-ref "origin/\$BASE_REF"$'),
+            ("Source size ratchet check (no base)",
+             r"(?m)^        run: python3 -I scripts/verify-source-size\.py --root \. --baseline docs/features-api/source-size-baseline\.tsv$"),
+        ]
+        for step_name, run_pattern in expected:
+            step = _extract_step_block(block, step_name)
+            self.assertTrue(step, f"could not extract '{step_name}' step")
+            self.assertRegex(
+                step, r"(?m)^        shell: bash$",
+                f"'{step_name}' step missing 'shell: bash'",
+            )
+            self.assertRegex(
+                step, run_pattern,
+                f"'{step_name}' step missing exact anchored run line",
+            )
+        for step_name in ("Source size ratchet self-test",
+                          "Source size ratchet classifier self-test"):
+            step = _extract_step_block(block, step_name)
+            self.assertNotRegex(
+                step, r"""(?m)^\s*["']?if["']?\s*:""",
+                f"'{step_name}' step must be unconditional (no if:)",
+            )
+
+    def _assert_classifier_step_valid(self, block):
+        """The classifier self-test step must exist with its exact run
+        line, `shell: bash`, and no `if:` guard. Delegates to the shared
+        all-run-steps assertion (zero duplicated regexes)."""
+        self._assert_all_run_steps_use_bash_shell(block)
 
     def _mutant_text(self, anchor, mutant_line):
         """Return a copy of self.text with mutant_line injected immediately
@@ -537,6 +626,32 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
                 lines.insert(i + 1, mutant_line)
                 return "\n".join(lines) + "\n"
         raise AssertionError(f"mutant anchor line not found in ci.yml: {anchor!r}")
+
+    def _replace_in_step(self, step_name, old, new):
+        """Return a copy of self.text with `old` replaced by `new` inside the
+        named step block of the source-size-ratchet job (first occurrence)."""
+        block = _extract_job_block(self.text, "source-size-ratchet")
+        step = _extract_step_block(block, step_name)
+        if not step:
+            raise AssertionError(f"step not found: {step_name!r}")
+        if old not in step:
+            raise AssertionError(f"{old!r} not found in step {step_name!r}")
+        new_step = step.replace(old, new, 1)
+        return self.text.replace(step, new_step, 1)
+
+    def _remove_line_in_step(self, step_name, line):
+        """Return a copy of self.text with the exact `line` removed from the
+        named step block of the source-size-ratchet job."""
+        block = _extract_job_block(self.text, "source-size-ratchet")
+        step = _extract_step_block(block, step_name)
+        if not step:
+            raise AssertionError(f"step not found: {step_name!r}")
+        lines = step.splitlines()
+        if line not in lines:
+            raise AssertionError(f"{line!r} not found in step {step_name!r}")
+        lines.remove(line)
+        new_step = "\n".join(lines)
+        return self.text.replace(step, new_step, 1)
 
     def test_ci_workflow_has_dedicated_source_size_ratchet_job(self):
         # Top-level job exists
@@ -574,7 +689,8 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
         self.assertIn('--base-ref "origin/$BASE_REF"', pr_step,
                       "PR check step must pass --base-ref \"origin/$BASE_REF\"")
 
-        # Push no-base step: exact if: guard before run:, escaped-dot regex
+        # Push no-base step: exact if: guard before run:. The exact run: line
+        # is already enforced by _assert_all_run_steps_use_bash_shell.
         no_base_step = _extract_step_block(block, "Source size ratchet check (no base)")
         self.assertTrue(no_base_step,
                         "could not extract 'Source size ratchet check (no base)' step")
@@ -584,40 +700,27 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
             "verify-source-size.py --root",
             "no-base step",
         )
-        self.assertRegex(no_base_step,
-                         r"verify-source-size\.py --root \. --baseline "
-                         r"docs/features-api/source-size-baseline\.tsv\s*$",
-                         "no-base step missing push no-base check")
 
-        # Fleet #1022 P3 + M5-B P2 #2: reject ANY continue-on-error key
+        # Shared production helpers — single source of truth for every wiring
+        # regex. The same methods are called by the mutant-rejection tests.
+        # See #1022 and #1026.
         self._assert_no_continue_on_error_key(block)
-
-        # Fleet #1022 P3: each run: line in source-size-ratchet must match
-        # exactly, anchored at end-of-line, so appending `|| true` or any
-        # other bypass fails.
-        expected_runs = [
-            r"^        run: python3 -I scripts/test_verify_source_size\.py$",
-            r"^        run: python3 -I scripts/classify-ratchet-prs\.py --self-test$",
-            r'^        run: python3 -I scripts/verify-source-size\.py ci --root \. --baseline docs/features-api/source-size-baseline\.tsv --base-ref "origin/\$BASE_REF"$',
-            r"^        run: python3 -I scripts/verify-source-size\.py --root \. --baseline docs/features-api/source-size-baseline\.tsv$",
-        ]
-        for pattern in expected_runs:
-            self.assertRegex(
-                block, "(?m)" + pattern,
-                f"source-size-ratchet job missing exact anchored run line: {pattern}",
-            )
+        self._assert_no_defaults_key(block)
+        self._assert_no_yaml_indirection(block)
+        self._assert_only_expected_if_keys(block)
+        self._assert_all_run_steps_use_bash_shell(block)
 
     def test_ci_workflow_has_classifier_self_test_step(self):
-        """M5: the classifier self-test step must exist with its exact run line."""
+        """The classifier self-test step must exist with its exact run line."""
         block = _extract_job_block(self.text, "source-size-ratchet")
         self.assertTrue(block, "could not extract source-size-ratchet job block")
         self._assert_classifier_step_valid(block)
 
     def test_ci_workflow_rejects_continue_on_error_and_if_mutants(self):
-        """M5-B P2 #2 mutant regression: injecting any continue-on-error key
-        into the source-size-ratchet job, or any if: guard into the classifier
-        self-test step, must make the SAME production assertion code used by
-        the positive contract tests raise AssertionError."""
+        """Mutant regression: injecting any continue-on-error key into the
+        source-size-ratchet job, or any if: guard into the classifier self-test
+        step, must make the SAME production assertion code used by the positive
+        contract tests raise AssertionError. See #1022."""
         job_anchor = "      - name: Source size ratchet self-test"
         step_anchor = "      - name: Source size ratchet classifier self-test"
 
@@ -652,6 +755,225 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
                 self.assertTrue(block, "could not extract job block from mutant")
                 with self.assertRaises(AssertionError):
                     self._assert_classifier_step_valid(block)
+
+    def test_ci_workflow_rejects_inner_comment_truncation_mutants(self):
+        """A 2-space `#` comment inside the job must NOT truncate job-block
+        extraction: bypass keys hidden after such a comment must still land
+        in the extracted block and be caught by the same production assertion
+        helpers. See #1026."""
+        anchor = "      - name: Source size ratchet self-test"
+
+        with self.subTest(mutant="inner-comment-continue-on-error"):
+            mutated = self._mutant_text(
+                anchor, "  # inner comment\n        continue-on-error: true"
+            )
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            self.assertTrue(block, "could not extract job block from mutant")
+            self.assertIn(
+                "        continue-on-error: true", block,
+                "job block truncated at 2-space '#' comment; bypass key lost",
+            )
+            with self.assertRaises(AssertionError):
+                self._assert_no_continue_on_error_key(block)
+
+        with self.subTest(mutant="inner-comment-if-false"):
+            mutated = self._mutant_text(
+                anchor, "  # inner comment\n        if: false"
+            )
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            self.assertTrue(block, "could not extract job block from mutant")
+            self.assertIn(
+                "        if: false", block,
+                "job block truncated at 2-space '#' comment; bypass key lost",
+            )
+            with self.assertRaises(AssertionError):
+                self._assert_only_expected_if_keys(block)
+
+    def test_ci_workflow_rejects_shell_defaults_and_if_mutants(self):
+        """All surviving edits plus bypass variants must make the SAME
+        production assertion helpers used by the positive contract test
+        raise AssertionError. See #1026."""
+        run_steps = [
+            "Source size ratchet self-test",
+            "Source size ratchet classifier self-test",
+            "Source size ratchet check",
+            "Source size ratchet check (no base)",
+        ]
+
+        # -- shell: "true {0}" replacing shell: bash on each run step --
+        for step_name in run_steps:
+            with self.subTest(mutant=f"shell-replace:{step_name}"):
+                mutated = self._replace_in_step(
+                    step_name, "        shell: bash", '        shell: "true {0}"'
+                )
+                block = _extract_job_block(mutated, "source-size-ratchet")
+                with self.assertRaises(AssertionError):
+                    self._assert_all_run_steps_use_bash_shell(block)
+
+        # -- Duplicate shell alongside shell: bash, quoted/flow --
+        for step_name in run_steps:
+            with self.subTest(mutant=f"shell-duplicate:{step_name}"):
+                mutated = self._mutant_text(
+                    f"      - name: {step_name}", '        shell: "true {0}"'
+                )
+                block = _extract_job_block(mutated, "source-size-ratchet")
+                with self.assertRaises(AssertionError):
+                    self._assert_all_run_steps_use_bash_shell(block)
+        with self.subTest(mutant="shell-quoted-flow"):
+            mutated = self._replace_in_step(
+                "Source size ratchet check",
+                "        shell: bash", '        "shell": "true {0}"'
+            )
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            with self.assertRaises(AssertionError):
+                self._assert_all_run_steps_use_bash_shell(block)
+
+        # -- defaults: on the job with self-test shell removed --
+        with self.subTest(mutant="defaults-with-run-shell"):
+            mutated = self._remove_line_in_step(
+                "Source size ratchet self-test", "        shell: bash"
+            )
+            mutated_lines = mutated.splitlines()
+            for i, line in enumerate(mutated_lines):
+                if line == "  source-size-ratchet:":
+                    mutated_lines.insert(i + 1, "    defaults:")
+                    mutated_lines.insert(i + 2, '      run: { shell: "true {0}" }')
+                    break
+            mutated = "\n".join(mutated_lines) + "\n"
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            with self.assertRaises(AssertionError):
+                self._assert_no_defaults_key(block)
+            with self.assertRaises(AssertionError):
+                self._assert_all_run_steps_use_bash_shell(block)
+
+        # -- defaults: alone variants (plain, quoted, spaced, flow) --
+        defaults_mutants = [
+            "    defaults:",
+            '    "defaults":',
+            "    defaults :",
+            "    { defaults: { run: { shell: \"true {0}\" } } }",
+        ]
+        for mutant in defaults_mutants:
+            with self.subTest(mutant=f"defaults-alone:{mutant}"):
+                mutated = self._mutant_text("  source-size-ratchet:", mutant)
+                block = _extract_job_block(mutated, "source-size-ratchet")
+                with self.assertRaises(AssertionError):
+                    self._assert_no_defaults_key(block)
+
+        # -- if: false on Source size ratchet self-test --
+        with self.subTest(mutant="if-false:self-test"):
+            mutated = self._mutant_text(
+                "      - name: Source size ratchet self-test", "        if: false"
+            )
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            with self.assertRaises(AssertionError):
+                self._assert_only_expected_if_keys(block)
+            with self.assertRaises(AssertionError):
+                self._assert_all_run_steps_use_bash_shell(block)
+
+        # -- if: false on the source-size-ratchet: job --
+        with self.subTest(mutant="if-false:job"):
+            mutated = self._mutant_text("  source-size-ratchet:", "    if: false")
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            with self.assertRaises(AssertionError):
+                self._assert_only_expected_if_keys(block)
+
+        # -- if: false on Checkout (within the source-size-ratchet job) --
+        with self.subTest(mutant="if-false:checkout"):
+            mutated = self._replace_in_step(
+                "Checkout",
+                "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+                "        if: false\n"
+                "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+            )
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            with self.assertRaises(AssertionError):
+                self._assert_only_expected_if_keys(block)
+
+        # -- second if: false on Source size ratchet check --
+        with self.subTest(mutant="if-false:second-on-check"):
+            mutated = self._mutant_text(
+                "      - name: Source size ratchet check", "        if: false"
+            )
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            with self.assertRaises(AssertionError):
+                self._assert_only_expected_if_keys(block)
+
+    def test_ci_workflow_rejects_yaml_indirection_flow_key_and_duplicate_run_mutants(self):
+        """Static-audit hardening mutants (TDD red-first): flow-YAML mid-line
+        keys, YAML indirection (explicit keys, anchors, aliases, tags, merge
+        keys), duplicate run: keys, and dash-prefixed sequence-item keys must
+        all make the SAME production assertion helpers raise AssertionError."""
+        job_anchor = "  source-size-ratchet:"
+        step_anchor = "      - name: Source size ratchet self-test"
+        check_step_anchor = "      - name: Source size ratchet check"
+
+        # -- Flow-YAML mid-line keys --
+        with self.subTest(mutant="flow-if-midline"):
+            mutated = self._mutant_text(job_anchor, "        - { name: x, if: false }")
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            with self.assertRaises(AssertionError):
+                self._assert_only_expected_if_keys(block)
+
+        with self.subTest(mutant="flow-shell-midline"):
+            mutated = self._mutant_text(job_anchor, '        - { name: x, shell: "true {0}" }')
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            with self.assertRaises(AssertionError):
+                self._assert_all_run_steps_use_bash_shell(block)
+
+        # -- YAML indirection: explicit keys, anchors, aliases, tags, merge keys --
+        indirection_mutants = [
+            "        ? if\n        : false",
+            '        ? shell\n        : "true {0}"',
+            "        ? defaults",
+            "    name: &a source-size-ratchet",
+            "        if: *a",
+            "        <<: *a",
+            "        run: !str true",
+        ]
+        for mutant in indirection_mutants:
+            with self.subTest(mutant=f"indirection:{mutant!r}"):
+                mutated = self._mutant_text(job_anchor, mutant)
+                block = _extract_job_block(mutated, "source-size-ratchet")
+                with self.assertRaises(AssertionError):
+                    self._assert_no_yaml_indirection(block)
+
+        # -- Duplicate run: key injected into Source size ratchet check --
+        with self.subTest(mutant="duplicate-run-true"):
+            mutated = self._mutant_text(check_step_anchor, "        run: true")
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            with self.assertRaises(AssertionError):
+                self._assert_all_run_steps_use_bash_shell(block)
+
+        # -- Dash-prefixed YAML sequence-item keys (e.g. `      - if: false`) --
+        # A dash-prefixed key on its own line is a valid YAML sequence item
+        # that smuggles a bypass key past line-anchored regexes which only
+        # look for keys at start-of-line or after flow-YAML delimiters.
+        dash_anchor = "      - name: Source size ratchet check"
+
+        with self.subTest(mutant="dash-if"):
+            mutated = self._mutant_text(dash_anchor, "      - if: false")
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            with self.assertRaises(AssertionError):
+                self._assert_only_expected_if_keys(block)
+
+        with self.subTest(mutant="dash-run"):
+            mutated = self._mutant_text(dash_anchor, "      - run: true")
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            with self.assertRaises(AssertionError):
+                self._assert_all_run_steps_use_bash_shell(block)
+
+        with self.subTest(mutant="dash-shell"):
+            mutated = self._mutant_text(dash_anchor, '      - shell: "true {0}"')
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            with self.assertRaises(AssertionError):
+                self._assert_all_run_steps_use_bash_shell(block)
+
+        with self.subTest(mutant="dash-defaults"):
+            mutated = self._mutant_text(dash_anchor, "      - defaults: {}")
+            block = _extract_job_block(mutated, "source-size-ratchet")
+            with self.assertRaises(AssertionError):
+                self._assert_no_defaults_key(block)
 
     def test_ci_workflow_ratchet_steps_removed_from_scripts_job(self):
         block = _extract_job_block(self.text, "scripts")

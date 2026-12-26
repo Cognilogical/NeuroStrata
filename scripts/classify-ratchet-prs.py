@@ -305,6 +305,7 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
     mb = merge_base(root, base_sha, head)
     needs_rebase = (mb != base_sha)
     stale_moved_paths = []
+    stale_removed_row_paths = []
 
     if not needs_rebase:
         measured = measure_ref(root, head)
@@ -316,17 +317,37 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
         head_measured = measure_ref(root, head)
         mb_measured = measure_ref(root, mb)
         changed = changed_paths(root, mb, head)
+        head_rows = rows_at(root, head, baseline_rel, required=False)
+        base_rows = rows_at(root, base_sha, baseline_rel, required=True)
+        mb_rows = rows_at(root, mb, baseline_rel, required=False)
 
-        # Fleet #1023 P3: a stale PR that edits a measured file which existed
-        # at the merge base but is no longer present on base (renamed, moved,
-        # split, or deleted by main) cannot be verified by rebased projection.
-        # Flag each such path so the PR is never ordered into the clean wave.
+        # A stale PR that edits a measured file which existed at the merge
+        # base but is no longer present on base (moved, renamed, or deleted
+        # by main) cannot be verified by rebased projection. Flag each such
+        # path so the PR is never ordered into the clean wave. See #1023.
         stale_moved_paths = sorted(
             f for f in changed
             if V.is_measured(f)
             and f in mb_measured
             and f not in base_measured
             and f in head_measured
+        )
+
+        # A stale PR that edits a measured file whose merge-base baseline
+        # row was removed on base (split or shrunk below ceiling) also
+        # cannot be verified by rebased projection — the file still exists
+        # on base but its baseline row is gone, so the ratchet has no
+        # reference size to check the PR's delta against. See #1026.
+        stale_removed_row_paths = sorted(
+            f for f in changed
+            if V.is_measured(f)
+            and f in mb_measured
+            and f in base_measured
+            and f in head_measured
+            and mb_rows is not None
+            and f in mb_rows
+            and f not in base_rows
+            and blob_oid(root, base_sha, f) != blob_oid(root, head, f)
         )
 
         measured = {}
@@ -350,10 +371,6 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
                     0,
                     base_measured.get(f, 0) + head_measured[f] - mb_measured.get(f, 0),
                 )
-
-        head_rows = rows_at(root, head, baseline_rel, required=False)
-        base_rows = rows_at(root, base_sha, baseline_rel, required=True)
-        mb_rows = rows_at(root, mb, baseline_rel, required=False)
 
         if head_rows is None:
             rows = dict(base_rows)
@@ -404,9 +421,9 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
 
     violations, reminders = V.evaluate(measured, rows, ref_rows)
 
-    # Fleet #1023 P3: append a clear violation per stale moved path so the
-    # report names exactly which paths need a rebase before the ratchet can
-    # be verified.
+    # Append a clear violation per stale moved path so the report names
+    # exactly which paths need a rebase before the ratchet can be verified.
+    # See #1023.
     for p in stale_moved_paths:
         violations.append((
             p,
@@ -414,7 +431,16 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
             f"but is no longer present on base (moved, renamed, or deleted); "
             f"rebase required to verify ratchet",
         ))
-    if stale_moved_paths:
+    # Same for paths whose merge-base baseline row was removed on base
+    # (split or shrunk below ceiling) with differing blobs. See #1026.
+    for p in stale_removed_row_paths:
+        violations.append((
+            p,
+            f"stale base path: {p} was listed in the merge-base baseline and was "
+            f"edited by the PR, but its baseline row was removed on base (split "
+            f"or shrunk below ceiling); rebase required to verify ratchet",
+        ))
+    if stale_moved_paths or stale_removed_row_paths:
         violations.sort(key=lambda item: item[0])
 
     # Compute net listed growth against ref_rows (not raised rows) so a raised row cannot hide growth.
@@ -476,7 +502,8 @@ def classify_pr(root, baseline_rel, base_ref, base_sha, pr):
                 break
 
     has_policy_violation = (
-        stale_row or raised_row or unauthorized_new_row or bool(stale_moved_paths)
+        stale_row or raised_row or unauthorized_new_row
+        or bool(stale_moved_paths) or bool(stale_removed_row_paths)
     )
 
     # Fail-closed backstop: per path, compare actual V.evaluate violations
