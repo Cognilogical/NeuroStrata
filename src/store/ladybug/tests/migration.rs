@@ -1,10 +1,10 @@
-//! Store-open migration contract (`#408`, Wave 3 Step 3).
-//!
-//! These tests pin the legacy-store behaviour at open: a NULL namespace is
-//! recovered (or quarantined), a table whose `id` is not the primary key fails
-//! loudly instead of half-migrating, a bare-id row is found by identity rather
-//! than duplicated, unverified recovery opens skip migration entirely, and a
-//! second open changes nothing.
+// Store-open migration contract (`#408`, Wave 3 Step 3).
+//
+// These tests pin the legacy-store behaviour at open: a NULL namespace is
+// recovered (or quarantined), a table whose `id` is not the primary key fails
+// loudly instead of half-migrating, a bare-id row is found by identity rather
+// than duplicated, unverified recovery opens skip migration entirely, and a
+// second open changes nothing.
 
 use super::*;
 

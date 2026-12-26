@@ -896,6 +896,11 @@
     "store::ladybug::wal_zero_record::strict_clean_foreign_wal_is_still_refused": "store::ladybug::wal_zero_record::strict_clean_foreign_wal_is_still_refused",
     "store::ladybug::wal_zero_record::foreign_active_and_frozen_are_both_quarantined": "store::ladybug::wal_zero_record::foreign_active_and_frozen_are_both_quarantined",
     "store::ladybug::wal_zero_record::oversized_wal_refuses_after_a_failed_verified_open": "store::ladybug::wal_zero_record::oversized_wal_refuses_after_a_failed_verified_open",
-    "store::ladybug::wal_zero_record::refusal_keeps_the_active_wal_when_it_still_has_bytes": "store::ladybug::wal_zero_record::refusal_keeps_the_active_wal_when_it_still_has_bytes"
+    "store::ladybug::wal_zero_record::refusal_keeps_the_active_wal_when_it_still_has_bytes": "store::ladybug::wal_zero_record::refusal_keeps_the_active_wal_when_it_still_has_bytes",
+    "store::ladybug::vector_store::link_origin_tests::an_upserted_declared_link_gets_origin_and_confidence": "store::ladybug::vector_store::link_origin_tests::an_upserted_declared_link_gets_origin_and_confidence",
+    "store::ladybug::vector_store::link_origin_tests::an_upserted_mention_link_gets_origin_and_confidence": "store::ladybug::vector_store::link_origin_tests::an_upserted_mention_link_gets_origin_and_confidence",
+    "store::ladybug::vector_store::link_origin_tests::an_action_batch_link_gets_origin_and_confidence": "store::ladybug::vector_store::link_origin_tests::an_action_batch_link_gets_origin_and_confidence",
+    "store::ladybug::vector_store::link_origin_tests::a_relinked_link_gets_origin_and_confidence": "store::ladybug::vector_store::link_origin_tests::a_relinked_link_gets_origin_and_confidence",
+    "store::ladybug::vector_store::link_origin_tests::a_re_merged_link_keeps_its_origin_and_confidence": "store::ladybug::vector_store::link_origin_tests::a_re_merged_link_keeps_its_origin_and_confidence"
   }
 }

@@ -963,6 +963,11 @@
       "cfg": "test"
     },
     {
+      "path": "src/store/ladybug/vector_store.rs",
+      "item": "mod:store::ladybug::vector_store::link_origin_tests",
+      "cfg": "test"
+    },
+    {
       "path": "src/store/ladybug/vector_store/generation.rs",
       "item": "impl:store::ladybug::vector_store::generation::LadybugStore::begin_generation_body,publish_generation_body,publish_generation_cas_versioned_body,abort_generation_body",
       "cfg": "test"

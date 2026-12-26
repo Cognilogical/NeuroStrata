@@ -271,6 +271,35 @@ class CfgBoundaryTests(unittest.TestCase):
             any("src/store/ladybug/turn.rs" in line for line in errors), result.stderr
         )
 
+    def mount_from_a_child_file(self) -> None:
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN + "\n#[cfg(test)]\nmod link_tests;\n",
+        )
+        write(
+            self.tree,
+            "src/store/ladybug/turn/link_tests.rs",
+            "#[test]\nfn probe() {\n    assert!(true);\n}\n",
+        )
+
+    def test_a_test_module_mounted_by_a_child_file_is_a_test_file(self) -> None:
+        self.mount_from_a_child_file()
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_production_import_of_a_child_mounted_test_module_fails(self) -> None:
+        self.mount_from_a_child_file()
+        write(
+            self.tree,
+            "src/store/ladybug/files.rs",
+            "use super::turn::link_tests::probe;\n",
+        )
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("src/store/ladybug/files.rs", result.stderr)
+
     def test_production_import_of_the_test_module_fails(self) -> None:
         self.write_tree()
         write(

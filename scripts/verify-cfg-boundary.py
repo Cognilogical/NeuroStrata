@@ -155,16 +155,13 @@ def _build_module_files(items) -> dict[str, set[str]]:
     return module_files
 
 
-def _root_test_modules(verifier, items, tokens_by_key) -> set[str]:
-    """Module paths of #[cfg(test)] mod declarations at ROOT scope of
-    ladybug.rs. A mod nested inside another mod (module deeper than
-    store::ladybug) does not count: its leaf name must not exempt the
-    unrelated production file of the same name."""
-    result: set[str] = set()
+def _cfg_test_modules(verifier, items, tokens_by_key) -> dict[str, str]:
+    """(module path -> declaring file) for every #[cfg(test)] mod declaration,
+    in the root or in a child file. The full path names the module, so a test
+    module's leaf name never exempts an unrelated production file."""
+    result: dict[str, str] = {}
     for item in items:
-        if item["kind"] != "mod" or item["file"] != ROOT_REL:
-            continue
-        if item["module"] != ROOT_MODULE:
+        if item["kind"] != "mod":
             continue
         tokens = tokens_by_key[item["key"]]
         for body in _iter_attr_bodies(verifier, tokens):
@@ -172,7 +169,7 @@ def _root_test_modules(verifier, items, tokens_by_key) -> set[str]:
             if not _is_exact_cfg_test(body):
                 continue
             name = _norm(verifier, item["key"].rsplit("::", 1)[-1])
-            result.add(f"{ROOT_MODULE}::{name}")
+            result[f"{item['module']}::{name}"] = item["file"]
             break
     return result
 
@@ -185,17 +182,17 @@ def _test_file_set(verifier, items, tokens_by_key) -> set[str]:
     for item in items:
         if verifier._is_test_module_file(item["file"]):
             test_files.add(item["file"])
-    # Files of root #[cfg(test)] modules.
-    for mod_path in _root_test_modules(verifier, items, tokens_by_key):
-        # An inline module's items sit in the root file, which stays production.
-        test_files.update(module_files.get(mod_path, set()) - {ROOT_REL})
+    # Files of #[cfg(test)] modules.
+    for mod_path, declared_in in _cfg_test_modules(verifier, items, tokens_by_key).items():
+        # An inline module's items sit in the declaring file, which stays production.
+        test_files.update(module_files.get(mod_path, set()) - {declared_in})
     return test_files
 
 
 def _test_module_prefixes(verifier, items, tokens_by_key) -> list[str]:
     """Module path prefixes that name a test module."""
     prefixes = {TESTS_MODULE}
-    prefixes.update(_root_test_modules(verifier, items, tokens_by_key))
+    prefixes.update(_cfg_test_modules(verifier, items, tokens_by_key))
     return sorted(prefixes)
 
 
