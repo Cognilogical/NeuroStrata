@@ -1606,7 +1606,7 @@ mod tests {
         // emitted pin's correctness is the table constant asserted here.
         let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::set_var("NEUROSTRATA_MODEL", "");
+        unsafe { std::env::set_var("NEUROSTRATA_MODEL", ""); }
 
         let root = std::env::temp_dir().join(format!("ns-pin-proxy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1647,8 +1647,8 @@ mod tests {
         assert!(err.to_string().contains("no pinned SHA-256"), "{err}");
 
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
         let _ = std::fs::remove_dir_all(&root);
     }

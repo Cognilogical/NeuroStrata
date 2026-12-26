@@ -19076,7 +19076,7 @@ mod tests {
         use crate::store::LadybugStore;
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
 
         let root = std::env::temp_dir().join(format!(
             "ns-write-half-{}-{}",
@@ -19138,8 +19138,8 @@ mod tests {
         drop(concrete);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -19156,7 +19156,7 @@ mod tests {
         use crate::store::LadybugStore;
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
 
         let root = std::env::temp_dir().join(format!(
             "ns-write-half-msg-{}-{}",
@@ -19205,8 +19205,8 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -19233,7 +19233,7 @@ mod tests {
         use crate::store::LadybugStore;
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
 
         let root = std::env::temp_dir().join(format!(
             "ns-write-half-generic-{}-{}",
@@ -19272,8 +19272,8 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -19287,7 +19287,7 @@ mod tests {
         use crate::store::LadybugStore;
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
 
         let root = std::env::temp_dir().join(format!(
             "ns-write-half-identity-{}-{}",
@@ -19362,8 +19362,8 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 

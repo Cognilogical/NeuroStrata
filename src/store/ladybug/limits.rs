@@ -754,7 +754,7 @@ impl WriteTimeoutEnvGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let previous = std::env::var("NEUROSTRATA_WRITE_TIMEOUT_SECS").ok();
-        std::env::set_var("NEUROSTRATA_WRITE_TIMEOUT_SECS", secs);
+        unsafe { std::env::set_var("NEUROSTRATA_WRITE_TIMEOUT_SECS", secs); }
         Self {
             previous,
             _held: held,
@@ -766,8 +766,8 @@ impl WriteTimeoutEnvGuard {
 impl Drop for WriteTimeoutEnvGuard {
     fn drop(&mut self) {
         match &self.previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_WRITE_TIMEOUT_SECS", value),
-            None => std::env::remove_var("NEUROSTRATA_WRITE_TIMEOUT_SECS"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_WRITE_TIMEOUT_SECS", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_WRITE_TIMEOUT_SECS") },
         }
     }
 }

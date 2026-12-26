@@ -996,17 +996,17 @@ mod tests {
         let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
         // An env-named model that is in the file wins over the first entry.
-        std::env::set_var("NEUROSTRATA_MODEL", "NomicEmbedTextV15");
+        unsafe { std::env::set_var("NEUROSTRATA_MODEL", "NomicEmbedTextV15"); }
         let selected = configured_model_in(&config_dir).expect("resolve env-named model");
         assert_eq!(selected.model_name, "NomicEmbedTextV15");
         // An env-named model that is not acceptable silently falls back to
         // the file's first entry — upstream resolution never errors here.
-        std::env::set_var("NEUROSTRATA_MODEL", "NoSuchAcceptableModel");
+        unsafe { std::env::set_var("NEUROSTRATA_MODEL", "NoSuchAcceptableModel"); }
         let fallback = configured_model_in(&config_dir).expect("resolve fallback");
         assert_eq!(fallback.model_name, "BGESmallENV15Q");
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -1776,7 +1776,7 @@ mod tests {
         // set) untouched.
         let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
         let tmp = tempfile::tempdir().expect("temp dir");
         let store_dir = tmp.path().join("store");
         fs::create_dir_all(&store_dir).expect("create store dir");
@@ -1845,8 +1845,8 @@ mod tests {
             .expect("a pre-sidecar store passes the pre-flight");
 
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -1860,7 +1860,7 @@ mod tests {
         // check on the true serving descriptor.
         let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
         let tmp = tempfile::tempdir().expect("temp dir");
         let db_path = tmp.path().join("ladybug.db");
         write_bare_db(&db_path);
@@ -1885,8 +1885,8 @@ mod tests {
             .expect("an unparseable name is incommensurate for the pre-flight");
 
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -1916,7 +1916,7 @@ mod tests {
     fn unparseable_sidecar_refuses_daemon_preflight() {
         let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
         let tmp = tempfile::tempdir().expect("temp dir");
         let store_dir = tmp.path().join("store");
         fs::create_dir_all(&store_dir).expect("create store dir");
@@ -1946,8 +1946,8 @@ mod tests {
             "a refused pre-flight leaves the store directory byte-identical"
         );
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -1955,7 +1955,7 @@ mod tests {
     fn wrong_version_sidecar_refuses_daemon_preflight() {
         let _model_env = crate::model_choice::model_env_test_lock_blocking();
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
         let tmp = tempfile::tempdir().expect("temp dir");
         let store_dir = tmp.path().join("store");
         fs::create_dir_all(&store_dir).expect("create store dir");
@@ -1989,8 +1989,8 @@ mod tests {
             "a refused pre-flight leaves the store directory byte-identical"
         );
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 

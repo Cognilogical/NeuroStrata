@@ -3553,7 +3553,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let old = std::env::var_os("TMPDIR");
-        std::env::set_var("TMPDIR", &root);
+        unsafe { std::env::set_var("TMPDIR", &root); }
         let result = {
             let g = "<https://ex.org/g>".to_owned();
             let t = oxrdf::Triple {
@@ -3564,9 +3564,9 @@ mod tests {
             store.ingest_quads(&[(g, t)])
         };
         if let Some(v) = old {
-            std::env::set_var("TMPDIR", v);
+            unsafe { std::env::set_var("TMPDIR", v); }
         } else {
-            std::env::remove_var("TMPDIR");
+            unsafe { std::env::remove_var("TMPDIR"); }
         }
         result.unwrap();
         let _ = std::fs::remove_dir_all(&root);
@@ -3616,12 +3616,12 @@ mod tests {
         std::os::unix::fs::symlink(&target, &planted).unwrap();
 
         let old = std::env::var_os("TMPDIR");
-        std::env::set_var("TMPDIR", &root);
+        unsafe { std::env::set_var("TMPDIR", &root); }
         let (dir, path) = LadybugSchemaStore::write_copy_csv(&["h"], &[vec!["v".into()]]).unwrap();
         if let Some(v) = old {
-            std::env::set_var("TMPDIR", v);
+            unsafe { std::env::set_var("TMPDIR", v); }
         } else {
-            std::env::remove_var("TMPDIR");
+            unsafe { std::env::remove_var("TMPDIR"); }
         }
 
         assert_ne!(dir.path(), planted.as_path());

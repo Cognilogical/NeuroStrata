@@ -3540,7 +3540,7 @@ mod tests {
     /// another test's value.
     fn no_namespace_env() -> std::sync::MutexGuard<'static, ()> {
         let guard = crate::daemon::project_root_env_test_lock_blocking();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
         guard
     }
 
@@ -3564,7 +3564,7 @@ mod tests {
             &dir.join(".claude").join("settings.local.json"),
             r#"{"env": {"NEUROSTRATA_NAMESPACE": "alpha"}}"#,
         );
-        std::env::set_var("NEUROSTRATA_NAMESPACE", "beta");
+        unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", "beta"); }
         assert_eq!(
             src_of(dir),
             ("alpha".into(), NamespaceSource::HarnessConfig)
@@ -3575,17 +3575,17 @@ mod tests {
             r#"{"namespace": "from-ledger", "queries": []}"#,
         );
         assert_eq!(src_of(dir), ("beta".into(), NamespaceSource::Env));
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
         assert_eq!(src_of(dir), ("from-ledger".into(), NamespaceSource::Ledger));
         // The daemon's hook refresh never reads its own environment, and a
         // ledger answer is never written into harness configs.
-        std::env::set_var("NEUROSTRATA_NAMESPACE", "beta");
+        unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", "beta"); }
         assert_eq!(namespace_for_refresh(dir, false), Ok(None));
         assert_eq!(
             namespace_for_refresh(dir, true),
             Ok(Some("beta".to_string()))
         );
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
         std::fs::remove_file(dir.join(".NeuroStrata").join("session_queries.json")).unwrap();
         assert_eq!(
             src_of(dir),
@@ -3619,7 +3619,7 @@ mod tests {
             r#"{"env": {"NEUROSTRATA_NAMESPACE": "alpha"}}"#,
         );
         marker_at(&dir, "from-marker");
-        std::env::set_var("NEUROSTRATA_NAMESPACE", "beta");
+        unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", "beta"); }
         assert_eq!(
             src_of(&dir),
             ("from-marker".into(), NamespaceSource::Marker)
@@ -3629,7 +3629,7 @@ mod tests {
             namespace_for_refresh(&dir, false),
             Ok(Some("from-marker".to_string()))
         );
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
     }
 
     #[test]
@@ -3676,9 +3676,9 @@ mod tests {
             Err(vec!["example-project".to_string()])
         );
         // A single source is explicit.
-        std::env::set_var("NEUROSTRATA_NAMESPACE", "beta");
+        unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", "beta"); }
         assert_eq!(explicit_namespace(&dir), Ok("beta".to_string()));
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
         marker_at(&dir, "from-marker");
         assert_eq!(explicit_namespace(&dir), Ok("from-marker".to_string()));
     }
@@ -4438,9 +4438,9 @@ mod tests {
             other => panic!("expected no usable namespace, got {other:?}"),
         }
         assert_eq!(namespace_for_refresh(&dir, false), Ok(None));
-        std::env::set_var("NEUROSTRATA_NAMESPACE", "alpha");
+        unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", "alpha"); }
         assert_eq!(ns_of(&dir), "alpha");
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
     }
 
     /// Quotes around an environment value are dropped; a config value with
@@ -4465,9 +4465,9 @@ mod tests {
             &dir.join(".codex").join("plugins").join("neurostrata.json"),
             r#"{"namespace": "\"alpha\""}"#,
         );
-        std::env::set_var("NEUROSTRATA_NAMESPACE", "\"beta\"");
+        unsafe { std::env::set_var("NEUROSTRATA_NAMESPACE", "\"beta\""); }
         assert_eq!(src_of(&dir), ("beta".to_string(), NamespaceSource::Env));
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
     }
 
     /// Detected harness folders for the refresh tests: Claude and codex.

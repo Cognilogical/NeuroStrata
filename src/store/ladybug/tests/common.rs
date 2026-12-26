@@ -545,14 +545,14 @@ pub(in crate::store::ladybug::tests) fn read_sidecar(db: &std::path::Path) -> se
 /// file-based tests pin it out of the way and restore it after.
 pub(crate) fn without_model_env() -> Option<String> {
     let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-    std::env::remove_var("NEUROSTRATA_MODEL");
+    unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
     previous
 }
 
 pub(crate) fn restore_model_env(previous: Option<String>) {
     match previous {
-        Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-        None => std::env::remove_var("NEUROSTRATA_MODEL"),
+        Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+        None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
     }
 }
 
@@ -744,19 +744,19 @@ pub(crate) fn allow_unverified_wal_recovery() -> (Option<String>, Option<String>
         std::env::var("NEUROSTRATA_STRICT_WAL").ok(),
         std::env::var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL").ok(),
     );
-    std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL");
-    std::env::set_var("NEUROSTRATA_STRICT_WAL", "0");
+    unsafe { std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL"); }
+    unsafe { std::env::set_var("NEUROSTRATA_STRICT_WAL", "0"); }
     previous
 }
 
 pub(crate) fn restore_wal_env(previous: (Option<String>, Option<String>)) {
     match previous.0 {
-        Some(value) => std::env::set_var("NEUROSTRATA_STRICT_WAL", value),
-        None => std::env::remove_var("NEUROSTRATA_STRICT_WAL"),
+        Some(value) => unsafe { std::env::set_var("NEUROSTRATA_STRICT_WAL", value) },
+        None => unsafe { std::env::remove_var("NEUROSTRATA_STRICT_WAL") },
     }
     match previous.1 {
-        Some(value) => std::env::set_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL", value),
-        None => std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL"),
+        Some(value) => unsafe { std::env::set_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL", value) },
+        None => unsafe { std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL") },
     }
 }
 

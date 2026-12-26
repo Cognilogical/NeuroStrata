@@ -2186,11 +2186,11 @@ pub async fn ingest_directory(
         match vector_store.generation_summary(namespace, prev_gen).await {
             Ok(rows) => {
                 for r in rows {
-                    let (_ns, gen, tail) = match crate::parser::ingest::split_scoped_id(&r.id) {
+                    let (_ns, generation_no, tail) = match crate::parser::ingest::split_scoped_id(&r.id) {
                         Some(x) => x,
                         None => continue,
                     };
-                    if gen != prev_gen {
+                    if generation_no != prev_gen {
                         continue;
                     }
                     if matches!(r.memory_type.as_str(), "directory" | "file" | "markdown") {
@@ -2446,11 +2446,11 @@ pub async fn ingest_directory(
         };
         for r in rows {
             let id = r.id.clone();
-            let (_ns, gen, tail) = match crate::parser::ingest::split_scoped_id(&id) {
+            let (_ns, generation_no, tail) = match crate::parser::ingest::split_scoped_id(&id) {
                 Some(x) => x,
                 None => continue,
             };
-            if gen != prev_gen {
+            if generation_no != prev_gen {
                 continue;
             }
             // A row whose path key is not one the current walk produces
@@ -5274,13 +5274,13 @@ mod tests {
         )
         .await
         .expect("second ingest");
-        let gen = store
+        let generation_no = store
             .active_generation("probe", &source_key_for(&tmp))
             .await
             .expect("read");
 
         let mut got = store
-            .generation_summary("probe", gen)
+            .generation_summary("probe", generation_no)
             .await
             .expect("summary");
         let mut want: Vec<GenerationRow> = store
@@ -5289,7 +5289,7 @@ mod tests {
             .expect("list")
             .into_iter()
             .filter(|r| {
-                crate::parser::ingest::split_scoped_id(&r.id).is_some_and(|(_, g, _)| g == gen)
+                crate::parser::ingest::split_scoped_id(&r.id).is_some_and(|(_, g, _)| g == generation_no)
             })
             .map(|r| GenerationRow::from_payload(r.id, &r.payload))
             .collect();
@@ -5313,7 +5313,7 @@ mod tests {
         );
 
         let stale = store
-            .generation_summary("probe", gen + 1000)
+            .generation_summary("probe", generation_no + 1000)
             .await
             .expect("summary");
         assert!(
@@ -5388,9 +5388,9 @@ mod tests {
             "b took the second number, a's re-ingest the third"
         );
 
-        for gen in 1..=3u64 {
+        for generation_no in 1..=3u64 {
             let mut got = store
-                .generation_summary("probe", gen)
+                .generation_summary("probe", generation_no)
                 .await
                 .expect("summary");
             let mut want: Vec<GenerationRow> = store
@@ -5399,7 +5399,7 @@ mod tests {
                 .expect("list")
                 .into_iter()
                 .filter(|r| {
-                    crate::parser::ingest::split_scoped_id(&r.id).is_some_and(|(_, g, _)| g == gen)
+                    crate::parser::ingest::split_scoped_id(&r.id).is_some_and(|(_, g, _)| g == generation_no)
                 })
                 .map(|r| GenerationRow::from_payload(r.id, &r.payload))
                 .collect();
@@ -6545,7 +6545,7 @@ use super::x;"#;
             // unscoped bookkeeping writes are never disturbed.
             if self.armed(CarryFault::Upsert)
                 && id.contains(self.upsert_marker)
-                && matches!(split_scoped_id(id), Some((_, gen, _)) if gen >= 2)
+                && matches!(split_scoped_id(id), Some((_, generation_no, _)) if generation_no >= 2)
             {
                 anyhow::bail!("injected carry upsert failure (test double)");
             }

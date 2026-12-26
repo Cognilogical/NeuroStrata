@@ -1354,7 +1354,7 @@ mod tests {
         fn new() -> Self {
             let lock = BUNDLE_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             let prior = std::env::var_os("NEUROSTRATA_MESH_BUNDLE_ZSTD");
-            std::env::set_var("NEUROSTRATA_MESH_BUNDLE_ZSTD", "1");
+            unsafe { std::env::set_var("NEUROSTRATA_MESH_BUNDLE_ZSTD", "1"); }
             Self { _lock: lock, prior }
         }
     }
@@ -1362,8 +1362,8 @@ mod tests {
     impl Drop for BundleEnvGuard {
         fn drop(&mut self) {
             match &self.prior {
-                Some(value) => std::env::set_var("NEUROSTRATA_MESH_BUNDLE_ZSTD", value),
-                None => std::env::remove_var("NEUROSTRATA_MESH_BUNDLE_ZSTD"),
+                Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MESH_BUNDLE_ZSTD", value) },
+                None => unsafe { std::env::remove_var("NEUROSTRATA_MESH_BUNDLE_ZSTD") },
             }
         }
     }

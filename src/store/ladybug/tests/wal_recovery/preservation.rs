@@ -164,8 +164,8 @@ async fn storage_status_and_no_open_backup_succeed_on_strict_wal_refused_store()
         std::env::var("NEUROSTRATA_STRICT_WAL").ok(),
         std::env::var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL").ok(),
     );
-    std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL");
-    std::env::set_var("NEUROSTRATA_STRICT_WAL", "1");
+    unsafe { std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL"); }
+    unsafe { std::env::set_var("NEUROSTRATA_STRICT_WAL", "1"); }
 
     assert!(
         LadybugStore::with_system_config(&db, 8, verifying_config()).is_err(),

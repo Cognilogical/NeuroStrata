@@ -740,7 +740,7 @@ impl LadybugStore {
                     };
                     let valid_from = format!("{}", row[3]).parse::<i64>().ok();
                     let valid_to = format!("{}", row[4]).parse::<i64>().ok();
-                    let gen = format!("{}", row[5]).parse::<i64>().ok();
+                    let generation_no = format!("{}", row[5]).parse::<i64>().ok();
                     let extractor = match format!("{}", row[6]).as_str() {
                         "" | "null" => None,
                         s => Some(s.to_string()),
@@ -753,7 +753,7 @@ impl LadybugStore {
                             source,
                             valid_from,
                             valid_to,
-                            generation: gen,
+                            generation: generation_no,
                             extractor,
                         }),
                     ));

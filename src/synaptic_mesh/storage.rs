@@ -1260,13 +1260,13 @@ pub(crate) mod git_test_support {
     impl EnvRestore {
         pub(crate) fn set(key: &'static str, value: impl AsRef<OsStr>) -> Self {
             let prior = std::env::var_os(key);
-            std::env::set_var(key, value);
+            unsafe { std::env::set_var(key, value); }
             Self { key, prior }
         }
 
         pub(crate) fn unset(key: &'static str) -> Self {
             let prior = std::env::var_os(key);
-            std::env::remove_var(key);
+            unsafe { std::env::remove_var(key); }
             Self { key, prior }
         }
     }
@@ -1274,8 +1274,8 @@ pub(crate) mod git_test_support {
     impl Drop for EnvRestore {
         fn drop(&mut self) {
             match self.prior.take() {
-                Some(value) => std::env::set_var(self.key, value),
-                None => std::env::remove_var(self.key),
+                Some(value) => unsafe { std::env::set_var(self.key, value) },
+                None => unsafe { std::env::remove_var(self.key) },
             }
         }
     }

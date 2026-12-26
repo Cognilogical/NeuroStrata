@@ -1401,8 +1401,8 @@ mod tests {
             fn drop(&mut self) {
                 for (name, value) in &self.previous {
                     match value {
-                        Some(v) => std::env::set_var(name, v),
-                        None => std::env::remove_var(name),
+                        Some(v) => unsafe { std::env::set_var(name, v) },
+                        None => unsafe { std::env::remove_var(name) },
                     }
                 }
             }
@@ -1425,8 +1425,8 @@ mod tests {
                 ),
             ],
         };
-        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &project_root);
-        std::env::set_var("NEUROSTRATA_LEARNING_DIR", &learning_dir);
+        unsafe { std::env::set_var("NEUROSTRATA_PROJECT_ROOT", &project_root); }
+        unsafe { std::env::set_var("NEUROSTRATA_LEARNING_DIR", &learning_dir); }
         // Pre-existing legacy queue files: the hook must neither append to
         // them nor delete them. Nothing in production consumes the queue any
         // more, but deleting an operator's file is a purge decision, not a

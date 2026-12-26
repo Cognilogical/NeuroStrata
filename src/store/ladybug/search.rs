@@ -874,11 +874,11 @@ pub(super) async fn search_inner_with_prefilter(
                     NORMATIVE_MEMORY_TYPES.contains(&sr.payload.memory_type.as_str())
                         && boosted_distance <= MAX_NORMATIVE_DISTANCE;
                 if let Some(bare) = bare_id_of(&id) {
-                    let gen = split_scoped_id(&id)
+                    let generation_no = split_scoped_id(&id)
                         .map(|(_, g, _)| g)
                         .unwrap_or(0);
                     match best_by_bare.get(&bare) {
-                        Some(&(existing_gen, idx)) if gen > existing_gen => {
+                        Some(&(existing_gen, idx)) if generation_no > existing_gen => {
                             // Supersede the lower-generation entry in place.
                             all_primaries[idx] = sr.clone();
                             if domain_match {
@@ -890,7 +890,7 @@ pub(super) async fn search_inner_with_prefilter(
                                     filtered_primaries.push(sr);
                                 }
                             }
-                            best_by_bare.insert(bare, (gen, idx));
+                            best_by_bare.insert(bare, (generation_no, idx));
                         }
                         Some(_) => {
                             // Existing entry has higher or equal gen; skip.
@@ -898,7 +898,7 @@ pub(super) async fn search_inner_with_prefilter(
                         }
                         None => {
                             let idx = all_primaries.len();
-                            best_by_bare.insert(bare, (gen, idx));
+                            best_by_bare.insert(bare, (generation_no, idx));
                             all_primaries.push(sr.clone());
                             if domain_match {
                                 filtered_primaries.push(sr);

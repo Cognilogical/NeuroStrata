@@ -714,8 +714,8 @@ async fn torn_commit_checksum_tail_is_refused_under_the_strict_default() {
         std::env::var("NEUROSTRATA_STRICT_WAL").ok(),
         std::env::var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL").ok(),
     );
-    std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL");
-    std::env::remove_var("NEUROSTRATA_STRICT_WAL");
+    unsafe { std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL"); }
+    unsafe { std::env::remove_var("NEUROSTRATA_STRICT_WAL"); }
     let result = LadybugStore::for_testing(&db, 8);
     restore_wal_env(previous_wal);
     drop(_wal_env_serial);
@@ -1282,8 +1282,8 @@ async fn strict_clean_foreign_wal_is_still_refused() {
         std::env::var("NEUROSTRATA_STRICT_WAL").ok(),
         std::env::var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL").ok(),
     );
-    std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL");
-    std::env::set_var("NEUROSTRATA_STRICT_WAL", "1");
+    unsafe { std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL"); }
+    unsafe { std::env::set_var("NEUROSTRATA_STRICT_WAL", "1"); }
     let result = LadybugStore::for_testing(&db, 8);
     restore_wal_env(previous_wal);
     drop(_wal_env_serial);

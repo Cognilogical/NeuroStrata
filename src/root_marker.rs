@@ -3172,7 +3172,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn hooks_install_without_explicit_namespace_asks_and_still_installs_hooks() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();
         layout(&base, r#"["example-project git-dir"]"#);
@@ -3219,7 +3219,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn hooks_install_with_namespace_flag_writes() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();
         layout(&base, r#"["example-project git-dir"]"#);

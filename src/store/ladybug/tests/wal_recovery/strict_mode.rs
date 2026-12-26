@@ -79,8 +79,8 @@ async fn enable_checksums_mismatch_with_wal_refuses_under_strict_wal() {
         std::env::var("NEUROSTRATA_STRICT_WAL").ok(),
         std::env::var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL").ok(),
     );
-    std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL");
-    std::env::set_var("NEUROSTRATA_STRICT_WAL", "1");
+    unsafe { std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL"); }
+    unsafe { std::env::set_var("NEUROSTRATA_STRICT_WAL", "1"); }
     match LadybugStore::with_system_config(&db, 4, verifying_config()) {
         Ok(_) => {
             panic!("strict WAL verification must refuse a checksum mismatch over a live WAL")
@@ -103,7 +103,7 @@ async fn enable_checksums_mismatch_with_wal_refuses_under_strict_wal() {
     );
 
     // Opting out of strict verification keeps the legacy fallback.
-    std::env::set_var("NEUROSTRATA_STRICT_WAL", "0");
+    unsafe { std::env::set_var("NEUROSTRATA_STRICT_WAL", "0"); }
     let store = LadybugStore::with_system_config(&db, 4, verifying_config())
         .expect("the unverified fallback opens with strict WAL disabled");
     assert!(
@@ -112,12 +112,12 @@ async fn enable_checksums_mismatch_with_wal_refuses_under_strict_wal() {
     );
     drop(store);
     match previous.0 {
-        Some(v) => std::env::set_var("NEUROSTRATA_STRICT_WAL", v),
-        None => std::env::remove_var("NEUROSTRATA_STRICT_WAL"),
+        Some(v) => unsafe { std::env::set_var("NEUROSTRATA_STRICT_WAL", v) },
+        None => unsafe { std::env::remove_var("NEUROSTRATA_STRICT_WAL") },
     }
     match previous.1 {
-        Some(v) => std::env::set_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL", v),
-        None => std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL"),
+        Some(v) => unsafe { std::env::set_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL", v) },
+        None => unsafe { std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL") },
     }
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -288,8 +288,8 @@ async fn strict_wal_refuses_frozen_checkpoint_wal_mismatch_and_reopens_verified_
         std::env::var("NEUROSTRATA_STRICT_WAL").ok(),
         std::env::var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL").ok(),
     );
-    std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL");
-    std::env::set_var("NEUROSTRATA_STRICT_WAL", "1");
+    unsafe { std::env::remove_var("NEUROSTRATA_ALLOW_UNVERIFIED_WAL"); }
+    unsafe { std::env::set_var("NEUROSTRATA_STRICT_WAL", "1"); }
 
     match LadybugStore::with_system_config(&db, 8, verifying_config()) {
             Ok(_) => panic!(
@@ -306,7 +306,7 @@ async fn strict_wal_refuses_frozen_checkpoint_wal_mismatch_and_reopens_verified_
 
     // Opting out of strict WAL verification drains `.wal.checkpoint` via
     // CHECKPOINT and reopens the live handle under `verifying_config()` (#191).
-    std::env::set_var("NEUROSTRATA_STRICT_WAL", "0");
+    unsafe { std::env::set_var("NEUROSTRATA_STRICT_WAL", "0"); }
     let recovered = LadybugStore::with_system_config(&db, 8, verifying_config())
         .expect("opted-out open drains .wal.checkpoint and reopens verified");
     assert_eq!(

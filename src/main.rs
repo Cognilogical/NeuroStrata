@@ -8847,7 +8847,7 @@ mod tests {
     async fn fallback_add_on_pristine_store_adopts_configured_model_and_writes() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
         let root =
             std::env::temp_dir().join(format!("ns-fallback-add-adopt-{}", uuid::Uuid::new_v4()));
         let config_dir = root.join("config");
@@ -8933,8 +8933,8 @@ mod tests {
         drop(vector_store);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -8951,7 +8951,7 @@ mod tests {
     async fn fallback_edit_on_pristine_labelled_store_adopts_and_edits() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
         let root =
             std::env::temp_dir().join(format!("ns-fallback-edit-adopt-{}", uuid::Uuid::new_v4()));
         let config_dir = root.join("config");
@@ -9059,8 +9059,8 @@ mod tests {
         drop(matching);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -9079,7 +9079,7 @@ mod tests {
     async fn fallback_ingest_on_pristine_store_adopts_configured_model_and_writes() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
         let root =
             std::env::temp_dir().join(format!("ns-fallback-ingest-adopt-{}", uuid::Uuid::new_v4()));
         let config_dir = root.join("config");
@@ -9160,8 +9160,8 @@ mod tests {
         drop(vector_store);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -9183,7 +9183,7 @@ mod tests {
     async fn fallback_write_arms_prepare_store_before_mutating() {
         let _model_env = crate::model_choice::model_env_test_lock().await;
         let previous = std::env::var("NEUROSTRATA_MODEL").ok();
-        std::env::remove_var("NEUROSTRATA_MODEL");
+        unsafe { std::env::remove_var("NEUROSTRATA_MODEL"); }
         let root =
             std::env::temp_dir().join(format!("ns-fallback-write-arms-{}", uuid::Uuid::new_v4()));
         let config_dir = root.join("config");
@@ -9268,8 +9268,8 @@ mod tests {
         drop(vector_store);
         let _ = std::fs::remove_dir_all(&root);
         match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_MODEL", value),
-            None => std::env::remove_var("NEUROSTRATA_MODEL"),
+            Some(value) => unsafe { std::env::set_var("NEUROSTRATA_MODEL", value) },
+            None => unsafe { std::env::remove_var("NEUROSTRATA_MODEL") },
         }
     }
 
@@ -10126,7 +10126,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_ask_namespace_still_installs_hooks() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         let opened = std::sync::atomic::AtomicBool::new(false);
@@ -10159,7 +10159,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_after_hook_hygiene_on_a_fresh_clone_still_asks() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         std::fs::create_dir_all(root.join(".claude")).unwrap();
@@ -10245,7 +10245,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_twice_without_a_namespace_still_asks() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         std::fs::create_dir_all(root.join(".claude")).unwrap();
@@ -10280,7 +10280,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_namespace_flag_reaches_the_harness_configs() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         std::fs::create_dir_all(root.join(".claude")).unwrap();
@@ -10327,7 +10327,7 @@ mod tests {
     #[tokio::test]
     async fn hooks_install_inside_another_namespace_split_refuses() {
         let _env = crate::daemon::project_root_env_test_lock();
-        std::env::remove_var("NEUROSTRATA_NAMESPACE");
+        unsafe { std::env::remove_var("NEUROSTRATA_NAMESPACE"); }
         let tmp = tempfile::tempdir().unwrap();
         let root = hooks_repo(&tmp, "example-project");
         let api = root.join("api");
@@ -10437,8 +10437,8 @@ mod tests {
             let lock = crate::daemon::project_root_env_test_lock_blocking();
             let prior = std::env::var_os("RUST_LOG");
             match value {
-                Some(v) => std::env::set_var("RUST_LOG", v),
-                None => std::env::remove_var("RUST_LOG"),
+                Some(v) => unsafe { std::env::set_var("RUST_LOG", v) },
+                None => unsafe { std::env::remove_var("RUST_LOG") },
             }
             Self { prior, _lock: lock }
         }
@@ -10447,8 +10447,8 @@ mod tests {
     impl Drop for RustLogRestore {
         fn drop(&mut self) {
             match &self.prior {
-                Some(v) => std::env::set_var("RUST_LOG", v),
-                None => std::env::remove_var("RUST_LOG"),
+                Some(v) => unsafe { std::env::set_var("RUST_LOG", v) },
+                None => unsafe { std::env::remove_var("RUST_LOG") },
             }
         }
     }

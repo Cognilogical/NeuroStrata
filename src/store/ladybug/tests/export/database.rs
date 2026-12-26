@@ -43,25 +43,25 @@ fn configured_snapshot_retention_count_honors_small_and_zero_values() {
     let previous = std::env::var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT").ok();
     let configured_keep = 7;
 
-    std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "2");
+    unsafe { std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "2"); }
     assert_eq!(
         LadybugStore::configured_snapshot_retention_count(),
         2,
         "a configured retention below five is honoured, not raised to it"
     );
-    std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "0");
+    unsafe { std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "0"); }
     assert_eq!(
         LadybugStore::configured_snapshot_retention_count(),
         1,
         "zero is floored at one snapshot"
     );
-    std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "not-a-number");
+    unsafe { std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "not-a-number"); }
     assert_eq!(
         LadybugStore::configured_snapshot_retention_count(),
         configured_keep,
         "an unparseable override falls back to the hygiene config"
     );
-    std::env::remove_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT");
+    unsafe { std::env::remove_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT"); }
     assert_eq!(
         LadybugStore::configured_snapshot_retention_count(),
         configured_keep,
@@ -69,7 +69,7 @@ fn configured_snapshot_retention_count_honors_small_and_zero_values() {
     );
 
     if let Some(value) = previous {
-        std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", value);
+        unsafe { std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", value); }
     }
 }
 
@@ -82,8 +82,8 @@ async fn export_database_prunes_to_the_configured_retention_count() {
     let _env_guard = RETENTION_ENV_LOCK.lock().await;
     let previous_retention = std::env::var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT").ok();
     let previous_prune = std::env::var("NEUROSTRATA_PRUNE_SNAPSHOTS").ok();
-    std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "2");
-    std::env::set_var("NEUROSTRATA_PRUNE_SNAPSHOTS", "1");
+    unsafe { std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", "2"); }
+    unsafe { std::env::set_var("NEUROSTRATA_PRUNE_SNAPSHOTS", "1"); }
 
     let root = std::env::temp_dir().join(format!("lbug-export-retention-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -138,12 +138,12 @@ async fn export_database_prunes_to_the_configured_retention_count() {
     );
 
     match previous_retention {
-        Some(value) => std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", value),
-        None => std::env::remove_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT"),
+        Some(value) => unsafe { std::env::set_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT", value) },
+        None => unsafe { std::env::remove_var("NEUROSTRATA_SNAPSHOT_RETENTION_COUNT") },
     }
     match previous_prune {
-        Some(value) => std::env::set_var("NEUROSTRATA_PRUNE_SNAPSHOTS", value),
-        None => std::env::remove_var("NEUROSTRATA_PRUNE_SNAPSHOTS"),
+        Some(value) => unsafe { std::env::set_var("NEUROSTRATA_PRUNE_SNAPSHOTS", value) },
+        None => unsafe { std::env::remove_var("NEUROSTRATA_PRUNE_SNAPSHOTS") },
     }
     let _ = std::fs::remove_dir_all(&root);
 }
