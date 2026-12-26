@@ -789,9 +789,9 @@ jobs:
         shell: bash
         run: bash scripts/test-verify-store-split.sh
 
-      - name: Store split layout report
+      - name: Store split layout budget
         shell: bash
-        run: python3 scripts/verify-store-split.py layout --root . --enforce-cycles
+        run: python3 scripts/verify-store-split.py layout --root . --enforce --enforce-cycles --config docs/features-api/store-layout.json
 
       # The impl-span check bounds every top-level impl block in the store
       # root (M5.0 prep, spec 4.7). It needs no build lane; the self-test

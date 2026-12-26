@@ -89,3 +89,53 @@ pub(super) use self::publication::reconcile_publication_journaled;
 pub(super) use self::publication::recover_interrupted_publications;
 pub(super) use self::publication::PublicationJournal;
 pub(super) use self::publication::PUBLICATION_STATE_TABLE;
+
+use super::db_alias_key;
+use super::HolderSlot;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// State shared by every handle to one database file opened in this process.
+/// LadybugDB permits one write transaction at a time, so handles opened
+/// through different aliases must not own separate writer locks. The sidecar
+/// classification is read from disk per handle: sharing it across independent
+/// opens would let a stale classification survive a changed embedder
+/// configuration.
+pub(super) struct DbAliasState {
+    pub(super) write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Bumped by every write turn on this database, so an observer (the
+    /// row-identity audit) can witness writes that leave row counts
+    /// unchanged. Shared across this process's handles exactly like
+    /// `write_lock` (#579). It is an in-process witness, not a cross-process
+    /// one: a writer in another process is serialized by the engine's own
+    /// file lock, which this counter cannot observe.
+    pub(super) write_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Who holds `write_lock` right now. Shared exactly like the lock, so
+    /// every alias of one file reports the same holder.
+    pub(super) turn_holder: HolderSlot,
+    /// Bumped by every alias rewrite on this database, so each handle can
+    /// detect that its cached alias map predates a publication on a sibling
+    /// handle. Shared exactly like `write_lock`; a different database has its
+    /// own epoch.
+    pub(super) legacy_alias_epoch: Arc<std::sync::atomic::AtomicU64>,
+}
+
+pub(super) fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
+    static STATES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<DbAliasState>>>,
+    > = std::sync::OnceLock::new();
+    let key = db_alias_key(path);
+    let states = STATES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut states = states.lock().unwrap_or_else(|e| e.into_inner());
+    states
+        .entry(key)
+        .or_insert_with(|| {
+            Arc::new(DbAliasState {
+                write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                turn_holder: HolderSlot::default(),
+                legacy_alias_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            })
+        })
+        .clone()
+}
