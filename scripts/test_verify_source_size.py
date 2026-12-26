@@ -490,6 +490,54 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
         self.assertTrue(CI_YML.is_file(), f"ci.yml not found: {CI_YML}")
         self.text = CI_YML.read_text(encoding="utf-8")
 
+    # -- shared production assertion helpers --------------------------------
+    # Single source of truth for the wiring regexes. Both the positive
+    # contract tests and the mutant-rejection test call these exact methods,
+    # so a regex literal can never drift between them.
+
+    def _assert_no_continue_on_error_key(self, block):
+        """Fleet #1022 P3 + M5-B P2 #2: reject ANY continue-on-error key
+        (quoted, spaced, or flow YAML included), so
+        `"continue-on-error": true`, `continue-on-error : true`,
+        `{ name: x, continue-on-error: true }`, or `continue-on-error: ${{ true }}`
+        all fail."""
+        self.assertNotRegex(
+            block, r"""continue-on-error["']?\s*:""",
+            "source-size-ratchet job must not contain any continue-on-error key",
+        )
+
+    def _assert_classifier_step_valid(self, block):
+        """M5: the classifier self-test step must exist with its exact run
+        line, `shell: bash`, and no `if:` guard (it must be unconditional)."""
+        step = _extract_step_block(block, "Source size ratchet classifier self-test")
+        self.assertTrue(
+            step,
+            "could not extract 'Source size ratchet classifier self-test' step",
+        )
+        self.assertRegex(
+            step, r"(?m)^        shell: bash$",
+            "classifier self-test step missing 'shell: bash'",
+        )
+        self.assertRegex(
+            step,
+            r"(?m)^        run: python3 -I scripts/classify-ratchet-prs\.py --self-test$",
+            "classifier self-test step missing exact run line",
+        )
+        self.assertNotRegex(
+            step, r"""(?m)^\s*["']?if["']?\s*:""",
+            "classifier self-test step must be unconditional (no if:)",
+        )
+
+    def _mutant_text(self, anchor, mutant_line):
+        """Return a copy of self.text with mutant_line injected immediately
+        after the first line exactly equal to anchor."""
+        lines = self.text.splitlines()
+        for i, line in enumerate(lines):
+            if line == anchor:
+                lines.insert(i + 1, mutant_line)
+                return "\n".join(lines) + "\n"
+        raise AssertionError(f"mutant anchor line not found in ci.yml: {anchor!r}")
+
     def test_ci_workflow_has_dedicated_source_size_ratchet_job(self):
         # Top-level job exists
         self.assertIn("\n  source-size-ratchet:", self.text,
@@ -542,14 +590,7 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
                          "no-base step missing push no-base check")
 
         # Fleet #1022 P3 + M5-B P2 #2: reject ANY continue-on-error key
-        # (quoted, spaced, or flow YAML included), so
-        # `"continue-on-error": true`, `continue-on-error : true`,
-        # `{ name: x, continue-on-error: true }`, or `continue-on-error: ${{ true }}`
-        # all fail.
-        self.assertNotRegex(
-            block, r"""continue-on-error["']?\s*:""",
-            "source-size-ratchet job must not contain any continue-on-error key",
-        )
+        self._assert_no_continue_on_error_key(block)
 
         # Fleet #1022 P3: each run: line in source-size-ratchet must match
         # exactly, anchored at end-of-line, so appending `|| true` or any
@@ -570,47 +611,34 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
         """M5: the classifier self-test step must exist with its exact run line."""
         block = _extract_job_block(self.text, "source-size-ratchet")
         self.assertTrue(block, "could not extract source-size-ratchet job block")
-        step = _extract_step_block(block, "Source size ratchet classifier self-test")
-        self.assertTrue(
-            step,
-            "could not extract 'Source size ratchet classifier self-test' step",
-        )
-        self.assertRegex(
-            step, r"(?m)^        shell: bash$",
-            "classifier self-test step missing 'shell: bash'",
-        )
-        self.assertRegex(
-            step,
-            r"(?m)^        run: python3 -I scripts/classify-ratchet-prs\.py --self-test$",
-            "classifier self-test step missing exact run line",
-        )
-        self.assertNotRegex(
-            step, r"""(?m)^\s*["']?if["']?\s*:""",
-            "classifier self-test step must be unconditional (no if:)",
-        )
+        self._assert_classifier_step_valid(block)
 
     def test_ci_workflow_rejects_continue_on_error_and_if_mutants(self):
-        """M5-B P2 #2 mutant regression: the hardened regexes must reject
-        quoted, spaced, and flow-YAML continue-on-error keys and any if: guard
-        on the classifier self-test step."""
-        coe_pattern = r"""continue-on-error["']?\s*:"""
-        if_pattern = r"""(?m)^\s*["']?if["']?\s*:"""
-        # continue-on-error mutants — all must match (i.e. be rejected)
+        """M5-B P2 #2 mutant regression: injecting any continue-on-error key
+        into the source-size-ratchet job, or any if: guard into the classifier
+        self-test step, must make the SAME production assertion code used by
+        the positive contract tests raise AssertionError."""
+        job_anchor = "      - name: Source size ratchet self-test"
+        step_anchor = "      - name: Source size ratchet classifier self-test"
+
+        # continue-on-error mutants injected into the source-size-ratchet job
         coe_mutants = [
-            "continue-on-error: true",
-            '"continue-on-error": true',
-            "continue-on-error : true",
-            "{ name: x, continue-on-error: true }",
-            "continue-on-error: ${{ true }}",
-            "'continue-on-error': false",
+            "        continue-on-error: true",
+            '        "continue-on-error": true',
+            "        continue-on-error : true",
+            "        { name: x, continue-on-error: true }",
+            "        continue-on-error: ${{ true }}",
+            "        'continue-on-error': false",
         ]
         for mutant in coe_mutants:
             with self.subTest(mutant=mutant):
-                self.assertRegex(
-                    mutant, coe_pattern,
-                    f"hardened regex must reject continue-on-error mutant: {mutant!r}",
-                )
-        # if: mutants on the classifier step — all must match (i.e. be rejected)
+                mutated = self._mutant_text(job_anchor, mutant)
+                block = _extract_job_block(mutated, "source-size-ratchet")
+                self.assertTrue(block, "could not extract job block from mutant")
+                with self.assertRaises(AssertionError):
+                    self._assert_no_continue_on_error_key(block)
+
+        # if: mutants injected into the classifier self-test step
         if_mutants = [
             "        if: false",
             "        if: github.event_name == 'pull_request'",
@@ -619,10 +647,11 @@ class CiWorkflowWiringTestCase(unittest.TestCase):
         ]
         for mutant in if_mutants:
             with self.subTest(mutant=mutant):
-                self.assertRegex(
-                    mutant, if_pattern,
-                    f"hardened regex must reject if: mutant: {mutant!r}",
-                )
+                mutated = self._mutant_text(step_anchor, mutant)
+                block = _extract_job_block(mutated, "source-size-ratchet")
+                self.assertTrue(block, "could not extract job block from mutant")
+                with self.assertRaises(AssertionError):
+                    self._assert_classifier_step_valid(block)
 
     def test_ci_workflow_ratchet_steps_removed_from_scripts_job(self):
         block = _extract_job_block(self.text, "scripts")

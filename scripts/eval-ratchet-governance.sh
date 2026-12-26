@@ -211,7 +211,7 @@ else
     pass "ci.yml: no continue-on-error key in source-size-ratchet job"
   fi
 
-  # The 3 ratchet steps must NOT be inside the scripts: job
+  # Ratchet steps must NOT be inside the scripts: job
   scripts_block=$(awk '/^  scripts:/{found=1} found{print} found && /^  [a-z]/{if (!/scripts:/) exit}' "$WORKFLOW")
   if grep -q 'Source size ratchet' <<< "$scripts_block"; then
     fail "ci.yml: 'Source size ratchet' steps still present inside scripts: job (must be removed)"
@@ -220,7 +220,7 @@ else
   fi
 
   # test: job needs source-size-ratchet — must be inside the needs: [...] list specifically
-  test_block=$(awk '/^  test:/{found=1} found{print} found && /^  [a-z]/{if (!/test:/) exit}' "$WORKFLOW" | head -60)
+  test_block=$(awk '/^  test:/{found=1} found{print} found && /^  [a-z]/{if (!/test:/) exit}' "$WORKFLOW")
   needs_block=$(awk '/^    needs:/{f=1} f{print} f && /^      \]/{exit}' <<< "$test_block")
   if [ -z "$needs_block" ]; then
     fail "ci.yml: test: job has no extractable needs: [...] block"
