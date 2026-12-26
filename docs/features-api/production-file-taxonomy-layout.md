@@ -78,7 +78,7 @@ The `search` row is only partly realized. `src/store/ladybug/search.rs` is still
 2,000-line cap, so `src/store/ladybug/meaning_ranks.rs` sits beside it as a temporary sibling: it holds the
 meaning-rank helpers `search.rs` calls (`annotate_meaning_ranks`, `is_meaning_top`, `reserve`) and folds into
 `search/rank.rs` when #886 splits `search.rs`. Its tests already follow the area rule: they live in
-`tests/search/ranking.rs`, and `tests/search.rs` holds the `mod` line for them.
+`tests/search/meaning_ranks.rs`, and `tests/search.rs` holds the `mod` line for them.
 
 Order of adoption for the store:
 
