@@ -1,0 +1,134 @@
+{
+  "const:store::ladybug::files::LINKED_FILES_ID_BATCH": {
+    "LINKED_FILES_ID_BATCH": "pub(super)"
+  },
+  "const:store::ladybug::graph_read::RELATED_FETCH_LIMIT": {
+    "RELATED_FETCH_LIMIT": "pub(super)"
+  },
+  "const:store::ladybug::lexical::LEXICAL_ROWS_PER_TURN": {
+    "LEXICAL_ROWS_PER_TURN": "pub(super)"
+  },
+  "const:store::ladybug::lexical::MAX_LEXICAL_SCAN_ROWS": {
+    "MAX_LEXICAL_SCAN_ROWS": "pub(super)"
+  },
+  "const:store::ladybug::search::PREFILTER_SCAN_CAP": {
+    "PREFILTER_SCAN_CAP": "pub(super)"
+  },
+  "const:store::ladybug::search::STRUCTURAL_MEMORY_TYPES": {
+    "STRUCTURAL_MEMORY_TYPES": "pub(super)"
+  },
+  "fn:store::ladybug::files::census_target_key": {
+    "census_target_key": "pub(super)"
+  },
+  "fn:store::ladybug::files::governs_a_file_inside": {
+    "governs_a_file_inside": "pub(super)"
+  },
+  "fn:store::ladybug::files::set_linked_files": {
+    "set_linked_files": "pub(super)"
+  },
+  "fn:store::ladybug::files::set_linked_files_batched": {
+    "set_linked_files_batched": "pub(super)"
+  },
+  "fn:store::ladybug::graph_read::fetch_related_subgraph": {
+    "fetch_related_subgraph": "pub(super)"
+  },
+  "fn:store::ladybug::graph_read::is_active_id": {
+    "is_active_id": "pub(super)"
+  },
+  "fn:store::ladybug::graph_read::related_links_query": {
+    "related_links_query": "pub(super)"
+  },
+  "fn:store::ladybug::lexical::hydrate_lexical_hits": {
+    "hydrate_lexical_hits": "pub(super)"
+  },
+  "fn:store::ladybug::lexical::lexical_rows": {
+    "lexical_rows": "pub(super)"
+  },
+  "fn:store::ladybug::lexical::revalidate_lexical_results": {
+    "revalidate_lexical_results": "pub(super)"
+  },
+  "fn:store::ladybug::lexical::take_lexical_row": {
+    "take_lexical_row": "pub(super)"
+  },
+  "fn:store::ladybug::search::dot_product": {
+    "dot_product": "pub(super)"
+  },
+  "fn:store::ladybug::search::finalize_prefilter": {
+    "finalize_prefilter": "pub(super)"
+  },
+  "fn:store::ladybug::search::is_archived": {
+    "is_archived": "pub(super)"
+  },
+  "fn:store::ladybug::search::is_mesh_conflicting": {
+    "is_mesh_conflicting": "pub(super)"
+  },
+  "fn:store::ladybug::search::is_registry_row": {
+    "is_registry_row": "pub(super)"
+  },
+  "fn:store::ladybug::search::prefilter_query": {
+    "prefilter_query": "pub(super)"
+  },
+  "fn:store::ladybug::search::push_bounded_score": {
+    "push_bounded_score": "pub(super)"
+  },
+  "fn:store::ladybug::search::recheck_rows": {
+    "recheck_rows": "pub(super)"
+  },
+  "fn:store::ladybug::search::rows_by_id": {
+    "rows_by_id": "pub(super)"
+  },
+  "fn:store::ladybug::search::search_inner": {
+    "search_inner": "pub(super)"
+  },
+  "fn:store::ladybug::search::search_inner_with_prefilter": {
+    "search_inner_with_prefilter": "pub(super)"
+  },
+  "impl:store::ladybug::files::LadybugStore::enrich_conceptual_bridges,bridge_neighbors,raw_memories_for_single_form,raw_memories_for_forms,embedding_distances,memories_for_file_forms,memories_for_file_forms_without_bridges": {
+    "enrich_conceptual_bridges": "pub(super)",
+    "raw_memories_for_single_form": "pub(super)"
+  },
+  "impl:store::ladybug::graph_read::LadybugStore::truncate_neighbor_content,bound_neighbor_metadata,ast_neighborhood_for_file,cell_string,cell_metadata,ast_summary_for_file": {
+    "bound_neighbor_metadata": "pub(super)"
+  },
+  "struct:store::ladybug::files::CensusTarget": {
+    "CensusTarget": "pub(super)",
+    "active_by_ns": "pub(super)",
+    "location": "pub(super)",
+    "metadata": "pub(super)",
+    "target": "pub(super)",
+    "target_ns": "pub(super)",
+    "target_type": "pub(super)"
+  },
+  "struct:store::ladybug::lexical::LexicalHydrationOptions": {
+    "LexicalHydrationOptions": "pub(super)",
+    "include_archived": "pub(super)",
+    "include_code_ast": "pub(super)",
+    "include_tasks": "pub(super)",
+    "principal": "pub(super)"
+  },
+  "struct:store::ladybug::lexical::RevalidateRequest": {
+    "RevalidateRequest": "pub(super)",
+    "active": "pub(super)",
+    "check_domain": "pub(super)",
+    "domains": "pub(super)",
+    "include_archived": "pub(super)",
+    "include_code_ast": "pub(super)",
+    "include_tasks": "pub(super)",
+    "namespace": "pub(super)",
+    "principal": "pub(super)",
+    "results": "pub(super)"
+  },
+  "struct:store::ladybug::search::SearchInnerRequest": {
+    "SearchInnerRequest": "pub(super)",
+    "domain_keys": "pub(super)",
+    "exact": "pub(super)",
+    "include_archived": "pub(super)",
+    "include_code_ast": "pub(super)",
+    "include_tasks": "pub(super)",
+    "limit": "pub(super)",
+    "namespace": "pub(super)",
+    "query_text": "pub(super)",
+    "search_mode": "pub(super)",
+    "vector": "pub(super)"
+  }
+}

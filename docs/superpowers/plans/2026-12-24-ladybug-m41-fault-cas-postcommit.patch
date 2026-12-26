@@ -1,0 +1,13 @@
+diff --git a/src/store/ladybug/vector_store/generation.rs b/src/store/ladybug/vector_store/generation.rs
+index ba8b9413..6f39c182 100644
+--- a/src/store/ladybug/vector_store/generation.rs
++++ b/src/store/ladybug/vector_store/generation.rs
+@@ -399,8 +399,6 @@ impl LadybugStore {
+             #[cfg(test)]
+             publication_phase_barrier("after-flip", target);
+             self.refresh_lexical_after_pointer_change(&refresh_ns).await;
+-            #[cfg(test)]
+-            publication_phase_barrier("postcommit", target);
+         }
+         Ok(displaced)
+     }

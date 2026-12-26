@@ -1,0 +1,13 @@
+diff --git a/src/store/ladybug/vector_store/generation.rs b/src/store/ladybug/vector_store/generation.rs
+index ba8b9413..2fc20897 100644
+--- a/src/store/ladybug/vector_store/generation.rs
++++ b/src/store/ladybug/vector_store/generation.rs
+@@ -244,7 +244,7 @@ impl LadybugStore {
+                      g.publication_version = coalesce(g.publication_version, 0) + 1 \
+                      RETURN g.active_generation"
+                 );
+-                let restored = if fault_injected!(AtomicRollbackCommit) {
++                let restored = if false {
+                     Err(anyhow::anyhow!(
+                         "injected atomic rollback commit failure for generation {generation}"
+                     ))

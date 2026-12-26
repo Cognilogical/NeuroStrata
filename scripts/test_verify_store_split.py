@@ -126,9 +126,10 @@ EXPECTED_EVAL_CONTRACT = {
     "layout": {
         "root_max_lines": 500,
         "module_max_lines": 2000,
-        "exceptions": {"src/store/ladybug/vector_store.rs": 5200},
+        "exceptions": {},
         "exception_amendments": [
-            "2026-12-24, owner approved (M4 decision D-M4-5): the vector_store.rs exception moved from 4985 to a fixed 5200 before any M4 move. The block measured 5084 lines; the growth predates M4."
+            "2026-12-24, owner approved (M4 decision D-M4-5): the vector_store.rs exception moved from 4985 to a fixed 5200 before any M4 move. The block measured 5084 lines; the growth predates M4.",
+            "M4.1 (#1009): the vector_store.rs exception is removed; the file obeys the module limit."
         ],
         "forbidden": ["include!", "src/store/ladybug/mod.rs"],
     },
@@ -148,7 +149,6 @@ EXPECTED_EVAL_CONTRACT = {
         "largest_file_lines": {
             "baseline": 77595,
             "target_max": 2000,
-            "exception": "src/store/ladybug/vector_store.rs",
         },
         "item_manifest_coverage_percent": {"target_min": 100},
         "source_guard_mutation_catch_percent": {"target_min": 100},
@@ -7816,15 +7816,10 @@ class LayoutGuardTests(unittest.TestCase):
             "src/store/ladybug.rs", [entry["path"] for entry in doc["files"]]
         )
 
-    def test_layout_oversize_module_and_vector_store_exception(self) -> None:
+    def test_layout_oversize_modules_include_vector_store(self) -> None:
         write(self.root, "src/store/ladybug.rs", "mod big;\nmod vector_store;\n")
         write_lines(self.root, "src/store/ladybug/big.rs", 2001)
-        write_lines(self.root, "src/store/ladybug/vector_store.rs", 5200)
-        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
-        oversize = [v for v in doc["violations"] if v["rule"] == "oversize_module"]
-        self.assertEqual([v["path"] for v in oversize], ["src/store/ladybug/big.rs"])
-
-        write_lines(self.root, "src/store/ladybug/vector_store.rs", 5201)
+        write_lines(self.root, "src/store/ladybug/vector_store.rs", 2001)
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
         oversize = [v for v in doc["violations"] if v["rule"] == "oversize_module"]
         self.assertEqual(
@@ -7834,7 +7829,7 @@ class LayoutGuardTests(unittest.TestCase):
 
         (self.root / "src/store/ladybug/big.rs").unlink()
         write(self.root, "src/store/ladybug.rs", "mod vector_store;\n")
-        write_lines(self.root, "src/store/ladybug/vector_store.rs", 5200)
+        write_lines(self.root, "src/store/ladybug/vector_store.rs", 2000)
         doc = self.parse_layout(run_layout(self.root, "--enforce"), 0)
         self.assertEqual(doc["violations"], [])
         self.assertEqual(doc["counts"]["by_rule"]["oversize_module"], 0)
@@ -7861,11 +7856,11 @@ class LayoutGuardTests(unittest.TestCase):
             [("oversize_module", "src/store/ladybug/named.rs")],
         )
 
-    def test_only_honours_the_vector_store_exception(self) -> None:
+    def test_only_holds_vector_store_to_the_module_limit(self) -> None:
         rel = "src/store/ladybug/vector_store.rs"
-        write_lines(self.root, rel, 5200)
+        write_lines(self.root, rel, 2000)
         self.parse_layout(run_layout(self.root, "--only", rel), 0)
-        write_lines(self.root, rel, 5201)
+        write_lines(self.root, rel, 2001)
         self.parse_layout(run_layout(self.root, "--only", rel), 1)
 
     def test_only_skips_missing_files_unless_all_are_required(self) -> None:
@@ -8491,6 +8486,154 @@ const H: u32 = column!();
             "oversize_root",
         ):
             self.assertEqual(doc["counts"]["by_rule"][rule], 1)
+
+    # -- module_path! is allowed in the test module files only -------------
+
+    def test_layout_module_path_is_allowed_in_test_module_files(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "#[cfg(test)]\nmod tests;\nmod prod;\n")
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            "mod inner;\n\nfn probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests/inner.rs",
+            "mod deep;\n\nfn nested_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests/inner/deep.rs",
+            "fn deep_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/prod.rs",
+            "fn prod_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"], v["message"]) for v in doc["violations"]],
+            [
+                (
+                    "include_macro",
+                    "src/store/ladybug/prod.rs",
+                    "module_path! macro invocation at line 2 is forbidden",
+                ),
+            ],
+        )
+        report = run_layout(self.root)
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        report_doc = json.loads(report.stdout)
+        self.assertEqual(report_doc["violations"], doc["violations"])
+
+    def test_layout_other_location_macros_stay_forbidden_in_test_files(self) -> None:
+        write(self.root, "src/store/ladybug.rs", "#[cfg(test)]\nmod tests;\n")
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            "const A: &str = include!(\"a.rs\");\n"
+            "const B: &str = include_str!(\"b.txt\");\n"
+            "const C: &[u8] = include_bytes!(\"c.bin\");\n"
+            "const D: &str = file!();\n"
+            "const E: u32 = line!();\n"
+            "const F: u32 = column!();\n"
+            "mod inner;\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests/inner.rs",
+            "const G: &str = include!(\"g.rs\");\n",
+        )
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"], v["message"]) for v in doc["violations"]],
+            [
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "column! macro invocation at line 6 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "file! macro invocation at line 4 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "include! macro invocation at line 1 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "include_bytes! macro invocation at line 3 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "include_str! macro invocation at line 2 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests.rs",
+                    "line! macro invocation at line 5 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests/inner.rs",
+                    "include! macro invocation at line 1 is forbidden",
+                ),
+            ],
+        )
+
+    def test_layout_module_path_stays_forbidden_outside_the_test_module(self) -> None:
+        write(
+            self.root,
+            "src/store/ladybug.rs",
+            "mod tests;\nmod turn;\nmod tests_extra;\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests.rs",
+            "fn probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/turn.rs",
+            "mod tests;\n\nfn turn_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/turn/tests.rs",
+            "fn turn_test_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        write(
+            self.root,
+            "src/store/ladybug/tests_extra.rs",
+            "fn extra_probe() -> &'static str {\n    module_path!()\n}\n",
+        )
+        doc = self.parse_layout(run_layout(self.root, "--enforce"), 1)
+        self.assertEqual(
+            [(v["rule"], v["path"], v["message"]) for v in doc["violations"]],
+            [
+                (
+                    "include_macro",
+                    "src/store/ladybug/tests_extra.rs",
+                    "module_path! macro invocation at line 2 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/turn.rs",
+                    "module_path! macro invocation at line 4 is forbidden",
+                ),
+                (
+                    "include_macro",
+                    "src/store/ladybug/turn/tests.rs",
+                    "module_path! macro invocation at line 2 is forbidden",
+                ),
+            ],
+        )
 
 
 class EvalContractArtifactTests(unittest.TestCase):
@@ -9644,12 +9787,17 @@ class BaselineArtifactTests(unittest.TestCase):
         self.assertIn(
             "python3 scripts/verify-store-split.py layout --root . --only "
             "src/store/ladybug/{intake,graph_read,files,search,lexical,"
-            "vector_store}.rs\n",
+            "vector_store,vector_store/export,vector_store/relink,"
+            "vector_store/generation,vector_store/mutate,vector_store/init,"
+            "vector_store/upsert}.rs --require-all\n",
             scripts_job,
         )
         # Production moves are proven by the conservation gate. The pinned M1
         # approved-delta step was retired in M2a: any production move failed it.
         self.assertIn("python3 -I scripts/verify-store-move.py ci", scripts_job)
+        # M4.1: the extraction gate and its own tests run beside the move gate.
+        self.assertIn("python3 -I scripts/test_verify_store_extraction.py\n", scripts_job)
+        self.assertIn("python3 -I scripts/verify-store-extraction.py ci --base-ref", scripts_job)
 
     def test_source_guard_validation_rejects_comment_only_reference(self) -> None:
         comment_only = (

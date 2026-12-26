@@ -797,11 +797,20 @@ jobs:
         shell: bash
         run: python3 scripts/verify-store-split.py layout --root . --enforce-cycles
 
-      # Size budgets for the files milestone M4 creates or grows. A file that
-      # does not exist yet is skipped.
+      # The impl-span check bounds every top-level impl block in the store
+      # root (M5.0 prep, spec 4.7). It needs no build lane; the self-test
+      # rides in the same step.
+      - name: Store impl span check
+        shell: bash
+        run: |
+          python3 -I scripts/test_check_impl_spans.py
+          python3 -I scripts/check-impl-spans.py
+
+      # Size budgets for the files milestone M4 created or grew. Every one is
+      # required to exist.
       - name: Store split new-file size budgets
         shell: bash
-        run: python3 scripts/verify-store-split.py layout --root . --only src/store/ladybug/{intake,graph_read,files,search,lexical,vector_store}.rs
+        run: python3 scripts/verify-store-split.py layout --root . --only src/store/ladybug/{intake,graph_read,files,search,lexical,vector_store,vector_store/export,vector_store/relink,vector_store/generation,vector_store/mutate,vector_store/init,vector_store/upsert}.rs --require-all
 
       # Store move conservation gate. A PR that adds or modifies
       # docs/superpowers/plans/*-move-map.json (with its siblings
@@ -821,6 +830,42 @@ jobs:
           python3 -I scripts/test_verify_store_move.py
           # In a stacked PR `github.base_ref` is the stack's base, not the parent branch.
           python3 -I scripts/verify-store-move.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
+
+      # VectorStore extraction gate. Adding or changing
+      # docs/superpowers/plans/*-extraction-map.json arms it: every listed
+      # method body must be unchanged in its child file and reached by a
+      # one-call delegation. Without such a change it prints
+      # "no store extraction in this change" and passes; a deleted map fails.
+      # Because the map is the only trigger, reviewers must require it on an
+      # extraction PR.
+      - name: Store extraction gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I scripts/test_verify_store_extraction.py
+          python3 -I scripts/verify-store-extraction.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
+
+      # Source-file size ratchet (#1012). The self-test runs first so a drifting
+      # checker fails here; the check then ratchets every tracked source file
+      # against docs/features-api/source-size-baseline.tsv. This job checks out
+      # with fetch-depth: 0, so the merge base with the base ref always exists.
+      # The pull request that introduces the baseline has no baseline file at
+      # its merge base, which the checker reads as empty (spec section 4).
+      - name: Source size ratchet self-test
+        shell: bash
+        run: python3 -I scripts/test_verify_source_size.py
+
+      # On a push the merge base is HEAD itself, so only a pull request has a
+      # base to compare against.
+      - name: Source size ratchet check
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/${{ github.event.pull_request.base.ref }}"
+
+      - name: Source size ratchet check (no base)
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: python3 -I scripts/verify-source-size.py --root . --baseline docs/features-api/source-size-baseline.tsv
 
   # The staged-quality gate is a local pre-commit path. These tests keep the
   # gate honest, and a shell-only run exercises it server-side so `--no-verify`

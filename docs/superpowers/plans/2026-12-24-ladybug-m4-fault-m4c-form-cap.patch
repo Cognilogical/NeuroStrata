@@ -1,0 +1,8 @@
+--- a/src/store/ladybug.rs
++++ b/src/store/ladybug.rs
+@@ -17844,5 +17844,4 @@
+     crate::graph_read::memories_for_file::rank_hits(&mut form.hits);
+     let truncated = form.hits.len() > MAX_RAW_CANDIDATES_PER_FORM;
+-    form.hits.truncate(MAX_RAW_CANDIDATES_PER_FORM);
+     (form.hits, truncated)
+ }
