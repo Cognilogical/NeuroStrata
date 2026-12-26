@@ -224,7 +224,7 @@ export declare function addSessionWorktree(toolName: string, args: Record<string
  * Stamp the harness's own session id on every task-scoped call and graph-first
  * lookup (#433 point 2). A claim records the id, an update carries it even when
  * the agent passed none (a holderless update becomes the caller's claim), a
- * completion attributes its receipt, and a lookup credits the caller's task.
+ * completion attributes its receipt; a lookup records its ledger row and its receipt can renew a claim.
  * A subagent's call also gets the harness's `agent_id` (the daemon's holder
  * check counts it as its session's); without one the call is the session's
  * own, so an agent_id the agent made up is dropped. An OpenCode subagent runs

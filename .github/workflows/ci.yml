@@ -155,7 +155,8 @@ jobs:
         capability-ledger,
         staged-production,
         remediation-evals,
-        scripts
+        scripts,
+        source-size-ratchet
       ]
     runs-on: ubuntu-latest
     steps:
@@ -170,6 +171,7 @@ jobs:
           STAGED_PRODUCTION: ${{ needs['staged-production'].result }}
           REMEDIATION_EVALS: ${{ needs['remediation-evals'].result }}
           SCRIPTS: ${{ needs.scripts.result }}
+          SOURCE_SIZE_RATCHET: ${{ needs['source-size-ratchet'].result }}
         run: |
           set -euo pipefail
           failed=0
@@ -179,7 +181,8 @@ jobs:
             "capability-ledger=$CAPABILITY_LEDGER" \
             "staged-production=$STAGED_PRODUCTION" \
             "remediation-evals=$REMEDIATION_EVALS" \
-            "scripts=$SCRIPTS"; do
+            "scripts=$SCRIPTS" \
+            "source-size-ratchet=$SOURCE_SIZE_RATCHET"; do
             job="${entry%%=*}"
             result="${entry#*=}"
             if [ "$result" != "success" ]; then
@@ -845,12 +848,24 @@ jobs:
           python3 -I scripts/test_verify_store_extraction.py
           python3 -I scripts/verify-store-extraction.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
 
-      # Source-file size ratchet (#1012). The self-test runs first so a drifting
-      # checker fails here; the check then ratchets every tracked source file
-      # against docs/features-api/source-size-baseline.tsv. This job checks out
-      # with fetch-depth: 0, so the merge base with the base ref always exists.
-      # The pull request that introduces the baseline has no baseline file at
-      # its merge base, which the checker reads as empty (spec section 4).
+  # Source-file size ratchet (#1012), promoted to a dedicated job for ~15s
+  # isolated feedback and an explicit ruleset check context. The self-test runs
+  # first so a drifting checker fails here; the check then ratchets every
+  # tracked source file against docs/features-api/source-size-baseline.tsv.
+  # This job checks out with fetch-depth: 0, so the merge base with the base
+  # ref always exists. The pull request that introduces the baseline has no
+  # baseline file at its merge base, which the checker reads as empty
+  # (spec section 4). Wired into test (ubuntu) needs: for zero-gap enforcement
+  # before the live ruleset cutover (M2, owner-gated).
+  source-size-ratchet:
+    name: source-size-ratchet
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
       - name: Source size ratchet self-test
         shell: bash
         run: python3 -I scripts/test_verify_source_size.py
@@ -860,7 +875,9 @@ jobs:
       - name: Source size ratchet check
         if: github.event_name == 'pull_request'
         shell: bash
-        run: python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/${{ github.event.pull_request.base.ref }}"
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/$BASE_REF"
 
       - name: Source size ratchet check (no base)
         if: github.event_name != 'pull_request'

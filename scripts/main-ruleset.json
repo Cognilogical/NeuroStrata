@@ -43,10 +43,7 @@
         "require_last_push_approval": true,
         "required_review_thread_resolution": true,
         "require_extra_approval_for_unattributed_changes": true,
-        "allowed_merge_methods": [
-          "merge",
-          "squash"
-        ]
+        "allowed_merge_methods": ["merge", "squash"]
       }
     },
     {
@@ -63,6 +60,9 @@
           },
           {
             "context": "gate-receipt"
+          },
+          {
+            "context": "source-size-ratchet"
           }
         ]
       }
