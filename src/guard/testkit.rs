@@ -375,6 +375,7 @@ impl VectorStore for MockStore {
             namespace,
             domains,
             limit,
+            principal,
             ..
         } = request;
         if *self.search_fails.lock().expect("mock store lock") {
@@ -393,7 +394,15 @@ impl VectorStore for MockStore {
         let mut all_primaries = Vec::new();
         let mut filtered_primaries = Vec::new();
 
-        for r in rows.iter().filter(|r| r.namespace == namespace) {
+        // Like a real store, rows the principal may not read take no slot.
+        let readable = |r: &&Row| {
+            crate::rebac::can_read_memory(principal, &r.payload.user_id, &r.payload.metadata)
+        };
+        for r in rows
+            .iter()
+            .filter(|r| r.namespace == namespace)
+            .filter(readable)
+        {
             // Domain filter check: happens BEFORE we consider the row for the filtered set.
             // The domain_keys set is already normalized (lowercase-kebab).
             let domain_match = if domain_keys.is_empty() {
