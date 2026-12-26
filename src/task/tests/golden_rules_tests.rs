@@ -885,7 +885,8 @@ async fn restricted_bridge_target_does_not_leak_to_non_readers() {
 async fn a_deprecated_or_moved_memory_is_sent_again() {
     let store = once_store().await;
     let ledger = started_ledger();
-    let main = json!({"session_id": "s1"});
+    const SESSION: &str = "s1";
+    let main = json!({"session_id": SESSION});
     once_call(&store, &ledger, None, main.clone()).await;
     let read = store.get("OnceNs", "fact-1").await.unwrap().unwrap();
     let (vector, mut row) = read;
@@ -919,8 +920,9 @@ async fn a_deprecated_or_moved_memory_is_sent_again() {
 async fn a_full_row_is_sent_once_per_metadata() {
     let store = once_store().await;
     let ledger = started_ledger();
-    let short = json!({"session_id": "s1"});
-    let full = json!({"session_id": "s1", "include_metadata": true});
+    const SESSION: &str = "s1";
+    let short = json!({"session_id": SESSION});
+    let full = json!({"session_id": SESSION, "include_metadata": true});
     once_call(&store, &ledger, None, short.clone()).await;
     let reply = once_call(&store, &ledger, None, full.clone()).await;
     // F2/N2 (review 6319247073): a mode switch is not a change. The rows
