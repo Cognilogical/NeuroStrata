@@ -368,3 +368,165 @@ fn an_unrecognized_engine_failure_is_accounted_restored_and_never_replayed() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A lenient replay that *failed* and kept a WAL whose scan proves a
+/// commit is a committed loss, not a replay (fork #234, upstream #1030
+/// Phase A).
+///
+/// Under lbug 0.24 the lenient replay of the semantic-loss fixture is
+/// refused by the engine and the WAL is kept on disk. Survival of the
+/// bytes after a *failed* replay is not evidence of a replay: the funnel
+/// must refuse with `committed_lost`, leave the frozen WAL byte-exact,
+/// and create no `.corrupted.<ts>` quarantine artifact. This drives
+/// [`recover_from_wal_failure`] directly with the recognized integrity
+/// error the verified open produced, so the funnel takes the main
+/// integrity path into the lenient arm against the real engine.
+#[tokio::test]
+async fn a_kept_wal_after_a_failed_lenient_replay_is_a_committed_loss() {
+    // Other tests set NEUROSTRATA_MODEL too; hold their lock until it is restored.
+    let _model_env = crate::model_choice::model_env_test_lock().await;
+    let root = std::env::temp_dir().join(format!(
+        "lbug-wal-kept-lenient-refusal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("kept-lenient-refusal.lbug");
+    let previous_model = without_model_env();
+
+    // A store with a checkpointed schema, so the recovery open's
+    // `has_memory_table` is true for reasons unrelated to the WAL.
+    let embed = root.join("embed");
+    std::fs::create_dir_all(&embed).expect("create the embed config dir");
+    std::fs::write(
+        embed.join("embedders.json"),
+        "[{\"model_name\":\"BGESmallENV15\",\"dimensions\":8}]",
+    )
+    .expect("write the fixture embedders.json");
+    let creator = LadybugStore::for_testing(&db, 8)
+        .expect("open temp database")
+        .with_embed_config_dir(&embed);
+    creator.init("probe").await.expect("init");
+    drop(creator);
+
+    // A real, checksummed WAL header written by the pinned engine.
+    let cfg = SystemConfig::default()
+        .max_db_size(512 * 1024 * 1024)
+        .buffer_pool_size(64 * 1024 * 1024)
+        .throw_on_wal_replay_failure(true);
+    let raw = Database::new(&db, cfg).expect("raw open to seed the WAL");
+    let conn = Connection::new(&raw).expect("raw connection");
+    conn.query("CREATE (m:Memory {id: 'kept-lenient-0', namespace: 'probe', content: 'row', user_id: '', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{}', embedding: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]})")
+        .expect("seed a committed WAL-only row");
+    conn.query("CALL force_checkpoint_on_close=false")
+        .expect("turn off checkpoint on close");
+    drop(conn);
+    drop(raw);
+
+    let seeded = std::fs::read(wal_of(&db)).expect("read the seeded WAL");
+    let header = &seeded[..crate::store::wal_header::WAL_HEADER_CHECKSUMMED_BYTES as usize];
+    let crafted = semantic_loss_wal(header);
+
+    // The scanner's contract on the crafted bytes: a *proven* commit.
+    let scan = scan_wal(&crafted);
+    assert_eq!(scan.commit_evidence(), CommitEvidence::Some);
+    assert!(
+        scan.proved_commit(),
+        "the crafted WAL must prove a committed record"
+    );
+    assert!(
+        !scan.ended_in_checkpoint(),
+        "the crafted WAL must not end in a CHECKPOINT record: that would be \
+         positive evidence of a replay"
+    );
+
+    // The frozen side only: the active WAL is gone.
+    std::fs::remove_file(wal_of(&db)).expect("remove the active WAL");
+    std::fs::write(ckpt_of(&db), &crafted).expect("write the crafted frozen WAL");
+
+    // What the funnel observed before the failed open.
+    let pre = (
+        observe_wal_side(&db, WalSide::Active),
+        observe_wal_side(&db, WalSide::Frozen),
+    );
+    assert!(pre.0.pre == 0, "the active side is empty");
+    assert_eq!(
+        pre.1.pre,
+        crafted.len() as u64,
+        "the frozen side holds the crafted WAL"
+    );
+    assert!(
+        pre.1.scan.map(|s| s.proved_commit()).unwrap_or(false),
+        "the frozen side's own scan must prove the commit"
+    );
+
+    // The mandatory pair preservation the refusing arm takes.
+    let preserved = preserve_wal_pair(&db).expect("preserve the WAL pair");
+    assert!(
+        preserved.frozen.is_some(),
+        "the frozen WAL must have a preserved copy"
+    );
+
+    let _wal_env_serial = WAL_ENV_LOCK.lock().await;
+    let previous_wal = allow_unverified_wal_recovery();
+    let result = recover_from_wal_failure(
+        &db,
+        anyhow::anyhow!(
+            "Corrupted wal file. Owner catalog name length overflows the record boundary."
+        ),
+        &pre,
+        &preserved,
+    );
+    restore_wal_env(previous_wal);
+    drop(_wal_env_serial);
+
+    let err = match result {
+        Ok((_db, provenance)) => panic!(
+            "a failed lenient replay that kept a proven commit must refuse, not open as {provenance:?}"
+        ),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("committed_lost"),
+        "the verdict must be a committed loss: {err}"
+    );
+    assert!(
+        !err.contains("successful replay"),
+        "the refusal must never claim a replay: {err}"
+    );
+    assert!(
+        !err.contains("Recovered by replaying"),
+        "the refusal must never claim a recovery: {err}"
+    );
+
+    // The frozen WAL survives, byte for byte: it was kept, never moved,
+    // and the refusal's restore set is empty for a kept side.
+    assert_eq!(
+        std::fs::read(ckpt_of(&db)).expect("read the frozen WAL"),
+        crafted,
+        "the frozen WAL must be restored with every pre-replay byte (#228)"
+    );
+
+    // No quarantine artifact: a refusal never renames the WAL aside.
+    let corrupted: Vec<std::path::PathBuf> = std::fs::read_dir(&root)
+        .expect("read the fixture dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().contains(".corrupted."))
+                .unwrap_or(false)
+        })
+        .collect();
+    assert!(
+        corrupted.is_empty(),
+        "no .corrupted.<ts> quarantine artifact may be created: {corrupted:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    restore_model_env(previous_model);
+}
