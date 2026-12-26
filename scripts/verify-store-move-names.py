@@ -820,14 +820,17 @@ def _reference_paths(tokens):
     for, so it keeps the plain-name reading it had before.
     """
     bounded = _where_names(tokens)
-    local = {}
-    for name, low, high in _local_names(tokens) + _declared_regions(tokens):
-        local.setdefault(name, []).append((low, high))
+    values, declared = {}, {}
+    for regions, names in ((_local_names(tokens), values), (_declared_regions(tokens), declared)):
+        for name, low, high in regions:
+            names.setdefault(name, []).append((low, high))
+
+    def covers(names, name, index):
+        return any(low <= index < high for low, high in names.get(name, ()))
+
     found = []
     for index, token in enumerate(tokens):
         if token.kind != "ident" or token.text in KEYWORDS:
-            continue
-        if any(low <= index < high for low, high in local.get(token.text, ())):
             continue
         if index and tokens[index - 1].text == ".":
             continue
@@ -841,6 +844,18 @@ def _reference_paths(tokens):
         ):
             segments.insert(0, tokens[back - 2].text)
             back -= 2
+        # A local is a value: it covers a bare name, and neither the head of a
+        # path nor a name read through one. A nested declaration covers both, so
+        # a path into an item the body declares reads nothing from the module.
+        heads_path = index + 1 < len(tokens) and tokens[index + 1].text == "::"
+        if segments and segments[0] not in ("self", "super", "crate", "Self"):
+            if covers(declared, segments[0], index):
+                continue
+        elif not segments:
+            if covers(declared, token.text, index):
+                continue
+            if not heads_path and covers(values, token.text, index):
+                continue
         if "Self" in segments:
             segments = []
         found.append((tuple(segments), token.text))
@@ -1241,30 +1256,29 @@ def _trait_failures(
     imported = sorted(current_scope.imports(module))
     if not imported:
         return []
-    references = set()
-    for item, _ in pairs:
-        references |= _references(base_tokens[item["key"]])
-    sensitive = sorted(
-        target["key"]
+    sensitive = [
+        (item, target, _references(base_tokens[item["key"]]))
         for item, target in pairs
         if _method_sensitive(base_tokens[item["key"]])
-    )
-    if not sensitive:
-        return []
+    ]
     failures = []
     for name, path in imported:
-        if name in references:
-            continue
         resolved = current_scope.resolve(path)
-        if any(
-            resolved in base_scope.bound_targets(item["module"]) for item, _ in pairs
-        ):
-            continue  # the same trait was already in scope where the block was
+        # Each item is asked about its own module: a trait one source module
+        # imported says nothing about a block that left another.
+        exposed = sorted(
+            target["key"]
+            for item, target, references in sensitive
+            if name not in references
+            and resolved not in base_scope.bound_targets(item["module"])
+        )
+        if not exposed:
+            continue
         if not _possible_trait(resolved, base_items, current_items, declared_names):
             continue
         failures.append(
             f"trait import: {module} imports '{path}' as {name}, which the module the "
-            f"block left did not import, and {', '.join(sensitive)} calls a method or "
+            f"block left did not import, and {', '.join(exposed)} calls a method or "
             "propagates '?', so a trait in scope can change what it resolves to"
         )
     return failures
