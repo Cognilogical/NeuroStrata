@@ -15404,12 +15404,11 @@ async fn handle_search_memory(
                 single_domain,
             );
         }
+        let empty = "No relevant memories found.".to_string();
+        let scan_line =
+            |report| crate::search::append_scan_incomplete_line(report, outcome.incomplete);
         if results.is_empty() {
-            finalize_search_report(
-                "No relevant memories found.".to_string(),
-                &arguments,
-                &results,
-            )
+            finalize_search_report(scan_line(empty), &arguments, &results)
         } else {
             // Increment access_count ONLY for direct hits (EvidenceKind::DirectMatch)
             for res in &results {
@@ -15432,7 +15431,7 @@ async fn handle_search_memory(
 
             // F10: surface conflict candidates in recall as a warning badge.
             let conflicts = crate::domain::detect_conflicts(&results);
-            let mut report = render_search_results(&results);
+            let mut report = scan_line(render_search_results(&results));
             if include_references {
                 let refs: Vec<serde_json::Value> = results
                     .iter()

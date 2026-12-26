@@ -736,36 +736,39 @@ pub(super) async fn search_inner_with_prefilter(
                 }
                 prefilter_scores = finalize_prefilter(scored, unit_contract, fetch_limit);
             }
-            let vector_path = if prefilter_scores.is_some() {
-                "exact_dot_prefilter"
-            } else {
-                "ladybug_array_distance_scan"
-            };
-            let prefilter_clause = match &prefilter_scores {
-                Some(scores) if scores.is_empty() => " AND m.id IN []".to_string(),
-                Some(scores) => format!(
+            let id_clause = |scores: &HashMap<String, f32>| {
+                format!(
                     " AND m.id IN [{}]",
                     scores
                         .keys()
                         .map(|id| format!("'{}'", escape_ladybug_string(id)))
                         .collect::<Vec<_>>()
                         .join(", ")
-                ),
-                None => String::new(),
+                )
             };
+            let mut prefilter_clause = prefilter_scores.as_ref().map_or(String::new(), id_clause);
 
-            // Rows the caller may not read, and other filtered rows, still fill
-            // the engine's LIMIT. When a full page holds fewer eligible rows than
-            // the limit, the window doubles up to `max_window`, as the
-            // lexical path widens; a page still full at the cap is reported as
-            // incomplete. The opt-in prefilter already fixed its id set, so it
-            // is not widened.
+            // Rows the caller may not read, and rows the page drops for any
+            // other reason (type, retirement, generation, domain), still fill
+            // the engine's LIMIT. When a full window holds fewer rows that pass
+            // every one of those filters than the limit, the opt-in prefilter is
+            // dropped for the exact scan, and the window doubles up to
+            // `max_window`, as the lexical path widens. A window still full at
+            // the cap with too few such rows is reported as incomplete.
             let max_window = fetch_limit
                 .saturating_mul(MAX_SCAN_WIDENING)
                 .max(super::lexical::MAX_LEXICAL_SCAN_ROWS);
+            let page_keeps = |id: &str, p: &MemoryPayload| {
+                !row_filter.excludes(p, now)
+                    && active.reaches(id, &namespace, &p.memory_type, &p.metadata)
+                    && (domain_keys.is_empty()
+                        || crate::domain::domain_keys(&p.metadata)
+                            .iter()
+                            .any(|k| domain_keys.contains(k)))
+            };
             let mut window = fetch_limit;
             let mut hydrated: HashMap<String, MemoryPayload> = HashMap::new();
-            let (scan_full, ranked) = loop {
+            let (budget_exhausted, ranked) = loop {
                 let search_query = format!(
                     "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}]{} RETURN m.id, array_distance(m.embedding, {}) AS dist ORDER BY dist ASC, m.id ASC LIMIT {}",
                     safe_ns, excluded_types_str, prefilter_clause, vec_str, window
@@ -797,11 +800,10 @@ pub(super) async fn search_inner_with_prefilter(
                     };
                     ranked.push((id, distance));
                 }
-                let scan_full = result_count >= window;
-                if !scan_full || window >= max_window || prefilter_scores.is_some() {
-                    break (scan_full, ranked);
+                if result_count < window {
+                    break (false, ranked);
                 }
-                let mut eligible = 0usize;
+                let mut kept = 0usize;
                 for page in ranked.chunks(primary_keep_cap.max(20)) {
                     let missing: Vec<&str> = page
                         .iter()
@@ -811,20 +813,30 @@ pub(super) async fn search_inner_with_prefilter(
                     if !missing.is_empty() {
                         hydrated.extend(rows_by_id(conn, Some(&namespace), missing)?);
                     }
-                    eligible += page
+                    kept += page
                         .iter()
-                        .filter(|(id, _)| {
-                            hydrated.get(id).is_some_and(|p| !row_filter.excludes(p, now))
-                        })
+                        .filter(|(id, _)| hydrated.get(id).is_some_and(|p| page_keeps(id, p)))
                         .count();
-                    if eligible >= limit {
+                    if kept >= limit {
                         break;
                     }
                 }
-                if eligible >= limit {
-                    break (scan_full, ranked);
+                if kept >= limit {
+                    break (false, ranked);
+                }
+                if prefilter_scores.take().is_some() {
+                    prefilter_clause.clear();
+                    continue;
+                }
+                if window >= max_window {
+                    break (true, ranked);
                 }
                 window = window.saturating_mul(2).min(max_window);
+            };
+            let vector_path = if prefilter_scores.is_some() {
+                "exact_dot_prefilter"
+            } else {
+                "ladybug_array_distance_scan"
             };
             let mut all_primaries = Vec::new();
             let mut filtered_primaries = Vec::new();
@@ -1107,7 +1119,7 @@ pub(super) async fn search_inner_with_prefilter(
                 vec_rank_by_id,
                 lex_rank_by_id,
                 mode,
-                scan_full,
+                budget_exhausted,
                 active,
                 now,
             ))
@@ -1752,14 +1764,10 @@ pub(super) async fn search_inner_with_prefilter(
                 }
             });
 
-            // Incomplete marker: set when the full 10x budget was consumed by the
-// Cypher LIMIT, meaning more matching rows beyond the page may exist and
-// must be fetched via pagination to avoid losing live matches hidden behind
-// rows filtered out after LIMIT. Heuristic: if result_count == fetch_limit
-// the engine's LIMIT was hit, indicating the multiplier exhausted and pages
-// beyond remain.
-// A row lost between the two turns left a slot that no other row filled.
-let incomplete = budget_exhausted || lost_a_row;
+            // Incomplete: the widened scan reached its cap before it held
+            // `limit` rows the page keeps, so such rows may lie past it; or a
+            // row lost between the two turns left a slot no other row filled.
+            let incomplete = budget_exhausted || lost_a_row;
 
             // Hybrid scoring: combine vector, graph, and symbol distances.
             // When search_mode is Hybrid, replace the default search score with the

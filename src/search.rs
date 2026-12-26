@@ -343,6 +343,18 @@ pub fn append_search_contract_line(
     report
 }
 
+/// The line a hybrid or vector reply carries when the store's widened scan
+/// reached its bound before it held a full page of rows the caller may read
+/// and the request keeps, or a row it picked changed before the reply.
+pub fn append_scan_incomplete_line(mut report: String, incomplete: bool) -> String {
+    if incomplete {
+        report.push_str(
+            "\n\nsearch_scan: incomplete — the scan reached its bound, or a row changed while the search ran, before a full page of rows you may read was found; narrow the query to see further matches",
+        );
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
