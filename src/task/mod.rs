@@ -16291,8 +16291,22 @@ pub async fn handle_task_setup(
     // overlapping rule from `similar_existing` and `conflicts`. The stored
     // list still caps at the limit, but only after a row is known readable.
     const TASK_SETUP_SIMILAR_LIMIT: usize = 3;
-    let search_limit = if reply_principal.is_some() {
-        TASK_SETUP_SIMILAR_LIMIT * 4
+    // Widen past a page of unreadable rows rather than give up at it: the
+    // request asks for a page of readable rules, so the fetch grows while the
+    // rows the caller may read are still short of it. Bounded, because a
+    // namespace cannot be scanned in full on one setup call: 12 -> 48 -> 192
+    // -> 768.
+    const TASK_SETUP_SIMILAR_FETCH_INITIAL: usize = TASK_SETUP_SIMILAR_LIMIT * 4;
+    const TASK_SETUP_SIMILAR_FETCH_MAX: usize = 768;
+    // An unscoped caller keeps its documented no-filter behavior: one round of
+    // exactly the page it asks for.
+    let initial_fetch = if reply_principal.is_some() {
+        TASK_SETUP_SIMILAR_FETCH_INITIAL
+    } else {
+        TASK_SETUP_SIMILAR_LIMIT
+    };
+    let max_fetch = if reply_principal.is_some() {
+        TASK_SETUP_SIMILAR_FETCH_MAX
     } else {
         TASK_SETUP_SIMILAR_LIMIT
     };
@@ -16305,15 +16319,35 @@ pub async fn handle_task_setup(
             .to_string();
         let mut similar: Vec<Value> = Vec::new();
         match emb.embed(&content).await {
-            Ok(vec) => match store
-                .search(&namespace, vec, search_limit, false, false)
-                .await
-            {
-                Ok(hits) => {
+            Ok(vec) => {
+                let mut fetch = initial_fetch;
+                let mut previous_hits = 0usize;
+                // A widening round re-reads the rows the earlier rounds
+                // already returned, so each row is taken once: without this,
+                // a hit reachable from two rounds lands twice in both
+                // `similar_existing` and `conflicts`.
+                let mut seen_similar: HashSet<String> = HashSet::new();
+                loop {
+                    let hits = match store
+                        .search(&namespace, vec.clone(), fetch, false, false)
+                        .await
+                    {
+                        Ok(hits) => hits,
+                        Err(e) => {
+                            // A failed wider round keeps the readable rows the
+                            // earlier rounds found instead of discarding them.
+                            tracing::warn!("rule similarity search failed for '{namespace}': {e}");
+                            break;
+                        }
+                    };
+                    let hit_count = hits.len();
                     for hit in hits {
                         // A row this caller may not read is not quoted at all:
                         // no id, no preview, no text.
                         if !reader_may_see(reply_principal, &hit.payload) {
+                            continue;
+                        }
+                        if !seen_similar.insert(hit.id.clone()) {
                             continue;
                         }
                         // A Golden Rule is sent whole, never as a cut
@@ -16344,11 +16378,17 @@ pub async fn handle_task_setup(
                             break;
                         }
                     }
+                    if similar.len() >= TASK_SETUP_SIMILAR_LIMIT
+                        || fetch >= max_fetch
+                        || hit_count < fetch
+                        || hit_count <= previous_hits
+                    {
+                        break;
+                    }
+                    previous_hits = hit_count;
+                    fetch = (fetch * 4).min(max_fetch);
                 }
-                Err(e) => {
-                    tracing::warn!("rule similarity search failed for '{namespace}': {e}");
-                }
-            },
+            }
             Err(e) => {
                 tracing::warn!("rule similarity embed failed for '{namespace}': {e}");
             }

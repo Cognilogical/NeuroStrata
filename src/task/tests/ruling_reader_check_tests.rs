@@ -152,6 +152,263 @@ async fn task_setup_hides_a_restricted_rule_from_a_non_reader() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// The one rule a bare `package.json` tree suggests, and therefore the text
+/// every seeded row is ranked against.
+const JS_SUGGESTED_RULE: &str = "JavaScript/TypeScript project: install from the lockfile and keep the package scripts (test, lint) green before pushing.";
+
+/// A project root earning exactly that one suggestion.
+fn suggested_rule_root() -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("ns-setup-widen-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    root
+}
+
+fn setup_rule_payload(content: &str, metadata: Value) -> MemoryPayload {
+    MemoryPayload {
+        content: content.to_string(),
+        user_id: "kenton".to_string(),
+        memory_type: "rule".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata,
+    }
+}
+
+/// The suggested rule's `similar_existing`, and the overlaps it pushed into
+/// the reply's `conflicts`.
+fn suggested_rule_page(reply: &Value) -> (Vec<Value>, Vec<Value>) {
+    let suggestion = reply["suggested_rules"]
+        .as_array()
+        .expect("suggested rules")
+        .iter()
+        .find(|r| r["content"].as_str() == Some(JS_SUGGESTED_RULE))
+        .unwrap_or_else(|| panic!("the package.json rule is suggested: {reply}"));
+    let similar = suggestion["similar_existing"]
+        .as_array()
+        .expect("similar_existing")
+        .clone();
+    let conflicts = reply["conflicts"]
+        .as_array()
+        .expect("conflicts list")
+        .iter()
+        .filter(|c| c["suggestion"].as_str() == Some(JS_SUGGESTED_RULE))
+        .cloned()
+        .collect();
+    (similar, conflicts)
+}
+
+/// Fleet: a page of twelve rows the caller may not read is not the answer to
+/// a request for three readable ones. The fetch widens until three readable
+/// rows are found, and no unreadable row, id or text appears anywhere.
+#[tokio::test]
+// The process-global test lock must stay held across the whole async test;
+// dropping it at an await would let parallel tests race the environment.
+#[allow(clippy::await_holding_lock)]
+async fn task_setup_widens_past_twelve_unreadable_hits() {
+    let _env_guard = crate::daemon::project_root_env_test_lock();
+    let root = suggested_rule_root();
+
+    let store = store_with_namespace("webproj").await;
+    let q = StubEmbedder.embed(JS_SUGGESTED_RULE).await.unwrap();
+    // Fifteen rows the caller may not read, each an exact vector match for
+    // the suggestion, so one round of twelve is entirely unreadable.
+    for i in 0..15 {
+        store
+            .upsert(
+                "webproj",
+                &format!("restricted-{i:02}"),
+                q.clone(),
+                setup_rule_payload(
+                    JS_SUGGESTED_RULE,
+                    json!({ "pinned": true, "visible_to": ["alice"] }),
+                ),
+            )
+            .await
+            .expect("seed restricted rule");
+    }
+    // Four readable Golden Rules far outside a page of exact matches, so only
+    // a widened round reaches them.
+    let mut readable: Vec<(String, String)> = Vec::new();
+    for i in 0..4u32 {
+        let content = format!(
+            "Readable project rule {i}: install dependencies cleanly {} and keep scripts green.",
+            "with full lockfile verification ".repeat(8)
+        );
+        assert!(content.chars().count() > 160, "{content}");
+        let id = format!("readable-{i}");
+        store
+            .upsert(
+                "webproj",
+                &id,
+                vec![q[0] + 500.0 + (i as f32 * 100.0), q[1], q[2], q[3]],
+                setup_rule_payload(&content, json!({ "pinned": true })),
+            )
+            .await
+            .expect("seed readable rule");
+        readable.push((id, content));
+    }
+
+    let bob = setup_reply_for_reader(&store, &root, "bob").await;
+    let bob_text = bob.to_string();
+    assert!(
+        !bob_text.contains("restricted-"),
+        "a non-reader must not see a restricted rule anywhere: {bob}"
+    );
+
+    let (similar, conflicts) = suggested_rule_page(&bob);
+    assert_eq!(
+        similar.len(),
+        3,
+        "the widened rounds fill the page with readable rules: {bob}"
+    );
+    let ids: std::collections::HashSet<&str> = similar
+        .iter()
+        .filter_map(|hit| hit["id"].as_str())
+        .collect();
+    assert_eq!(ids.len(), 3, "three distinct readable rules: {bob}");
+    for hit in &similar {
+        let id = hit["id"].as_str().expect("a hit id");
+        assert!(
+            id.starts_with("readable-"),
+            "only readable hits fill the page: {bob}"
+        );
+        let expected = readable
+            .iter()
+            .find(|(row, _)| row == id)
+            .map(|(_, content)| content.as_str())
+            .unwrap_or_else(|| panic!("a seeded readable rule: {id}"));
+        assert_eq!(hit["content"].as_str(), Some(expected), "sent whole: {hit}");
+    }
+    assert_eq!(
+        conflicts.len(),
+        similar.len(),
+        "every page rule reaches conflicts once: {bob}"
+    );
+    for hit in &similar {
+        let id = hit["id"].as_str().expect("a hit id");
+        let overlap = conflicts
+            .iter()
+            .find(|c| c["existing_id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("every page rule reaches conflicts: {bob}"));
+        assert_eq!(overlap["kind"].as_str(), Some("suggested_rule_overlap"));
+        assert_eq!(
+            overlap["existing"].as_str(),
+            hit["content"].as_str(),
+            "{overlap}"
+        );
+    }
+    assert!(
+        conflicts.iter().all(|c| !c["existing_id"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("restricted-")),
+        "no restricted rule reaches conflicts: {bob}"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A widened round re-reads the rows the earlier rounds already returned, so
+/// the page must carry each row once: the readable row found in the first
+/// round is not repeated in `similar_existing` or in `conflicts` when the
+/// second round finds it again.
+#[tokio::test]
+// The process-global test lock must stay held across the whole async test;
+// dropping it at an await would let parallel tests race the environment.
+#[allow(clippy::await_holding_lock)]
+async fn task_setup_deduplicates_readable_hits_across_widening_rounds() {
+    let _env_guard = crate::daemon::project_root_env_test_lock();
+    let root = suggested_rule_root();
+
+    let store = store_with_namespace("webproj").await;
+    let q = StubEmbedder.embed(JS_SUGGESTED_RULE).await.unwrap();
+    // Eleven unreadable rows leave exactly one slot in the first round for
+    // `readable-0`, which the second round returns again.
+    for i in 0..11 {
+        store
+            .upsert(
+                "webproj",
+                &format!("restricted-{i:02}"),
+                q.clone(),
+                setup_rule_payload(
+                    JS_SUGGESTED_RULE,
+                    json!({ "pinned": true, "visible_to": ["alice"] }),
+                ),
+            )
+            .await
+            .expect("seed restricted rule");
+    }
+    let mut readable: Vec<(String, String)> = Vec::new();
+    for i in 0..4u32 {
+        let content = format!(
+            "Readable project rule {i}: install dependencies cleanly {} and keep scripts green.",
+            "with full lockfile verification ".repeat(8)
+        );
+        assert!(content.chars().count() > 160, "{content}");
+        let id = format!("readable-{i}");
+        store
+            .upsert(
+                "webproj",
+                &id,
+                vec![q[0] + 500.0 + (i as f32 * 100.0), q[1], q[2], q[3]],
+                setup_rule_payload(&content, json!({ "pinned": true })),
+            )
+            .await
+            .expect("seed readable rule");
+        readable.push((id, content));
+    }
+
+    let bob = setup_reply_for_reader(&store, &root, "bob").await;
+    let bob_text = bob.to_string();
+    assert!(
+        !bob_text.contains("restricted-"),
+        "a non-reader must not see a restricted rule anywhere: {bob}"
+    );
+
+    let (similar, conflicts) = suggested_rule_page(&bob);
+    assert_eq!(similar.len(), 3, "the page holds three rows: {bob}");
+    let ids: std::collections::HashSet<&str> = similar
+        .iter()
+        .filter_map(|hit| hit["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids.len(),
+        3,
+        "a row found in two rounds fills one slot, not two: {bob}"
+    );
+    for id in &ids {
+        assert!(
+            id.starts_with("readable-"),
+            "only readable hits fill the page: {bob}"
+        );
+        let expected = readable
+            .iter()
+            .find(|(row, _)| row == *id)
+            .map(|(_, content)| content.as_str())
+            .unwrap_or_else(|| panic!("a seeded readable rule: {id}"));
+        let hit = similar
+            .iter()
+            .find(|hit| hit["id"].as_str() == Some(*id))
+            .expect("the hit for the id");
+        assert_eq!(hit["content"].as_str(), Some(expected), "sent whole: {hit}");
+    }
+    assert_eq!(
+        conflicts.len(),
+        3,
+        "an overlap recorded twice would show here: {bob}"
+    );
+    let overlap_ids: std::collections::HashSet<&str> = conflicts
+        .iter()
+        .filter_map(|c| c["existing_id"].as_str())
+        .collect();
+    assert_eq!(overlap_ids.len(), 3, "three distinct overlaps: {bob}");
+    assert_eq!(overlap_ids, ids, "the same rows, once each: {bob}");
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// Visibility can be restricted while the update runs, so the re-read judges
 /// the row it just read, not the version the search saw: a row restricted
 /// after the search is not named for the non-reader, and the listed reader
