@@ -17093,6 +17093,7 @@ pub async fn import_beads(
 
 #[cfg(test)]
 mod tests {
+    mod restricted_non_rule_tests;
     mod visibility_tests;
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
