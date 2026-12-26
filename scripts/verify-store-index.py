@@ -120,6 +120,13 @@ def load_areas(path: Path) -> dict:
             raise UnusableInput(
                 f"malformed areas file {path}: area {name!r} production must be a list of non-empty strings"
             )
+        mounted = area.get("mounted_test_modules", [])
+        if not isinstance(mounted, list) or not all(
+            isinstance(m, str) and m for m in mounted
+        ):
+            raise UnusableInput(
+                f"malformed areas file {path}: area {name!r} mounted_test_modules must be a list of non-empty strings"
+            )
         sibling_modules = area.get("sibling_modules", [])
         if not isinstance(sibling_modules, list) or not all(
             isinstance(s, str) and s for s in sibling_modules
@@ -233,11 +240,12 @@ def _cfg_test_file_mods(path: Path) -> list[str]:
     depth = 0
     while i < n:
         tok = tokens[i]
-        if tok.text == "{":
+        # Any delimiter: a `mod` inside a macro body declares nothing.
+        if tok.text in ("{", "(", "["):
             depth += 1
             i += 1
             continue
-        if tok.text == "}":
+        if tok.text in ("}", ")", "]"):
             depth = max(0, depth - 1)
             i += 1
             continue
@@ -477,9 +485,10 @@ def check_rules(root: Path, areas_doc: dict) -> list[RuleFailure]:
         if rel in (STORE_ROOT_REL, module_root_rel) or _is_under_tests_dir(rel):
             continue
         for mod_name in _cfg_test_file_mods(path):
-            candidate = f"{rel[:-len('.rs')]}/{mod_name}.rs"
-            if candidate in rel_files:
-                mounted_test_files.add(candidate)
+            stem = f"{rel[:-len('.rs')]}/{mod_name}"
+            for candidate in (f"{stem}.rs", f"{stem}/mod.rs"):
+                if candidate in rel_files:
+                    mounted_test_files.add(candidate)
 
     test_files_under_tests: list[str] = []  # rel paths under tests/
     production_files: list[str] = []  # rel paths that are production
@@ -584,6 +593,14 @@ def check_rules(root: Path, areas_doc: dict) -> list[RuleFailure]:
                     f"{rel} (root test module {mod_name}) listed in untested",
                 )
             )
+
+    # -- Rule: mounted test modules are not in production or untested -------
+    for rel in sorted(mounted_test_files):
+        for listed, key in ((all_production_listed, "production"), (all_untested_listed, "untested")):
+            if rel in listed:
+                failures.append(
+                    RuleFailure("unmapped production", f"{rel} (mounted test module) listed in {key}")
+                )
 
     # -- Rule: every test file within size limits ----------------------------
     all_test_files = (

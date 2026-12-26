@@ -233,6 +233,55 @@ class CleanTree(FixtureTree):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("unmapped test file", result.stdout + result.stderr)
 
+    def index_again(self):
+        return run_cli("index", "--root", str(self.root), "--areas", str(self.areas_path),
+                       "--out", str(self.index_path))
+
+    def test_a_mounted_test_module_listed_in_production_fails(self):
+        self.mount_from_turn()
+        doc = json.loads(self.areas_path.read_text(encoding="utf-8"))
+        doc["areas"]["turn"]["production"].append("src/store/ladybug/turn/link_tests.rs")
+        self.areas_path.write_text(json.dumps(doc), encoding="utf-8")
+        result = self.index_again()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("mounted test module", result.stdout + result.stderr)
+
+    def test_a_malformed_mounted_test_modules_entry_is_unusable_input(self):
+        for bad in (["src/store/ladybug/turn.rs", 42], "src/store/ladybug/turn.rs"):
+            doc = clean_areas()
+            doc["areas"]["turn"]["mounted_test_modules"] = bad
+            self.build_clean(doc)
+            result = self.index_again()
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_mount_inside_a_macro_body_is_not_a_mount(self):
+        self.mount_from_turn()
+        path = self.root / "src/store/ladybug/turn.rs"
+        source = path.read_text(encoding="utf-8").replace(
+            "#[cfg(test)]\nmod link_tests;\n",
+            "macro_rules! m ( () => ( #[cfg(test)] mod link_tests; ); );\n",
+        )
+        path.write_text(source, encoding="utf-8")
+        result = self.index_again()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("is not a mounted test module", result.stdout + result.stderr)
+
+    def test_a_mounted_module_in_its_own_folder_is_a_test_file(self):
+        doc = clean_areas()
+        doc["areas"]["turn"]["mounted_test_modules"] = [
+            "src/store/ladybug/turn/link_tests/mod.rs"
+        ]
+        self.build_clean(doc)
+        path = self.root / "src/store/ladybug/turn.rs"
+        path.write_text(
+            path.read_text(encoding="utf-8") + "\n#[cfg(test)]\nmod link_tests;\n",
+            encoding="utf-8",
+        )
+        self.write("src/store/ladybug/turn/link_tests/mod.rs", text("#[test]", "fn probe() {}"))
+        result = self.index_again()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_the_out_form_writes_the_index_and_exits_zero(self):
         self.build_clean()
         target = self.elsewhere / "store-index.md"

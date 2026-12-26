@@ -64,6 +64,8 @@ neurostrata-mcp -- --list` and `… -- --list --ignored`; parse by stripping `: 
   (`r#test`, `r#cfg`) normalize to their plain spelling, and `cfg(test,)` counts as exactly `cfg(test)`.
 - **Root test modules** are `#[cfg(test)] mod name;` declarations at root scope of `ladybug.rs` only — a mod
   nested inside another mod does not count, whatever its leaf name.
+- **Mounted test modules** are file modules declared `#[cfg(test)] mod name;` by a child file. They are test
+  code too, named by their full module path, so the leaf name never exempts an unrelated file.
 - **Unscannable sources**: `include!` anywhere in the store tree is refused (the scanners cannot see past
   it; `module_path!`/`file!`/`line!` stay allowed), as is `#[path]` in `verify-store-index.py`.
 
@@ -156,7 +158,8 @@ Here a **test file** is one under `tests.rs` or `tests/**` (`:3997-4002`), or th
 module (the list in 4.4); the sibling test files are therefore test files. A **root test module** is a
 `#[cfg(test)] mod name;` declared at root scope of `ladybug.rs` — one nested inside another mod does not count,
 whatever its leaf name. The gate is exactly
-`cfg(test)` (`cfg(test,)` included), and an inline module does not make `ladybug.rs` a test file.
+`cfg(test)` (`cfg(test,)` included), and an inline module does not make `ladybug.rs` a test file. The file of a
+**mounted test module** is a test file as well.
 
 A **site** is `(path, item key)` for every item whose attributes carry a `cfg` predicate mentioning `test` at any
 depth, predicate whitespace-collapsed; keys come from the existing scan (`:936-968`), e.g.
@@ -234,7 +237,10 @@ production`); the files of the modules in `root_test_modules` are test files, cl
 area`); an `untested` entry is refused when any test file contains a whole-word identifier the file declares and no other
 production file does (`refused untested`; the declared names include `macro_rules!` and `union` names; name-based, may miss calls); every root-scope `#[cfg(test)] mod` is in
 `root_test_modules` (`unknown root test module`), and every `root_test_modules` entry is such a root declaration
-(`root test module not declared`); `include!` or a `#[path]` attribute anywhere in the store tree is exit 2; the areas
+(`root test module not declared`); an area claims a mounted test module in its optional
+`mounted_test_modules` list; every mounted module is claimed by exactly one area (`unmapped test file`,
+`two areas`), a claim nothing mounts fails, and a mounted module is in neither `production` nor `untested`
+(`unmapped production`); `include!` or a `#[path]` attribute anywhere in the store tree is exit 2; the areas
 file is strict JSON (repeated key, non-UTF-8 → exit 2); `--check` regenerates and compares bytes with `docs/features-api/store-index.md`
 (`hand-edited index`, first differing line named). The index lists, per area sorted, the test path, production files,
 sibling modules, untested entries with reasons and the run filter `store::ladybug::tests::<area>` — no test names, no
