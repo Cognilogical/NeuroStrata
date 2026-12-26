@@ -512,6 +512,8 @@ async fn rules_a_ruling_may_change(
                 continue;
             }
             found.push(RulingRelated {
+                whole: ruling_quotes_whole(namespace, &r.payload),
+                id_only: false,
                 id: r.id,
                 memory_type: r.payload.memory_type,
                 content: r.payload.content,
