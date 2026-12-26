@@ -22,7 +22,7 @@ use crate::traits::{
 };
 
 mod hygiene;
-use hygiene::{hygiene_meta, hygiene_meta_archived};
+use self::hygiene::{hygiene_meta, hygiene_meta_archived};
 
 /// Seam over lbug's `QueryResult` item type: 0.22.3 yields `Vec<Value>`
 /// directly, 0.23.1 yields a `Result` over the row, whose error type
