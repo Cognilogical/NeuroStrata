@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::store::ladybug::tests::common::{retired_test_payload, retired_test_store};
+use crate::store::ladybug::tests::search::search_with_prefilter_as;
 use serde_json::json;
 
 /// A row only alice may read, owned by kenton.
@@ -190,6 +191,106 @@ async fn unreadable_rows_do_not_use_up_the_vector_scan() {
         "{:?}",
         alice.results
     );
+}
+
+/// Readable rows of another domain that fill the first scan window do not
+/// stop the scan: the row of the asked domain further away is still found.
+#[tokio::test]
+async fn rows_of_another_domain_do_not_use_up_the_vector_scan() {
+    let store = retired_test_store().await;
+    // limit 1 scans 10 rows first; 15 closer rows of another domain fill it.
+    for i in 0..15 {
+        let v = vec![1.0, 0.01 * (i + 1) as f32, 0.0, 0.0];
+        let p = retired_test_payload("fact", "agent", json!({ "domain": "beta" }));
+        store
+            .upsert("probe", &format!("beta-{i:02}"), v, p)
+            .await
+            .unwrap();
+    }
+    let alpha = retired_test_payload("fact", "agent", json!({ "domain": "alpha" }));
+    store
+        .upsert("probe", "alpha-fact", vec![1.0, 0.5, 0.3, 0.0], alpha)
+        .await
+        .unwrap();
+
+    let found = store
+        .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
+            namespace: "probe",
+            vector: vec![1.0, 0.001, 0.0, 0.0],
+            limit: 1,
+            include_tasks: false,
+            include_archived: false,
+            domains: &["alpha".to_string()],
+            query_text: None,
+            exact: false,
+        })
+        .await
+        .unwrap();
+    let ids: Vec<&str> = found.results.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        found.mode,
+        crate::traits::DomainMatchMode::Domain,
+        "{ids:?}"
+    );
+    assert_eq!(ids, ["alpha-fact"]);
+    assert!(!found.incomplete, "the widened scan reached every row");
+}
+
+/// With the opt-in exact prefilter on, unreadable rows that fill its id set
+/// do not hide the readable row further away: the search drops the
+/// prefilter for the exact scan.
+#[tokio::test]
+async fn unreadable_rows_do_not_use_up_the_exact_prefilter() {
+    let store = retired_test_store().await;
+    let unit = |v: [f32; 4]| {
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter().map(|x| x / n).collect::<Vec<f32>>()
+    };
+    // limit 1 keeps the 10 best ids; 15 closer unreadable rows fill them.
+    for i in 0..15 {
+        let v = unit([1.0, 0.01 * (i + 1) as f32, 0.0, 0.0]);
+        store
+            .upsert("probe", &format!("secret-{i:02}"), v, restricted("fact"))
+            .await
+            .unwrap();
+    }
+    let open = retired_test_payload("fact", "agent", json!({}));
+    store
+        .upsert("probe", "open-fact", unit([1.0, 0.5, 0.3, 0.0]), open)
+        .await
+        .unwrap();
+    let query = unit([1.0, 0.001, 0.0, 0.0]);
+    let path = |outcome: &crate::traits::DomainSearchOutcome| {
+        outcome.results[0]
+            .evidence
+            .iter()
+            .flatten()
+            .flat_map(|e| e.derivation.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let alice = search_with_prefilter_as(&store, "alice", query.clone(), 1, true)
+        .await
+        .unwrap();
+    assert!(
+        alice.results[0].id.starts_with("secret-"),
+        "{:?}",
+        alice.results
+    );
+    assert!(
+        path(&alice)
+            .iter()
+            .any(|d| d.contains("exact_dot_prefilter")),
+        "{:?}",
+        path(&alice)
+    );
+    let bob = search_with_prefilter_as(&store, "bob", query, 1, true)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = bob.results.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["open-fact"], "{:?}", bob.results);
+    assert!(!bob.incomplete, "the exact scan reached every row");
 }
 
 /// More unreadable keyword matches than the hybrid keyword list holds still

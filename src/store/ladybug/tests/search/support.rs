@@ -6,10 +6,20 @@ pub(in crate::store::ladybug::tests) async fn search_with_prefilter_override(
     limit: usize,
     prefilter_requested: bool,
 ) -> Result<DomainSearchOutcome> {
+    search_with_prefilter_as(store, "admin", vector, limit, prefilter_requested).await
+}
+
+pub(in crate::store::ladybug::tests) async fn search_with_prefilter_as(
+    store: &LadybugStore,
+    principal: &str,
+    vector: Vec<f32>,
+    limit: usize,
+    prefilter_requested: bool,
+) -> Result<DomainSearchOutcome> {
     search_inner_with_prefilter(
         store,
         SearchInnerRequest {
-            principal: "admin",
+            principal,
             namespace: "probe",
             vector,
             limit,

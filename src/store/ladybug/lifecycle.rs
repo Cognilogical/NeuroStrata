@@ -108,6 +108,37 @@ impl LadybugStore {
         .await
     }
 
+    /// Test-only: create `count` rows `{prefix}-{i}` in one statement, each
+    /// with the same vector, owner and metadata, for scans too large to seed
+    /// one upsert at a time.
+    #[cfg(test)]
+    pub(crate) async fn create_rows_for_test(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        count: usize,
+        vector: &[f32],
+        payload: &super::MemoryPayload,
+    ) -> Result<()> {
+        let query = format!(
+            "UNWIND range(0, {}) AS i CREATE (:Memory {{id: concat('{}-', CAST(i AS STRING)), namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}', embedding: CAST({} AS FLOAT[{}])}})",
+            count.saturating_sub(1),
+            escape_ladybug_string(prefix),
+            escape_ladybug_string(namespace),
+            escape_ladybug_string(&payload.content),
+            escape_ladybug_string(&payload.user_id),
+            escape_ladybug_string(&payload.memory_type),
+            escape_ladybug_string(&serde_json::to_string(&payload.metadata)?),
+            super::cypher_float_array(vector),
+            vector.len()
+        );
+        self.write_with_deadline_unmetered("test bulk rows", move |conn| {
+            conn.query(&query)?;
+            Ok(())
+        })
+        .await
+    }
+
     pub fn new(local_path: impl Into<PathBuf>, dimensions: usize) -> Result<Self> {
         // Test harnesses opt into the bounded test configuration by env so the
         // same constructor path serves both production and test binaries.

@@ -244,3 +244,47 @@ async fn unreadable_rows_do_not_use_up_the_vector_scan_through_the_handler() {
         .collect();
     assert_eq!(ids, ["open-rule"], "{reply}");
 }
+
+/// A scan that reaches its bound with too few rows the caller may read says
+/// so in the reply, empty or not; a caller who may read the rows is not told.
+#[tokio::test]
+async fn a_scan_that_hits_its_bound_unread_says_so_in_the_reply() {
+    let ns = "probe";
+    let (store, tilt) = store_and_tilt(ns).await;
+    let lb = crate::traits::VectorStore::as_any(store.as_ref())
+        .downcast_ref::<crate::store::ladybug::LadybugStore>()
+        .unwrap();
+    // An ordinary write first records the store's embedding identity.
+    store
+        .upsert(ns, "secret-seed", tilt(0.0001), restricted(NO_KEYWORD))
+        .await
+        .unwrap();
+    // The handler's first window is 1000 rows and its bound 4000: 4100 closer
+    // unreadable rows fill every window.
+    lb.create_rows_for_test(ns, "secret", 4100, &tilt(0.0001), &restricted(NO_KEYWORD))
+        .await
+        .unwrap();
+    let line = "search_scan: incomplete";
+    for mode in ["hybrid", "vector"] {
+        let args = serde_json::json!({ "namespace": ns, "query": NO_KEYWORD, "mode": mode });
+        let bob = search_as("bob", &store, args.clone()).await;
+        assert!(
+            bob.starts_with("No relevant memories found."),
+            "{mode}: {bob}"
+        );
+        assert!(bob.contains(line), "{mode}: {bob}");
+        let alice = search_as("alice", &store, args).await;
+        assert!(alice.contains("secret-"), "{mode}: {alice}");
+        assert!(!alice.contains(line), "{mode}: {alice}");
+    }
+    store
+        .upsert(ns, "open-rule", tilt(0.3), payload(NO_KEYWORD))
+        .await
+        .unwrap();
+    for mode in ["hybrid", "vector"] {
+        let args = serde_json::json!({ "namespace": ns, "query": NO_KEYWORD, "mode": mode });
+        let bob = search_as("bob", &store, args).await;
+        assert!(bob.contains("open-rule"), "{mode}: {bob}");
+        assert!(bob.contains(line), "{mode}: {bob}");
+    }
+}
