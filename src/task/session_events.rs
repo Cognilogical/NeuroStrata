@@ -1986,12 +1986,12 @@ pub(crate) fn handoffs_for(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    mod late_end_tests;
     mod claim_handover_tests;
     mod event_time_replay_tests;
     mod handoff_disclosure_tests;
     mod handoff_note_tests;
     mod handover_sweep_tests;
+    mod late_end_tests;
     mod legacy_claim_tests;
     mod recall_epoch_tests;
     mod session_file_evidence_tests;

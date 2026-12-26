@@ -609,8 +609,14 @@ async fn attestation_is_bound_to_session_namespace_and_root() {
     let root_s = repo.path().to_string_lossy().into_owned();
     write_attested_session_file(&root_s, NS, "ses-real");
     let root = Path::new(&root_s);
-    assert!(super::super::session_evidenced_in_root(root, NS, "ses-real"));
-    assert!(!super::super::session_evidenced_in_root(root, NS, "ses-other"));
+    assert!(super::super::session_evidenced_in_root(
+        root, NS, "ses-real"
+    ));
+    assert!(!super::super::session_evidenced_in_root(
+        root,
+        NS,
+        "ses-other"
+    ));
     let ns_dir = root.join(".NeuroStrata");
     let canonical_root = super::super::super::session_attestation_canonical_root(root);
     let att = super::super::super::session_attestation(NS, "ses-real", &canonical_root).unwrap();
@@ -620,7 +626,11 @@ async fn attestation_is_bound_to_session_namespace_and_root() {
             .to_string(),
     )
     .unwrap();
-    assert!(!super::super::session_evidenced_in_root(root, NS, "ses-victim"));
+    assert!(!super::super::session_evidenced_in_root(
+        root,
+        NS,
+        "ses-victim"
+    ));
     // File claims a different namespace with an attestation minted for NS;
     // verification must use the trusted expected namespace, not the file's.
     std::fs::write(
@@ -629,7 +639,9 @@ async fn attestation_is_bound_to_session_namespace_and_root() {
             .to_string(),
     )
     .unwrap();
-    assert!(!super::super::session_evidenced_in_root(root, NS, "ses-real"));
+    assert!(!super::super::session_evidenced_in_root(
+        root, NS, "ses-real"
+    ));
     // Cross-namespace replay: file and attestation both for "Other", but the
     // trusted expected namespace is NS — must fail closed.
     let att_other_ns =
@@ -640,10 +652,13 @@ async fn attestation_is_bound_to_session_namespace_and_root() {
             .to_string(),
     )
     .unwrap();
-    assert!(!super::super::session_evidenced_in_root(root, NS, "ses-real"));
+    assert!(!super::super::session_evidenced_in_root(
+        root, NS, "ses-real"
+    ));
     let repo2 = git_repo();
     let other_root_s = repo2.path().to_string_lossy().into_owned();
-    let other_root = super::super::super::session_attestation_canonical_root(Path::new(&other_root_s));
+    let other_root =
+        super::super::super::session_attestation_canonical_root(Path::new(&other_root_s));
     let att_other = super::super::super::session_attestation(NS, "ses-real", &other_root).unwrap();
     std::fs::write(
         ns_dir.join("active_session.json"),
@@ -651,7 +666,9 @@ async fn attestation_is_bound_to_session_namespace_and_root() {
             .to_string(),
     )
     .unwrap();
-    assert!(!super::super::session_evidenced_in_root(root, NS, "ses-real"));
+    assert!(!super::super::session_evidenced_in_root(
+        root, NS, "ses-real"
+    ));
 }
 
 /// F0117 (#746): the layout is one shared path. A session file relocated
@@ -701,8 +718,10 @@ async fn daemon_token_forged_session_file_cannot_authorize_end_or_compact() {
         daemon_token, operator_token,
         "the two credentials must be distinct"
     );
-    let canonical_root = super::super::super::session_attestation_canonical_root(Path::new(&f.root()));
-    let msg = super::super::super::session_attestation_message(NS, "ses-victim", &canonical_root, now);
+    let canonical_root =
+        super::super::super::session_attestation_canonical_root(Path::new(&f.root()));
+    let msg =
+        super::super::super::session_attestation_message(NS, "ses-victim", &canonical_root, now);
     let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
     std::fs::create_dir_all(&ns_dir).unwrap();
 
@@ -713,7 +732,10 @@ async fn daemon_token_forged_session_file_cannot_authorize_end_or_compact() {
     let forges = [
         (
             "raw daemon bearer",
-            hex::encode(super::super::super::hmac_sha256(daemon_token.as_bytes(), &msg)),
+            hex::encode(super::super::super::hmac_sha256(
+                daemon_token.as_bytes(),
+                &msg,
+            )),
         ),
         (
             "daemon-derived subkey",
@@ -793,8 +815,9 @@ async fn daemon_token_forged_session_file_cannot_authorize_end_or_compact() {
     // Positive control: the operator-derived key does verify and does
     // authorize End, so the negative legs above cannot pass by the
     // attestation path being broken for everyone.
-    let genuine = super::super::super::session_attestation_at(NS, "ses-victim", &canonical_root, now)
-        .expect("operator token is present");
+    let genuine =
+        super::super::super::session_attestation_at(NS, "ses-victim", &canonical_root, now)
+            .expect("operator token is present");
     std::fs::write(
         ns_dir.join("active_session.json"),
         json!({
@@ -855,8 +878,10 @@ fn event_path_never_falls_back_when_operator_token_unusable() {
                 daemon_bearer,
                 super::super::super::SESSION_ATTESTATION_KEY_DOMAIN,
             );
-            let empty_subkey =
-                super::super::super::hmac_sha256(b"", super::super::super::SESSION_ATTESTATION_KEY_DOMAIN);
+            let empty_subkey = super::super::super::hmac_sha256(
+                b"",
+                super::super::super::SESSION_ATTESTATION_KEY_DOMAIN,
+            );
             let tags: [(&str, [u8; 32]); 4] = [
                 (
                     "raw daemon bearer",

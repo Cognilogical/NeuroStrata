@@ -11,8 +11,7 @@ fn a_report_that_empties_the_context_begins_a_new_recall_epoch() {
     use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
     let scope = SessionScope::new(NS, "s1", None);
     let report = |kind: &str, reason: Option<&str>| {
-        let mut body =
-            json!({"namespace": NS, "session_id": "s1", "folder": "/x", "kind": kind});
+        let mut body = json!({"namespace": NS, "session_id": "s1", "folder": "/x", "kind": kind});
         if let Some(reason) = reason {
             body["reason"] = json!(reason);
         }
