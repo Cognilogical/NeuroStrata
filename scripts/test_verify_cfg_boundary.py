@@ -1109,5 +1109,150 @@ class RootTestModCountAndExpect(unittest.TestCase):
         self.assertIn("missing site: mod:store::ladybug::extra", result.stderr)
 
 
+# ---------------------------------------------------------------------------
+# Angle-depth skew fail-open (B1) + N2/N3/N5/N6: the global angle_depth
+# counter let comparison operators (<, >, >=) in non-generic positions skew
+# the depth at which pending attributes are dropped, so a #[cfg(test)] on an
+# unrelated item could gate a later block. The fix scopes angle depth per
+# delimiter frame and only counts < as a generic open when a lookahead
+# confirms a matching closer before any statement terminator.
+# ---------------------------------------------------------------------------
+
+
+class AngleDepthSkewFailOpen(unittest.TestCase):
+    """Comparison operators must not skew attribute scoping (B1, N2, N3, N6)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tree = Path(self._tmp.name) / "repo"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write_tree(self) -> None:
+        write_cfg_boundary_tree(self.tree)
+
+    def assert_use_fails(self, turn_body: str) -> None:
+        self.write_tree()
+        write(self.tree, "src/store/ladybug/turn.rs", turn_body)
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("test import in production file", result.stderr)
+
+    def assert_use_passes(self, turn_body: str) -> None:
+        self.write_tree()
+        write(self.tree, "src/store/ladybug/turn.rs", turn_body)
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    # B1a: exact Haiku repro — `<` in `1 < 2` skews angle_depth so the `;`
+    # after the const fails to drop the pending #[cfg(test)], which then
+    # gates the unrelated `prod` fn body.
+    def test_b1a_cfg_test_on_const_with_lt_comparison_does_not_gate_next_fn(self):
+        self.assert_use_fails(
+            "#[cfg(test)]\n"
+            "const K: bool = 1 < 2;\n"
+            "pub fn prod() -> [u8; (3 > 2) as usize] {\n"
+            "    use super::tests::seed;\n"
+            "}\n"
+        )
+
+    # B1b: `>=` as a closer — the tokenizer emits >= as one token, which the
+    # old code did not handle as an angle closer at all.
+    def test_b1b_cfg_test_on_const_with_ge_comparison_does_not_gate_next_fn(self):
+        self.assert_use_fails(
+            "#[cfg(test)]\n"
+            "const V: Vec<u8>= Vec::new();\n"
+            "pub fn prod() -> [u8; (3 > 2) as usize] {\n"
+            "    use super::tests::seed;\n"
+            "}\n"
+        )
+
+    # B1c: comparison before `,` in an array element / match arm.
+    def test_b1c_cfg_test_before_lt_comparison_in_array_does_not_gate_next_elem(self):
+        self.assert_use_fails(
+            "pub fn f() {\n"
+            "    [#[cfg(test)] a < b, { use super::tests::seed; 0 }];\n"
+            "}\n"
+        )
+
+    def test_b1c_cfg_test_before_lt_comparison_in_match_arm_does_not_gate_next_arm(self):
+        self.assert_use_fails(
+            "pub fn f(x: u8) {\n"
+            "    match x {\n"
+            "        #[cfg(test)] 0 => a < b,\n"
+            "        1 => { use super::tests::seed; }\n"
+            "        _ => {}\n"
+            "    }\n"
+            "}\n"
+        )
+
+    # B1d: no false positive — `if a < b` must not cause the directly-gated
+    # `#[cfg(test)] use` to be flagged.
+    def test_b1d_if_lt_comparison_does_not_break_directly_gated_use(self):
+        self.assert_use_passes(
+            "fn outer(a: i32, b: i32) {\n"
+            "    if a < b { ok(); }\n"
+            "    #[cfg(test)]\n"
+            "    use super::tests::seed;\n"
+            "}\n"
+        )
+
+    # N2: `where` clause commas inside an impl must not drop the pending
+    # #[cfg(test)] on the fn.
+    def test_n2_where_clause_comma_inside_impl_preserves_fn_gate(self):
+        self.assert_use_passes(
+            "impl X {\n"
+            "    #[cfg(test)]\n"
+            "    fn h<A, C>() where A: B, C: D {\n"
+            "        use super::tests::seed;\n"
+            "    }\n"
+            "}\n"
+        )
+
+    # N6a: block-bodied match arm with no comma — the #[cfg(test)] on arm 0
+    # must not gate arm 1.
+    def test_n6a_block_bodied_match_arm_no_comma_does_not_gate_next_arm(self):
+        self.assert_use_fails(
+            "pub fn f(x: u8) {\n"
+            "    match x {\n"
+            "        #[cfg(test)] 0 => { ok(); }\n"
+            "        1 => { use super::tests::seed; }\n"
+            "        _ => {}\n"
+            "    }\n"
+            "}\n"
+        )
+
+    # N6b: non-exact cfg predicates must not exempt a use.
+    def test_n6b_non_exact_cfg_predicates_do_not_exempt_use(self):
+        for gate in (
+            "#[cfg(not(test))]",
+            '#[cfg(all(test, feature = "x"))]',
+            '#[cfg(any(test, feature = "x"))]',
+        ):
+            with self.subTest(gate=gate):
+                self.assert_use_fails(
+                    "pub fn f() {\n"
+                    f"    {gate}\n"
+                    "    use super::tests::seed;\n"
+                    "}\n"
+                )
+
+    # N3: an unparseable `use` in non-exempt production code must fail closed
+    # (exit 1) rather than silently returning leaves = [].
+    def test_n3_unparseable_use_in_production_fails_closed(self):
+        self.write_tree()
+        write(
+            self.tree,
+            "src/store/ladybug/turn.rs",
+            CFG_BOUNDARY_TURN + "\npub fn f() {\n    use crate::store::ladybug::tests::{;\n}\n",
+        )
+        result = run_cfg_boundary(self.tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertTrue(
+            result.stderr.startswith("error: "), result.stderr
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

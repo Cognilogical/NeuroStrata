@@ -326,92 +326,192 @@ def _shown_use_path(path: tuple[str, ...]) -> str:
     return "::".join(parts)
 
 
+_ANGLE_TERMINATORS = {
+    ";", "{", "}", ")", "]", "=>", "&&", "||",
+}
+_ANGLE_KEYWORD_TERMINATORS = {
+    "let", "return", "use", "pub", "mod", "struct", "enum", "trait", "impl",
+    "match", "if", "else", "while", "for", "loop",
+}
+
+
+def _is_generic_angle_open(verifier, tokens, idx: int) -> bool:
+    """Whether the `<` at *idx* opens a generic parameter list.
+
+    Scans forward from the `<`, skipping balanced `(...)` and `[...]` groups
+    via `match_delim`, tracking nested `<` vs `>`/`>=`/`>>=`. Returns True
+    only if a matching closer is reached before any statement, expression or
+    match-arm terminator — so a comparison like `a < b` is not mistaken for
+    a generic open.
+    """
+    depth = 1
+    j = idx + 1
+    n = len(tokens)
+    while j < n:
+        text = tokens[j].text
+        if text == "<":
+            depth += 1
+            j += 1
+        elif text == ">":
+            depth -= 1
+            if depth <= 0:
+                return True
+            j += 1
+        elif text == ">=":
+            depth -= 1
+            if depth <= 0:
+                return True
+            j += 1
+        elif text == ">>=":
+            depth -= 2
+            if depth <= 0:
+                return True
+            j += 1
+        elif text in ("(", "["):
+            try:
+                j = verifier.match_delim(tokens, j)
+            except Exception:
+                return False
+        elif text in _ANGLE_TERMINATORS:
+            return False
+        elif tokens[j].kind == "ident" and text in _ANGLE_KEYWORD_TERMINATORS:
+            return False
+        else:
+            j += 1
+    return False
+
+
 def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes) -> list[str]:
     """Every `use` in the file — module level and inside any block — that
     names a test module, unless the use or an enclosing item is gated exactly
-    cfg(test).
+    cfg(test). Checks `use` imports only, not qualified path expressions.
 
-    Each pending attribute records the delimiter depth at which it was read.
-    A pending attribute is dropped when a `,` or `;` appears at its exact
-    depth, or when its enclosing delimiter (`)`, `]`, `>`, `}`) closes. This
-    way a `#[cfg(test)]` on a parameter, generic, match arm, struct field or
-    array element never gates the enclosing block, while a `;` inside
-    `[u8; 4]` at a deeper depth never clears an item-level pending attribute.
+    Angle depth and where-clause state are scoped per delimiter frame:
+    `delim_stack` holds the open `(` `[` `{`, and `angle_stack` /
+    `where_stack` hold one entry per frame plus one outer entry (invariant:
+    `len(angle_stack) == len(where_stack) == len(delim_stack) + 1`). Each
+    pending attribute records `(body, delim_depth, angle_depth)` at the moment
+    it was read. A `<` increments the top angle depth only when a lookahead
+    confirms a matching generic closer before any statement terminator, so
+    comparison operators never skew scoping. `>`, `>=` and `>>=` close angle
+    depth; `;` and `{`/`}` reset it. A `,` inside a generic group or a
+    non-where delimiter group drops attributes at that exact scope, while a
+    `,` in a where clause at any brace depth preserves them.
     """
     errors: list[str] = []
     frames: list[list] = []  # [gate_exact_cfg_test, mod_name_or_None]
-    # Each entry is (attr_body, depth) where depth = len(delim_stack) + angle_depth
-    # at the moment the attribute was read.
-    pending: list[tuple[list, int]] = []
+    # Each entry is (attr_body, delim_depth, angle_depth) at read time.
+    pending: list[tuple[list, int, int]] = []
     pending_mod: str | None = None
     modstack = list(base_module)
     delim_stack: list[str] = []  # opening ( [ {
-    angle_depth = 0  # < > counter (generics; comparisons may skew it harmlessly)
+    angle_stack: list[int] = [0]
+    where_stack: list[bool] = [False]
     i = 0
     n = len(tokens)
-
-    def current_depth() -> int:
-        return len(delim_stack) + angle_depth
-
-    def drop_at_depth(depth: int) -> None:
-        """Drop pending attributes sitting exactly at *depth* (`, ` or `;`)."""
-        nonlocal pending
-        pending = [(body, d) for body, d in pending if d != depth]
-
-    def drop_deeper_than(depth: int) -> None:
-        """Drop pending attributes enclosed by a delimiter that just closed."""
-        nonlocal pending
-        pending = [(body, d) for body, d in pending if d <= depth]
 
     while i < n:
         tok = tokens[i]
         if tok.text == "#" and i + 1 < n and tokens[i + 1].text == "[":
             close = verifier.match_delim(tokens, i + 1)
-            pending.append((tokens[i + 2 : close - 1], current_depth()))
+            pending.append(
+                (tokens[i + 2 : close - 1], len(delim_stack), angle_stack[-1])
+            )
             i = close
             continue
         if tok.text == "(":
             delim_stack.append("(")
+            angle_stack.append(0)
+            where_stack.append(False)
             i += 1
             continue
         if tok.text == "[":
             delim_stack.append("[")
+            angle_stack.append(0)
+            where_stack.append(False)
             i += 1
             continue
         if tok.text == "<":
-            angle_depth += 1
+            if _is_generic_angle_open(verifier, tokens, i):
+                angle_stack[-1] += 1
             i += 1
             continue
         if tok.text == ">":
-            if angle_depth > 0:
-                angle_depth -= 1
-                drop_deeper_than(current_depth())
+            if angle_stack[-1] > 0:
+                angle_stack[-1] -= 1
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if not (pdd == len(delim_stack) and pad > angle_stack[-1])
+                ]
+            i += 1
+            continue
+        if tok.text == ">=":
+            if angle_stack[-1] > 0:
+                angle_stack[-1] -= 1
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if not (pdd == len(delim_stack) and pad > angle_stack[-1])
+                ]
+            i += 1
+            continue
+        if tok.text == ">>=":
+            if angle_stack[-1] > 0:
+                angle_stack[-1] = max(0, angle_stack[-1] - 2)
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if not (pdd == len(delim_stack) and pad > angle_stack[-1])
+                ]
             i += 1
             continue
         if tok.text == ")":
             if delim_stack and delim_stack[-1] == "(":
                 delim_stack.pop()
-                drop_deeper_than(current_depth())
+                angle_stack.pop()
+                where_stack.pop()
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if pdd <= len(delim_stack)
+                ]
             i += 1
             continue
         if tok.text == "]":
             if delim_stack and delim_stack[-1] == "[":
                 delim_stack.pop()
-                drop_deeper_than(current_depth())
+                angle_stack.pop()
+                where_stack.pop()
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if pdd <= len(delim_stack)
+                ]
+            i += 1
+            continue
+        if tok.text == "where":
+            where_stack[-1] = True
             i += 1
             continue
         if tok.text == "{":
-            depth = current_depth()
-            # Only an attribute at this exact depth gates the block being
-            # opened; attributes inside a parameter list or generic group
-            # sit at a deeper depth and do not leak out.
+            dd = len(delim_stack)
+            # Only an attribute at this exact delimiter depth with no angle
+            # depth gates the block being opened; attributes inside a
+            # parameter list or generic group sit deeper and do not leak out.
             gate = any(
-                _is_exact_cfg_test(body) for body, d in pending if d == depth
+                _is_exact_cfg_test(body)
+                for body, pdd, pad in pending
+                if pdd == dd and pad == 0
             )
+            angle_stack[-1] = 0
+            where_stack[-1] = False
             frames.append([gate, pending_mod])
             if pending_mod is not None:
                 modstack.append(pending_mod)
             delim_stack.append("{")
+            angle_stack.append(0)
+            where_stack.append(False)
             pending = []
             pending_mod = None
             i += 1
@@ -419,23 +519,42 @@ def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes
         if tok.text == "}":
             if delim_stack and delim_stack[-1] == "{":
                 delim_stack.pop()
+                angle_stack.pop()
+                where_stack.pop()
             if frames:
                 _gate, name = frames.pop()
                 if name is not None and modstack and modstack[-1] == name:
                     modstack.pop()
-            drop_deeper_than(current_depth())
+            angle_stack[-1] = 0
+            where_stack[-1] = False
+            pending = [
+                (body, pdd, pad)
+                for body, pdd, pad in pending
+                if pdd <= len(delim_stack)
+            ]
             pending = []
             pending_mod = None
             i += 1
             continue
         if tok.text == ",":
-            # A `,` at depth 0 separates where-clause predicates or tops a
+            if angle_stack[-1] > 0:
+                # Inside a generic parameter list: a `,` separates generic
+                # parameters and drops attributes at this exact scope.
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if not (pdd == len(delim_stack) and pad == angle_stack[-1])
+                ]
+            elif delim_stack and not where_stack[-1]:
+                # Inside a delimiter group outside a where clause: a `,`
+                # separates parameters, fields or elements at this depth.
+                pending = [
+                    (body, pdd, pad)
+                    for body, pdd, pad in pending
+                    if not (pdd == len(delim_stack) and pad == 0)
+                ]
+            # Otherwise the `,` separates where-clause predicates or tops a
             # use tree; it does not end an item-level attribute's scope.
-            # Only a `,` inside a delimiter group (depth > 0) drops a
-            # pending attribute at that depth.
-            depth = current_depth()
-            if depth > 0:
-                drop_at_depth(depth)
             i += 1
             continue
         if (
@@ -458,6 +577,11 @@ def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes
             continue
         # `use<..>` is a capture bound on a return type, not an import.
         if tok.text == "use" and i + 1 < n and tokens[i + 1].text != "<":
+            exempt = any(
+                _is_exact_cfg_test(body)
+                for body, pdd, pad in pending
+                if pdd == len(delim_stack) and pad == 0
+            ) or any(frame[0] for frame in frames)
             j = i + 1
             while j < n and tokens[j].text != ";":
                 j += 1
@@ -467,11 +591,11 @@ def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes
                 try:
                     leaves, _ = verifier._use_tree(words, words.index("use") + 1, ())
                 except Exception:
+                    if not exempt:
+                        errors.append(
+                            f"unparseable use in production file: {rel}:{tok.line}"
+                        )
                     leaves = []
-                depth = current_depth()
-                exempt = any(
-                    _is_exact_cfg_test(body) for body, d in pending if d == depth
-                ) or any(frame[0] for frame in frames)
                 module = "::".join(modstack)
                 for path, _renamed in leaves:
                     resolved = _resolve_use_path(module, tuple(path))
@@ -486,10 +610,18 @@ def _walk_file_uses(verifier, rel: str, base_module: list[str], tokens, prefixes
                             f"{resolved}"
                         )
             pending = []
+            angle_stack[-1] = 0
+            where_stack[-1] = False
             i = j + 1
             continue
         if tok.text == ";":
-            drop_at_depth(current_depth())
+            pending = [
+                (body, pdd, pad)
+                for body, pdd, pad in pending
+                if pdd != len(delim_stack)
+            ]
+            angle_stack[-1] = 0
+            where_stack[-1] = False
             i += 1
             continue
         i += 1

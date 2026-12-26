@@ -157,7 +157,9 @@ module declared at any depth under `src/store/ladybug/`; the sibling test files 
 **cfg(test) module** is a `#[cfg(test)] mod name;` declared at any scope in the store tree — its full module
 path (parent :: name) marks only the file(s) holding that exact module's items as test files, never an
 unrelated production file that shares the leaf name. The gate is exactly
-`cfg(test)` (`cfg(test,)` included), and an inline module does not make its declaring file a test file.
+`cfg(test)` (`cfg(test,)` included), and an inline module does not make its declaring file a test file. An
+inline `#[cfg(test)] mod name { … }` also registers its full module path in the test-module prefixes used
+to resolve `use` imports, so a production `use` of that inline module's items is still flagged.
 
 A **site** is `(path, item key)` for every item whose attributes carry a `cfg` predicate mentioning `test` at any
 depth, predicate whitespace-collapsed; keys come from the existing scan (`:936-968`), e.g.
@@ -166,11 +168,29 @@ depth, predicate whitespace-collapsed; keys come from the existing scan (`:936-9
 test module (`super::tests`, `crate::store::ladybug::tests`) — tests may import tests, production may not — and the
 `use` is read wherever it sits, module level or inside a fn body, const block or other block, with `self::super::…`
 resolved and no trailing `::self` printed, exempting only code gated exactly `cfg(test)`, the use itself or an
-enclosing module. A pending `#[cfg(test)]` attribute is scoped to the delimiter depth where it was read: it is
-dropped at a `,` or `;` at that exact depth, or when its enclosing delimiter (`)`, `]`, `>`, `}`) closes, so an
-attribute on a parameter, generic, match arm, struct field or array element never gates the enclosing block,
-while a `;` inside `[u8; 4]` at a deeper depth never clears an item-level attribute; every
-site's key resolves. `include!` anywhere in the store tree is refused (exit 1). Delta rules with `--expect`: the current set equals the file's `sites`
+enclosing module. The walk checks `use` import declarations only, not qualified path expressions
+(`crate::store::ladybug::tests::seed()` in expression position is not an import and is not flagged). A pending
+`#[cfg(test)]` attribute is scoped per delimiter frame: `delim_stack` holds the open `(` `[` `{`, and
+`angle_stack` / `where_stack` hold one entry per frame plus one outer entry. Each pending attribute records
+`(body, delim_depth, angle_depth)` where it was read. A `<` increments the top angle depth only when a
+lookahead scan confirms a matching generic closer (`>`, `>=`, `>>=`) before any statement, expression or
+match-arm terminator (`;`, `{`, `}`, `)`, `]`, `=>`, `&&`, `||`, `let`, `return`, `use`, `pub`, `mod`,
+`struct`, `enum`, `trait`, `impl`, `match`, `if`, `else`, `while`, `for`, `loop`), skipping balanced `(…)`
+and `[…]` groups — so a comparison like `a < b` never skews scoping. `>`, `>=` and `>>=` decrement the top
+angle depth (by 1, 1 and 2 respectively) and drop pending attributes at the current delimiter depth whose
+recorded angle depth exceeds the new value. `;` drops pending attributes at the current delimiter depth
+regardless of angle depth and resets the top angle and where state. `{` gates the block on a pending
+attribute at the exact current delimiter depth with angle depth 0, then resets the outer frame's angle and
+where state and pushes a fresh frame; `}` pops the frame, resets the outer state, drops pending attributes
+enclosed by the closed brace, and clears all pending state. `(` and `[` push a fresh frame; `)` and `]`
+pop it and drop pending attributes enclosed by the closed delimiter. A `,` inside a generic group (angle
+depth > 0) drops pending attributes at that exact delimiter-and-angle scope; a `,` inside a non-where
+delimiter group drops pending attributes at that delimiter depth with angle depth 0; a `,` in a `where`
+clause at any brace depth preserves them, so an item-level `#[cfg(test)]` survives where-clause predicates.
+An attribute on a parameter, generic, match arm, struct field or array element never gates the enclosing
+block, while a `;` inside `[u8; 4]` at a deeper delimiter depth never clears an item-level attribute. An
+unparseable `use` in non-exempt production code fails closed (exit 1) rather than being silently ignored.
+Every site's key resolves. `include!` anywhere in the store tree is refused (exit 1). Delta rules with `--expect`: the current set equals the file's `sites`
 as a set and in canonical `(path, item)` order, and a site present on both sides must carry the same `cfg` text
 (`cfg changed: <item>`); with `--base`, `changes` describes exactly the difference. Site file:
 `{"schema_version":1,"pinned_base":"675ca3eb","sites":[{"path","item","cfg"}],"changes":{"additions":[{"path","item"}],"removals":[…]}}`,
