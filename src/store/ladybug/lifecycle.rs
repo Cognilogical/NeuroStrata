@@ -165,18 +165,20 @@ impl LadybugStore {
             }
         };
         if let Some(active) = &preserved.active {
-            eprintln!(
+            // Through stderr_line: a full disk behind stderr must not panic
+            // the open that is about to recover the log.
+            crate::util::stderr_line(format_args!(
                 "WARNING: the last shutdown was not clean -- a {} byte write-ahead log was left behind. Recovering what it still holds.",
                 std::fs::metadata(active).map(|m| m.len()).unwrap_or(0)
-            );
-            eprintln!(
+            ));
+            crate::util::stderr_line(format_args!(
                 "A copy was kept at {:?} in case recovery is incomplete.",
                 active
-            );
+            ));
             // A latched process (#198, #211) leaves exactly this WAL behind
             // on a clean close. The shutdown was not unclean, so name the
             // likelier cause with its recovery step.
-            eprintln!("{}", LATCHED_CLOSE_OPEN_HINT);
+            crate::util::stderr_line(format_args!("{}", LATCHED_CLOSE_OPEN_HINT));
         }
         let pre = (
             observe_wal_side(&local_path, WalSide::Active),
