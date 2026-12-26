@@ -15854,10 +15854,16 @@ fn render_evidence_suffix(result: &SearchResult, remaining_bytes: usize) -> Opti
     for ev in evidence {
         let suffix = match ev.kind {
             crate::traits::EvidenceKind::DirectMatch => {
-                if ev.derivation.is_empty() {
+                let shown: Vec<&str> = ev
+                    .derivation
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|d| !crate::traits::is_ranking_derivation(d))
+                    .collect();
+                if shown.is_empty() {
                     continue;
                 }
-                format!("\nMatch [{}]", ev.derivation.join(", "))
+                format!("\nMatch [{}]", shown.join(", "))
             }
             crate::traits::EvidenceKind::OneHop => {
                 // Recover originating primary: endpoint other than result.id
@@ -16613,6 +16619,7 @@ mod tests {
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     mod shell_exemption_tests;
     use crate::guard::testkit::MockStore;
+    use crate::traits::{EvidenceEdge, EvidenceKind, SearchEvidence};
 
     // resolve_mcp_principal removed (dead in production; server::resolve_request_principal
     // is the request-path resolver). F12: split responsibilities documented at server resolver.
@@ -19816,6 +19823,66 @@ mod tests {
             text, "Failed to search database.",
             "the search path no longer hits ARRAY_DISTANCE's integer-array binder error: {text}"
         );
+    }
+
+    /// Through the handler with a type filter: the rule closest by meaning,
+    /// with no keyword match, survives rows found by both lists, and the reply
+    /// shows no ranking tag.
+    #[tokio::test]
+    async fn search_handler_keeps_the_closest_rule_by_meaning_after_type_filter() {
+        let ns = "probe";
+        let dir = std::env::temp_dir().join(format!("ns-meaning-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init(ns).await.expect("create the schema");
+        let query = "deploy pipeline checklist";
+        let q = StubEmbedder.embed(query).await.unwrap();
+        let norm = |v: Vec<f32>| {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.into_iter().map(|x| x / n).collect::<Vec<f32>>()
+        };
+        let qn = norm(q);
+        let e = [0.0f32, 0.0, 0.0, 1.0];
+        let dot: f32 = qn.iter().zip(e).map(|(a, b)| a * b).sum();
+        let o = norm(e.iter().zip(&qn).map(|(b, a)| b - dot * a).collect());
+        let tilt = |theta: f32| -> Vec<f32> {
+            qn.iter()
+                .zip(&o)
+                .map(|(a, b)| theta.cos() * a + theta.sin() * b)
+                .collect()
+        };
+        for i in 0..12 {
+            let mut p = payload(&format!("deploy pipeline checklist step {i}"));
+            if i % 2 == 0 {
+                p.memory_type = "fact".to_string();
+            }
+            store
+                .upsert(ns, &format!("both-{i}"), tilt(0.3 + 0.02 * i as f32), p)
+                .await
+                .expect("seed a dual-track row");
+        }
+        store
+            .upsert(
+                ns,
+                "closest-rule",
+                tilt(0.01),
+                payload("Ship releases only after the owner signs off."),
+            )
+            .await
+            .expect("seed the closest rule");
+        let text = handle_search_memory(
+            serde_json::json!({
+                "namespace": ns,
+                "query": query,
+                "memory_types": ["rule"],
+            }),
+            Arc::new(StubEmbedder),
+            store,
+        )
+        .await;
+        assert!(text.contains("closest-rule"), "{text}");
+        assert!(!text.contains("meaning-"), "{text}");
     }
 
     #[tokio::test]
@@ -29552,269 +29619,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    // ── Search evidence rendering tests ───────────────────────────────
-
-    use crate::traits::{EvidenceEdge, EvidenceKind, SearchEvidence};
-
-    fn search_result_with_evidence(
-        id: &str,
-        memory_type: &str,
-        content: &str,
-        evidence: Option<Vec<SearchEvidence>>,
-    ) -> SearchResult {
-        SearchResult {
-            id: id.to_string(),
-            score: if evidence.is_some() { 10.0 } else { 0.0 },
-            payload: MemoryPayload {
-                content: content.to_string(),
-                user_id: "u".into(),
-                memory_type: memory_type.to_string(),
-                agent_name: None,
-                location: String::new(),
-                location_lines: String::new(),
-                metadata: serde_json::json!({}),
-            },
-            evidence,
-        }
-    }
-
-    #[test]
-    fn search_direct_match_text_is_byte_identical() {
-        let r = search_result_with_evidence(
-            "probe::src/a.rs::run",
-            "code_ast",
-            "symbol",
-            Some(vec![SearchEvidence {
-                kind: EvidenceKind::DirectMatch,
-                path: vec![],
-                explanation: "This memory matched the query vector.".into(),
-                derivation: vec![],
-            }]),
-        );
-        let text = render_search_results(&[r]);
-        let expected = format_memory(
-            "probe::src/a.rs::run",
-            &MemoryPayload {
-                content: "symbol".into(),
-                user_id: "u".into(),
-                memory_type: "code_ast".into(),
-                agent_name: None,
-                location: String::new(),
-                location_lines: String::new(),
-                metadata: serde_json::json!({}),
-            },
-        );
-        assert_eq!(
-            text, expected,
-            "direct match should produce byte-identical output to format_memory"
-        );
-    }
-
-    #[test]
-    fn get_memory_text_is_unchanged_by_search_evidence() {
-        let p = MemoryPayload {
-            content: "rule text".into(),
-            user_id: "u".into(),
-            memory_type: "rule".into(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: serde_json::json!({}),
-        };
-        let text = format_memory("rule-1", &p);
-        assert!(
-            !text.contains("Path"),
-            "get output should not contain evidence paths"
-        );
-        assert!(
-            !text.contains("Why:"),
-            "get output should not contain evidence explanations"
-        );
-    }
-
-    #[test]
-    fn search_evidence_respects_per_result_byte_budget() {
-        // Very short budget: 10 bytes. Evidence suffix is much longer.
-        let r = search_result_with_evidence(
-            "probe::src/a.rs",
-            "file",
-            "file",
-            Some(vec![SearchEvidence {
-                kind: EvidenceKind::OneHop,
-                path: vec![EvidenceEdge {
-                    source: "probe::src/a.rs::run".into(),
-                    relation: "CONTAINS".into(),
-                    target: "probe::src/a.rs".into(),
-                }],
-                explanation: "This memory is one graph hop from a direct match.".into(),
-                derivation: vec![],
-            }]),
-        );
-        let suffix = render_evidence_suffix(&r, 10);
-        assert!(suffix.is_none(), "suffix should not fit in 10 bytes");
-    }
-
-    #[test]
-    fn search_evidence_respects_total_added_byte_budget() {
-        let r1 = search_result_with_evidence(
-            "probe::src/a.rs",
-            "file",
-            "file",
-            Some(vec![SearchEvidence {
-                kind: EvidenceKind::OneHop,
-                path: vec![EvidenceEdge {
-                    source: "probe::src/a.rs::run".into(),
-                    relation: "CONTAINS".into(),
-                    target: "probe::src/a.rs".into(),
-                }],
-                explanation: "This memory is one graph hop from a direct match.".into(),
-                derivation: vec![],
-            }]),
-        );
-        // First result fits in 2048 bytes
-        let text = render_search_results(&[r1]);
-        assert!(text.len() <= 2048);
-
-        // Many results with evidence should still respect the total budget
-        let results: Vec<_> = (0..20)
-            .map(|i| {
-                search_result_with_evidence(
-                    &format!("mem-{}", i),
-                    "rule",
-                    "content",
-                    Some(vec![SearchEvidence {
-                        kind: EvidenceKind::OneHop,
-                        path: vec![EvidenceEdge {
-                            source: "probe::src/a.rs::run".into(),
-                            relation: "CONTAINS".into(),
-                            target: format!("mem-{}", i),
-                        }],
-                        explanation: "This memory is one graph hop from a direct match.".into(),
-                        derivation: vec![],
-                    }]),
-                )
-            })
-            .collect();
-        let text = render_search_results(&results);
-        // Account for varying ID lengths ("mem-0" vs "mem-19") and separators.
-        let max_per_result_len = results
-            .iter()
-            .map(|r| format_memory(&r.id, &r.payload).len())
-            .max()
-            .unwrap();
-        let separator_overhead = (results.len() - 1) * 2; // "\n\n" between results
-        assert!(
-            text.len() <= max_per_result_len * 20 + separator_overhead + 2048,
-            "total response should respect budget"
-        );
-    }
-
-    #[test]
-    fn search_evidence_never_truncates_or_splits_ids() {
-        let r = search_result_with_evidence(
-            "probe::src/a.rs",
-            "file",
-            "file",
-            Some(vec![SearchEvidence {
-                kind: EvidenceKind::OneHop,
-                path: vec![EvidenceEdge {
-                    source: "probe::src/a.rs::run".into(),
-                    relation: "CONTAINS".into(),
-                    target: "probe::src/a.rs".into(),
-                }],
-                explanation: "This memory is one graph hop from a direct match.".into(),
-                derivation: vec![],
-            }]),
-        );
-        let text = render_search_results(&[r]);
-        assert!(
-            text.contains("probe::src/a.rs::run"),
-            "full source ID must appear"
-        );
-        assert!(
-            text.contains("probe::src/a.rs"),
-            "full target ID must appear"
-        );
-        assert!(
-            !text.contains("\"probe::src/a.\""),
-            "no truncated ID in path quotes"
-        );
-    }
-
-    #[test]
-    fn search_evidence_escapes_newlines_in_ids() {
-        // Newlines in IDs would break the one-line-per-path rule.
-        // In practice IDs don't contain newlines, but the renderer must not crash.
-        let r = search_result_with_evidence(
-            "normal-id",
-            "file",
-            "file",
-            Some(vec![SearchEvidence {
-                kind: EvidenceKind::OneHop,
-                path: vec![EvidenceEdge {
-                    source: "id-with\nnewline".into(),
-                    relation: "CONTAINS".into(),
-                    target: "normal-id".into(),
-                }],
-                explanation: "This memory is one graph hop from a direct match.".into(),
-                derivation: vec![],
-            }]),
-        );
-        // Should not panic; renderer handles it
-        let _text = render_search_results(&[r]);
-    }
-
-    #[test]
-    fn search_evidence_tries_later_shorter_paths() {
-        // Long path that doesn't fit: a two-hop path whose ids are long
-        // enough that the rendered line exceeds the byte budget.
-        let long_id = "a-very-long-namespace-identifier-".repeat(3);
-        let long_path = vec![
-            EvidenceEdge {
-                source: long_id.clone(),
-                relation: "RELATES_TO".into(),
-                target: format!("{}-mid", long_id),
-            },
-            EvidenceEdge {
-                source: format!("{}-mid", long_id),
-                relation: "GOVERNS".into(),
-                target: "target-id".into(),
-            },
-        ];
-        // Short path that fits: single edge from primary to result.id
-        let short_path = vec![EvidenceEdge {
-            source: "a".into(),
-            relation: "CONTAINS".into(),
-            target: "target-id".into(),
-        }];
-        let r = search_result_with_evidence(
-            "target-id",
-            "rule",
-            "rule",
-            Some(vec![
-                SearchEvidence {
-                    kind: EvidenceKind::Governs2hop,
-                    path: long_path,
-                    explanation: "long".into(),
-                    derivation: vec![],
-                },
-                SearchEvidence {
-                    kind: EvidenceKind::OneHop,
-                    path: short_path,
-                    explanation: "short".into(),
-                    derivation: vec![],
-                },
-            ]),
-        );
-        let suffix_result = render_evidence_suffix(&r, 200);
-        let suffix = suffix_result.expect("should get a suffix");
-        // The short path has node "a" — the long path has "a-very-long-..."
-        assert!(
-            suffix.contains("\"a\""),
-            "should use the shorter path that fits"
-        );
     }
 
     /// A method this server does not implement is a JSON-RPC method-not-found
@@ -41826,3 +41630,6 @@ mod domain_registry_handler_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod search_tests;

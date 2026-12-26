@@ -25,14 +25,14 @@ src/rdf/scenario.rs	3402
 src/rdf/taxonomy.rs	14553
 src/registry.rs	3604
 src/root_marker.rs	4082
-src/server.rs	41828
-src/store/ladybug.rs	12762
+src/server.rs	41635
+src/store/ladybug.rs	12670
 src/store/wal_accounting.rs	3157
 src/synaptic_mesh/import.rs	8237
 src/synaptic_mesh/worker.rs	3829
 src/task/claim.rs	3340
 src/task/harness_plugins.rs	8435
-src/task/mod.rs	51234
+src/task/mod.rs	51156
 src/task/session_events.rs	6054
 src/vault_ld/vault_sync.rs	6854
 tests/lean_parity_test.rs	3004
