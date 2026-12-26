@@ -34,7 +34,7 @@ src/store/wal_accounting.rs	3157
 src/synaptic_mesh/import.rs	8237
 src/synaptic_mesh/worker.rs	3829
 src/task/claim.rs	3340
-src/task/harness_plugins.rs	8439
+src/task/harness_plugins.rs	8435
 src/task/mod.rs	51245
 src/task/session_events.rs	6071
 src/vault_ld/vault_sync.rs	6854

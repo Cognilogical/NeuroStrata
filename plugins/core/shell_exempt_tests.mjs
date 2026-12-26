@@ -1,6 +1,10 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import { copyFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   handleHookEvent,
   initialize,
@@ -9,6 +13,43 @@ import {
   cachedTaskInjection,
   pendingRecallBlocks
 } from './dist/index.js'
+
+const CORE_DIR = dirname(fileURLToPath(import.meta.url))
+
+/**
+ * The files `src/task/harness_plugins.rs` writes for the installed core
+ * bundle, as repo-relative paths under plugins/core/. Each write is a
+ * `core_dist`/`core_dir` join paired with the constant it writes, so the
+ * pattern names exactly what ships and skips the `core_dir.join("dist")`
+ * that composes the dist path.
+ */
+async function installedCoreFiles() {
+  const rust = await readFile(
+    join(CORE_DIR, '../../src/task/harness_plugins.rs'),
+    'utf8'
+  )
+  const files = []
+  for (const [, dir, name] of rust.matchAll(
+    /core_(dist|dir)\.join\("([^"]+)"\),\s*CORE_[A-Z_]+[,)]/g
+  )) {
+    files.push(dir === 'dist' ? `dist/${name}` : name)
+  }
+  return files
+}
+
+async function importInstalledCore(files) {
+  const root = await mkdtemp(join(tmpdir(), 'ns-core-install-'))
+  try {
+    await mkdir(join(root, 'dist'), { recursive: true })
+    for (const rel of files) {
+      await copyFile(join(CORE_DIR, rel), join(root, rel))
+    }
+    return { root, mod: await import(pathToFileURL(join(root, 'dist/index.js')).href) }
+  } catch (error) {
+    await rm(root, { recursive: true, force: true })
+    throw error
+  }
+}
 
 function resetModuleState() {
   resetClientForTesting()
@@ -174,5 +215,35 @@ describe('shell exemption checks', () => {
       // Quadratic scans took seconds here; linear ones take milliseconds.
       assert.ok(elapsed < 1000, `took ${elapsed.toFixed(0)} ms`)
     }
+  })
+
+  it('the installed core bundle loads from only the files the installer writes', async () => {
+    // The installer copies bundles to `.NeuroStrata/plugins/core/` on a fresh
+    // machine, so a sibling module it forgets is unloadable there and nowhere
+    // else: this checkout has every dist file on disk.
+    const files = await installedCoreFiles()
+    assert.deepEqual([...files].sort(), [
+      'dist/index.js',
+      'dist/shell_exempt.js',
+      'package.json'
+    ])
+    const { root, mod } = await importInstalledCore(files)
+    try {
+      assert.equal(typeof mod.isFindDeniedArg, 'function')
+      assert.equal(typeof mod.isZeroActionExemptShellPayload, 'function')
+      assert.equal(mod.isZeroActionExemptShellPayload('bash', 'ls -la'), true)
+      assert.equal(mod.isZeroActionExemptShellPayload('bash', 'rm x'), false)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('an installed bundle that omits shell_exempt.js cannot load', async () => {
+    // RED for the installer contract: `dist/index.js` imports its sibling by
+    // name, so dropping it fails at load time, not at first use.
+    await assert.rejects(
+      importInstalledCore(['dist/index.js', 'package.json']),
+      { code: 'ERR_MODULE_NOT_FOUND', message: /shell_exempt\.js/ }
+    )
   })
 })

@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(test)]
 #[test]
 fn json_wrapped_shell_payloads_expand_readonly_exemptions() {
     for payload in [
@@ -32,6 +33,7 @@ fn json_wrapped_shell_payloads_expand_readonly_exemptions() {
     ));
 }
 
+#[cfg(test)]
 #[test]
 fn shell_exemption_corpus_agrees() {
     let path = concat!(
@@ -55,6 +57,7 @@ fn shell_exemption_corpus_agrees() {
 /// Same inputs and verdicts as the plugin test "stays linear on long
 /// blank and env-prefix runs": a quadratic scan takes seconds on
 /// these, a linear one milliseconds even in a debug build.
+#[cfg(test)]
 #[test]
 fn shell_exemption_stays_linear_on_long_runs() {
     let cases = [
@@ -82,23 +85,21 @@ fn shell_exemption_stays_linear_on_long_runs() {
 /// Plainly read-only shell commands skip the guard's mutating path: no
 /// claimed task needed, no Breath gate and no claim renewal. A mutating
 /// command with the same arguments still takes every one of those paths.
+#[cfg(test)]
 #[tokio::test(flavor = "multi_thread")]
 async fn guard_validate_lets_read_only_shell_skip_the_mutating_path() {
     let (store, _) = store_with_one_rule("probe").await;
     let vector = StubEmbedder.embed("task").await.unwrap();
     let call = |command: &str, mutations: u64| {
-        let mut args = serde_json::json!({
+        serde_json::json!({
             "namespace": "probe",
             "action_type": "bash",
             "payload": serde_json::json!({ "command": command }).to_string(),
             "cwd": "/wt/a",
-            "mutations_since_note": mutations
-        });
-        let session_key = "session_id";
-        let worktree_key = "worktree";
-        args[session_key] = serde_json::json!("ses_A");
-        args[worktree_key] = serde_json::json!("/wt/a");
-        args
+            "mutations_since_note": mutations,
+            "session_id": "ses_A",
+            "worktree": "/wt/a"
+        })
     };
     let guard = |args: Value| {
         let store = store.clone();
