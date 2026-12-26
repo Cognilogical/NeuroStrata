@@ -12574,8 +12574,7 @@ mod topology {
         let (_, warnings) = parse_edge_specs(&p);
         assert!(
             warnings.is_empty(),
-            "the field is declared on a fact alone, and an undeclared metadata \
-                 key is accepted unchanged: {warnings:?}"
+            "the field is declared on a fact alone, and an undeclared metadata key is accepted unchanged: {warnings:?}"
         );
     }
 
@@ -23911,8 +23910,6 @@ async fn a_stale_rollback_cannot_win_after_a_generation_aba() {
     );
 }
 
-const CRASH_TEST_NAME: &str =
-    "store::ladybug::tests::process_crash_during_publication_recovers_old_or_committed_generation";
 const CRASH_CHILD_VAR: &str = "NEUROSTRATA_TEST_PUBLICATION_CHILD";
 const CRASH_PHASE_VAR: &str = "NEUROSTRATA_TEST_PUBLICATION_PHASE";
 const CRASH_GENERATION_VAR: &str = "NEUROSTRATA_TEST_PUBLICATION_GENERATION";
@@ -23998,6 +23995,26 @@ async fn process_crash_during_publication_recovers_old_or_committed_generation()
     }
 
     let exe = std::env::current_exe().expect("the test binary has a path");
+    // The child is selected by name, derived here where the test is written:
+    // `module_path!` resolves in this file, so nesting the test one module
+    // deeper needs no edit here. Printed names carry no crate prefix.
+    let test_name = format!(
+        "{}::{}",
+        module_path!()
+            .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+            .expect("the module path starts with the crate name"),
+        stringify!(process_crash_during_publication_recovers_old_or_committed_generation)
+    );
+    let listed = std::process::Command::new(&exe)
+        .arg("--list")
+        .output()
+        .expect("list the tests in the binary");
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    let want = format!("{test_name}: test");
+    assert!(
+        stdout.lines().any(|line| line == want),
+        "the derived name {test_name} must appear in the --list output"
+    );
     for phase in [
         "staged",
         "after-delete",
@@ -24011,7 +24028,7 @@ async fn process_crash_during_publication_recovers_old_or_committed_generation()
         let marker = root.path().join(format!("reached-{phase}"));
         let mut child = std::process::Command::new(&exe)
             .arg("--exact")
-            .arg(CRASH_TEST_NAME)
+            .arg(&test_name)
             .arg("--nocapture")
             .env(CRASH_CHILD_VAR, "1")
             .env(CRASH_PHASE_VAR, phase)
@@ -24092,6 +24109,128 @@ async fn process_crash_during_publication_recovers_old_or_committed_generation()
             visible.len(),
             expected_nodes,
             "{phase}: the visible rows are exactly the recovered generation, not a mix"
+        );
+        assert!(
+            visible.iter().all(|row| {
+                crate::parser::ingest::split_scoped_id(&row.id)
+                    .is_some_and(|(_, generation, _)| generation == active)
+            }),
+            "{phase}: every visible row belongs to the active generation"
+        );
+    }
+}
+
+/// Child half of the non-CAS crash fixture: publish generation 1, stage
+/// generation 2, then publish it with `publish_generation` while a phase
+/// barrier is armed for generation 2.
+async fn non_cas_publication_crash_child() {
+    let db = std::env::var(CRASH_DB_VAR).expect("the child is given a database path");
+    let store = LadybugStore::for_testing(&db, 4).expect("open the child store");
+    store.init("crashprobe").await.expect("create the schema");
+
+    let first = publish_fixture_generation(
+        &store,
+        "crashprobe",
+        PROBE_SOURCE,
+        &[("src/a.rs", "first generation")],
+    )
+    .await;
+    assert_eq!(first, 1, "the fixture starts at generation 1");
+    publish_fixture_generation(
+        &store,
+        "crashprobe",
+        PROBE_SOURCE,
+        &[
+            ("src/a.rs", "second generation"),
+            ("src/b.rs", "second file"),
+        ],
+    )
+    .await;
+}
+
+/// The unconditional `publish_generation` path has its own two barriers. A
+/// process killed at either must reopen on a whole generation.
+#[tokio::test]
+async fn process_crash_during_non_cas_publication_recovers_old_or_committed_generation() {
+    if std::env::var(CRASH_CHILD_VAR).as_deref() == Ok("1") {
+        non_cas_publication_crash_child().await;
+        // Reaching here means the barrier did not fire; the parent sees
+        // the child exit without a marker and fails the test.
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("the test binary has a path");
+    // The child is selected by name, derived here where the test is written:
+    // `module_path!` resolves in this file, so nesting the test one module
+    // deeper needs no edit here. Printed names carry no crate prefix.
+    let test_name = format!(
+        "{}::{}",
+        module_path!()
+            .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+            .expect("the module path starts with the crate name"),
+        stringify!(process_crash_during_non_cas_publication_recovers_old_or_committed_generation)
+    );
+    let listed = std::process::Command::new(&exe)
+        .arg("--list")
+        .output()
+        .expect("list the tests in the binary");
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    let want = format!("{test_name}: test");
+    assert!(
+        stdout.lines().any(|line| line == want),
+        "the derived name {test_name} must appear in the --list output"
+    );
+    for (phase, expected, expected_nodes) in [("staged", 1, 1), ("postcommit", 2, 2)] {
+        let root = tempfile::tempdir().expect("create the crash fixture directory");
+        let db = root.path().join("crash.lbug");
+        let marker = root.path().join(format!("reached-{phase}"));
+        let mut child = std::process::Command::new(&exe)
+            .arg("--exact")
+            .arg(&test_name)
+            .arg("--nocapture")
+            .env(CRASH_CHILD_VAR, "1")
+            .env(CRASH_PHASE_VAR, phase)
+            .env(CRASH_GENERATION_VAR, "2")
+            .env(CRASH_MARKER_VAR, &marker)
+            .env(CRASH_DB_VAR, &db)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start the crash child");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !marker.exists() {
+            if let Some(status) = child.try_wait().expect("wait on the crash child") {
+                panic!("the child exited before the {phase} barrier: {status:?}");
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the child did not reach the {phase} barrier within the deadline");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.kill().expect("kill the child at the phase barrier");
+        let status = child.wait().expect("reap the killed child");
+        assert!(
+            !status.success(),
+            "the fixture must kill the child, not let it finish: {status:?}"
+        );
+
+        let reopened = LadybugStore::for_testing(&db, 4).expect("reopen the store after the crash");
+        let active = reopened
+            .active_generation("crashprobe", PROBE_SOURCE)
+            .await
+            .expect("read the recovered active generation");
+        assert_eq!(active, expected, "{phase}: wrong recovered generation");
+        let visible = reopened
+            .list("crashprobe", None, None)
+            .await
+            .expect("list the visible rows");
+        assert_eq!(
+            visible.len(),
+            expected_nodes,
+            "{phase}: the visible rows are exactly the recovered generation"
         );
         assert!(
             visible.iter().all(|row| {
@@ -26815,47 +26954,7 @@ mod store_busy {
         assert_eq!(found_ids(&kept), ["probe::src/a.rs"]);
         assert_eq!(kept[0].payload.content, "current");
     }
-
-    /// A legacy row asked for under both its bare and its qualified id comes
-    /// back under each, so a caller checking either spelling finds it; a
-    /// failed alias lookup fails the read instead of leaving the row out.
-    #[tokio::test]
-    async fn get_many_answers_every_spelling_and_fails_on_a_failed_alias_lookup() {
-        let (_dir, store) = searchable_store().await;
-        store
-            .write_with_deadline("seeding", |conn| {
-                conn.query("CREATE (:Memory {id: 'src/a.rs', namespace: 'probe', content: 'legacy', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{\"visible_to\": [\"alice\"]}'})")?;
-                conn.query("CREATE (:LegacyIdAlias {canonical_id: 'probe::src/a.rs', id: 'src/a.rs', namespace: 'probe'})")?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        store.invalidate_legacy_aliases();
-        let ids = ["src/a.rs", "probe::src/a.rs"].map(String::from);
-        let mut found: Vec<String> = store
-            .get_many(&["probe"], &ids)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|(id, row)| {
-                assert_eq!(row.content, "legacy");
-                assert!(crate::rebac::is_restricted(&row.metadata));
-                id
-            })
-            .collect();
-        found.sort();
-        assert_eq!(found, ["probe::src/a.rs", "src/a.rs"]);
-
-        store.invalidate_legacy_aliases();
-        store
-            .legacy_alias_load_failures
-            .store(1, std::sync::atomic::Ordering::Relaxed);
-        store
-            .get_many(&["probe"], &["probe::src/a.rs".to_string()])
-            .await
-            .unwrap_err();
-    }
-
+    mod hygiene_tests;
     /// Lexical search reads its hits in batches. Each must come out as `get`
     /// returns it, past the first batch too, and a legacy row under the id it
     /// is known by.
@@ -26877,9 +26976,8 @@ mod store_busy {
         let mut ids: Vec<String> = (0..=LEXICAL_ROWS_PER_TURN)
             .map(|n| format!("row-{n}"))
             .collect();
-        ids.extend(
-            ["probe::src/a.rs", "probe::src/gone.rs", "gone", "elsewhere"].map(String::from),
-        );
+        let extra = ["probe::src/a.rs", "probe::src/gone.rs", "gone", "elsewhere"];
+        ids.extend(extra.map(String::from));
         let mut rows = lexical_rows(&store, "probe", ids.iter().map(String::as_str))
             .await
             .unwrap();
@@ -27197,12 +27295,8 @@ mod store_busy {
     #[tokio::test]
     async fn exact_names_skip_the_types_a_search_never_returns() {
         let (_dir, store) = searchable_store().await;
-        for memory_type in STRUCTURAL_MEMORY_TYPES.iter().copied().chain([
-            "task",
-            "code_ast",
-            "doc_section",
-            "fact",
-        ]) {
+        let skipped = ["task", "code_ast", "doc_section", "fact"];
+        for memory_type in STRUCTURAL_MEMORY_TYPES.iter().copied().chain(skipped) {
             store
                 .upsert(
                     "probe",
@@ -27663,13 +27757,10 @@ mod store_busy {
             .read("probe read", || {
                 let held = Arc::clone(&held);
                 let store = Arc::clone(&store);
+                let read = |_: &lbug::Connection<'_>| Ok(42u64);
                 async move {
                     let result = store
-                        .read_with_turn_within(
-                            "reading a memory",
-                            Duration::from_millis(20),
-                            |_| Ok(42u64),
-                        )
+                        .read_with_turn_within("reading a memory", Duration::from_millis(20), read)
                         .await;
                     if result.as_ref().is_err_and(is_store_busy_pre_dispatch) {
                         drop(held.lock().expect("held turn lock").take());
@@ -27702,13 +27793,10 @@ mod store_busy {
         let err = BusyRetry::with_window(Duration::from_secs(3600))
             .read("probe read", || {
                 let store = Arc::clone(&store);
+                let read = |_: &lbug::Connection<'_>| Ok(42u64);
                 async move {
                     store
-                        .read_with_turn_within(
-                            "reading a memory",
-                            Duration::from_millis(20),
-                            |_| Ok(42u64),
-                        )
+                        .read_with_turn_within("reading a memory", Duration::from_millis(20), read)
                         .await
                 }
             })
@@ -30891,9 +30979,14 @@ fn strip_cfg_test_range(
                 if !strip_opaque_macros {
                     out.extend_from_slice(&bytes[i..macro_end]);
                 }
-                i = macro_end;
-                continue;
+            } else {
+                // Allowlisted macro invocation: preserve invocation bytes verbatim in both
+                // projections instead of descending into argument tokens that may contain
+                // #[cfg(test)] misinterpreted as real cfg attributes.
+                out.extend_from_slice(&bytes[i..macro_end]);
             }
+            i = macro_end;
+            continue;
         }
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             if let Some(ident_end) = rust_ident_end(bytes, i) {
@@ -35460,6 +35553,18 @@ fn wal_recovery_negative_census_preserves_macro_arguments() {
 }
 
 #[test]
+fn local_macro_pattern_allowlisted_vec_preserves_open() {
+    let valid_wal = wal_recovery_source_fixture();
+    let modules = vec![(
+        "ladybug.rs".to_string(),
+        format!("{valid_wal}\nfn extra() {{ vec!(#[cfg(test)] Database::new(path, config)); }}\n"),
+    )];
+    let error = check_wal_recovery_modules_contract(&modules)
+        .expect_err("allowlisted macro arguments must stay visible in the negative census");
+    assert!(error.contains("every production open"), "{error}");
+}
+
+#[test]
 fn wal_recovery_negative_census_retains_production_macro_rules_bodies() {
     let valid_wal = wal_recovery_source_fixture();
     let modules = |source: &str| vec![("ladybug.rs".to_string(), source.to_string())];
@@ -37128,49 +37233,4 @@ fn cfg_test_type_position_macro_braces_are_stripped_with_item_body() {
         neg_err.contains("malformed"),
         "negative: expected malformed error, got: {neg_err}"
     );
-}
-
-/// Metadata that does not read as an object (cut off, or valid JSON that is
-/// not an object) reads as restricted. The repair must leave it alone, not
-/// rebuild it from `{}` and so drop the access list it held.
-#[test]
-fn repair_hygiene_leaves_unreadable_metadata_alone() {
-    for meta_str in [r#"{"visible_to":["alice"],"source":"#, "[1,2]", "\"text\""] {
-        let row = HygieneRow {
-            id: "r1".to_string(),
-            mtype: "rule".to_string(),
-            loc: "src/x.rs".to_string(),
-            content: "kept".to_string(),
-            content_empty: true,
-            meta_str: meta_str.to_string(),
-        };
-        let mut writes = Vec::new();
-        plan_hygiene_row(&row, "probe", &PrefetchedView::default(), &mut writes);
-        assert!(
-            writes.is_empty(),
-            "{meta_str}: planned a write over unreadable metadata"
-        );
-    }
-}
-
-/// Empty, blank and JSON `null` metadata read as public empty metadata, so
-/// the repair still fills a rule's missing source there.
-#[test]
-fn repair_hygiene_still_repairs_empty_and_null_metadata() {
-    for meta_str in ["", "  ", "null"] {
-        let row = HygieneRow {
-            id: "r1".to_string(),
-            mtype: "rule".to_string(),
-            loc: "src/x.rs".to_string(),
-            content: "kept".to_string(),
-            content_empty: false,
-            meta_str: meta_str.to_string(),
-        };
-        let mut writes = Vec::new();
-        plan_hygiene_row(&row, "probe", &PrefetchedView::default(), &mut writes);
-        let Some(HygieneWrite::Row { meta_q, .. }) = writes.pop() else {
-            panic!("{meta_str:?}: expected a row write");
-        };
-        assert!(meta_q.contains("src/x.rs"), "{meta_str:?}: {meta_q}");
-    }
 }

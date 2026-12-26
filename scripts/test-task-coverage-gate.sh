@@ -88,4 +88,24 @@ if ! bash32_gate "$compat_clean"; then
     exit 1
 fi
 
+# The fallback range holds for any of the usual default branch names. The work
+# item sits one commit below HEAD, so a HEAD~1 fallback would miss it.
+for branch in main master develop; do
+    repo="$TMP/default-$branch"
+    new_repo "$repo"
+    git -C "$repo" update-ref -d refs/remotes/origin/main
+    git -C "$repo" update-ref "refs/remotes/origin/$branch" HEAD
+    printf 'TODO: added below the tip on %s\n' "$branch" >> "$repo/old.md"
+    git -C "$repo" commit -q -am 'work item'
+    git -C "$repo" commit -q --allow-empty -m 'tip'
+    set +e
+    branch_output=$(cd "$repo" && bash "$GATE" 2>&1)
+    branch_status=$?
+    set -e
+    if [ "$branch_status" -eq 0 ] || ! grep -q "TODO: added below the tip on $branch" <<< "$branch_output"; then
+        printf 'FAIL: origin/%s must bound the range\n%s\n' "$branch" "$branch_output" >&2
+        exit 1
+    fi
+done
+
 echo 'task-coverage-gate tests passed'

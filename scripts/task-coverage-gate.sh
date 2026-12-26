@@ -16,13 +16,18 @@ command -v git >/dev/null 2>&1 || { echo "task-coverage-gate: no git — skippin
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 cd "$ROOT" || exit 0
 
-# Determine diff range: upstream if tracking branch exists, else origin/main..HEAD or HEAD~1..HEAD
+# Determine diff range: upstream if tracking branch exists, else the default
+# branch on origin (main, master or develop) ..HEAD, or HEAD~1..HEAD
 if git rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
     RANGE="@{u}..HEAD"
-elif git rev-parse --verify --quiet origin/main >/dev/null 2>&1; then
-    RANGE="origin/main..HEAD"
 else
     RANGE="HEAD~1..HEAD"
+    for branch in main master develop; do
+        if git rev-parse --verify --quiet "origin/$branch" >/dev/null 2>&1; then
+            RANGE="origin/$branch..HEAD"
+            break
+        fi
+    done
 fi
 
 # Include renames so modified renames expose additions; R100 diffs have no added lines.
