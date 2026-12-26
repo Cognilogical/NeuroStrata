@@ -7916,6 +7916,7 @@ fn already_delivered_line(ids: &[String]) -> String {
 fn snapshot_rows_suffice(
     rows: &[SearchResult],
     now: i64,
+    namespace: &str,
     mode: &str,
     requested_slugs: &[String],
 ) -> bool {
@@ -7937,8 +7938,16 @@ fn snapshot_rows_suffice(
         return true;
     }
     sort_snapshot_by_access_count(&mut live);
-    let top5_ids: Vec<String> = live.iter().take(5).map(|r| r.id.clone()).collect();
-    let picks = select_domain_strap(&live, &top5_ids, mode, requested_slugs);
+    // The final strap leaves out every Golden Rule row (it is shown whole in
+    // its own section), so the check that the narrow rows decide the strap
+    // leaves them out too.
+    let mut excluded: Vec<String> = live.iter().take(5).map(|r| r.id.clone()).collect();
+    excluded.extend(
+        live.iter()
+            .filter(|r| crate::task::qualifies_as_golden_rule(namespace, &r.payload))
+            .map(|r| r.id.clone()),
+    );
+    let picks = select_domain_strap(&live, &excluded, mode, requested_slugs);
     picks.len() == 3 && picks.iter().all(|r| snapshot_valid_from(r) > 0)
 }
 
@@ -8222,7 +8231,7 @@ async fn get_snapshot_reading_with_delivery(
 
     // A namespace whose knowledge rows cannot decide the top five or the
     // domain strap on their own is read whole, as before.
-    if !full_read && !snapshot_rows_suffice(&all_memories, now, mode, &requested_slugs) {
+    if !full_read && !snapshot_rows_suffice(&all_memories, now, namespace, mode, &requested_slugs) {
         (all_memories, registered_domains) =
             snapshot_full_rows(&store, namespace, include_archived, &snapshot_principal).await?;
         all_memories.sort_by(|a, b| a.id.cmp(&b.id));
@@ -8281,14 +8290,21 @@ async fn get_snapshot_reading_with_delivery(
     };
     // Computed off the pre-truncation list too: global and pinned Golden Rules
     // must surface regardless of whether they made the top-5 by access_count.
-    let golden_rules = crate::task::collect_golden_rules_for_principal(
-        &store,
-        namespace,
-        Some(&all_memories),
-        &snapshot_principal,
-    )
-    .await;
-    let golden_section = crate::task::format_golden_rules_section(&golden_rules);
+    // A failed read is said in the section: the snapshot is the complete
+    // source omitted-rule notices point to, so a short list never passes for
+    // the whole one.
+    let (golden_rules, golden_read_failure) =
+        crate::task::collect_golden_rules_for_principal_noting_failure(
+            &store,
+            namespace,
+            Some(&all_memories),
+            &snapshot_principal,
+        )
+        .await;
+    let golden_section = crate::task::format_golden_rules_section_noting(
+        &golden_rules,
+        golden_read_failure.as_deref(),
+    );
     // A session is shown where its own work stopped: the latest handoff of
     // the tasks it holds (one it inherited on `/clear` included) and of the
     // folder's tasks whose claim ended. Absent without a session.
@@ -9049,6 +9065,17 @@ async fn get_snapshot_reading_with_delivery(
             .omitted
             .iter()
             .map(|&i| all_memories[i].id.clone()),
+    );
+    // A Golden Rule is shown whole in its own section: a strap snippet of it
+    // would be a cut copy of the same rule (rule 7760cf16). Every candidate
+    // row is excluded, also one that lost content deduplication or that this
+    // caller may not read, not only the rules collected for the section.
+    strap_exclude_ids.extend(golden_rules.iter().map(|r| r.id.clone()));
+    strap_exclude_ids.extend(
+        all_memories
+            .iter()
+            .filter(|r| crate::task::qualifies_as_golden_rule(namespace, &r.payload))
+            .map(|r| r.id.clone()),
     );
     // Community summaries were removed from `all_memories` above for the
     // body; the strap saw them before send-once moved that removal earlier,
@@ -33572,6 +33599,8 @@ mod tests {
         );
     }
 
+    mod golden_rule_strap_tests;
+
     #[tokio::test]
     async fn snapshot_doctor_does_not_report_a_stored_plain_target() {
         let dir = std::env::temp_dir().join(format!("ns-snap-doc-{}", uuid::Uuid::new_v4()));
@@ -39587,45 +39616,7 @@ mod snapshot_narrow_read_tests {
         .await;
     }
 
-    async fn both_reads(store: Arc<dyn VectorStore>, args: Value) -> (String, String) {
-        let full = get_snapshot_reading(args.clone(), store.clone(), SnapshotRead::Full)
-            .await
-            .expect("full-read snapshot");
-        let narrow = get_snapshot_reading(args, store, SnapshotRead::Narrow)
-            .await
-            .expect("narrow-read snapshot");
-        (full, narrow)
-    }
-
-    /// The narrow read gives the reply the whole-namespace read gives, on a
-    /// namespace where it does not fall back: pinned rows of the bulk types
-    /// reach Golden Rules, a stale doc_section still warns, a much-read code
-    /// row still takes its top-five place, and the migration notice still
-    /// counts the unqualified ingested ids out of every ingested row.
-    #[tokio::test]
-    async fn the_narrow_read_gives_the_whole_namespace_reply() {
-        let store = test_store().await;
-        put_fresh_registry(&store).await;
-        seed_mixed(&store, 6).await;
-        let store: Arc<dyn VectorStore> = Arc::new(store);
-        let (full, narrow) = both_reads(store, json!({ "namespace": NS })).await;
-        assert_eq!(narrow, full);
-        // The cases the reply must keep, so this test fails if a key goes.
-        assert!(narrow.contains("`probe::src/pinned.rs`"), "{narrow}");
-        assert!(
-            narrow.contains("`probe::docs/a.md#section:pin@aa`"),
-            "{narrow}"
-        );
-        assert!(
-            narrow.contains("probe::docs/a.md#section:old@bb [stale_memories]"),
-            "{narrow}"
-        );
-        assert!(
-            narrow.contains("probe::src/hot.rs#functions:hot@cc"),
-            "{narrow}"
-        );
-        assert!(narrow.contains("MIGRATION NEEDED -- 2 of"), "{narrow}");
-    }
+    mod golden_rules_narrow_tests;
 
     #[test]
     fn domain_registry_read_error_classifies_without_leak() {
@@ -40249,6 +40240,12 @@ mod snapshot_narrow_read_tests {
         .expect("the snapshot answers although the global read failed");
         assert!(
             reply.contains("probe::src/hot.rs#functions:hot@cc"),
+            "{reply}"
+        );
+        // The reply says the rules read failed instead of showing a short
+        // list as the whole one.
+        assert!(
+            reply.contains("could not be read") && reply.contains("global rules"),
             "{reply}"
         );
         let after: Value =
@@ -41054,6 +41051,7 @@ mod snapshot_narrow_read_tests {
             let suffice = snapshot_rows_suffice(
                 &narrow_rows,
                 chrono::Utc::now().timestamp(),
+                ns,
                 "recent_domain",
                 &[],
             );

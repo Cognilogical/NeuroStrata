@@ -46,6 +46,8 @@ pub struct MockStore {
     search_fails: Mutex<bool>,
     /// Toggle to make `get` return an error.
     get_fails: Mutex<bool>,
+    /// `get_many` fails when asked for exactly these namespaces, in order.
+    get_many_fails_for: Mutex<Option<Vec<String>>>,
     /// The listing that fails, how, and how many more times.
     list_failure: Mutex<Option<(String, String, ListFailure, usize)>>,
     /// Track which (namespace, id) pairs have had increment_access_count called.
@@ -106,6 +108,7 @@ impl MockStore {
             rows: Mutex::new(Vec::new()),
             search_fails: Mutex::new(false),
             get_fails: Mutex::new(false),
+            get_many_fails_for: Mutex::new(None),
             list_failure: Mutex::new(None),
             incremented_ids: Mutex::new(Vec::new()),
             list_namespaces_calls: AtomicUsize::new(0),
@@ -284,6 +287,13 @@ impl MockStore {
     /// Configure whether `get` should fail, as a store read error would.
     pub(crate) fn set_get_fails(&self, fails: bool) {
         *self.get_fails.lock().expect("mock store lock") = fails;
+    }
+
+    /// Make `get_many` fail when it is asked for exactly `namespaces`, so a
+    /// test can fail one keyed read and let another through.
+    pub(crate) fn set_get_many_fails_for(&self, namespaces: Option<&[&str]>) {
+        *self.get_many_fails_for.lock().expect("mock store lock") =
+            namespaces.map(|ns| ns.iter().map(|n| n.to_string()).collect());
     }
 }
 
@@ -592,6 +602,36 @@ impl VectorStore for MockStore {
                 evidence: None,
             })
             .collect())
+    }
+
+    async fn get_many(
+        &self,
+        namespaces: &[&str],
+        ids: &[String],
+    ) -> Result<Vec<(String, MemoryPayload)>> {
+        if let Some(failing) = self
+            .get_many_fails_for
+            .lock()
+            .expect("mock store lock")
+            .as_ref()
+        {
+            if failing
+                .iter()
+                .map(String::as_str)
+                .eq(namespaces.iter().copied())
+            {
+                return Err(anyhow::anyhow!("MockStore get_many configured to fail"));
+            }
+        }
+        let mut out = Vec::new();
+        for namespace in namespaces {
+            for id in ids {
+                if let Some((_, payload)) = self.get(namespace, id).await? {
+                    out.push((id.clone(), payload));
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn get(&self, namespace: &str, id: &str) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
