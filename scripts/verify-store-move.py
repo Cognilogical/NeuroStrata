@@ -88,6 +88,11 @@ merge base while the merge base has its old key again, unless a marker of this
 change names it. A modified marker whose
 `renames` did not change arms nothing.
 
+A change that arms more than one marker is verified commit by commit instead,
+each commit against its parent with every rule above, so a slice is one commit
+and carries at most one marker. Such a change may not contain merge commits; the
+merge ref a pull request run checks out is read through to the branch.
+
 A change that arms no marker fails when a base item leaves its file and another
 file that is not `cfg(test)` gains it: the same kind with the same key apart from
 the module, or the same tokens apart from visibility. In a slice, an added `use`
@@ -1570,10 +1575,10 @@ def _git(root, *args):
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True)
 
 
-def _name_status(root, merge_base):
+def _name_status(root, merge_base, head="HEAD"):
     """(status, path) for every path that differs, unrenamed and unquoted."""
     raw = _git(
-        root, "diff", "--name-status", "-z", "--no-renames", merge_base, "HEAD"
+        root, "diff", "--name-status", "-z", "--no-renames", merge_base, head
     ).stdout
     fields = raw.split("\0")
     return [
@@ -1593,13 +1598,13 @@ def _archive(root, revision, dest):
     return dest
 
 
-def _head_files(root):
+def _head_files(root, head="HEAD"):
     """Every path at HEAD, read from the tree and not the worktree.
 
     `-z` keeps git from quoting a path that is not plain ASCII, which would hide
     a nested `mod.rs` and a marker from the checks below.
     """
-    listing = _git(root, "ls-tree", "-r", "-z", "--name-only", "HEAD").stdout
+    listing = _git(root, "ls-tree", "-r", "-z", "--name-only", head).stdout
     return [path for path in listing.split("\0") if path]
 
 
@@ -1737,13 +1742,14 @@ def _reland_failures(retained, head_dir, base_dir, new_markers, added):
     return failures
 
 
-def run_ci(base_ref, root):
-    root = Path(root).resolve()
-    merge_base = _git(root, "merge-base", base_ref, "HEAD").stdout.strip()
-    if not merge_base:
-        raise MoveError(f"no merge base between {base_ref} and HEAD")
-    statuses = _name_status(root, merge_base)
-    listing = _head_files(root)
+def _verify_range(root, merge_base, head, split=None):
+    """Verify what *head* changes against *merge_base* as one move slice.
+
+    A range that arms more than one marker is handed to *split*, which verifies
+    it commit by commit; without it, as for a single commit, it is refused.
+    """
+    statuses = _name_status(root, merge_base, head)
+    listing = _head_files(root, head)
     nested = _nested_mod_rs(listing)
     if nested:
         raise MoveError(
@@ -1767,7 +1773,7 @@ def run_ci(base_ref, root):
         print("no store slice in this change")
         return 0
     with tempfile.TemporaryDirectory(prefix="store-move-ci-") as tmp:
-        head_dir = _archive(root, "HEAD", Path(tmp) / "head")
+        head_dir = _archive(root, head, Path(tmp) / "head")
         base_dir = None
         # A modified marker arms the gate only when its renames changed.
         new_markers = [path for path, status in markers.items() if status == "A"]
@@ -1780,6 +1786,12 @@ def run_ci(base_ref, root):
                 if load_move_map(base_dir / path) != load_move_map(head_dir / path)
             )
         new_markers.sort()
+        if len(new_markers) > 1:
+            if split is not None:
+                return split()
+            raise MoveError(
+                f"more than one move-map marker in this change: {new_markers}"
+            )
         retained = [
             path for path in _retained_markers(listing) if path not in new_markers
         ]
@@ -1801,10 +1813,6 @@ def run_ci(base_ref, root):
         if not new_markers:
             print("no store slice in this change")
             return 0
-        if len(new_markers) > 1:
-            raise MoveError(
-                f"more than one move-map marker in this change: {new_markers}"
-            )
         marker = new_markers[0]
         stem = marker[: -len("-move-map.json")]
         delta_rel = stem + "-move-delta.json"
@@ -1825,6 +1833,62 @@ def run_ci(base_ref, root):
             removals,
             visibility=load_visibility(head_dir / visibility_rel),
         )
+
+
+def _pull_request_tip(root, base_ref):
+    """The commit under test: HEAD, or the branch side of a pull request's merge ref.
+
+    A pull request run checks out a merge of the branch into the base. Its first
+    parent is on the base, so the branch's own commits end at the second.
+    """
+    parents = _git(root, "rev-list", "--parents", "-n", "1", "HEAD").stdout.split()[1:]
+    if len(parents) == 2:
+        on_base = subprocess.run(
+            ["git", "-C", str(root), "merge-base", "--is-ancestor", parents[0], base_ref],
+            capture_output=True,
+        )
+        if on_base.returncode == 0:
+            return parents[1]
+    return "HEAD"
+
+
+def _verify_commits(root, base_ref):
+    """Verify each commit of the change against its parent, oldest first.
+
+    This is what one pull request per commit would check, so a change may stack
+    several slices as long as each commit carries at most one of them.
+    """
+    tip = _pull_request_tip(root, base_ref)
+    merge_base = _git(root, "merge-base", base_ref, tip).stdout.strip()
+    commits = [
+        line.split()
+        for line in _git(
+            root, "rev-list", "--reverse", "--topo-order", "--parents",
+            f"{merge_base}..{tip}",
+        ).stdout.splitlines()
+    ]
+    merges = [commit for commit, *parents in commits if len(parents) != 1]
+    if merges:
+        raise MoveError(
+            f"merge commit {merges[0][:12]} in a change with more than one move-map "
+            "marker: each commit is verified against its parent, so rebase onto the base"
+        )
+    for commit, parent in commits:
+        print(f"commit {commit[:12]}:", flush=True)
+        if _verify_range(root, parent, commit):
+            print(f"FAIL: commit {commit[:12]} does not verify", file=sys.stderr)
+            return 1
+    return 0
+
+
+def run_ci(base_ref, root):
+    root = Path(root).resolve()
+    merge_base = _git(root, "merge-base", base_ref, "HEAD").stdout.strip()
+    if not merge_base:
+        raise MoveError(f"no merge base between {base_ref} and HEAD")
+    return _verify_range(
+        root, merge_base, "HEAD", split=lambda: _verify_commits(root, base_ref)
+    )
 
 
 def main(argv=None):
