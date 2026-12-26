@@ -511,7 +511,7 @@ function createHermesShim() {
             {
               projectRoot: sessionProjectDir,
               stateless: true,
-              // Credits the host session's claimed task.
+              // Names the host session on the ledger row and receipt; the receipt can renew its claim.
               sessionId: hostSession ?? activeSessionId
             }
           )

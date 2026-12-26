@@ -4967,7 +4967,7 @@ describe('file touch through context_plan', () => {
         sessionId: 's1'
       })
       const touch = calls.find((a) => (a.files ?? []).length > 0)
-      // Stateless for the ledger, still naming the session for credit.
+      // Stateless for delivery, still naming the session for the ledger row and receipt.
       assert.equal(touch.stateless, true, JSON.stringify(touch))
       assert.equal(touch.session_id, 's1', JSON.stringify(touch))
     } finally {

@@ -2601,7 +2601,7 @@ mod tests {
             "three tool schemas declare it and four paths read it (claim, update's claim, update's takeover, update's caller-context actor)",
         ),
         (
-            "src/task/mod.rs",
+            "src/task/receipt_renewal.rs",
             "agent_id:",
             1,
             "a resolver Caller with no agent: the row is attributed by session alone",
@@ -2684,8 +2684,8 @@ mod tests {
         (
             "src/server.rs",
             "agent_id:",
-            4,
-            "the claim and update paths build the holder from the argument; two resolver callers carry no agent",
+            3,
+            "the claim and update paths build the holder from the argument; one resolver caller carries no agent",
         ),
     ];
 

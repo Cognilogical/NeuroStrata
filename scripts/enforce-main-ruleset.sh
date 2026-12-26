@@ -99,7 +99,7 @@ validate_ruleset_file() {
     failures+=("pull_request.parameters.require_last_push_approval must be true")
   fi
 
-  for required_ctx in "build (ubuntu-latest)" "test (ubuntu)" "gate-receipt"; do
+  for required_ctx in "build (ubuntu-latest)" "test (ubuntu)" "gate-receipt" "source-size-ratchet"; do
     if ! jq -e --arg ctx "$required_ctx" '
       [.rules[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context]
       | index($ctx) != null
