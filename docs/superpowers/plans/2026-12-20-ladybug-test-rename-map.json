@@ -901,6 +901,11 @@
     "store::ladybug::vector_store::link_origin_tests::an_upserted_mention_link_gets_origin_and_confidence": "store::ladybug::vector_store::link_origin_tests::an_upserted_mention_link_gets_origin_and_confidence",
     "store::ladybug::vector_store::link_origin_tests::an_action_batch_link_gets_origin_and_confidence": "store::ladybug::vector_store::link_origin_tests::an_action_batch_link_gets_origin_and_confidence",
     "store::ladybug::vector_store::link_origin_tests::a_relinked_link_gets_origin_and_confidence": "store::ladybug::vector_store::link_origin_tests::a_relinked_link_gets_origin_and_confidence",
-    "store::ladybug::vector_store::link_origin_tests::a_re_merged_link_keeps_its_origin_and_confidence": "store::ladybug::vector_store::link_origin_tests::a_re_merged_link_keeps_its_origin_and_confidence"
+    "store::ladybug::vector_store::link_origin_tests::a_re_merged_link_keeps_its_origin_and_confidence": "store::ladybug::vector_store::link_origin_tests::a_re_merged_link_keeps_its_origin_and_confidence",
+    "store::ladybug::tests::store_busy::hygiene_tests::get_many_answers_every_spelling_and_fails_on_a_failed_alias_lookup": "store::ladybug::tests::hygiene::restricted_metadata::get_many_answers_every_spelling_and_fails_on_a_failed_alias_lookup",
+    "store::ladybug::tests::store_busy::hygiene_tests::repair_hygiene_leaves_unreadable_metadata_alone": "store::ladybug::tests::hygiene::restricted_metadata::repair_hygiene_leaves_unreadable_metadata_alone",
+    "store::ladybug::tests::store_busy::hygiene_tests::repair_hygiene_still_repairs_empty_and_null_metadata": "store::ladybug::tests::hygiene::restricted_metadata::repair_hygiene_still_repairs_empty_and_null_metadata",
+    "store::ladybug::identity_properties::classify_row_identity_matches_the_namespace_rules": "store::ladybug::identity_properties::classify_row_identity_matches_the_namespace_rules",
+    "store::ladybug::identity_properties::embedding_identity_refusal_between_survives_anyhow": "store::ladybug::identity_properties::embedding_identity_refusal_between_survives_anyhow"
   }
 }

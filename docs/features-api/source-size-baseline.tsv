@@ -32,7 +32,7 @@ src/synaptic_mesh/import.rs	8237
 src/synaptic_mesh/worker.rs	3829
 src/task/claim.rs	3340
 src/task/harness_plugins.rs	8439
-src/task/mod.rs	51245
+src/task/mod.rs	51234
 src/task/session_events.rs	6071
 src/vault_ld/vault_sync.rs	6854
 tests/lean_parity_test.rs	3009

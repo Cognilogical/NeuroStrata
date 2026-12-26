@@ -389,12 +389,12 @@
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#105",
+      "item": "use:store::ladybug::import#100",
       "cfg": "test"
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#113",
+      "item": "use:store::ladybug::import#106",
       "cfg": "test"
     },
     {
@@ -404,7 +404,7 @@
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#116",
+      "item": "use:store::ladybug::import#115",
       "cfg": "test"
     },
     {
@@ -414,17 +414,12 @@
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#119",
+      "item": "use:store::ladybug::import#118",
       "cfg": "test"
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#12",
-      "cfg": "test"
-    },
-    {
-      "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#128",
+      "item": "use:store::ladybug::import#120",
       "cfg": "test"
     },
     {
@@ -469,7 +464,7 @@
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#137",
+      "item": "use:store::ladybug::import#136",
       "cfg": "test"
     },
     {
@@ -479,12 +474,17 @@
     },
     {
       "path": "src/store/ladybug.rs",
+      "item": "use:store::ladybug::import#139",
+      "cfg": "test"
+    },
+    {
+      "path": "src/store/ladybug.rs",
       "item": "use:store::ladybug::import#14",
       "cfg": "test"
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#142",
+      "item": "use:store::ladybug::import#143",
       "cfg": "test"
     },
     {
@@ -494,12 +494,7 @@
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#150",
-      "cfg": "test"
-    },
-    {
-      "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#152",
+      "item": "use:store::ladybug::import#151",
       "cfg": "test"
     },
     {
@@ -514,7 +509,7 @@
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#158",
+      "item": "use:store::ladybug::import#155",
       "cfg": "test"
     },
     {
@@ -524,27 +519,32 @@
     },
     {
       "path": "src/store/ladybug.rs",
+      "item": "use:store::ladybug::import#16",
+      "cfg": "test"
+    },
+    {
+      "path": "src/store/ladybug.rs",
       "item": "use:store::ladybug::import#160",
       "cfg": "test"
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#163",
+      "item": "use:store::ladybug::import#161",
       "cfg": "test"
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#170",
+      "item": "use:store::ladybug::import#164",
       "cfg": "test"
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#19",
+      "item": "use:store::ladybug::import#171",
       "cfg": "test"
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#24",
+      "item": "use:store::ladybug::import#20",
       "cfg": "test"
     },
     {
@@ -554,22 +554,22 @@
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#27",
+      "item": "use:store::ladybug::import#26",
       "cfg": "test"
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#29",
+      "item": "use:store::ladybug::import#28",
       "cfg": "test"
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#42",
+      "item": "use:store::ladybug::import#30",
       "cfg": "test"
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#61",
+      "item": "use:store::ladybug::import#43",
       "cfg": "test"
     },
     {
@@ -579,22 +579,22 @@
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#73",
+      "item": "use:store::ladybug::import#63",
       "cfg": "test"
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#80",
+      "item": "use:store::ladybug::import#74",
       "cfg": "test"
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#92",
+      "item": "use:store::ladybug::import#81",
       "cfg": "test"
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#94",
+      "item": "use:store::ladybug::import#93",
       "cfg": "test"
     },
     {
@@ -609,7 +609,7 @@
     },
     {
       "path": "src/store/ladybug.rs",
-      "item": "use:store::ladybug::import#99",
+      "item": "use:store::ladybug::import#97",
       "cfg": "test"
     },
     {

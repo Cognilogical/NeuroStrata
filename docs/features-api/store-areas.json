@@ -55,7 +55,7 @@
     },
     "hygiene": {
       "test": "src/store/ladybug/tests/hygiene",
-      "production": ["src/store/ladybug.rs"]
+      "production": ["src/store/ladybug.rs", "src/store/ladybug/hygiene.rs"]
     },
     "identity": {
       "test": "src/store/ladybug/tests/identity",

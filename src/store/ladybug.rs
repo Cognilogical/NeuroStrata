@@ -21,6 +21,9 @@ use crate::traits::{
     RelatedRequest, RelocateOutcome, SearchResult, TaskStore, TaskSummaryRow, VectorStore,
 };
 
+mod hygiene;
+use self::hygiene::hygiene_meta;
+
 /// Seam over lbug's `QueryResult` item type: 0.22.3 yields `Vec<Value>`
 /// directly, 0.23.1 yields a `Result` over the row, whose error type
 /// 0.22.3 does not export, so it is never named here. Normalizing both
@@ -3044,10 +3047,7 @@ impl HygieneView for LiveView<'_, '_> {
 
 /// Whether row metadata marks the row archived.
 fn hygiene_meta_archived(meta_str: &str) -> bool {
-    serde_json::from_str::<Value>(meta_str)
-        .ok()
-        .and_then(|m| m.get("archived").and_then(|v| v.as_bool()))
-        .unwrap_or(false)
+    self::hygiene::hygiene_meta_archived_inner(meta_str)
 }
 
 /// Plans the repair of one row from data already in memory, and appends the
@@ -3060,10 +3060,10 @@ fn plan_hygiene_row(
 ) {
     let (id, mtype, loc) = (&row.id, &row.mtype, &row.loc);
     let safe = escape_ladybug_string(namespace);
-    let mut meta: Value = serde_json::from_str(&row.meta_str).unwrap_or(serde_json::json!({}));
-    if !meta.is_object() {
-        meta = serde_json::json!({});
-    }
+    // Unreadable/non-object metadata stays as-is so access lists are not erased.
+    let Some(mut meta) = hygiene_meta(&row.meta_str) else {
+        return;
+    };
     let mut shape_changed = false;
     let mut dangling_changed = false;
     // (a) rule source. A usable source is a non-empty string or object
