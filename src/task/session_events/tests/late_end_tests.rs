@@ -1,5 +1,15 @@
 use super::*;
 
+fn http_status(reply: &Value) -> u16 {
+    if reply.get("skipped").and_then(Value::as_str) == Some(super::super::FOLDER_NOT_AUTHORIZED) {
+        403
+    } else if reply.get("error").is_some_and(|e| !e.is_null()) {
+        503
+    } else {
+        200
+    }
+}
+
 /// The plugin keeps an unsent report only while the daemon still trusts
 /// its occurred_at: past OCCURRED_AT_SKEW_SECS an end or compact report
 /// is stamped at receipt, after the start that replaced its session, and

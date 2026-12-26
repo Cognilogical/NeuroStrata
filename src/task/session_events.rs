@@ -1995,16 +1995,6 @@ pub(crate) mod tests {
     const NS: &str = "LifecycleNs";
     const NOW: i64 = 1_800_000_000;
 
-    fn http_status(reply: &Value) -> u16 {
-        if reply.get("skipped").and_then(Value::as_str) == Some(FOLDER_NOT_AUTHORIZED) {
-            403
-        } else if reply.get("error").is_some_and(|e| !e.is_null()) {
-            503
-        } else {
-            200
-        }
-    }
-
     /// A start after startup, clear or compact, and a compaction, begin a
     /// new recall epoch for the session; resume, a start without a reason
     /// and an end keep it.
