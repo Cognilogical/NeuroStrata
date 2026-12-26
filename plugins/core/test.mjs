@@ -21280,7 +21280,7 @@ describe('session reports go to the daemon as an MCP tool call', () => {
     )
     const root = folder()
     try {
-      const at = '2026-12-24T10:00:00.000Z'
+      const at = new Date().toISOString()
       const base = report('end', 'ses-big', { occurred_at: at, reason: '' })
       const pad = ENVELOPE_LIMIT - 10 - JSON.stringify(base).length
       const big = { ...base, reason: 'r'.repeat(pad) }

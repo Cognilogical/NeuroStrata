@@ -979,10 +979,20 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       let text = ''
       req.on('data', (c) => (text += c))
       req.on('end', () => {
-        received.push({ body: JSON.parse(text), at: clock })
+        const call = sessionReportCall(text)
+        if (!call) {
+          res.writeHead(503)
+          res.end()
+          return
+        }
+        received.push({ report: call.report, at: clock })
         clock += 1000
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+        res.end(
+          JSON.stringify(
+            sessionReportReply(call.id, { ok: true, did: [], skipped: null })
+          )
+        )
       })
     })
     await new Promise((r) => server.listen(0, '127.0.0.1', r))
@@ -1004,13 +1014,13 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       })
       assert.equal(await client.flushSessionEvents(root), true)
       assert.deepEqual(
-        received.map((r) => r.body.session_id),
+        received.map((r) => r.report.session_id),
         ['ses-a', 'ses-b', 'ses-d']
       )
       for (const r of received)
         assert.ok(
-          r.at - Date.parse(r.body.occurred_at) <= ttl,
-          `${r.body.session_id} sent ${r.at - Date.parse(r.body.occurred_at)} ms after it happened`
+          r.at - Date.parse(r.report.occurred_at) <= ttl,
+          `${r.report.session_id} sent ${r.at - Date.parse(r.report.occurred_at)} ms after it happened`
         )
       assert.deepEqual(pendingOf(root), [])
     } finally {
@@ -1110,10 +1120,20 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       let text = ''
       req.on('data', (c) => (text += c))
       req.on('end', () => {
-        received.push(JSON.parse(text))
+        const call = sessionReportCall(text)
+        if (!call) {
+          res.writeHead(503)
+          res.end()
+          return
+        }
+        received.push(call.report)
         clock += 1000
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+        res.end(
+          JSON.stringify(
+            sessionReportReply(call.id, { ok: true, did: [], skipped: null })
+          )
+        )
       })
     })
     await new Promise((r) => server.listen(0, '127.0.0.1', r))
