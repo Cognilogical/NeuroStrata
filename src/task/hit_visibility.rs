@@ -32,9 +32,11 @@ pub(super) fn rule_hit_is_visible(
 
 /// Drops each evidence path that names a row `visibility` does not admit. The
 /// task search runs as `admin`, so a readable hit can arrive through a
-/// restricted row, and its path would name that row's id. A node with no
-/// memory row (a file or code node) passes, as conceptual bridges treat it; a
-/// failed read drops every path that names another row.
+/// restricted row, and its path would name that row's id. Every graph node is
+/// a memory row (file and code nodes are structural rows), and a path can
+/// cross into a namespace this read does not cover, so an id not found in the
+/// task's namespace or `global` drops its path, as a failed read drops every
+/// path that names another row.
 pub(super) async fn drop_unreadable_evidence(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -57,8 +59,13 @@ pub(super) async fn drop_unreadable_evidence(
     if ids.is_empty() {
         return;
     }
+    let namespaces: Vec<&str> = if namespace == "global" {
+        vec![namespace]
+    } else {
+        vec![namespace, "global"]
+    };
     let admitted: Option<HashMap<String, bool>> =
-        store.get_many(&[namespace], &ids).await.ok().map(|rows| {
+        store.get_many(&namespaces, &ids).await.ok().map(|rows| {
             rows.into_iter()
                 .map(|(id, payload)| (id, rule_hit_is_visible(visibility, &payload)))
                 .collect()
@@ -74,7 +81,7 @@ pub(super) async fn drop_unreadable_evidence(
                     *id == own
                         || admitted
                             .as_ref()
-                            .is_some_and(|m| m.get(id).copied().unwrap_or(true))
+                            .is_some_and(|m| m.get(id).copied().unwrap_or(false))
                 })
             })
         });
@@ -160,6 +167,45 @@ mod tests {
                 sees_restricted,
                 "{label}: {text}"
             );
+            assert!(text.contains("public-seed"), "{label}: {text}");
+            assert!(text.contains("direct"), "{label}: {text}");
+        }
+    }
+
+    /// A path through a restricted row in another namespace is dropped for
+    /// every reader, alice included: that row cannot be read from here, so the
+    /// check fails closed. A path through a public `global` row stays.
+    #[tokio::test]
+    async fn evidence_naming_a_row_in_another_namespace_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("ns-hitvis-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        for (namespace, id, metadata) in [
+            (
+                "OtherNs",
+                "foreign-restricted",
+                json!({"visible_to": ["alice"]}),
+            ),
+            ("global", "public-seed", json!({})),
+        ] {
+            store.init(namespace).await.expect("init");
+            store
+                .upsert(namespace, id, vec![0.5f32; 4], payload(id, metadata))
+                .await
+                .expect("upsert");
+        }
+        store.init("VisNs").await.expect("init");
+        let cases = [
+            ("bob", RuleHitVisibility::Principal("bob")),
+            ("public", RuleHitVisibility::Public),
+            ("alice", RuleHitVisibility::Principal("alice")),
+        ];
+        for (label, visibility) in cases {
+            let mut hits = vec![hit_via("readable-rule", "foreign-restricted")];
+            drop_unreadable_evidence(&store, "VisNs", visibility, &mut hits).await;
+            let text = serde_json::to_string(&hits[0].evidence).expect("serialize");
+            assert!(!text.contains("foreign-restricted"), "{label}: {text}");
             assert!(text.contains("public-seed"), "{label}: {text}");
             assert!(text.contains("direct"), "{label}: {text}");
         }
