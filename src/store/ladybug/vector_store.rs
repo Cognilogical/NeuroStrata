@@ -1287,22 +1287,34 @@ impl VectorStore for LadybugStore {
         // identities so a caller reading by qualified id sees the row its
         // qualified upsert actually wrote.
         let mut lookup_ids = ids.to_vec();
-        // Keep the caller's qualified id as the identity of the result: a
-        // qualified request resolved onto a legacy bare row must still come
-        // back under the id the caller asked for, or task cleanup cannot
-        // correlate the row with its task-block entry.
-        let mut requested_for: HashMap<String, String> = HashMap::new();
+        // Keep the caller's ids as the identity of the result: a qualified
+        // request resolved onto a legacy bare row must still come back under
+        // the id the caller asked for, or task cleanup cannot correlate the
+        // row with its task-block entry. A row asked for under both spellings
+        // comes back under each, so a caller checking either finds it. A
+        // failed alias lookup fails the read: a missing row would read as no
+        // row at all, and callers keep text for ids that name no row.
+        let mut requested_for: HashMap<String, Vec<String>> = HashMap::new();
         for id in ids {
+            requested_for
+                .entry(id.clone())
+                .or_default()
+                .push(id.clone());
             for namespace in &namespaces {
-                match self.resolve_legacy_alias(namespace, id).await {
-                    Ok(Some(aliased)) if aliased != *id => {
-                        requested_for.insert(aliased.clone(), id.clone());
+                if let Some(aliased) = self.resolve_legacy_alias(namespace, id).await? {
+                    if aliased != *id {
+                        requested_for
+                            .entry(aliased.clone())
+                            .or_default()
+                            .push(id.clone());
                         lookup_ids.push(aliased);
                     }
-                    Ok(_) => {}
-                    Err(error) => tracing::warn!("legacy alias lookup failed in get_many: {error}"),
                 }
             }
+        }
+        for spellings in requested_for.values_mut() {
+            spellings.sort();
+            spellings.dedup();
         }
         let mut seen = HashSet::new();
         lookup_ids.retain(|id| seen.insert(id.clone()));
@@ -1318,19 +1330,22 @@ impl VectorStore for LadybugStore {
                 let metadata_str = format!("{}", row[7]);
                 let metadata = parse_metadata_or_warn(&metadata_str, "metadata");
                 let stored_id = format!("{}", row[0]);
-                let returned_id = requested_for.get(&stored_id).cloned().unwrap_or(stored_id);
-                out.push((
-                    returned_id,
-                    MemoryPayload {
-                        content: format!("{}", row[1]),
-                        user_id: format!("{}", row[2]),
-                        memory_type: format!("{}", row[3]),
-                        agent_name: Some(format!("{}", row[4])),
-                        location: format!("{}", row[5]),
-                        location_lines: format!("{}", row[6]),
-                        metadata,
-                    },
-                ));
+                let payload = MemoryPayload {
+                    content: format!("{}", row[1]),
+                    user_id: format!("{}", row[2]),
+                    memory_type: format!("{}", row[3]),
+                    agent_name: Some(format!("{}", row[4])),
+                    location: format!("{}", row[5]),
+                    location_lines: format!("{}", row[6]),
+                    metadata,
+                };
+                let returned_ids = requested_for
+                    .get(&stored_id)
+                    .cloned()
+                    .unwrap_or_else(|| vec![stored_id]);
+                for returned_id in returned_ids {
+                    out.push((returned_id, payload.clone()));
+                }
             }
             Ok(out)
         })
@@ -1419,3 +1434,6 @@ impl VectorStore for LadybugStore {
         .await
     }
 }
+
+#[cfg(test)]
+mod link_origin_tests;
