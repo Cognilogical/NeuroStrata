@@ -108,4 +108,39 @@ for branch in main master develop; do
     fi
 done
 
+# The Lean gate opens on the shell classifier too. The pre-existing proof debt
+# sits below origin/main, so only src/formal_kernel_shell.rs is in the range:
+# without the classifier in the watch list the gate never looks and exits 0.
+classifier_repo() {
+    local repo="$1" proof="$2"
+    new_repo "$repo"
+    mkdir -p "$repo/proofs/NeuroStrata"
+    printf 'theorem t : True := %s\n' "$proof" > "$repo/proofs/NeuroStrata/ShellExemption.lean"
+    git -C "$repo" add -A
+    git -C "$repo" commit -q -m 'legacy proof'
+    git -C "$repo" update-ref refs/remotes/origin/main HEAD
+    mkdir -p "$repo/src"
+    printf 'pub fn classify() {}\n' > "$repo/src/formal_kernel_shell.rs"
+    git -C "$repo" add -A
+    git -C "$repo" commit -q -m 'classifier change only'
+}
+
+kernel_repo="$TMP/kernel-classifier"
+classifier_repo "$kernel_repo" 'sorry'
+set +e
+kernel_output=$(cd "$kernel_repo" && bash "$GATE" 2>&1)
+kernel_status=$?
+set -e
+if [ "$kernel_status" -eq 0 ] || ! grep -q 'forbidden sorry/axiom' <<< "$kernel_output"; then
+    printf 'FAIL: a classifier-only change must open the Lean gate\n%s\n' "$kernel_output" >&2
+    exit 1
+fi
+
+clean_kernel_repo="$TMP/kernel-classifier-clean"
+classifier_repo "$clean_kernel_repo" 'trivial'
+if ! (cd "$clean_kernel_repo" && bash "$GATE"); then
+    echo 'FAIL: a classifier change with intact proofs must pass' >&2
+    exit 1
+fi
+
 echo 'task-coverage-gate tests passed'

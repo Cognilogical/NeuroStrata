@@ -64,7 +64,7 @@
     {
       "id": "vision-core-thesis",
       "tier": "vision",
-      "watch_paths": ["src/formal_kernel.rs"],
+      "watch_paths": ["src/formal_kernel.rs", "src/formal_kernel_shell.rs"],
       "target_doc": "docs/vision/product-vision.md",
       "required_headings": [
         "# NeuroStrata Product Vision",
@@ -180,7 +180,7 @@
     {
       "id": "harness-plugin-extension",
       "tier": "extend",
-      "watch_paths": ["plugins/core/index.ts"],
+      "watch_paths": ["plugins/core/index.ts", "plugins/core/shell_exempt.ts"],
       "target_doc": "docs/extend/harness-plugins.md",
       "required_headings": [
         "# Agent Harness Plugin Interface",
@@ -214,7 +214,8 @@
         "src/kernel/mod.rs",
         "src/kernel/ports.rs",
         "src/connectors/mod.rs",
-        "src/formal_kernel.rs"
+        "src/formal_kernel.rs",
+        "src/formal_kernel_shell.rs"
       ],
       "target_doc": "docs/features-api/agent-kernel-and-data-connectors.md",
       "required_headings": [

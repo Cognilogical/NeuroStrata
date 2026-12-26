@@ -16611,6 +16611,7 @@ fn mint_followed_action_id(
 mod tests {
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
+    mod shell_exemption_tests;
     use crate::guard::testkit::MockStore;
 
     // resolve_mcp_principal removed (dead in production; server::resolve_request_principal
@@ -17482,58 +17483,6 @@ mod tests {
         });
         assert_eq!(inject_proxy_caller_cwd(&notify, Some(cwd)), notify);
         assert_eq!(inject_proxy_caller_cwd(&req, None), req);
-    }
-
-    #[test]
-    fn json_wrapped_shell_payloads_expand_readonly_exemptions() {
-        for payload in [
-            r#"{"command":"git status --short"}"#,
-            r#"{"command":"cargo test --bin neurostrata-mcp"}"#,
-            r#"{"command":"gh pr view 300 --json state; git stash list"}"#,
-            r#"{"command":"./scripts/gate-receipt.sh --pr 300"}"#,
-        ] {
-            assert!(
-                is_zero_action_exempt_shell_payload("bash", payload),
-                "expected exempt: {payload}"
-            );
-        }
-        for payload in [
-            r#"{"command":"echo 1"}"#,
-            r#"{"command":"rm -rf /tmp/x"}"#,
-            r#"{"command":"git checkout -b foo"}"#,
-            r#"{"command":"git stash drop"}"#,
-            r#"{"command":"gh api repos/x/y -X POST -f body=hi"}"#,
-        ] {
-            assert!(
-                !is_zero_action_exempt_shell_payload("bash", payload),
-                "expected not exempt: {payload}"
-            );
-        }
-        // A JSON object with no string command is never exempt.
-        assert!(!is_zero_action_exempt_shell_payload(
-            "bash",
-            r#"{"cmd":42}"#
-        ));
-    }
-
-    #[test]
-    fn shell_exemption_corpus_agrees() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/shell-exemption-verdicts.json"
-        );
-        let raw = std::fs::read_to_string(path).expect("read corpus");
-        let v: serde_json::Value = serde_json::from_str(&raw).expect("parse corpus");
-        for case in v["cases"].as_array().expect("cases") {
-            let name = case["name"].as_str().unwrap_or("");
-            let payload = case["payload"].as_str().expect("payload");
-            let expected = case["exempt"].as_bool().expect("exempt");
-            let got = is_zero_action_exempt_shell_payload("bash", payload);
-            assert_eq!(
-                got, expected,
-                "corpus case mismatch: {name} payload={payload} got={got} expected={expected}"
-            );
-        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
