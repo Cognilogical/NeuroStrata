@@ -73,8 +73,10 @@ that one, and it latches if it fails the same way.
 - Nothing in the WAL is lost on a clean restart: the next open replays it. A
   crash or a hard kill before that replay is the risk — everything since the
   last successful checkpoint is only in the log. The exception is a forced
-  post-commit checkpoint that failed (above): its changes are not in the WAL,
-  so a restart before a CHECKPOINT succeeds drops them.
+  post-commit checkpoint that failed (above): lbug says its changes are not in
+  the WAL and may be lost on restart unless a later CHECKPOINT succeeds. If
+  that failure also poisoned the WAL, lbug refuses writes until restart, and
+  the commit survives only if its record reached storage.
 - Disk usage is the practical limit. "The WAL grows without the 16 MB bound"
   means until the latch clears, the process restarts, or the disk fills; it does
   not grow forever.
