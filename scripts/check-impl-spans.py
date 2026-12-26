@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report every top-level `impl` span in the store root and fail above a limit.
+"""Report every top-level `impl` span in the store and fail above a limit.
 
 Spec item 4.7 of docs/superpowers/specs/2026-12-25-ladybug-m5-prep-design.md:
 the large `impl LadybugStore` block must stay under 2,000 lines so a later
@@ -7,8 +7,9 @@ area file cannot inherit an over-budget block by construction.
 
     python3 -I scripts/check-impl-spans.py [PATH]
 
-PATH defaults to the repository's src/store/ladybug.rs, resolved from this
-script's own location, so the caller's working directory is irrelevant.
+With no PATH it measures the repository's src/store/ladybug.rs and every file
+under src/store/ladybug/, resolved from this script's own location, so the
+caller's working directory is irrelevant.
 
 Exit 0    every top-level impl span is at most LIMIT lines.
 Exit 1    at least one span is longer; each span is printed as
@@ -352,30 +353,33 @@ def impl_spans(text: str) -> list[Span]:
 
 def main(argv: list[str]) -> int:
     if len(argv) > 1:
-        path = Path(argv[1])
+        paths = [Path(argv[1])]
     else:
-        path = Path(__file__).resolve().parent.parent / "src" / "store" / "ladybug.rs"
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        print(f"error: cannot read {path}: {exc}", file=sys.stderr)
+        root = Path(__file__).resolve().parent.parent / "src" / "store" / "ladybug.rs"
+        paths = [root, *sorted(root.with_suffix("").rglob("*.rs"))]
+    found = []
+    for path in paths:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            print(f"error: cannot read {path}: {exc}", file=sys.stderr)
+            return 2
+        try:
+            found.extend((path, span) for span in impl_spans(text))
+        except ValueError as exc:
+            print(f"error: {path}: {exc}", file=sys.stderr)
+            return 2
+    if not found:
+        print(f"error: {paths[0]}: no top-level impl found", file=sys.stderr)
         return 2
-    try:
-        spans = impl_spans(text)
-    except ValueError as exc:
-        print(f"error: {path}: {exc}", file=sys.stderr)
-        return 2
-    if not spans:
-        print(f"error: {path}: no top-level impl found", file=sys.stderr)
-        return 2
-    for span in spans:
+    for path, span in found:
         print(f"{path}:{span.start}-{span.end}: {span.lines} lines: {span.header}")
-    largest = max(spans, key=lambda s: s.lines)
+    path, largest = max(found, key=lambda pair: pair[1].lines)
     print(
         f"largest: {path}:{largest.start}-{largest.end}: "
         f"{largest.lines} lines: {largest.header}"
     )
-    return 1 if any(span.lines > LIMIT for span in spans) else 0
+    return 1 if any(span.lines > LIMIT for _, span in found) else 0
 
 
 if __name__ == "__main__":

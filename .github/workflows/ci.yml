@@ -794,7 +794,7 @@ jobs:
         run: python3 scripts/verify-store-split.py layout --root . --enforce --enforce-cycles --config docs/features-api/store-layout.json
 
       # The impl-span check bounds every top-level impl block in the store
-      # root (M5.0 prep, spec 4.7). It needs no build lane; the self-test
+      # root and its area files (M5.0 prep, spec 4.7). It needs no build lane; the self-test
       # rides in the same step.
       - name: Store impl span check
         shell: bash
@@ -840,6 +840,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I scripts/test_move_store_items.py
+          python3 -I scripts/test_verify_store_split_suffix.py
           python3 -I scripts/test_verify_store_move.py
           python3 -I scripts/test_verify_store_move_populated.py
           python3 -I scripts/test_verify_store_move_read_positions.py

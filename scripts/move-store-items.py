@@ -536,7 +536,7 @@ def _body_range(tokens, label):
     angle = 0
     while index < len(tokens):
         text = tokens[index].text
-        if text in ("(", "["):
+        if text in ("(", "[") or (text == "{" and angle > 0):
             index = SPLIT.match_delim(tokens, index)
             continue
         if text == "<":

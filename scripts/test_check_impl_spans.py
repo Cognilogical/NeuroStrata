@@ -389,6 +389,38 @@ class RealStoreRoot(unittest.TestCase):
         self.assertIn(result.returncode, (0, 1), output)
         self.assertIn("src/store/ladybug.rs", result.stdout)
 
+    def test_the_default_run_measures_the_area_files_too(self):
+        with tempfile.TemporaryDirectory() as tree:
+            script = Path(tree) / "scripts" / SCRIPT.name
+            store = Path(tree) / "src" / "store"
+            (store / "ladybug").mkdir(parents=True)
+            script.parent.mkdir()
+            script.write_bytes(SCRIPT.read_bytes())
+            (store / "ladybug.rs").write_text("impl Root {}\n", encoding="utf-8")
+            (store / "ladybug" / "plain.rs").write_text("fn f() {}\n", encoding="utf-8")
+            (store / "ladybug" / "area.rs").write_text(
+                padded_impl(CHECKER.LIMIT + 1, "Big"), encoding="utf-8"
+            )
+            result = subprocess.run(
+                [sys.executable, "-I", str(script)],
+                capture_output=True,
+                text=True,
+            )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn("area.rs:1-2001: 2001 lines: impl Big", output)
+
+    def test_the_real_store_has_its_large_blocks_within_the_limit(self):
+        children = sorted(STORE_ROOT.with_suffix("").rglob("*.rs"))
+        spans = [
+            span
+            for path in (STORE_ROOT, *children)
+            for span in CHECKER.impl_spans(path.read_text(encoding="utf-8"))
+        ]
+        self.assertGreaterEqual(len(spans), 8)
+        self.assertGreater(max(span.lines for span in spans), 1000)
+        self.assertLessEqual(max(span.lines for span in spans), CHECKER.LIMIT)
+
     def test_the_exit_code_follows_the_largest_span_of_the_real_root(self):
         text = STORE_ROOT.read_text(encoding="utf-8")
         spans = CHECKER.impl_spans(text)
