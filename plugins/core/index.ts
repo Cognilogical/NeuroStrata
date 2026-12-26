@@ -2631,18 +2631,21 @@ export interface SessionEventBody {
   occurred_at?: string
   /** Only the daemon's recall epoch starts over; nothing else is applied. */
   recall_only?: boolean
+  /** The report's identity, the same on every send of it: once its
+   *  occurred_at is too old for the daemon to trust, an end resent after a
+   *  revival is still known as the end already applied, not a new one. */
+  event_id?: string
 }
 
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export const SESSION_EVENT_TIMEOUT_MS = 1500
 /** Reports kept for a retry, oldest dropped first. */
 export const SESSION_EVENT_PENDING_MAX = 10
-/** A report older than this no longer describes the session; it is dropped. */
-export const SESSION_EVENT_PENDING_TTL_MS = 10 * 60 * 1000
-/** How far a queued report's stamp may lie ahead of the reader's clock and
- *  still be live (#672 PR #631 P3-18): two runners re-queueing out of
- *  order, or a small clock step, must not drop a live report — but a
- *  far-future stamp is not live, occupies no slot, and never pairs. */
+/** End/compact TTL: below daemon OCCURRED_AT_SKEW_SECS (300s) minus 10s margin. */
+export const SESSION_EVENT_PENDING_TTL_MS = 290 * 1000
+/** Start TTL: start is trusted longer and opens a recall epoch, so keep 10m. */
+export const SESSION_EVENT_START_PENDING_TTL_MS = 10 * 60 * 1000
+/** Future skew allowed before a queued stamp is treated as not live. */
 export const SESSION_EVENT_FUTURE_SKEW_MS = 60 * 1000
 
 /** The plugin-only MCP tool a lifecycle report is sent as; agents do not
@@ -2806,15 +2809,39 @@ function expendablePendingEvent(
   return !list.some((o) => o !== e && pendingPairPartner(e, o))
 }
 
-/** The pending reports still worth sending, oldest first: a report queued
- *  again after a failure must not go out after one queued meanwhile.
- *  Entries dated beyond the future skew are not live (P3-18). Past the cap
- *  the oldest expendable report the caller owns goes first; reports bound
- *  to another endpoint or token are never evicted and do not count toward
- *  the cap; when every owned report is one half of a pair, the oldest pair
- *  goes wholesale — never one half of a pair while the other stays (P2-4).
- *  `excludeId` removes one report before the cap is applied, so dropping an
- *  over-cap report cannot evict another. */
+/** Event time in epoch ms, matching daemon epoch_of semantics. */
+function eventTimeMs(raw: unknown): number {
+  if (typeof raw === 'number') {
+    if (!Number.isInteger(raw)) return Number.NaN
+    return Math.abs(raw) > 10_000_000_000 ? raw : raw * 1000
+  }
+  if (typeof raw !== 'string') return Number.NaN
+  const s = raw.trim()
+  if (/^[+-]?\d+$/.test(s)) return Number(s) * 1000
+  if (
+    !/^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/.test(
+      s
+    )
+  )
+    return Number.NaN
+  return Date.parse(s.replace(' ', 'T'))
+}
+
+/** Too old to send: age from older of queued-at and occurred_at, per kind TTL. */
+function pendingEventExpired(
+  e: { at: number; body: SessionEventBody },
+  now: number
+): boolean {
+  const happened = eventTimeMs(e.body.occurred_at)
+  const start = Number.isFinite(happened) ? Math.min(e.at, happened) : e.at
+  const ttl =
+    e.body.kind === 'start'
+      ? SESSION_EVENT_START_PENDING_TTL_MS
+      : SESSION_EVENT_PENDING_TTL_MS
+  return now - start > ttl
+}
+
+/** Live pending reports, oldest first; respects ownership/cap/pair/future-skew rules. */
 function livePendingEvents(
   raw: unknown,
   now: number,
@@ -2824,7 +2851,7 @@ function livePendingEvents(
   protectedId?: string
 ): PendingSessionEvent[] {
   if (!Array.isArray(raw)) return []
-  const live = raw
+  const valid = raw
     .filter(
       (e): e is PendingSessionEvent =>
         typeof e === 'object' &&
@@ -2836,21 +2863,16 @@ function livePendingEvents(
     .map((e, i) =>
       typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` }
     )
+  const live = valid
     .filter(
       (e) =>
-        e.id !== excludeId &&
+        !(e.id === excludeId && owned(e)) &&
         e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
-        now - e.at <= SESSION_EVENT_PENDING_TTL_MS
+        !pendingEventExpired(e, now)
     )
     .sort((a, b) => a.at - b.at)
   while (live.filter(owned).length > cap) {
-    // The newest entry is never the expendable one dropped here: a pair's
-    // first half is an orphan only until its second half is queued next,
-    // and dropping it now would lose the pair being built. The just-queued
-    // entry is protected by identity as well, so a future-dated entry that
-    // sorts after it cannot make it the eviction victim. The cap counts
-    // only reports the caller owns: reports bound to another endpoint or
-    // token are never evicted by it and never crowd out its own queue.
+    // Never drop newest/protected entry; evict only owned expendable entries/pairs.
     const protectedAt = (e: PendingSessionEvent, k: number): boolean =>
       k === live.length - 1 || e.id === protectedId
     const i = live.findIndex(
@@ -2887,12 +2909,7 @@ function sessionStatePath(projectRoot: string): string {
   return join(projectRoot, '.NeuroStrata', 'active_session.json')
 }
 
-/**
- * Keeps a report for a retry in `active_session.json` (#467's lock). Its
- * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out. Returns the queued entry, or null
- * when it could not be saved.
- */
+/** Queue report for retry in active_session.json; excerpt is reread from transcript. */
 function enqueuePendingSessionEvent(
   projectRoot: string,
   body: SessionEventBody,
@@ -2905,37 +2922,37 @@ function enqueuePendingSessionEvent(
   const owned = (e: PendingSessionEvent): boolean =>
     sessionEventOwned(e, auth, tokenless)
   const { excerpt: _notKept, ...stored } = body
-  // The event time is stamped at queueing (P2-5): a report flushed much
-  // later still carries when it happened, so the daemon's handover grace
-  // survives the delay. (Direct sends stamp it in sendSessionEvent.)
   if (!stored.occurred_at) stored.occurred_at = new Date(now).toISOString()
-  const entry: PendingSessionEvent = { id: randomUUID(), at: now, body: stored }
+  if (!stored.event_id) stored.event_id = randomUUID()
+  const entry: PendingSessionEvent = {
+    id: stored.event_id,
+    at: now,
+    body: stored
+  }
   if (transcriptPath) entry.transcript_path = transcriptPath
   if (auth) entry.auth = auth
+  let kept = false
   const saved = mutateSessionFileLocked(
     projectRoot,
     sessionStatePath(projectRoot),
     (current) => {
       const state = current ?? {}
-      return {
-        ...state,
-        pending_events: livePendingEvents(
-          [
-            ...(Array.isArray(state.pending_events)
-              ? state.pending_events
-              : []),
-            entry
-          ],
-          now,
-          cap,
-          undefined,
-          owned,
-          entry.id
-        )
-      }
+      const pending = livePendingEvents(
+        [
+          ...(Array.isArray(state.pending_events) ? state.pending_events : []),
+          entry
+        ],
+        now,
+        cap,
+        undefined,
+        owned,
+        entry.id
+      )
+      kept = pending.some((e) => e === entry)
+      return { ...state, pending_events: pending }
     }
   )
-  return saved ? entry : null
+  return saved && kept ? entry : null
 }
 
 /**
@@ -2964,8 +2981,6 @@ export function queuePendingSessionEvent(
   )
 }
 
-/** The live pending reports, oldest first; the file keeps them until the
- *  daemon takes each one, so a runner killed mid-send loses none. */
 function readPendingSessionEvents(
   projectRoot: string,
   now: number,
@@ -2990,9 +3005,6 @@ function readPendingSessionEvents(
   return pending
 }
 
-/** Removes the report the daemon took (or will never take) from the file.
- *  A drop never trims live reports over the cap, so it never evicts another
- *  report bound to the same or a different endpoint or token. */
 function dropPendingSessionEvent(
   projectRoot: string,
   id: string,
@@ -3018,9 +3030,6 @@ function dropPendingSessionEvent(
   )
 }
 
-/** The report as it is sent: its excerpt read again from the transcript,
- *  and (for entries queued before the stamp existed) its event time from
- *  when it was queued. */
 function pendingBody(e: PendingSessionEvent): SessionEventBody {
   const excerpt = lastAssistantExcerpt(e.transcript_path)
   const body = e.body.occurred_at
@@ -3029,16 +3038,7 @@ function pendingBody(e: PendingSessionEvent): SessionEventBody {
   return excerpt ? { ...body, excerpt } : body
 }
 
-/**
- * Reads the daemon's answer to one `neurostrata_session_report` call (HTTP
- * 2xx). In order: an envelope that is not a JSON-RPC 2.0 response with this
- * id, a JSON-RPC error or `isError` is unread (200, dropped); the exact
- * text of an older daemon without the tool, alone or with notices after a
- * blank line, is 503 (kept); a first text content that is not a JSON
- * object with a boolean `ok` is unread; `skipped: "folder not authorized"`
- * is 403; a reply `error` that is present and not null is 503. Only the
- * remaining case reads `ok`, and `handoffs` only when `ok` is true.
- */
+/** Decode one neurostrata_session_report reply (200=drop/unread, 403=auth, 503=retry). */
 function decodeSessionReportReply(
   envelope: unknown,
   id: number
@@ -3053,7 +3053,6 @@ function decodeSessionReportReply(
     return unread
   if ((result as McpToolResult).isError) return unread
   const content = (result as McpToolResult).content
-  // Only the first content block, and only as text: a notice may follow it.
   const first: unknown = Array.isArray(content) ? content[0] : undefined
   if (typeof first !== 'object' || first === null) return unread
   const block = first as { type?: unknown; text?: unknown }
@@ -3092,13 +3091,11 @@ export class NeuroStrataMCPClient {
   private readonly token: string | null
   private readonly timeoutMs: number
   private requestId = 0
-  /** Project folder whose pending lifecycle reports go out before the next
-   *  call; set once a report could not be delivered. */
+  /** Project folder with pending lifecycle reports to flush before next call. */
   private pendingRoot: string | null = null
-  /** Lifecycle reports that empty the context, sent but not answered yet. */
+  /** Lifecycle reports that empty context, sent but not answered yet. */
   private reportsInFlight = 0
-  /** The daemon's context epoch last seen per bounded session key. The
-   *  epoch is the daemon's generation counter, not this process's guess:
+  /** Daemon context epoch last seen per bounded session key.
    *  a clear or compaction in another process advances it, so a touch
    *  sends the stale known_epoch and the daemon re-sends what the caller
    *  may have lost (F0373). Empty after a restart: the first touch then
@@ -3126,8 +3123,7 @@ export class NeuroStrataMCPClient {
     return advisory
   }
 
-  /** Sends the reports still queued for the watched folder, if any.
-   *  False when one is still queued afterwards (the daemon is away). */
+  /** Flush queued reports for watched folder; false if any remain. */
   async flushWatchedSessionEvents(): Promise<boolean> {
     if (this.pendingRoot === null) return true
     return this.flushSessionEvents(this.pendingRoot)
@@ -3137,9 +3133,7 @@ export class NeuroStrataMCPClient {
     await this.flushWatchedSessionEvents()
     const id = ++this.requestId
     const response = await this.post(buildToolCallRequest(id, name, args))
-    // Compute the tool text once: it is the same payload the error path
-    // throws on, and the daemon's advisory marker lives on the error
-    // channel, so only that channel is scanned (never normal tool output).
+    // Compute tool text once; scan only error channel for advisory marker.
     const text =
       response.result === undefined || response.result === null
         ? ''
@@ -3170,15 +3164,8 @@ export class NeuroStrataMCPClient {
     return text
   }
 
-  /**
-   * Sends one lifecycle report as a `neurostrata_session_report` tool call
-   * to the MCP endpoint. Never throws: a daemon that is down or hung gives
-   * `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS (per request),
-   * and an older daemon that does not know the tool gives
-   * `{ok: false, status: 503}`, so the report stays queued.
-   */
+  /** Send one lifecycle report as MCP tool call; never throws. */
   async postSessionEvent(body: SessionEventBody): Promise<SessionEventResult> {
-    // Any report counts: which ones start a new epoch is the daemon's rule.
     this.reportsInFlight++
     try {
       return await this.postSessionEventOnce(body)
@@ -3187,12 +3174,7 @@ export class NeuroStrataMCPClient {
     }
   }
 
-  /**
-   * Whether the daemon may not know yet that the context was emptied: a
-   * report is still queued after a retry, or one is in flight. A file
-   * touch is then sent stateless, so nothing is held back on the strength
-   * of the old epoch.
-   */
+  /** True when a context-emptying report is queued/in flight, so epoch is unsure. */
   async recallEpochUnsure(): Promise<boolean> {
     await this.flushWatchedSessionEvents()
     return this.pendingRoot !== null || this.reportsInFlight > 0
@@ -3255,42 +3237,21 @@ export class NeuroStrataMCPClient {
     }
   }
 
-  /**
-   * Sends a lifecycle report after any earlier ones still pending for
-   * `projectRoot`, keeping order. The report is persisted before it is
-   * posted so a hook killed mid-request leaves it in `pending_events` for
-   * the next start to flush. Once the daemon answers, the exact queued
-   * entry is removed (including a non-retriable answer such as a 401, 403
-   * or 404, or a 2xx the plugin cannot read); only a retriable failure
-   * keeps it queued (no answer, a 5xx, a reply `error`, or an older daemon
-   * that does not know the tool). When the
-   * queue is at its cap, earlier reports go out first so persisting this
-   * one cannot evict a report the daemon can take now. A queue still full
-   * of reports bound to another endpoint or token lets this one sit over
-   * the cap rather than evicting them. When an earlier report
-   * finds the daemon still away, this one stays queued without a second
-   * request, so a hook waits for one timeout at most.
-   */
+  /** Send report after queued ones; persist before post, drop only on non-retriable answer. */
   async sendSessionEvent(
     rawBody: SessionEventBody,
     projectRoot: string,
     transcriptPath?: string
   ): Promise<SessionEventResult> {
-    // Every report carries its event time, direct or queued: the daemon
-    // tells a replay (stamped when the event happened) from a later real
-    // end (stamped after a revival) by it, and the grace runs from it.
-    const body = rawBody.occurred_at
-      ? rawBody
-      : { ...rawBody, occurred_at: new Date().toISOString() }
+    // Carry event time + stable identity for replay-vs-real-end detection.
+    const body = {
+      ...rawBody,
+      occurred_at: rawBody.occurred_at || new Date().toISOString(),
+      event_id: rawBody.event_id || randomUUID()
+    }
     const now = Date.now()
     const auth = sessionEventAuthBinding(this.endpoint, this.token)
-    // At the cap, deliver the older queued reports before persisting this
-    // one: enqueueing first would evict a report the daemon can now take.
-    // Reports bound to another endpoint or token are skipped by the flush
-    // and still fill the queue; when the cap is still full after the flush,
-    // this one report is persisted over the cap instead of evicting a
-    // live report the active token cannot send. It is still saved before
-    // posting, so a killed runner loses nothing.
+    // At cap, flush older reports first; if still full of foreign-bound reports, keep over cap.
     let entry: PendingSessionEvent | null = null
     const pendingAtCap =
       readPendingSessionEvents(projectRoot, now).length >=
@@ -3328,6 +3289,23 @@ export class NeuroStrataMCPClient {
     if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
       if (entry) this.pendingRoot = projectRoot
       return { ok: false, status: 0 }
+    }
+    // The flush above may have waited on slow answers: a report past the
+    // window is dropped, not sent for the daemon to stamp at receipt.
+    if (pendingEventExpired({ at: now, body }, Date.now())) {
+      console.warn(
+        '[NeuroStrata] Dropped expired session report (past daemon trust window)',
+        {
+          kind: body.kind,
+          session_id: body.session_id,
+          event_id: body.event_id
+        }
+      )
+      if (entry)
+        dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) =>
+          sessionEventOwned(e, auth, !this.token)
+        )
+      return { ok: false, status: 410 }
     }
     const result = await this.postSessionEvent(body)
     if (entry) {
@@ -3392,7 +3370,25 @@ export class NeuroStrataMCPClient {
     for (const e of pending) {
       if (excludeId && e.id === excludeId) continue
       if (!sessionEventOwned(e, binding, !this.token)) continue
-      const result = await this.postSessionEvent(pendingBody(e))
+      // The body is built first (its excerpt is read from the transcript,
+      // which can stall), then the age is checked right before the send:
+      // slow answers or a slow read may have carried the report past the
+      // daemon's trust window.
+      const body = pendingBody(e)
+      const at = Date.now()
+      if (pendingEventExpired(e, at)) {
+        console.warn(
+          '[NeuroStrata] Dropped expired session report (past daemon trust window)',
+          {
+            kind: e.body?.kind,
+            session_id: e.body?.session_id,
+            event_id: e.body?.event_id
+          }
+        )
+        dropPendingSessionEvent(projectRoot, e.id, at, owned)
+        continue
+      }
+      const result = await this.postSessionEvent(body)
       if (!result.ok && sessionEventRetriable(result.status)) {
         this.pendingRoot = projectRoot
         return false

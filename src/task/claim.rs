@@ -104,9 +104,10 @@ pub struct Claim {
     /// ended: an end from before that must not end the claim again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revived_at: Option<String>,
-    /// The bounded, control-stripped event ids of end reports applied to
-    /// this claim, oldest first, at most [`END_EVENT_IDS_MAX`]: an untimed
-    /// replay of one after a revival must not end the claim again.
+    /// The event ids of end reports that reached this claim, oldest first,
+    /// at most [`END_EVENT_IDS_MAX`]: whether the end ended it or only found
+    /// it stale. A resend of one is a replay whatever its stamp, timed or
+    /// untimed, and must not end the claim again after a revival or renewal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub end_event_ids: Vec<String>,
     #[serde(default)]
@@ -1090,9 +1091,9 @@ pub fn claim_again(claim: &mut Claim, at: &str) {
     claim.earlier_claims.drain(..extra);
 }
 
-/// Records that an end report carrying `event_id` was applied to this
-/// claim; returns whether the claim changed. The caller passes an id already
-/// bounded and control-stripped like the handoff marker.
+/// Records that an end report carrying `event_id` reached this claim (ended
+/// it, or found it stale); returns whether the claim changed. The caller
+/// passes an id the report reader already validated.
 pub fn note_end_event(claim: &mut Claim, event_id: &str) -> bool {
     if event_id.is_empty() || claim.end_event_ids.iter().any(|e| e == event_id) {
         return false;
@@ -1103,8 +1104,8 @@ pub fn note_end_event(claim: &mut Claim, event_id: &str) -> bool {
     true
 }
 
-/// Whether an end report carrying `event_id` was already applied to this
-/// claim: an untimed replay after a revival must not end it again.
+/// Whether an end report carrying `event_id` already reached this claim: a
+/// resend of it, timed or untimed, must not end the claim again.
 pub fn saw_end_event(claim: &Claim, event_id: &str) -> bool {
     claim.end_event_ids.iter().any(|e| e == event_id)
 }
@@ -1112,7 +1113,10 @@ pub fn saw_end_event(claim: &Claim, event_id: &str) -> bool {
 /// Whether a timed session-end report repeats an end from before the claim
 /// was last taken or revived: `event_at` is when the session ended on the
 /// client, and an end from before the claim cycle belongs to a previous one.
-pub fn is_replayed_end(claim: &Claim, event_at: Option<i64>) -> bool {
+/// Stamps are whole seconds, so an end in the revival's own second is a
+/// replay unless `new_event` says its event id is one this claim has not
+/// seen: a new end in that second ends the claim.
+pub fn is_replayed_end(claim: &Claim, event_at: Option<i64>, new_event: bool) -> bool {
     let Some(t) = event_at else {
         return false;
     };
@@ -1121,7 +1125,7 @@ pub fn is_replayed_end(claim: &Claim, event_at: Option<i64>) -> bool {
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(at.trim()).ok())
             .map(|at| at.timestamp())
     };
-    epoch(&claim.revived_at).is_some_and(|revived| t <= revived)
+    epoch(&claim.revived_at).is_some_and(|revived| t < revived || (t == revived && !new_event))
         || epoch(&claim.claimed_at).is_some_and(|claimed| t < claimed)
 }
 
@@ -1699,10 +1703,12 @@ mod tests {
         let mut c = claim(100);
         let _ = end_claim(&mut c, EndReason::SessionEnded, &ts(90), None, None);
         revive(&mut c, &ts(50));
-        assert!(is_replayed_end(&c, Some(NOW - 90)), "the old end");
-        assert!(is_replayed_end(&c, Some(NOW - 50)), "at the revival");
-        assert!(!is_replayed_end(&c, Some(NOW - 40)), "a later end");
-        assert!(!is_replayed_end(&c, None), "untimed is not judged here");
+        assert!(is_replayed_end(&c, Some(NOW - 90), false), "old end");
+        assert!(is_replayed_end(&c, Some(NOW - 90), true), "new id, old");
+        assert!(is_replayed_end(&c, Some(NOW - 50), false), "at revival");
+        assert!(!is_replayed_end(&c, Some(NOW - 50), true), "new in sec");
+        assert!(!is_replayed_end(&c, Some(NOW - 40), false), "later end");
+        assert!(!is_replayed_end(&c, None, false), "untimed not judged");
     }
 
     #[test]
@@ -1716,31 +1722,25 @@ mod tests {
         }
         assert_eq!(c.last_claimed_at, Some(ts(0)));
         assert_eq!(c.earlier_claims.len(), EARLIER_CLAIMS_MAX);
-        assert_eq!(c.earlier_claims.last(), Some(&ts(1)), "the latest stay");
+        assert_eq!(c.earlier_claims.last(), Some(&ts(1)), "latest stay");
         replace_holder(&mut c, holder("B"), &ts(0), EndReason::TakenOver);
-        assert!(
-            c.last_claimed_at.is_none() && c.earlier_claims.is_empty() && c.revived_at.is_none()
-        );
+        assert!(c.last_claimed_at.is_none() && c.earlier_claims.is_empty());
+        assert!(c.revived_at.is_none());
     }
 
     #[test]
     fn a_malformed_or_absent_seen_at_is_stale() {
         let mut c = claim(10);
-        c.seen_at = Some("not a time".into());
-        assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
-        c.seen_at = None;
-        assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
+        for v in [Some("not a time".into()), None] {
+            c.seen_at = v;
+            assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
+        }
     }
 
     #[test]
     fn a_missing_task_row_is_refused_not_read_as_unclaimed() {
-        // A malformed read (metadata.task absent) must not fail open: with a
-        // Null row the gate cannot see a claim, so it refuses instead.
-        assert!(
-            refuse_non_holder(&Value::Null, Some("B"), NOW).is_some(),
-            "an unreadable task row must be refused, not treated as unheld"
-        );
-        // A real unclaimed row keeps main's behavior.
+        // Malformed read (metadata.task absent) must not fail open; refuse.
+        assert!(refuse_non_holder(&Value::Null, Some("B"), NOW).is_some());
         let row = json!({"status": "in_progress"});
         assert!(refuse_non_holder(&row, Some("B"), NOW).is_none());
     }

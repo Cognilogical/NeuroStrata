@@ -1,6 +1,6 @@
 --- a/src/task/session_events.rs
 +++ b/src/task/session_events.rs
-@@ -1386,12 +1386,7 @@
+@@ -1412,12 +1412,7 @@ async fn note_session_tasks(
      };
      let at = utc(w.now);
      let root_str = w.root.to_string_lossy();
@@ -11,6 +11,6 @@
 -        worked_on(&rows, session, &at)
 -    };
 +    let target: Option<String> = None; // mutation: drop active-task selection
-     let saw_event = handoff
-         .event_id
-         .is_some_and(|event_id| session_saw_event(&rows, session, event_id));
+     let mut rows = rows;
+     // The handoff target first: a harness that exits can drop the request
+     // after the first write, and a replay lands the remaining ends.
