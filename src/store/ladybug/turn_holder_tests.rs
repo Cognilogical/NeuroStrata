@@ -986,17 +986,17 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "writing the session file",
         ),
         (
-            "src/store/ladybug.rs",
+            "src/store/ladybug/turn.rs",
             "match tokio::task::spawn_blocking(move || {",
             "acquiring the cross-process cap lock",
         ),
         (
-            "src/store/ladybug.rs",
+            "src/store/ladybug/turn.rs",
             "tokio::task::spawn_blocking(move || {",
             "an engine call under a turn the async caller already holds and names",
         ),
         (
-            "src/store/ladybug.rs",
+            "src/store/ladybug/turn.rs",
             "tokio::task::spawn_blocking(move || {",
             "an engine call under a turn the async caller already holds and names",
         ),
