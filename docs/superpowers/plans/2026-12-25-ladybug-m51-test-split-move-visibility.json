@@ -233,19 +233,19 @@
   "fn:store::ladybug::tests::common::write_embedders_config": {
     "write_embedders_config": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::edges::assert_f6_evidence_id_hash": {
+  "fn:store::ladybug::tests::edges::support::assert_f6_evidence_id_hash": {
     "assert_f6_evidence_id_hash": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::edges::fact_with_attempt": {
+  "fn:store::ladybug::tests::edges::support::fact_with_attempt": {
     "fact_with_attempt": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::edges::fact_with_topology": {
+  "fn:store::ladybug::tests::edges::support::fact_with_topology": {
     "fact_with_topology": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::edges::well_formed_attempt": {
+  "fn:store::ladybug::tests::edges::support::well_formed_attempt": {
     "well_formed_attempt": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::edges::well_formed_topology": {
+  "fn:store::ladybug::tests::edges::support::well_formed_topology": {
     "well_formed_topology": "pub(incrate::store::ladybug::tests)"
   },
   "fn:store::ladybug::tests::files::support::bridges_without_cache": {
@@ -488,22 +488,22 @@
   "fn:store::ladybug::tests::ontology::support::test_store": {
     "test_store": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::records::audit_test_payload": {
+  "fn:store::ladybug::tests::records::support::audit_test_payload": {
     "audit_test_payload": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::records::seed_legacy_row_with_payload": {
+  "fn:store::ladybug::tests::records::support::seed_legacy_row_with_payload": {
     "seed_legacy_row_with_payload": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::relink::store_with_two_declarations": {
+  "fn:store::ladybug::tests::relink::support::store_with_two_declarations": {
     "store_with_two_declarations": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::search::search_with_prefilter_override": {
+  "fn:store::ladybug::tests::search::support::search_with_prefilter_override": {
     "search_with_prefilter_override": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::search::seed_generation_row": {
+  "fn:store::ladybug::tests::search::support::seed_generation_row": {
     "seed_generation_row": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::search::supersede_generation": {
+  "fn:store::ladybug::tests::search::support::supersede_generation": {
     "supersede_generation": "pub(incrate::store::ladybug::tests)"
   },
   "fn:store::ladybug::tests::source_guards::cfg_attributes::bytes_contain_ident": {
@@ -749,22 +749,22 @@
   "fn:store::ladybug::tests::source_guards::test_subtree_modules::resolve_test_only_external_modules": {
     "resolve_test_only_external_modules": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::turn::alias_count": {
+  "fn:store::ladybug::tests::turn::support::alias_count": {
     "alias_count": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::turn::cancel_after_dispatch": {
+  "fn:store::ladybug::tests::turn::support::cancel_after_dispatch": {
     "cancel_after_dispatch": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::turn::expected_busy_message": {
+  "fn:store::ladybug::tests::turn::support::expected_busy_message": {
     "expected_busy_message": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::turn::wait_until": {
+  "fn:store::ladybug::tests::turn::support::wait_until": {
     "wait_until": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::wal_recovery::checksums_off_scan_with_commit": {
+  "fn:store::ladybug::tests::wal_recovery::support::checksums_off_scan_with_commit": {
     "checksums_off_scan_with_commit": "pub(incrate::store::ladybug::tests)"
   },
-  "fn:store::ladybug::tests::wal_recovery::write_wal_header": {
+  "fn:store::ladybug::tests::wal_recovery::support::write_wal_header": {
     "write_wal_header": "pub(incrate::store::ladybug::tests)"
   },
   "impl:store::ladybug::tests::common::ontology_projection::FaultGuard::arm": {
@@ -811,7 +811,7 @@
     "second_row": "pub(incrate::store::ladybug::tests)",
     "store": "pub(incrate::store::ladybug::tests)"
   },
-  "struct:store::ladybug::tests::ontology::FaultGuard": {
+  "struct:store::ladybug::tests::ontology::support::FaultGuard": {
     "FaultGuard": "pub(incrate::store::ladybug::tests)",
     "key": "pub(incrate::store::ladybug::tests)"
   },

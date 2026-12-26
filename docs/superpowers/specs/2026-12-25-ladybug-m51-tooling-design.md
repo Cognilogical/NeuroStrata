@@ -284,7 +284,7 @@ bytes → 1. 4. unclaimed test or production file → 1 (two fixtures). 5. missi
 ### 4.5 `scripts/gen-store-test-split.py` and the assignment table
 
 The table is keyed by the full old test path; `helpers` is an optional override (without it a helper goes to
-`common/` when two or more areas reach it, to `<area>/support.rs` above 100 lines, else the area file):
+`common/` when two or more areas reach it, to `<area>/support.rs` when the area has a folder, else the area file):
 
 ```json
 {

@@ -57,7 +57,6 @@ STORE_ROOT_REL = "src/store/ladybug.rs"
 VIS = "pub(in crate::store::ladybug::tests)"
 LINE_LIMIT = 2000
 BYTE_LIMIT = 120_000
-SMALL_HELPER_LINES = 100
 # A generated file above this many lines has to be split by topic, not by count.
 FILE_LINE_BUDGET = 1200
 # A topic file is named for its concern: a `snake_case` noun, never a number.
@@ -346,9 +345,9 @@ def _reach(items: list[Item], table: dict) -> dict[str, set[str]]:
 def _place(info, items: list[Item]) -> None:
     """Set each item's destination file.
 
-    A helper used by exactly one area lands in that area's module file when the
-    area's helpers fit under 100 lines together and in `<area>/support.rs`
-    otherwise; two or more areas reach `common/` (plan section 5, "Rules for
+    A helper used by exactly one area lands in that area's file when the area is
+    one file, and in `<area>/support.rs` when it has a folder, whose `<area>.rs`
+    holds only `mod` and `use` lines; two or more areas reach `common/` (plan section 5, "Rules for
     the move"). A lock and the helpers `tests.rs` re-exports to the sibling
     modules go to `common/`: that re-export is written at the top of `tests`,
     so the name has to sit in a module every branch of `tests` can name.
@@ -386,11 +385,8 @@ def _place(info, items: list[Item]) -> None:
             continue
         helper_areas.append((item, next(iter(areas))))
 
-    totals: dict[str, int] = {}
     for item, area in helper_areas:
-        totals[area] = totals.get(area, 0) + item.lines()
-    for item, area in helper_areas:
-        if area_shapes[area] or totals[area] < SMALL_HELPER_LINES:
+        if area_shapes[area]:
             item.target = f"{TESTS_DIR}/{area}.rs"
         else:
             item.target = f"{TESTS_DIR}/{area}/support.rs"

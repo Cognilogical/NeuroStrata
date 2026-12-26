@@ -583,3 +583,7 @@ pub(in crate::store::ladybug::tests) async fn stored_row_count(
         .await
         .expect("count stored rows")
 }
+
+pub(in crate::store::ladybug::tests) struct FaultGuard {
+    pub(in crate::store::ladybug::tests) key: usize,
+}

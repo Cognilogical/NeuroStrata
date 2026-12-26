@@ -973,12 +973,12 @@ class WriteLayout(WriteCase):
             },
         )
         self.assertWrote(self.write_run())
-        turn = self.text("src/store/ladybug/tests/turn.rs")
+        support = self.text("src/store/ladybug/tests/turn/support.rs")
         self.assertIn(
             "pub(in crate::store::ladybug::tests) struct PlainGuard(pub(crate) usize);",
-            turn,
+            support,
         )
-        self.assertNotIn("pub(in crate::store::ladybug::tests) usize", turn)
+        self.assertNotIn("pub(in crate::store::ladybug::tests) usize", support)
 
     def test_the_area_module_file_declares_its_topics(self):
         self.assertWrote(self.write_run())
@@ -1449,6 +1449,18 @@ class WriteLineBudget(WriteCase):
             "fn seed_form_scan_fixture()",
             self.text("src/store/ladybug/tests/turn/support.rs"),
         )
+
+    def test_a_small_helper_of_a_folder_area_goes_to_its_support_file(self):
+        """A folder area's own file holds only `mod` and `use` lines."""
+        self.write_oversized_root(2, "turn")
+        self.assertWrote(self.write_run())
+        self.assertIn(
+            "fn seed_form_scan_fixture()",
+            self.text("src/store/ladybug/tests/turn/support.rs"),
+        )
+        turn = self.text("src/store/ladybug/tests/turn.rs")
+        self.assertNotIn("fn seed_form_scan_fixture", turn)
+        self.assertIn("mod support;", turn)
 
 
 class HelperPinTopics(WriteCase):

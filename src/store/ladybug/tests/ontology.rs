@@ -1,4 +1,5 @@
 use super::*;
+pub(in crate::store::ladybug::tests) use support::FaultGuard;
 
 mod batch_projection;
 mod catalog_read;
@@ -10,7 +11,3 @@ mod reserved_namespaces;
 mod support;
 mod upsert_projection;
 mod write_hooks;
-
-pub(in crate::store::ladybug::tests) struct FaultGuard {
-    pub(in crate::store::ladybug::tests) key: usize,
-}
