@@ -222,8 +222,9 @@ async fn a_skipped_checkpoint_counts_as_a_skip_not_a_failure() {
     );
 }
 
-/// A busy store must not turn a latched skip into a failed attempt: the
-/// skip is decided before the checkpoint waits for the turn (#211).
+/// A busy store must not turn a latched skip into a failed attempt or a busy
+/// error: checkpoint and backup decide the skip before waiting for the turn
+/// (#211).
 #[tokio::test]
 async fn a_latched_checkpoint_behind_a_held_turn_is_a_skip() {
     use crate::traits::VectorStore;
@@ -242,16 +243,22 @@ async fn a_latched_checkpoint_behind_a_held_turn_is_a_skip() {
         .unwrap();
     let before = crate::storage::compute_storage_status(&path, &cfg);
 
+    let export = root.path().join("export");
     let held = Arc::clone(&store.write_lock).lock_owned().await;
     let err = store
         .checkpoint()
         .await
         .expect_err("a latched checkpoint must be skipped");
+    let backup = store
+        .export_database(export.to_str().unwrap())
+        .await
+        .expect_err("a latched backup must be skipped");
     drop(held);
 
     assert!(super::checkpoint::is_checkpoint_skip(&err), "{err}");
+    assert!(super::checkpoint::is_checkpoint_skip(&backup), "{backup}");
     let after = crate::storage::compute_storage_status(&path, &cfg);
-    assert_eq!(after.checkpoint_skips, before.checkpoint_skips + 1);
+    assert_eq!(after.checkpoint_skips, before.checkpoint_skips + 2);
     assert_eq!(
         after.checkpoint_failures, before.checkpoint_failures,
         "no CHECKPOINT ran behind the held turn, so no failure is counted"

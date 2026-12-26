@@ -137,8 +137,8 @@ pub struct StorageStatus {
     pub checkpoints_stopped: bool,
     /// Checkpoints skipped because `checkpoints_stopped` was set (#211). A
     /// skip is not an attempt: it is counted here and never in
-    /// `checkpoint_failures`, which only moves when a CHECKPOINT ran and
-    /// failed. Monotonic for the life of the process.
+    /// `checkpoint_failures`, which moves only for a checkpoint that was
+    /// tried and failed. Monotonic for the life of the process.
     #[serde(default)]
     pub checkpoint_skips: u64,
 }

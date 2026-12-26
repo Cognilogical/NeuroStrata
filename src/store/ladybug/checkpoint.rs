@@ -157,6 +157,18 @@ impl CheckpointLatch {
     fn record_skip(&self) {
         crate::storage::snapshot::record_checkpoint_skip(self.store_path());
     }
+
+    /// Whether a checkpoint is skipped before it waits for the connection:
+    /// the latch is set and its one probe is spent. Checking only under the
+    /// lock would let a busy store turn a skip into a failed attempt (#211).
+    /// [`guarded_checkpoint`] checks again under the lock.
+    pub(super) fn skips_before_admission(&self) -> bool {
+        if !self.is_stopped() || self.probe.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        self.record_skip();
+        true
+    }
 }
 
 /// What an open that found a WAL left behind adds: a process whose
@@ -318,18 +330,6 @@ pub(super) enum CheckpointRun {
     Skipped,
     /// A CHECKPOINT was issued; this is its result.
     Attempted(Result<()>),
-}
-
-/// Whether a checkpoint is skipped before it waits for the connection: the
-/// latch is set and its one probe is spent. Checking only under the lock
-/// would let a busy store turn a skip into a failed attempt (#211).
-/// [`guarded_checkpoint`] checks again under the lock.
-pub(super) fn skips_before_admission(latch: &CheckpointLatch) -> bool {
-    if !latch.is_stopped() || latch.probe.load(std::sync::atomic::Ordering::Acquire) {
-        return false;
-    }
-    latch.record_skip();
-    true
 }
 
 /// Our CHECKPOINT, skipped once checkpoints are stopped and stopping them on

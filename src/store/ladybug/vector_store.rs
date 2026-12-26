@@ -587,6 +587,11 @@ impl VectorStore for LadybugStore {
         // copies below. An external writer (another process, or the same
         // store without this instance's lock) can still mutate the source
         // mid-copy; the metadata bracket on the copy catches that.
+        // Decided before the turn, as in `checkpoint`: a busy store must not
+        // hide a latched skip behind a busy error (#211).
+        if self.checkpoints.skips_before_admission() {
+            anyhow::bail!("{}", self.checkpoints.skip_message());
+        }
         let mut turn = self
             .acquire_write_turn_within(
                 "exporting the database",
@@ -634,7 +639,7 @@ impl VectorStore for LadybugStore {
         // survive, and clearing afterwards would drop its mark.
         let had_writes = self.dirty.take();
 
-        if super::checkpoint::skips_before_admission(&self.checkpoints) {
+        if self.checkpoints.skips_before_admission() {
             if had_writes {
                 self.dirty.mark();
             }
