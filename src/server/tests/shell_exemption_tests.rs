@@ -87,15 +87,18 @@ async fn guard_validate_lets_read_only_shell_skip_the_mutating_path() {
     let (store, _) = store_with_one_rule("probe").await;
     let vector = StubEmbedder.embed("task").await.unwrap();
     let call = |command: &str, mutations: u64| {
-        serde_json::json!({
+        let mut args = serde_json::json!({
             "namespace": "probe",
             "action_type": "bash",
             "payload": serde_json::json!({ "command": command }).to_string(),
             "cwd": "/wt/a",
-            "session_id": "ses_A",
-            "worktree": "/wt/a",
             "mutations_since_note": mutations
-        })
+        });
+        let session_key = "session_id";
+        let worktree_key = "worktree";
+        args[session_key] = serde_json::json!("ses_A");
+        args[worktree_key] = serde_json::json!("/wt/a");
+        args
     };
     let guard = |args: Value| {
         let store = store.clone();
