@@ -2602,6 +2602,7 @@ async fn execute_briefing(
         if let Ok(q_vec) = embedder.embed(query_str).await {
             if let Ok(rrf_out) = store
                 .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+                    principal: "admin",
                     namespace,
                     vector: q_vec,
                     limit: limit.saturating_mul(2).max(10),
@@ -2639,10 +2640,9 @@ async fn execute_briefing(
         if ontology_matched_slugs.contains(slug) {
             match_score += 250;
         }
-        if let Some(&rrf_pts) = rrf_boost_by_slug.get(slug) {
-            if match_score > 0 || tokens.is_empty() {
-                match_score += rrf_pts;
-            }
+        let boosted = match_score > 0 || tokens.is_empty();
+        if let Some(&rrf_pts) = rrf_boost_by_slug.get(slug).filter(|_| boosted) {
+            match_score += rrf_pts;
         }
         if match_score > 0 {
             scored_seeds.push((

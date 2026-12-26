@@ -415,6 +415,7 @@ async fn exact_names_skip_the_types_a_search_never_returns() {
     ] {
         let found = store
             .search_hybrid_with_domain(HybridDomainSearchRequest {
+                principal: "admin",
                 namespace: "probe",
                 vector: vec![1.0, 0.0, 0.0, 0.0],
                 limit: 5,

@@ -380,6 +380,7 @@ async fn ruling_search_round(
     if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
         Ok(lb
             .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+                principal: "admin",
                 namespace,
                 vector,
                 limit: fetch,
@@ -394,8 +395,7 @@ async fn ruling_search_round(
             .await?
             .results)
     } else {
-        // This backend has no hybrid search: the fallback is vector-only and
-        // does not apply the Ladybug hybrid/domain ranking path (F0453).
+        // No hybrid search here: vector-only, without hybrid/domain ranking (F0453).
         store.search(namespace, vector, fetch, false, false).await
     }
 }
@@ -6621,10 +6621,9 @@ async fn build_task_graph_context_with_rules(
     // vector `store.search`, so graph-expanded IDs are available as seeds.
     const TASK_CONTEXT_HIT_LIMIT: usize = 5;
     const TASK_CONTEXT_FETCH_INITIAL: usize = 12;
-    // A page of rows the block cannot show is not the answer to a request for
-    // five it can: the fetch widens while eligible rows fall short of the
-    // limit. Bounded, because one task reply may not scan a whole namespace:
-    // 12 -> 48 -> 192 -> 768.
+    // The fetch widens (12 -> 48 -> 192 -> 768) while eligible rows fall short
+    // of the limit: a page of rows the block cannot show does not answer a
+    // request for five it can, and one task reply may not scan a namespace.
     const TASK_CONTEXT_FETCH_MAX: usize = 768;
     let mut fetch = TASK_CONTEXT_FETCH_INITIAL;
     let mut previous_raw_hits = 0usize;
@@ -6633,6 +6632,7 @@ async fn build_task_graph_context_with_rules(
         let round: anyhow::Result<(Vec<crate::traits::SearchResult>, bool)> =
             if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
                 lb.search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+                    principal: "admin",
                     namespace,
                     vector: vector.to_vec(),
                     limit: fetch,

@@ -276,6 +276,7 @@ async fn hybrid_search_keeps_the_closest_rule_by_meaning() {
         .unwrap();
     let page = store
         .search_hybrid_with_domain(HybridDomainSearchRequest {
+            principal: "admin",
             namespace: "mt",
             vector: vec![1.0, 0.0, 0.0, 0.0],
             limit: 5,

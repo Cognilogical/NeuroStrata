@@ -546,6 +546,7 @@ async fn search_arm(
     let started = Instant::now();
     let outcome = store
         .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+            principal: "admin",
             namespace: NAMESPACE,
             vector,
             limit: TOP_K,

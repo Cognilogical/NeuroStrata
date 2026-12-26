@@ -25,7 +25,7 @@ src/rdf/scenario.rs	3402
 src/rdf/taxonomy.rs	14553
 src/registry.rs	3604
 src/root_marker.rs	4082
-src/server.rs	41633
+src/server.rs	41577
 src/store/wal_accounting.rs	3157
 src/synaptic_mesh/import.rs	8237
 src/synaptic_mesh/worker.rs	3829

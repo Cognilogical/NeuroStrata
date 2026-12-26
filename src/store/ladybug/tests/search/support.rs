@@ -9,6 +9,7 @@ pub(in crate::store::ladybug::tests) async fn search_with_prefilter_override(
     search_inner_with_prefilter(
         store,
         SearchInnerRequest {
+            principal: "admin",
             namespace: "probe",
             vector,
             limit,

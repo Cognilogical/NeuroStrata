@@ -114,6 +114,7 @@ pub async fn retrieve_context_with_egress(
         .map_err(|e| ChatError::Retrieval(format!("embed: {}", e)))?;
     let outcome = store
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace,
             vector,
             limit,

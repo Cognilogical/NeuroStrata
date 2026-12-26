@@ -712,6 +712,7 @@ impl LadybugStore {
         let outcome = search_inner(
             self,
             SearchInnerRequest {
+                principal: "admin",
                 namespace,
                 vector,
                 limit,
@@ -745,6 +746,7 @@ impl LadybugStore {
             query_text,
             exact,
             search_mode,
+            principal,
         } = request;
         self.refresh_ontology(namespace).await;
         let ontology = self.get_ontology(namespace);
@@ -765,6 +767,7 @@ impl LadybugStore {
         let outcome = search_inner(
             self,
             SearchInnerRequest {
+                principal,
                 namespace,
                 vector,
                 limit,

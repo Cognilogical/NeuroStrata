@@ -15170,6 +15170,7 @@ async fn handle_search_memory(
             crate::traits::SearchMode::Default
         };
         ls.search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+            principal: &principal,
             namespace,
             vector: vec,
             limit: FETCH_LIMIT,
@@ -15185,6 +15186,7 @@ async fn handle_search_memory(
     } else {
         store
             .search_with_domain(crate::traits::DomainSearchRequest {
+                principal: &principal,
                 namespace,
                 vector: vec,
                 limit: FETCH_LIMIT,
@@ -19850,66 +19852,6 @@ mod tests {
             text, "Failed to search database.",
             "the search path no longer hits ARRAY_DISTANCE's integer-array binder error: {text}"
         );
-    }
-
-    /// Through the handler with a type filter: the rule closest by meaning,
-    /// with no keyword match, survives rows found by both lists, and the reply
-    /// shows no ranking tag.
-    #[tokio::test]
-    async fn search_handler_keeps_the_closest_rule_by_meaning_after_type_filter() {
-        let ns = "probe";
-        let dir = std::env::temp_dir().join(format!("ns-meaning-{}", uuid::Uuid::new_v4()));
-        let store: Arc<dyn VectorStore> = Arc::new(
-            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
-        );
-        store.init(ns).await.expect("create the schema");
-        let query = "deploy pipeline checklist";
-        let q = StubEmbedder.embed(query).await.unwrap();
-        let norm = |v: Vec<f32>| {
-            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            v.into_iter().map(|x| x / n).collect::<Vec<f32>>()
-        };
-        let qn = norm(q);
-        let e = [0.0f32, 0.0, 0.0, 1.0];
-        let dot: f32 = qn.iter().zip(e).map(|(a, b)| a * b).sum();
-        let o = norm(e.iter().zip(&qn).map(|(b, a)| b - dot * a).collect());
-        let tilt = |theta: f32| -> Vec<f32> {
-            qn.iter()
-                .zip(&o)
-                .map(|(a, b)| theta.cos() * a + theta.sin() * b)
-                .collect()
-        };
-        for i in 0..12 {
-            let mut p = payload(&format!("deploy pipeline checklist step {i}"));
-            if i % 2 == 0 {
-                p.memory_type = "fact".to_string();
-            }
-            store
-                .upsert(ns, &format!("both-{i}"), tilt(0.3 + 0.02 * i as f32), p)
-                .await
-                .expect("seed a dual-track row");
-        }
-        store
-            .upsert(
-                ns,
-                "closest-rule",
-                tilt(0.01),
-                payload("Ship releases only after the owner signs off."),
-            )
-            .await
-            .expect("seed the closest rule");
-        let text = handle_search_memory(
-            serde_json::json!({
-                "namespace": ns,
-                "query": query,
-                "memory_types": ["rule"],
-            }),
-            Arc::new(StubEmbedder),
-            store,
-        )
-        .await;
-        assert!(text.contains("closest-rule"), "{text}");
-        assert!(!text.contains("meaning-"), "{text}");
     }
 
     #[tokio::test]
@@ -41629,5 +41571,7 @@ mod domain_registry_handler_tests {
     }
 }
 
+#[cfg(test)]
+mod search_reader_tests;
 #[cfg(test)]
 mod search_tests;

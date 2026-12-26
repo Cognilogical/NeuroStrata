@@ -33,6 +33,7 @@ async fn a_domain_filter_narrows_the_candidates_to_the_matching_domain() {
     // Search with domain filter for "database" only
     let outcome = store
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace: "probe",
             vector: query_vec,
             limit: 10,
@@ -79,6 +80,7 @@ async fn a_domain_filter_that_would_empty_the_candidates_falls_back_to_the_unfil
     // Search with domain filter for "database" (no match)
     let outcome = store
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace: "probe",
             vector: query_vec,
             limit: 10,
@@ -122,6 +124,7 @@ async fn a_legacy_free_text_domain_matches_the_slug_at_comparison_time() {
     // Search with the normalized slug "database-access"
     let outcome = store
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace: "probe",
             vector: query_vec,
             limit: 10,
@@ -187,6 +190,7 @@ async fn a_filtered_search_with_limit_below_unfiltered_count_returns_only_matchi
     // Search with domain filter for "target" only, limit = 3
     let outcome = store
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace: "probe",
             vector: query_vec.clone(),
             limit: 3,
@@ -283,6 +287,7 @@ async fn mock_store_search_with_domain_matches_real_store_behaviour() {
     // Case A: key set matches exactly one row → mode Domain, only that row returned
     let real_outcome = real
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace,
             vector: query_vec.clone(),
             limit: 10,
@@ -296,6 +301,7 @@ async fn mock_store_search_with_domain_matches_real_store_behaviour() {
         .unwrap();
     let mock_outcome = mock
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace,
             vector: query_vec.clone(),
             limit: 10,
@@ -324,6 +330,7 @@ async fn mock_store_search_with_domain_matches_real_store_behaviour() {
     // Case B: key set matches nothing → soft fallback → mode Vector, all rows returned
     let real_outcome = real
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace,
             vector: query_vec.clone(),
             limit: 10,
@@ -337,6 +344,7 @@ async fn mock_store_search_with_domain_matches_real_store_behaviour() {
         .unwrap();
     let mock_outcome = mock
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace,
             vector: query_vec.clone(),
             limit: 10,
@@ -365,6 +373,7 @@ async fn mock_store_search_with_domain_matches_real_store_behaviour() {
     // Case C: legacy free-text domain matches normalized slug at comparison time
     let real_outcome = real
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace,
             vector: query_vec.clone(),
             limit: 10,
@@ -378,6 +387,7 @@ async fn mock_store_search_with_domain_matches_real_store_behaviour() {
         .unwrap();
     let mock_outcome = mock
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace,
             vector: query_vec.clone(),
             limit: 10,
@@ -405,6 +415,7 @@ async fn mock_store_search_with_domain_matches_real_store_behaviour() {
     // Case D: no filter (empty key set) → mode Vector, all rows returned
     let real_outcome = real
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace,
             vector: query_vec.clone(),
             limit: 10,
@@ -418,6 +429,7 @@ async fn mock_store_search_with_domain_matches_real_store_behaviour() {
         .unwrap();
     let mock_outcome = mock
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace,
             vector: query_vec,
             limit: 10,
@@ -470,6 +482,7 @@ async fn mock_store_search_with_domain_honours_limit() {
     // Empty-key branch (domains = &[]): limit = 1 should return exactly 1 row
     let outcome = mock
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace,
             vector: query_vec.clone(),
             limit: 1,
@@ -492,6 +505,7 @@ async fn mock_store_search_with_domain_honours_limit() {
     // We seeded TWO "database" rows, so truncation must happen.
     let outcome = mock
         .search_with_domain(crate::traits::DomainSearchRequest {
+            principal: "admin",
             namespace,
             vector: query_vec,
             limit: 1,

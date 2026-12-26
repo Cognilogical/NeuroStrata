@@ -769,6 +769,7 @@ pub async fn execute_locate(
                     + slot_plan.remaining_taken) as usize;
                 if let Ok(hyb_outcome) = ls
                     .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
+                        principal: &principal,
                         namespace: &namespace,
                         vector: vec,
                         limit: hyb_limit.max(fetch_limit),

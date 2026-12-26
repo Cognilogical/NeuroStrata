@@ -1,0 +1,191 @@
+//! Hybrid and vector search through the handler: rows chosen by meaning, and
+//! rows the caller may not read.
+
+use super::*;
+
+struct StubEmbedder;
+
+#[async_trait::async_trait]
+impl Embedder for StubEmbedder {
+    async fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+        let mut v = vec![0.0f32; 4];
+        for (i, b) in text.bytes().enumerate() {
+            v[i % 4] += b as f32;
+        }
+        // A whole-number array binds as INTEGER[] in ARRAY_DISTANCE; keep it FLOAT[].
+        for (i, x) in v.iter_mut().enumerate() {
+            *x += (i as f32 + 1.0) * 0.001;
+        }
+        Ok(v)
+    }
+    fn dimensions(&self) -> usize {
+        4
+    }
+}
+
+const QUERY: &str = "deploy pipeline checklist";
+const NO_KEYWORD: &str = "Ship releases only after the owner signs off.";
+
+fn payload(content: &str) -> MemoryPayload {
+    MemoryPayload {
+        content: content.to_string(),
+        user_id: "tester".to_string(),
+        memory_type: "rule".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata: serde_json::json!({}),
+    }
+}
+
+/// A rule only alice may read, owned by kenton.
+fn restricted(content: &str) -> MemoryPayload {
+    let mut p = payload(content);
+    p.user_id = "kenton".to_string();
+    p.metadata = serde_json::json!({ "visible_to": ["alice"] });
+    p
+}
+
+/// A fresh store, and a map from an angle to a vector that far from the query.
+async fn store_and_tilt(ns: &str) -> (Arc<dyn VectorStore>, impl Fn(f32) -> Vec<f32>) {
+    let dir = std::env::temp_dir().join(format!("ns-meaning-{}", uuid::Uuid::new_v4()));
+    let store: Arc<dyn VectorStore> = Arc::new(
+        crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+    );
+    store.init(ns).await.expect("create the schema");
+    let q = StubEmbedder.embed(QUERY).await.unwrap();
+    let norm = |v: Vec<f32>| {
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.into_iter().map(|x| x / n).collect::<Vec<f32>>()
+    };
+    let qn = norm(q);
+    let e = [0.0f32, 0.0, 0.0, 1.0];
+    let dot: f32 = qn.iter().zip(e).map(|(a, b)| a * b).sum();
+    let o = norm(e.iter().zip(&qn).map(|(b, a)| b - dot * a).collect());
+    let tilt = move |theta: f32| -> Vec<f32> {
+        qn.iter()
+            .zip(&o)
+            .map(|(a, b)| theta.cos() * a + theta.sin() * b)
+            .collect()
+    };
+    (store, tilt)
+}
+
+/// Twelve rows matched by both the meaning and the keyword list, half facts.
+async fn seed_dual_track(store: &Arc<dyn VectorStore>, ns: &str, tilt: &impl Fn(f32) -> Vec<f32>) {
+    for i in 0..12 {
+        let mut p = payload(&format!("deploy pipeline checklist step {i}"));
+        if i % 2 == 0 {
+            p.memory_type = "fact".to_string();
+        }
+        let id = format!("both-{i}");
+        store
+            .upsert(ns, &id, tilt(0.3 + 0.02 * i as f32), p)
+            .await
+            .unwrap();
+    }
+}
+
+async fn search_as(
+    principal: &str,
+    store: &Arc<dyn VectorStore>,
+    args: serde_json::Value,
+) -> String {
+    crate::server::with_authenticated_principal_for_test(
+        principal,
+        handle_search_memory(args, Arc::new(StubEmbedder), store.clone()),
+    )
+    .await
+}
+
+/// Through the handler with a type filter: the two rules closest by meaning,
+/// with no keyword match, survive rows found by both lists and two closer
+/// facts, and the reply shows no ranking tag.
+#[tokio::test]
+async fn search_handler_keeps_the_closest_rule_by_meaning_after_type_filter() {
+    let ns = "probe";
+    let (store, tilt) = store_and_tilt(ns).await;
+    seed_dual_track(&store, ns, &tilt).await;
+    for (id, theta, memory_type) in [
+        ("closer-fact-a", 0.002, "fact"),
+        ("closer-fact-b", 0.004, "fact"),
+        ("closest-rule", 0.01, "rule"),
+        ("second-rule", 0.012, "rule"),
+    ] {
+        let mut p = payload(NO_KEYWORD);
+        p.memory_type = memory_type.to_string();
+        store.upsert(ns, id, tilt(theta), p).await.unwrap();
+    }
+    let text = handle_search_memory(
+        serde_json::json!({
+            "namespace": ns,
+            "query": QUERY,
+            "memory_types": ["rule"],
+        }),
+        Arc::new(StubEmbedder),
+        store,
+    )
+    .await;
+    assert!(text.contains("closest-rule"), "{text}");
+    assert!(text.contains("second-rule"), "{text}");
+    assert!(!text.contains("meaning-"), "{text}");
+}
+
+/// In hybrid and vector modes a rule restricted with `visible_to` reaches
+/// only the principals who may read it: a listed reader and its owner.
+#[tokio::test]
+async fn hybrid_and_vector_search_hide_a_row_the_caller_may_not_read() {
+    let ns = "probe";
+    let (store, tilt) = store_and_tilt(ns).await;
+    store
+        .upsert(ns, "secret-rule", tilt(0.01), restricted(NO_KEYWORD))
+        .await
+        .unwrap();
+    store
+        .upsert(ns, "open-rule", tilt(0.05), payload(NO_KEYWORD))
+        .await
+        .unwrap();
+    for mode in ["hybrid", "vector"] {
+        let args = serde_json::json!({ "namespace": ns, "query": QUERY, "mode": mode });
+        let bob = search_as("bob", &store, args.clone()).await;
+        assert!(!bob.contains("secret-rule"), "{mode}: {bob}");
+        assert!(bob.contains("open-rule"), "{mode}: {bob}");
+        for reader in ["alice", "kenton"] {
+            let text = search_as(reader, &store, args.clone()).await;
+            assert!(text.contains("secret-rule"), "{mode} as {reader}: {text}");
+        }
+    }
+}
+
+/// Rows the caller may not read take none of the places kept for the rows
+/// closest by meaning: they are dropped before the page is chosen, so the
+/// readable rule further away still keeps its place.
+#[tokio::test]
+async fn an_unreadable_row_takes_no_place_kept_by_meaning() {
+    let ns = "probe";
+    let (store, tilt) = store_and_tilt(ns).await;
+    seed_dual_track(&store, ns, &tilt).await;
+    for (id, theta) in [("secret-a", 0.002), ("secret-b", 0.004)] {
+        store
+            .upsert(ns, id, tilt(theta), restricted(NO_KEYWORD))
+            .await
+            .unwrap();
+    }
+    store
+        .upsert(ns, "open-rule", tilt(0.05), payload(NO_KEYWORD))
+        .await
+        .unwrap();
+    let text = search_as(
+        "bob",
+        &store,
+        serde_json::json!({
+            "namespace": ns,
+            "query": QUERY,
+            "mode": "hybrid",
+            "memory_types": ["rule"],
+        }),
+    )
+    .await;
+    assert!(text.contains("open-rule"), "{text}");
+    assert!(!text.contains("secret-"), "{text}");
+}

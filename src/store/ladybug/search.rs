@@ -133,23 +133,30 @@ pub(super) fn prefilter_query(safe_ns: &str, excluded_types_str: &str, scan_cap:
     )
 }
 
-/// What a search leaves out whatever was asked, unless the caller opted in.
-#[derive(Clone, Copy)]
+/// What a search leaves out whatever was asked, unless the caller opted in,
+/// and the rows the principal the search runs for may not read.
+#[derive(Clone)]
 struct SearchRowFilter {
     include_tasks: bool,
     include_archived: bool,
     include_code_ast: bool,
+    principal: std::sync::Arc<str>,
 }
 
 impl SearchRowFilter {
-    fn excludes(self, payload: &MemoryPayload, now: i64) -> bool {
+    fn excludes(&self, payload: &MemoryPayload, now: i64) -> bool {
         self.reasons(payload, now).contains(&true)
     }
 
+    fn unreadable(&self, payload: &MemoryPayload) -> bool {
+        !crate::rebac::can_read_memory(&self.principal, &payload.user_id, &payload.metadata)
+    }
+
     /// Each reason on its own, for a recheck that must see a new one appear.
-    fn reasons(self, payload: &MemoryPayload, now: i64) -> [bool; 6] {
+    fn reasons(&self, payload: &MemoryPayload, now: i64) -> [bool; 7] {
         let metadata = &payload.metadata;
         [
+            self.unreadable(payload),
             is_retired_at(metadata, now),
             !self.include_archived && is_archived(metadata),
             is_mesh_conflicting(metadata),
@@ -283,6 +290,8 @@ pub(super) struct SearchInnerRequest<'a> {
     pub(super) query_text: Option<String>,
     pub(super) exact: bool,
     pub(super) search_mode: crate::traits::SearchMode,
+    /// Rows this principal may not read are dropped before any page is cut.
+    pub(super) principal: &'a str,
 }
 
 /// Whether a search may return task rows and archived rows.
@@ -335,6 +344,7 @@ pub(super) async fn search_inner_with_prefilter(
         query_text,
         exact,
         search_mode,
+        principal,
     } = request;
     // The reserved `__neurostrata_migration_quarantine_408_b76e9591`
     // namespace is recovery-only: no ordinary vector search path may scan or
@@ -462,7 +472,7 @@ pub(super) async fn search_inner_with_prefilter(
                         include_tasks,
                         include_archived,
                         domains: &domain_vec,
-                        principal: "admin",
+                        principal,
                         include_code_ast,
                     })
                     .await
@@ -478,7 +488,7 @@ pub(super) async fn search_inner_with_prefilter(
                             include_tasks,
                             include_archived,
                             domains: &domain_vec,
-                            principal: "admin",
+                            principal,
                             fuzzy_max_distance: 1,
                         })
                         .await
@@ -509,6 +519,7 @@ pub(super) async fn search_inner_with_prefilter(
         include_tasks,
         include_archived,
         include_code_ast,
+        principal: principal.into(),
     };
     let primary_keep_cap = if search_mode == crate::traits::SearchMode::Hybrid {
         (limit.max(5) * 4).max(20)
@@ -520,12 +531,16 @@ pub(super) async fn search_inner_with_prefilter(
     // FETCH_MULTIPLIER * limit rows are scanned from the engine.
     const FETCH_MULTIPLIER: usize = 10;
     let fetch_limit = limit * FETCH_MULTIPLIER;
-    let (turn_namespace, turn_domain_keys, turn_query_text) =
-        (namespace.clone(), domain_keys.clone(), query_text.clone());
+    let (turn_namespace, turn_domain_keys, turn_query_text, turn_row_filter) = (
+        namespace.clone(),
+        domain_keys.clone(),
+        query_text.clone(),
+        row_filter.clone(),
+    );
     let picked = store
         .with_conn(move |conn| {
-            let (namespace, domain_keys, query_text) =
-                (turn_namespace, turn_domain_keys, turn_query_text);
+            let (namespace, domain_keys, query_text, row_filter) =
+                (turn_namespace, turn_domain_keys, turn_query_text, turn_row_filter);
             // Atomic with the query: no other writer can change the marker
             // between validation and scoring.
             identity_gate.check(conn, true)?;
@@ -1073,9 +1088,10 @@ pub(super) async fn search_inner_with_prefilter(
                     metadata,
                     ..
                 } = &row.payload;
-                let [retired, archived, conflicting, registry, task, code] =
+                let [unreadable, retired, archived, conflicting, registry, task, code] =
                     row_filter.reasons(&row.payload, at);
                 [
+                    unreadable,
                     retired,
                     archived,
                     conflicting,
@@ -1619,6 +1635,9 @@ pub(super) async fn search_inner_with_prefilter(
                 if inferred.payload.content.is_empty() {
                     continue;
                 }
+                if row_filter.unreadable(&inferred.payload) {
+                    continue;
+                }
                 let metadata_val = &inferred.payload.metadata;
                 if is_retired_at(metadata_val, now) {
                     continue;
@@ -1872,6 +1891,10 @@ pub struct HybridDomainSearchRequest<'a> {
     pub query_text: Option<&'a str>,
     pub exact: bool,
     pub search_mode: crate::traits::SearchMode,
+    /// The principal the search reads for; rows it may not read are left
+    /// out before the page is cut. Internal callers that see every row pass
+    /// `"admin"`.
+    pub principal: &'a str,
 }
 
 /// Memory types written with a zero vector. They describe where something

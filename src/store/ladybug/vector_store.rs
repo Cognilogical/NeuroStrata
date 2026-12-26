@@ -161,6 +161,7 @@ impl VectorStore for LadybugStore {
         let outcome = search_inner(
             self,
             SearchInnerRequest {
+                principal: "admin",
                 namespace,
                 vector,
                 limit,
@@ -190,8 +191,10 @@ impl VectorStore for LadybugStore {
             domains,
             query_text,
             exact,
+            principal,
         } = request;
         self.search_hybrid_with_domain(HybridDomainSearchRequest {
+            principal,
             namespace,
             vector,
             limit,

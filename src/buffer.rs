@@ -476,6 +476,7 @@ pub async fn handle_append_log(
         // Run the recall search
         let search_outcome = match store
             .search_with_domain(crate::traits::DomainSearchRequest {
+                principal: "admin",
                 namespace: &namespace,
                 vector: vec,
                 limit: 3,                // limit = 3

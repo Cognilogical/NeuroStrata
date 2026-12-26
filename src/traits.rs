@@ -378,6 +378,10 @@ pub struct DomainSearchRequest<'a> {
     pub domains: &'a [String],
     pub query_text: Option<&'a str>,
     pub exact: bool,
+    /// The principal the search reads for. A store must leave out rows this
+    /// principal may not read (`crate::rebac::can_read_memory`) before it cuts
+    /// the page. Internal callers that see every row pass `"admin"`.
+    pub principal: &'a str,
 }
 
 /// The outcome of an in-house lexical search.
@@ -1237,7 +1241,7 @@ pub trait VectorStore: Send + Sync + AsAny {
         &self,
         request: DomainSearchRequest<'_>,
     ) -> Result<DomainSearchOutcome> {
-        let results = self
+        let mut results = self
             .search(
                 request.namespace,
                 request.vector,
@@ -1246,6 +1250,13 @@ pub trait VectorStore: Send + Sync + AsAny {
                 request.include_archived,
             )
             .await?;
+        results.retain(|r| {
+            crate::rebac::can_read_memory(
+                request.principal,
+                &r.payload.user_id,
+                &r.payload.metadata,
+            )
+        });
         Ok(DomainSearchOutcome {
             results,
             mode: DomainMatchMode::Vector,
