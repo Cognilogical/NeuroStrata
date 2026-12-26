@@ -1,0 +1,167 @@
+//! The read check a task reply or its saved copy holds every row to, and the
+//! same check applied to the rows a hit's evidence paths name.
+
+use crate::traits::{MemoryPayload, SearchResult, VectorStore};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+/// Visibility a row/hit must satisfy before a task reply or its saved copy quotes
+/// or derives from it: search hits, related edges, conceptual bridges and
+/// `task_decisions` all pass this one check. Caller-facing replies/blocks check
+/// the caller's read access, while
+/// saved/shared copies admit only unrestricted rows (`admin` bypasses
+/// `can_read_memory`, so it must not be used to decide what a stored copy may
+/// contain).
+#[derive(Clone, Copy)]
+pub(super) enum RuleHitVisibility<'a> {
+    Principal(&'a str),
+    Public,
+}
+
+pub(super) fn rule_hit_is_visible(
+    visibility: RuleHitVisibility<'_>,
+    payload: &MemoryPayload,
+) -> bool {
+    match visibility {
+        RuleHitVisibility::Principal(principal) => {
+            crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
+        }
+        RuleHitVisibility::Public => !crate::rebac::is_restricted(&payload.metadata),
+    }
+}
+
+/// Drops each evidence path that names a row `visibility` does not admit. The
+/// task search runs as `admin`, so a readable hit can arrive through a
+/// restricted row, and its path would name that row's id. A node with no
+/// memory row (a file or code node) passes, as conceptual bridges treat it; a
+/// failed read drops every path that names another row.
+pub(super) async fn drop_unreadable_evidence(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    visibility: RuleHitVisibility<'_>,
+    hits: &mut [SearchResult],
+) {
+    let named = |hit: &SearchResult| -> Vec<String> {
+        let edges = hit.evidence.iter().flatten().flat_map(|ev| &ev.path);
+        edges
+            .flat_map(|edge| [edge.source.clone(), edge.target.clone()])
+            .filter(|id| *id != hit.id)
+            .collect()
+    };
+    let ids: Vec<String> = hits
+        .iter()
+        .flat_map(named)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let admitted: Option<HashMap<String, bool>> =
+        store.get_many(&[namespace], &ids).await.ok().map(|rows| {
+            rows.into_iter()
+                .map(|(id, payload)| (id, rule_hit_is_visible(visibility, &payload)))
+                .collect()
+        });
+    for hit in hits.iter_mut() {
+        let own = hit.id.clone();
+        let Some(evidence) = hit.evidence.as_mut() else {
+            continue;
+        };
+        evidence.retain(|ev| {
+            ev.path.iter().all(|edge| {
+                [&edge.source, &edge.target].into_iter().all(|id| {
+                    *id == own
+                        || admitted
+                            .as_ref()
+                            .is_some_and(|m| m.get(id).copied().unwrap_or(true))
+                })
+            })
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::{EvidenceEdge, EvidenceKind, SearchEvidence};
+    use serde_json::{json, Value};
+
+    fn payload(content: &str, metadata: Value) -> MemoryPayload {
+        MemoryPayload {
+            content: content.to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        }
+    }
+
+    fn hit_via(id: &str, via: &str) -> SearchResult {
+        let path = |source: &str| SearchEvidence {
+            kind: EvidenceKind::OneHop,
+            path: vec![EvidenceEdge {
+                source: source.to_string(),
+                relation: "RELATES_TO".to_string(),
+                target: id.to_string(),
+            }],
+            explanation: format!("reached from {source}"),
+            derivation: Vec::new(),
+        };
+        SearchResult {
+            id: id.to_string(),
+            score: 1.0,
+            payload: payload("readable rule", json!({})),
+            evidence: Some(vec![
+                SearchEvidence {
+                    kind: EvidenceKind::DirectMatch,
+                    path: Vec::new(),
+                    explanation: "direct".to_string(),
+                    derivation: Vec::new(),
+                },
+                path(via),
+                path("public-seed"),
+            ]),
+        }
+    }
+
+    /// A path through an alice-only row is shown to alice, and dropped for
+    /// bob and for the saved copy; the direct match and the path through a
+    /// public row stay for everyone.
+    #[tokio::test]
+    async fn evidence_naming_a_restricted_row_is_dropped_for_non_readers() {
+        let dir = std::env::temp_dir().join(format!("ns-hitvis-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("VisNs").await.expect("init");
+        for (id, metadata) in [
+            ("restricted-seed", json!({"visible_to": ["alice"]})),
+            ("public-seed", json!({})),
+        ] {
+            store
+                .upsert("VisNs", id, vec![0.5f32; 4], payload(id, metadata))
+                .await
+                .expect("upsert");
+        }
+        let cases = [
+            ("bob", RuleHitVisibility::Principal("bob"), false),
+            ("public", RuleHitVisibility::Public, false),
+            ("alice", RuleHitVisibility::Principal("alice"), true),
+        ];
+        for (label, visibility, sees_restricted) in cases {
+            let mut hits = vec![hit_via("readable-rule", "restricted-seed")];
+            drop_unreadable_evidence(&store, "VisNs", visibility, &mut hits).await;
+            let text = serde_json::to_string(&hits[0].evidence).expect("serialize");
+            assert_eq!(
+                text.contains("restricted-seed"),
+                sees_restricted,
+                "{label}: {text}"
+            );
+            assert!(text.contains("public-seed"), "{label}: {text}");
+            assert!(text.contains("direct"), "{label}: {text}");
+        }
+    }
+}

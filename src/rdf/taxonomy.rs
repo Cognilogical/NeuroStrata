@@ -2602,7 +2602,7 @@ async fn execute_briefing(
         if let Ok(q_vec) = embedder.embed(query_str).await {
             if let Ok(rrf_out) = store
                 .search_hybrid_with_domain(crate::store::ladybug::HybridDomainSearchRequest {
-                    principal: "admin",
+                    principal,
                     namespace,
                     vector: q_vec,
                     limit: limit.saturating_mul(2).max(10),

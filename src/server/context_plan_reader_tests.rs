@@ -1,0 +1,119 @@
+//! `neurostrata_context_plan` through the handler: the plan's shape, and
+//! search hits that hold only rows the caller may read.
+
+use super::*;
+
+struct StubEmbedder;
+
+#[async_trait::async_trait]
+impl Embedder for StubEmbedder {
+    async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+        Ok(vec![0.5, 0.25, 0.125, 0.0625])
+    }
+    fn dimensions(&self) -> usize {
+        4
+    }
+}
+
+fn fact(content: &str, user_id: &str, metadata: Value) -> MemoryPayload {
+    MemoryPayload {
+        content: content.to_string(),
+        user_id: user_id.to_string(),
+        memory_type: "fact".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata,
+    }
+}
+
+/// An alice-only fact owned by kenton is in alice's plan and not in bob's;
+/// the public control fact is in both, so bob's plan is not empty by accident.
+#[tokio::test]
+async fn context_plan_search_hits_follow_the_callers_read_access() {
+    let ns = "PlanReaderNs";
+    let dir = std::env::temp_dir().join(format!("ns-plan-reader-{}", uuid::Uuid::new_v4()));
+    let store: Arc<dyn VectorStore> = Arc::new(
+        crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+    );
+    store.init(ns).await.expect("create the schema");
+    let vector = StubEmbedder.embed("").await.unwrap();
+    let rows = [
+        (
+            "alice-only-fact",
+            fact(
+                "ALICE_ONLY_SECRET deploy window",
+                "kenton",
+                serde_json::json!({ "visible_to": ["alice"] }),
+            ),
+        ),
+        (
+            "public-plan-fact",
+            fact("public deploy window", "tester", serde_json::json!({})),
+        ),
+    ];
+    for (id, payload) in rows {
+        store.upsert(ns, id, vector.clone(), payload).await.unwrap();
+    }
+    let args = serde_json::json!({
+        "namespace": ns,
+        "query": "deploy window",
+        "max_items": 10,
+    });
+    for (principal, sees) in [("bob", false), ("alice", true)] {
+        let plan = with_authenticated_principal_for_test(
+            principal,
+            handle_context_plan(&args, Arc::new(StubEmbedder), store.clone()),
+        )
+        .await;
+        assert!(plan.contains("public-plan-fact"), "{principal}: {plan}");
+        for needle in ["alice-only-fact", "ALICE_ONLY_SECRET"] {
+            assert_eq!(
+                plan.contains(needle),
+                sees,
+                "{principal}: {needle} in {plan}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_handle_context_plan_returns_budgeted_plan() {
+    use crate::context::model::{ContextPlan, Degradation, CONTEXT_PLAN_SCHEMA_VERSION};
+    let args_json =
+        serde_json::json!({"namespace":"test","max_items":2,"format":"json","query":"test"});
+    let embedder = Arc::new(StubEmbedder);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store: Arc<dyn crate::traits::VectorStore> =
+        Arc::new(crate::store::LadybugStore::for_testing(dir.path().join("db"), 4).expect("open"));
+    store.init("test").await.unwrap();
+    let seed = vec![0.1f32; 4];
+    store
+        .upsert(
+            "test",
+            "plan-seed",
+            seed,
+            crate::traits::MemoryPayload {
+                content: "SHACL validation".to_string(),
+                user_id: "test".to_string(),
+                memory_type: "fact".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: serde_json::json!({}),
+            },
+        )
+        .await
+        .expect("insert seed");
+    let result_json = handle_context_plan(&args_json, embedder.clone(), store.clone()).await;
+    let plan: ContextPlan = serde_json::from_str(&result_json).expect("json parses");
+    assert_eq!(plan.schema_version, CONTEXT_PLAN_SCHEMA_VERSION);
+    assert!(plan.event_id.contains("context-plan") || plan.event_id == "context-plan");
+    assert_eq!(plan.degradation, Degradation::Supported);
+    let val: serde_json::Value = serde_json::from_str(&result_json).unwrap();
+    assert!(!val["items"].as_array().unwrap().is_empty());
+    // Text format
+    let args_text = serde_json::json!({"namespace":"test","format":"text"});
+    let text_result = handle_context_plan(&args_text, embedder.clone(), store.clone()).await;
+    assert!(text_result.contains("context-plan") || text_result.contains("(no items)"));
+}

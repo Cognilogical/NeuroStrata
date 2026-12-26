@@ -933,7 +933,8 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "content": { "type": "string", "description": "The log entry: what just happened, what changed, what was decided." },
                                 "project_root": { "type": "string", "description": "Absolute path to the project root; the buffer lives at <project_root>/.NeuroStrata/sessions/." },
                                 "tags": { "type": "array", "items": { "type": "string" }, "description": "Topic tags for this turn (e.g. ['auth', 'database']). When present, a Topic Switch marker is injected." },
-                                "namespace": { "type": "string", "description": "The exact project name. Optional: defaults to the project root's directory name, resolved against the known namespaces." }
+                                "namespace": { "type": "string", "description": "The exact project name. Optional: defaults to the project root's directory name, resolved against the known namespaces." },
+                                "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks on the tag recall. The local surface defaults to 'admin'." }
                             },
                             "required": ["content", "project_root"]
                         }
@@ -1497,6 +1498,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
                                 "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
                                 "target_namespace": { "type": "string", "description": "Optional cross-scope target namespace when authorized." },
+                                "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks on the search hits. The local surface defaults to 'admin'." },
                                 "turn_used": { "type": "integer", "description": "Bytes already used in the current turn budget." },
                                 "session_used": { "type": "integer", "description": "Bytes already used in the current session budget." },
                                 "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
@@ -3064,6 +3066,8 @@ async fn handle_context_plan(
         }
     }
     let effective_ns = target_ns.unwrap_or(namespace);
+    // The search reads for the caller, as neurostrata_search_memory does.
+    let principal = resolve_request_principal(arguments.get("principal").and_then(Value::as_str));
 
     let mut had_backend_error = false;
     // Ingested code and document rows (code_ast, doc_section) fill the plan
@@ -3090,6 +3094,7 @@ async fn handle_context_plan(
                 let found = match ladybug {
                     Some(ls) => {
                         ls.search_with_code_ast(
+                            &principal,
                             effective_ns,
                             vector,
                             max_items.max(1),
@@ -3101,6 +3106,13 @@ async fn handle_context_plan(
                         .search(effective_ns, vector, max_items.max(1), false, false)
                         .await
                         .map(|mut hits| {
+                            hits.retain(|hit| {
+                                crate::rebac::can_read_memory(
+                                    &principal,
+                                    &hit.payload.user_id,
+                                    &hit.payload.metadata,
+                                )
+                            });
                             if !include_code_ast {
                                 hits.retain(|hit| {
                                     !matches!(
@@ -36981,48 +36993,6 @@ mod context_plan_tests {
     }
 
     #[tokio::test]
-    async fn test_handle_context_plan_returns_budgeted_plan() {
-        use crate::context::model::{ContextPlan, Degradation, CONTEXT_PLAN_SCHEMA_VERSION};
-        let args_json =
-            serde_json::json!({"namespace":"test","max_items":2,"format":"json","query":"test"});
-        let embedder = Arc::new(LocalStubEmbedder);
-        let dir = tempfile::tempdir().expect("temp dir");
-        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4).expect("open"),
-        );
-        store.init("test").await.unwrap();
-        let seed = vec![0.1f32; 4];
-        store
-            .upsert(
-                "test",
-                "plan-seed",
-                seed,
-                crate::traits::MemoryPayload {
-                    content: "SHACL validation".to_string(),
-                    user_id: "test".to_string(),
-                    memory_type: "fact".to_string(),
-                    agent_name: None,
-                    location: String::new(),
-                    location_lines: String::new(),
-                    metadata: serde_json::json!({}),
-                },
-            )
-            .await
-            .expect("insert seed");
-        let result_json = handle_context_plan(&args_json, embedder.clone(), store.clone()).await;
-        let plan: ContextPlan = serde_json::from_str(&result_json).expect("json parses");
-        assert_eq!(plan.schema_version, CONTEXT_PLAN_SCHEMA_VERSION);
-        assert!(plan.event_id.contains("context-plan") || plan.event_id == "context-plan");
-        assert_eq!(plan.degradation, Degradation::Supported);
-        let val: serde_json::Value = serde_json::from_str(&result_json).unwrap();
-        assert!(!val["items"].as_array().unwrap().is_empty());
-        // Text format
-        let args_text = serde_json::json!({"namespace":"test","format":"text"});
-        let text_result = handle_context_plan(&args_text, embedder.clone(), store.clone()).await;
-        assert!(text_result.contains("context-plan") || text_result.contains("(no items)"));
-    }
-
-    #[tokio::test]
     async fn test_handle_context_plan_honors_legacy_and_token_key_aliases() {
         use crate::traits::MemoryPayload;
         let embedder = Arc::new(LocalStubEmbedder);
@@ -41571,6 +41541,8 @@ mod domain_registry_handler_tests {
     }
 }
 
+#[cfg(test)]
+mod context_plan_reader_tests;
 #[cfg(test)]
 mod search_reader_tests;
 #[cfg(test)]

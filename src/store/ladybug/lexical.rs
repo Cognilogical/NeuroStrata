@@ -704,6 +704,7 @@ impl LadybugStore {
     /// a slot another memory could have filled.
     pub async fn search_with_code_ast(
         &self,
+        principal: &str,
         namespace: &str,
         vector: Vec<f32>,
         limit: usize,
@@ -712,7 +713,7 @@ impl LadybugStore {
         let outcome = search_inner(
             self,
             SearchInnerRequest {
-                principal: "admin",
+                principal,
                 namespace,
                 vector,
                 limit,

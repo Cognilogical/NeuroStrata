@@ -10,6 +10,8 @@ pub mod claim;
 pub mod gate;
 pub mod graph_advisories;
 pub mod harness_plugins;
+mod hit_visibility;
+use hit_visibility::{rule_hit_is_visible, RuleHitVisibility};
 pub mod intake;
 pub mod intent;
 pub mod machine;
@@ -6507,28 +6509,6 @@ pub(crate) async fn build_task_graph_context_reusing_rules(
     .await
 }
 
-/// Visibility a row/hit must satisfy before a task reply or its saved copy quotes
-/// or derives from it: search hits, related edges, conceptual bridges and
-/// `task_decisions` all pass this one check. Caller-facing replies/blocks check
-/// the caller's read access, while
-/// saved/shared copies admit only unrestricted rows (`admin` bypasses
-/// `can_read_memory`, so it must not be used to decide what a stored copy may
-/// contain).
-#[derive(Clone, Copy)]
-enum RuleHitVisibility<'a> {
-    Principal(&'a str),
-    Public,
-}
-
-fn rule_hit_is_visible(visibility: RuleHitVisibility<'_>, payload: &MemoryPayload) -> bool {
-    match visibility {
-        RuleHitVisibility::Principal(principal) => {
-            crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
-        }
-        RuleHitVisibility::Public => !crate::rebac::is_restricted(&payload.metadata),
-    }
-}
-
 /// Golden rules already read for this block plus the visibility a row must
 /// satisfy before the block quotes it.
 struct TaskContextRules<'a> {
@@ -6704,6 +6684,15 @@ async fn build_task_graph_context_with_rules(
     let mut kept_hits: Vec<(bool, String)> = Vec::new();
     // The cut to five below must not drop the rows closest by meaning.
     crate::traits::put_meaning_kept_first(&mut eligible_hits, |_| true);
+    let shown = eligible_hits.len().min(TASK_CONTEXT_HIT_LIMIT);
+    let visibility = rules.visibility;
+    hit_visibility::drop_unreadable_evidence(
+        store,
+        namespace,
+        visibility,
+        &mut eligible_hits[..shown],
+    )
+    .await;
     for r in eligible_hits {
         let snippet: String = r.payload.content.chars().take(140).collect();
         let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
