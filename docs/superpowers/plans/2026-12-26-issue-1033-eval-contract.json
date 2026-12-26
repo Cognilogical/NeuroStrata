@@ -1,0 +1,1309 @@
+{
+  "schema_version": 2,
+  "issue": 1033,
+  "issue_url": "https://github.com/Cognilogical/NeuroStrata/issues/1033",
+  "spec": "docs/superpowers/specs/2026-12-26-issue-1033-store-move-gate-hardening-design.md",
+  "plan": "docs/superpowers/plans/2026-12-26-issue-1033-store-move-gate-hardening-plan.md",
+  "base_commit": "c06725527a6608b9faed2c1859ad2436c630fdb9",
+  "base_commit_subject": "chore(ratchet): raise source-size limits by 50% and make them caps (#1036)",
+  "status": "frozen_for_owner_signoff",
+  "planning_only": true,
+  "baseline_policy": {
+    "measured_where": "Every number under measured_baseline was measured on base_commit with python3 -I, in a checkout whose git status --porcelain named only the three planning documents.",
+    "no_compiler_ran": "No cargo, rustc or rust-analyzer ran for any entry here. Every Rust-facing claim in the design and plan is about Python behaviour over Rust text.",
+    "contract_is_authority": "Where the plan and this contract disagree, this contract's measured value wins and the disagreement is named on the line. The plan states no alternative number.",
+    "sibling_not_edited": "docs/superpowers/plans/2026-12-20-ladybug-eval-contract.json stays as it is: it is the previous change's frozen record."
+  },
+  "measured_baseline": {
+    "tree_sha": "c06725527a6608b9faed2c1859ad2436c630fdb9",
+    "measured_on": "2026-12-26",
+    "compiler_invoked": false,
+    "inventory": {
+      "command": "python3 -I scripts/verify-store-split.py inventory --root . --out /tmp/inv.json",
+      "exit_code": 0,
+      "item_count": 3609,
+      "item_keys": [
+        "file",
+        "hash",
+        "key",
+        "kind",
+        "line",
+        "macro_boundary",
+        "module",
+        "tokens"
+      ],
+      "manifest_top_level_keys": ["schema_version", "items"],
+      "committed_artifact": null,
+      "committed_artifact_note": "No store-inventory manifest is committed. git ls-files | grep -i inventory prints nothing, and the only committed JSON with a non-empty items array holds 20 and 153 entries (the two M5.3 move configs). 3,609 is the head tree's population measured here; 3,206 is a per-commit conservation count from the compatibility receipt and is not a population."
+    },
+    "source_files": {
+      "scripts/verify-store-split.py": {
+        "lines": 4873,
+        "size_cap": 7309
+      },
+      "scripts/test_verify_store_split.py": {
+        "lines": 10022,
+        "size_cap": 15033
+      },
+      "scripts/verify-store-move.py": {
+        "lines": 1938,
+        "size_cap": null
+      },
+      "scripts/verify-store-move-names.py": {
+        "lines": 1621,
+        "size_cap": null
+      },
+      "scripts/move-store-items.py": {
+        "lines": 1686,
+        "size_cap": null
+      },
+      "scripts/check-impl-spans.py": {
+        "lines": 386,
+        "size_cap": null
+      },
+      "total_lines_in_scope": 10504
+    },
+    "python_suites": {
+      "suite_file_count": 19,
+      "all_pass_at_base": true,
+      "unittest_suite_count": 17,
+      "unittest_test_count": 1037,
+      "script_style_suites": {
+        "scripts/test_extract_m1_tools.py": "exit 0, prints its own change/addition summary",
+        "scripts/test_verify_m1_test_extraction.py": "exit 0, prints SUMMARY: 1/1 checks passed"
+      },
+      "shell_wrapper": {
+        "command": "bash scripts/test-verify-store-split.sh",
+        "exit_code": 0
+      },
+      "counts": {
+        "scripts/test_check_impl_spans.py": 24,
+        "scripts/test_classify_ratchet_prs.py": 54,
+        "scripts/test_gen_store_test_split.py": 83,
+        "scripts/test_move_store_items.py": 86,
+        "scripts/test_verify_cfg_boundary.py": 80,
+        "scripts/test_verify_source_size.py": 41,
+        "scripts/test_verify_store_extraction.py": 84,
+        "scripts/test_verify_store_index.py": 47,
+        "scripts/test_verify_store_move.py": 132,
+        "scripts/test_verify_store_move_populated.py": 104,
+        "scripts/test_verify_store_move_read_positions.py": 14,
+        "scripts/test_verify_store_move_scopes.py": 10,
+        "scripts/test_verify_store_move_stacked.py": 8,
+        "scripts/test_verify_store_split.py": 196,
+        "scripts/test_verify_store_split_suffix.py": 1,
+        "scripts/test_verify_suite_coverage.py": 49,
+        "scripts/test_verify_test_rename.py": 24
+      }
+    },
+    "complexity": {
+      "cc_convention": "1 per function + if/for/while/except/with/assert/IfExp + (len(BoolOp.values)-1) per and/or + 1 per comprehension clause + 1 per comprehension if",
+      "method": "pure stdlib ast; no compiler ran",
+      "functions_above_15": 48,
+      "per_file": {
+        "scripts/verify-store-split.py": {
+          "functions": 117,
+          "above_15": 25,
+          "max_cc": 138,
+          "worst": "_parse_items",
+          "worst_line": 906
+        },
+        "scripts/verify-store-move.py": {
+          "functions": 62,
+          "above_15": 9,
+          "max_cc": 58,
+          "worst": "verify",
+          "worst_line": 1420
+        },
+        "scripts/verify-store-move-names.py": {
+          "functions": 74,
+          "above_15": 6,
+          "max_cc": 37,
+          "worst": "_local_names",
+          "worst_line": 434
+        },
+        "scripts/move-store-items.py": {
+          "functions": 58,
+          "above_15": 6,
+          "max_cc": 83,
+          "worst": "build",
+          "worst_line": 1082
+        },
+        "scripts/check-impl-spans.py": {
+          "functions": 8,
+          "above_15": 2,
+          "max_cc": 46,
+          "worst": "impl_spans",
+          "worst_line": 225
+        }
+      },
+      "six_worst": [
+        {
+          "file": "scripts/verify-store-split.py",
+          "function": "_parse_items",
+          "line": 906,
+          "cc": 138
+        },
+        {
+          "file": "scripts/verify-store-split.py",
+          "function": "_verify_inherited_macro_scope",
+          "line": 2977,
+          "cc": 130
+        },
+        {
+          "file": "scripts/verify-store-split.py",
+          "function": "verify_tree",
+          "line": 3313,
+          "cc": 101
+        },
+        {
+          "file": "scripts/verify-store-split.py",
+          "function": "find_import_edges",
+          "line": 4322,
+          "cc": 97
+        },
+        {
+          "file": "scripts/verify-store-split.py",
+          "function": "_parse_use_item_metadata",
+          "line": 2744,
+          "cc": 96
+        },
+        {
+          "file": "scripts/verify-store-split.py",
+          "function": "_verify_macro_sensitive_order",
+          "line": 2247,
+          "cc": 87
+        }
+      ],
+      "mover_six": [
+        {
+          "function": "build",
+          "line": 1082,
+          "cc": 83
+        },
+        {
+          "function": "artifacts",
+          "line": 1433,
+          "cc": 33
+        },
+        {
+          "function": "_member",
+          "line": 585,
+          "cc": 24
+        },
+        {
+          "function": "_remove_intervals",
+          "line": 923,
+          "cc": 20
+        },
+        {
+          "function": "_render",
+          "line": 721,
+          "cc": 18
+        },
+        {
+          "function": "_context_lookup",
+          "line": 1387,
+          "cc": 16
+        }
+      ]
+    },
+    "text_ratchet": {
+      "predicate": "ast.Attribute with attr == 'text' over one ast.walk per file",
+      "per_file": {
+        "scripts/verify-store-split.py": 175,
+        "scripts/verify-store-move-names.py": 84,
+        "scripts/verify-store-move.py": 34,
+        "scripts/move-store-items.py": 19,
+        "scripts/test_verify_store_split.py": 5,
+        "scripts/gen_store_test_split_write.py": 36,
+        "scripts/verify-store-extraction.py": 44,
+        "scripts/check-impl-spans.py": 0
+      },
+      "three_entrypoints_plus_mover": 312,
+      "all_eight_files": 397
+    },
+    "size_ratchet": {
+      "commit": "c06725527",
+      "ceiling": 4500,
+      "ceiling_site": "scripts/verify-source-size.py:41",
+      "rows_are_caps": true,
+      "rule_7": "retired",
+      "rule_3_reminder": "retired",
+      "baseline_rows": 35,
+      "tsv_lines": 40,
+      "measured_files": 605,
+      "plain_mode": {
+        "command": "python3 -I scripts/verify-source-size.py --root . --baseline docs/features-api/source-size-baseline.tsv",
+        "exit_code": 0,
+        "output": "verify-source-size: OK (605 measured files, 35 baseline rows)"
+      },
+      "ci_mode_against_the_raise_commit": {
+        "command": "python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref c06725527^",
+        "exit_code": 1,
+        "why": "This fails on 35 rows because c06725527 itself raised them; that commit is the owner-approved exception, not a defect of the check.",
+        "sample_line": "FAIL: baseline row for scripts/verify-store-split.py raised from 4873 to 7309 since the merge base; a pull request cannot raise the baseline"
+      },
+      "this_change_edits_the_tsv": false
+    },
+    "workflow_wiring": {
+      "suite_file_count": 19,
+      "naive_predicate_residue_count": 6,
+      "naive_predicate_residue": [
+        "test_classify_ratchet_prs.py",
+        "test_extract_m1_tools.py",
+        "test_gen_store_test_split.py",
+        "test_verify_m1_test_extraction.py",
+        "test_verify_store_split.py",
+        "test-rustc-memory-guard.sh"
+      ],
+      "correct_predicate_residue_count": 3,
+      "correct_predicate_residue": [
+        "test_classify_ratchet_prs.py",
+        "test_gen_store_test_split.py",
+        "test-rustc-memory-guard.sh"
+      ],
+      "correct_predicate": "Read run: text, strip YAML comments, resolve every named bash scripts/test-*.sh to the scripts/test_*.py it invokes, union, then require every scripts/test_*.py to be in the union. Every `scripts/test-*.sh` must also appear in a `run:` block; the residue at `c06725527` under this predicate is exactly `test_classify_ratchet_prs.py`, `test_gen_store_test_split.py` and `test-rustc-memory-guard.sh`.",
+      "wrapper_resolved_suites": [
+        "test_extract_m1_tools.py",
+        "test_verify_m1_test_extraction.py",
+        "test_verify_store_split.py"
+      ],
+      "wrapper_wired_at": ".github/workflows/ci.yml:790",
+      "comment_can_satisfy_naive_predicate": true,
+      "comment_example": "# python3 -I scripts/test_fake_suite.py is only in a comment",
+      "self_reference_note": "scripts/test_workflow_wiring.py is itself a scripts/test_*.py and must appear in its own wiring list."
+    },
+    "ci": {
+      "test_job_line": 148,
+      "needs_list_lines": "151-160",
+      "needs_entries": 7,
+      "env_export_lines": "165-174",
+      "aggregator_loop_lines": "175-193",
+      "bracket_syntax_rule_at": "166-167",
+      "store_move_gate_step_lines": "838-849",
+      "store_move_gate_suites": 7,
+      "source_size_ratchet_job_line": 875,
+      "timeout_minutes_count": 1,
+      "ruleset_file": "scripts/main-ruleset.json",
+      "ruleset_required_contexts": [
+        "build (ubuntu-latest)",
+        "test (ubuntu)",
+        "gate-receipt",
+        "source-size-ratchet"
+      ],
+      "strict_required_status_checks_policy": false
+    },
+    "compatibility_receipt": {
+      "command": "python3 -I scripts/verify-store-move.py ci --base-ref 2811fab6d",
+      "exit_code": 0,
+      "commit_lines": 14,
+      "no_store_slice_lines": 12,
+      "ok_lines": [
+        "verify-store-move: OK (3180 base items conserved, 20 moved, 26 added, 14 changed)",
+        "verify-store-move: OK (3206 base items conserved, 153 moved, 401 added, 102 changed)"
+      ],
+      "frozen": "The two ok_lines are the frozen part of the criterion. The commit-line and no-store-slice counts rise with the branch and are not frozen.",
+      "move_commits": ["b1d6e95f7", "8627d62a5"],
+      "moves_covered": 173
+    },
+    "gate_surfaces": {
+      "success_line_format": "verify-store-move: OK (<N> base items conserved, <M> moved, <A> added, <C> changed)",
+      "failure_line_format": "FAIL: <label>: <detail>",
+      "missing_python_file_exit_code": 2,
+      "missing_python_file_message": "can't open file '<path>': [Errno 2] No such file or directory",
+      "test_e_missing_exit_code": 1,
+      "grep_c_trap": "grep -c exits 0 when the count is 1 and exits 1 when the count is 0. Read the count, never the exit code.",
+      "semantic_oracle_flag_at_base": {
+        "command": "python3 -I scripts/verify-store-move.py verify --semantic-oracle /dev/null",
+        "exit_code": 2,
+        "output": "verify-store-move.py: error: unrecognized arguments: --semantic-oracle /dev/null"
+      },
+      "labels_that_exist_for_trait_rules": ["trait import", "trait lost"],
+      "trait_scope_label_emitted_by_nothing": true,
+      "trait_scope_single_hit": "scripts/test_verify_store_move_scopes.py:193 (a docstring)"
+    },
+    "measured_defect_evidence": {
+      "A6_three_hop_glob_miss": {
+        "shape": "c declares trait First; b holds use super::c::*; a holds use super::b::*; m0 holds use super::a::*;",
+        "measured": [
+          "m0 globs: ['store::ladybug::a']",
+          "lookup First in m0: set()",
+          "lookup First one hop from c's parent (b): {'store::ladybug::c::First'}"
+        ],
+        "site": "scripts/verify-store-move-names.py:1025 lookup(..., depth=2)"
+      },
+      "A3_A4_raw_spelling_in_the_key": {
+        "fixture": "src/store/ladybug.rs holding `pub fn r#type() -> u8 { 1 }` and `pub struct S { pub r#match: u8 }`",
+        "command": "python3 -I scripts/verify-store-split.py inventory --root <fixture> --out /tmp/raw.json",
+        "exit_code": 0,
+        "items": ["fn:store::ladybug::r#type", "struct:store::ladybug::S"]
+      },
+      "F1_already_satisfied": {
+        "fixture": "src/store/ladybug.rs holding `use self::*;`",
+        "command": "python3 -I scripts/verify-store-split.py inventory --root <fixture> --out /tmp/f1.json",
+        "exit_code": 1,
+        "output": "error: malformed use declaration at src/store/ladybug.rs:1",
+        "move_gate_wrapper": "verify-store-move.py main converts the same raise to FAIL: <message>",
+        "tests": [
+          "scripts/test_verify_store_split.py:3517",
+          "scripts/test_verify_store_split.py:3716",
+          "scripts/test_verify_store_split.py:3919",
+          "scripts/test_verify_store_split.py:7111"
+        ]
+      },
+      "mover_gate_accesses": {
+        "occurrences": 13,
+        "lines": 11,
+        "lines_holding_them": [
+          197, 517, 578, 582, 1032, 1067, 1070, 1072, 1491, 1508, 1535
+        ],
+        "binding": "scripts/move-store-items.py:195",
+        "note": "grep -o gives 13; grep -c gives 11, because two lines hold two each."
+      },
+      "names_proxy": {
+        "binding_line": 167,
+        "last_alias_line": 197,
+        "alias_count": 30,
+        "names_occurrences_in_file": 31,
+        "load_names": "151-164"
+      },
+      "measured_ranges_at_base": {
+        "scripts/verify-store-split.py:_parse_items": "906-1436",
+        "scripts/verify-store-split.py:_parse_items.record": "924-974",
+        "scripts/verify-store-split.py:_parse_items.record_inner": "976-987",
+        "scripts/verify-store-split.py:_verify_inherited_macro_scope": "2977-3310",
+        "scripts/verify-store-split.py:verify_tree": "3313-3697",
+        "scripts/verify-store-split.py:_is_path_attribute": "4131-4147",
+        "scripts/verify-store-split.py:_find_path_attributes": "4150-4166",
+        "scripts/verify-store-split.py:_strict_json_object": "1714-1720",
+        "scripts/verify-store-move.py:verify": "1420-1579",
+        "scripts/verify-store-move.py:_verify_range": "1753-1843",
+        "scripts/verify-store-move.py:_verify_commits": "1863-1889",
+        "scripts/verify-store-move.py:main": "1902-1934",
+        "scripts/verify-store-move.py:_load_names": "151-164",
+        "scripts/verify-store-move.py:_strict_object": "200-206",
+        "scripts/verify-store-move.py:_scan": "320-324",
+        "scripts/verify-store-move-names.py:_Scope": "932-1063",
+        "scripts/verify-store-move-names.py:lookup": "1025-1032",
+        "scripts/verify-store-move-names.py:_trait_failures": "1288-1384",
+        "scripts/verify-store-move-names.py:_resident_name_failures": "1559-1601",
+        "scripts/verify-store-move-names.py:_called_names": "1260-1273",
+        "scripts/verify-store-move-names.py:_method_sensitive": "879-893",
+        "scripts/move-store-items.py:_strict_object": "200-206",
+        "scripts/move-store-items.py:_scan": "407-411",
+        "scripts/move-store-items.py:build": "1082-1376",
+        "scripts/check-impl-spans.py:tokenize": "135-212",
+        "scripts/check-impl-spans.py:impl_spans": "225-351",
+        "scripts/check-impl-spans.py:helper_range": "57-132",
+        "scripts/verify-store-extraction.py:_scan": "521-536"
+      },
+      "git_helpers_in_verify_store_move": {
+        "count": 11,
+        "span": "1582-1750",
+        "names": [
+          "_git",
+          "_name_status",
+          "_archive",
+          "_head_files",
+          "_retained_markers",
+          "_nested_mod_rs",
+          "_store_touched",
+          "_sibling_failures",
+          "_module_set",
+          "_destination_module",
+          "_reland_failures"
+        ],
+        "note": "Eleven, not twelve: _verify_range starts at 1753 and is outside the span."
+      },
+      "store_root": {
+        "src/store/ladybug.rs_lines": 933,
+        "use_lines": 226,
+        "mod_lines": 39,
+        "layout_config": "docs/features-api/store-layout.json root_max_lines 1200, module_max_lines 2000 by default",
+        "layout_gate": {
+          "command": "python3 -I scripts/verify-store-split.py layout --root . --enforce --enforce-cycles --config docs/features-api/store-layout.json",
+          "exit_code": 0,
+          "files": 236,
+          "violations": 0
+        }
+      },
+      "area_files_for_E3": {
+        "src/store/ladybug/generations.rs": 1899,
+        "src/store/ladybug/action_batch.rs": 1888,
+        "module_max_lines": 2000,
+        "headroom": [101, 112]
+      },
+      "rust_toolchain": {
+        "file": "rust-toolchain.toml",
+        "channel": "1.100.0",
+        "profile": "minimal",
+        "components": ["rustfmt", "clippy"],
+        "rust_analyzer_present": false
+      }
+    }
+  },
+  "architecture_decision": {
+    "signoff_id": "ARCH-1",
+    "chosen": "hybrid",
+    "chosen_shape": "Layer 1 is an offline standard-library Python gate made sound by construction where it can be, and fail-closed where it cannot read. Layer 2 is a compiler oracle behind it, and it is the only thing that can clear a Layer 1 refusal.",
+    "alternatives": [
+      {
+        "id": "issue_option_A",
+        "shape": "Retire the hand-written name resolution for populated moves and ask cargo check.",
+        "buys": "The gate stops guessing at names.",
+        "why_not": "Compilation proves a move compiles, not that it resolves the same target: the A1/B1/P1/P3 family is a rebind that still compiles. It also puts every local run behind a compiler and a cargo failure names no moved item, so a refusal loses its file:line."
+      },
+      {
+        "id": "issue_option_C",
+        "shape": "A fail-closed stopgap of about 200 lines that refuses any move into a base-populated module.",
+        "buys": "Sound, small, and it stops the one-defect-per-week pace.",
+        "why_not": "It converts every populated move into a refusal, which is a false refusal by construction, and moving use items into populated modules is the remaining split work."
+      },
+      {
+        "id": "small_targeted_fix",
+        "shape": "Patch the five reachable false passes and the one false refusal in place, with no new package and no compiler.",
+        "buys": "Cheapest; closes A1, A2, A6, P1, P3.",
+        "why_not": "Leaves B1 with no exit, because a type-level question cannot be settled in Python, and the one-escape-per-round rate resumes. It is the hybrid's Layer 1, not its rival."
+      },
+      {
+        "id": "hybrid",
+        "shape": "Layer 1 offline stdlib gate plus Layer 2 compiler oracles.",
+        "buys": "Closes both directions: the five false passes by construction, the one false refusal by receipt.",
+        "why_not": "chosen"
+      }
+    ]
+  },
+  "owner_signoff_defaults": {
+    "item_count": 6,
+    "items": ["ARCH-1", "Q2", "Q4", "Q7", "Q8", "Q10"],
+    "ARCH-1": {
+      "proposed_default": "hybrid",
+      "if_overridden_to_option_A": "T1.3, T1.4, T1.10 and T2.10 are cancelled, verify-store-move-names.py is retired for populated moves, and A1/B1/P1/P3 are recorded as closed-by-compilation with the rebind gap named in the design's section 9.",
+      "if_overridden_to_option_C": "T1.3, T1.4 and T1.6 collapse into one ~200-line task and Track 1 is three tasks."
+    },
+    "Q2": {
+      "proposed_default": "python3 -I scripts/verify-store-move.py ci --base-ref 2811fab6d is the mandatory non-vacuous compatibility receipt, and no replay subcommand is added.",
+      "measured_support": "exit 0, 14 commit lines, 12 no-store-slice lines, both OK lines byte-identical.",
+      "if_overridden": "Track 1 ships without a compatibility receipt and the design's section 9 records the gap."
+    },
+    "Q4": {
+      "proposed_default": "2500-line ceiling binds every newly created test file and every file produced by splitting test_verify_store_move_populated.py; new hardening tests go in a dedicated sibling suite; the two grandfathered suites are left alone because their rows are caps after #1036; the split of test_verify_store_split.py is out of scope.",
+      "if_overridden": "Track 2 absorbs the split as its own task before C3 can close."
+    },
+    "Q7": {
+      "proposed_default": "fixture_compile_oracle.py, scip_decode.py and scip_oracle.py live in scripts/store_oracle/, keeping scripts/store_verify/ standard-library only and compiler-free by directory boundary, enforced by an AST test.",
+      "if_overridden": "The shape becomes store_verify/layer2/ and the invariant is restated per subpackage."
+    },
+    "Q8": {
+      "proposed_default": "Receipts carry tagged base_tree and head_tree strings, git:<40-hex> or digest:<64-hex>, both enforced by exact match with exit 2 on mismatch.",
+      "if_overridden": "T1.6's end-to-end receipt assertion is dropped and the design's section 9 gains the residual."
+    },
+    "Q10": {
+      "proposed_default": "Clearance is restricted to the labels the gate emits for name and trait resolution: trait import, trait lost, opaque scope, macro expansion.",
+      "measured_support": "grep -rn 'trait scope' scripts/ prints one hit, a docstring at test_verify_store_move_scopes.py:193, so no rule emits it.",
+      "if_overridden_toward_trait_scope": "One task adds the rule that emits it and the frozen label count becomes 37 rather than 36.",
+      "if_overridden_toward_every_rule": "The allowlist becomes documentation and P1's and P3's clearance paths lose their fail-closed guarantee."
+    }
+  },
+  "tracks": {
+    "track_1": {
+      "purpose": "Closes the false passes and the false refusals. Critical path. Mergeable and useful on its own.",
+      "task_count": 10,
+      "tasks": [
+        "T1.1",
+        "T1.2",
+        "T1.3",
+        "T1.4",
+        "T1.5",
+        "T1.6",
+        "T1.7",
+        "T1.8",
+        "T1.9",
+        "T1.10"
+      ],
+      "blocks_track_2": false
+    },
+    "track_2": {
+      "purpose": "Refactoring, package split, complexity, modularisation and receipt work. Closes no verdict and never blocks Track 1.",
+      "task_count": 11,
+      "tasks": [
+        "T2.1",
+        "T2.2",
+        "T2.3",
+        "T2.4",
+        "T2.5",
+        "T2.6",
+        "T2.7",
+        "T2.8",
+        "T2.9",
+        "T2.10",
+        "T2.11"
+      ],
+      "blocks_track_1": false
+    },
+    "task_total": 21,
+    "previous_revision_task_total": 35
+  },
+  "defect_coverage": {
+    "confirmed_count": 21,
+    "parked_count": 9,
+    "item_total": 30,
+    "homed_in_a_task": 25,
+    "refused_with_evidence": 4,
+    "deferred_with_reason": 1,
+    "homes": {
+      "A1": ["T1.3"],
+      "A2": ["T1.3"],
+      "A3": ["T1.10", "T2.10"],
+      "A4": ["T1.10", "T2.10"],
+      "A5": ["T1.10", "T2.10"],
+      "A6": ["T1.3"],
+      "A7": ["T2.10"],
+      "B1": ["T1.6"],
+      "B2": ["T1.2"],
+      "B3": ["T1.5"],
+      "C1": ["T2.4", "T2.5"],
+      "C2": ["T2.2"],
+      "C3": ["T2.1", "T2.7", "T2.8"],
+      "C4": ["T2.6"],
+      "D1": ["T1.9"],
+      "D2": ["T1.5"],
+      "D3": ["T2.2"],
+      "E1": ["T1.8"],
+      "E2": ["T1.8"],
+      "E3": ["deferred"],
+      "F1": ["refused"],
+      "P1": ["T1.4"],
+      "P2": ["refused"],
+      "P3": ["T1.4"],
+      "P4": ["T1.5"],
+      "P5": ["refused"],
+      "P6": ["T1.9"],
+      "P7": ["T2.9"],
+      "P8": ["T2.11"],
+      "P9": ["refused"]
+    }
+  },
+  "refuted_items": {
+    "F1": {
+      "verdict": "already satisfied at base_commit",
+      "evidence": "A fixture holding `use self::*;` gives `error: malformed use declaration at src/store/ladybug.rs:1` with exit 1 from the inventory CLI, and the move gate's main converts the same raise to FAIL: <message>. Tests assert the message at test_verify_store_split.py:3517, :3716, :3919 and the table at :7111.",
+      "what_remains": "The language claim that those forms are invalid Rust is unproven without a compiler. That is D2, carried by T1.5."
+    },
+    "P2": {
+      "verdict": "refuted",
+      "evidence": "Every #[path] attribute aborts the scan at verify-store-split.py:1565-1570 before an item is parsed. Control exit 0; no-op redirection, alternate redirection and nested redirection all exit 1 with FAIL: unsupported #[path] attribute at <file>:1."
+    },
+    "P5": {
+      "verdict": "refuted",
+      "evidence": "verify-cfg-boundary.py:_walk_file_uses reads tokens, so a use inside a macro_rules! body is still found: that form exits 1 at line 3, include! is refused at :272, and the one escaping form is a qualified path expression which cannot compile in a production build when the module is #[cfg(test)]-gated."
+    },
+    "P9": {
+      "verdict": "refuted",
+      "evidence": "The wider use super::*; new-module case refuses: the parent's alias places the trait in the new module's scope, _in_scope follows the glob, _trait_failures names it, and a control differing only by the missing glob exits 0."
+    }
+  },
+  "deferred_items": {
+    "E3": {
+      "verdict": "deferred with reason",
+      "reason": "generations.rs is 1899 lines and action_batch.rs 1888 against module_max_lines 2000, so 101 and 112 lines of headroom. Headroom is a budget fact, not a defect, and #1036 has just moved every size limit, so a task now would edit nothing.",
+      "trigger": "Re-measure both files when the Rust 2024 reformat PR lands, and compare against module_max_lines again at that point."
+    }
+  },
+  "prs": [
+    {
+      "id": "PR-1",
+      "order": 1,
+      "track": 0,
+      "tasks": [],
+      "contents": "This spec, this plan and this contract.",
+      "merge_gate": "python3 -m json.tool on the contract exits 0; prettier --check clean on all three; git status --porcelain names only the three files; touches no .py and no .rs, so no gate can move.",
+      "rollback": "Independently revertible at any time. Nothing depends on it."
+    },
+    {
+      "id": "PR-2",
+      "order": 2,
+      "track": 1,
+      "tasks": ["T1.1"],
+      "contents": "The rust-analyzer spike and its receipt.",
+      "merge_gate": "The spike's commands and transcript are recorded in milestones[0].spike, including the resolved version or the failure text; milestones[0].spike.status_at_base is one of available, unavailable, fallback_channel_required.",
+      "rollback": "Revert alone. Docs only, no code."
+    },
+    {
+      "id": "PR-3",
+      "order": 3,
+      "track": 1,
+      "tasks": ["T1.2", "T1.3", "T1.4", "T1.10"],
+      "contents": "The verdict closures and the raw-identifier guard.",
+      "merge_gate": "Every edit inside scripts/; the hardening suite green; the compatibility receipt exits 0 with both OK lines byte-identical; git diff --name-only names no .rs file and not docs/features-api/source-size-baseline.tsv.",
+      "rollback": "Revert the branch. Independently revertible while PR-4 has not landed."
+    },
+    {
+      "id": "PR-4",
+      "order": 4,
+      "track": 1,
+      "tasks": ["T1.5", "T1.6", "T1.7"],
+      "contents": "Layer 2 and its CI job.",
+      "merge_gate": "Captures an oracle receipt on a store-touching delta, uploads it, and the store-move-oracle result reaches the aggregator as success. If the spike failed: T1.5 only and the job is not created.",
+      "rollback": "Revert alone: it adds files and one job and edits no rule. The aggregator edit is a single commit at the end of the PR."
+    },
+    {
+      "id": "PR-5",
+      "order": 5,
+      "track": 1,
+      "tasks": ["T1.8", "T1.9"],
+      "contents": "CI wiring and the controls.",
+      "merge_gate": "test_workflow_wiring.py red before the wiring and green after; every scripts/test_*.py and every scripts/test-*.sh present in a run: block, read from run: text with comments stripped and wrappers resolved; controls pass.",
+      "rollback": "Revert alone. The suites it wires stay wired through the wrapper script."
+    },
+    {
+      "id": "PR-6",
+      "order": 6,
+      "track": 2,
+      "tasks": ["T2.1", "T2.2", "T2.3", "T2.11"],
+      "contents": "Package, dedupe, inventory extraction, commit predicate.",
+      "merge_gate": "Layering suite green; no duplicate loader and no duplicate strict-JSON helper remains, counted by AST; the compatibility receipt still exits 0.",
+      "rollback": "Revert the branch."
+    },
+    {
+      "id": "PR-7",
+      "order": 7,
+      "track": 2,
+      "tasks": ["T2.4", "T2.5"],
+      "contents": "Complexity ratchet and drain.",
+      "merge_gate": "The checker green with the exemption file emptied monotonically: one row removed per commit, never re-added.",
+      "rollback": "Revert the branch; the checker and the exemptions move together."
+    },
+    {
+      "id": "PR-8",
+      "order": 8,
+      "track": 2,
+      "tasks": ["T2.6", "T2.7", "T2.8", "T2.9", "T2.10"],
+      "contents": "Mover boundary, proxy deletion, suite split, receipts, the token migration.",
+      "merge_gate": "The mover imports only the four named modules; verify-store-move-names.py is a shim and present; the split suites green; the T1.10 guard is removed only in the commit that lands Token.name.",
+      "rollback": "Revert the branch. T2.7 is the only irreversible-looking step and it is safe because the file becomes a shim and three tests fail if it goes absent."
+    }
+  ],
+  "open_pr_interactions": {
+    "1032": {
+      "title": "feat(lbug): upgrade LadybugDB 0.23.1 to 0.24.1 (storage v53 to v55)",
+      "state": "draft, open",
+      "files": [
+        ".github/workflows/ci.yml",
+        ".github/workflows/nightly.yml",
+        ".github/workflows/release.yml",
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates/ontobug/Cargo.toml",
+        "docs/features-api/source-size-baseline.tsv",
+        "src/store/ladybug/checkpoint_latch_tests.rs",
+        "src/store/ladybug/wal_recovery.rs",
+        "src/store/ladybug/wal_semantic_loss.rs",
+        "src/store/wal_accounting.rs",
+        "src/store/wal_accounting/tests.rs"
+      ],
+      "interaction": "The only collision that matters. It edits ci.yml, and PR-4 and PR-5 also edit ci.yml. Land it first. Its source-size-baseline.tsv hunk deletes a row; this change never edits that file, so the row deletion cannot conflict."
+    },
+    "1034": {
+      "title": "build(edition): move the workspace to Rust 2024 and reformat",
+      "state": "draft, open",
+      "files": "313 files, mostly src/store/**, plus the edition string in gen_store_test_split_write.py and move-store-items.py",
+      "source_size_ratchet": "passes in 34s on its head after #1036 raised the rows",
+      "still_failing": ["staged-production"],
+      "pending_not_failing_when_last_checked": [
+        "test (ubuntu, shard 2)",
+        "test (ubuntu, shard 3)"
+      ],
+      "check_state_note": "Read live on 2026-12-26: source-size-ratchet passes in 34s, staged-production fails, ubuntu test shards 2 and 3 are pending (shards 1 and 4 pass), and no check named bare test (ubuntu) exists in the run. Refresh at execution time.",
+      "interaction": "Nothing in this change depends on it and it touches no Python semantics, so either order works. It does invalidate the two area file line counts in E3, which is why E3 is a deferral with a re-measure rather than a task."
+    },
+    "1036": {
+      "title": "chore(ratchet): raise source-size limits by 50% and make them caps",
+      "state": "MERGED as c06725527",
+      "consequence": "A baseline row is a cap; rule 7 and the rule 3 reminder are retired; CEILING is 4500. No task in this change lowers a row, and no acceptance criterion says a row equals its file."
+    }
+  },
+  "tasks": [
+    {
+      "id": "T1.1",
+      "track": 1,
+      "pr": "PR-2",
+      "defects": [],
+      "purpose": "First task of the change. Decide whether the compiler layer exists.",
+      "files_created": [
+        "docs/superpowers/plans/2026-12-26-issue-1033-spike-receipt.md"
+      ],
+      "files_modified": [
+        "docs/superpowers/plans/2026-12-26-issue-1033-eval-contract.json"
+      ],
+      "code_touched": false,
+      "red": "rustup component list --toolchain 1.100.0 | grep -c 'rust-analyzer.*(installed)' (counts only lines marked installed; the count is recorded verbatim when T1.1 runs), or rustup is absent; either is the finding that no compiler layer is installed today.",
+      "green": "rustup toolchain install 1.100.0 --profile minimal --component rust-analyzer exits 0 and rust-analyzer --version prints a version.",
+      "acceptance": [
+        "milestones[0].spike.status_at_base recorded",
+        "receipt last line names the same value",
+        "git diff --name-only names only the two files"
+      ],
+      "fallback": "Install a separate channel inside the store-move-oracle job only, never editing rust-toolchain.toml; if declined, T1.6 and T1.7 are cancelled and B1 becomes a residual."
+    },
+    {
+      "id": "T1.2",
+      "track": 1,
+      "pr": "PR-3",
+      "defects": ["B2"],
+      "files_modified": [
+        "scripts/check-impl-spans.py",
+        "scripts/test_check_impl_spans.py",
+        "scripts/test_verify_store_move.py"
+      ],
+      "baseline_ranges": {
+        "tokenize": "135-212",
+        "helpers": "57-132"
+      },
+      "red": "AssertionError: 2 modules define tokenize: ['scripts/check-impl-spans.py', 'scripts/verify-store-split.py']",
+      "green": "Ran 25 tests, OK; the span listing byte-identical to base",
+      "acceptance": [
+        "grep -c 'def tokenize' scripts/check-impl-spans.py prints 0",
+        "grep -c 'def tokenize' scripts/verify-store-split.py prints 1",
+        "no .tsv in the diff"
+      ]
+    },
+    {
+      "id": "T1.3",
+      "track": 1,
+      "pr": "PR-3",
+      "defects": ["A6", "A1", "A2"],
+      "files_created": ["scripts/test_verify_store_move_hardening.py"],
+      "files_modified": [
+        "scripts/verify-store-move-names.py",
+        "scripts/test_verify_store_move_scopes.py"
+      ],
+      "baseline_ranges": {
+        "lookup": "1025-1032",
+        "_Scope": "932-1063",
+        "_trait_failures": "1288-1384"
+      },
+      "red": "AssertionError: set() != {'store::ladybug::c::First'} and AssertionError: 'trait import' not found in 'verify-store-move: OK (5 base items conserved, 1 moved, 0 added, 0 changed)'",
+      "green": "hardening suite OK; 132 / 104 / 10 tests OK; compatibility receipt exit 0 with both OK lines byte-identical",
+      "acceptance": [
+        "five suites OK",
+        "both OK lines match measured_baseline.compatibility_receipt.ok_lines",
+        "grep -c 'def lookup.*depth=2' scripts/verify-store-move-names.py prints 0 (the opaque_globs counter at :1038 is T1.4's)",
+        "no .tsv in the diff"
+      ]
+    },
+    {
+      "id": "T1.4",
+      "track": 1,
+      "pr": "PR-3",
+      "defects": ["P1", "P3"],
+      "files_modified": [
+        "scripts/verify-store-move-names.py",
+        "scripts/test_verify_store_move_hardening.py"
+      ],
+      "baseline_ranges": {
+        "opaque_net": "1100-1122",
+        "opaque_condition": "1107",
+        "opaque_globs": "1038-1063",
+        "_called_names": "1260-1273",
+        "_method_sensitive": "879-893"
+      },
+      "red": "AssertionError: 'opaque scope' not found in 'verify-store-move: OK (5 base items conserved, 1 moved, 0 added, 0 changed)', and the macro form exits 0 where its direct-call twin exits 1",
+      "green": "both labels emitted; compatibility receipt byte-identical",
+      "acceptance": [
+        "both labels emitted by a rule",
+        "Q10 allowlist is a subset of the emitted label population",
+        "receipt byte-identical"
+      ]
+    },
+    {
+      "id": "T1.5",
+      "track": 1,
+      "pr": "PR-4",
+      "defects": ["D2", "B3", "P4"],
+      "files_created": [
+        "scripts/store_oracle/fixture_compile_oracle.py",
+        "scripts/store_oracle/__init__.py",
+        "scripts/test_fixture_compile_oracle.py"
+      ],
+      "files_modified": ["scripts/test_verify_store_move.py"],
+      "needs_compiler": "rustc only, so it lands whether or not the spike passes",
+      "red": "test_every_scope_fixture_compiles cannot hold with the current corpus: test_verify_store_move_scopes.py has 42 lines containing trait and 0 containing impl, so no fixture is compilable Rust for trait resolution",
+      "green": "every fixture outcome is parsed; the use self::*; fixtures are rejected by the compiler with its own message",
+      "acceptance": [
+        "test -e scripts/store_oracle/fixture_compile_oracle.py exits 0",
+        "test -e scripts/store_verify exits 1 (the Layer 1 package does not exist yet); the Q7 boundary test is created by T2.1 in scripts/test_store_verify_layering.py",
+        "B3 stated in the suite docstring"
+      ]
+    },
+    {
+      "id": "T1.6",
+      "track": 1,
+      "pr": "PR-4",
+      "defects": ["B1"],
+      "files_created": [
+        "scripts/store_oracle/scip_decode.py",
+        "scripts/store_oracle/scip_oracle.py",
+        "scripts/scip_oracle_main.py",
+        "scripts/test_scip_oracle.py"
+      ],
+      "files_modified": ["scripts/verify-store-move.py"],
+      "gated_on": "T1.1",
+      "red": "verify-store-move.py: error: unrecognized arguments: --semantic-oracle /dev/null, exit 2",
+      "green": "the flag is recognised; a matching receipt clears a trait import refusal; a foreign base_tree exits 2; a receipt clearing stale change exits 2",
+      "acceptance": [
+        "flag in --help",
+        "Q8 tree identity enforced with exit 2",
+        "Q10 allowlist exactly four labels"
+      ]
+    },
+    {
+      "id": "T1.7",
+      "track": 1,
+      "pr": "PR-4",
+      "defects": [],
+      "files_modified": [".github/workflows/ci.yml"],
+      "red": "AssertionError: store-move-oracle is not in the test job's needs: ['test-shards', 'formal', 'capability-ledger', 'staged-production', 'remediation-evals', 'scripts', 'source-size-ratchet']",
+      "green": "eight needs entries, eight env exports, eight loop entries, bracket syntax throughout, the job has timeout-minutes",
+      "acceptance": [
+        "needs, env and loop each hold eight entries",
+        "the two new strings match exactly",
+        "the aggregator edit is the last commit of PR-4"
+      ]
+    },
+    {
+      "id": "T1.8",
+      "track": 1,
+      "pr": "PR-5",
+      "defects": ["E1", "E2"],
+      "files_created": ["scripts/test_workflow_wiring.py"],
+      "files_modified": [".github/workflows/ci.yml"],
+      "red": "AssertionError: 3 test files run by no workflow: ['test_classify_ratchet_prs.py', 'test_gen_store_test_split.py', 'test-rustc-memory-guard.sh']",
+      "green": "reachability residue empty",
+      "acceptance": [
+        "suite OK",
+        "residue empty",
+        "the predicate reads run: text with comments stripped and wrappers resolved",
+        "test_workflow_wiring.py is in its own wiring list"
+      ]
+    },
+    {
+      "id": "T1.9",
+      "track": 1,
+      "pr": "PR-5",
+      "defects": ["D1", "P6"],
+      "files_modified": [
+        "scripts/test_verify_store_move_scopes.py",
+        "scripts/test_verify_store_move.py",
+        "scripts/test_verify_store_move_hardening.py"
+      ],
+      "red": "AssertionError: trait import has no passing control; and grep -c 'stale change' scripts/test_verify_store_move.py prints 0",
+      "green": "each allowlisted label has a passing control and a failing case; the stale change fixture asserts FAIL: stale change: <key> still has its base hash",
+      "acceptance": ["controls pass", "stale change asserted", "both suites OK"]
+    },
+    {
+      "id": "T1.10",
+      "track": 1,
+      "pr": "PR-3",
+      "defects": ["A3", "A4", "A5"],
+      "files_modified": [
+        "scripts/verify-store-split.py",
+        "scripts/test_verify_store_move_hardening.py"
+      ],
+      "baseline_ranges": {
+        "_is_path_attribute": "4131-4147",
+        "_find_path_attributes": "4150-4166",
+        "path_check_call_site": "1565-1570"
+      },
+      "red": "inventory accepts a fixture holding r#type with exit 0 and records the key fn:store::ladybug::r#type",
+      "green": "exit 1 with raw identifier at src/store/ladybug.rs:1: r#type",
+      "acceptance": [
+        "fixture refused with the message and exit 1",
+        "src/store unaffected",
+        "receipt byte-identical",
+        "the guard is removed only by T2.10"
+      ]
+    },
+    {
+      "id": "T2.1",
+      "track": 2,
+      "pr": "PR-6",
+      "defects": ["C3"],
+      "files_created": [
+        "scripts/store_verify/__init__.py",
+        "scripts/store_verify/constants.py",
+        "scripts/test_store_verify_layering.py"
+      ],
+      "files_modified": [
+        "scripts/verify-store-move.py",
+        "scripts/verify-store-move-names.py",
+        "scripts/verify-store-split.py",
+        "scripts/move-store-items.py",
+        "scripts/check-impl-spans.py"
+      ],
+      "red": "AssertionError: verify-store-move.py does not import store_verify, and the ordering guard is AssertionError: verify-store-move.py imports store_verify before it sets sys.path",
+      "green": "five entrypoints bootstrap first and import the package; layering suite OK",
+      "acceptance": [
+        "six names in constants.py",
+        "no ModuleNotFoundError in any entrypoint run",
+        "no suite regresses"
+      ]
+    },
+    {
+      "id": "T2.2",
+      "track": 2,
+      "pr": "PR-6",
+      "defects": ["C2", "D3"],
+      "files_created": [
+        "scripts/store_verify/json_util.py",
+        "scripts/store_verify/test_harness.py"
+      ],
+      "files_modified": [
+        "scripts/verify-store-move.py",
+        "scripts/move-store-items.py",
+        "scripts/verify-store-split.py",
+        "scripts/test_verify_store_move.py",
+        "scripts/test_verify_store_move_scopes.py",
+        "scripts/test_verify_store_move_populated.py",
+        "scripts/test_verify_store_move_stacked.py",
+        "scripts/test_verify_store_move_read_positions.py",
+        "scripts/test_move_store_items.py"
+      ],
+      "baseline_ranges": {
+        "verify-store-move.py:_strict_object": "200-206",
+        "move-store-items.py:_strict_object": "200-206",
+        "verify-store-split.py:_strict_json_object": "1714-1720"
+      },
+      "red": "AssertionError: 3 strict JSON helpers: ['verify-store-move.py:200', 'move-store-items.py:200', 'verify-store-split.py:1714'] and seven loader sites",
+      "green": "counts 0, 0, 1 in the harness only",
+      "acceptance": [
+        "duplicate-key negative control still fails as before",
+        "every suite OK",
+        "receipt exits 0"
+      ]
+    },
+    {
+      "id": "T2.3",
+      "track": 2,
+      "pr": "PR-6",
+      "defects": [],
+      "files_created": [
+        "scripts/store_verify/parser.py",
+        "scripts/test_store_verify_parser.py"
+      ],
+      "files_modified": ["scripts/verify-store-split.py"],
+      "anchor": "def _parse_items through its raise VerifierError(f\"unsupported top-level item \u2026\") tail, baseline 906-1436",
+      "anchor_note": "record_inner ends at 976-987 and is not the end of the function; an anchor stopping there leaves 449 lines behind",
+      "red": "AssertionError: parser.py does not hold _parse_items",
+      "green": "the manifest is byte-identical before and after",
+      "acceptance": [
+        "manifests byte-identical",
+        "_parse_items absent from verify-store-split.py",
+        "196 / 84 tests OK",
+        "file under its cap"
+      ]
+    },
+    {
+      "id": "T2.4",
+      "track": 2,
+      "pr": "PR-7",
+      "defects": ["C1"],
+      "files_created": [
+        "scripts/store_verify/cc_check.py",
+        "scripts/test_store_verify_cc.py",
+        "docs/features-api/store-verify-cc-exemptions.tsv"
+      ],
+      "files_modified": [".github/workflows/ci.yml"],
+      "red": "AssertionError: expected 48 functions above 15, got 0",
+      "green": "48 functions above 15; per file 25/9/6/6/2; worst 138/130/101/58/46",
+      "acceptance": [
+        "the five measured numbers reproduce",
+        "one exemption row per offending function",
+        "wired in CI",
+        "no .rs and no size-baseline .tsv in the diff"
+      ]
+    },
+    {
+      "id": "T2.5",
+      "track": 2,
+      "pr": "PR-7",
+      "defects": ["C1"],
+      "files_modified": [
+        "scripts/verify-store-split.py",
+        "scripts/verify-store-move.py",
+        "scripts/verify-store-move-names.py",
+        "scripts/move-store-items.py",
+        "scripts/check-impl-spans.py",
+        "docs/features-api/store-verify-cc-exemptions.tsv"
+      ],
+      "red": "AssertionError: 48 exemptions remain",
+      "green": "zero exemptions, every suite OK, receipt byte-identical",
+      "acceptance": [
+        "exemption count monotonically non-increasing, one row per commit",
+        "no file grows past its cap",
+        "receipt identical"
+      ]
+    },
+    {
+      "id": "T2.6",
+      "track": 2,
+      "pr": "PR-8",
+      "defects": ["C4"],
+      "files_modified": [
+        "scripts/move-store-items.py",
+        "scripts/test_store_verify_layering.py"
+      ],
+      "baseline_ranges": {
+        "GATE binding": "195",
+        "GATE access lines": [
+          197, 517, 578, 582, 1032, 1067, 1070, 1072, 1491, 1508, 1535
+        ]
+      },
+      "red": "AssertionError: GATE is bound at module level from a _load(...) call; AssertionError: 13 GATE. attribute accesses remain",
+      "green": "0 occurrences; mover imports {constants, lexer, parser, json_util}; 86 tests OK",
+      "acceptance": [
+        "grep -o 'GATE\\.' | wc -l prints 0",
+        "import set is the four names"
+      ]
+    },
+    {
+      "id": "T2.7",
+      "track": 2,
+      "pr": "PR-8",
+      "defects": ["C3"],
+      "files_modified": [
+        "scripts/verify-store-move.py",
+        "scripts/verify-store-move-names.py",
+        "scripts/test_store_verify_layering.py"
+      ],
+      "baseline_ranges": {
+        "_load_names": "151-164",
+        "NAMES block": "167-197",
+        "alias count": 30
+      },
+      "red": "AssertionError: 30 NAMES aliases remain; AssertionError: _load_names is still bound",
+      "green": "0 NAMES occurrences; the names entrypoint is a shim and present",
+      "acceptance": [
+        "grep -c 'NAMES' prints 0",
+        "test -e scripts/verify-store-move-names.py exits 0",
+        "five entrypoints still run under -I"
+      ]
+    },
+    {
+      "id": "T2.8",
+      "track": 2,
+      "pr": "PR-8",
+      "defects": ["C3"],
+      "files_modified": [
+        "scripts/test_verify_store_move_populated.py",
+        ".github/workflows/ci.yml"
+      ],
+      "red": "AssertionError: 2 files over 2500 lines",
+      "green": "no file over 2500 lines; the union of test names is the base set of 104",
+      "acceptance": [
+        "104 tests still run",
+        "every new file wired",
+        "no .tsv in the diff"
+      ]
+    },
+    {
+      "id": "T2.9",
+      "track": 2,
+      "pr": "PR-8",
+      "defects": ["P7"],
+      "files_created": [
+        "scripts/store_verify/receipts.py",
+        "scripts/test_receipts.py"
+      ],
+      "files_modified": [
+        ".github/workflows/ci.yml",
+        "docs/superpowers/plans/2026-12-26-issue-1033-eval-contract.json"
+      ],
+      "red": "AssertionError: receipts.py does not validate content_hash",
+      "green": "validation rejects each missing field and a wrong content_hash; the contract carries one entry per fixture",
+      "acceptance": [
+        "five missing-field rejections",
+        "one entry per fixture",
+        "json.tool exits 0"
+      ]
+    },
+    {
+      "id": "T2.10",
+      "track": 2,
+      "pr": "PR-8",
+      "defects": ["A7", "A3", "A4", "A5"],
+      "files_modified": [
+        "scripts/verify-store-split.py",
+        "scripts/verify-store-move-names.py",
+        "scripts/verify-store-move.py",
+        "scripts/move-store-items.py",
+        "scripts/test_verify_store_split.py",
+        "scripts/gen_store_test_split_write.py",
+        "scripts/verify-store-extraction.py",
+        "scripts/test_verify_store_move_hardening.py"
+      ],
+      "baseline_counts": {
+        "three_entrypoints_plus_mover": 312,
+        "all_eight": 397
+      },
+      "red": "AssertionError: raw identifier refused: FAIL: raw identifier at src/store/ladybug.rs:1: r#type",
+      "green": "a raw identifier round-trips and compares by name; the guard is gone; receipt byte-identical",
+      "acceptance": [
+        "no .text read whose comparison operand is an identifier literal in the three entrypoints and the mover (25 at the base commit)",
+        "grep -c 'raw identifier' scripts/verify-store-split.py prints 0",
+        "receipt identical"
+      ]
+    },
+    {
+      "id": "T2.11",
+      "track": 2,
+      "pr": "PR-6",
+      "defects": ["P8"],
+      "files_modified": [
+        "scripts/verify-store-move.py",
+        "scripts/test_verify_store_move.py"
+      ],
+      "baseline_ranges": {
+        "_verify_commits": "1863-1889",
+        "predicate": "1878"
+      },
+      "red": "a zero-parent commit is reported as merge commit <sha>",
+      "green": "FAIL: root commit <sha> ... and FAIL: merge commit <sha> ...; exit 1 in both",
+      "acceptance": [
+        "two distinct messages",
+        "same exit code",
+        "receipt identical"
+      ]
+    }
+  ],
+  "thresholds": {
+    "max_cc": 15,
+    "duplicate_lexer_count_max": 0,
+    "duplicate_loader_count_max": 0,
+    "duplicate_strict_json_helper_count_max": 0,
+    "new_or_split_suite_max_lines": 2500,
+    "grandfathered_suites": [
+      "scripts/test_verify_store_split.py",
+      "scripts/test_verify_store_move.py"
+    ],
+    "grandfathered_suite_rule": "Their source-size-baseline.tsv rows are caps after #1036. A file may sit anywhere under its cap; no task lowers a row.",
+    "layer1_compiler_calls_max": 0,
+    "layer1_third_party_imports_max": 0,
+    "layer1_package": "scripts/store_verify",
+    "layer2_package": "scripts/store_oracle",
+    "layer2_entrypoint": "scripts/scip_oracle_main.py",
+    "layer1_entrypoint_count": 5,
+    "entrypoint_count": 6,
+    "semantic_oracle_clearable_rules": [
+      "trait import",
+      "trait lost",
+      "opaque scope",
+      "macro expansion"
+    ],
+    "semantic_oracle_tree_id_formats": ["git:<40-hex>", "digest:<64-hex>"],
+    "semantic_oracle_tree_id_mismatch_exit_code": 2,
+    "module_max_lines": 2000,
+    "root_max_lines": 1200,
+    "source_size_ceiling": 4500,
+    "mutation_proof_required": true,
+    "ignored_test_count_max": 0,
+    "affected_eval_suite_failures_max": 0,
+    "oracle_job_timeout_minutes": 30,
+    "raw_identifier_guard": "interim for A3, A4 and A5; removed only by T2.10"
+  },
+  "commands": {
+    "inventory": "python3 -I scripts/verify-store-split.py inventory --root . --out /tmp/inventory.json",
+    "inventory_note": "Both --root and --out are required (verify-store-split.py:4813-4814). Omitting --out exits 2 and prints: verify-store-split.py inventory: error: the following arguments are required: --out",
+    "layout": "python3 -I scripts/verify-store-split.py layout --root . --enforce --enforce-cycles --config docs/features-api/store-layout.json",
+    "layout_measured": "exit 0, 236 files, 0 violations",
+    "impl_spans": "python3 -I scripts/check-impl-spans.py",
+    "impl_spans_measured": "exit 0",
+    "cfg_boundary": "python3 -I scripts/verify-cfg-boundary.py --root .",
+    "cfg_boundary_measured": "exit 0",
+    "store_index": "python3 -I scripts/verify-store-index.py index --root . --areas docs/features-api/store-areas.json --check",
+    "store_index_measured": "exit 0; the subparser requires one of --check or --out",
+    "source_size": "python3 -I scripts/verify-source-size.py --root . --baseline docs/features-api/source-size-baseline.tsv",
+    "source_size_measured": "exit 0: verify-source-size: OK (605 measured files, 35 baseline rows)",
+    "source_size_ci": "python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref <merge-base>",
+    "ci_smoke_check": "python3 -I scripts/verify-store-move.py ci --base-ref c06725527",
+    "ci_smoke_check_measured": "exit 0: no store slice in this change",
+    "compatibility_receipt": "python3 -I scripts/verify-store-move.py ci --base-ref 2811fab6d",
+    "shell_suite": "bash scripts/test-verify-store-split.sh",
+    "shell_suite_measured": "exit 0",
+    "python_suites": "for f in scripts/test_*.py; do python3 -I \"$f\"; done",
+    "python_suites_measured": "all 19 exit 0",
+    "measure_one_range": "python3 -I -c \"import ast;t=ast.parse(open('<file>').read());print([(n.name,n.lineno,n.end_lineno) for n in ast.walk(t) if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and n.name in ('<name>',)])\"",
+    "measure_cc": "python3 -I -c \"import ast;f=ast.parse(open('<file>').read());COMP=(ast.ListComp,ast.SetComp,ast.DictComp,ast.GeneratorExp);print(sorted(((c,n.lineno,n.name) for n in ast.walk(f) if isinstance(n,ast.FunctionDef) for c in [1+sum(1 for x in ast.walk(n) if isinstance(x,(ast.If,ast.For,ast.While,ast.ExceptHandler,ast.With,ast.Assert,ast.IfExp)))+sum(len(x.values)-1 for x in ast.walk(n) if isinstance(x,ast.BoolOp))+sum(1 for x in ast.walk(n) if isinstance(x,COMP) for _ in x.generators)+sum(1 for x in ast.walk(n) if isinstance(x,COMP) for g in x.generators for _ in g.ifs)]), reverse=True)[:6])\"",
+    "measure_cc_note": "This reproduces the frozen numbers: _parse_items 138 at :906, _verify_inherited_macro_scope 130 at :2977, verify_tree 101 at :3313, find_import_edges 97 at :4322, _parse_use_item_metadata 96 at :2744, _verify_macro_sensitive_order 87 at :2247, 48 above 15. Dropping the comprehension terms gives 133 and 42, which is why cc_convention names them.",
+    "measure_text_reads": "python3 -I -c \"import ast,pathlib;print(sum(1 for x in ast.walk(ast.parse(pathlib.Path('<file>').read_text())) if isinstance(x,ast.Attribute) and x.attr=='text'))\""
+  },
+  "receipt_schema": {
+    "content_hash": {
+      "formula": "sha256(command + NEWLINE + tree_sha + NEWLINE + exit_code)",
+      "fields": ["command", "tree_sha", "exit_code"]
+    },
+    "receipt_path": "Repository-relative path of the log holding the command's output.",
+    "ci_run_url": "Absent for a locally produced receipt, and that is not a gap.",
+    "tree_sha": "The tree the command ran against.",
+    "fixture_receipts_schema": [
+      "path",
+      "command",
+      "exit_code",
+      "content_hash",
+      "tree_sha"
+    ],
+    "milestone_receipts_schema": ["pr", "tasks", "content_hash", "receipt_path"]
+  },
+  "fixture_receipts": {
+    "schema": "receipt_schema.fixture_receipts_schema",
+    "definition": "One entry per registered fixture, carrying its command, exit code, content hash and tree. Empty until T2.9 populates it.",
+    "entries": []
+  },
+  "milestone_receipts": {
+    "schema": "receipt_schema.milestone_receipts_schema",
+    "definition": "One entry per closed PR, carrying the content hashes of its task receipts. Empty until T2.9 populates it.",
+    "entries": []
+  },
+  "milestones": [
+    {
+      "id": "M0",
+      "name": "The three planning documents",
+      "pr": "PR-1",
+      "tasks": [],
+      "spike": {
+        "status_at_base": "unproven",
+        "subject": "rust-analyzer installable on the pinned channel 1.100.0",
+        "command": "rustup toolchain install 1.100.0 --profile minimal --component rust-analyzer",
+        "fallback": "Install a separate channel inside the store-move-oracle job only, never editing rust-toolchain.toml. If declined: T1.6 and T1.7 are cancelled, B1 becomes a residual, Q8 and Q10 lose their subject, T1.5 still lands, and no aggregator edit happens.",
+        "decides": ["T1.6", "T1.7"]
+      }
+    }
+  ],
+  "anti_gaming": [
+    "A threshold is never edited after seeing a result. If a measured number disagrees with a frozen one, the document is corrected before the work, not the number after it.",
+    "No task lowers a source-size-baseline.tsv row, and no acceptance criterion asserts that a row equals its file. #1036 made a row a cap.",
+    "A RED is a rule firing wrongly. A RED that fails because a file does not exist is rejected, except where the check is literally existence and then it is test -e, which exits 1.",
+    "python3 -I on a missing file exits 2, not 1. A step quoting exit 1 for an absent module is wrong.",
+    "grep -c exits 0 when the count is 1 and 1 when the count is 0. The count is the assertion; the exit code is not.",
+    "The workflow-wiring predicate reads run: text with comments stripped and wrappers resolved. A substring match over the whole file is satisfied by a comment and is rejected.",
+    "The workflow-wiring suite names itself in its own wiring list. A predicate over scripts/test_*.py that omits the asserting file reproduces E1.",
+    "A receipt clears only an allowlisted label. A receipt that clears a structural, conservation, layout, size or commit-topology refusal fails closed with exit 2.",
+    "The store-move-oracle job succeeds vacuously rather than skipping, because skipped fails the aggregator.",
+    "Every closure ships with a passing control that differs from its negative in one token.",
+    "No committed file names a person, a vendor, a model, a tier of any model, or an absolute path outside /tmp.",
+    "Every changed file is named in the task's Files: block. A file changed but not named holds the task.",
+    "The compatibility receipt's two OK lines are the frozen criterion; its commit-line count is not, because it rises with the branch.",
+    "No task edits rust-toolchain.toml; the fallback channel lives inside one CI job."
+  ],
+  "what_stays_unproven_at_m0": [
+    "rust-analyzer on channel 1.100.0 is unproven until T1.1 runs; rust-toolchain.toml pins the channel with rustfmt and clippy only.",
+    "Layer 1 does not stop being an approximation; B1's receiver-blindness is cleared case by case, not removed.",
+    "A developer without the oracle still gets the B1 refusal after Track 1.",
+    "E3 is a deferral, not a closure; the two area files are re-measured after the Rust 2024 reformat lands.",
+    "A3, A4 and A5 are detected by guard, not represented, until T2.10.",
+    "No compiler ran for any number in this contract. Every Rust-facing claim is about Python behaviour over Rust text.",
+    "The four refused items are refused on the census's measured evidence at the base commit, not re-probed here.",
+    "The 173 historical moves are asserted still-verified only through the compatibility receipt, which is a Python text check, not a compiler check."
+  ]
+}
