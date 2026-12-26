@@ -1354,6 +1354,20 @@ class WriteRefusals(WriteCase):
         self.assertIn("rustfmt", output)
         self.assertEqual(before, self.files())
 
+    def test_an_unreadable_registry_is_refused_before_anything_is_written(self):
+        for text in (None, "not json\n"):
+            with self.subTest(registry=text):
+                if text is None:
+                    (self.root / REGISTRY).unlink()
+                else:
+                    write(self.root, {REGISTRY: text})
+                before = self.files()
+                code, output = self.write_run()
+                self.assertNotEqual(code, 0, output)
+                self.assertNotIn("Traceback", output)
+                self.assertIn("registry", output)
+                self.assertEqual(before, self.files())
+
 
 class WriteFormatting(WriteCase):
     def test_every_rust_file_is_left_rustfmt_clean(self):

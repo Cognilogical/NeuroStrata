@@ -1430,6 +1430,12 @@ def _write(module, root, script_dir, info, areas, formatter) -> int:
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
+    # Read before the first write, so a bad registry leaves the tree as it was.
+    try:
+        registry, supersets = _rewrite_registry(module, root, info, items, renames)
+    except (OSError, ValueError, KeyError, AttributeError) as exc:
+        raise Refusal(f"unreadable registry {REGISTRY_REL}: {exc}") from exc
+
     for rel in sorted(formatted):
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1439,7 +1445,6 @@ def _write(module, root, script_dir, info, areas, formatter) -> int:
         (root / rel).unlink()
 
     _write_areas(root, areas, deleted)
-    registry, supersets = _rewrite_registry(module, root, info, items, renames)
     _write_json(root / REGISTRY_REL, registry)
     _write_json(
         root / RENAME_MAP_REL,
