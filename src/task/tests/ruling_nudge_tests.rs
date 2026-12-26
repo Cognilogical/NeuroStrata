@@ -1,5 +1,7 @@
 use super::*;
 
+const SESSION: &str = "ses_a";
+
 #[tokio::test]
 async fn task_update_note_with_a_ruling_carries_a_nudge() {
     let store = store_with_namespace("MyProj").await;
@@ -7,7 +9,7 @@ async fn task_update_note_with_a_ruling_carries_a_nudge() {
 
     let reply = handle_task_update(
         json!({ "namespace": "MyProj", "id": id,
-            "session_id": "ses_a", "note": "Owner: reply only, filed #465" }),
+            "session_id": SESSION, "note": "Owner: reply only, filed #465" }),
         emb(),
         store.clone(),
     )
@@ -27,7 +29,7 @@ async fn task_update_owner_said_skip_note_carries_a_nudge() {
 
     let reply = handle_task_update(
         json!({ "namespace": "MyProj", "id": id,
-            "session_id": "ses_a", "note": "owner said skip the rerun" }),
+            "session_id": SESSION, "note": "owner said skip the rerun" }),
         emb(),
         store.clone(),
     )
@@ -100,7 +102,7 @@ async fn ruling_nudge_names_the_rule_the_ruling_may_change() {
         json!({
             "namespace": "MyProj",
             "id": id,
-            "session_id": "ses_a",
+            "session_id": SESSION,
             "note": "Owner: no need to wait for fork CI; builds are slow"
         }),
         emb(),
@@ -1308,7 +1310,7 @@ async fn task_update_saves_the_note_when_the_ruling_search_holds_the_store() {
 
     let reply = handle_task_update(
         json!({ "namespace": "MyProj", "id": id,
-            "session_id": "ses_a", "note": note }),
+            "session_id": SESSION, "note": note }),
         emb(),
         store,
     )
@@ -1349,7 +1351,7 @@ async fn task_update_replies_by_the_deadline_when_the_reread_stalls() {
         RULING_SEARCH_TIMEOUT + std::time::Duration::from_secs(5),
         handle_task_update(
             json!({ "namespace": "MyProj", "id": id,
-            "session_id": "ses_a", "note": note }),
+            "session_id": SESSION, "note": note }),
             emb(),
             store,
         ),
