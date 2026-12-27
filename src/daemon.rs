@@ -5,6 +5,7 @@ use crate::events::{
     ThalamicBus,
 };
 use crate::judgment::DeduplicationChecker;
+use crate::store::ladybug::checkpoints_skip_next;
 use crate::traits::{Embedder, VectorStore};
 use axum::{
     extract::{Query, State},
@@ -1738,7 +1739,10 @@ pub(crate) async fn start_daemon_on(
                     notes.succeeded();
                     wait = CHECKPOINT_INTERVAL;
                 }
-                Err(e) => wait = notes.failed(&e, CHECKPOINT_INTERVAL, checkpoint_backoff),
+                Err(e) => {
+                    let stopped = checkpoints_skip_next(periodic_store.as_ref());
+                    wait = notes.failed(&e, stopped, CHECKPOINT_INTERVAL, checkpoint_backoff);
+                }
             }
         }
     };
@@ -1804,9 +1808,12 @@ pub(crate) async fn start_daemon_on(
                 return Ok(());
             }
             Err(e) => {
-                if let Some(skipped) = checkpoint_notes::final_skip(&e) {
+                let stopped = checkpoints_skip_next(vector_store.as_ref());
+                if let Some(stop) = checkpoint_notes::final_skip(&e)
+                    .or_else(|| checkpoint_notes::final_stopped(&e, stopped))
+                {
                     drop(vector_store);
-                    return Err(skipped);
+                    return Err(stop);
                 }
                 failures += 1;
                 let wait = checkpoint_backoff(failures);

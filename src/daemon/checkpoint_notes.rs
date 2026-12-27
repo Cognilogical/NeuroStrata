@@ -1,7 +1,7 @@
 //! What the daemon's checkpoint loops print about a checkpoint that did not
 //! run: a failure, or a skip because checkpoints are latched off.
 
-use crate::store::ladybug::checkpoint::{is_checkpoint_skip, latching_failure};
+use crate::store::ladybug::checkpoint::is_checkpoint_skip;
 use crate::util::stderr_line;
 use std::time::Duration;
 
@@ -27,12 +27,14 @@ impl PeriodicNotes {
     }
 
     /// A checkpoint returned an error: note it and return how long to wait.
+    /// `stopped` says whether the next checkpoint will be skipped.
     ///
     /// A latch skip is not a failure: nothing was attempted, and the latch
     /// printed its warning. It is noted once and keeps the normal interval.
     pub(super) fn failed(
         &mut self,
         e: &anyhow::Error,
+        stopped: bool,
         interval: Duration,
         backoff: fn(u32) -> Duration,
     ) -> Duration {
@@ -50,7 +52,7 @@ impl PeriodicNotes {
         // quiet moment for a while, and a warning per attempt would bury the
         // log without adding anything.
         if self.failures == 1 {
-            stderr_line(format_args!("{}", first_failure_line(e)));
+            stderr_line(format_args!("{}", first_failure_line(e, stopped)));
         } else if self.failures.is_multiple_of(10) {
             stderr_line(format_args!(
                 "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {e}",
@@ -61,10 +63,10 @@ impl PeriodicNotes {
     }
 }
 
-/// The warning for the first failure in a row. A failure that latches has
-/// stopped checkpoints, so it must not promise a retry.
-fn first_failure_line(e: &anyhow::Error) -> String {
-    if latching_failure(&format!("{e:#}")).is_some() {
+/// The warning for the first failure in a row. When the next checkpoint will
+/// be skipped, it must not promise a retry.
+fn first_failure_line(e: &anyhow::Error, stopped: bool) -> String {
+    if stopped {
         format!(
             "WARNING: checkpoint failed, so recent writes stay in the log, and checkpoints are stopped (see the warning above): {e}"
         )
@@ -73,6 +75,20 @@ fn first_failure_line(e: &anyhow::Error) -> String {
             "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {e}"
         )
     }
+}
+
+/// The final checkpoint failed and checkpoints are now stopped: a retry would
+/// only be skipped, so the error to return now. `None` when a retry can run.
+pub(super) fn final_stopped(e: &anyhow::Error, stopped: bool) -> Option<anyhow::Error> {
+    if !stopped {
+        return None;
+    }
+    stderr_line(format_args!(
+        "ERROR: final checkpoint failed and checkpoints are stopped, so it is not retried; recent writes stay in the log: {e}"
+    ));
+    Some(anyhow::anyhow!(
+        "final checkpoint failed and stopped checkpoints: {e}"
+    ))
 }
 
 /// The final checkpoint was skipped because checkpoints are latched off:
@@ -112,13 +128,13 @@ mod tests {
     fn a_skip_is_not_a_failure() {
         let mut notes = PeriodicNotes::default();
         for _ in 0..25 {
-            assert_eq!(notes.failed(&skip(), INTERVAL, backoff), INTERVAL);
+            assert_eq!(notes.failed(&skip(), false, INTERVAL, backoff), INTERVAL);
         }
         assert_eq!(notes.failures, 0);
         assert!(notes.skip_noted);
 
         let busy = anyhow::anyhow!("the database is busy");
-        assert_eq!(notes.failed(&busy, INTERVAL, backoff), backoff(1));
+        assert_eq!(notes.failed(&busy, false, INTERVAL, backoff), backoff(1));
         assert_eq!(notes.failures, 1);
 
         notes.succeeded();
@@ -126,23 +142,32 @@ mod tests {
         assert!(!notes.skip_noted);
     }
 
-    /// A failure that stops checkpoints does not promise a retry; any other
-    /// failure does.
+    /// A failure after which checkpoints are skipped does not promise a
+    /// retry, whatever its text; any other failure does.
     #[test]
-    fn a_latching_failure_does_not_promise_a_retry() {
-        for text in [
-            "IO exception: No space left on device",
-            "Storage exception: bad page",
-            "Buffer manager exception: the buffer pool is full",
-        ] {
-            let line = first_failure_line(&anyhow::anyhow!("{text}"));
-            assert!(!line.contains("Retrying"), "{line}");
-            assert!(line.contains("checkpoints are stopped"), "{line}");
-        }
-        let wrapped = anyhow::anyhow!("IO exception: disk full").context("checkpoint");
-        assert!(!first_failure_line(&wrapped).contains("Retrying"));
-        let busy = first_failure_line(&anyhow::anyhow!("the database is busy"));
-        assert!(busy.contains("Retrying"), "{busy}");
+    fn a_failure_that_stops_checkpoints_does_not_promise_a_retry() {
+        let io = anyhow::anyhow!("IO exception: No space left on device");
+        let stopped = first_failure_line(&io, true);
+        assert!(!stopped.contains("Retrying"), "{stopped}");
+        assert!(stopped.contains("checkpoints are stopped"), "{stopped}");
+        // A probe that timed out: no latching text, but the latch stays set.
+        let timeout = anyhow::anyhow!("timeout waiting for active transactions");
+        assert!(!first_failure_line(&timeout, true).contains("Retrying"));
+        // Latching text in a wrapped error that never reached the latch.
+        let wrapped = io.context("opening a connection");
+        assert!(first_failure_line(&wrapped, false).contains("Retrying"));
+    }
+
+    /// At shutdown a failure that stopped checkpoints ends the wait at once.
+    #[test]
+    fn a_final_failure_that_stops_checkpoints_is_not_retried() {
+        let e = anyhow::anyhow!("IO exception: disk full");
+        let stop = final_stopped(&e, true).expect("a stopped failure is not retried");
+        assert!(
+            stop.to_string().starts_with("final checkpoint failed"),
+            "{stop}"
+        );
+        assert!(final_stopped(&e, false).is_none());
     }
 
     /// At shutdown a skip ends the wait at once; anything else is retried.

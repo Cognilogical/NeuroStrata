@@ -195,12 +195,18 @@ impl CheckpointLatch {
         crate::storage::snapshot::record_checkpoint_skip(self.store_path());
     }
 
+    /// Whether the next checkpoint will be skipped: the latch is set and its
+    /// one probe is spent.
+    pub(super) fn next_skips(&self) -> bool {
+        self.is_stopped() && !self.probe.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Whether a checkpoint is skipped before it waits for the connection:
     /// the latch is set and its one probe is spent. Checking only under the
     /// lock would let a busy store turn a skip into a failed attempt (#211).
     /// [`guarded_checkpoint`] checks again under the lock.
     pub(super) fn skips_before_admission(&self) -> bool {
-        if !self.is_stopped() || self.probe.load(std::sync::atomic::Ordering::Acquire) {
+        if !self.next_skips() {
             return false;
         }
         self.record_skip();
@@ -242,7 +248,7 @@ enum Engaged {
 /// and grows them again (LadybugDB/ladybug#1595). Anything else, such as a
 /// timeout waiting for open transactions, passes and is retried as before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LatchingFailure {
+pub(super) enum LatchingFailure {
     /// The buffer pool could not hold the checkpoint (#198).
     PoolFull,
     /// The engine failed reading or writing its own storage: damaged data, or
@@ -250,7 +256,7 @@ pub(crate) enum LatchingFailure {
     Storage,
 }
 
-pub(crate) fn latching_failure(text: &str) -> Option<LatchingFailure> {
+pub(super) fn latching_failure(text: &str) -> Option<LatchingFailure> {
     if text.contains("buffer pool is full") {
         Some(LatchingFailure::PoolFull)
     } else if text.contains("Storage exception") || text.contains("IO exception") {

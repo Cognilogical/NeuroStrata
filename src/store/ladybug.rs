@@ -373,6 +373,14 @@ macro_rules! fault_injected {
 
 mod action_batch;
 pub(crate) mod checkpoint;
+
+/// Whether this store's next checkpoint will be skipped, so a caller must not
+/// promise a retry. `false` for a store that is not a `LadybugStore`.
+pub(crate) fn checkpoints_skip_next(store: &dyn crate::traits::VectorStore) -> bool {
+    crate::traits::VectorStore::as_any(store)
+        .downcast_ref::<LadybugStore>()
+        .is_some_and(|s| s.checkpoints.next_skips())
+}
 mod edges;
 mod export;
 mod files;
