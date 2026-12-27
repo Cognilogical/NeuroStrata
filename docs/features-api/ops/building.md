@@ -467,6 +467,17 @@ flags already set, and restores the variable afterwards. The workflows set the
 same flag. If you call cargo directly, add `-DNOMINMAX` to `CXXFLAGS` yourself and
 keep any flags it already has.
 
+**zstd must match lbug's bundled copy.** The static `lbug.lib` carries its own
+zstd (1.5.7 in lbug 0.24.1), and `zstd-sys` (under the `zstd` crate that tantivy
+and `src/compression` use) builds another. MSVC keeps the first definition of
+each duplicated `ZSTD_` symbol (`warning LNK4006`) and takes the rest from
+`zstd-sys`, so different releases end up mixed in one binary. `Cargo.lock` pins
+`zstd`, `zstd-safe` and `zstd-sys` to the releases that build lbug's zstd, and
+CI runs `scripts/check-zstd-match.py`, which fails when they drift apart. When a
+lbug or zstd bump trips it, pin `zstd-sys` to the `+zstd.<version>` release that
+matches (`cargo update -p zstd-sys --precise <version>`). The LNK4006 warnings
+remain; with matching releases the duplicates are the same code.
+
 **A debug build does not link.** `cargo build` without `--release` compiles the
 vendored C++ with full debug info, and the resulting static `lbug.lib` passes the
 4 GiB ceiling for a COFF image:
