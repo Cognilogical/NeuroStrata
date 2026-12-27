@@ -814,6 +814,60 @@ async fn a_failed_forced_commit_is_named_in_the_storage_latch_messages() {
     assert!(close.contains("COPY FROM or CREATE INDEX"), "{close}");
 }
 
+/// The daemon decides whether to promise a retry from the store itself,
+/// through the trait object it holds: no reason while a checkpoint can run or
+/// the one probe is armed, and the skip's own message, forced-commit note
+/// included, once the next checkpoint will be skipped.
+#[tokio::test]
+async fn the_skip_reason_follows_the_latch_through_the_store_trait() {
+    use super::checkpoint_skip_reason;
+    use crate::traits::VectorStore;
+    let _guard = counter_lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let as_trait: &dyn VectorStore = &store;
+    assert_eq!(checkpoint_skip_reason(as_trait), None, "not latched");
+
+    let latch = store.checkpoints.clone();
+    store
+        .with_conn(move |conn| {
+            stop_checkpoints_after_failure(conn, &latch, &post_commit_pool_error(), false);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(store.checkpoints.is_stopped());
+    assert_eq!(
+        checkpoint_skip_reason(as_trait),
+        None,
+        "the probe is armed, so the next checkpoint runs"
+    );
+    assert!(store.checkpoints.take_probe());
+    let spent = checkpoint_skip_reason(as_trait).expect("the probe is spent");
+    assert!(spent.contains("buffer pool"), "{spent}");
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ladybug.db");
+    let store = LadybugStore::for_testing(&path, 4).unwrap();
+    let as_trait: &dyn VectorStore = &store;
+    let result: Result<()> = store
+        .with_conn(|_| Err(forced_post_commit_error(DISK_FULL)))
+        .await;
+    assert!(result.is_err());
+    let latch = store.checkpoints.clone();
+    store
+        .with_conn(move |conn| {
+            stop_checkpoints_after_failure(conn, &latch, &anyhow::anyhow!(DISK_FULL), true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let storage = checkpoint_skip_reason(as_trait).expect("a storage latch skips");
+    assert!(storage.contains("storage error"), "{storage}");
+    assert!(storage.contains("may lose them"), "{storage}");
+}
+
 /// Without a failed forced commit the storage messages carry no such note,
 /// and a successful checkpoint clears the mark.
 #[tokio::test]

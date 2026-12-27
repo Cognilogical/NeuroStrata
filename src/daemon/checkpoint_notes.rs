@@ -78,16 +78,16 @@ fn first_failure_line(e: &anyhow::Error, stopped: bool) -> String {
 }
 
 /// The final checkpoint failed and checkpoints are now stopped: a retry would
-/// only be skipped, so the error to return now. `None` when a retry can run.
-pub(super) fn final_stopped(e: &anyhow::Error, stopped: bool) -> Option<anyhow::Error> {
-    if !stopped {
-        return None;
-    }
+/// only be skipped, so the error to return now. `reason` is the message the
+/// skip would give (the recovery, and any changes a restart may lose), and it
+/// is passed on whole. `None` when a retry can run.
+pub(super) fn final_stopped(e: &anyhow::Error, reason: Option<&str>) -> Option<anyhow::Error> {
+    let reason = reason?;
     stderr_line(format_args!(
-        "ERROR: final checkpoint failed and checkpoints are stopped, so it is not retried; recent writes stay in the log: {e}"
+        "ERROR: final checkpoint failed and checkpoints are stopped, so it is not retried: {e}. {reason}"
     ));
     Some(anyhow::anyhow!(
-        "final checkpoint failed and stopped checkpoints: {e}"
+        "final checkpoint failed and stopped checkpoints: {e}. {reason}"
     ))
 }
 
@@ -162,12 +162,12 @@ mod tests {
     #[test]
     fn a_final_failure_that_stops_checkpoints_is_not_retried() {
         let e = anyhow::anyhow!("IO exception: disk full");
-        let stop = final_stopped(&e, true).expect("a stopped failure is not retried");
-        assert!(
-            stop.to_string().starts_with("final checkpoint failed"),
-            "{stop}"
-        );
-        assert!(final_stopped(&e, false).is_none());
+        let reason = "checkpoint skipped: free disk space and restart. A restart may lose them.";
+        let stop = final_stopped(&e, Some(reason)).expect("a stopped failure is not retried");
+        let text = stop.to_string();
+        assert!(text.starts_with("final checkpoint failed"), "{text}");
+        assert!(text.contains(reason), "the recovery is passed on: {text}");
+        assert!(final_stopped(&e, None).is_none());
     }
 
     /// At shutdown a skip ends the wait at once; anything else is retried.
