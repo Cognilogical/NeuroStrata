@@ -850,9 +850,10 @@ async fn a_successful_checkpoint_clears_the_failed_forced_commit() {
 const STDERR_CHILD: &str = "NEUROSTRATA_TEST_STDERR_CHILD";
 
 /// The child half: with stderr on a full device, latch a store on a storage
-/// error (its warning and the close warning go to stderr) and, as the control,
-/// print once with `eprintln!`, which panics there. Does nothing unless the
-/// parent set [`STDERR_CHILD`].
+/// error and close it dirty (the latch warning and the close warning go to
+/// stderr), then open it again, which finds the WAL left behind and prints the
+/// unclean-shutdown and WAL-recovery lines. As the control, `eprintln!` in the
+/// same place panics. Does nothing unless the parent set [`STDERR_CHILD`].
 #[tokio::test]
 async fn stderr_child_latches_a_store() {
     let Ok(mode) = std::env::var(STDERR_CHILD) else {
@@ -860,25 +861,35 @@ async fn stderr_child_latches_a_store() {
     };
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("ladybug.db");
-    let store = LadybugStore::for_testing(&path, 4).unwrap();
-    let latch = store.checkpoints.clone();
-    store
-        .with_conn(move |conn| {
-            stop_checkpoints_after_failure(conn, &latch, &anyhow::anyhow!(DISK_FULL), true);
-            Ok(())
-        })
-        .await
-        .unwrap();
-    assert!(store.checkpoints.is_stopped());
-    crate::util::stderr_line(format_args!("{}", store.checkpoints.close_warning()));
+    {
+        let store = LadybugStore::for_testing(&path, 4).unwrap();
+        let latch = store.checkpoints.clone();
+        store
+            .with_conn(move |conn| {
+                conn.query("CALL auto_checkpoint=false")?;
+                conn.query("CREATE NODE TABLE L (id STRING, PRIMARY KEY (id))")?;
+                conn.query("CREATE (:L {id: 'a'})")?;
+                stop_checkpoints_after_failure(conn, &latch, &anyhow::anyhow!(DISK_FULL), true);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store.dirty.mark();
+        assert!(store.checkpoints.is_stopped());
+    }
+    assert!(wal_len(&path) > 0, "the latched close left the WAL");
+    let reopened = LadybugStore::for_testing(&path, 4).expect("the WAL replays");
+    drop(reopened);
     if mode == "eprintln" {
         eprintln!("this write fails, and eprintln! panics");
     }
 }
 
 /// A warning written to a full disk must not panic the process. Runs this test
-/// binary again with stderr on /dev/full: the latch's warnings pass, and
-/// `eprintln!` in the same place fails, so the setup really breaks stderr.
+/// binary again three ways: with stderr in a file, to show the latch, close
+/// and open-path lines are really printed; with stderr on /dev/full, where
+/// they must not panic; and the `eprintln!` control on /dev/full, which must
+/// fail, so the setup really breaks stderr.
 #[cfg(unix)]
 #[test]
 fn latch_warnings_survive_a_full_disk_behind_stderr() {
@@ -889,7 +900,7 @@ fn latch_warnings_survive_a_full_disk_behind_stderr() {
     let module = module_path!()
         .split_once("::")
         .map_or(module_path!(), |(_, m)| m);
-    let run = |mode: &str| {
+    let run = |mode: &str, stderr: std::fs::File| {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 &format!("{module}::stderr_child_latches_a_store"),
@@ -899,16 +910,33 @@ fn latch_warnings_survive_a_full_disk_behind_stderr() {
             ])
             .env(STDERR_CHILD, mode)
             .stdout(std::process::Stdio::null())
-            .stderr(std::fs::OpenOptions::new().write(true).open(full).unwrap())
+            .stderr(stderr)
             .status()
             .unwrap()
     };
+    let full_disk = || std::fs::OpenOptions::new().write(true).open(full).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("stderr.log");
+    assert!(run("latch", std::fs::File::create(&log).unwrap()).success());
+    let printed = std::fs::read_to_string(&log).unwrap();
+    for line in [
+        "a checkpoint failed with a storage error",
+        "closing with checkpoints stopped",
+        "the last shutdown was not clean",
+    ] {
+        assert!(
+            printed.contains(line),
+            "the child never printed {line:?}:\n{printed}"
+        );
+    }
+
     assert!(
-        run("latch").success(),
-        "a latch warning panicked on a full disk"
+        run("latch", full_disk()).success(),
+        "a store print panicked on a full disk"
     );
     assert!(
-        !run("eprintln").success(),
+        !run("eprintln", full_disk()).success(),
         "eprintln! did not fail: /dev/full is not breaking stderr, so nothing was tested"
     );
 }
@@ -931,6 +959,20 @@ async fn a_forced_pool_failure_keeps_the_note_after_the_probe_fails() {
         store.checkpoints.take_probe(),
         "the probe is armed, then spent here"
     );
+    // While the pool is the cause, its messages carry the note too.
+    use crate::traits::VectorStore;
+    let pool_skip = store.checkpoint().await.expect_err("skipped").to_string();
+    assert!(pool_skip.contains("BUFFER_POOL"), "{pool_skip}");
+    assert!(
+        pool_skip.contains("COPY FROM or CREATE INDEX"),
+        "{pool_skip}"
+    );
+    let pool_close = store.checkpoints.close_warning();
+    assert!(pool_close.contains("buffer-pool failure"), "{pool_close}");
+    assert!(
+        pool_close.contains("COPY FROM or CREATE INDEX"),
+        "{pool_close}"
+    );
     let latch = store.checkpoints.clone();
     store
         .with_conn(move |conn| {
@@ -939,7 +981,6 @@ async fn a_forced_pool_failure_keeps_the_note_after_the_probe_fails() {
         })
         .await
         .unwrap();
-    use crate::traits::VectorStore;
     let skip = store.checkpoint().await.expect_err("skipped").to_string();
     assert!(skip.contains("storage error"), "{skip}");
     assert!(skip.contains("COPY FROM or CREATE INDEX"), "{skip}");
@@ -967,4 +1008,30 @@ fn a_failed_engine_switch_is_reported_and_the_other_still_runs() {
         )]
     );
     assert!(super::checkpoint::turn_off_engine_checkpoints(|_| Ok(())).is_empty());
+}
+
+/// Re-enabling the engine is all or nothing: when one CALL fails, the one that
+/// succeeded is turned off again, so the latch never stays set beside an
+/// engine that checkpoints on its own.
+#[test]
+fn a_partial_re_enable_turns_the_engine_back_off() {
+    let calls = std::cell::RefCell::new(Vec::new());
+    let on = super::checkpoint::re_enable_engine_checkpoints(|call| {
+        calls.borrow_mut().push(call.to_string());
+        if call == "CALL force_checkpoint_on_close=true" {
+            Err("connection is closed".to_string())
+        } else {
+            Ok(())
+        }
+    });
+    assert!(!on);
+    assert!(
+        calls
+            .borrow()
+            .iter()
+            .any(|c| c == "CALL auto_checkpoint=false"),
+        "auto-checkpoint, which did come back on, is turned off again: {:?}",
+        calls.borrow()
+    );
+    assert!(super::checkpoint::re_enable_engine_checkpoints(|_| Ok(())));
 }

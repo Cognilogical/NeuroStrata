@@ -43,7 +43,8 @@ pub(super) struct CheckpointLatch {
     unflushed_forced_commit: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Added to the storage-latch messages while [`CheckpointLatch::has_unflushed_forced_commit`].
+/// Added to the latch messages (pool and storage) while
+/// [`CheckpointLatch::has_unflushed_forced_commit`].
 const UNFLUSHED_FORCED_COMMIT_NOTE: &str =
     " A COPY FROM or CREATE INDEX in this process committed while its checkpoint failed. Unless \
      the engine checkpointed since, lbug kept those changes out of the WAL, so a restart may lose \
@@ -374,15 +375,8 @@ fn warn_latched(latch: &CheckpointLatch, kind: LatchingFailure, text: &str) {
 /// If either CALL fails the latch stays, because the engine is still not
 /// checkpointing on its own; the operator's restart is the recovery either way.
 fn re_enable_checkpoints(conn: &Connection, latch: &CheckpointLatch) {
-    let auto = conn.query("CALL auto_checkpoint=true");
-    let on_close = conn.query("CALL force_checkpoint_on_close=true");
-    if let Err(e) = &auto {
-        tracing::warn!("could not turn the engine's auto-checkpoint back on: {e}");
-    }
-    if let Err(e) = &on_close {
-        tracing::warn!("could not turn the engine's checkpoint-on-close back on: {e}");
-    }
-    if auto.is_err() || on_close.is_err() {
+    if !re_enable_engine_checkpoints(|call| conn.query(call).map(|_| ()).map_err(|e| e.to_string()))
+    {
         return;
     }
     latch.clear();
@@ -390,6 +384,36 @@ fn re_enable_checkpoints(conn: &Connection, latch: &CheckpointLatch) {
         "a checkpoint succeeded again; the engine's checkpointing is back on and the checkpoint \
          latch is cleared"
     );
+}
+
+/// Turn both engine settings back on through `query`, all or nothing: if one
+/// CALL fails, the one that succeeded is turned off again, so a latch that
+/// stays set never sits beside an engine that checkpoints on its own. Returns
+/// whether both are on.
+pub(super) fn re_enable_engine_checkpoints(
+    query: impl Fn(&str) -> std::result::Result<(), String>,
+) -> bool {
+    let auto = query("CALL auto_checkpoint=true");
+    let on_close = query("CALL force_checkpoint_on_close=true");
+    if let Err(e) = &auto {
+        tracing::warn!("could not turn the engine's auto-checkpoint back on: {e}");
+    }
+    if let Err(e) = &on_close {
+        tracing::warn!("could not turn the engine's checkpoint-on-close back on: {e}");
+    }
+    match (auto.is_ok(), on_close.is_ok()) {
+        (true, true) => true,
+        (false, false) => false,
+        _ => {
+            for (what, e) in turn_off_engine_checkpoints(&query) {
+                crate::util::stderr_line(format_args!(
+                    "WARNING: could not turn the engine's {what} back off ({e}) after a partial \
+                     re-enable; it may keep checkpointing on its own until restart."
+                ));
+            }
+            false
+        }
+    }
 }
 
 /// What [`guarded_checkpoint`] did (#211). A skip is not a failure: the latch
