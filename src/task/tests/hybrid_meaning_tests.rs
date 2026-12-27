@@ -494,12 +494,12 @@ fn ruling_query_keeps_status_out_after_a_wrapped_ruling() {
     );
 }
 
-/// A wrapped attribution after a comma keeps the subject.
+/// A ruling line keeps a status line ending in a comma out.
 #[test]
-fn ruling_query_keeps_the_subject_of_a_wrapped_attribution() {
+fn ruling_query_keeps_a_comma_status_line_out() {
     assert_eq!(
-        ruling_query("Require signed releases,\nthe owner said."),
-        "Require signed releases,\nthe owner said."
+        ruling_query("Rebased on main,\nowner wants signed releases"),
+        "owner wants signed releases"
     );
 }
 

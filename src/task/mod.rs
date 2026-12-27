@@ -343,12 +343,14 @@ fn ruling_query(note: &str) -> String {
 /// The note's sentences, trimmed and non-empty, as the ruling search reads
 /// them. Lines are joined into logical lines first: a line continues the
 /// one before when it starts in lower case after a line that did not end a
-/// sentence and the line so far is not a ruling, unless this line is itself
-/// a ruling and the line before does not end in a comma (so "X,\nthe owner
-/// said." keeps X), or when the line before ends right
-/// at a marker that needs an object ("Owner wants", "No need to"). A ruling
-/// wrapped mid-clause after its object began ("Owner wants to require" /
-/// "CI checks") keeps only its first line. Each logical line is split at `.`,
+/// sentence and neither the line so far nor this line reads as a ruling, or
+/// when the line before ends right at a marker that needs an object ("Owner
+/// wants", "No need to"). A ruling wrapped mid-clause after its object began
+/// ("Owner wants to require" / "CI checks") keeps only its first line, and a
+/// ruling line keeps out the line before it ("X,\nthe owner said." searches
+/// "the owner said."): a hard-wrapped ruling can lose words on its other
+/// line, which tends to name fewer rows. Notes reach the nudge as single
+/// tool-call strings, rarely hard-wrapped. Each logical line is split at `.`,
 /// `!`, `?` or `;` followed by whitespace, except after an abbreviation that
 /// does not end a sentence there, so a version such as `0.24.1` does not
 /// split one. A sentence that reads as a ruling and ends in `:` takes the
@@ -359,8 +361,8 @@ fn note_sentences(note: &str) -> Vec<&str> {
     let mut lines: Vec<(usize, usize, usize)> = Vec::new();
     let mut paragraph = 0;
     let mut blank_before = true;
-    // The previous physical line and whether it reads as a ruling: each line
-    // is scanned once, so a long note costs time linear in its length.
+    // The previous physical line: each line is scanned once, so a long note
+    // costs time linear in its length.
     let mut prev_line = "";
     // Whether the logical line built so far reads as a ruling, carried
     // across joins ("No need to" + "rerun CI" is one).
@@ -384,7 +386,7 @@ fn note_sentences(note: &str) -> Vec<&str> {
             && ((text.starts_with(|c: char| c.is_lowercase())
                 && !prev_line.ends_with(['.', '!', '?', ';', ':'])
                 && !logical_is_ruling
-                && (!is_ruling || prev_line.ends_with(',')))
+                && !is_ruling)
                 || open_marker);
         match lines.last_mut() {
             Some(last) if joins => last.1 = offset,
