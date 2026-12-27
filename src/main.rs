@@ -13442,29 +13442,32 @@ async fn run() -> anyhow::Result<()> {
                 );
                 let monitor_db_path = db_path.clone();
                 let monitor_addr = resolved_daemon_addr();
-                tokio::spawn(async move {
-                    let client = daemon_http_client();
-                    let health_url = monitor_addr.health_url();
-                    for _ in 0..1200 {
-                        // up to 2 minutes
-                        let health_ok = client
-                            .get(&health_url)
-                            .timeout(std::time::Duration::from_millis(500))
-                            .send()
-                            .await
-                            .is_ok();
-                        let lock_held_now =
-                            proxy_should_wait_for_daemon(monitor_db_path.as_deref());
-                        match lock_held_recovery_action(lock_held_now, health_ok) {
-                            LockHeldRecoveryAction::Stop => return,
-                            LockHeldRecoveryAction::Wait => {}
+                tokio::spawn(crate::store::ladybug::in_background(
+                    "daemon-lock-monitor",
+                    async move {
+                        let client = daemon_http_client();
+                        let health_url = monitor_addr.health_url();
+                        for _ in 0..1200 {
+                            // up to 2 minutes
+                            let health_ok = client
+                                .get(&health_url)
+                                .timeout(std::time::Duration::from_millis(500))
+                                .send()
+                                .await
+                                .is_ok();
+                            let lock_held_now =
+                                proxy_should_wait_for_daemon(monitor_db_path.as_deref());
+                            match lock_held_recovery_action(lock_held_now, health_ok) {
+                                LockHeldRecoveryAction::Stop => return,
+                                LockHeldRecoveryAction::Wait => {}
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                    eprintln!(
-                        "A daemon holds the lock but did not answer within 2 minutes; not spawning a second instance."
-                    );
-                });
+                        eprintln!(
+                            "A daemon holds the lock but did not answer within 2 minutes; not spawning a second instance."
+                        );
+                    },
+                ));
                 server::start_mcp_proxy(server::DaemonOrigin::StartingElsewhere).await?;
                 return Ok(());
             }
