@@ -18,6 +18,10 @@ neurostrata-mcp daemon --addr 127.0.0.1:34344
 NEUROSTRATA_DAEMON_ADDR=127.0.0.1:34344 neurostrata-mcp daemon
 ```
 
+#### stdio MCP proxy (no subcommand)
+
+Running `neurostrata-mcp` with no subcommand starts the stdio MCP proxy on the same resolved address the daemon and every first-party client use. It answers `initialize` and `tools/list` locally with no pre-handshake health wait, so a client that connects before the daemon is up still gets its tool list from the proxy's own compiled catalogue. Forwarded tool calls go to the daemon: when no client holds the store lock the proxy spawns a detached daemon first and leaves any existing lock holder alone, and a forwarded call that fails to reach the daemon is retried. `server/discover` is not a daemon tool, so the proxy answers it locally with JSON-RPC error `-32601` (method not found).
+
 #### Running two instances on one host
 
 Each instance needs its own store and token/config directory (a separate `HOME` is the simplest isolation) and a distinct loopback address. A default instance and a second instance on `127.0.0.1:34344` can run at the same time; neither reads the other's store:
