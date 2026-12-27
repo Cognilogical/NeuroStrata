@@ -746,6 +746,81 @@ fn kept_rule_lines_make_room_for_a_longer_handoff_note() {
     });
 }
 
+/// Rule lines an older build wrote (no sources) stay as written beside a new
+/// handoff note after a failed read, so the note takes only the room left.
+#[test]
+fn untouched_legacy_rule_lines_leave_the_handoff_note_only_their_room() {
+    with_store(|base, root| async move {
+        let long = "x".repeat(300);
+        for i in 0..12 {
+            put_rule(
+                &base,
+                "global",
+                &format!("g-{i:02}"),
+                &format!("{i:02} {long}"),
+                json!({}),
+            )
+            .await;
+        }
+        let collected = collect(&base).await;
+        refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
+        let path = session_events::active_session_path(root.path());
+        let mut legacy = stored_session(root.path());
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove(rule_reread::GOLDEN_RULE_SOURCES_KEY);
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        let used: usize = legacy["golden_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_str().unwrap().len() + 1)
+            .sum();
+        assert!(used + 500 > crate::task::SESSION_START_SECTION_MAX_BYTES);
+
+        let id = create_task(&base, NS, "the work", 2).await;
+        let (sid, agent) = ("ses-legacy-note", "agent-legacy-note");
+        handle_task_claim(
+            json!({
+                "namespace": NS, "id": id, "assignee": agent,
+                "session_id": sid, "worktree": root.path().to_string_lossy()
+            }),
+            base.clone(),
+        )
+        .await;
+        // The claim rewrote the file with sources; put the legacy one back.
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        let (vector, mut payload) = base.get(NS, &id).await.unwrap().unwrap();
+        let note = format!("handoff: {}", "n".repeat(900));
+        payload.metadata["task"]["history"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "from": "in_progress", "to": "in_progress", "note": note }));
+        base.upsert(NS, &id, vector, payload.clone()).await.unwrap();
+        let faulty = failing_get_in(&base, "global");
+        refresh_active_session_file(
+            &faulty,
+            root.path(),
+            NS,
+            &collected,
+            Some((&id, &payload)),
+            None,
+        )
+        .await;
+
+        let after = stored_session(root.path());
+        assert_eq!(after["golden_rules"], legacy["golden_rules"], "{after}");
+        let handoff = after["handoff_note"].as_str().unwrap_or_default();
+        assert!(handoff.starts_with("handoff: nnn"), "{after}");
+        assert!(
+            used + handoff.len() + 1 <= crate::task::SESSION_START_SECTION_MAX_BYTES,
+            "{}: {after}",
+            used + handoff.len() + 1
+        );
+    });
+}
+
 /// A file whose list ends in the notice keeps its named lines and the notice
 /// as written on a failed `global` read. A working project read that drops a
 /// rule only named in the notice turns it into the count-only form for the
@@ -827,8 +902,9 @@ fn a_notice_closed_file_keeps_its_named_lines_on_a_failed_read() {
     });
 }
 
-/// A failed read over a session file that is there but cannot be read (a
-/// transient I/O error, not a missing file) writes nothing.
+/// A session file that is there but cannot be read (a transient I/O error,
+/// not a missing file) gets nothing written, whether the rule read worked
+/// (`base`) or failed (`faulty`).
 #[test]
 fn a_failed_reread_leaves_an_unreadable_file_byte_identical() {
     with_store(|base, root| async move {
@@ -836,17 +912,24 @@ fn a_failed_reread_leaves_an_unreadable_file_byte_identical() {
         let collected = collect(&base).await;
         refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
         let path = session_events::active_session_path(root.path());
+        // A key no write recreates: a write from an empty map drops it.
+        let mut file = stored_session(root.path());
+        file["kept_only_by_reading"] = json!(true);
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         super::super::FAILING_SESSION_READS
             .lock()
             .unwrap()
             .push(path.clone());
+        refresh_active_session_file(&base, root.path(), NS, &collected, None, None).await;
+        let after_working_read = std::fs::read(&path).unwrap();
         let faulty = failing_get_in(&base, "global");
         refresh_active_session_file(&faulty, root.path(), NS, &collected, None, None).await;
         super::super::FAILING_SESSION_READS
             .lock()
             .unwrap()
             .retain(|p| p != &path);
+        assert_eq!(after_working_read, bytes, "a working rule read wrote");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     });
 }

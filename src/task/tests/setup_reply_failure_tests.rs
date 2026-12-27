@@ -217,6 +217,35 @@ fn task_setup_reports_earlier_outcomes_when_a_later_task_fails() {
         "{failed}"
     );
     assert!(failed["root_marker"].is_object(), "{failed}");
+    let import_listed = failed["instructions"]
+        .as_array()
+        .expect("instructions")
+        .iter()
+        .any(|i| {
+            i["cmd"]
+                .as_str()
+                .is_some_and(|c| c.contains("--from-beads"))
+        });
+    assert!(import_listed, "the import command survives: {failed}");
+}
+
+/// A search the store cut short is not a clean comparison, even when its
+/// page came back short: the check widens to the bound and then reports it.
+#[test]
+fn task_setup_marks_a_suggestion_whose_search_was_cut_short() {
+    let failed = setup_reply(
+        |inner| async move {
+            Arc::new(FaultStore {
+                report_incomplete_search: true,
+                ..FaultStore::new(inner)
+            }) as Arc<dyn VectorStore>
+        },
+        emb(),
+    );
+    let suggestion = js_suggestion(&failed);
+    assert_eq!(suggestion["similarity_checked"], json!(false), "{failed}");
+    let error = suggestion["similarity_error"].as_str().unwrap_or_default();
+    assert!(error.contains("hit its bound"), "{failed}");
 }
 
 /// Runs `record_setup_doctor_state` for `webproj` on a current-thread runtime.

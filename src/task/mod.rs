@@ -3722,18 +3722,18 @@ fn persist_session_file_classified(
     };
     let existing = match read_session_file(&session_path) {
         Ok(existing) => existing,
-        // A failed rule read keeps the file's own rules, so a file that is
-        // there but cannot be read (a transient error) is left untouched.
-        Err(err) if rules.any_failed() => {
+        // A file that is there but cannot be read (a transient error) is left
+        // untouched whatever the rule read did: writing from an empty map
+        // would drop other sessions' claims, attestations and events.
+        Err(err) => {
             tracing::warn!(
                 operation = "persist_active_session",
                 path = %session_path.display(),
                 error = %err,
-                "could not re-verify Golden Rules or read the session file; leaving it as it is"
+                "could not read the session file; leaving it as it is"
             );
             return;
         }
-        Err(_) => None,
     };
     // A failed rule read takes the rule fields from the file alone; when the
     // file cannot say what it holds, they stay as they are (absent with no
@@ -4030,7 +4030,26 @@ fn persist_session_file_classified(
         RuleFields::Fresh(golden_rules) => golden_rules.iter().map(|g| g.rule.clone()).collect(),
         RuleFields::Kept { .. } | RuleFields::AsTheFileHas => Vec::new(),
     };
-    let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), &plain_rules);
+    let (mut handoff_note, golden_strings) =
+        session_start_sections(handoff.as_deref(), &plain_rules);
+    if matches!(rule_fields, RuleFields::AsTheFileHas) {
+        // Lines the file holds without sources cannot be fitted (no entry
+        // says which rule each is), so the note takes only the room they leave.
+        let untouched: usize =
+            active
+                .get("golden_rules")
+                .and_then(Value::as_array)
+                .map_or(0, |lines| {
+                    lines
+                        .iter()
+                        .map(|line| line.as_str().map_or(0, str::len) + 1)
+                        .sum()
+                });
+        let room = SESSION_START_SECTION_MAX_BYTES.saturating_sub(untouched);
+        handoff_note = handoff_note
+            .map(|note| truncate_bytes(&note, room.saturating_sub(1)))
+            .filter(|note| !note.is_empty());
+    }
     let handoff_bytes = handoff_note.as_ref().map_or(0, |note| note.len() + 1);
     match handoff_note {
         Some(note) => {
@@ -16377,11 +16396,14 @@ pub async fn handle_task_setup(
                     "title": title,
                     "metadata_hint": format!("run: {}", import_cmd),
                 }));
-                instructions.push(json!({ "step": step, "kind": "action", "action": "run", "cmd": import_cmd }));
-                step += 1;
             }
             Err(e) => setup_errors.push(json!({ "step": "beads_migration_task", "error": e })),
         }
+        // The import does not depend on the tracking task, so a failed task
+        // write still leaves the command in the instructions.
+        instructions
+            .push(json!({ "step": step, "kind": "action", "action": "run", "cmd": import_cmd }));
+        step += 1;
     }
 
     let rules = suggested_rules(&scan);
@@ -16436,11 +16458,22 @@ pub async fn handle_task_setup(
                 // `similar_existing` and `conflicts`.
                 let mut seen_similar: HashSet<String> = HashSet::new();
                 loop {
-                    let hits = match store
-                        .search(&namespace, vec.clone(), fetch, false, false)
-                        .await
-                    {
-                        Ok(hits) => hits,
+                    // The outcome form reports a page cut short by the
+                    // store's scan budget, which a short page alone hides.
+                    let outcome = store
+                        .search_with_domain(crate::traits::DomainSearchRequest {
+                            namespace: &namespace,
+                            vector: vec.clone(),
+                            limit: fetch,
+                            include_tasks: false,
+                            include_archived: false,
+                            domains: &[],
+                            query_text: None,
+                            exact: true,
+                        })
+                        .await;
+                    let (hits, incomplete) = match outcome {
+                        Ok(outcome) => (outcome.results, outcome.incomplete),
                         Err(e) => {
                             // A failed wider round keeps the readable rows the
                             // earlier rounds found instead of discarding them.
@@ -16486,21 +16519,21 @@ pub async fn handle_task_setup(
                             break;
                         }
                     }
-                    // A full page at the bound may hide readable rows past
-                    // it, so a short list there is not a clean comparison.
+                    // A full page, or one the store cut short, at the bound
+                    // may hide readable rows past it: not a clean comparison.
                     if similar.len() < TASK_SETUP_SIMILAR_LIMIT
                         && fetch >= max_fetch
-                        && hit_count >= fetch
+                        && (hit_count >= fetch || incomplete)
                     {
                         similarity_error = Some(format!(
-                            "the similarity search hit its bound of {max_fetch} rows with fewer than {TASK_SETUP_SIMILAR_LIMIT} readable; rows past it were not compared"
+                            "the similarity search hit its bound of {max_fetch} rows with fewer than {TASK_SETUP_SIMILAR_LIMIT} readable or with the store's scan cut short; rows past it were not compared"
                         ));
                         break;
                     }
                     if similar.len() >= TASK_SETUP_SIMILAR_LIMIT
                         || fetch >= max_fetch
-                        || hit_count < fetch
-                        || hit_count <= previous_hits
+                        || (hit_count < fetch && !incomplete)
+                        || (hit_count <= previous_hits && !incomplete)
                     {
                         break;
                     }
@@ -46870,6 +46903,8 @@ mod tests {
         fail_search: bool,
         /// Fail every vector search asking for more rows than this.
         fail_search_over_limit: Option<usize>,
+        /// Mark every outcome search as cut short by the scan budget.
+        report_incomplete_search: bool,
         /// Fail an upsert whose payload records setup's doctor state (the
         /// registry write of `record_setup_doctor_state`).
         fail_doctor_state_upsert: bool,
@@ -46906,6 +46941,7 @@ mod tests {
                 fail_namespaces: false,
                 fail_search: false,
                 fail_search_over_limit: None,
+                report_incomplete_search: false,
                 fail_doctor_state_upsert: false,
                 fail_upsert_content_prefix: None,
                 clear_on_namespaces: None,
@@ -46968,6 +47004,25 @@ mod tests {
             self.inner
                 .search(namespace, vector, limit, include_tasks, include_archived)
                 .await
+        }
+        async fn search_with_domain(
+            &self,
+            request: crate::traits::DomainSearchRequest<'_>,
+        ) -> anyhow::Result<crate::traits::DomainSearchOutcome> {
+            let results = self
+                .search(
+                    request.namespace,
+                    request.vector,
+                    request.limit,
+                    request.include_tasks,
+                    request.include_archived,
+                )
+                .await?;
+            Ok(crate::traits::DomainSearchOutcome {
+                results,
+                mode: crate::traits::DomainMatchMode::Vector,
+                incomplete: self.report_incomplete_search,
+            })
         }
         async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
             if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
