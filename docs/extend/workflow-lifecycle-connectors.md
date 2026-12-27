@@ -47,7 +47,7 @@ A `WorkflowConnector` is a pluggable implementation that knows how to:
 
 The shipped implementations are:
 
-- **`GitWorkflowConnector`** — the default, preserving the pre-existing hardwired behavior
+- **`GitWorkflowConnector`** — the default, preserving the pre-existing hardwired behavior. Its changed paths are the branch's own changes, `<merge-base of origin/main and HEAD>..HEAD` (else `@{u}..HEAD`), plus uncommitted files. The doc gate reads the same range, so a doc updated earlier on the branch counts and a change merged in from main is not the branch's (task neurostrata-yayj).
 - **`ManifestWorkflowConnector`** — a non-git connector that reads `.NeuroStrata/workflow-connector.json`
 
 ## Configuring Non-Git Workspaces (`.NeuroStrata/workflow-connector.json`)
