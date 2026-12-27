@@ -1190,9 +1190,9 @@ mod tests {
         assert!(!clean.checkpoints_stopped);
         assert_eq!(clean.checkpoint_skips, 0);
 
-        record_checkpoint_skip(&store);
-        record_checkpoint_skip(&store);
         let failures_before = CHECKPOINT_FAILURES.load(std::sync::atomic::Ordering::Relaxed);
+        record_checkpoint_skip(&store);
+        record_checkpoint_skip(&store);
         record_checkpoints_stopped(&store, true);
         let latched = compute_storage_status(&store, &cfg);
         assert!(
