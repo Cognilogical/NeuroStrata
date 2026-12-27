@@ -1164,3 +1164,27 @@ test('a PreToolUse through the runner, in the Codex spelling, skips the task lis
   })
   assertLeanPreToolUse(assert, run, 'ses-codex-lean')
 })
+
+test('session start, compact and end through the runner each post one neurostrata_session_report', async () => {
+  for (const [hook, kind] of [
+    ['SessionStart', 'start'],
+    ['PreCompact', 'compact'],
+    ['SessionEnd', 'end']
+  ]) {
+    const run = await runHookAgainstRecordingDaemon({
+      runner: CODEX_RUNNER,
+      event: (root) => ({
+        hook_event_name: hook,
+        session_id: 'ses-lc',
+        cwd: root
+      })
+    })
+    assert.equal(run.status, 0, run.stderr)
+    const reports = run.calls.filter(
+      (c) =>
+        c.method === 'tools/call' && c.name === 'neurostrata_session_report'
+    )
+    assert.equal(reports.length, 1, `${hook}: ${JSON.stringify(run.calls)}`)
+    assert.equal(reports[0].args.kind, kind, hook)
+  }
+})

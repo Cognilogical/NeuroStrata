@@ -258,3 +258,23 @@ finish recovery repairs itself without operator action.
    - **Self-Heals Git Hooks:** `hook_hygiene` checks `.git/hooks/pre-commit` and `.git/hooks/pre-push` against the new binary version, backs up stale NeuroStrata hooks to `.bak`, and writes the current scripts automatically.
    - **Refreshes Embedded Harness Plugins:** Extracts the updated zero-dependency plugin bundles into `.NeuroStrata/plugins/<harness>/dist/index.js` and verifies your harness configuration (`opencode.json`, `.claude/settings.local.json`, `.hermes/`, `.codex/`, `.openclaw/`, Copilot CLI).
    - **Applies Lifecycle Wire Deltas:** `compute_lifecycle_delta` compares the project's registered `doctor_state` against the new version's `AUTOMATIC_WIRES`, `REMINDER_WIRES`, and `VALID_FIRES_ON` triggers. If new wires exist, the snapshot instructs the agent to run `neurostrata_task_setup` to register the delta automatically.
+
+## Storage v53 to v55 on first open (#1030 Phase D)
+
+The lbug 0.24.1 upgrade converts an existing storage-v53 store to v55 on its
+first open. The conversion is one-way and runs before any operation is served;
+there is no in-place downgrade path. Take a snapshot before upgrading:
+
+1. Stop the daemon so no write is in flight (`systemctl --user stop neurostrata.service`).
+2. Copy the whole store directory, including `ladybug.db`, any `ladybug.db.wal`
+   and `ladybug.db.wal.checkpoint` files, and `ladybug.db.store-state.json`.
+3. Start the new binary and let the first open finish the conversion.
+
+If an older build opens the converted store it refuses with:
+
+```text
+Database file version: 55, Current build storage version: 53
+```
+
+**Rollback:** restore the pre-upgrade snapshot and run the `0.23.1` binary
+against it. Do not point an older binary at the converted store.

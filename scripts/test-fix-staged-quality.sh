@@ -464,7 +464,7 @@ test_clippy_copies_only_staged_paths() {
         echo "Clippy fix for the staged file was not copied back" >&2
         cleanup_repo; return 1;
     }
-    git show :src/main.rs | grep -q 'clippy-fixed' || {
+    grep -q 'clippy-fixed' < <(git show :src/main.rs) || {
         echo "Clippy fix for the staged file was not restaged" >&2
         cleanup_repo; return 1;
     }
@@ -609,7 +609,7 @@ test_final_gate_failure_keeps_applied_fixes() {
     grep -q 'FIXED_RUSTFMT' "$T_REPO/src/main.rs" || {
         echo "Applied fix missing from worktree" >&2; cleanup_repo; return 1
     }
-    git show :src/main.rs | grep -q 'FIXED_RUSTFMT' || {
+    grep -q 'FIXED_RUSTFMT' < <(git show :src/main.rs) || {
         echo "Applied fix was not left staged" >&2; cleanup_repo; return 1
     }
     grep -q 'FIXME_UNFIXABLE' "$T_REPO/src/main.rs" || {
@@ -680,7 +680,7 @@ test_copy_back_preserves_unstaged_hardlinks() {
         echo "Hard-link sibling unexpectedly became a symlink"
         cleanup_repo; return 1
     }
-    git show :src/one.rs | grep -q 'FIXED_RUSTFMT' || {
+    grep -q 'FIXED_RUSTFMT' < <(git show :src/one.rs) || {
         echo "Fixed hard-link destination was not staged"
         cleanup_repo; return 1
     }
@@ -901,10 +901,13 @@ test_unmerged_entries_refused() {
     printf 'base\n' > "$T_REPO/f.txt"
     git add -- f.txt
     git commit -qm base
+    # Branch from the commit: the initial branch name is the machine's choice.
+    local base
+    base=$(git rev-parse HEAD)
     git checkout -qb b1
     printf 'b1\n' > "$T_REPO/f.txt"
     git commit -qam b1
-    git checkout -qb b2 master
+    git checkout -qb b2 "$base"
     printf 'b2\n' > "$T_REPO/f.txt"
     git commit -qam b2
     git merge b1 >/dev/null 2>&1 || true
@@ -1136,7 +1139,7 @@ test_newline_filename_fixed() {
         echo "Newline filename not fixed in worktree" >&2
         cleanup_repo; return 1
     }
-    git show ":$f" | grep -q 'FIXED_PRETTIER' || {
+    grep -q 'FIXED_PRETTIER' < <(git show ":$f") || {
         echo "Newline filename not restaged" >&2
         cleanup_repo; return 1
     }
@@ -1163,7 +1166,7 @@ test_rename_staged_file_fixed() {
         echo "Renamed path not fixed in worktree" >&2
         cleanup_repo; return 1
     }
-    git show :src/new.rs | grep -q 'FIXED_RUSTFMT' || {
+    grep -q 'FIXED_RUSTFMT' < <(git show :src/new.rs) || {
         echo "Renamed path not restaged" >&2
         cleanup_repo; return 1
     }

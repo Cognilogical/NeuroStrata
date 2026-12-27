@@ -1,0 +1,13 @@
+diff --git a/src/store/ladybug/vector_store/generation.rs b/src/store/ladybug/vector_store/generation.rs
+index ba8b9413..93fe8a30 100644
+--- a/src/store/ladybug/vector_store/generation.rs
++++ b/src/store/ladybug/vector_store/generation.rs
+@@ -314,8 +314,6 @@ impl LadybugStore {
+     ) -> Result<Option<(u64, u64)>> {
+         reject_quarantine_namespace(namespace, "publishing a generation")?;
+         reject_embedded_namespace(namespace, "publishing a generation")?;
+-        #[cfg(test)]
+-        publication_phase_barrier("staged", target);
+         let namespace = namespace.to_string();
+         let source_key = source_key.to_string();
+         let refresh_ns = namespace.clone();

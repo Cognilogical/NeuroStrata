@@ -212,3 +212,11 @@ Every recommendation below is approved, including the amendment of the frozen ev
 - **Compile misses:** import tables are search-derived; expect fix rounds.
 - **Gate or tool defects:** M3 found several; a fix lands separately with a test.
 - **Rollback:** revert slice merges in reverse order, keeping marker files; no data or schema change.
+
+## 9. Amendment: two pull requests and local fault runs (owner direction, 2026-12-24)
+
+CI time is the limiting cost of M4, and the owner asked for one pull request per milestone as far as possible. This amends sections 3, 5 and 6.
+
+- **Two pull requests remain after P0a.** The first holds P0b and T. The second holds M4a to M4e and P1. T cannot share a pull request with a move: the move gate accepts only `mod` and `use` additions.
+- **One cumulative move map for the second pull request**, regenerated from its base as each slice is added, because the gate refuses a change with more than one move-map marker. Red run, gate faults, test-list diff, eval suites and independent review apply once, to the final head. Each slice still gets its own commit and its own section in the receipt.
+- **Section 5 fault runs are local**, under the governed Cargo launcher, replacing the throwaway draft pull requests. The patch files are still committed, and the receipt records the command, exit status and failing test in place of the run URL.

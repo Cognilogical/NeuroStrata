@@ -23,7 +23,7 @@ async fn a_checkpoint_out_of_pool_is_not_retried() {
                     c.query(
                         "CREATE NODE TABLE M (id STRING, content STRING, meta STRING, emb FLOAT[256], PRIMARY KEY (id))",
                     )?;
-                    for start in (0..8000).step_by(2000) {
+                    for start in (0..16000).step_by(2000) {
                         c.query(&format!(
                             "UNWIND range({start}, {}) AS k CREATE (:M {{id: 'id' + string(k), \
                              content: 'content number ' + string(k) + ' lorem ipsum dolor sit amet', \
@@ -38,7 +38,7 @@ async fn a_checkpoint_out_of_pool_is_not_retried() {
                 .await
                 .unwrap();
     }
-    let store = LadybugStore::with_system_config(&path, 4, pool(32)).unwrap();
+    let store = LadybugStore::with_system_config(&path, 4, pool(8)).unwrap();
     store
             .with_conn(|c| {
                 // Many small transactions with no checkpoint between them.
@@ -69,6 +69,8 @@ async fn a_checkpoint_out_of_pool_is_not_retried() {
             failed_writes += 1;
         }
     }
+    let cfg = crate::storage::StorageHygieneConfig::default();
+    let status_before = crate::storage::compute_storage_status(&path, &cfg);
     let mut failed_checkpoints = 0;
     for _ in 0..4 {
         if store.checkpoint().await.is_err() {
@@ -84,6 +86,7 @@ async fn a_checkpoint_out_of_pool_is_not_retried() {
             failed_checkpoints += 1;
         }
     }
+    let status_after = crate::storage::compute_storage_status(&path, &cfg);
     let grown = size() - before;
     eprintln!(
         "grew {grown} bytes; {failed_writes} writes and {failed_checkpoints} checkpoints failed"
@@ -91,6 +94,34 @@ async fn a_checkpoint_out_of_pool_is_not_retried() {
     assert_eq!(
         failed_checkpoints, 8,
         "the WAL fit the pool; nothing was tested"
+    );
+    assert!(
+        store.checkpoints.is_stopped(),
+        "the first failed checkpoint must latch"
+    );
+    assert!(
+        status_after.checkpoints_stopped,
+        "status must report the latch"
+    );
+    assert_eq!(
+        status_after.checkpoint_failures,
+        status_before.checkpoint_failures + 1,
+        "only the first attempt may fail; the latch turns the rest into skips"
+    );
+    assert_eq!(
+        status_after.checkpoint_skips,
+        status_before.checkpoint_skips + 7,
+        "the seven latched attempts must be counted as skips"
+    );
+    assert_eq!(
+        setting(&store, "auto_checkpoint").await,
+        "false",
+        "the latch must turn auto-checkpoint off"
+    );
+    assert_eq!(
+        setting(&store, "force_checkpoint_on_close").await,
+        "false",
+        "the latch must turn checkpoint-on-close off"
     );
     assert!(
         failed_writes <= 1,
@@ -102,6 +133,22 @@ async fn a_checkpoint_out_of_pool_is_not_retried() {
     // flat 1 MiB bound no longer fits. The latch behaviour this test
     // guards — failed checkpoints are not retried — is unchanged;
     // only the per-attempt cost grew.
+    //
+    // On lbug 0.24.1 the original fixture (8,000 seeded rows, 32 MB
+    // reopen pool) no longer exercises the latch at all: the engine
+    // checkpoints the whole WAL inside the pool, every attempt
+    // succeeds, and the count assertion above fails on its own
+    // premise. The fixture is recalibrated to 16,000 seeded rows and
+    // an 8 MB reopen pool — the smallest joint sizing at which the
+    // first checkpoint attempt genuinely exhausts the pool (rows
+    // alone at 32 MB or 16 MB, and the pool alone at 8,000 rows,
+    // each leave every attempt succeeding, measured with an
+    // instrumented sweep of this fixture). At the recalibrated
+    // sizing the measured growth over the 8 failed attempts is
+    // 0 bytes: the first attempt fails before it writes anything and
+    // the latch turns every later attempt into a skip. The bound
+    // keeps its form as an upper guard — growth beyond it would mean
+    // a retry wrote megabytes the latch exists to prevent.
     assert!(
         grown < 8 * 768 * 1024,
         "ladybug.db grew {grown} bytes over failed checkpoints"

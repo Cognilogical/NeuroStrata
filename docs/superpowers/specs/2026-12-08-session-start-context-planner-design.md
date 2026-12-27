@@ -8,7 +8,7 @@ Status: implemented
 This spec covers items 7 and 8 of issue #420:
 
 7. **Session-start snapshot:** a byte budget and named sections; the handoff
-   note, Golden Rules as whole rules, then the rest by first sentence.
+   note, Golden Rules as whole rules, then the ids of the rest (see 2.2).
 8. **Session start on every harness:** one injection per epoch on Claude Code,
    Codex, Copilot and OpenCode; rules that did not fit arrive on later tool
    calls; session start does not wait for a daemon that is still starting.
@@ -48,14 +48,32 @@ named sections written to `.NeuroStrata/active_session.json`:
 same budget: packed lines are shed, and counted as dropped, until the notice
 fits. A rule is never silently lost without its count.
 
-### 2.2 Whole rules first, then the first sentence
+### 2.2 Whole rules only, then the ids of the rest
 
-`pack_golden_rules` keeps a rule whole while its rendered line fits the
-remaining budget. When it does not, the rule is rendered from
-`first_sentence`, never a fixed-character slice, so a line never ends
-mid-sentence. `format_golden_rules_section` (the snapshot body) and the
-`active_session.json` writer use the same packer, so the two surfaces cannot
-diverge.
+Superseded: the first-sentence fallback is gone, because a rule cut to its
+first sentence loses the sentence that carries a correction. Golden Rules are
+never cut. `pack_golden_rules` keeps whole rules in list order while their
+rendered lines fit and stops at the first rule that does not fit but could fit
+the budget alone (only a rule too big to ever fit is skipped). When a rule is
+left out, `session_start_sections` packs again with room set aside for the
+notice that names every rule left out, and repeats while that set grows: a
+rule is kept only if it fits beside that notice (rule 9028ffc9). Once the full
+id list no longer fits the budget, rules come first: the room drops to the
+notice's short form and the rules are packed once more. It then writes one
+notice line,
+`(+N more Golden Rules: ids a, b; call neurostrata_get_snapshot)`, that lists
+the ids of the rules left out while they fit the bytes the rules left (`, ...`
+marks the rest; with no room for an id it is
+`(+N more Golden Rules: call neurostrata_get_snapshot)`). When every rule fits
+the whole budget, no room is set aside and there is no notice.
+`format_golden_rules_section` (the snapshot body) sends every rule whole with
+no byte cap: it is the complete source that pointer names. When a rules read
+fails, the snapshot section, `neurostrata_task_list`'s `golden_rules_prompt`
+and the caller's task context (`auto_retrieved_context.golden_rules_read_failure`
+and a line in `subagent_prompt_injection`) say so in a line of their own,
+beside the rules that could be read, instead of showing no rules. The snapshot's
+domain strap never shows a Golden Rule: the rule is already whole in its own
+section.
 
 `persist_session_file_dropping_stale` writes `handoff_note` and the budgeted
 `golden_rules`. When the active task has no note, a previous task's
@@ -99,13 +117,24 @@ intentional: it replaces, it does not duplicate.
 
 ### 3.3 Rules that did not fit arrive later
 
-When even the shortened Golden Rules cannot fit, the frame renders the
-manifest (`count`, `ids_sha256`, expand hint) and then a window of the rules
-themselves. The window starts at `(turn_seq + rule_window_seq) % count`:
-`turn_seq` advances with turns, and `rule_window_seq` advances on every tool
-cycle that does not advance a turn, so each later tool call starts where the
-previous one stopped and every rule is delivered within `count` calls. The
-manifest keeps the set identifiable while the window drains it.
+One function, `wsDecideRuleWindow` (`plugins/core/index.ts`), decides every
+frame's rules from the session file's `golden_rules` list (`wsRuleSet`). When
+the whole list does not fit, the frame shows a window of whole rules: it
+always leads with one whole rule, even one larger than the 4,096-byte budget
+(the frame then grows; a budget never cuts or drops a rule), adds the next
+rules in list order while they fit, and names every rule it does not show in
+a `[NeuroStrata Golden Rules Not Shown]` line. There is no manifest line. The
+next window starts after the last rule shown, read from the delivered rules
+mark (`golden_injected_fingerprint`), and only a mark whose MAC checks moves
+it, so a call or turn that delivers nothing never skips a window. Once every
+rule went out, the window rests on the last one and the rules stop being
+resent; Hermes and OpenClaw, which report no compaction or clear, record that
+resting mark as one naming no window (`wrapAtRest`), so their windows start
+over at the list head. A session start (compaction, resume) and a mark that names no window
+of the current rules (nothing sent yet, or a rule changed) start again at the
+list head. Rules the session file names but does not carry, and those it
+counts without naming, stay pointers in the Not Shown line: the plugin keeps
+no copy of a rule the daemon did not send.
 
 ### 3.4 A cold daemon does not hold session start
 
@@ -126,8 +155,12 @@ calls keep the full timeout and retry the daemon normally.
 ## 5. Verification
 
 - Rust: `task::session_start_section_tests` (byte budget, character boundary,
-  first-sentence packing, shared budget, dropped-rule notice), the
-  `first_sentence` tests, and the active-session persistence test.
+  whole-rule packing in list order, shared budget, dropped-rule notice:
+  `session_start_keeps_a_rule_only_beside_the_notice_naming_the_rest`,
+  `session_start_stops_at_a_rule_that_fits_only_alone`,
+  `session_start_names_every_left_out_id_beside_the_rules`,
+  `session_start_keeps_the_rules_when_the_id_list_stops_fitting`), and the
+  active-session persistence test.
 - Node: core working-set rendering tests (manifest rotation, handoff
   ordering), the session-context epoch test, and the OpenCode runner
   `SessionStart` injection test.

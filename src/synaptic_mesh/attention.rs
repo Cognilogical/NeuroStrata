@@ -44,7 +44,9 @@ impl AttentionFilter {
         Self::default()
     }
 
-    /// Register or replace the working set for `ws.session_id`.
+    /// Register or replace the working set for `ws.session_id`. Only tests
+    /// register a set directly; dispatch records calls instead.
+    #[cfg(test)]
     pub fn register_or_update_session(&self, ws: SessionWorkingSet) {
         if let Ok(mut map) = self.sessions.lock() {
             map.insert(ws.session_id.clone(), ws);
@@ -53,7 +55,7 @@ impl AttentionFilter {
 
     /// Evaluate an inbound [`MeshFrame`] against all registered sessions.
     /// Returns `(session_id, formatted_notice)` pairs for every intersecting session
-    /// and queues each notice for [`drain_session_notices`](Self::drain_session_notices).
+    /// and queues each notice for the session's next MCP call to drain.
     pub fn evaluate_inbound_frame(&self, frame: &MeshFrame) -> Vec<(String, String)> {
         let sessions = match self.sessions.lock() {
             Ok(s) => s.clone(),
@@ -142,7 +144,16 @@ impl AttentionFilter {
         matches
     }
 
-    /// Drain all queued `[NeuroMesh Δ]` notices for `session_id`.
+    /// The recorded working set of `session_id`, for tests that prove a call
+    /// was or was not recorded.
+    #[cfg(test)]
+    pub(crate) fn working_set(&self, session_id: &str) -> Option<SessionWorkingSet> {
+        self.sessions.lock().ok()?.get(session_id).cloned()
+    }
+
+    /// Drain all queued `[NeuroMesh Δ]` notices for `session_id`. Only tests
+    /// drain by session id; dispatch drains through `drain_notices_for_mcp_call`.
+    #[cfg(test)]
     pub fn drain_session_notices(&self, session_id: &str) -> Vec<String> {
         if let Ok(mut pending) = self.pending_notices.lock() {
             pending.remove(session_id).unwrap_or_default()

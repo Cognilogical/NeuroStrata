@@ -1,0 +1,402 @@
+{
+  "const:store::ladybug::edges::RELINK_BATCH": {
+    "RELINK_BATCH": "pub(super)"
+  },
+  "const:store::ladybug::edges::TOPOLOGY_KEYS": {
+    "TOPOLOGY_KEYS": "pub(super)"
+  },
+  "const:store::ladybug::generations::NORMATIVE_RELEVANCE_FLOOR": {
+    "NORMATIVE_RELEVANCE_FLOOR": "pub(super)"
+  },
+  "const:store::ladybug::hygiene::HYGIENE_EDGE_KEYS": {
+    "HYGIENE_EDGE_KEYS": "pub(super)"
+  },
+  "const:store::ladybug::limits::WRITE_COLLISION_RETRIES": {
+    "WRITE_COLLISION_RETRIES": "pub(super)"
+  },
+  "enum:store::ladybug::export::WalRole": {
+    "WalRole": "pub(super)"
+  },
+  "enum:store::ladybug::hygiene::HygieneWrite": {
+    "HygieneWrite": "pub(super)"
+  },
+  "fn:store::ladybug::action_batch::conn_upsert_action_row": {
+    "conn_upsert_action_row": "pub(super)"
+  },
+  "fn:store::ladybug::edges::bind_unpinned_own_target": {
+    "bind_unpinned_own_target": "pub(super)"
+  },
+  "fn:store::ladybug::edges::bump_access_count": {
+    "bump_access_count": "pub(super)"
+  },
+  "fn:store::ladybug::edges::create_missing_edges": {
+    "create_missing_edges": "pub(super)"
+  },
+  "fn:store::ladybug::edges::declared_target_candidates": {
+    "declared_target_candidates": "pub(super)"
+  },
+  "fn:store::ladybug::edges::emit_write_shape_warning": {
+    "emit_write_shape_warning": "pub(super)"
+  },
+  "fn:store::ladybug::edges::exact_target_in_namespace_exists": {
+    "exact_target_in_namespace_exists": "pub(super)"
+  },
+  "fn:store::ladybug::edges::is_trusted_vault_import": {
+    "is_trusted_vault_import": "pub(super)"
+  },
+  "fn:store::ladybug::edges::metadata_claims_vault_provenance": {
+    "metadata_claims_vault_provenance": "pub(super)"
+  },
+  "fn:store::ladybug::edges::parse_edge_specs": {
+    "parse_edge_specs": "pub(super)"
+  },
+  "fn:store::ladybug::edges::pick_declared_target": {
+    "pick_declared_target": "pub(super)"
+  },
+  "fn:store::ladybug::edges::reconcile_contains_parents_on": {
+    "reconcile_contains_parents_on": "pub(super)"
+  },
+  "fn:store::ladybug::edges::reconcile_declared_edges_on": {
+    "reconcile_declared_edges_on": "pub(super)"
+  },
+  "fn:store::ladybug::edges::strip_vault_provenance": {
+    "strip_vault_provenance": "pub(super)"
+  },
+  "fn:store::ladybug::edges::write_shape_warnings": {
+    "write_shape_warnings": "pub(super)"
+  },
+  "fn:store::ladybug::export::append_suffix": {
+    "append_suffix": "pub(super)"
+  },
+  "fn:store::ladybug::export::copy_file_bracketed_with": {
+    "copy_file_bracketed_with": "pub(super)"
+  },
+  "fn:store::ladybug::generations::active_generation_of": {
+    "active_generation_of": "pub(super)"
+  },
+  "fn:store::ladybug::generations::active_generation_of_source": {
+    "active_generation_of_source": "pub(super)"
+  },
+  "fn:store::ladybug::generations::active_generation_pointer_of": {
+    "active_generation_pointer_of": "pub(super)"
+  },
+  "fn:store::ladybug::generations::active_generation_snapshot_of": {
+    "active_generation_snapshot_of": "pub(super)"
+  },
+  "fn:store::ladybug::generations::active_generations_checked": {
+    "active_generations_checked": "pub(super)"
+  },
+  "fn:store::ladybug::generations::active_generations_of": {
+    "active_generations_of": "pub(super)"
+  },
+  "fn:store::ladybug::generations::all_active_generations": {
+    "all_active_generations": "pub(super)"
+  },
+  "fn:store::ladybug::generations::publication_phase_barrier": {
+    "publication_phase_barrier": "pub(super)"
+  },
+  "fn:store::ladybug::generations::snapshot_generation_of": {
+    "snapshot_generation_of": "pub(super)"
+  },
+  "fn:store::ladybug::graph_read::links_by_key": {
+    "links_by_key": "pub(super)"
+  },
+  "fn:store::ladybug::hygiene::hygiene_partial_error": {
+    "hygiene_partial_error": "pub(super)"
+  },
+  "fn:store::ladybug::hygiene::hygiene_repair_chunk": {
+    "hygiene_repair_chunk": "pub(super)"
+  },
+  "fn:store::ladybug::hygiene::hygiene_target_resolves": {
+    "hygiene_target_resolves": "pub(super)"
+  },
+  "fn:store::ladybug::hygiene::non_quarantine_predicate": {
+    "non_quarantine_predicate": "pub(super)"
+  },
+  "fn:store::ladybug::hygiene::plan_hygiene_row": {
+    "plan_hygiene_row": "pub(super)"
+  },
+  "fn:store::ladybug::migration::db_alias_state": {
+    "db_alias_state": "pub(super)"
+  },
+  "fn:store::ladybug::ontology::active_index_row": {
+    "active_index_row": "pub(super)"
+  },
+  "fn:store::ladybug::ontology::add_managed_ontology_graph_on_conn": {
+    "add_managed_ontology_graph_on_conn": "pub(super)"
+  },
+  "fn:store::ladybug::ontology::catalog_column_value": {
+    "catalog_column_value": "pub(super)"
+  },
+  "fn:store::ladybug::ontology::catalog_tables": {
+    "catalog_tables": "pub(super)"
+  },
+  "fn:store::ladybug::ontology::drop_managed_ontology_graph_on_conn": {
+    "drop_managed_ontology_graph_on_conn": "pub(super)"
+  },
+  "fn:store::ladybug::ontology::ensure_no_dependent_managed_imports_on_conn": {
+    "ensure_no_dependent_managed_imports_on_conn": "pub(super)"
+  },
+  "fn:store::ladybug::ontology::graph_name_in_scope": {
+    "graph_name_in_scope": "pub(super)"
+  },
+  "fn:store::ladybug::ontology::load_ontology_row_into_index": {
+    "load_ontology_row_into_index": "pub(super)"
+  },
+  "fn:store::ladybug::ontology::ontology_projection_options": {
+    "ontology_projection_options": "pub(super)"
+  },
+  "fn:store::ladybug::ontology::ontology_projection_role": {
+    "ontology_projection_role": "pub(super)"
+  },
+  "fn:store::ladybug::ontology::prevalidate_registry_shacl": {
+    "prevalidate_registry_shacl": "pub(super)"
+  },
+  "fn:store::ladybug::records::active_registry_row_in_conn": {
+    "active_registry_row_in_conn": "pub(super)"
+  },
+  "fn:store::ladybug::records::explicit_retirement_marker": {
+    "explicit_retirement_marker": "pub(super)"
+  },
+  "fn:store::ladybug::records::is_retired": {
+    "is_retired": "pub(super)"
+  },
+  "fn:store::ladybug::records::is_superseded": {
+    "is_superseded": "pub(super)"
+  },
+  "fn:store::ladybug::records::is_write_collision": {
+    "is_write_collision": "pub(super)"
+  },
+  "fn:store::ladybug::records::memory_payload_from_row": {
+    "memory_payload_from_row": "pub(super)"
+  },
+  "fn:store::ladybug::records::memory_payload_in_conn": {
+    "memory_payload_in_conn": "pub(super)"
+  },
+  "fn:store::ladybug::records::registry_rows_in_conn": {
+    "registry_rows_in_conn": "pub(super)"
+  },
+  "fn:store::ladybug::records::stored_registry_row_in_conn": {
+    "stored_registry_row_in_conn": "pub(super)"
+  },
+  "fn:store::ladybug::records::table_exists_checked": {
+    "table_exists_checked": "pub(super)"
+  },
+  "fn:store::ladybug::records::vector_from_value": {
+    "vector_from_value": "pub(super)"
+  },
+  "fn:store::ladybug::turn::finish_write_tx": {
+    "finish_write_tx": "pub(super)"
+  },
+  "fn:store::ladybug::turn::rollback_or_report": {
+    "rollback_or_report": "pub(super)"
+  },
+  "fn:store::ladybug::turn::rollback_or_report_action": {
+    "rollback_or_report_action": "pub(super)"
+  },
+  "fn:store::ladybug::turn::strip_iri_token": {
+    "strip_iri_token": "pub(super)"
+  },
+  "fn:store::ladybug::vector_store::legacy_row_still_present": {
+    "legacy_row_still_present": "pub(super)"
+  },
+  "fn:store::ladybug::vector_store::materialize_stub_file_node": {
+    "materialize_stub_file_node": "pub(super)"
+  },
+  "fn:store::ladybug::vector_store::retire_replaced_stubs": {
+    "retire_replaced_stubs": "pub(super)"
+  },
+  "fn:store::ladybug::vector_store::zero_vector_str": {
+    "zero_vector_str": "pub(super)"
+  },
+  "impl:store::ladybug::edges::EdgeProvenanceSource::from_row": {
+    "from_row": "pub(super)"
+  },
+  "impl:store::ladybug::export::LadybugStore::configured_snapshot_retention_count,export_database_files,export_database_files_observed,export_database_files_with_provenance,export_database_files_with_provenance_observed,clear_pending_relink_if_active": {
+    "clear_pending_relink_if_active": "pub(super)",
+    "export_database_files_with_provenance": "pub(super)"
+  },
+  "impl:store::ladybug::generations::ActiveGenerations::read,read_checked,of,reaches,reaches_source,is_empty,active_generations_u64": {
+    "read_checked": "pub(super)"
+  },
+  "impl:store::ladybug::generations::LadybugStore::list_memories,active_generations_public,staging_generations_for_test,delete_generation,delete_generation_protected,metadata_len_for_estimate,stale_contains_parent_ids_for_estimate,count_delete_targets,delete_generation_inner,prune_generations,symbol_ids,mention_symbol_ids,dangling_edges,list_rows,list_rows_where,repair_namespace_hygiene,repair_namespace_hygiene_with_page,run_hygiene_chunks,run_hygiene_chunks_with,shape_warnings,ontology_warnings": {
+    "count_delete_targets": "pub(super)",
+    "delete_generation_protected": "pub(super)",
+    "list_rows_where": "pub(super)",
+    "metadata_len_for_estimate": "pub(super)",
+    "repair_namespace_hygiene_with_page": "pub(super)",
+    "run_hygiene_chunks_with": "pub(super)",
+    "stale_contains_parent_ids_for_estimate": "pub(super)"
+  },
+  "impl:store::ladybug::hygiene::< ' a , ' db > LiveView < ' a , ' db >::new,fail": {
+    "new": "pub(super)"
+  },
+  "impl:store::ladybug::identity_marker::LadybugStore::set_serving_descriptor,configured_embedding_descriptor,identity_gate,first_write_marker,fail_store_identity_write_for_test,last_row_identity_audit,read_store_identity_marker,read_store_identity_marker_bounded,check_embedding_marker_identity,adopt_store_identity_marker,audit_row_identity_at_init,first_write_flip,locked_unknown_stamp,cached_store_state,set_cached_store_state,maintain_store_state,reattest_and_upgrade_empty_locked_unknown_store_state,migrate_locked_unknown_data_bearing_store_state,serving_matches_configured,guard_first_write,check_data_bearing_identity,effective_embedding_descriptor,store_embedding_descriptor,verify_or_record_embedding_descriptor": {
+    "adopt_store_identity_marker": "pub(super)",
+    "audit_row_identity_at_init": "pub(super)",
+    "cached_store_state": "pub(super)",
+    "check_data_bearing_identity": "pub(super)",
+    "check_embedding_marker_identity": "pub(super)",
+    "configured_embedding_descriptor": "pub(super)",
+    "effective_embedding_descriptor": "pub(super)",
+    "first_write_flip": "pub(super)",
+    "first_write_marker": "pub(super)",
+    "guard_first_write": "pub(super)",
+    "identity_gate": "pub(super)",
+    "locked_unknown_stamp": "pub(super)",
+    "maintain_store_state": "pub(super)",
+    "reattest_and_upgrade_empty_locked_unknown_store_state": "pub(super)",
+    "serving_matches_configured": "pub(super)"
+  },
+  "impl:store::ladybug::lexical::LadybugStore::lexical_doc,lexical_apply_doc,lexical_remove_doc,lexical_remove_where,search_with_code_ast,search_hybrid_with_domain,ensure_lexical_loaded,local_path,current_store_bytes,metrics,tantivy_index_dir,ensure_tantivy_open,rebuild_tantivy_lexical,rebuild_tantivy_lexical_locked,refresh_lexical_after_pointer_change,invalidate_inhouse_lexical,hydrate_lexical_hits,search_tantivy_lexical,search_tantivy_lexical_with_options,search_tantivy_lexical_paged,flush_metrics,query_db_metrics,export_wasm_snapshot": {
+    "ensure_lexical_loaded": "pub(super)",
+    "hydrate_lexical_hits": "pub(super)",
+    "lexical_apply_doc": "pub(super)",
+    "lexical_doc": "pub(super)",
+    "lexical_remove_doc": "pub(super)",
+    "lexical_remove_where": "pub(super)",
+    "refresh_lexical_after_pointer_change": "pub(super)"
+  },
+  "impl:store::ladybug::lifecycle::LadybugStore::configured_dimensions,for_testing,overwrite_row_metadata_for_test,new,with_system_config,with_system_config_and_limits,opened_via_recovery,with_embed_config_dir,with_serving_descriptor,serving_descriptor,open_provenance,last_migration_report,with_open_provenance_for_test,test_fault_key,resolve_legacy_alias,invalidate_legacy_aliases,is_staging_generation,load_legacy_aliases": {
+    "invalidate_legacy_aliases": "pub(super)",
+    "load_legacy_aliases": "pub(super)",
+    "resolve_legacy_alias": "pub(super)",
+    "serving_descriptor": "pub(super)",
+    "with_system_config_and_limits": "pub(super)"
+  },
+  "impl:store::ladybug::records::LadybugStore::get_quarantined,put_legacy_row_in_place,get_row": {
+    "get_row": "pub(super)"
+  },
+  "impl:store::ladybug::records::LadybugStore::write_machine_record": {
+    "write_machine_record": "pub(super)"
+  },
+  "impl:store::ladybug::test_support::FormScanCounts::check_exact,finish_edges,metadata_now,take": {
+    "check_exact": "pub(super)",
+    "finish_edges": "pub(super)",
+    "metadata_now": "pub(super)",
+    "take": "pub(super)"
+  },
+  "impl:store::ladybug::turn::LadybugStore::write_with_deadline,write_with_deadline_unmetered,write_with_deadline_within_cap,write_with_deadline_recovery,write_with_deadline_migration,write_with_deadline_migration_recovery,write_with_deadline_admitted,write_owning_turn,acquire_write_turn_within,watch_held_turn,read_with_turn_within,read_with_turn_within_at,with_conn,stored_registry_row,hold_turn_for_tests": {
+    "acquire_write_turn_within": "pub(super)",
+    "read_with_turn_within": "pub(super)",
+    "read_with_turn_within_at": "pub(super)",
+    "stored_registry_row": "pub(super)",
+    "write_owning_turn": "pub(super)",
+    "write_with_deadline": "pub(super)",
+    "write_with_deadline_admitted": "pub(super)",
+    "write_with_deadline_migration": "pub(super)",
+    "write_with_deadline_migration_recovery": "pub(super)",
+    "write_with_deadline_recovery": "pub(super)",
+    "write_with_deadline_unmetered": "pub(super)",
+    "write_with_deadline_within_cap": "pub(super)"
+  },
+  "struct:store::ladybug::action_batch::ActionIdPair": {
+    "raw": "pub(super)"
+  },
+  "struct:store::ladybug::edges::EdgeProvenanceSource": {
+    "EdgeProvenanceSource": "pub(super)",
+    "content_hash": "pub(super)",
+    "file": "pub(super)",
+    "line_end": "pub(super)",
+    "line_label": "pub(super)",
+    "line_start": "pub(super)"
+  },
+  "struct:store::ladybug::edges::EdgeReplay": {
+    "EdgeReplay": "pub(super)",
+    "citations": "pub(super)",
+    "extractor": "pub(super)",
+    "generation": "pub(super)",
+    "namespace": "pub(super)",
+    "now": "pub(super)"
+  },
+  "struct:store::ladybug::edges::WriteShapeWarning": {
+    "WriteShapeWarning": "pub(super)",
+    "field": "pub(super)",
+    "skipped": "pub(super)",
+    "why": "pub(super)"
+  },
+  "struct:store::ladybug::hygiene::HygieneRow": {
+    "HygieneRow": "pub(super)",
+    "content": "pub(super)",
+    "content_empty": "pub(super)",
+    "id": "pub(super)",
+    "loc": "pub(super)",
+    "meta_str": "pub(super)",
+    "mtype": "pub(super)"
+  },
+  "struct:store::ladybug::hygiene::HygieneTarget": {
+    "HygieneTarget": "pub(super)",
+    "exact": "pub(super)",
+    "resolved": "pub(super)"
+  },
+  "struct:store::ladybug::hygiene::LiveView": {
+    "conn": "pub(super)",
+    "failed": "pub(super)",
+    "known": "pub(super)",
+    "namespace": "pub(super)",
+    "targets": "pub(super)"
+  },
+  "struct:store::ladybug::hygiene::PrefetchedView": {
+    "PrefetchedView": "pub(super)",
+    "existing": "pub(super)",
+    "known_ids": "pub(super)",
+    "targets": "pub(super)"
+  },
+  "struct:store::ladybug::migration::DbAliasState": {
+    "DbAliasState": "pub(super)",
+    "legacy_alias_epoch": "pub(super)",
+    "turn_holder": "pub(super)",
+    "write_generation": "pub(super)",
+    "write_lock": "pub(super)"
+  },
+  "struct:store::ladybug::ontology::AuthoritativeCatalogSource": {
+    "document": "pub(super)",
+    "graph": "pub(super)",
+    "options": "pub(super)",
+    "role": "pub(super)"
+  },
+  "struct:store::ladybug::ontology::OntobugCatalogOnConn": {
+    "db": "pub(super)",
+    "dirty": "pub(super)",
+    "local_path": "pub(super)"
+  },
+  "struct:store::ladybug::ontology::StoredCatalogEntry": {
+    "graph_iri": "pub(super)",
+    "sha256": "pub(super)",
+    "source_id": "pub(super)",
+    "source_kind": "pub(super)"
+  },
+  "struct:store::ladybug::test_support::FormScanClock": {
+    "FormScanClock": "pub(super)",
+    "advance_after_edges_for": "pub(super)",
+    "now": "pub(super)"
+  },
+  "struct:store::ladybug::test_support::FormScanCounts": {
+    "FormScanCounts": "pub(super)",
+    "clock": "pub(super)",
+    "directory": "pub(super)",
+    "exact": "pub(super)",
+    "exact_failures": "pub(super)",
+    "fail_shared_metadata": "pub(super)",
+    "metadata": "pub(super)"
+  },
+  "struct:store::ladybug::test_support::TestCleanupDir": {
+    "TestCleanupDir": "pub(super)",
+    ".0": "pub(super)"
+  },
+  "trait:store::ladybug::hygiene::HygieneView": {
+    "HygieneView": "pub(super)"
+  },
+  "type:store::ladybug::edges::EdgeCitations": {
+    "EdgeCitations": "pub(super)"
+  },
+  "type:store::ladybug::edges::ProvenancedEdge": {
+    "ProvenancedEdge": "pub(super)"
+  },
+  "type:store::ladybug::identity_marker::MentionSymbolIdCache": {
+    "MentionSymbolIdCache": "pub(super)"
+  },
+  "type:store::ladybug::ontology::OntologyLoad": {
+    "OntologyLoad": "pub(super)"
+  }
+}

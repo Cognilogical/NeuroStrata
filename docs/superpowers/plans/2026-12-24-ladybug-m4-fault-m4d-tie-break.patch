@@ -1,0 +1,11 @@
+--- a/src/store/ladybug.rs
++++ b/src/store/ladybug.rs
+@@ -175,7 +175,7 @@
+     }
+     best.push(item);
+     if best.len() > k.saturating_mul(4) {
+-        best.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
++        best.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
+         best.truncate(k);
+     }
+ }

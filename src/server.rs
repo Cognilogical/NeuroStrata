@@ -127,6 +127,10 @@ impl JsonRpcResponse<Value> {
     }
 }
 
+/// The plugin-only MCP call that carries a session lifecycle report. Served by
+/// `tools/call` but absent from `tools/list`.
+pub(crate) const SESSION_REPORT_TOOL: &str = "neurostrata_session_report";
+
 tokio::task_local! {
     static REQUEST_AUTHENTICATED_PRINCIPAL: String;
 }
@@ -620,6 +624,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata')." },
                                 "path": { "type": "string", "description": "The file path (e.g. src/lib.rs), normalized the same way ingestion normalizes it." },
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root." },
+                                "session_id": { "type": "string", "description": "The caller's session id. The call's receipt uses it to renew that session's claim; the lookup itself never changes the task." },
                                 "symbol": { "type": "string", "description": "Optional code symbol (e.g. startSync()) to look up governance for." },
                                 "include_ancestors": { "type": "boolean", "description": "Include memories governing ancestor directories. Default true." },
                                 "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
@@ -741,7 +746,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason, holder_session_id (the holding session, as the refusal names it) and holder_claimed_at (the claim's claimed_at as task_get shows it) takes a live claim at once: use it only when the owner says the holding session is gone and confirms that claim. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason, holder_session_id (the holding session, as the refusal names it) and holder_claimed_at (the claim's claimed_at as task_get shows it) takes a live claim at once: use it only when the owner says the holding session is gone and confirms that claim. A subagent of the holding session counts as the holder. With session_id, auto_retrieved_context leaves out the memories this session's context already holds and names them in already_delivered; neurostrata_get_memory returns one whole. This needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. Nothing is left out of subagent_prompt_injection as already delivered. Lost-reply give-back uses the same request_id/pending/settled/forget_request semantics as neurostrata_context_plan file-touch; omitting them preserves existing once-per-context behavior. Golden Rules are delivered whole in rank order up to a 6,500-byte rendered-text budget per reply; rules that do not fit are omitted and may appear on a later call (a single oversized first rule is shown whole). A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task that the caller may read in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does; with session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered, and a ruling tied to the task after the first claim is new to the context and still sent.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -793,7 +798,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     },
                     {
                         "name": "neurostrata_task_get",
-                        "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                        "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task and that the caller may read, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -1398,7 +1403,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "query": { "type": "string", "description": "GraphQL query document." },
                                 "variables": { "type": "object", "description": "Optional GraphQL variables object." },
                                 "principal": { "type": "string", "description": "Optional ReBAC principal (defaults to 'admin')." },
-                                "namespace": { "type": "string", "description": "The project namespace to query against." }
+                                "namespace": { "type": "string", "description": "The project namespace to query against. Only a call that names it is recorded in the session ledger and counted on a task." }
                             },
                             "required": ["query"]
                         }
@@ -1503,7 +1508,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
                                 "known_epoch": { "type": "integer", "description": "file_touch only: the context_epoch the caller last saw for this session. When it differs from the daemon's current epoch (a clear or compaction from another process), nothing is suppressed for this reply so a stale view cannot hide memories; the reply's context_epoch re-derives the caller's value." },
                                 "pending": { "type": "boolean", "description": "file_touch only: what this call sends counts as delivered only once it is settled (the guard may still deny the call, or the reply may not reach the agent). Until then it holds nothing back: another call still gets the same memories. An unsettled call is dropped after 60 seconds. Requires request_id; inert with stateless." },
-                                "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
+                                "stateless": { "type": "boolean", "description": "file_touch only: nothing is left out or recorded as delivered. session_id still names the session on the lookup's session_queries.json row, and the call's receipt still renews that session's claim when it holds one in the call's project_root (or either names no folder) and at least one file was looked up." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls whose reply reached the agent; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true unless the call is stateless or is a control-only give-back (settled/forget_request and no files to look up), which the handler enforces because JSON Schema cannot express those exceptions against the other arguments." },
                                 "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing. The value \"*\" forgets everything recorded for the session, a recovery path when a caller lost a request_id." }
@@ -1887,8 +1892,13 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                     let is_file_touch = name == "neurostrata_context_plan"
                         && arguments.get("trigger").and_then(Value::as_str) == Some("file_touch");
 
-                    crate::synaptic_mesh::attention::global_attention_filter()
-                        .record_mcp_tool_call(name, &arguments);
+                    // A session report is a plugin's lifecycle call, not agent
+                    // work: its top-level arguments never touch the working
+                    // set (the nested report names the session).
+                    if name != SESSION_REPORT_TOOL {
+                        crate::synaptic_mesh::attention::global_attention_filter()
+                            .record_mcp_tool_call(name, &arguments);
+                    }
 
                     // Logs the call if it left the daemon markedly larger
                     // (see procmem). Held until the handler below returns.
@@ -2427,6 +2437,20 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 );
                             }
                         }
+                        // Plugin-only: dispatched here but never listed in
+                        // tools/list, so agents do not see it. The literal (equal to
+                        // SESSION_REPORT_TOOL) lets the release-reference and
+                        // capability checks find the tool from its arm.
+                        "neurostrata_session_report" => {
+                            let reply = crate::task::session_events::handle_report(
+                                arguments.get("report").unwrap_or(&Value::Null),
+                                store.clone(),
+                                &delivered,
+                                &current_authenticated_principal(),
+                            )
+                            .await;
+                            result_text = reply.to_string();
+                        }
                         _ => {
                             result_text = format!("Unknown tool: {}", name);
                         }
@@ -2546,7 +2570,25 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                         fields.trigger_id = followed_trigger;
                                     }
                                 }
-                                crate::task::record_tool_receipt(&store, fields, caller_root).await;
+                                // A file lookup picks and renews its claim by
+                                // the folder it names; naming none, it renews
+                                // the session's folderless pick and its claim
+                                // in the proxy's `cwd`. Other tools use the
+                                // caller root.
+                                let renewal_folder = if name == "neurostrata_memories_for_file" {
+                                    args_ref
+                                        .and_then(|a| a.get("project_root"))
+                                        .and_then(Value::as_str)
+                                } else {
+                                    caller_root
+                                };
+                                crate::task::record_tool_receipt_renewing_in(
+                                    &store,
+                                    fields,
+                                    caller_root,
+                                    renewal_folder,
+                                )
+                                .await;
                             }
                         }
                     } else if matches!(
@@ -2606,10 +2648,20 @@ async fn _with_watch_inner(call: McpCall) -> Value {
             if let Some(err) = error_response {
                 return err;
             }
+            // A session report takes no mesh notice: its reply must stay
+            // plain JSON for the plugin, and the notice stays for the next
+            // ordinary call.
+            let is_session_report = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                == Some(SESSION_REPORT_TOOL);
             let drained_notices = request
                 .params
                 .as_ref()
                 .and_then(|p| p.get("arguments"))
+                .filter(|_| !is_session_report)
                 .map(|args| {
                     crate::synaptic_mesh::attention::global_attention_filter()
                         .drain_notices_for_mcp_call(args)
@@ -3472,8 +3524,8 @@ async fn file_touch_plan(
             }
         },
     };
-    // A stateless call names its session only to credit the lookup: the
-    // ledger is neither read nor written.
+    // A stateless call names its session only on the lookup's session-ledger
+    // row: the delivered ledger is neither read nor written.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
     // The ledger scope binds the request principal inside SessionScope::new
     // (#794), so a caller-supplied session/agent id can only reach scopes
@@ -3529,7 +3581,7 @@ async fn file_touch_plan(
             _ => {}
         }
         // A new epoch begins with the session's lifecycle report
-        // (POST /session/event); here the epoch is kept, or a session's
+        // (`neurostrata_session_report`); here the epoch is kept, or a session's
         // first one opened. A call with nothing to look up and nothing to
         // give back records nothing, so it must not open (and LRU-evict)
         // a scope either (F0386).
@@ -3583,7 +3635,7 @@ async fn file_touch_plan(
     };
     let memory_types: Vec<String> = DEFAULT_MEMORY_TYPES.iter().map(|s| s.to_string()).collect();
     // As in `neurostrata_memories_for_file`: the caller's worktree pins the
-    // generation read and the task credited.
+    // generation read and the session ledger the lookup is recorded in.
     let project_root = text_arg("project_root");
     let source =
         project_root.map(|root| crate::parser::ingest::source_key_for(std::path::Path::new(root)));
@@ -4875,13 +4927,12 @@ fn receipt_session(args: Option<&Value>) -> String {
     .unwrap_or_else(crate::task::current_session_id)
 }
 
-/// Stamp one graph-first lookup on the caller's own in-progress task.
-///
-/// The shared recorder attributes a lookup to the lowest-id in-progress row in
-/// the namespace. With two worktrees active that credits the wrong task, so
-/// resolve the row pinned to `caller_root` (and the caller's session) first and
-/// update only that row. The `queries[]` ledger row still goes through the
-/// shared recorder, which preserves #383's pre-commit ledger contract.
+/// Record one file lookup in its session ledger (`queries[]`, which
+/// the pre-commit check reads; #383). A file lookup writes no task row: it
+/// neither counts on a task nor renews a claim here. The dispatch receipt
+/// renews the named session's claim in the call's `project_root`, else its
+/// folderless pick and its claim in the caller's folder
+/// (`record_tool_receipt_renewing_in`).
 async fn record_graph_query_for_caller_root(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -4890,15 +4941,9 @@ async fn record_graph_query_for_caller_root(
     caller_root: Option<&str>,
     caller_session: Option<&str>,
 ) {
-    // A search hint is free text: redact it before it is stamped into the
-    // task's recent_queries or the session ledger, so a pasted credential
-    // cannot survive either write. The redacted form is what gets recorded,
-    // mirroring the task-side recorder.
-    let hint = crate::secrets::redact(query_hint).0;
     if check_namespace_arg(namespace).is_err() {
         return;
     }
-    // Legacy queries[] row (+ test ledger entry) without a counter bump.
     crate::task::record_session_query_path(
         store,
         namespace,
@@ -4908,120 +4953,6 @@ async fn record_graph_query_for_caller_root(
         caller_session,
     )
     .await;
-
-    let ns = resolve_namespace(store, namespace).await;
-    let Ok(rows) = store.list(&ns, None, Some("task")).await else {
-        return;
-    };
-    let now = chrono::Utc::now().timestamp();
-    let is_active = |r: &SearchResult| {
-        crate::task::gate::is_task(r)
-            && !crate::task::gate::is_retired(&r.payload.metadata, now)
-            && crate::task::gate::task_status(r) == crate::task::machine::Status::InProgress
-    };
-    let root = caller_root.map(str::trim).filter(|s| !s.is_empty());
-    // A lookup that names its session is credited to that session's own task
-    // (the one resolver), or to none; without a session: root > lowest id.
-    // The last tier keeps the one-task (no worktree stamped) case working.
-    let session = crate::task::caller_session_id(caller_session);
-    let chosen = match session.as_deref() {
-        Some(session_id) => {
-            let caller = crate::task::resolve::Caller {
-                session_id,
-                folder: root,
-                agent_id: None,
-            };
-            let own = crate::task::resolve::active_task_for(&rows, &caller, &is_active);
-            // A lookup credited to the holder's task is working on it, so it
-            // may revive (P2-6); the folder binds the renewal (P2-9).
-            if let Some(row) = own.filter(|r| {
-                crate::task::resolve::renewal_due(
-                    r,
-                    &caller,
-                    now,
-                    crate::task::claim::ReviveCall::Write,
-                )
-            }) {
-                crate::task::resolve::renew_seen_at(
-                    store,
-                    &ns,
-                    &row.id,
-                    session_id,
-                    now,
-                    root,
-                    crate::task::claim::ReviveCall::Write,
-                )
-                .await;
-            }
-            own
-        }
-        None => root
-            .and_then(|w| {
-                rows.iter()
-                    .find(|r| is_active(r) && crate::task::gate::task_in_worktree(r, w))
-            })
-            .or_else(|| {
-                rows.iter()
-                    .filter(|r| is_active(r))
-                    .min_by(|a, b| a.id.cmp(&b.id))
-            }),
-    };
-    let Some(chosen) = chosen else {
-        return;
-    };
-    let task_id = chosen.id.clone();
-
-    static STAMP_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    let _guard = STAMP_LOCK
-        .get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await;
-
-    // Re-read under the lock and re-check the state; the task may have left
-    // in_progress while the lookup ran.
-    if let Ok(Some((vec, mut payload))) = store.get(&ns, &task_id).await {
-        {
-            let Some(task_obj) = payload
-                .metadata
-                .get_mut("task")
-                .and_then(|v| v.as_object_mut())
-            else {
-                return;
-            };
-            if task_obj.get("status").and_then(|v| v.as_str())
-                != Some(crate::task::machine::Status::InProgress.as_str())
-            {
-                return;
-            }
-            let count = task_obj
-                .get("graph_queries_count")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                + 1;
-            task_obj.insert("graph_queries_count".to_string(), json!(count));
-            task_obj.insert("graph_queried".to_string(), json!(true));
-            let mut recent: Vec<String> = task_obj
-                .get("recent_queries")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            recent.push(format!(
-                "{}:{}",
-                tool_name,
-                hint.chars().take(80).collect::<String>()
-            ));
-            if recent.len() > 10 {
-                let drop_n = recent.len() - 10;
-                recent.drain(0..drop_n);
-            }
-            task_obj.insert("recent_queries".to_string(), json!(recent));
-        }
-        let _ = store.upsert(&ns, &task_id, vec, payload).await;
-    }
 }
 
 /// The `neurostrata_memories_for_file` handler. Returns a JSON object carrying
@@ -5038,9 +4969,9 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
         Some(p) => p,
         None => return "Missing 'path' parameter.".to_string(),
     };
-    // A successful lookup stamps this path into the caller's task metadata.
-    // Judge it before the lookup and the stamp so a secret-bearing path is
-    // refused rather than persisted in recent_queries.
+    // A successful lookup records this path in the session ledger. Judge it
+    // before the lookup and the record so a secret-bearing path is refused
+    // rather than persisted there.
     if let Some(rejection) =
         crate::secrets::scan_entry_point(path, &serde_json::Value::Null, "memories_for_file")
     {
@@ -5130,8 +5061,8 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
     };
     let original_path = path;
     // The post-dispatch receipt recorder writes `events[]` only (digests, no
-    // path string). The legacy `queries[]` row and task counter belong to this
-    // lookup, so keep the trait object before the downcast shadows `store`.
+    // path string). The `queries[]` ledger row belongs to this lookup, so
+    // keep the trait object before the downcast shadows `store`.
     let ledger_store = store.clone();
 
     // The graph-read capability is optional per backend: only LadybugStore
@@ -5167,11 +5098,10 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
     {
         Ok(retrieval) => {
             // §3d Graph-First: every successful lookup records the exact path
-            // in queries[] and increments the *caller's* active task's
-            // graph_queries_count so the pre-commit recorded-lookup check sees
-            // it. The post-dispatch events[] receipt alone cannot -- it keeps
-            // digests, not paths. Attribute by caller_root/session so another
-            // worktree's in-progress task is never credited with this lookup.
+            // in queries[] so the pre-commit recorded-lookup check sees it.
+            // The post-dispatch events[] receipt alone cannot -- it keeps
+            // digests, not paths. The ledger is the caller root's; the lookup
+            // changes no task row.
             let caller_session = arguments.get("session_id").and_then(Value::as_str);
             record_graph_query_for_caller_root(
                 &ledger_store,
@@ -7986,6 +7916,7 @@ fn already_delivered_line(ids: &[String]) -> String {
 fn snapshot_rows_suffice(
     rows: &[SearchResult],
     now: i64,
+    namespace: &str,
     mode: &str,
     requested_slugs: &[String],
 ) -> bool {
@@ -8007,8 +7938,16 @@ fn snapshot_rows_suffice(
         return true;
     }
     sort_snapshot_by_access_count(&mut live);
-    let top5_ids: Vec<String> = live.iter().take(5).map(|r| r.id.clone()).collect();
-    let picks = select_domain_strap(&live, &top5_ids, mode, requested_slugs);
+    // The final strap leaves out every Golden Rule row (it is shown whole in
+    // its own section), so the check that the narrow rows decide the strap
+    // leaves them out too.
+    let mut excluded: Vec<String> = live.iter().take(5).map(|r| r.id.clone()).collect();
+    excluded.extend(
+        live.iter()
+            .filter(|r| crate::task::qualifies_as_golden_rule(namespace, &r.payload))
+            .map(|r| r.id.clone()),
+    );
+    let picks = select_domain_strap(&live, &excluded, mode, requested_slugs);
     picks.len() == 3 && picks.iter().all(|r| snapshot_valid_from(r) > 0)
 }
 
@@ -8292,7 +8231,7 @@ async fn get_snapshot_reading_with_delivery(
 
     // A namespace whose knowledge rows cannot decide the top five or the
     // domain strap on their own is read whole, as before.
-    if !full_read && !snapshot_rows_suffice(&all_memories, now, mode, &requested_slugs) {
+    if !full_read && !snapshot_rows_suffice(&all_memories, now, namespace, mode, &requested_slugs) {
         (all_memories, registered_domains) =
             snapshot_full_rows(&store, namespace, include_archived, &snapshot_principal).await?;
         all_memories.sort_by(|a, b| a.id.cmp(&b.id));
@@ -8351,14 +8290,21 @@ async fn get_snapshot_reading_with_delivery(
     };
     // Computed off the pre-truncation list too: global and pinned Golden Rules
     // must surface regardless of whether they made the top-5 by access_count.
-    let golden_rules = crate::task::collect_golden_rules_for_principal(
-        &store,
-        namespace,
-        Some(&all_memories),
-        &snapshot_principal,
-    )
-    .await;
-    let golden_section = crate::task::format_golden_rules_section(&golden_rules);
+    // A failed read is said in the section: the snapshot is the complete
+    // source omitted-rule notices point to, so a short list never passes for
+    // the whole one.
+    let (golden_rules, golden_read_failure) =
+        crate::task::collect_golden_rules_for_principal_noting_failure(
+            &store,
+            namespace,
+            Some(&all_memories),
+            &snapshot_principal,
+        )
+        .await;
+    let golden_section = crate::task::format_golden_rules_section_noting(
+        &golden_rules,
+        golden_read_failure.as_deref(),
+    );
     // A session is shown where its own work stopped: the latest handoff of
     // the tasks it holds (one it inherited on `/clear` included) and of the
     // folder's tasks whose claim ended. Absent without a session.
@@ -9034,9 +8980,15 @@ async fn get_snapshot_reading_with_delivery(
         crate::task::snapshot_readiness::active_task_ids(&active_task_status_rows);
     // P1-8: snapshot readiness must read the SAME root the recorder writes.
     // Route the hint through the shared receipt_ledger_root policy (validated
-    // worktree marker -> registry -> directory rows -> daemon CWD).
-    let ledger_root =
-        crate::task::receipt_ledger_root(inferred_root.as_deref(), &store, namespace).await;
+    // worktree marker -> registry -> directory rows -> daemon CWD), resolving
+    // registry/directory rows as the snapshot caller's principal.
+    let ledger_root = crate::task::receipt_ledger_root_for_caller(
+        inferred_root.as_deref(),
+        &store,
+        namespace,
+        &snapshot_principal,
+    )
+    .await;
     let readiness_input = crate::task::snapshot_readiness::ReadinessInput {
         concepts: readiness_concepts,
         graph_tool_names: ledger_root
@@ -9113,6 +9065,17 @@ async fn get_snapshot_reading_with_delivery(
             .omitted
             .iter()
             .map(|&i| all_memories[i].id.clone()),
+    );
+    // A Golden Rule is shown whole in its own section: a strap snippet of it
+    // would be a cut copy of the same rule (rule 7760cf16). Every candidate
+    // row is excluded, also one that lost content deduplication or that this
+    // caller may not read, not only the rules collected for the section.
+    strap_exclude_ids.extend(golden_rules.iter().map(|r| r.id.clone()));
+    strap_exclude_ids.extend(
+        all_memories
+            .iter()
+            .filter(|r| crate::task::qualifies_as_golden_rule(namespace, &r.payload))
+            .map(|r| r.id.clone()),
     );
     // Community summaries were removed from `all_memories` above for the
     // body; the strap saw them before send-once moved that removal earlier,
@@ -15918,10 +15881,16 @@ fn render_evidence_suffix(result: &SearchResult, remaining_bytes: usize) -> Opti
     for ev in evidence {
         let suffix = match ev.kind {
             crate::traits::EvidenceKind::DirectMatch => {
-                if ev.derivation.is_empty() {
+                let shown: Vec<&str> = ev
+                    .derivation
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|d| !crate::traits::is_ranking_derivation(d))
+                    .collect();
+                if shown.is_empty() {
                     continue;
                 }
-                format!("\nMatch [{}]", ev.derivation.join(", "))
+                format!("\nMatch [{}]", shown.join(", "))
             }
             crate::traits::EvidenceKind::OneHop => {
                 // Recover originating primary: endpoint other than result.id
@@ -16675,7 +16644,9 @@ fn mint_followed_action_id(
 mod tests {
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
+    mod shell_exemption_tests;
     use crate::guard::testkit::MockStore;
+    use crate::traits::{EvidenceEdge, EvidenceKind, SearchEvidence};
 
     // resolve_mcp_principal removed (dead in production; server::resolve_request_principal
     // is the request-path resolver). F12: split responsibilities documented at server resolver.
@@ -17546,58 +17517,6 @@ mod tests {
         });
         assert_eq!(inject_proxy_caller_cwd(&notify, Some(cwd)), notify);
         assert_eq!(inject_proxy_caller_cwd(&req, None), req);
-    }
-
-    #[test]
-    fn json_wrapped_shell_payloads_expand_readonly_exemptions() {
-        for payload in [
-            r#"{"command":"git status --short"}"#,
-            r#"{"command":"cargo test --bin neurostrata-mcp"}"#,
-            r#"{"command":"gh pr view 300 --json state; git stash list"}"#,
-            r#"{"command":"./scripts/gate-receipt.sh --pr 300"}"#,
-        ] {
-            assert!(
-                is_zero_action_exempt_shell_payload("bash", payload),
-                "expected exempt: {payload}"
-            );
-        }
-        for payload in [
-            r#"{"command":"echo 1"}"#,
-            r#"{"command":"rm -rf /tmp/x"}"#,
-            r#"{"command":"git checkout -b foo"}"#,
-            r#"{"command":"git stash drop"}"#,
-            r#"{"command":"gh api repos/x/y -X POST -f body=hi"}"#,
-        ] {
-            assert!(
-                !is_zero_action_exempt_shell_payload("bash", payload),
-                "expected not exempt: {payload}"
-            );
-        }
-        // A JSON object with no string command is never exempt.
-        assert!(!is_zero_action_exempt_shell_payload(
-            "bash",
-            r#"{"cmd":42}"#
-        ));
-    }
-
-    #[test]
-    fn shell_exemption_corpus_agrees() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/shell-exemption-verdicts.json"
-        );
-        let raw = std::fs::read_to_string(path).expect("read corpus");
-        let v: serde_json::Value = serde_json::from_str(&raw).expect("parse corpus");
-        for case in v["cases"].as_array().expect("cases") {
-            let name = case["name"].as_str().unwrap_or("");
-            let payload = case["payload"].as_str().expect("payload");
-            let expected = case["exempt"].as_bool().expect("exempt");
-            let got = is_zero_action_exempt_shell_payload("bash", payload);
-            assert_eq!(
-                got, expected,
-                "corpus case mismatch: {name} payload={payload} got={got} expected={expected}"
-            );
-        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -19933,6 +19852,66 @@ mod tests {
         );
     }
 
+    /// Through the handler with a type filter: the rule closest by meaning,
+    /// with no keyword match, survives rows found by both lists, and the reply
+    /// shows no ranking tag.
+    #[tokio::test]
+    async fn search_handler_keeps_the_closest_rule_by_meaning_after_type_filter() {
+        let ns = "probe";
+        let dir = std::env::temp_dir().join(format!("ns-meaning-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init(ns).await.expect("create the schema");
+        let query = "deploy pipeline checklist";
+        let q = StubEmbedder.embed(query).await.unwrap();
+        let norm = |v: Vec<f32>| {
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.into_iter().map(|x| x / n).collect::<Vec<f32>>()
+        };
+        let qn = norm(q);
+        let e = [0.0f32, 0.0, 0.0, 1.0];
+        let dot: f32 = qn.iter().zip(e).map(|(a, b)| a * b).sum();
+        let o = norm(e.iter().zip(&qn).map(|(b, a)| b - dot * a).collect());
+        let tilt = |theta: f32| -> Vec<f32> {
+            qn.iter()
+                .zip(&o)
+                .map(|(a, b)| theta.cos() * a + theta.sin() * b)
+                .collect()
+        };
+        for i in 0..12 {
+            let mut p = payload(&format!("deploy pipeline checklist step {i}"));
+            if i % 2 == 0 {
+                p.memory_type = "fact".to_string();
+            }
+            store
+                .upsert(ns, &format!("both-{i}"), tilt(0.3 + 0.02 * i as f32), p)
+                .await
+                .expect("seed a dual-track row");
+        }
+        store
+            .upsert(
+                ns,
+                "closest-rule",
+                tilt(0.01),
+                payload("Ship releases only after the owner signs off."),
+            )
+            .await
+            .expect("seed the closest rule");
+        let text = handle_search_memory(
+            serde_json::json!({
+                "namespace": ns,
+                "query": query,
+                "memory_types": ["rule"],
+            }),
+            Arc::new(StubEmbedder),
+            store,
+        )
+        .await;
+        assert!(text.contains("closest-rule"), "{text}");
+        assert!(!text.contains("meaning-"), "{text}");
+    }
+
     #[tokio::test]
     async fn lexical_mode_skips_the_embedder_and_reports_the_lexical_derivation() {
         let (store, id) = store_with_one_rule("probe").await;
@@ -21012,9 +20991,9 @@ mod tests {
         );
     }
 
-    /// #527: a graph-query hint carrying a secret is redacted into the
-    /// caller-root task stamp instead of dropping the whole record, so the
-    /// dispatch still lands in `recent_queries` and `graph_queries_count`.
+    /// #527: a file-lookup hint carrying a secret is redacted in the session
+    /// ledger row instead of dropping the row. The lookup leaves the task
+    /// row unchanged: it neither counts nor stamps the hint there.
     #[tokio::test]
     async fn graph_query_caller_root_redacts_a_free_text_hint_without_dropping_the_write() {
         let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
@@ -21028,6 +21007,7 @@ mod tests {
             .upsert(ns, "task-a", vector, task)
             .await
             .expect("seed task");
+        let before = store.get(ns, "task-a").await.unwrap().unwrap().1.metadata;
 
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
@@ -21044,70 +21024,23 @@ mod tests {
         )
         .await;
 
-        let row = store.get(ns, "task-a").await.unwrap().unwrap().1;
-        let recent = row.metadata["task"]["recent_queries"]
-            .as_array()
-            .expect("recent_queries written");
-        assert_eq!(recent.len(), 1, "the redacted query is still recorded");
-        let stamped = recent[0].as_str().unwrap();
-        assert!(!stamped.contains(&key), "{stamped}");
-        assert!(stamped.contains("[REDACTED:github_pat]"), "{stamped}");
-        assert_eq!(
-            row.metadata["task"]["graph_queries_count"].as_i64(),
-            Some(1),
-            "the dispatch is still counted, not dropped"
-        );
-    }
-
-    /// #517/#433 point 2: a lookup is credited to the caller's own session
-    /// task, not to the first in-progress row in the folder.
-    #[tokio::test]
-    async fn graph_query_credits_the_caller_session_task() {
-        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
-        let ns = "CallerSessionQueryCredit";
-        for (id, session, updated) in [
-            ("task-a", "ses-a", "2026-01-01T00:00:00Z"),
-            ("task-b", "ses-b", "2026-01-02T00:00:00Z"),
-        ] {
-            let vector = StubEmbedder.embed(id).await.unwrap();
-            let mut task = payload("a task");
-            task.memory_type = "task".to_string();
-            task.metadata = serde_json::json!({
-                "task": {
-                    "status": "in_progress",
-                    "title": "a task",
-                    "session_id": session,
-                    "updated_at": updated,
-                }
-            });
-            store.upsert(ns, id, vector, task).await.expect("seed task");
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
-        let caller_root = tmp.path().to_str().unwrap().to_string();
-
-        record_graph_query_for_caller_root(
-            &store,
-            ns,
-            "neurostrata_memories_for_file",
-            "src/lib.rs",
-            Some(&caller_root),
-            Some("ses-b"),
+        let ledger: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json"))
+                .expect("session ledger written"),
         )
-        .await;
+        .expect("valid ledger JSON");
+        let rows = ledger["queries"].as_array().expect("queries[] exists");
+        assert_eq!(rows.len(), 1, "the redacted lookup is still recorded");
+        let query = rows[0]["query"].as_str().unwrap();
+        assert!(!query.contains(&key), "{query}");
+        assert!(query.contains("[REDACTED:github_pat]"), "{query}");
+        for prefix in rows[0]["governed_prefixes"].as_array().unwrap() {
+            let p = prefix.as_str().unwrap();
+            assert!(!p.contains(&key), "{p}");
+        }
 
-        let b = store.get(ns, "task-b").await.unwrap().unwrap().1;
-        assert_eq!(
-            b.metadata["task"]["graph_queries_count"].as_i64(),
-            Some(1),
-            "the caller's own session task is credited"
-        );
-        let a = store.get(ns, "task-a").await.unwrap().unwrap().1;
-        assert_eq!(
-            a.metadata["task"]["graph_queries_count"].as_i64(),
-            None,
-            "another session's task is never credited"
-        );
+        let after = store.get(ns, "task-a").await.unwrap().unwrap().1.metadata;
+        assert_eq!(after, before, "a file lookup leaves the task row unchanged");
     }
 
     // ── the bus, as the request handlers see it ────────────────────────────────
@@ -22581,202 +22514,7 @@ mod tests {
         assert_eq!(parsed["path"], serde_json::json!("src/lib.rs"));
     }
 
-    /// Regression for #383: a successful memories_for_file lookup must write a
-    /// queries[] row (the pre-commit Graph-First check reads only queries[]) and
-    /// increment the active task's graph_queries_count. The post-dispatch
-    /// events[] receipt keeps digests only, so it cannot substitute for either.
-    #[tokio::test]
-    async fn memories_for_file_records_query_row_and_increments_count() {
-        let (store, _rule_id) = store_with_one_rule("probe").await;
-        let vector = StubEmbedder.embed("task").await.unwrap();
-        let mut task_payload = payload("task");
-        task_payload.memory_type = "task".to_string();
-        task_payload.metadata = serde_json::json!({
-            "task": { "status": "in_progress", "title": "active" }
-        });
-        store
-            .upsert("probe", "task-active", vector, task_payload)
-            .await
-            .expect("seed active task");
-
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
-        let ledger = root.join(".NeuroStrata/session_queries.json");
-
-        let arguments = serde_json::json!({
-            "namespace": "probe",
-            "path": "src/lib.rs",
-            "project_root": root.to_string_lossy(),
-        });
-        let text = handle_memories_for_file(arguments, store.clone()).await;
-        let parsed: Value = serde_json::from_str(&text).expect("valid JSON");
-        assert_eq!(parsed["unsupported"], serde_json::json!(false), "{text}");
-
-        let doc: Value = serde_json::from_str(
-            &std::fs::read_to_string(&ledger).expect("session ledger written"),
-        )
-        .expect("valid ledger JSON");
-        let rows = doc["queries"].as_array().expect("queries[] exists");
-        let row = rows
-            .iter()
-            .find(|q| q["tool"] == "neurostrata_memories_for_file")
-            .unwrap_or_else(|| panic!("memories_for_file query row missing: {doc}"));
-        assert_eq!(row["query"], serde_json::json!("src/lib.rs"));
-        assert_eq!(row["governed_prefixes"], serde_json::json!(["src/lib.rs"]));
-
-        let (_, task) = store
-            .get("probe", "task-active")
-            .await
-            .unwrap()
-            .expect("active task still present");
-        assert_eq!(
-            task.metadata["task"]["graph_queries_count"],
-            serde_json::json!(1)
-        );
-    }
-
-    /// A file touch counts once per looked-up file, as memories_for_file
-    /// did; a control call with no files counts nothing.
-    #[tokio::test]
-    async fn file_touch_counts_each_looked_up_file_and_control_calls_nothing() {
-        let (store, _rule_id) = store_with_one_rule("probe").await;
-        let vector = StubEmbedder.embed("task").await.unwrap();
-        let mut task_payload = payload("task");
-        task_payload.memory_type = "task".to_string();
-        task_payload.metadata = serde_json::json!({
-            "task": { "status": "in_progress", "title": "active" }
-        });
-        store
-            .upsert("probe", "task-active", vector, task_payload)
-            .await
-            .expect("seed active task");
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
-        let count = || async {
-            let (_, task) = store.get("probe", "task-active").await.unwrap().unwrap();
-            task.metadata["task"]["graph_queries_count"].clone()
-        };
-        for (files, expected) in [(vec!["src/lib.rs"], 1), (vec![], 1)] {
-            let request = JsonRpcRequest {
-                jsonrpc: "2.0".to_string(),
-                id: Some(serde_json::json!(1)),
-                method: "tools/call".to_string(),
-                params: Some(serde_json::json!({
-                    "name": "neurostrata_context_plan",
-                    "arguments": {
-                        "namespace": "probe", "trigger": "file_touch", "files": files,
-                        "project_root": tmp.path().to_string_lossy(),
-                    }
-                })),
-            };
-            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
-            let (bus, _seen) = recording_bus();
-            let reply = process_mcp_request(
-                request,
-                Arc::new(StubEmbedder),
-                store.clone(),
-                ingests,
-                None,
-                bus,
-            )
-            .await;
-            assert_eq!(count().await, serde_json::json!(expected), "{reply}");
-        }
-    }
-
-    /// Two in-progress tasks in one namespace must not cross-attribute a
-    /// graph-first lookup: the caller root selects the task, even when the
-    /// other row has a lower id.
-    #[tokio::test]
-    async fn memories_for_file_stamps_caller_worktree_task_not_lowest_id() {
-        let (store, _rule_id) = store_with_one_rule("probe").await;
-        let vector = StubEmbedder.embed("task").await.unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let root_a = tmp.path().join("wt-a");
-        let root_b = tmp.path().join("wt-b");
-        std::fs::create_dir_all(root_b.join(".NeuroStrata")).unwrap();
-        let ledger = root_b.join(".NeuroStrata/session_queries.json");
-
-        let task_payload = |wt: &std::path::Path| {
-            let mut p = payload("task");
-            p.memory_type = "task".to_string();
-            let wt = wt.to_string_lossy();
-            p.metadata = serde_json::json!({
-                "task": {
-                    "status": "in_progress",
-                    "worktree": wt,
-                    "session_id": wt,
-                }
-            });
-            p
-        };
-        // "task-A" sorts before "task-B": the old lowest-id fallback credited A.
-        store
-            .upsert("probe", "task-A", vector.clone(), task_payload(&root_a))
-            .await
-            .unwrap();
-        store
-            .upsert("probe", "task-B", vector, task_payload(&root_b))
-            .await
-            .unwrap();
-
-        let arguments = serde_json::json!({
-            "namespace": "probe",
-            "path": "src/lib.rs",
-            "project_root": root_b.to_string_lossy(),
-        });
-        let text = handle_memories_for_file(arguments, store.clone()).await;
-        let parsed: Value = serde_json::from_str(&text).expect("valid JSON");
-        assert_eq!(parsed["unsupported"], serde_json::json!(false), "{text}");
-
-        // #383 ledger row is still written for the queried path.
-        let doc: Value = serde_json::from_str(
-            &std::fs::read_to_string(&ledger).expect("session ledger written"),
-        )
-        .expect("valid ledger JSON");
-        assert!(
-            doc["queries"].as_array().unwrap().iter().any(|q| {
-                q["tool"] == "neurostrata_memories_for_file" && q["query"] == "src/lib.rs"
-            }),
-            "queries[] row missing: {doc}"
-        );
-
-        // The matched task is stamped; the unrelated lower-id task is not.
-        let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
-        let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
-        assert_eq!(
-            a.metadata["task"]["graph_queries_count"]
-                .as_i64()
-                .unwrap_or(0),
-            0
-        );
-        assert_eq!(
-            b.metadata["task"]["graph_queries_count"],
-            serde_json::json!(1)
-        );
-        assert_eq!(b.metadata["task"]["graph_queried"], serde_json::json!(true));
-
-        // A file touch with the same root credits the same task.
-        let touch = serde_json::json!({
-            "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
-            "project_root": root_b.to_string_lossy(),
-        });
-        let ledger = crate::context::delivered::DeliveredLedger::default();
-        file_touch_plan(&touch, &store, &ledger).await;
-        let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
-        let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
-        assert_eq!(
-            a.metadata["task"]["graph_queries_count"]
-                .as_i64()
-                .unwrap_or(0),
-            0
-        );
-        assert_eq!(
-            b.metadata["task"]["graph_queries_count"],
-            serde_json::json!(2)
-        );
-    }
+    mod lookup_tests;
 
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`
     /// into the response; `false` (or omission relies on the default `true`)
@@ -29910,269 +29648,6 @@ mod tests {
         }
     }
 
-    // ── Search evidence rendering tests ───────────────────────────────
-
-    use crate::traits::{EvidenceEdge, EvidenceKind, SearchEvidence};
-
-    fn search_result_with_evidence(
-        id: &str,
-        memory_type: &str,
-        content: &str,
-        evidence: Option<Vec<SearchEvidence>>,
-    ) -> SearchResult {
-        SearchResult {
-            id: id.to_string(),
-            score: if evidence.is_some() { 10.0 } else { 0.0 },
-            payload: MemoryPayload {
-                content: content.to_string(),
-                user_id: "u".into(),
-                memory_type: memory_type.to_string(),
-                agent_name: None,
-                location: String::new(),
-                location_lines: String::new(),
-                metadata: serde_json::json!({}),
-            },
-            evidence,
-        }
-    }
-
-    #[test]
-    fn search_direct_match_text_is_byte_identical() {
-        let r = search_result_with_evidence(
-            "probe::src/a.rs::run",
-            "code_ast",
-            "symbol",
-            Some(vec![SearchEvidence {
-                kind: EvidenceKind::DirectMatch,
-                path: vec![],
-                explanation: "This memory matched the query vector.".into(),
-                derivation: vec![],
-            }]),
-        );
-        let text = render_search_results(&[r]);
-        let expected = format_memory(
-            "probe::src/a.rs::run",
-            &MemoryPayload {
-                content: "symbol".into(),
-                user_id: "u".into(),
-                memory_type: "code_ast".into(),
-                agent_name: None,
-                location: String::new(),
-                location_lines: String::new(),
-                metadata: serde_json::json!({}),
-            },
-        );
-        assert_eq!(
-            text, expected,
-            "direct match should produce byte-identical output to format_memory"
-        );
-    }
-
-    #[test]
-    fn get_memory_text_is_unchanged_by_search_evidence() {
-        let p = MemoryPayload {
-            content: "rule text".into(),
-            user_id: "u".into(),
-            memory_type: "rule".into(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: serde_json::json!({}),
-        };
-        let text = format_memory("rule-1", &p);
-        assert!(
-            !text.contains("Path"),
-            "get output should not contain evidence paths"
-        );
-        assert!(
-            !text.contains("Why:"),
-            "get output should not contain evidence explanations"
-        );
-    }
-
-    #[test]
-    fn search_evidence_respects_per_result_byte_budget() {
-        // Very short budget: 10 bytes. Evidence suffix is much longer.
-        let r = search_result_with_evidence(
-            "probe::src/a.rs",
-            "file",
-            "file",
-            Some(vec![SearchEvidence {
-                kind: EvidenceKind::OneHop,
-                path: vec![EvidenceEdge {
-                    source: "probe::src/a.rs::run".into(),
-                    relation: "CONTAINS".into(),
-                    target: "probe::src/a.rs".into(),
-                }],
-                explanation: "This memory is one graph hop from a direct match.".into(),
-                derivation: vec![],
-            }]),
-        );
-        let suffix = render_evidence_suffix(&r, 10);
-        assert!(suffix.is_none(), "suffix should not fit in 10 bytes");
-    }
-
-    #[test]
-    fn search_evidence_respects_total_added_byte_budget() {
-        let r1 = search_result_with_evidence(
-            "probe::src/a.rs",
-            "file",
-            "file",
-            Some(vec![SearchEvidence {
-                kind: EvidenceKind::OneHop,
-                path: vec![EvidenceEdge {
-                    source: "probe::src/a.rs::run".into(),
-                    relation: "CONTAINS".into(),
-                    target: "probe::src/a.rs".into(),
-                }],
-                explanation: "This memory is one graph hop from a direct match.".into(),
-                derivation: vec![],
-            }]),
-        );
-        // First result fits in 2048 bytes
-        let text = render_search_results(&[r1]);
-        assert!(text.len() <= 2048);
-
-        // Many results with evidence should still respect the total budget
-        let results: Vec<_> = (0..20)
-            .map(|i| {
-                search_result_with_evidence(
-                    &format!("mem-{}", i),
-                    "rule",
-                    "content",
-                    Some(vec![SearchEvidence {
-                        kind: EvidenceKind::OneHop,
-                        path: vec![EvidenceEdge {
-                            source: "probe::src/a.rs::run".into(),
-                            relation: "CONTAINS".into(),
-                            target: format!("mem-{}", i),
-                        }],
-                        explanation: "This memory is one graph hop from a direct match.".into(),
-                        derivation: vec![],
-                    }]),
-                )
-            })
-            .collect();
-        let text = render_search_results(&results);
-        // Account for varying ID lengths ("mem-0" vs "mem-19") and separators.
-        let max_per_result_len = results
-            .iter()
-            .map(|r| format_memory(&r.id, &r.payload).len())
-            .max()
-            .unwrap();
-        let separator_overhead = (results.len() - 1) * 2; // "\n\n" between results
-        assert!(
-            text.len() <= max_per_result_len * 20 + separator_overhead + 2048,
-            "total response should respect budget"
-        );
-    }
-
-    #[test]
-    fn search_evidence_never_truncates_or_splits_ids() {
-        let r = search_result_with_evidence(
-            "probe::src/a.rs",
-            "file",
-            "file",
-            Some(vec![SearchEvidence {
-                kind: EvidenceKind::OneHop,
-                path: vec![EvidenceEdge {
-                    source: "probe::src/a.rs::run".into(),
-                    relation: "CONTAINS".into(),
-                    target: "probe::src/a.rs".into(),
-                }],
-                explanation: "This memory is one graph hop from a direct match.".into(),
-                derivation: vec![],
-            }]),
-        );
-        let text = render_search_results(&[r]);
-        assert!(
-            text.contains("probe::src/a.rs::run"),
-            "full source ID must appear"
-        );
-        assert!(
-            text.contains("probe::src/a.rs"),
-            "full target ID must appear"
-        );
-        assert!(
-            !text.contains("\"probe::src/a.\""),
-            "no truncated ID in path quotes"
-        );
-    }
-
-    #[test]
-    fn search_evidence_escapes_newlines_in_ids() {
-        // Newlines in IDs would break the one-line-per-path rule.
-        // In practice IDs don't contain newlines, but the renderer must not crash.
-        let r = search_result_with_evidence(
-            "normal-id",
-            "file",
-            "file",
-            Some(vec![SearchEvidence {
-                kind: EvidenceKind::OneHop,
-                path: vec![EvidenceEdge {
-                    source: "id-with\nnewline".into(),
-                    relation: "CONTAINS".into(),
-                    target: "normal-id".into(),
-                }],
-                explanation: "This memory is one graph hop from a direct match.".into(),
-                derivation: vec![],
-            }]),
-        );
-        // Should not panic; renderer handles it
-        let _text = render_search_results(&[r]);
-    }
-
-    #[test]
-    fn search_evidence_tries_later_shorter_paths() {
-        // Long path that doesn't fit: a two-hop path whose ids are long
-        // enough that the rendered line exceeds the byte budget.
-        let long_id = "a-very-long-namespace-identifier-".repeat(3);
-        let long_path = vec![
-            EvidenceEdge {
-                source: long_id.clone(),
-                relation: "RELATES_TO".into(),
-                target: format!("{}-mid", long_id),
-            },
-            EvidenceEdge {
-                source: format!("{}-mid", long_id),
-                relation: "GOVERNS".into(),
-                target: "target-id".into(),
-            },
-        ];
-        // Short path that fits: single edge from primary to result.id
-        let short_path = vec![EvidenceEdge {
-            source: "a".into(),
-            relation: "CONTAINS".into(),
-            target: "target-id".into(),
-        }];
-        let r = search_result_with_evidence(
-            "target-id",
-            "rule",
-            "rule",
-            Some(vec![
-                SearchEvidence {
-                    kind: EvidenceKind::Governs2hop,
-                    path: long_path,
-                    explanation: "long".into(),
-                    derivation: vec![],
-                },
-                SearchEvidence {
-                    kind: EvidenceKind::OneHop,
-                    path: short_path,
-                    explanation: "short".into(),
-                    derivation: vec![],
-                },
-            ]),
-        );
-        let suffix_result = render_evidence_suffix(&r, 200);
-        let suffix = suffix_result.expect("should get a suffix");
-        // The short path has node "a" — the long path has "a-very-long-..."
-        assert!(
-            suffix.contains("\"a\""),
-            "should use the shorter path that fits"
-        );
-    }
-
     /// A method this server does not implement is a JSON-RPC method-not-found
     /// error carrying the request's id; `ping` is an empty result. Both used
     /// to be a bare `{}` with no `jsonrpc` and no `id`.
@@ -30339,7 +29814,7 @@ mod tests {
     /// The T_DIFF escalation trigger is fed by a caller-supplied scope count,
     /// so `staged_file_count` must be a declared (optional) schema property.
     #[tokio::test]
-    async fn memories_for_file_schema_declares_optional_staged_file_count() {
+    async fn memories_for_file_schema_declares_optional_staged_file_count_and_session_id() {
         let (store, _) = store_with_one_rule("probe").await;
         let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
         let request = JsonRpcRequest {
@@ -30366,6 +29841,16 @@ mod tests {
                 .iter()
                 .any(|v| v.as_str() == Some("staged_file_count")),
             "staged_file_count must stay optional (absent = no diff-tour trigger)"
+        );
+        // The dispatch receipt renews the claim of the session a lookup
+        // names, so a schema-driven client must be able to send `session_id`.
+        assert_eq!(
+            schema["properties"]["session_id"]["type"], "string",
+            "{schema}"
+        );
+        assert!(
+            !required.iter().any(|v| v.as_str() == Some("session_id")),
+            "session_id stays optional: {schema}"
         );
     }
 
@@ -34113,6 +33598,8 @@ mod tests {
             "strap holds the low fact (explicit): {text2}"
         );
     }
+
+    mod golden_rule_strap_tests;
 
     #[tokio::test]
     async fn snapshot_doctor_does_not_report_a_stored_plain_target() {
@@ -39040,13 +38527,11 @@ mod context_plan_tests {
         assert!(touched_ids(&after, 0, "memories").is_empty(), "{after}");
     }
 
-    /// A stateless call with a session credits that session's lookup but
-    /// leaves nothing out and records nothing.
+    /// A stateless call leaves nothing out and records nothing; its lookups
+    /// leave every task row unchanged.
     #[tokio::test]
     async fn file_touch_stateless_records_nothing() {
         let (_tmp, store, ledger) = touch_fixture().await;
-        // Another session's task with a lower id: the one a lookup naming
-        // no session would credit.
         for (id, session) in [("task-0", "s2"), ("task-1", "s1")] {
             let claimed = json!({"task": {"status": "in_progress", "session_id": session}});
             seed_typed(&store, id, vec![0.1f32; 4], "task", claimed, "task").await;
@@ -39058,11 +38543,12 @@ mod context_plan_tests {
             assert!(reply.get("already_delivered").is_none(), "{reply}");
         }
         assert_eq!(ledger.epoch(&touch_scope("s1")), 0);
-        for (id, count) in [("task-0", Value::Null), ("task-1", 2.into())] {
+        for id in ["task-0", "task-1"] {
             let (_, task) = store.get("ns", id).await.unwrap().unwrap();
             assert_eq!(
-                task.metadata["task"]["graph_queries_count"], count,
-                "only the session's task is credited: {id} {}",
+                task.metadata["task"]["graph_queries_count"],
+                Value::Null,
+                "a file lookup credits no task: {id} {}",
                 task.metadata
             );
         }
@@ -40130,45 +39616,7 @@ mod snapshot_narrow_read_tests {
         .await;
     }
 
-    async fn both_reads(store: Arc<dyn VectorStore>, args: Value) -> (String, String) {
-        let full = get_snapshot_reading(args.clone(), store.clone(), SnapshotRead::Full)
-            .await
-            .expect("full-read snapshot");
-        let narrow = get_snapshot_reading(args, store, SnapshotRead::Narrow)
-            .await
-            .expect("narrow-read snapshot");
-        (full, narrow)
-    }
-
-    /// The narrow read gives the reply the whole-namespace read gives, on a
-    /// namespace where it does not fall back: pinned rows of the bulk types
-    /// reach Golden Rules, a stale doc_section still warns, a much-read code
-    /// row still takes its top-five place, and the migration notice still
-    /// counts the unqualified ingested ids out of every ingested row.
-    #[tokio::test]
-    async fn the_narrow_read_gives_the_whole_namespace_reply() {
-        let store = test_store().await;
-        put_fresh_registry(&store).await;
-        seed_mixed(&store, 6).await;
-        let store: Arc<dyn VectorStore> = Arc::new(store);
-        let (full, narrow) = both_reads(store, json!({ "namespace": NS })).await;
-        assert_eq!(narrow, full);
-        // The cases the reply must keep, so this test fails if a key goes.
-        assert!(narrow.contains("`probe::src/pinned.rs`"), "{narrow}");
-        assert!(
-            narrow.contains("`probe::docs/a.md#section:pin@aa`"),
-            "{narrow}"
-        );
-        assert!(
-            narrow.contains("probe::docs/a.md#section:old@bb [stale_memories]"),
-            "{narrow}"
-        );
-        assert!(
-            narrow.contains("probe::src/hot.rs#functions:hot@cc"),
-            "{narrow}"
-        );
-        assert!(narrow.contains("MIGRATION NEEDED -- 2 of"), "{narrow}");
-    }
+    mod golden_rules_narrow_tests;
 
     #[test]
     fn domain_registry_read_error_classifies_without_leak() {
@@ -40794,6 +40242,12 @@ mod snapshot_narrow_read_tests {
             reply.contains("probe::src/hot.rs#functions:hot@cc"),
             "{reply}"
         );
+        // The reply says the rules read failed instead of showing a short
+        // list as the whole one.
+        assert!(
+            reply.contains("could not be read") && reply.contains("global rules"),
+            "{reply}"
+        );
         let after: Value =
             serde_json::from_str(&std::fs::read_to_string(&session_file).unwrap()).unwrap();
         assert_eq!(after, before, "a failed read must not clear the rules");
@@ -40873,6 +40327,138 @@ mod snapshot_narrow_read_tests {
             state["last_run_version"],
             json!("0.0.1"),
             "the version is not advanced either"
+        );
+    }
+
+    /// The doctor report gates the enrichment state on the caller's read
+    /// access to the registry row (#932): a restricted row must not leak its
+    /// state to a stranger, while the owner and admin still see it.
+    #[tokio::test]
+    async fn snapshot_doctor_enrichment_state_requires_readable_registry_row() {
+        for (principal, expected) in [("bob", false), ("kenton", true), ("admin", true)] {
+            let inner = test_store().await;
+            let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+            put_registry(&inner, 19, last_run_ts).await;
+            let rid = crate::registry::registry_row_id(NS);
+            let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("registry");
+            registry.user_id = "kenton".to_string();
+            registry.metadata["visible_to"] = json!(["alice"]);
+            registry.metadata["enrichment_state"] = json!({ "state": "failed" });
+            put(&inner, &rid, registry).await;
+            seed_mixed(&inner, 6).await;
+
+            let store = wrap_counting(inner);
+            let dyn_store: Arc<dyn VectorStore> = store.clone();
+            let reply = with_authenticated_principal(
+                principal,
+                handle_get_snapshot(json!({ "namespace": NS }), dyn_store),
+            )
+            .await
+            .expect("snapshot answers");
+
+            assert!(reply.contains("DOCTOR REPORT:"), "{principal}: {reply}");
+            assert_eq!(
+                reply.contains("enrichment state: failed"),
+                expected,
+                "{principal}: {reply}"
+            );
+        }
+    }
+
+    /// Snapshot readiness under authenticated admin + principal "bob" must
+    /// discover the ledger root as bob, not as admin, so a restricted root's
+    /// session ledger is never read to compute readiness counts.
+    #[tokio::test]
+    async fn snapshot_readiness_root_follows_delegated_principal() {
+        let _env = crate::daemon::project_root_env_test_lock();
+        let daemon_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(daemon_dir.path().join(".git")).unwrap();
+        let daemon_canon = std::fs::canonicalize(daemon_dir.path()).unwrap();
+        let _root = crate::rebac::tests::EnvGuard::set(
+            "NEUROSTRATA_PROJECT_ROOT",
+            &daemon_canon.to_string_lossy(),
+        );
+
+        let project_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project_dir.path().join(".git")).unwrap();
+        let ledger_dir = project_dir.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ledger_dir).unwrap();
+        let ledger = json!({
+            "events": [
+                {
+                    "event_id": "f3-e1",
+                    "task_id": "task-1",
+                    "tool": "neurostrata_related",
+                    "status": "success"
+                },
+                {
+                    "event_id": "f3-e2",
+                    "task_id": "task-1",
+                    "tool": "neurostrata_search_memory",
+                    "status": "success"
+                }
+            ]
+        });
+        std::fs::write(ledger_dir.join("session_queries.json"), ledger.to_string()).unwrap();
+        let project_root = std::fs::canonicalize(project_dir.path()).unwrap();
+
+        async fn ready_store(project_root: &str) -> Arc<dyn VectorStore> {
+            let inner = test_store().await;
+            let now = chrono::Utc::now().timestamp();
+            put_registry(&inner, 1, now).await;
+            let rid = crate::registry::registry_row_id(NS);
+            let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("registry");
+            registry.user_id = "kenton".to_string();
+            registry.metadata["visible_to"] = json!(["alice"]);
+            registry.metadata["project_root"] = json!(project_root);
+            put(&inner, &rid, registry).await;
+            seed_mixed(&inner, 6).await;
+            put(
+                &inner,
+                "f3-concept",
+                row(
+                    "concept",
+                    "kenton",
+                    "f3 visible concept",
+                    json!({"concept": {
+                        "slug": "f3-concept",
+                        "pref_label": "F3",
+                        "definition": "a readiness repro concept"
+                    }}),
+                ),
+            )
+            .await;
+            Arc::new(inner)
+        }
+
+        let bob_store = ready_store(&project_root.to_string_lossy()).await;
+        let delegated_store = ready_store(&project_root.to_string_lossy()).await;
+        let args = json!({ "namespace": NS, "principal": "bob" });
+        let bob_reply =
+            with_authenticated_principal("bob", handle_get_snapshot(args.clone(), bob_store))
+                .await
+                .expect("bob snapshot");
+        let delegated_reply =
+            with_authenticated_principal("admin", handle_get_snapshot(args, delegated_store))
+                .await
+                .expect("admin-delegated bob snapshot");
+        let line = |text: &str, needle: &str| {
+            text.lines()
+                .find(|l| l.contains(needle))
+                .map(|l| l.trim().to_string())
+                .unwrap_or_else(|| format!("<missing {needle}>"))
+        };
+        let bob_div = line(&bob_reply, "active_task_graph_tool_diversity:");
+        let delegated_div = line(&delegated_reply, "active_task_graph_tool_diversity:");
+        let bob_reads = line(&bob_reply, "recommended_reads:");
+        let delegated_reads = line(&delegated_reply, "recommended_reads:");
+        assert_eq!(
+            delegated_div, bob_div,
+            "admin-delegated bob readiness must use bob's ledger root"
+        );
+        assert_eq!(
+            delegated_reads, bob_reads,
+            "admin-delegated bob recommended_reads must match bob's"
         );
     }
 
@@ -41465,6 +41051,7 @@ mod snapshot_narrow_read_tests {
             let suffice = snapshot_rows_suffice(
                 &narrow_rows,
                 chrono::Utc::now().timestamp(),
+                ns,
                 "recent_domain",
                 &[],
             );
@@ -42041,3 +41628,6 @@ mod domain_registry_handler_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod search_tests;
