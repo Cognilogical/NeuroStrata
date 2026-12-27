@@ -193,6 +193,23 @@ class CheckZstdMatchTests(unittest.TestCase):
             self.assertEqual(r.returncode, 1, line)
             self.assertIn("win.yml", r.stdout)
 
+    def test_more_override_forms(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        bad = {
+            ".github/workflows/w.yml": "    steps:\n      - run: cargo build --config 'env.LBUG_VERSION={value=\"0.25.0\",force=true}'\n",
+            ".github/workflows/x.yml": "    env:\n      lbug_version: '0.25.0'\n",
+            ".github/workflows/y.yml": "      - run: echo 'a#b'; export LBUG_PRECOMPILED_RUN_ID=1\n",
+            "scripts/build.sh": "export LBUG_LIBRARY_DIR=/opt/lbug\n",
+            "scripts/build.ps1": "$env:LBUG_PRECOMPILED_RUN_ID = '1'\n",
+        }
+        for rel, text in bad.items():
+            self.write(self.repo / rel, text)
+            self.assertEqual(self.run_check().returncode, 1, rel)
+            (self.repo / rel).unlink()
+        self.write(self.repo / "scripts/build.sh", 'if [ "$LBUG_VERSION" == "x" ]; then :; fi\n')
+        self.assertEqual(self.run_check().returncode, 0, "a comparison is not an assignment")
+
     def test_a_run_id_named_in_a_comment_passes(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 5, 7)

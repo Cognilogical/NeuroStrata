@@ -74,7 +74,24 @@ OTHER_ARCHIVE = (
 )
 # Assignments in YAML (`KEY:`), shell (`KEY=`), PowerShell (`$env:KEY =`) and
 # workflow expressions; a word boundary, not a list of prefixes.
-RUN_ID = re.compile(r"""\b(""" + "|".join(OTHER_ARCHIVE) + r""")\b['"]?\s*[:=]""")
+RUN_ID = re.compile(
+    r"""\b(""" + "|".join(OTHER_ARCHIVE) + r""")\b['"]?\s*(?:[:]|=(?!=))""", re.IGNORECASE
+)
+
+
+def code_part(line: str) -> str:
+    """The line without a trailing comment: `#` at the start or after
+    whitespace, outside quotes (YAML, shell and PowerShell agree on that)."""
+    quote = None
+    for i, c in enumerate(line):
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i]
+    return line
 
 
 def crate_version(crate_dir: pathlib.Path) -> str | None:
@@ -104,7 +121,10 @@ def cargo_config_pin(root: pathlib.Path) -> tuple[str | None, str | None]:
 
 
 # A second LBUG_VERSION value: YAML `KEY: v`, shell `KEY=v`, PowerShell `$env:KEY = 'v'`.
-SECOND_PIN = re.compile(r"""(?:^|[\s{,:])['"]?LBUG_VERSION['"]?\s*[:=]\s*['"]?([^'",}\s#]+)""")
+# Windows environment names are case-insensitive; `env.` covers `--config env.KEY=...`.
+SECOND_PIN = re.compile(
+    r"""\bLBUG_VERSION\b['"]?\s*(?:[:]|=(?!=))\s*['"]?([^'",}\s#]+)""", re.IGNORECASE
+)
 
 
 def pinned_files(root: pathlib.Path) -> list[pathlib.Path]:
@@ -119,8 +139,8 @@ def second_pins(root: pathlib.Path, pin: str) -> list[str]:
     hits = []
     for f in pinned_files(root):
         for line in f.read_text(encoding="utf-8").splitlines():
-            for v in SECOND_PIN.findall(line.split("#", 1)[0]):
-                if v != pin:
+            for v in SECOND_PIN.findall(code_part(line)):
+                if v.upper() != pin.upper():
                     hits.append(f"{f.name} sets {v}")
     return hits
 
@@ -129,7 +149,7 @@ def run_id_workflows(root: pathlib.Path) -> list[str]:
     hits = []
     for wf in pinned_files(root):
         for line in wf.read_text(encoding="utf-8").splitlines():
-            m = RUN_ID.search(line.split("#", 1)[0])
+            m = RUN_ID.search(code_part(line))
             if m:
                 hits.append(f"{m.group(1)} in {wf.name}")
     return hits
