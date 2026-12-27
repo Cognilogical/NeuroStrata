@@ -6,7 +6,9 @@
 //! fixture built in a temp dir. Workloads 1-3 use a store shaped like the
 //! real one (eight Golden Rules of realistic length, global and pinned, among
 //! ordinary rows); workload 4 uses 500 synthetic pinned rules with long
-//! qualified ids, long custom types and some large texts. Each sample is the
+//! qualified ids, long custom types and some large texts; workload 5 makes
+//! sustained calls in one epoch on those rules to measure ledger growth, and a
+//! failed gate fails the bench. Each sample is the
 //! whole MCP call through the daemon's dispatcher, from the request to the
 //! serialized response, after 20 untimed warm-ups; the fixture is restored
 //! outside the timed interval. Per-sample rows go to a JSONL file whose path
@@ -28,6 +30,12 @@ const TIMED: usize = 200;
 /// round, and a claim against 500 rules costs about a second, so 100 rounds
 /// (800 trigger and 200 claim samples per state) keep the run near half an hour.
 const TIMED_W4: usize = 100;
+/// Workload 5: sequential calls per session in one epoch, more than it
+/// takes to send every synthetic rule, so the ledger reaches its peak.
+const SUSTAINED: usize = 600;
+/// The ledger's per-scope request cap (`MAX_REQUESTS` in delivered.rs);
+/// retention (an hour) outlasts the run, so only the cap drops records.
+const MODEL_MAX_REQUESTS: usize = 4096;
 const REAL_NS: &str = "BenchReal";
 const SYNTH_NS: &str = "BenchSynth";
 
@@ -372,23 +380,36 @@ impl Log {
 /// are generous (64 bytes per map entry, 24 per `String` header).
 #[derive(Default, Clone)]
 struct LedgerModel {
-    requests: Vec<(usize, Vec<usize>)>,
+    requests: std::collections::VecDeque<(usize, Vec<String>)>,
     keys: std::collections::HashMap<String, usize>,
 }
 
 impl LedgerModel {
     fn record(&mut self, request_len: usize, keys: &[String]) {
-        self.requests
-            .push((request_len, keys.iter().map(String::len).collect()));
+        self.requests.push_back((request_len, keys.to_vec()));
         for k in keys {
             *self.keys.entry(k.clone()).or_default() += request_len;
+        }
+        // The cap evicts the oldest request and its holds.
+        while self.requests.len() > MODEL_MAX_REQUESTS {
+            let Some((len, old)) = self.requests.pop_front() else {
+                break;
+            };
+            for k in old {
+                if let Some(held) = self.keys.get_mut(&k) {
+                    *held = held.saturating_sub(len);
+                    if *held == 0 {
+                        self.keys.remove(&k);
+                    }
+                }
+            }
         }
     }
     fn bytes(&self) -> usize {
         let reqs: usize = self
             .requests
             .iter()
-            .map(|(id, keys)| 64 + 24 + id + keys.iter().map(|k| 24 + k).sum::<usize>())
+            .map(|(id, keys)| 64 + 24 + id + keys.iter().map(|k| 24 + k.len()).sum::<usize>())
             .sum();
         let keys: usize = self
             .keys
@@ -708,11 +729,52 @@ async fn golden_rules_latency_bench() {
         );
     }
 
+    // Workload 5: ledger growth over sustained requests. Each of 8 sessions
+    // makes SUSTAINED sequential pending calls in one epoch, each settling
+    // the one before as a plugin does, with no reset, until it holds every
+    // synthetic rule; the model follows each record.
+    let sustained: Vec<_> = (0..8)
+        .map(|c| {
+            let (d, entries) = (d.clone(), synth_entries.clone());
+            tokio::spawn(crate::store::ladybug::as_current_caller(async move {
+                let session = format!("w5-s{c}");
+                d.ledger
+                    .begin_session_epoch(&scope(SYNTH_NS, &session), EpochStart::Startup);
+                let (mut model, mut peak, mut failures) = (LedgerModel::default(), 0usize, 0usize);
+                let mut prior: Option<String> = None;
+                for i in 0..SUSTAINED {
+                    let request = long_id(&format!("w5s{c}"), i);
+                    let mut extra = json!({"request_id": request, "pending": true});
+                    if let Some(p) = &prior {
+                        extra["settled"] = json!([p]);
+                    }
+                    let args = trigger_args(SYNTH_NS, &session, extra);
+                    let sample = d.call("neurostrata_context_plan", args).await;
+                    failures += usize::from(!sample.ok);
+                    if sample.shown > 0 {
+                        model.record(request.len(), &recorded_keys(&entries, &sample.ids));
+                    }
+                    peak = peak.max(model.bytes());
+                    prior = Some(request);
+                }
+                (peak, model.keys.len(), failures)
+            }))
+        })
+        .collect();
+    let mut sustained_keys = 0usize;
+    for h in sustained {
+        let (peak, keys, failures) = h.await.expect("join");
+        ledger_peak = ledger_peak.max(peak);
+        sustained_keys = sustained_keys.max(keys);
+        failures_total += failures;
+    }
     say(
         &mut report,
         format!(
-        "retained ledger per trigger session (estimate, peak within one epoch): {ledger_peak} bytes"
-    ),
+            "retained ledger per trigger session (estimate, peak over w4 rounds and \
+             {SUSTAINED} sustained calls in one epoch, {sustained_keys} keys held): \
+             {ledger_peak} bytes"
+        ),
     );
     say(
         &mut report,
@@ -756,6 +818,10 @@ async fn golden_rules_latency_bench() {
     for line in &report {
         println!("{line}");
     }
+    // A failed gate fails the bench.
+    assert!(trigger_p95_max <= 250.0, "trigger p95 gate failed");
+    assert!(claim_ratio_max <= 1.2, "claim p95 ratio gate failed");
+    assert!(ledger_peak < 1 << 20, "ledger growth gate failed");
 }
 
 /// Keep a report line and print it at once, so a later failure keeps it.
