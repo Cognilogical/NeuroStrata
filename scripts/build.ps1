@@ -458,7 +458,7 @@ Write-Host '    A cold build compiles lbug''s C++ engine from source. Expect sev
 Write-Host ''
 
 # Changed for the build only; restored after so the caller's shell keeps them.
-$savedEnvironment = 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'CXXFLAGS', 'LBUG_VERSION' |
+$savedEnvironment = 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'CXXFLAGS' |
     ForEach-Object { @{ Name = $_; Value = [Environment]::GetEnvironmentVariable($_) } }
 Push-Location $repoRoot
 try {
@@ -476,17 +476,6 @@ try {
     if ($env:CXXFLAGS -cnotmatch '(^|\s)[-/]DNOMINMAX(=|\s|$)') {
         $env:CXXFLAGS = "$env:CXXFLAGS -DNOMINMAX".Trim()
     }
-    # LBUG_VERSION picks the prebuilt engine archive lbug's build script
-    # downloads; unset, it fetches the newest release, whose engine and bundled
-    # zstd can differ from the locked lbug crate. Pin it to Cargo.lock unless the
-    # caller set it.
-    if (-not $env:LBUG_VERSION) {
-        $lock = Get-Content -Raw (Join-Path $repoRoot 'Cargo.lock')
-        $m = [regex]::Match($lock, '(?m)^name = "lbug"\r?\nversion = "([^"]+)"')
-        if (-not $m.Success) { throw 'could not read the lbug version from Cargo.lock' }
-        $env:LBUG_VERSION = $m.Groups[1].Value
-    }
-    Write-Host "    engine  lbug $env:LBUG_VERSION (LBUG_VERSION)" -ForegroundColor DarkGray
     & $cargo --config "build.rustc-wrapper=''" @cargoArgList
     $exitCode = $LASTEXITCODE
 } finally {

@@ -7,9 +7,11 @@ On Windows MSVC keeps the first definition of each duplicated ZSTD_ symbol
 (warning LNK4006) and takes the rest from zstd-sys, so two different zstd
 versions end up mixed in one binary. Keeping both at the same zstd release
 makes the duplicates identical code. This check fails when a lbug or zstd
-bump breaks that, before a mixed binary ships. It also checks that every
-LBUG_VERSION a workflow sets names the lbug in Cargo.lock, because that
-variable picks the prebuilt engine archive the binary actually links.
+bump breaks that, before a mixed binary ships. LBUG_VERSION picks the prebuilt
+engine archive the binary actually links, so it also checks the one pin every
+build uses: .cargo/config.toml's forced [env] LBUG_VERSION, which must name the
+lbug in Cargo.lock. No workflow may set LBUG_PRECOMPILED_RUN_ID, which would
+link another archive.
 
 Usage:
   check-zstd-match.py                      # resolve both crates via cargo metadata
@@ -22,6 +24,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tomllib
 
 DEFINE = re.compile(r"^\s*#\s*define\s+ZSTD_VERSION_(MAJOR|MINOR|RELEASE)\s+(\d+)", re.M)
 UNREADABLE = "unreadable"
@@ -58,9 +61,7 @@ def lbug_zstd(lbug_dir: pathlib.Path) -> tuple[str | None, str | None]:
 
 
 PACKAGE_VERSION = re.compile(r'^\[package\][^\[]*?^version\s*=\s*"([^"]+)"', re.M | re.S)
-# Block (`LBUG_VERSION: x`), flow (`{LBUG_VERSION: x}`) and quoted-key forms.
-WORKFLOW_PIN = re.compile(r"""(?:^|[\s{,])['"]?LBUG_VERSION['"]?\s*:\s*['"]?([^'",}\s#]+)""")
-RUN_ID = re.compile(r"""(?:^|[\s{,])['"]?LBUG_PRECOMPILED_RUN_ID['"]?\s*:""")
+RUN_ID = re.compile(r"LBUG_PRECOMPILED_RUN_ID")
 
 
 def crate_version(crate_dir: pathlib.Path) -> str | None:
@@ -71,21 +72,28 @@ def crate_version(crate_dir: pathlib.Path) -> str | None:
     return m.group(1) if m else None
 
 
-def workflow_pins(root: pathlib.Path) -> list[tuple[str, str]]:
-    """(file, version) for every LBUG_VERSION the workflows set.
+def cargo_config_pin(root: pathlib.Path) -> tuple[str | None, str | None]:
+    """(version, problem) for the forced [env] LBUG_VERSION in .cargo/config.toml."""
+    config = root / ".cargo" / "config.toml"
+    if not config.is_file():
+        return None, f"{config} is missing"
+    entry = tomllib.loads(config.read_text(encoding="utf-8")).get("env", {}).get("LBUG_VERSION")
+    if not isinstance(entry, dict) or not entry.get("force") or not isinstance(entry.get("value"), str):
+        return None, (
+            ".cargo/config.toml must pin the engine for every build: "
+            '[env] LBUG_VERSION = { value = "<lbug version>", force = true }'
+        )
+    return entry["value"], None
 
-    LBUG_VERSION picks the prebuilt engine archive, whose bundled zstd is what
-    the binary links, so it must name the lbug crate in Cargo.lock."""
-    pins = []
+
+def run_id_workflows(root: pathlib.Path) -> list[str]:
+    hits = []
     for wf in sorted((root / ".github" / "workflows").glob("*.y*ml")):
         for line in wf.read_text(encoding="utf-8").splitlines():
-            if line.lstrip().startswith("#"):
-                continue
-            for v in WORKFLOW_PIN.findall(line):
-                pins.append((wf.name, v))
-            if RUN_ID.search(line):
-                pins.append((wf.name, "LBUG_PRECOMPILED_RUN_ID"))
-    return pins
+            if not line.lstrip().startswith("#") and RUN_ID.search(line):
+                hits.append(wf.name)
+                break
+    return hits
 
 
 def zstd_sys_zstd(zstd_sys_dir: pathlib.Path) -> str | None:
@@ -151,21 +159,21 @@ def main() -> int:
     if lbug_version is None:
         print(f"FAIL: cannot read the lbug crate version under {lbug_dir}")
         return 1
-    pins = workflow_pins(args.root)
-    if not pins:
-        print("FAIL: no workflow sets LBUG_VERSION; unset, lbug downloads the newest engine")
+    pin, problem = cargo_config_pin(args.root)
+    if problem:
+        print(f"FAIL: {problem}")
         return 1
-    stray = [f"{f} sets {v}" for f, v in pins if v != lbug_version]
-    if stray:
+    if pin != lbug_version:
         print(
-            f"FAIL: LBUG_VERSION picks the prebuilt engine, but Cargo.lock has lbug {lbug_version}: "
-            + "; ".join(stray)
+            f"FAIL: .cargo/config.toml pins the engine to lbug {pin}, but Cargo.lock has lbug "
+            f"{lbug_version}; move LBUG_VERSION with the lbug crate"
         )
         return 1
-    print(
-        f"zstd-match: OK (lbug {lbug_version} and zstd-sys both use zstd {bundled}; "
-        f"{len(pins)} workflow LBUG_VERSION pins match)"
-    )
+    run_ids = run_id_workflows(args.root)
+    if run_ids:
+        print(f"FAIL: LBUG_PRECOMPILED_RUN_ID links another engine archive; set in {', '.join(run_ids)}")
+        return 1
+    print(f"zstd-match: OK (lbug {lbug_version}, engine pinned in .cargo/config.toml; zstd {bundled} on both sides)")
     return 0
 
 

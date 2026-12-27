@@ -26,6 +26,7 @@ class CheckZstdMatchTests(unittest.TestCase):
         self.zsys = self.root / "zstd-sys"
         self.repo = self.root / "repo"
         self.write(self.lbug / "Cargo.toml", '[package]\nname = "lbug"\nversion = "0.24.1"\n\n[dependencies]\nversion_check = "0.9"\n')
+        self.cargo_config('{ value = "0.24.1", force = true }')
         self.workflow("ci.yml", "0.24.1")
 
     def tearDown(self):
@@ -46,6 +47,9 @@ class CheckZstdMatchTests(unittest.TestCase):
             self.repo / ".github/workflows" / name,
             f"jobs:\n  build:\n    env:\n      # LBUG_VERSION pins the engine archive\n      LBUG_VERSION: '{version}'\n",
         )
+
+    def cargo_config(self, entry: str):
+        self.write(self.repo / ".cargo/config.toml", f"[build]\njobs = 2\n\n[env]\nLBUG_VERSION = {entry}\n")
 
     def zstd_sys(self, major, minor, release):
         self.write(self.zsys / "zstd/lib/zstd.h", header(major, minor, release))
@@ -89,24 +93,28 @@ class CheckZstdMatchTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("versions.txt says zstd 1.5.7 but its zstd.h says 1.6.0", r.stdout)
 
-    def test_workflow_engine_pin_must_match_the_locked_lbug(self):
+    def test_engine_pin_must_match_the_locked_lbug(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 5, 7)
-        self.workflow("release.yml", "0.25.0")
+        self.cargo_config('{ value = "0.25.0", force = true }')
         r = self.run_check()
         self.assertEqual(r.returncode, 1)
-        self.assertIn("release.yml sets 0.25.0", r.stdout)
+        self.assertIn("pins the engine to lbug 0.25.0, but Cargo.lock has lbug 0.24.1", r.stdout)
 
-    def test_flow_mapping_and_quoted_key_pins_are_checked(self):
+    def test_engine_pin_must_be_forced(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 5, 7)
-        self.write(
-            self.repo / ".github/workflows/nightly.yml",
-            "jobs:\n  win:\n    steps:\n      - env: {LBUG_VERSION: '0.25.0'}\n      - env:\n          \"LBUG_VERSION\": \"0.26.0\"\n",
-        )
-        out = self.run_check().stdout
-        self.assertIn("nightly.yml sets 0.25.0", out)
-        self.assertIn("nightly.yml sets 0.26.0", out)
+        for entry in ['"0.24.1"', '{ value = "0.24.1" }']:
+            self.cargo_config(entry)
+            r = self.run_check()
+            self.assertEqual(r.returncode, 1, entry)
+            self.assertIn("force = true", r.stdout)
+
+    def test_missing_cargo_config_fails(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        (self.repo / ".cargo/config.toml").unlink()
+        self.assertEqual(self.run_check().returncode, 1)
 
     def test_a_precompiled_run_id_fails(self):
         self.lbug_versions("1.5.7")
@@ -115,14 +123,6 @@ class CheckZstdMatchTests(unittest.TestCase):
         r = self.run_check()
         self.assertEqual(r.returncode, 1)
         self.assertIn("LBUG_PRECOMPILED_RUN_ID", r.stdout)
-
-    def test_no_workflow_pin_fails(self):
-        self.lbug_versions("1.5.7")
-        self.zstd_sys(1, 5, 7)
-        self.write(self.repo / ".github/workflows/ci.yml", "env:\n  # LBUG_VERSION: '0.24.1'\n  OTHER: 1\n")
-        r = self.run_check()
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("no workflow sets LBUG_VERSION", r.stdout)
 
     def test_spaced_define_header_is_read(self):
         self.lbug_versions("1.5.7")
