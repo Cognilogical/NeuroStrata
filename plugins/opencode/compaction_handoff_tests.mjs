@@ -510,11 +510,7 @@ test('opencode: a flush begun before a compaction does not bring the old handoff
     // The compaction's own sends stop at ses_x, refused as before.
     let seen = 0
     state.refuses = () => ++seen
-    await until(() => queued().length === 4)
-    for (let last = -1; last !== seen; ) {
-      last = seen
-      await new Promise((r) => setTimeout(r, 100))
-    }
+    await until(() => queued().length === 4 && seen === 2)
     state.refuses = (report) => report.kind === 'compact'
     state.holds = undefined
     release()
@@ -587,9 +583,12 @@ test('opencode: calls that wait for the same compaction share one time limit', a
     const began = Date.now()
     const first = oc.context('ses_h')
     await new Promise((r) => setTimeout(r, 1500))
-    await Promise.all([first, oc.context('ses_h')])
-    const took = Date.now() - began
-    assert.ok(took >= 2900 && took < 4000, `waited ${took} ms`)
+    const second = oc.context('ses_h')
+    const waited = await Promise.all(
+      [first, second].map((call) => call.then(() => Date.now() - began))
+    )
+    for (const took of waited)
+      assert.ok(took >= 2900 && took < 4000, `waited ${took} ms`)
   } finally {
     daemon.close()
     await oc?.close()
