@@ -221,6 +221,26 @@ class CheckZstdMatchTests(unittest.TestCase):
         )
         self.assertEqual(self.run_check().returncode, 1)
 
+    def test_features_come_from_windows_metadata(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("check_zstd_match", CHECK)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cmd = " ".join(mod.CARGO_METADATA)
+        self.assertIn("--filter-platform x86_64-pc-windows-msvc", cmd)
+        self.assertIn("--locked", cmd)
+        meta = {
+            "packages": [
+                {"name": "zstd-sys", "id": "registry+zstd-sys@2.1.3"},
+                {"name": "lbug", "id": "registry+lbug@0.24.1"},
+            ],
+            "resolve": {"nodes": [
+                {"id": "registry+zstd-sys@2.1.3", "features": ["legacy", "pkg-config"]},
+                {"id": "registry+lbug@0.24.1", "features": ["vendored"]},
+            ]},
+        }
+        self.assertEqual(mod.zstd_sys_features(meta), {"legacy", "pkg-config"})
+
     def test_a_lowercase_or_duplicate_config_key_fails(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 5, 7)

@@ -121,7 +121,6 @@ def cargo_config_pin(root: pathlib.Path) -> tuple[str | None, str | None]:
     return entry["value"], None
 
 
-# A second LBUG_VERSION value: YAML `KEY: v`, shell `KEY=v`, PowerShell `$env:KEY = 'v'`.
 def pinned_files(root: pathlib.Path) -> list[pathlib.Path]:
     """Files that run builds: the workflows and the repo's build scripts."""
     files = sorted((root / ".github" / "workflows").glob("*.y*ml"))
@@ -143,12 +142,27 @@ def zstd_sys_zstd(zstd_sys_dir: pathlib.Path) -> str | None:
     return header_version(zstd_sys_dir / "zstd" / "lib" / "zstd.h")
 
 
+# Resolved for Windows, the platform where the two zstd copies meet, so a
+# target-specific feature there is the one that counts.
+CARGO_METADATA = [
+    "cargo", "metadata", "--format-version", "1", "--locked",
+    "--filter-platform", "x86_64-pc-windows-msvc",
+]
+
+
+def zstd_sys_features(meta: dict) -> set[str]:
+    """zstd-sys's resolved features in `cargo metadata` output."""
+    ids = {p["id"] for p in meta["packages"] if p["name"] == "zstd-sys"}
+    features: set[str] = set()
+    for node in (meta.get("resolve") or {}).get("nodes", []):
+        if node["id"] in ids:
+            features.update(node.get("features", []))
+    return features
+
+
 def from_metadata(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, set[str]]:
     out = subprocess.run(
-        # Resolved for Windows, the platform where the two zstd copies meet, so
-        # a target-specific feature there is the one that counts.
-        ["cargo", "metadata", "--format-version", "1", "--locked",
-         "--filter-platform", "x86_64-pc-windows-msvc"],
+        CARGO_METADATA,
         cwd=root,
         check=True,
         capture_output=True,
@@ -165,11 +179,7 @@ def from_metadata(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, set[s
     for name in ("lbug", "zstd-sys"):
         if len(dirs.get(name, [])) != 1:
             sys.exit(f"FAIL: expected exactly one {name} in Cargo.lock, found {len(dirs.get(name, []))}")
-    features = set()
-    for node in (meta.get("resolve") or {}).get("nodes", []):
-        if node["id"] in ids:
-            features.update(node.get("features", []))
-    return dirs["lbug"][0], dirs["zstd-sys"][0], features
+    return dirs["lbug"][0], dirs["zstd-sys"][0], zstd_sys_features(meta)
 
 
 def main() -> int:
