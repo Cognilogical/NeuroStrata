@@ -944,3 +944,27 @@ async fn a_forced_pool_failure_keeps_the_note_after_the_probe_fails() {
     assert!(skip.contains("storage error"), "{skip}");
     assert!(skip.contains("COPY FROM or CREATE INDEX"), "{skip}");
 }
+
+/// Each engine switch that fails is reported, so the latch can warn that the
+/// engine may keep retrying; the other switch is still tried.
+#[test]
+fn a_failed_engine_switch_is_reported_and_the_other_still_runs() {
+    let tried = std::cell::RefCell::new(Vec::new());
+    let failed = super::checkpoint::turn_off_engine_checkpoints(|call| {
+        tried.borrow_mut().push(call.to_string());
+        if call.contains("auto_checkpoint") {
+            Err("connection is closed".to_string())
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(tried.borrow().len(), 2, "both switches are tried");
+    assert_eq!(
+        failed,
+        vec![(
+            "auto-checkpoint after commits",
+            "connection is closed".to_string()
+        )]
+    );
+    assert!(super::checkpoint::turn_off_engine_checkpoints(|_| Ok(())).is_empty());
+}

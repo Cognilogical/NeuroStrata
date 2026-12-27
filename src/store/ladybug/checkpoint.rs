@@ -70,8 +70,8 @@ impl CheckpointLatch {
         }
     }
 
-    /// Whether a forced post-commit checkpoint failed with a storage error and
-    /// no checkpoint has succeeded since.
+    /// Whether a forced post-commit checkpoint failed (pool or storage) and
+    /// none of our checkpoints has succeeded since.
     pub(super) fn has_unflushed_forced_commit(&self) -> bool {
         self.unflushed_forced_commit
             .load(std::sync::atomic::Ordering::Acquire)
@@ -310,19 +310,37 @@ pub(super) fn stop_checkpoints_after_failure(
     // A failed switch leaves the engine checkpointing on its own, retrying the
     // failure the latch exists to stop; our own checkpoints stay skipped. Said
     // on stderr, beside the latch warning, so the operator sees it.
-    for (setting, what) in [
-        ("auto_checkpoint", "auto-checkpoint after commits"),
-        // The engine also checkpoints when the database closes.
-        ("force_checkpoint_on_close", "checkpoint on close"),
-    ] {
-        if let Err(e) = conn.query(&format!("CALL {setting}=false")) {
-            crate::util::stderr_line(format_args!(
-                "WARNING: could not turn off the engine's {what} ({e}); it may keep retrying the \
-                 failed checkpoint until restart. NeuroStrata's own checkpoints stay stopped."
-            ));
-        }
+    for (what, e) in
+        turn_off_engine_checkpoints(|call| conn.query(call).map(|_| ()).map_err(|e| e.to_string()))
+    {
+        crate::util::stderr_line(format_args!(
+            "WARNING: could not turn off the engine's {what} ({e}); it may keep retrying the \
+             failed checkpoint until restart. NeuroStrata's own checkpoints stay stopped."
+        ));
     }
     warn_latched(latch, kind, &text);
+}
+
+/// Turn off the engine's auto-checkpoint and its checkpoint on close, through
+/// `query`. Returns each switch that failed, as (what it is, the error), so
+/// the caller can warn that the engine may keep retrying.
+pub(super) fn turn_off_engine_checkpoints(
+    query: impl Fn(&str) -> std::result::Result<(), String>,
+) -> Vec<(&'static str, String)> {
+    [
+        (
+            "CALL auto_checkpoint=false",
+            "auto-checkpoint after commits",
+        ),
+        // The engine also checkpoints when the database closes.
+        (
+            "CALL force_checkpoint_on_close=false",
+            "checkpoint on close",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(call, what)| query(call).err().map(|e| (what, e)))
+    .collect()
 }
 
 /// The warning printed when checkpoints stop: what failed and its recovery.
