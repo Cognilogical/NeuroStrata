@@ -242,7 +242,7 @@ enum Engaged {
 /// and grows them again (LadybugDB/ladybug#1595). Anything else, such as a
 /// timeout waiting for open transactions, passes and is retried as before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LatchingFailure {
+pub(crate) enum LatchingFailure {
     /// The buffer pool could not hold the checkpoint (#198).
     PoolFull,
     /// The engine failed reading or writing its own storage: damaged data, or
@@ -250,7 +250,7 @@ pub(super) enum LatchingFailure {
     Storage,
 }
 
-pub(super) fn latching_failure(text: &str) -> Option<LatchingFailure> {
+pub(crate) fn latching_failure(text: &str) -> Option<LatchingFailure> {
     if text.contains("buffer pool is full") {
         Some(LatchingFailure::PoolFull)
     } else if text.contains("Storage exception") || text.contains("IO exception") {

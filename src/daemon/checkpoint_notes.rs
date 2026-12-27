@@ -1,7 +1,7 @@
 //! What the daemon's checkpoint loops print about a checkpoint that did not
 //! run: a failure, or a skip because checkpoints are latched off.
 
-use crate::store::ladybug::checkpoint::is_checkpoint_skip;
+use crate::store::ladybug::checkpoint::{is_checkpoint_skip, latching_failure};
 use crate::util::stderr_line;
 use std::time::Duration;
 
@@ -50,9 +50,7 @@ impl PeriodicNotes {
         // quiet moment for a while, and a warning per attempt would bury the
         // log without adding anything.
         if self.failures == 1 {
-            stderr_line(format_args!(
-                "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {e}"
-            ));
+            stderr_line(format_args!("{}", first_failure_line(e)));
         } else if self.failures.is_multiple_of(10) {
             stderr_line(format_args!(
                 "WARNING: {} checkpoints in a row have failed -- everything written since the last success would be lost to a hard kill: {e}",
@@ -60,6 +58,20 @@ impl PeriodicNotes {
             ));
         }
         backoff(self.failures)
+    }
+}
+
+/// The warning for the first failure in a row. A failure that latches has
+/// stopped checkpoints, so it must not promise a retry.
+fn first_failure_line(e: &anyhow::Error) -> String {
+    if latching_failure(&format!("{e:#}")).is_some() {
+        format!(
+            "WARNING: checkpoint failed, so recent writes stay in the log, and checkpoints are stopped (see the warning above): {e}"
+        )
+    } else {
+        format!(
+            "WARNING: checkpoint failed, so recent writes stay in the log until one succeeds. Retrying: {e}"
+        )
     }
 }
 
@@ -112,6 +124,25 @@ mod tests {
         notes.succeeded();
         assert_eq!(notes.failures, 0);
         assert!(!notes.skip_noted);
+    }
+
+    /// A failure that stops checkpoints does not promise a retry; any other
+    /// failure does.
+    #[test]
+    fn a_latching_failure_does_not_promise_a_retry() {
+        for text in [
+            "IO exception: No space left on device",
+            "Storage exception: bad page",
+            "Buffer manager exception: the buffer pool is full",
+        ] {
+            let line = first_failure_line(&anyhow::anyhow!("{text}"));
+            assert!(!line.contains("Retrying"), "{line}");
+            assert!(line.contains("checkpoints are stopped"), "{line}");
+        }
+        let wrapped = anyhow::anyhow!("IO exception: disk full").context("checkpoint");
+        assert!(!first_failure_line(&wrapped).contains("Retrying"));
+        let busy = first_failure_line(&anyhow::anyhow!("the database is busy"));
+        assert!(busy.contains("Retrying"), "{busy}");
     }
 
     /// At shutdown a skip ends the wait at once; anything else is retried.
