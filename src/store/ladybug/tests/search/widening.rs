@@ -186,3 +186,137 @@ fn a_domain_with_no_row_falls_back_without_widening() {
         }
     });
 }
+
+/// Every row of the asked domain in the first window is one bob may not
+/// read: the readable `beta` rows around them never stand in for `alpha`,
+/// so the scan widens to the readable `alpha` rows past the window.
+#[test]
+fn unreadable_rows_of_the_asked_domain_do_not_let_other_domains_fill_it() {
+    run(async {
+        let store = retired_test_store().await;
+        // An ordinary write first records the store's embedding identity.
+        store
+            .upsert("probe", "seed", QUERY.to_vec(), row("agent", "beta", false))
+            .await
+            .unwrap();
+        for (prefix, count, vector, payload) in [
+            (
+                "secret",
+                995,
+                [1.0, 0.1, 0.0, 0.0],
+                row("kenton", "alpha", true),
+            ),
+            (
+                "beta",
+                1100,
+                [1.0, 0.2, 0.0, 0.0],
+                row("agent", "beta", false),
+            ),
+            (
+                "far-alpha",
+                5,
+                [1.0, 0.5, 0.0, 0.0],
+                row("agent", "alpha", false),
+            ),
+        ] {
+            store
+                .create_rows_for_test("probe", prefix, count, &vector, &payload)
+                .await
+                .unwrap();
+        }
+        let bob = search(&store, "bob", "alpha").await;
+        let found = ids(&bob);
+        assert_eq!(
+            bob.mode,
+            crate::traits::DomainMatchMode::Domain,
+            "{found:?}"
+        );
+        assert!(
+            found.iter().any(|id| id.starts_with("far-alpha-")),
+            "{found:?}"
+        );
+        assert!(
+            !found
+                .iter()
+                .any(|id| id.starts_with("beta-") || *id == "seed"),
+            "{found:?}"
+        );
+        assert!(
+            !found.iter().any(|id| id.starts_with("secret-")),
+            "{found:?}"
+        );
+    });
+}
+
+/// The reply's filters choose which rows fill the page, never how a kept
+/// row ranks: a rule behind 90 closer facts gets the same hybrid score
+/// whether or not the reply drops the facts.
+#[test]
+fn reply_filters_never_change_a_kept_rows_hybrid_score() {
+    run(async {
+        let store = retired_test_store().await;
+        store
+            .upsert(
+                "probe",
+                "seed-fact",
+                QUERY.to_vec(),
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .unwrap();
+        store
+            .create_rows_for_test(
+                "probe",
+                "fact",
+                89,
+                &[1.0, 0.1, 0.0, 0.0],
+                &retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "probe",
+                "far-rule",
+                vec![1.0, 0.5, 0.0, 0.0],
+                retired_test_payload("rule", "agent", json!({})),
+            )
+            .await
+            .unwrap();
+        let rules_only = std::sync::Arc::new(crate::domain::ReplyFilters {
+            filters: crate::search::SearchFilters {
+                memory_types: vec!["rule".to_string()],
+                ..crate::search::SearchFilters::default_filters()
+            },
+            ..Default::default()
+        });
+        let mut scores = Vec::new();
+        for keeps in [None, Some(rules_only)] {
+            let outcome = store
+                .search_hybrid_with_domain(HybridDomainSearchRequest {
+                    principal: "admin",
+                    namespace: "probe",
+                    vector: QUERY.to_vec(),
+                    limit: 100,
+                    include_tasks: false,
+                    include_archived: false,
+                    include_code_ast: true,
+                    domains: &[],
+                    query_text: None,
+                    exact: false,
+                    search_mode: crate::traits::SearchMode::Hybrid,
+                    shown: None,
+                    keeps,
+                })
+                .await
+                .unwrap();
+            let rule = outcome
+                .results
+                .iter()
+                .find(|r| r.id == "far-rule")
+                .unwrap_or_else(|| panic!("{:?}", ids(&outcome)));
+            scores.push(rule.score);
+        }
+        assert_eq!(scores[0], scores[1], "{scores:?}");
+    });
+}

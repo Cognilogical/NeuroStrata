@@ -895,6 +895,9 @@ pub(super) async fn search_inner_with_prefilter(
                 if result_count < window {
                     break (false, false, ranked);
                 }
+                // An asked-domain row counts toward `any_in_domain` even when
+                // the caller may not read it, so unreadable rows never let
+                // other domains' rows stand in for the asked domain.
                 let (mut unreadable, mut any_in_domain) = (0usize, false);
                 let (mut kept_in_domain, mut kept_any) = (0usize, 0usize);
                 for page in ranked.chunks(primary_keep_cap.max(20)) {
@@ -910,6 +913,7 @@ pub(super) async fn search_inner_with_prefilter(
                         let Some(p) = hydrated.get(id) else { continue };
                         if row_filter.unreadable(p) {
                             unreadable += 1;
+                            any_in_domain |= !domain_keys.is_empty() && in_domain(p);
                             continue;
                         }
                         if row_filter.excludes(p, now)
@@ -1958,7 +1962,12 @@ pub(super) async fn search_inner_with_prefilter(
                         .get("feedback_score")
                         .and_then(|v| v.as_f64())
                         .unwrap_or(0.0) as f32;
-                    let vec_info = vec_rank_by_id.get(&sr.id).copied();
+                    // Fusion uses the row's rank in the scan before the
+                    // reply's filters dropped rows, so filtering never moves
+                    // a kept row up the vector track.
+                    let vec_info = vec_rank_by_id.get(&sr.id).map(|&(rank, distance)| {
+                        (page_vec_rank.get(&sr.id).copied().unwrap_or(rank), distance)
+                    });
                     let lex_info = lex_rank_by_id.get(&sr.id).copied();
                     let exp_info = expansion_meta_by_id.get(&sr.id).copied();
 

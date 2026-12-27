@@ -358,7 +358,7 @@ fn the_handler_drops_rows_a_store_hands_back_unread() {
             .upsert(ns, "open-rule", vector, payload(QUERY))
             .await
             .unwrap();
-        for mode in ["hybrid", "vector"] {
+        for mode in ["hybrid", "vector", "lexical-inhouse"] {
             let args = serde_json::json!({ "namespace": ns, "query": QUERY, "mode": mode });
             let bob = search_as("bob", &store, args.clone()).await;
             assert!(bob.contains("open-rule"), "{mode}: {bob}");

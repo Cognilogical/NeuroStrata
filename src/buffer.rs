@@ -512,6 +512,15 @@ pub async fn handle_append_log(
             .results
             .into_iter()
             .filter(|res| crate::traits::is_direct_match(&res.evidence))
+            // The store checks reads too; a custom store may not, so the
+            // recall checks each row itself, as the search handler does.
+            .filter(|res| {
+                crate::rebac::can_read_memory(
+                    &principal,
+                    &res.payload.user_id,
+                    &res.payload.metadata,
+                )
+            })
             .take(3)
             .map(|res| {
                 let domain = crate::domain::domain_key(&res.payload.metadata);
@@ -869,7 +878,15 @@ mod tests {
             .upsert("probe", "secret-fact", vec![0.1, 0.2, 0.3, 0.4], payload)
             .await
             .unwrap();
-        for (principal, expected) in [("bob", false), ("alice", true)] {
+        // The second pass hands back rows unchecked, as a custom store might:
+        // the recall's own check still hides the row from bob.
+        for (principal, expected, ignores) in [
+            ("bob", false, false),
+            ("alice", true, false),
+            ("bob", false, true),
+            ("alice", true, true),
+        ] {
+            store.set_search_ignores_reader(ignores);
             let args = json!({
                 "content": "working on db",
                 "project_root": root.display().to_string(),
@@ -891,7 +908,7 @@ mod tests {
             assert_eq!(
                 ids.contains(&"secret-fact"),
                 expected,
-                "{principal}: {reply}"
+                "{principal} (store ignores reader: {ignores}): {reply}"
             );
         }
     }

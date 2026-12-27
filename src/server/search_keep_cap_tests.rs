@@ -184,10 +184,34 @@ fn a_dropped_direct_match_still_leads_to_the_rule_that_governs_it() {
                     "memory_types": ["rule"],
                 });
                 let reply = search_as(principal, &store, args).await;
-                assert!(
-                    reply.contains("governing-rule"),
-                    "{principal} {mode}: {reply}"
-                );
+                if !reply.contains("governing-rule") {
+                    // What the store holds and an unfiltered search finds, so
+                    // a failure on another machine says why.
+                    let unfiltered = search_as(
+                        principal,
+                        &store,
+                        serde_json::json!({ "namespace": ns, "query": QUERY, "mode": mode, "limit": 3 }),
+                    )
+                    .await;
+                    let stored = store.get(ns, "governing-rule").await;
+                    let neighbors: Vec<_> = store
+                        .list_edges(ns)
+                        .await
+                        .map(|edges| {
+                            edges
+                                .into_iter()
+                                .filter(|(from, _, to, _)| {
+                                    !from.starts_with("filler-") && !to.starts_with("filler-")
+                                })
+                                .map(|(from, rel, to, _)| format!("{from} -{rel}-> {to}"))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    panic!(
+                        "{principal} {mode}: {reply}\n--- unfiltered: {}\n--- rule row: {stored:?}\n--- edges: {neighbors:?}",
+                        unfiltered.chars().take(2000).collect::<String>()
+                    );
+                }
                 assert!(
                     !reply.contains("Memory ID: governed-fact"),
                     "{principal} {mode}: {reply}"

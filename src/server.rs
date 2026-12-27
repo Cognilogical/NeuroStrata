@@ -14935,7 +14935,11 @@ async fn handle_search_memory(
             // Applied to the frozen ranking before the page is chosen, so the
             // continuation never skips a row the caller never saw.
             let p = &candidate.payload;
-            if reply_filters.keeps(&p.memory_type, &p.metadata, &p.location) {
+            // The store checks reads too; a custom store may not, so the
+            // handler checks each row itself, as the vector path does.
+            if crate::rebac::can_read_memory(&principal, &p.user_id, &p.metadata)
+                && reply_filters.keeps(&p.memory_type, &p.metadata, &p.location)
+            {
                 page.push(candidate);
             }
         }

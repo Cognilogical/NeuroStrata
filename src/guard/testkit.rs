@@ -376,6 +376,45 @@ impl VectorStore for MockStore {
             .collect())
     }
 
+    /// Rows whose content holds a query word, as a lexical index would find
+    /// them; `set_search_ignores_reader` hands them back unchecked too.
+    async fn search_lexical(
+        &self,
+        request: crate::traits::LexicalSearchRequest<'_>,
+    ) -> Result<crate::traits::LexicalSearchOutcome> {
+        let words: Vec<String> = request
+            .query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let ignores_reader = *self.search_ignores_reader.lock().expect("mock store lock");
+        let rows = self.rows.lock().expect("mock store lock");
+        let results: Vec<SearchResult> = rows
+            .iter()
+            .filter(|r| r.namespace == request.namespace)
+            .filter(|r| {
+                let content = r.payload.content.to_lowercase();
+                words.iter().any(|w| content.contains(w.as_str()))
+            })
+            .filter(|r| {
+                ignores_reader
+                    || crate::rebac::can_read_memory(
+                        request.principal,
+                        &r.payload.user_id,
+                        &r.payload.metadata,
+                    )
+            })
+            .take(request.limit)
+            .map(|r| SearchResult {
+                id: r.id.clone(),
+                score: 0.0,
+                payload: r.payload.clone(),
+                evidence: None,
+            })
+            .collect();
+        Ok(crate::traits::LexicalSearchOutcome::new(results, false))
+    }
+
     async fn search_with_domain(
         &self,
         request: DomainSearchRequest<'_>,
