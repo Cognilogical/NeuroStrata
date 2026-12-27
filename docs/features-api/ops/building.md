@@ -283,7 +283,7 @@ cargo install --path . --force --locked
 
 `--locked` is the important one. Without it `cargo install` ignores `Cargo.lock`
 and re-resolves dependencies, which picks up whatever newer `lbug` has been
-published -- installing a release newer than the 0.23.1 the lockfile pins. That
+published -- installing a release newer than the 0.24.1 the lockfile pins. That
 silently swaps the storage engine underneath an existing database. The pin is
 deliberate: WAL behaviour is governed by `strict_wal_verification()` in
 `src/store/ladybug.rs`, which refuses an unauthenticated WAL by default
@@ -460,7 +460,7 @@ no `PATH` change. `NEUROSTRATA_CMAKE` overrides both.
 that generator here. Without it, configuration fails with `CMake was unable to
 find a build program corresponding to "Ninja"`. Visual Studio bundles one.
 
-**`build.ps1` defines `NOMINMAX`.** lbug 0.23.1's `lbug_rs.cpp` calls
+**`build.ps1` defines `NOMINMAX`.** lbug 0.24.1's `lbug_rs.cpp` calls
 `numeric_limits<uint64_t>::max()`, which the `max` macro from `windows.h` breaks
 (`C2589`). The script adds `-DNOMINMAX` to `CXXFLAGS` for the build, keeps any
 flags already set, and restores the variable afterwards. The workflows set the
