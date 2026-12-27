@@ -428,7 +428,6 @@ export declare class NeuroStrataMCPClient {
      * pending reports go first.
      */
     flushSessionEvents(projectRoot: string, excludeId?: string): Promise<boolean>;
-    private sendPendingSessionEvents;
     /** Bind the folder whose pending reports go out before the next call. */
     watchPendingSessionEvents(projectRoot: string): void;
     listToolNames(timeoutMs?: number): Promise<string[]>;

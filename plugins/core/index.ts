@@ -2722,27 +2722,33 @@ const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]'
  *  the pending queue is answered after its frame went out. */
 const startHandoffsToShow = new Map<string, string>()
 
-/** How often a session's handoffs became history while the queue was being
- *  sent, by session id: a queued report answered after that neither brings
- *  old ones back nor drops the new ones. Kept only while a flush runs. */
-const startHandoffsDropped = new Map<string, number>()
-let flushesRunning = 0
+/** When a session's handoffs last became history (its latest compaction or
+ *  end), by session id. A queued start made before that names old ones,
+ *  however late it is answered, and a report sent twice changes nothing. */
+const handoffsHistoryAt = new Map<string, number>()
 
 /** Keeps the handoffs a delivered start named until its session is shown
- *  them; after a compaction or an end they are history. */
+ *  them; after a compaction or an end they are history. `queuedAt`: when a
+ *  report from the queue was made. */
 function rememberStartHandoffs(
   body: SessionEventBody,
-  result: SessionEventResult
+  result: SessionEventResult,
+  queuedAt?: number
 ): void {
+  const session = body.session_id
+  const history = handoffsHistoryAt.get(session) ?? 0
   if (body.kind !== 'start') {
-    startHandoffsToShow.delete(body.session_id)
-    if (flushesRunning > 0)
-      startHandoffsDropped.set(
-        body.session_id,
-        (startHandoffsDropped.get(body.session_id) ?? 0) + 1
-      )
+    if (queuedAt !== undefined && queuedAt <= history) return
+    const now = Date.now()
+    // A queued start is never older than its window, so neither is an entry.
+    for (const [id, at] of handoffsHistoryAt)
+      if (now - at > SESSION_EVENT_START_PENDING_TTL_MS)
+        handoffsHistoryAt.delete(id)
+    handoffsHistoryAt.set(session, queuedAt ?? now)
+    startHandoffsToShow.delete(session)
     return
   }
+  if (queuedAt !== undefined && queuedAt < history) return
   if (!result.ok) return
   const text = renderHandoffs(result.handoffs)
   if (text) startHandoffsToShow.set(body.session_id, text)
@@ -3533,21 +3539,7 @@ export class NeuroStrataMCPClient {
     projectRoot: string,
     excludeId?: string
   ): Promise<boolean> {
-    flushesRunning++
-    try {
-      return await this.sendPendingSessionEvents(projectRoot, excludeId)
-    } finally {
-      if (--flushesRunning === 0) startHandoffsDropped.clear()
-    }
-  }
-
-  private async sendPendingSessionEvents(
-    projectRoot: string,
-    excludeId?: string
-  ): Promise<boolean> {
     const now = Date.now()
-    // The counts when the queue was read, plus what this flush itself adds.
-    const dropped = new Map(startHandoffsDropped)
     const binding = sessionEventAuthBinding(this.endpoint, this.token)
     const owned = (e: PendingSessionEvent): boolean =>
       sessionEventOwned(e, binding, !this.token)
@@ -3606,15 +3598,7 @@ export class NeuroStrataMCPClient {
               later.body.kind !== 'start' &&
               later.body.session_id === e.body.session_id
           )
-      const session = e.body.session_id
-      if (
-        superseded ||
-        dropped.get(session) !== startHandoffsDropped.get(session)
-      )
-        continue
-      rememberStartHandoffs(e.body, result)
-      if (e.body.kind !== 'start')
-        dropped.set(session, (dropped.get(session) ?? 0) + 1)
+      if (!superseded) rememberStartHandoffs(e.body, result, e.at)
     }
     return true
   }
@@ -10863,7 +10847,7 @@ export function resetState(): void {
 export function resetClientForTesting(): void {
   mcpClient = undefined
   startHandoffsToShow.clear()
-  startHandoffsDropped.clear()
+  handoffsHistoryAt.clear()
   compactionReports.clear()
   expectedCompactions.clear()
   openCodeReports = Promise.resolve()

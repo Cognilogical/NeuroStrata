@@ -2283,6 +2283,48 @@ test('opencode: a flush begun before a compaction does not bring the old handoff
   }
 })
 
+test('opencode: overlapping flushes of one compaction keep its new handoff', async () => {
+  let refused = 0
+  const state = { delay: 0, refuses: () => ++refused }
+  const daemon = await handoffDaemon({ state })
+  const root = canonicalTempDir('ns-opencode-compact-overlap-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const { queued, until } = queueWatch(daemon, root)
+  const flush = () =>
+    new NeuroStrataMCPClient({
+      endpoint: daemon.endpoint,
+      token: 't'
+    }).flushSessionEvents(root)
+  let oc
+  try {
+    oc = await openStreamSession(daemon, root)
+    await oc.compacting('ses_h')
+    oc.send('session.compaction.ended', { sessionID: 'ses_h' })
+    await until(() => queued().length === 2 && refused === 2)
+    await new Promise((r) => setTimeout(r, 50))
+    // Both flushes send the compaction; the second one's answer comes last.
+    let release
+    const held = new Promise((r) => (release = r))
+    state.refuses = (report) => report.kind === 'start'
+    state.holds = () => (daemon.reports.length === 2 ? held : undefined)
+    const flushes = [flush(), flush()]
+    await until(() => daemon.reports.length === 2)
+    // The first one's start is refused, the second one's is taken.
+    assert.equal(await Promise.race(flushes), false)
+    state.refuses = undefined
+    release()
+    assert.deepEqual((await Promise.all(flushes)).sort(), [false, true])
+    assert.deepEqual(queued(), [])
+    assert.match(await oc.context('ses_h'), /AFTER/)
+  } finally {
+    daemon.close()
+    await oc?.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('opencode: calls that wait for the same compaction share one time limit', async () => {
   const state = { delay: 0 }
   const daemon = await handoffDaemon({ state })
