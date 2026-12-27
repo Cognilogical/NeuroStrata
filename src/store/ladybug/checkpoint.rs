@@ -401,19 +401,27 @@ pub(super) fn re_enable_engine_checkpoints(
     if let Err(e) = &on_close {
         tracing::warn!("could not turn the engine's checkpoint-on-close back on: {e}");
     }
-    match (auto.is_ok(), on_close.is_ok()) {
-        (true, true) => true,
-        (false, false) => false,
-        _ => {
-            for (what, e) in turn_off_engine_checkpoints(&query) {
-                crate::util::stderr_line(format_args!(
-                    "WARNING: could not turn the engine's {what} back off ({e}) after a partial \
-                     re-enable; it may keep checkpointing on its own until restart."
-                ));
-            }
-            false
-        }
+    let back_off = match (auto.is_ok(), on_close.is_ok()) {
+        (true, true) => return true,
+        (false, false) => return false,
+        (true, false) => (
+            "CALL auto_checkpoint=false",
+            "auto-checkpoint after commits",
+        ),
+        (false, true) => (
+            "CALL force_checkpoint_on_close=false",
+            "checkpoint on close",
+        ),
+    };
+    // Only the setting that did come back on is turned off again.
+    if let Err(e) = query(back_off.0) {
+        crate::util::stderr_line(format_args!(
+            "WARNING: could not turn the engine's {} back off ({e}) after a partial re-enable; \
+             it may keep checkpointing on its own until restart.",
+            back_off.1
+        ));
     }
+    false
 }
 
 /// What [`guarded_checkpoint`] did (#211). A skip is not a failure: the latch

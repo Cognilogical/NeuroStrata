@@ -51,7 +51,8 @@ write's memory already held, while a standalone CHECKPOINT afterwards has the
 pool to itself and may well fit. If that one attempt succeeds, the engine's
 checkpointing is turned back on
 (`CALL auto_checkpoint=true`, `CALL force_checkpoint_on_close=true`) and the
-latch is cleared.
+latch is cleared. Both settings must come back: if either CALL fails, the one
+that succeeded is turned off again and the latch stays until a restart.
 
 If it fails again, the latch stays and nothing retries. There is no retry loop:
 the attempt is armed once per latch, not per interval. A storage failure arms no
@@ -98,7 +99,7 @@ the daemon/store and does not report these fields.
 
 | Field | Meaning |
 | :--- | :--- |
-| `checkpoints_stopped` | `true` when this process has latched and is not checkpointing. `false` once a checkpoint succeeds again, or after a restart. |
+| `checkpoints_stopped` | `true` when this process has latched and is not checkpointing. `false` once a checkpoint succeeds again and both engine settings come back on, or after a restart. |
 | `checkpoint_skips` | How many checkpoint requests the latch skipped, for the life of the process. Skips are counted **separately** from `checkpoint_failures`: a skip is not an attempt, so it never moves the failure count. |
 
 `checkpoint_failures` counts periodic and explicit checkpoints that failed,

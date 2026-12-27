@@ -1033,5 +1033,29 @@ fn a_partial_re_enable_turns_the_engine_back_off() {
         "auto-checkpoint, which did come back on, is turned off again: {:?}",
         calls.borrow()
     );
+    assert!(
+        !calls
+            .borrow()
+            .iter()
+            .any(|c| c == "CALL force_checkpoint_on_close=false"),
+        "the setting that never came back on is left alone: {:?}",
+        calls.borrow()
+    );
+
+    // The reverse: checkpoint-on-close came back, auto-checkpoint did not.
+    let calls = std::cell::RefCell::new(Vec::new());
+    let on = super::checkpoint::re_enable_engine_checkpoints(|call| {
+        calls.borrow_mut().push(call.to_string());
+        if call == "CALL auto_checkpoint=true" {
+            Err("connection is closed".to_string())
+        } else {
+            Ok(())
+        }
+    });
+    assert!(!on);
+    assert_eq!(
+        calls.borrow().last().map(String::as_str),
+        Some("CALL force_checkpoint_on_close=false")
+    );
     assert!(super::checkpoint::re_enable_engine_checkpoints(|_| Ok(())));
 }
