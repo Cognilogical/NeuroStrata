@@ -127,6 +127,17 @@ async fn a_refresh_never_signs_a_planted_taskless_entry() {
     claim_for_worktree(&f, "ses-a", &wt).await;
     let path = active_session_path(f.repo.path());
     let root = std::path::PathBuf::from(f.root());
+    // Marked as a proof, with the verify key readable: an attestation that
+    // is missing, malformed, made up, minted for another folder or minted
+    // for another session is no proof, so the mark alone keeps nothing.
+    let now = chrono::Utc::now().timestamp();
+    let here = super::super::super::session_attestation_canonical_root(f.repo.path());
+    let there = super::super::super::session_attestation_canonical_root(Path::new(&wt));
+    let other_folder =
+        super::super::super::session_attestation_at(NS, "ses-a", &there, now).unwrap();
+    let other_session =
+        super::super::super::session_attestation_at(NS, "ses-z", &here, now).unwrap();
+    let made_up = format!("{now}.{}", "0".repeat(64));
     // An old stamp, none, and one that does not parse: each is removed,
     // not kept unsigned behind the timestamp guard.
     for planted in [
@@ -134,6 +145,11 @@ async fn a_refresh_never_signs_a_planted_taskless_entry() {
         json!({}),
         json!({ "updated_at": "not a time" }),
         json!({ "updated_at": 4_102_444_800_000_i64 }),
+        json!({ "updated_at": 1, "proof": true }),
+        json!({ "updated_at": 1, "proof": true, "attestation": "not an attestation" }),
+        json!({ "updated_at": 1, "proof": true, "attestation": made_up }),
+        json!({ "updated_at": 1, "proof": true, "attestation": other_folder }),
+        json!({ "updated_at": 1, "proof": true, "attestation": other_session }),
     ] {
         let mut file = session_file(f.repo.path());
         file["sessions"]["ses-a"] = planted.clone();
