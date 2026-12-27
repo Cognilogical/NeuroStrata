@@ -392,6 +392,16 @@ const daemon = {
     return { pid, started_at }
   },
   async adopt(home, bin) {
+    // The stdio proxy answers its MCP handshake locally before the daemon it
+    // spawned is listening, so wait for a first /info answer instead of
+    // racing startup.
+    need(
+      await poll(async () => {
+        await daemonFetch(home, '/info')
+        return true
+      }, 60_000),
+      'the daemon did not answer /info within 60s'
+    )
     this.expected = { home, bin, id: await this.read(home, bin) }
   },
   async assertSame() {

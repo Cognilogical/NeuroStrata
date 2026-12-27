@@ -2661,10 +2661,12 @@ impl LocalMcpReply {
 
 /// Handle MCP methods that do not need the daemon.
 ///
-/// Returns `None` for methods that must be forwarded (tools/call, unknown
-/// methods) so the proxy can apply its existing startup-wait / retry /
-/// auth-forwarding path. Handled methods echo the request id and use the
-/// same shapes as the server's own handlers.
+/// Returns `None` only for `tools/call`, which must be forwarded so the proxy
+/// applies its startup-wait / retry / auth-forwarding path. Everything else
+/// is answered locally with the same shape as the daemon: the daemon only
+/// implements these four methods, and forwarding an unsupported probe such as
+/// `server/discover` makes a cold-start client block on daemon readiness,
+/// time out, and drop every tool.
 pub fn try_handle_local_mcp(request: &Value) -> Option<LocalMcpReply> {
     let method = request.get("method").and_then(|v| v.as_str())?;
     let id = request.get("id").cloned();
@@ -2694,7 +2696,19 @@ pub fn try_handle_local_mcp(request: &Value) -> Option<LocalMcpReply> {
             "result": mcp_tools_list_result()
         }))),
         "notifications/initialized" => Some(LocalMcpReply::NoReply),
-        _ => None,
+        "tools/call" => None,
+        _ => {
+            if id.is_none() {
+                return Some(LocalMcpReply::NoReply);
+            }
+            serde_json::to_value(JsonRpcResponse::failure(
+                id,
+                METHOD_NOT_FOUND,
+                format!("Method not found: {}", method),
+            ))
+            .ok()
+            .map(LocalMcpReply::Response)
+        }
     }
 }
 
@@ -16732,6 +16746,43 @@ mod startup_tests {
             super::try_handle_local_mcp(&call).is_none(),
             "tools/call must be forwarded to daemon"
         );
+    }
+
+    /// A client's `server/discover` probe must be answered locally with the
+    /// same method-not-found error the daemon returns: forwarding it makes a
+    /// cold-start client time out and drop the server's tools.
+    #[test]
+    fn local_mcp_dispatch_answers_discover_with_method_not_found() {
+        let discover = serde_json::json!({
+            "jsonrpc":"2.0","id":0,"method":"server/discover",
+            "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}
+        });
+        let resp = super::try_handle_local_mcp(&discover)
+            .expect("server/discover handled locally")
+            .into_response()
+            .expect("server/discover gets a response");
+        assert_eq!(resp["jsonrpc"], "2.0");
+        assert_eq!(resp["id"], 0);
+        assert_eq!(resp["error"]["code"], -32601);
+        assert_eq!(
+            resp["error"]["message"],
+            "Method not found: server/discover"
+        );
+        assert!(resp.get("result").is_none());
+
+        let explicit_null =
+            serde_json::json!({"jsonrpc":"2.0","id":null,"method":"server/discover"});
+        let resp = super::try_handle_local_mcp(&explicit_null)
+            .unwrap()
+            .into_response()
+            .expect("explicit id null is a request");
+        assert_eq!(resp["id"], serde_json::Value::Null);
+        assert_eq!(resp["error"]["code"], -32601);
+
+        let notification = serde_json::json!({"jsonrpc":"2.0","method":"server/discover"});
+        let reply =
+            super::try_handle_local_mcp(&notification).expect("notification handled locally");
+        assert!(reply.into_response().is_none(), "no id gets no reply");
     }
 }
 

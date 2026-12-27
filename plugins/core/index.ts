@@ -2746,13 +2746,111 @@ async function awaitPendingStartReport(
   }
 }
 
-/** Keeps the handoffs a delivered start named until its session is shown
- *  them. */
+/** In-flight compaction reports per session so the next context hook can
+ *  wait for the daemon to refresh the handoff note before injecting it. */
+const pendingCompactionReports = new Map<
+  string,
+  Array<{
+    promise: Promise<void>
+    resolve: () => void
+    settled: boolean
+  }>
+>()
+
+function createCompactionDeferred(): {
+  promise: Promise<void>
+  resolve: () => void
+  settled: boolean
+} {
+  let resolve!: () => void
+  const promise = new Promise<void>((r) => {
+    resolve = r
+  })
+  return { promise, resolve, settled: false }
+}
+
+function expectCompactionReport(sessionId: string | undefined): void {
+  if (!sessionId) return
+  const list = pendingCompactionReports.get(sessionId) ?? []
+  list.push(createCompactionDeferred())
+  pendingCompactionReports.set(sessionId, list)
+}
+
+function settleCompactionDeferred(entry: {
+  promise: Promise<void>
+  resolve: () => void
+  settled: boolean
+}): void {
+  if (entry.settled) return
+  entry.settled = true
+  entry.resolve()
+}
+
+function resolveCompactionReport(sessionId: string | undefined): void {
+  if (!sessionId) return
+  const list = pendingCompactionReports.get(sessionId)
+  if (!list || list.length === 0) return
+  const entry = list.shift()!
+  settleCompactionDeferred(entry)
+  if (list.length === 0) pendingCompactionReports.delete(sessionId)
+}
+
+function clearCompactionReports(sessionId: string | undefined): void {
+  if (!sessionId) return
+  const list = pendingCompactionReports.get(sessionId)
+  if (!list) return
+  for (const entry of list) settleCompactionDeferred(entry)
+  pendingCompactionReports.delete(sessionId)
+}
+
+function clearAllCompactionReports(): void {
+  for (const sessionId of [...pendingCompactionReports.keys()]) {
+    clearCompactionReports(sessionId)
+  }
+}
+
+async function awaitPendingCompactionReport(
+  sessionId: string | undefined,
+  timeoutMs = 2000
+): Promise<void> {
+  if (!sessionId) return
+  const list = pendingCompactionReports.get(sessionId)
+  const pending = list?.[0]
+  if (!pending) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let timedOut = false
+  try {
+    await Promise.race([
+      pending.promise.catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          resolve()
+        }, timeoutMs)
+      })
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+  if (timedOut) {
+    const current = pendingCompactionReports.get(sessionId)
+    if (current && current[0] === pending) {
+      current.shift()
+      settleCompactionDeferred(pending)
+      if (current.length === 0) pendingCompactionReports.delete(sessionId)
+    } else {
+      settleCompactionDeferred(pending)
+    }
+  }
+}
+
+/** Keeps the handoffs a delivered start or compaction named until its
+ *  session is shown them. */
 function rememberStartHandoffs(
   body: SessionEventBody,
   result: SessionEventResult
 ): void {
-  if (body.kind !== 'start' || !result.ok) return
+  if ((body.kind !== 'start' && body.kind !== 'compact') || !result.ok) return
   const text = renderHandoffs(result.handoffs)
   if (text) startHandoffsToShow.set(body.session_id, text)
 }
@@ -10673,6 +10771,7 @@ export function resetState(): void {
   sessionParentFolders.clear()
   endedSessions.clear()
   startReportsStarted.clear()
+  clearAllCompactionReports()
   resetAllSessionEpochs()
 }
 
@@ -10681,6 +10780,7 @@ export function resetClientForTesting(): void {
   startHandoffsToShow.clear()
   pendingStartReports.clear()
   startReportsStarted.clear()
+  clearAllCompactionReports()
   openCodeSessionsHere.clear()
   openCodeChildrenElsewhere.clear()
   pluginCtx = null
@@ -11064,6 +11164,9 @@ export async function sessionContextHandler(
     if (pendingStartReports.has(sessionId)) {
       await awaitPendingStartReport(sessionId)
     }
+    if (pendingCompactionReports.has(sessionId)) {
+      await awaitPendingCompactionReport(sessionId)
+    }
   }
   injectStartHandoffs(event, sessionId)
   const scope = workingSetHookScope(config, sessionId)
@@ -11236,20 +11339,22 @@ export async function sessionCompactionHandler(
   // The event stream reports the compaction (session.compaction.ended),
   // which starts the daemon's recall epoch over; without a stream this
   // hook reports it instead.
+  if (sessionId && openCodeSessionStream) {
+    expectCompactionReport(sessionId)
+  }
   if (!openCodeSessionStream && sessionId && mcpClient && config.namespace) {
     const folder = effectiveProjectRoot(config)
-    await mcpClient
-      .sendSessionEvent(
-        {
-          namespace: config.namespace,
-          session_id: sessionId,
-          folder,
-          kind: 'compact',
-          ...(sessionParents.has(sessionId) ? { recall_only: true } : {})
-        },
-        folder
-      )
+    const body: SessionEventBody = {
+      namespace: config.namespace,
+      session_id: sessionId,
+      folder,
+      kind: 'compact',
+      ...(sessionParents.has(sessionId) ? { recall_only: true } : {})
+    }
+    const result = await mcpClient
+      .sendSessionEvent(body, folder)
       .catch(() => undefined)
+    if (result) rememberStartHandoffs(body, result)
   }
   const scope = workingSetHookScope(config, sessionId)
   if (!scope || wsReadParent(scope).status !== 'valid') return
@@ -13266,6 +13371,7 @@ export function openCodeSessionReport(
       startHandoffsToShow.delete(session)
       pendingStartReports.delete(session)
       startReportsStarted.delete(session)
+      clearCompactionReports(session)
       if (elsewhere || notReported) {
         openCodeSessionsHere.delete(session)
         return undefined
@@ -13301,9 +13407,16 @@ export async function watchOpenCodeSessions(
   let sending: Promise<unknown> = Promise.resolve()
   try {
     for await (const event of events) {
+      const e = asRecord(event)
+      if (asString(e.type) === 'session.compaction.failed') {
+        resolveCompactionReport(asString(asRecord(e.data).sessionID))
+      }
       const body = openCodeSessionReport(event, folder, notOurs, sessionDir)
       const client = mcpClient
-      if (!body || !client) continue
+      if (!body || !client) {
+        if (body?.kind === 'compact') resolveCompactionReport(body.session_id)
+        continue
+      }
       if (body.kind === 'start' && !claimStartReport(body.session_id)) continue
       const run = async () => {
         const result = await client.sendSessionEvent(body, folder)
@@ -13313,14 +13426,22 @@ export async function watchOpenCodeSessions(
       }
       const work = sending.then(run, run)
       if (body.kind === 'start') trackPendingStartReport(body.session_id, work)
+      if (body.kind === 'compact') {
+        void work.then(
+          () => resolveCompactionReport(body.session_id),
+          () => resolveCompactionReport(body.session_id)
+        )
+      }
       sending = work.catch((err) => {
         console.error('neurostrata: session event report failed:', err)
       })
     }
   } catch {
     // The stream is a convenience: without it OpenCode claims age out.
+  } finally {
+    openCodeSessionStream = false
+    clearAllCompactionReports()
   }
-  openCodeSessionStream = false
   await sending
 }
 

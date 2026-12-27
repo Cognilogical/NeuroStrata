@@ -56,6 +56,34 @@ async fn compact_writes_a_handoff_and_keeps_the_claim() {
     assert!(c.ended.is_none());
 }
 
+/// A compaction reply names the session's refreshed handoff note, whole, so
+/// harnesses without a post-compaction start frame can show it.
+#[tokio::test]
+async fn compact_reply_names_the_refreshed_handoff() {
+    let f = fixture().await;
+    seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+    seed(&f.store, "t-other", ("ses-b", None), &f.root(), NOW).await;
+    let mut ev = event("compact", "ses-a", &f.root());
+    ev["reason"] = json!("manual");
+    ev["excerpt"] = json!("Wrote the parser");
+    let reply = send(&f, "admin", ev, NOW + 5).await;
+    let handoffs = reply["handoffs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("compact reply carries handoffs: {reply}"));
+    let handoff = handoffs
+        .iter()
+        .find(|h| h["task_id"] == "t-1")
+        .unwrap_or_else(|| panic!("compact reply names refreshed handoff: {reply}"));
+    let saved = notes(&task_of(&f.store, "t-1").await).pop().unwrap();
+    assert_eq!(handoff["reason"], json!("manual"));
+    assert_eq!(handoff["note"], json!(saved), "{handoff}");
+    assert!(saved.starts_with("handoff (manual, "), "{saved}");
+    assert!(
+        !handoffs.iter().any(|h| h["task_id"] == "t-other"),
+        "other session's task stays private: {reply}"
+    );
+}
+
 /// REF-2: an excerpt is untrusted text from another session. It renders
 /// as one quoted line, with the delimiters chat markers are built from
 /// removed and its length reduced to the cross-session cap.

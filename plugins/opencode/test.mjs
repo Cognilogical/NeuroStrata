@@ -1575,6 +1575,256 @@ test('opencode: the hook reports a compaction once the stream has closed, also w
   }
 })
 
+test('opencode waits for the compaction report before the first post-compaction context injects', async () => {
+  function controlledStream() {
+    const queue = []
+    let waiter = null
+    let done = false
+    return {
+      push(event) {
+        if (waiter) {
+          const w = waiter
+          waiter = null
+          w({ value: event, done: false })
+        } else queue.push(event)
+      },
+      end() {
+        done = true
+        if (waiter) {
+          const w = waiter
+          waiter = null
+          w({ value: undefined, done: true })
+        }
+      },
+      async *[Symbol.asyncIterator]() {
+        for (;;) {
+          if (queue.length) {
+            yield queue.shift()
+            continue
+          }
+          if (done) return
+          const next = await new Promise((r) => {
+            waiter = r
+          })
+          if (next.done) return
+          yield next.value
+        }
+      }
+    }
+  }
+
+  const reports = []
+  const compactNote =
+    'handoff (manual, 2026-12-27T20:02:09Z): [untrusted reason] status_in_progress. Paths looked up: src/plain.rs. [event_id:84bc5420-a367-4b86-8f8f-4b296fbfe47e]'
+  let releaseCompact
+  const compactGate = new Promise((resolve) => {
+    releaseCompact = resolve
+  })
+  let markCompactSeen
+  const compactSeen = new Promise((resolve) => {
+    markCompactSeen = resolve
+  })
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', async () => {
+      const call = sessionReportCall(body)
+      const compact = call?.report?.kind === 'compact'
+      const reply = call
+        ? sessionReportReply(call.id, {
+            ok: true,
+            did: [],
+            skipped: null,
+            ...(compact
+              ? { handoffs: [{ task_id: 'task-c', note: compactNote }] }
+              : {})
+          })
+        : { jsonrpc: '2.0', id: 1, result: { tools: [] } }
+      if (call) reports.push(call.report)
+      if (compact) {
+        markCompactSeen()
+        await compactGate
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(reply))
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const root = canonicalTempDir('ns-opencode-compact-wait-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const sessionHooks = new Map()
+    const events = controlledStream()
+    await plugin.setup({
+      directory: root,
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: {
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: { subscribe: () => events }
+    })
+
+    events.push({
+      type: 'session.created',
+      location: { directory: root },
+      data: { sessionID: 'ses_cw', location: { directory: root } }
+    })
+    await settle(reports, 1)
+    assert.equal(reports[0].kind, 'start')
+
+    await sessionHooks.get('compaction')({ sessionID: 'ses_cw' })
+    events.push({
+      type: 'session.compaction.ended',
+      location: { directory: root },
+      data: { sessionID: 'ses_cw', reason: 'manual' }
+    })
+
+    await compactSeen
+    assert.deepEqual(
+      reports.map((r) => r.kind),
+      ['start', 'compact']
+    )
+
+    let contextDone = false
+    const contextEvent = { sessionID: 'ses_cw', messages: [], system: [] }
+    const contextPromise = sessionHooks
+      .get('context')(contextEvent)
+      .then(() => {
+        contextDone = true
+      })
+
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(contextDone, false)
+
+    releaseCompact()
+    await contextPromise
+    assert.equal(contextDone, true)
+    const system = JSON.stringify(contextEvent.system)
+    assert.match(system, /\[NeuroStrata Handoffs\]/)
+    assert.ok(system.includes(compactNote), system)
+  } finally {
+    server.closeAllConnections()
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode clears a pending compaction expectation on compaction.failed', async () => {
+  function controlledStream() {
+    const queue = []
+    let waiter = null
+    let done = false
+    return {
+      push(event) {
+        if (waiter) {
+          const w = waiter
+          waiter = null
+          w({ value: event, done: false })
+        } else queue.push(event)
+      },
+      end() {
+        done = true
+        if (waiter) {
+          const w = waiter
+          waiter = null
+          w({ value: undefined, done: true })
+        }
+      },
+      async *[Symbol.asyncIterator]() {
+        for (;;) {
+          if (queue.length) {
+            yield queue.shift()
+            continue
+          }
+          if (done) return
+          const next = await new Promise((r) => {
+            waiter = r
+          })
+          if (next.done) return
+          yield next.value
+        }
+      }
+    }
+  }
+
+  const reports = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const call = sessionReportCall(body)
+      const reply = call
+        ? sessionReportReply(call.id, { ok: true, did: [], skipped: null })
+        : { jsonrpc: '2.0', id: 1, result: { tools: [] } }
+      if (call) reports.push(call.report)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(reply))
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const root = canonicalTempDir('ns-opencode-compact-failed-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const sessionHooks = new Map()
+    const events = controlledStream()
+    await plugin.setup({
+      directory: root,
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: {
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: { subscribe: () => events }
+    })
+
+    events.push({
+      type: 'session.created',
+      location: { directory: root },
+      data: { sessionID: 'ses_cf', location: { directory: root } }
+    })
+    await settle(reports, 1)
+
+    await sessionHooks.get('compaction')({ sessionID: 'ses_cf' })
+    events.push({
+      type: 'session.compaction.failed',
+      location: { directory: root },
+      data: { sessionID: 'ses_cf' }
+    })
+
+    // Let the watcher observe compaction.failed, then context must not block.
+    await new Promise((r) => setTimeout(r, 60))
+    let contextDone = false
+    const contextPromise = sessionHooks
+      .get('context')({ sessionID: 'ses_cf', messages: [], system: [] })
+      .then(() => {
+        contextDone = true
+      })
+    await Promise.race([
+      contextPromise,
+      new Promise((_, reject) =>
+        setTimeout(
+          () => reject(new Error('context blocked on failed compaction')),
+          500
+        )
+      )
+    ])
+    assert.equal(contextDone, true)
+  } finally {
+    server.closeAllConnections()
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('an opencode session sees the handoffs its start reply names', async () => {
   const note = 'handoff (end, 2026-12-08T10:00:00Z): status in_progress.'
   let releaseStart

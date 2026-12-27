@@ -690,6 +690,16 @@ pub(crate) async fn handle_session_event_at(
                 did: &mut did,
             };
             compact_session(&mut w, session, &handoff, timed_at).await;
+            let rows = match in_progress_tasks(&store, &namespace, now).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    did.failed.push(e);
+                    Vec::new()
+                }
+            };
+            let mut out = did.into_reply();
+            out["handoffs"] = json!(handoffs_for(&rows, session, &root.to_string_lossy(), now));
+            return out;
         }
     }
     did.into_reply()
