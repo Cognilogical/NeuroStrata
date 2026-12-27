@@ -252,10 +252,8 @@ pub fn passes_filters(
     }
     if memory_type == "fact" {
         if let Some(shape) = &filters.fact_shape {
-            if !shape.is_empty() && shape != "any" {
-                if !fact_shape_matches(metadata, shape) {
-                    return false;
-                }
+            if !shape.is_empty() && shape != "any" && !fact_shape_matches(metadata, shape) {
+                return false;
             }
         }
     }
@@ -272,10 +270,7 @@ pub fn passes_filters(
             return false;
         }
     }
-    if filters.exclude_stale && is_stale_for_filter(metadata) {
-        return false;
-    }
-    true
+    !(filters.exclude_stale && is_stale_for_filter(metadata))
 }
 
 /// Exact warning emitted when the removed `include_related` alias is used.

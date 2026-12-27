@@ -640,8 +640,6 @@ use self::lexical::RevalidateRequest;
 #[cfg(test)]
 use self::lexical::LEXICAL_ROWS_PER_TURN;
 #[cfg(test)]
-use self::lexical::MAX_LEXICAL_SCAN_ROWS;
-#[cfg(test)]
 use self::search::dot_product;
 #[cfg(test)]
 pub use self::search::exact_dot_scores;
@@ -666,6 +664,7 @@ use self::search::SearchInnerRequest;
 pub use self::search::SearchPage;
 pub use self::search::SearchVisibility;
 pub use self::search::TantivyLexicalRequest;
+use self::search::MAX_LEXICAL_SCAN_ROWS;
 #[cfg(test)]
 use self::search::PREFILTER_SCAN_CAP;
 use self::search::STRUCTURAL_MEMORY_TYPES;

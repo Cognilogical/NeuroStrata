@@ -1,4 +1,6 @@
 use super::alias_migration_complete;
+#[cfg(test)]
+use super::cypher_float_array;
 use super::db_alias_state;
 use super::escape_ladybug_string;
 use super::exact_prefixed_bare_row;
@@ -27,6 +29,8 @@ use super::Dirty;
 use super::HashMap;
 use super::LadybugStore;
 use super::LegacyPrimaryKeyMigrationError;
+#[cfg(test)]
+use super::MemoryPayload;
 use super::MigrationReport;
 use super::OpenProvenance;
 use super::PathBuf;
@@ -118,7 +122,7 @@ impl LadybugStore {
         prefix: &str,
         count: usize,
         vector: &[f32],
-        payload: &super::MemoryPayload,
+        payload: &MemoryPayload,
     ) -> Result<()> {
         let query = format!(
             "UNWIND range(0, {}) AS i CREATE (:Memory {{id: concat('{}-', CAST(i AS STRING)), namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}', embedding: CAST({} AS FLOAT[{}])}})",
@@ -129,7 +133,7 @@ impl LadybugStore {
             escape_ladybug_string(&payload.user_id),
             escape_ladybug_string(&payload.memory_type),
             escape_ladybug_string(&serde_json::to_string(&payload.metadata)?),
-            super::cypher_float_array(vector),
+            cypher_float_array(vector),
             vector.len()
         );
         self.write_with_deadline_unmetered("test bulk rows", move |conn| {

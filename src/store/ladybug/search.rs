@@ -117,6 +117,15 @@ pub(super) fn finalize_prefilter(
     Some(scored.into_iter().collect())
 }
 
+/// Upper bound on how many ranked hits one lexical search may examine while
+/// backing up a page whose top hits were dropped during hydration (#404).
+/// The window doubles from `limit` until the page is full, the index is
+/// exhausted, or this cap is reached. Widening stops here so a query whose
+/// hits are all rejected cannot scan the whole index.
+// Defined here, not in lexical.rs, because the vector scan below also uses
+// it as its widening floor and lexical already depends on this module.
+pub(super) const MAX_LEXICAL_SCAN_ROWS: usize = 1024;
+
 /// Maximum number of namespace rows the optional exact prefilter may read.
 /// One extra row is fetched to detect an oversized namespace, in which case
 /// the prefilter declines and the normal exact scan answers.
@@ -825,7 +834,7 @@ pub(super) async fn search_inner_with_prefilter(
             // incomplete.
             let max_window = fetch_limit
                 .saturating_mul(MAX_SCAN_WIDENING)
-                .max(super::lexical::MAX_LEXICAL_SCAN_ROWS);
+                .max(MAX_LEXICAL_SCAN_ROWS);
             let target = shown.map_or(limit, |shown| shown.min(limit));
             let in_domain = |p: &MemoryPayload| {
                 domain_keys.is_empty()
