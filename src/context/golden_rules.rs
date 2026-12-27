@@ -177,10 +177,21 @@ pub async fn golden_rules_plan(
     };
     // Opened before any await, on the caller's spelling (a scope folds
     // case), so a compaction during resolution or the read ends this epoch.
-    let reply = match delivered.open_reply(&golden.args, &golden.namespace) {
+    // open_reply would take file touch's wildcard "*" as a literal id, so
+    // the give-backs are applied after it, as file touch applies them.
+    let mut open_args = golden.args.clone();
+    let forget = open_args
+        .as_object_mut()
+        .and_then(|o| o.remove("forget_request"));
+    let mut reply = match delivered.open_reply(&open_args, &golden.namespace) {
         Ok(r) => r,
         Err(e) => return plan_error(&e, false),
     };
+    if let Some(rc) = reply.as_mut() {
+        crate::server::apply_forget_requests(delivered, &rc.scope, forget.as_ref());
+        // This call's own wildcard must not refuse its own record.
+        rc.generation = delivered.forget_generation(&rc.scope);
+    }
     let applied = reply.is_some();
     if golden.give_back_only {
         return plan_reply(Vec::new(), Vec::new(), applied);
@@ -244,36 +255,40 @@ pub async fn golden_rules_plan(
             if delivered.epoch(&rc.scope) != rc.epoch {
                 // A new context holds nothing: send as untracked, record nothing.
                 select(&|_| false)
-            } else {
-                if !chosen.shown.is_empty() {
-                    let keys: Vec<String> = chosen
-                        .shown
-                        .iter()
-                        .flat_map(|&i| {
-                            let entry = &entries[i];
-                            [
-                                golden_rule_meta_key(entry),
-                                delivery_key(&id_of(entry), &text(entry)),
-                            ]
-                        })
-                        .collect();
-                    #[cfg(test)]
-                    if let Some(hook) = take_before_record_hook() {
-                        hook();
-                    }
-                    // A compaction or give-back landing after the epoch check
-                    // makes the ledger drop these keys; the reply still
-                    // carries this batch and the next call sends the rest.
-                    let _ = delivered.record_with_generation(
-                        &rc.scope,
-                        Some(rc.epoch),
-                        Some(rc.generation),
-                        rc.request.as_deref(),
-                        rc.pending,
-                        &keys,
-                    );
-                }
+            } else if chosen.shown.is_empty() {
                 chosen
+            } else {
+                let keys: Vec<String> = chosen
+                    .shown
+                    .iter()
+                    .flat_map(|&i| {
+                        let entry = &entries[i];
+                        [
+                            golden_rule_meta_key(entry),
+                            delivery_key(&id_of(entry), &text(entry)),
+                        ]
+                    })
+                    .collect();
+                #[cfg(test)]
+                if let Some(hook) = take_before_record_hook() {
+                    hook();
+                }
+                let outcome = delivered.record_with_generation(
+                    &rc.scope,
+                    Some(rc.epoch),
+                    Some(rc.generation),
+                    rc.request.as_deref(),
+                    rc.pending,
+                    &keys,
+                );
+                if outcome.is_recorded() {
+                    chosen
+                } else {
+                    // A compaction, wildcard recovery or give-back landed
+                    // after the epoch check: nothing is held, so choose again
+                    // as untracked, as file touch renders again.
+                    select(&|_| false)
+                }
             }
         }
     };
@@ -2407,19 +2422,82 @@ mod plan_tests {
         assert_eq!(shown(&call(&inner, &ledger, tracked("r3")).await), both);
     }
 
-    /// A compaction between the epoch check and `record`: the ledger drops
-    /// the keys; the reply carries the batch chosen under the old epoch (here
-    /// without the held gr-1, so partial for the new context); the next call
-    /// sends every owed rule.
+    /// A compaction between the epoch check and `record`: the ledger refuses
+    /// the keys, so the reply is chosen again with nothing held (as file
+    /// touch renders again) and carries every rule; nothing is recorded.
     #[tokio::test]
     async fn golden_rules_compaction_before_record() {
         let (_tmp, store, ledger) = one_held().await;
         let compact = compact_on(&ledger);
         let _hook = set_before_record_hook(compact);
-        let partial = call(&store, &ledger, tracked("r2")).await;
-        assert_eq!(shown(&partial), strings(&["gr-2"]), "{partial}");
         let both = strings(&["gr-1", "gr-2"]);
+        let reply = call(&store, &ledger, tracked("r2")).await;
+        assert_eq!(shown(&reply), both, "{reply}");
         assert_eq!(shown(&call(&store, &ledger, tracked("r3")).await), both);
+    }
+
+    /// A wildcard recovery between the epoch check and `record` (a stale
+    /// generation): as after a compaction, every rule is sent and nothing
+    /// is recorded.
+    #[tokio::test]
+    async fn golden_rules_stale_generation_before_record() {
+        let (_tmp, store, ledger) = one_held().await;
+        let forget = ledger.clone();
+        let _hook = set_before_record_hook(move || forget.forget_all(&scope()));
+        let both = strings(&["gr-1", "gr-2"]);
+        let reply = call(&store, &ledger, tracked("r2")).await;
+        assert_eq!(shown(&reply), both, "{reply}");
+        assert_eq!(shown(&call(&store, &ledger, tracked("r3")).await), both);
+    }
+
+    /// `forget_request: "*"`, alone or in an array, with or without a read,
+    /// forgets everything the session holds, as on file touch.
+    #[tokio::test]
+    async fn golden_rules_wildcard_forget_releases() {
+        let one = strings(&["gr-1"]);
+        for (forget, give_back_only) in [
+            (json!("*"), true),
+            (json!(["r9", "*"]), true),
+            (json!("*"), false),
+            (json!(["r9", "*"]), false),
+        ] {
+            let (_tmp, store) = temp_store().await;
+            pinned(&store, "gr-1", "one").await;
+            let ledger = started();
+            assert_eq!(shown(&call(&store, &ledger, tracked("r1")).await), one);
+            let args = merged(
+                tracked("r2"),
+                json!({"forget_request": forget, "give_back_only": give_back_only}),
+            );
+            let reply = call(&store, &ledger, args).await;
+            assert_ok(&reply, true);
+            let want = if give_back_only { vec![] } else { one.clone() };
+            assert_eq!(shown(&reply), want, "{forget}: {reply}");
+            let next = call(&store, &ledger, tracked("r3")).await;
+            let want = if give_back_only { one.clone() } else { vec![] };
+            assert_eq!(shown(&next), want, "{forget}: {next}");
+        }
+    }
+
+    /// A wildcard give-back landing while a call is in flight refuses that
+    /// call's record, as on file touch: the rule stays owed.
+    #[tokio::test]
+    async fn golden_rules_wildcard_refuses_inflight_record() {
+        let one = strings(&["gr-1"]);
+        let (_tmp, inner) = temp_store().await;
+        pinned(&inner, "gr-1", "one").await;
+        let ledger = started();
+        let (fs, store) = gated(&inner);
+        let inflight = spawn_call(&store, &ledger, tracked("r1"));
+        wait_arrivals(&fs, 1).await;
+        let give_back = merged(
+            tracked("g"),
+            json!({"give_back_only": true, "forget_request": "*"}),
+        );
+        assert_ok(&call(&inner, &ledger, give_back).await, true);
+        fs.gate.add_permits(1);
+        assert_eq!(shown(&inflight.await.expect("in-flight reply")), one);
+        assert_eq!(shown(&call(&inner, &ledger, tracked("n")).await), one);
     }
 
     /// Two in-flight copies of request r1 (both opened, both past
