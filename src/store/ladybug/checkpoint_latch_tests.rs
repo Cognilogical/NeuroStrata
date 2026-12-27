@@ -897,17 +897,12 @@ fn latch_warnings_survive_a_full_disk_behind_stderr() {
     if !full.exists() {
         return; // macOS has no /dev/full
     }
-    let module = module_path!()
-        .split_once("::")
-        .map_or(module_path!(), |(_, m)| m);
+    // The child's test path. If this file moves, the child matches no test,
+    // prints nothing and exits 0, and the checks below fail loudly.
+    const CHILD: &str = "store::ladybug::checkpoint_latch_tests::stderr_child_latches_a_store";
     let run = |mode: &str, stderr: std::fs::File| {
         std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                &format!("{module}::stderr_child_latches_a_store"),
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
+            .args([CHILD, "--exact", "--nocapture", "--test-threads=1"])
             .env(STDERR_CHILD, mode)
             .stdout(std::process::Stdio::null())
             .stderr(stderr)
