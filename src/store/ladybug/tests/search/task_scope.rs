@@ -672,3 +672,53 @@ async fn task_scope_short_fetch_of_only_filtered_rows_is_exhausted() {
         "SQL came back short and every row was filtered: nothing further"
     );
 }
+
+#[tokio::test]
+async fn task_rows_with_damaged_metadata_are_skipped_by_both_reads() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    put_task_row(&store, "t-damaged", v.clone(), json!({"status": "open"})).await;
+    store
+        .with_conn(|conn| {
+            conn.query(
+                "MATCH (m:Memory) WHERE m.id = 't-damaged' SET m.metadata = '{\"status\": \"op'",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("damage the metadata");
+    let page = store
+        .nearest_page_by_raw_distance("probe", v, task_scope_query(5))
+        .await
+        .expect("task lookup answers");
+    assert!(
+        page.rows.is_empty(),
+        "a task with unreadable metadata is not offered"
+    );
+    assert!(store
+        .task_row_still_eligible("probe", "t-damaged")
+        .await
+        .expect("re-read answers")
+        .is_none());
+}
+
+#[tokio::test]
+async fn task_scope_limit_zero_is_empty_and_exhausted_only_without_rows() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    let page = store
+        .nearest_page_by_raw_distance("probe", v.clone(), task_scope_query(0))
+        .await
+        .expect("task lookup answers");
+    assert!(
+        page.rows.is_empty() && page.exhausted,
+        "no rows: nothing further"
+    );
+    put_task_row(&store, "t-one", v.clone(), json!({})).await;
+    let page = store
+        .nearest_page_by_raw_distance("probe", v, task_scope_query(0))
+        .await
+        .expect("task lookup answers");
+    assert!(page.rows.is_empty());
+    assert!(!page.exhausted, "a row exists past a zero limit");
+}

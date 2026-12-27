@@ -397,6 +397,11 @@ impl VectorStore for LadybugStore {
                 ) {
                     continue;
                 }
+                // A task row whose metadata could not be parsed has no
+                // readable lifecycle, so it is not offered as a live task.
+                if is_task_scope && crate::rebac::is_damaged_metadata(&metadata_val) {
+                    continue;
+                }
 
                 // Procedure scope: trigger match, not lapsed, not spent.
                 if is_procedure_scope {
@@ -1648,6 +1653,9 @@ fn task_row_still_eligible_in_conn(
     let location_lines: String = format!("{}", row[6]);
     let metadata_str: String = format!("{}", row[7]);
     let metadata: Value = parse_metadata_or_warn(&metadata_str, "metadata");
+    if crate::rebac::is_damaged_metadata(&metadata) {
+        return Ok(None);
+    }
     if !raw_distance_row_passes(
         id,
         namespace,
