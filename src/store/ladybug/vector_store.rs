@@ -320,7 +320,7 @@ impl VectorStore for LadybugStore {
             let active = ActiveGenerations::read_checked(conn, &namespace)?;
 
             const FETCH_MULTIPLIER: usize = 10;
-            let fetch_limit = limit.max(1) * FETCH_MULTIPLIER;
+            let fetch_limit = limit.max(1).saturating_mul(FETCH_MULTIPLIER);
 
             // Excluded memory types for Domain scope (structural + task + procedure + symbol/code_ast).
             // Procedure scope restricts to memory_type = 'procedure' instead.
@@ -470,9 +470,13 @@ impl VectorStore for LadybugStore {
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(None);
         }
+        // The row's vector is compared with a query embedding, so the same
+        // identity gate as the lookup runs in this store turn.
+        let identity_gate = self.identity_gate();
         let namespace = namespace.to_string();
         let id = id.to_string();
         self.with_conn(move |conn| {
+            identity_gate.check(conn, true)?;
             let active = ActiveGenerations::read_checked(conn, &namespace)?;
             let now = chrono::Utc::now().timestamp();
             task_row_still_eligible_in_conn(conn, &namespace, &id, &active, now)
@@ -487,6 +491,9 @@ impl VectorStore for LadybugStore {
         scope: crate::traits::DedupCandidateScope,
     ) -> Result<Vec<crate::traits::ExactContentCandidate>> {
         // `#8`: quarantined rows never compete as duplicate-content candidates.
+        // The exact-content lookup has no task filter; refuse the scope
+        // rather than answer it as Domain.
+        crate::traits::refuse_task_scope(&scope)?;
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(Vec::new());
         }
@@ -1627,6 +1634,11 @@ fn task_row_still_eligible_in_conn(
         return Ok(None);
     };
     let vec = vector_from_value(&row[0])?;
+    // A row with no embedding has no distance, so the lookup never returns
+    // it; the re-read treats it the same way.
+    if vec.is_empty() {
+        return Ok(None);
+    }
     let content: String = format!("{}", row[1]);
     let user_id: String = format!("{}", row[2]);
     let memory_type: String = format!("{}", row[3]);

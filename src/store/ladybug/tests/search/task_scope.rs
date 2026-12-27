@@ -113,7 +113,10 @@ async fn task_scope_exhaustion_needs_both_conditions() {
         .await
         .unwrap();
     assert_eq!(page.rows.len(), 2);
-    assert!(!page.exhausted, "30 rows, limit 2: SQL hit its 10x cap");
+    assert!(
+        !page.exhausted,
+        "30 rows, limit 2: the row limit cut the scan"
+    );
 }
 
 #[tokio::test]
@@ -306,6 +309,17 @@ async fn trait_default_task_scope_is_unsupported() {
         .await
         .expect_err("the point read is unsupported by default");
     assert!(format!("{err:#}").contains("not supported"), "{err:#}");
+    // The page default hands other scopes to `nearest_by_raw_distance`, so a
+    // store that overrides only that method keeps its candidates.
+    store
+        .upsert(
+            "probe",
+            "a-rule",
+            vec![1.0, 0.0, 0.0, 0.0],
+            retired_test_payload("rule", "agent", json!({})),
+        )
+        .await
+        .unwrap();
     let page = store
         .nearest_page_by_raw_distance(
             "probe",
@@ -316,8 +330,42 @@ async fn trait_default_task_scope_is_unsupported() {
             },
         )
         .await
-        .expect("domain scope defaults to an empty page");
-    assert!(page.rows.is_empty() && !page.exhausted);
+        .expect("domain scope answers through nearest_by_raw_distance");
+    let ids: Vec<&str> = page.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["a-rule"]);
+    assert!(!page.exhausted);
+}
+
+#[test]
+fn trait_defaults_refuse_only_the_task_scope() {
+    // Both raw-distance defaults answer the scope through this check; every
+    // store in the tree overrides `nearest_by_raw_distance`, so the check is
+    // tested directly.
+    use crate::traits::{refuse_task_scope, DedupCandidateScope};
+    let err = refuse_task_scope(&DedupCandidateScope::Task).expect_err("task scope refused");
+    assert!(format!("{err:#}").contains("not supported"), "{err:#}");
+    assert!(refuse_task_scope(&DedupCandidateScope::Domain).is_ok());
+    assert!(refuse_task_scope(&DedupCandidateScope::Procedure {
+        trigger: "session-start".into()
+    })
+    .is_ok());
+}
+
+#[tokio::test]
+async fn exact_content_lookup_refuses_the_task_scope() {
+    let store = retired_test_store().await;
+    put_task_row(
+        &store,
+        "t-same",
+        vec![1.0, 0.0, 0.0, 0.0],
+        json!({"status": "open"}),
+    )
+    .await;
+    let err = store
+        .find_active_exact_content("probe", "x", crate::traits::DedupCandidateScope::Task)
+        .await
+        .expect_err("the exact-content lookup has no task filter");
+    assert!(format!("{err:#}").contains("not supported"), "{err:#}");
 }
 
 #[test]
@@ -330,4 +378,34 @@ fn is_unit_norm_uses_the_store_tolerance() {
     assert!(crate::store::ladybug::search::is_unit_vector(&[
         1.0, 0.0, 0.0, 0.0
     ]));
+}
+
+#[tokio::test]
+async fn a_task_row_without_an_embedding_is_skipped_by_both_reads() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    put_task_row(&store, "t-null", v.clone(), json!({"status": "open"})).await;
+    store
+        .with_conn(|conn| {
+            conn.query("MATCH (m:Memory) WHERE m.id = 't-null' SET m.embedding = NULL")?;
+            Ok(())
+        })
+        .await
+        .expect("clear the embedding");
+    let page = store
+        .nearest_page_by_raw_distance("probe", v, task_scope_query(5))
+        .await
+        .expect("task lookup answers");
+    assert!(
+        page.rows.is_empty(),
+        "a row with no distance is not a candidate"
+    );
+    assert!(
+        store
+            .task_row_still_eligible("probe", "t-null")
+            .await
+            .expect("re-read answers")
+            .is_none(),
+        "the re-read skips the row the lookup skips"
+    );
 }

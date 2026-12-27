@@ -605,6 +605,15 @@ pub struct RawDistancePage {
 /// defaults). A caller tells it from other lookup failures by this text.
 pub const TASK_LOOKUP_UNSUPPORTED: &str = "task similarity lookup is not supported by this store";
 
+/// The trait defaults' answer to the `Task` scope: a store that has not
+/// implemented the task lookup says so instead of returning no rows.
+pub(crate) fn refuse_task_scope(scope: &DedupCandidateScope) -> Result<()> {
+    if matches!(scope, DedupCandidateScope::Task) {
+        return Err(anyhow::anyhow!(TASK_LOOKUP_UNSUPPORTED));
+    }
+    Ok(())
+}
+
 /// A candidate returned by the exact-content dedup lookup.
 #[derive(Debug, Clone)]
 pub struct ExactContentCandidate {
@@ -762,13 +771,15 @@ pub trait VectorStore: Send + Sync + AsAny {
 
     /// Unboosted raw-distance dedup candidate query. Returns up to `query.limit`
     /// active domain-memory candidates ordered by the unboosted distance metric.
-    /// Default: empty (stores that cannot filter stay honest).
+    /// Default: empty (stores that cannot filter stay honest); the `Task`
+    /// scope errors with `TASK_LOOKUP_UNSUPPORTED`.
     async fn nearest_by_raw_distance(
         &self,
         _namespace: &str,
         _vector: Vec<f32>,
-        _query: RawDistanceQuery,
+        query: RawDistanceQuery,
     ) -> Result<Vec<RawDistanceCandidate>> {
+        refuse_task_scope(&query.scope)?;
         Ok(Vec::new())
     }
 
@@ -784,9 +795,7 @@ pub trait VectorStore: Send + Sync + AsAny {
         vector: Vec<f32>,
         query: RawDistanceQuery,
     ) -> Result<RawDistancePage> {
-        if matches!(query.scope, DedupCandidateScope::Task) {
-            return Err(anyhow::anyhow!(TASK_LOOKUP_UNSUPPORTED));
-        }
+        refuse_task_scope(&query.scope)?;
         let rows = self
             .nearest_by_raw_distance(namespace, vector, query)
             .await?;
