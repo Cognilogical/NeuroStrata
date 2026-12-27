@@ -724,6 +724,7 @@ impl LadybugStore {
                 query_text: None,
                 exact: true,
                 search_mode: crate::traits::SearchMode::Default,
+                shown: None,
             },
         )
         .await?;
@@ -748,6 +749,7 @@ impl LadybugStore {
             exact,
             search_mode,
             principal,
+            shown,
         } = request;
         self.refresh_ontology(namespace).await;
         let ontology = self.get_ontology(namespace);
@@ -779,6 +781,7 @@ impl LadybugStore {
                 query_text: query_owned,
                 exact,
                 search_mode,
+                shown,
             },
         )
         .await?;

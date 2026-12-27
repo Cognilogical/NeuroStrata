@@ -172,6 +172,7 @@ impl VectorStore for LadybugStore {
                 query_text: None,
                 exact: true,
                 search_mode: crate::traits::SearchMode::Default,
+                shown: None,
             },
         )
         .await?;
@@ -205,6 +206,7 @@ impl VectorStore for LadybugStore {
             query_text,
             exact,
             search_mode: crate::traits::SearchMode::Default,
+            shown: None,
         })
         .await
     }

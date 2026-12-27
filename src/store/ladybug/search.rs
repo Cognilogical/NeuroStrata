@@ -292,6 +292,8 @@ pub(super) struct SearchInnerRequest<'a> {
     pub(super) search_mode: crate::traits::SearchMode,
     /// Rows this principal may not read are dropped before any page is cut.
     pub(super) principal: &'a str,
+    /// See [`HybridDomainSearchRequest::shown`].
+    pub(super) shown: Option<usize>,
 }
 
 /// Whether a search may return task rows and archived rows.
@@ -345,6 +347,7 @@ pub(super) async fn search_inner_with_prefilter(
         exact,
         search_mode,
         principal,
+        shown,
     } = request;
     // The reserved `__neurostrata_migration_quarantine_408_b76e9591`
     // namespace is recovery-only: no ordinary vector search path may scan or
@@ -749,22 +752,22 @@ pub(super) async fn search_inner_with_prefilter(
             let mut prefilter_clause = prefilter_scores.as_ref().map_or(String::new(), id_clause);
 
             // Rows the caller may not read, and rows the page drops for any
-            // other reason (type, retirement, generation, domain), still fill
-            // the engine's LIMIT. When a full window holds fewer rows that pass
-            // every one of those filters than the limit, the opt-in prefilter is
-            // dropped for the exact scan, and the window doubles up to
-            // `max_window`, as the lexical path widens. A window still full at
-            // the cap with too few such rows is reported as incomplete.
+            // other reason (type, retirement, generation), still fill the
+            // engine's LIMIT. When a full window holds fewer rows that pass
+            // every one of those filters than the page the caller shows, the
+            // opt-in prefilter is dropped for the exact scan, and the window
+            // doubles up to `max_window`, as the lexical path widens. A window
+            // still full at the cap with too few such rows is reported as
+            // incomplete. Rows of another domain count as kept: when none of
+            // the asked domain is found, the page falls back to them, so they
+            // are not missing rows and do not widen the scan.
             let max_window = fetch_limit
                 .saturating_mul(MAX_SCAN_WIDENING)
                 .max(super::lexical::MAX_LEXICAL_SCAN_ROWS);
+            let target = shown.map_or(limit, |shown| shown.min(limit));
             let page_keeps = |id: &str, p: &MemoryPayload| {
                 !row_filter.excludes(p, now)
                     && active.reaches(id, &namespace, &p.memory_type, &p.metadata)
-                    && (domain_keys.is_empty()
-                        || crate::domain::domain_keys(&p.metadata)
-                            .iter()
-                            .any(|k| domain_keys.contains(k)))
             };
             let mut window = fetch_limit;
             let mut hydrated: HashMap<String, MemoryPayload> = HashMap::new();
@@ -817,11 +820,11 @@ pub(super) async fn search_inner_with_prefilter(
                         .iter()
                         .filter(|(id, _)| hydrated.get(id).is_some_and(|p| page_keeps(id, p)))
                         .count();
-                    if kept >= limit {
+                    if kept >= target {
                         break;
                     }
                 }
-                if kept >= limit {
+                if kept >= target {
                     break (false, ranked);
                 }
                 if prefilter_scores.take().is_some() {
@@ -1960,6 +1963,11 @@ pub struct HybridDomainSearchRequest<'a> {
     /// out before the page is cut. Internal callers that see every row pass
     /// `"admin"`.
     pub principal: &'a str,
+    /// How many of the `limit` rows the caller shows. A scan widened past
+    /// unreadable rows stops once it holds this many rows the caller may
+    /// read, and reports itself incomplete only when it holds fewer. `None`
+    /// means all `limit` rows.
+    pub shown: Option<usize>,
 }
 
 /// Memory types written with a zero vector. They describe where something

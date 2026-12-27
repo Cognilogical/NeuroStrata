@@ -30,6 +30,7 @@ pub(in crate::store::ladybug::tests) async fn search_with_prefilter_as(
             query_text: None,
             exact: true,
             search_mode: crate::traits::SearchMode::Default,
+            shown: None,
         },
         prefilter_requested,
     )

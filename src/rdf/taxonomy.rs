@@ -2613,6 +2613,7 @@ async fn execute_briefing(
                     query_text: Some(query_str),
                     exact: false,
                     search_mode: crate::traits::SearchMode::Hybrid,
+                    shown: None,
                 })
                 .await
             {

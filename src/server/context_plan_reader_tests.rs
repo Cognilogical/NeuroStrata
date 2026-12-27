@@ -77,6 +77,46 @@ async fn context_plan_search_hits_follow_the_callers_read_access() {
     }
 }
 
+/// On a store other than LadybugDB the read check runs before the page is
+/// cut: with one slot, an alice-only fact ranked first leaves bob the public
+/// fact ranked second instead of an empty plan.
+#[tokio::test]
+async fn context_plan_on_another_store_fills_its_page_with_rows_the_caller_may_read() {
+    let ns = "PlanReaderMockNs";
+    let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+    let vector = StubEmbedder.embed("").await.unwrap();
+    // The mock store ranks rows in the order they were written.
+    let rows = [
+        (
+            "alice-only-fact",
+            fact(
+                "ALICE_ONLY_SECRET deploy window",
+                "kenton",
+                serde_json::json!({ "visible_to": ["alice"] }),
+            ),
+        ),
+        (
+            "public-plan-fact",
+            fact("public deploy window", "tester", serde_json::json!({})),
+        ),
+    ];
+    for (id, payload) in rows {
+        store.upsert(ns, id, vector.clone(), payload).await.unwrap();
+    }
+    let args = serde_json::json!({
+        "namespace": ns,
+        "query": "deploy window",
+        "max_items": 1,
+    });
+    let plan = with_authenticated_principal_for_test(
+        "bob",
+        handle_context_plan(&args, Arc::new(StubEmbedder), store.clone()),
+    )
+    .await;
+    assert!(plan.contains("public-plan-fact"), "{plan}");
+    assert!(!plan.contains("ALICE_ONLY_SECRET"), "{plan}");
+}
+
 #[tokio::test]
 async fn test_handle_context_plan_returns_budgeted_plan() {
     use crate::context::model::{ContextPlan, Degradation, CONTEXT_PLAN_SCHEMA_VERSION};

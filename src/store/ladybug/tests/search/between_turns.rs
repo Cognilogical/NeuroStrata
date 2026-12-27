@@ -426,6 +426,7 @@ async fn exact_names_skip_the_types_a_search_never_returns() {
                 query_text: Some("wanted name"),
                 exact: true,
                 search_mode: crate::traits::SearchMode::Default,
+                shown: None,
             })
             .await
             .unwrap();

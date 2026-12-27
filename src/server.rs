@@ -549,7 +549,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain filter. A slug, or a list of slugs. Normalized to lowercase-kebab. A filter that matches nothing is skipped rather than emptying the results, and the report says which happened." },
                                 "exact": { "type": "boolean", "description": "Run a deterministic exact-name pre-pass before the vector scan. Default true." },
                                 "mode": { "type": "string", "enum": ["hybrid", "vector", "lexical", "lexical-inhouse"], "description": "Search track. 'hybrid' (default) fuses exact vector distance scan (array_distance, no ANN/HNSW index), code-aware Tantivy BM25, symbol grades, and 1-2 hop graph expansion via Reciprocal Rank Fusion; 'vector' uses embedding distance with lexical blend; 'lexical' uses disk-backed Tantivy full-text; 'lexical-inhouse' uses deterministic in-memory lexical engine." },
-                                "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks. The local surface defaults to 'admin'." },
+                                "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the results. Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
                                 "facets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter results by epistemic facet (e.g. failed-attempt, enforced-rule, architecture-decision)." },
                                 "domains": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by domain slug(s) (OR)." },
                                 "node_sets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by node_set tag(s)." },
@@ -934,7 +934,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "project_root": { "type": "string", "description": "Absolute path to the project root; the buffer lives at <project_root>/.NeuroStrata/sessions/." },
                                 "tags": { "type": "array", "items": { "type": "string" }, "description": "Topic tags for this turn (e.g. ['auth', 'database']). When present, a Topic Switch marker is injected." },
                                 "namespace": { "type": "string", "description": "The exact project name. Optional: defaults to the project root's directory name, resolved against the known namespaces." },
-                                "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks on the tag recall. The local surface defaults to 'admin'." }
+                                "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the results. Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." }
                             },
                             "required": ["content", "project_root"]
                         }
@@ -1498,7 +1498,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
                                 "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
                                 "target_namespace": { "type": "string", "description": "Optional cross-scope target namespace when authorized." },
-                                "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks on the search hits. The local surface defaults to 'admin'." },
+                                "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the results. Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
                                 "turn_used": { "type": "integer", "description": "Bytes already used in the current turn budget." },
                                 "session_used": { "type": "integer", "description": "Bytes already used in the current session budget." },
                                 "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
@@ -3102,17 +3102,23 @@ async fn handle_context_plan(
                         )
                         .await
                     }
+                    // The read check runs before the page is cut, so rows the
+                    // caller may not read take none of its `max_items` slots.
                     None => store
-                        .search(effective_ns, vector, max_items.max(1), false, false)
+                        .search_with_domain(crate::traits::DomainSearchRequest {
+                            principal: &principal,
+                            namespace: effective_ns,
+                            vector,
+                            limit: max_items.max(1),
+                            include_tasks: false,
+                            include_archived: false,
+                            domains: &[],
+                            query_text: None,
+                            exact: false,
+                        })
                         .await
-                        .map(|mut hits| {
-                            hits.retain(|hit| {
-                                crate::rebac::can_read_memory(
-                                    &principal,
-                                    &hit.payload.user_id,
-                                    &hit.payload.metadata,
-                                )
-                            });
+                        .map(|outcome| {
+                            let mut hits = outcome.results;
                             if !include_code_ast {
                                 hits.retain(|hit| {
                                     !matches!(
@@ -15193,6 +15199,7 @@ async fn handle_search_memory(
             query_text: Some(query),
             exact,
             search_mode: store_mode,
+            shown: Some(DEFAULT_LIMIT),
         })
         .await
     } else {
@@ -15405,8 +15412,15 @@ async fn handle_search_memory(
             );
         }
         let empty = "No relevant memories found.".to_string();
-        let scan_line =
-            |report| crate::search::append_scan_incomplete_line(report, outcome.incomplete);
+        let shown = results.len();
+        let scan_line = |report| {
+            crate::search::append_scan_incomplete_line(
+                report,
+                outcome.incomplete,
+                shown,
+                DEFAULT_LIMIT,
+            )
+        };
         if results.is_empty() {
             finalize_search_report(scan_line(empty), &arguments, &results)
         } else {
@@ -41544,5 +41558,7 @@ mod domain_registry_handler_tests {
 mod context_plan_reader_tests;
 #[cfg(test)]
 mod search_reader_tests;
+#[cfg(test)]
+mod search_scan_page_tests;
 #[cfg(test)]
 mod search_tests;

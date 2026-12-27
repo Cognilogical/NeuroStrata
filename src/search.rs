@@ -345,9 +345,16 @@ pub fn append_search_contract_line(
 
 /// The line a hybrid or vector reply carries when the store's widened scan
 /// reached its bound before it held a full page of rows the caller may read
-/// and the request keeps, or a row it picked changed before the reply.
-pub fn append_scan_incomplete_line(mut report: String, incomplete: bool) -> String {
-    if incomplete {
+/// and the request keeps, or a row it picked changed before the reply. A
+/// reply showing a full page (`shown` rows of a `page`-row page) holds every
+/// row it can show, so it never carries the line.
+pub fn append_scan_incomplete_line(
+    mut report: String,
+    incomplete: bool,
+    shown: usize,
+    page: usize,
+) -> String {
+    if incomplete && shown < page {
         report.push_str(
             "\n\nsearch_scan: incomplete — the scan reached its bound, or a row changed while the search ran, before a full page of rows you may read was found; narrow the query to see further matches",
         );
@@ -359,6 +366,15 @@ pub fn append_scan_incomplete_line(mut report: String, incomplete: bool) -> Stri
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_full_page_never_carries_the_scan_line() {
+        let line = "search_scan: incomplete";
+        let short = append_scan_incomplete_line(String::new(), true, 4, 5);
+        assert!(short.contains(line), "{short}");
+        assert_eq!(append_scan_incomplete_line(String::new(), true, 5, 5), "");
+        assert_eq!(append_scan_incomplete_line(String::new(), false, 0, 5), "");
+    }
 
     #[test]
     fn default_filters() {

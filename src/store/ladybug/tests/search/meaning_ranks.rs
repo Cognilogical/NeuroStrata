@@ -287,6 +287,7 @@ async fn hybrid_search_keeps_the_closest_rule_by_meaning() {
             query_text: Some("deploy pipeline checklist"),
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
+            shown: None,
         })
         .await
         .unwrap()

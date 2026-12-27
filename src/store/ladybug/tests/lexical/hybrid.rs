@@ -53,6 +53,7 @@ async fn hybrid_rrf_surfaces_lexical_only_code_ast_and_respects_include_code_ast
             query_text: Some("parseCypherQuery"),
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
+            shown: None,
         })
         .await
         .unwrap()
@@ -77,6 +78,7 @@ async fn hybrid_rrf_surfaces_lexical_only_code_ast_and_respects_include_code_ast
             query_text: Some("parseCypherQuery"),
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
+            shown: None,
         })
         .await
         .unwrap()
@@ -155,6 +157,7 @@ async fn hybrid_rrf_boosts_dual_track_and_reserves_governs_expansion_slot() {
             query_text: Some("hybrid_rrf_fusion_engine"),
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
+            shown: None,
         })
         .await
         .unwrap();

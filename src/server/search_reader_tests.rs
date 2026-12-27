@@ -3,7 +3,7 @@
 
 use super::*;
 
-struct StubEmbedder;
+pub(super) struct StubEmbedder;
 
 #[async_trait::async_trait]
 impl Embedder for StubEmbedder {
@@ -23,10 +23,10 @@ impl Embedder for StubEmbedder {
     }
 }
 
-const QUERY: &str = "deploy pipeline checklist";
-const NO_KEYWORD: &str = "Ship releases only after the owner signs off.";
+pub(super) const QUERY: &str = "deploy pipeline checklist";
+pub(super) const NO_KEYWORD: &str = "Ship releases only after the owner signs off.";
 
-fn payload(content: &str) -> MemoryPayload {
+pub(super) fn payload(content: &str) -> MemoryPayload {
     MemoryPayload {
         content: content.to_string(),
         user_id: "tester".to_string(),
@@ -47,7 +47,7 @@ fn restricted(content: &str) -> MemoryPayload {
 }
 
 /// A fresh store, and a map from an angle to a vector that far from the query.
-async fn store_and_tilt(ns: &str) -> (Arc<dyn VectorStore>, impl Fn(f32) -> Vec<f32>) {
+pub(super) async fn store_and_tilt(ns: &str) -> (Arc<dyn VectorStore>, impl Fn(f32) -> Vec<f32>) {
     let dir = std::env::temp_dir().join(format!("ns-meaning-{}", uuid::Uuid::new_v4()));
     let store: Arc<dyn VectorStore> = Arc::new(
         crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
@@ -86,7 +86,7 @@ async fn seed_dual_track(store: &Arc<dyn VectorStore>, ns: &str, tilt: &impl Fn(
     }
 }
 
-async fn search_as(
+pub(super) async fn search_as(
     principal: &str,
     store: &Arc<dyn VectorStore>,
     args: serde_json::Value,

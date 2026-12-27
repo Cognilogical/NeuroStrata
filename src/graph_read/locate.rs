@@ -780,6 +780,7 @@ pub async fn execute_locate(
                         query_text: Some(&query),
                         exact: false,
                         search_mode: SearchMode::Hybrid,
+                        shown: None,
                     })
                     .await
                 {

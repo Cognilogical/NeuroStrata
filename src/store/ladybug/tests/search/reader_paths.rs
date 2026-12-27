@@ -193,10 +193,11 @@ async fn unreadable_rows_do_not_use_up_the_vector_scan() {
     );
 }
 
-/// Readable rows of another domain that fill the first scan window do not
-/// stop the scan: the row of the asked domain further away is still found.
+/// Readable rows of another domain that fill the first scan window are not
+/// missing rows: the page falls back to them, the scan does not widen to the
+/// row of the asked domain further away, and nothing is reported incomplete.
 #[tokio::test]
-async fn rows_of_another_domain_do_not_use_up_the_vector_scan() {
+async fn rows_of_another_domain_fill_the_fallback_page_without_widening() {
     let store = retired_test_store().await;
     // limit 1 scans 10 rows first; 15 closer rows of another domain fill it.
     for i in 0..15 {
@@ -230,11 +231,11 @@ async fn rows_of_another_domain_do_not_use_up_the_vector_scan() {
     let ids: Vec<&str> = found.results.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         found.mode,
-        crate::traits::DomainMatchMode::Domain,
+        crate::traits::DomainMatchMode::Vector,
         "{ids:?}"
     );
-    assert_eq!(ids, ["alpha-fact"]);
-    assert!(!found.incomplete, "the widened scan reached every row");
+    assert_eq!(ids, ["beta-00"]);
+    assert!(!found.incomplete, "the fallback page is full");
 }
 
 /// With the opt-in exact prefilter on, unreadable rows that fill its id set
@@ -343,6 +344,7 @@ async fn unreadable_keyword_matches_do_not_use_up_the_hybrid_keyword_list() {
             query_text: Some("deploy pipeline checklist"),
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
+            shown: None,
         })
         .await
         .unwrap()
