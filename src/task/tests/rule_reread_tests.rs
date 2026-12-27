@@ -814,7 +814,7 @@ fn untouched_legacy_rule_lines_leave_the_handoff_note_only_their_room() {
         let handoff = after["handoff_note"].as_str().unwrap_or_default();
         assert!(handoff.starts_with("handoff: nnn"), "{after}");
         assert!(
-            used + handoff.len() + 1 <= crate::task::SESSION_START_SECTION_MAX_BYTES,
+            used + handoff.len() < crate::task::SESSION_START_SECTION_MAX_BYTES,
             "{}: {after}",
             used + handoff.len() + 1
         );
