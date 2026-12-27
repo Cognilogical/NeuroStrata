@@ -1682,6 +1682,33 @@ mod plan_tests {
         }
     }
 
+    /// The row-owner path apart from the "owner" principal: a restricted
+    /// rule owned by `carol`, not on its access list, reaches carol (its
+    /// owner) and not bob.
+    #[tokio::test]
+    async fn golden_rules_row_owner_reads_restricted_rule() {
+        let (_tmp, store) = temp_store().await;
+        pinned(&store, "gr-1", "open rule").await;
+        let payload = MemoryPayload {
+            content: "CAROL-OWNED-RULE".to_string(),
+            user_id: "carol".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"pinned": true, "visible_to": ["alice-gr"]}),
+        };
+        store
+            .upsert(NS, "gr-carol", vec![0.5f32; 4], payload)
+            .await
+            .expect("seed row");
+        let reply = call_as("carol", &store, &DeliveredLedger::default(), json!({})).await;
+        assert_eq!(shown(&reply), strings(&["gr-1", "gr-carol"]), "{reply}");
+        let reply = call_as("bob-gr", &store, &DeliveredLedger::default(), json!({})).await;
+        assert_eq!(shown(&reply), strings(&["gr-1"]), "{reply}");
+        assert!(!reply.to_string().contains("CAROL"), "{reply}");
+    }
+
     /// For one principal, the trigger and claim pick the same rules in the
     /// same order, and leave out the same ones.
     #[tokio::test]
