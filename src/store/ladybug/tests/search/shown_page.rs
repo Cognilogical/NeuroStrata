@@ -45,6 +45,7 @@ async fn search_for_bob(
             exact: false,
             search_mode: crate::traits::SearchMode::Default,
             shown,
+            keeps: None,
         })
         .await
         .unwrap()

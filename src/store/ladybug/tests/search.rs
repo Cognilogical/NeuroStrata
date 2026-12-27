@@ -15,3 +15,4 @@ mod reader_paths;
 mod shown_page;
 mod support;
 mod visibility;
+mod widening;

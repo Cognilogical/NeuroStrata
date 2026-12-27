@@ -2614,6 +2614,7 @@ async fn execute_briefing(
                     exact: false,
                     search_mode: crate::traits::SearchMode::Hybrid,
                     shown: None,
+                    keeps: None,
                 })
                 .await
             {

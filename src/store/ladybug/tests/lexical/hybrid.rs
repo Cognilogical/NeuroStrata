@@ -54,6 +54,7 @@ async fn hybrid_rrf_surfaces_lexical_only_code_ast_and_respects_include_code_ast
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
             shown: None,
+            keeps: None,
         })
         .await
         .unwrap()
@@ -79,6 +80,7 @@ async fn hybrid_rrf_surfaces_lexical_only_code_ast_and_respects_include_code_ast
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
             shown: None,
+            keeps: None,
         })
         .await
         .unwrap()
@@ -158,6 +160,7 @@ async fn hybrid_rrf_boosts_dual_track_and_reserves_governs_expansion_slot() {
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
             shown: None,
+            keeps: None,
         })
         .await
         .unwrap();

@@ -394,6 +394,7 @@ async fn ruling_search_round(
                 exact: false,
                 search_mode: crate::traits::SearchMode::Hybrid,
                 shown: None,
+                keeps: None,
             })
             .await?
             .results)
@@ -6625,6 +6626,7 @@ async fn build_task_graph_context_with_rules(
                     exact: false,
                     search_mode: crate::traits::SearchMode::Hybrid,
                     shown: None,
+                    keeps: None,
                 })
                 .await
                 .map(|o| (o.results, o.incomplete))

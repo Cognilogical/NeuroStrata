@@ -558,6 +558,7 @@ async fn search_arm(
             exact,
             search_mode: SearchMode::Default,
             shown: None,
+            keeps: None,
         })
         .await?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;

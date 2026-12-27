@@ -288,3 +288,49 @@ async fn a_scan_that_hits_its_bound_unread_says_so_in_the_reply() {
         assert!(bob.contains(line), "{mode}: {bob}");
     }
 }
+
+/// Bob asks for rules. The first window holds five readable facts and rules
+/// only alice may read; the one readable rule lies past it. The facts do not
+/// count toward the page the reply shows, since the type filter drops them,
+/// so the scan widens to the rule, and with the namespace read to its end
+/// the reply does not say the scan was incomplete.
+#[test]
+fn rows_the_type_filter_drops_do_not_stop_a_widened_scan() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a runtime")
+        .block_on(async {
+            let ns = "probe";
+            let (store, tilt) = store_and_tilt(ns).await;
+            let lb = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::ladybug::LadybugStore>()
+                .unwrap();
+            for i in 0..5 {
+                let mut fact = payload(NO_KEYWORD);
+                fact.memory_type = "fact".to_string();
+                let id = format!("open-fact-{i}");
+                store.upsert(ns, &id, tilt(0.00005), fact).await.unwrap();
+            }
+            lb.create_rows_for_test(ns, "secret", 1495, &tilt(0.0001), &restricted(NO_KEYWORD))
+                .await
+                .unwrap();
+            store
+                .upsert(ns, "open-rule", tilt(0.3), payload(NO_KEYWORD))
+                .await
+                .unwrap();
+            for mode in ["hybrid", "vector"] {
+                let args = serde_json::json!({
+                    "namespace": ns,
+                    "query": QUERY,
+                    "mode": mode,
+                    "memory_types": ["rule"],
+                });
+                let bob = search_as("bob", &store, args).await;
+                assert!(bob.contains("open-rule"), "{mode}: {bob}");
+                assert!(!bob.contains("secret-"), "{mode}: {bob}");
+                assert!(!bob.contains("open-fact-"), "{mode}: {bob}");
+                assert!(!bob.contains("search_scan: incomplete"), "{mode}: {bob}");
+            }
+        });
+}

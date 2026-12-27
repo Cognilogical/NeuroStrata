@@ -294,6 +294,8 @@ pub(super) struct SearchInnerRequest<'a> {
     pub(super) principal: &'a str,
     /// See [`HybridDomainSearchRequest::shown`].
     pub(super) shown: Option<usize>,
+    /// See [`HybridDomainSearchRequest::keeps`].
+    pub(super) keeps: Option<std::sync::Arc<crate::search::ReplyFilters>>,
 }
 
 /// Whether a search may return task rows and archived rows.
@@ -348,6 +350,7 @@ pub(super) async fn search_inner_with_prefilter(
         search_mode,
         principal,
         shown,
+        keeps,
     } = request;
     // The reserved `__neurostrata_migration_quarantine_408_b76e9591`
     // namespace is recovery-only: no ordinary vector search path may scan or
@@ -751,23 +754,32 @@ pub(super) async fn search_inner_with_prefilter(
             };
             let mut prefilter_clause = prefilter_scores.as_ref().map_or(String::new(), id_clause);
 
-            // Rows the caller may not read, and rows the page drops for any
-            // other reason (type, retirement, generation), still fill the
-            // engine's LIMIT. When a full window holds fewer rows that pass
-            // every one of those filters than the page the caller shows, the
-            // opt-in prefilter is dropped for the exact scan, and the window
-            // doubles up to `max_window`, as the lexical path widens. A window
-            // still full at the cap with too few such rows is reported as
-            // incomplete. Rows of another domain count as kept: when none of
-            // the asked domain is found, the page falls back to them, so they
-            // are not missing rows and do not widen the scan.
+            // Rows the caller may not read still fill the engine's LIMIT. The
+            // scan widens only to make up for them: when a full window held
+            // at least one such row and fewer rows the reply keeps than the
+            // page it shows, the opt-in prefilter is dropped for the exact
+            // scan, and the window doubles up to `max_window`, as the lexical
+            // path widens. A kept row passes every filter the reply applies:
+            // the read check, row class, active generation, the caller's
+            // `keeps`, and the asked domain when any row of the window is of
+            // it (with none, the page falls back to other domains, as the
+            // primaries below do). A window with no unreadable row behaves as
+            // an unwidened scan. Still short at the cap, the scan is reported
+            // incomplete.
             let max_window = fetch_limit
                 .saturating_mul(MAX_SCAN_WIDENING)
                 .max(super::lexical::MAX_LEXICAL_SCAN_ROWS);
             let target = shown.map_or(limit, |shown| shown.min(limit));
-            let page_keeps = |id: &str, p: &MemoryPayload| {
-                !row_filter.excludes(p, now)
-                    && active.reaches(id, &namespace, &p.memory_type, &p.metadata)
+            let in_domain = |p: &MemoryPayload| {
+                domain_keys.is_empty()
+                    || crate::domain::domain_keys(&p.metadata)
+                        .iter()
+                        .any(|k| domain_keys.contains(k))
+            };
+            let reply_keeps = |p: &MemoryPayload| {
+                keeps
+                    .as_ref()
+                    .is_none_or(|k| k.keeps(&p.memory_type, &p.metadata, &p.location))
             };
             let mut window = fetch_limit;
             let mut hydrated: HashMap<String, MemoryPayload> = HashMap::new();
@@ -806,7 +818,8 @@ pub(super) async fn search_inner_with_prefilter(
                 if result_count < window {
                     break (false, ranked);
                 }
-                let mut kept = 0usize;
+                let (mut unreadable, mut any_in_domain) = (0usize, false);
+                let (mut kept_in_domain, mut kept_any) = (0usize, 0usize);
                 for page in ranked.chunks(primary_keep_cap.max(20)) {
                     let missing: Vec<&str> = page
                         .iter()
@@ -816,15 +829,30 @@ pub(super) async fn search_inner_with_prefilter(
                     if !missing.is_empty() {
                         hydrated.extend(rows_by_id(conn, Some(&namespace), missing)?);
                     }
-                    kept += page
-                        .iter()
-                        .filter(|(id, _)| hydrated.get(id).is_some_and(|p| page_keeps(id, p)))
-                        .count();
-                    if kept >= target {
+                    for (id, _) in page {
+                        let Some(p) = hydrated.get(id) else { continue };
+                        if row_filter.unreadable(p) {
+                            unreadable += 1;
+                            continue;
+                        }
+                        if row_filter.excludes(p, now)
+                            || !active.reaches(id, &namespace, &p.memory_type, &p.metadata)
+                        {
+                            continue;
+                        }
+                        let matched = in_domain(p);
+                        any_in_domain |= matched;
+                        if reply_keeps(p) {
+                            kept_any += 1;
+                            kept_in_domain += usize::from(matched);
+                        }
+                    }
+                    if kept_in_domain >= target {
                         break;
                     }
                 }
-                if kept >= target {
+                let kept = if any_in_domain { kept_in_domain } else { kept_any };
+                if kept >= target || unreadable == 0 {
                     break (false, ranked);
                 }
                 if prefilter_scores.take().is_some() {
@@ -1968,6 +1996,9 @@ pub struct HybridDomainSearchRequest<'a> {
     /// read, and reports itself incomplete only when it holds fewer. `None`
     /// means all `limit` rows.
     pub shown: Option<usize>,
+    /// The filters the caller applies to the returned rows. A widened scan
+    /// counts only rows that pass them; it does not apply them itself.
+    pub keeps: Option<std::sync::Arc<crate::search::ReplyFilters>>,
 }
 
 /// Memory types written with a zero vector. They describe where something

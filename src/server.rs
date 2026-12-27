@@ -14476,56 +14476,6 @@ fn lexical_load_snapshot(token: &str, signature: u64) -> Option<(Vec<SearchResul
         .map(|s| (s.rows.clone(), s.domain_filter_applied, s.index_exhausted))
 }
 
-/// Handler-side filters are applied to the frozen ranking before the page is
-/// chosen, so the continuation never skips a row the caller never saw.
-fn lexical_row_passes(
-    result: &SearchResult,
-    facets_filter: &[String],
-    node_sets_filter: &[String],
-    node_set_mode: &str,
-    search_filters: &crate::search::SearchFilters,
-) -> bool {
-    if !facets_filter.is_empty() {
-        let facets =
-            crate::domain::compute_facets(&result.payload.memory_type, &result.payload.metadata);
-        if !facets_filter.iter().all(|f| facets.contains(f)) {
-            return false;
-        }
-    }
-    if !node_sets_filter.is_empty() {
-        let sets: Vec<String> = result
-            .payload
-            .metadata
-            .get("node_set")
-            .map(|v| {
-                if let Some(s) = v.as_str() {
-                    vec![s.to_string()]
-                } else if let Some(arr) = v.as_array() {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                } else {
-                    vec![]
-                }
-            })
-            .unwrap_or_default();
-        let ok = if node_set_mode == "all" {
-            node_sets_filter.iter().all(|f| sets.contains(f))
-        } else {
-            node_sets_filter.iter().any(|f| sets.contains(f))
-        };
-        if !ok {
-            return false;
-        }
-    }
-    crate::search::passes_filters(
-        &result.payload.memory_type,
-        &result.payload.metadata,
-        &result.payload.location,
-        search_filters,
-    )
-}
-
 /// Decide whether a lexical page over a frozen ranking owes a continuation.
 /// True only while unread frozen rows remain below the page cursor
 /// (`next_offset < ranked_len`). At a snapshot boundary — a short page
@@ -14795,14 +14745,14 @@ async fn handle_search_memory(
         };
         search_filters.path_prefix_forms = prefix_forms;
     }
-    let has_upgraded_filters = !search_filters.memory_types.is_empty()
-        || search_filters.fact_shape.is_some()
-        || search_filters.path_prefix.is_some()
-        || !search_filters.path_prefix_forms.is_empty()
-        || search_filters.exclude_stale
-        || !search_filters.include_code_ast;
     // domains filter (OR) - thread into search_with_domain? Store filters by domains already via `domain` param.
     // For now, merge domains into the existing `domains` variable handling below.
+    let reply_filters = std::sync::Arc::new(crate::search::ReplyFilters {
+        facets: facets_filter,
+        node_sets: node_sets_filter,
+        node_sets_all: node_set_mode == "all",
+        filters: search_filters,
+    });
 
     // The store now applies row-class filters and returns `limit` primaries
     // plus their bounded expansions. We ask for 5 primaries (the default page).
@@ -14876,7 +14826,7 @@ async fn handle_search_memory(
                                 domains: &slugs,
                                 principal: &principal,
                             },
-                            search_filters.include_code_ast,
+                            reply_filters.filters.include_code_ast,
                         )
                         .await
                     } else {
@@ -14981,13 +14931,10 @@ async fn handle_search_memory(
         while cursor < ranked.len() && page.len() < DEFAULT_LIMIT {
             let candidate = ranked[cursor].clone();
             cursor += 1;
-            if lexical_row_passes(
-                &candidate,
-                &facets_filter,
-                &node_sets_filter,
-                &node_set_mode,
-                &search_filters,
-            ) {
+            // Applied to the frozen ranking before the page is chosen, so the
+            // continuation never skips a row the caller never saw.
+            let p = &candidate.payload;
+            if reply_filters.keeps(&p.memory_type, &p.metadata, &p.location) {
                 page.push(candidate);
             }
         }
@@ -15008,7 +14955,7 @@ async fn handle_search_memory(
                     &principal,
                     include_tasks,
                     include_archived,
-                    search_filters.include_code_ast,
+                    reply_filters.filters.include_code_ast,
                     &slugs,
                     domain_filter_applied,
                 )
@@ -15021,7 +14968,7 @@ async fn handle_search_memory(
                     &principal,
                     include_tasks,
                     include_archived,
-                    search_filters.include_code_ast,
+                    reply_filters.filters.include_code_ast,
                     &slugs,
                     domain_filter_applied,
                 )
@@ -15038,13 +14985,8 @@ async fn handle_search_memory(
                 }
             };
             results.retain(|row| {
-                lexical_row_passes(
-                    row,
-                    &facets_filter,
-                    &node_sets_filter,
-                    &node_set_mode,
-                    &search_filters,
-                )
+                let p = &row.payload;
+                reply_filters.keeps(&p.memory_type, &p.metadata, &p.location)
             });
         }
         let more_rows = lexical_has_unread_rows(ranked.len(), lexical_next_offset);
@@ -15194,12 +15136,13 @@ async fn handle_search_memory(
             limit: FETCH_LIMIT,
             include_tasks,
             include_archived,
-            include_code_ast: search_filters.include_code_ast,
+            include_code_ast: reply_filters.filters.include_code_ast,
             domains: &slugs,
             query_text: Some(query),
             exact,
             search_mode: store_mode,
             shown: Some(DEFAULT_LIMIT),
+            keeps: Some(reply_filters.clone()),
         })
         .await
     } else {
@@ -15239,48 +15182,13 @@ async fn handle_search_memory(
                 row_keys.iter().any(|k| unexpanded.contains(k))
             });
         }
-        if !facets_filter.is_empty() {
-            results.retain(|r| {
-                let facets =
-                    crate::domain::compute_facets(&r.payload.memory_type, &r.payload.metadata);
-                facets_filter.iter().all(|f| facets.contains(f))
-            });
-        }
-        if !node_sets_filter.is_empty() {
-            results.retain(|r| {
-                let sets: Vec<String> = r
-                    .payload
-                    .metadata
-                    .get("node_set")
-                    .map(|v| {
-                        if let Some(s) = v.as_str() {
-                            vec![s.to_string()]
-                        } else if let Some(arr) = v.as_array() {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        } else {
-                            vec![]
-                        }
-                    })
-                    .unwrap_or_default();
-                if node_set_mode == "all" {
-                    node_sets_filter.iter().all(|f| sets.contains(f))
-                } else {
-                    node_sets_filter.iter().any(|f| sets.contains(f))
-                }
-            });
-        }
-        if has_upgraded_filters {
-            results.retain(|r| {
-                crate::search::passes_filters(
-                    &r.payload.memory_type,
-                    &r.payload.metadata,
-                    &r.payload.location,
-                    &search_filters,
-                )
-            });
-        }
+        results.retain(|r| {
+            reply_filters.keeps(
+                &r.payload.memory_type,
+                &r.payload.metadata,
+                &r.payload.location,
+            )
+        });
         // In-house lexical blend: merge the lexical candidate set into the vector
         // result set and re-score with the documented single rule. Vector-only rows
         // substitute worst-case lexical distance 1.0; lexical-only rows
@@ -15320,51 +15228,13 @@ async fn handle_search_memory(
                     if vector_ids.contains(&lex.id) {
                         continue;
                     }
-                    // Apply the same facet/node-set filters as the
-                    // vector candidates so the merged set stays consistent.
-                    if !facets_filter.is_empty() {
-                        let facets = crate::domain::compute_facets(
-                            &lex.payload.memory_type,
-                            &lex.payload.metadata,
-                        );
-                        if !facets_filter.iter().all(|f| facets.contains(f)) {
-                            continue;
-                        }
-                    }
-                    if !node_sets_filter.is_empty() {
-                        let sets: Vec<String> = lex
-                            .payload
-                            .metadata
-                            .get("node_set")
-                            .map(|v| {
-                                if let Some(s) = v.as_str() {
-                                    vec![s.to_string()]
-                                } else if let Some(arr) = v.as_array() {
-                                    arr.iter()
-                                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                        .collect()
-                                } else {
-                                    vec![]
-                                }
-                            })
-                            .unwrap_or_default();
-                        let keep = if node_set_mode == "all" {
-                            node_sets_filter.iter().all(|f| sets.contains(f))
-                        } else {
-                            node_sets_filter.iter().any(|f| sets.contains(f))
-                        };
-                        if !keep {
-                            continue;
-                        }
-                    }
-                    if has_upgraded_filters
-                        && !crate::search::passes_filters(
-                            &lex.payload.memory_type,
-                            &lex.payload.metadata,
-                            &lex.payload.location,
-                            &search_filters,
-                        )
-                    {
+                    // The same filters as the vector candidates, so the
+                    // merged set stays consistent.
+                    if !reply_filters.keeps(
+                        &lex.payload.memory_type,
+                        &lex.payload.metadata,
+                        &lex.payload.location,
+                    ) {
                         continue;
                     }
                     let blended = 0.7 + 0.3 * lex.score;

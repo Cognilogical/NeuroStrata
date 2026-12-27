@@ -288,6 +288,7 @@ async fn hybrid_search_keeps_the_closest_rule_by_meaning() {
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
             shown: None,
+            keeps: None,
         })
         .await
         .unwrap()

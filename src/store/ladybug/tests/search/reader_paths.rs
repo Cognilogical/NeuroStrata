@@ -345,6 +345,7 @@ async fn unreadable_keyword_matches_do_not_use_up_the_hybrid_keyword_list() {
             exact: false,
             search_mode: crate::traits::SearchMode::Hybrid,
             shown: None,
+            keeps: None,
         })
         .await
         .unwrap()

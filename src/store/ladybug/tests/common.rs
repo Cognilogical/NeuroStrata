@@ -896,6 +896,7 @@ pub(in crate::store::ladybug::tests) fn probe_search(limit: usize) -> SearchInne
         exact: true,
         search_mode: crate::traits::SearchMode::Default,
         shown: None,
+        keeps: None,
     }
 }
 
