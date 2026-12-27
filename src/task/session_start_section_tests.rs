@@ -1,7 +1,5 @@
 use super::*;
 
-use super::*;
-
 fn rule(id: &str, content: &str) -> SearchResult {
     SearchResult {
         id: id.to_string(),
@@ -663,4 +661,75 @@ fn latest_task_note_returns_the_latest_trimmed_note_and_skips_blanks() {
     assert_eq!(latest_task_note(&missing_task), None);
     let non_array_history = task_with_history(json!("not-an-array"));
     assert_eq!(latest_task_note(&non_array_history), None);
+}
+
+#[test]
+fn latest_session_handoff_note_picks_handoff_but_skips_replacement() {
+    let task_with_history = |history: Value| MemoryPayload {
+        content: "task work".to_string(),
+        user_id: "owner".to_string(),
+        memory_type: "task".to_string(),
+        agent_name: None,
+        location: String::new(),
+        location_lines: String::new(),
+        metadata: json!({
+            "task": {
+                "status": "in_progress",
+                "history": history
+            }
+        }),
+    };
+
+    let handoff = "handoff (manual, 2026-12-08T10:00:00Z): status in_progress. Last message: \"Wrote the parser\".";
+
+    // Handoff-only history: session helper returns it, latest_task_note stays None.
+    let handoff_only = task_with_history(json!([
+        { "from": "open", "to": "in_progress", "note": "claim" },
+        { "from": "in_progress", "to": "in_progress", "note": handoff }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&handoff_only).as_deref(),
+        Some(handoff)
+    );
+    assert_eq!(latest_task_note(&handoff_only), None);
+
+    // Replacement note is automatic and not handoff-shaped: skip it, pick earlier handoff.
+    let replacement_after_handoff = task_with_history(json!([
+        { "from": "in_progress", "to": "in_progress", "note": handoff },
+        { "from": "in_progress", "to": "in_progress", "note": "session ses_a replaced by ses_c (clear)" }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&replacement_after_handoff).as_deref(),
+        Some(handoff)
+    );
+
+    // An agent's note wins even when a lifecycle handoff follows it (clear).
+    let real_before_handoff = task_with_history(json!([
+        { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" },
+        { "from": "in_progress", "to": "in_progress", "note": handoff }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&real_before_handoff).as_deref(),
+        Some("Next: run the parser tests")
+    );
+
+    // A later real note wins over an earlier handoff.
+    let real_after_handoff = task_with_history(json!([
+        { "from": "in_progress", "to": "in_progress", "note": handoff },
+        { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&real_after_handoff).as_deref(),
+        Some("Next: run the parser tests")
+    );
+
+    // A later automatic note is skipped in favor of an earlier real note.
+    let auto_after_real = task_with_history(json!([
+        { "from": "in_progress", "to": "in_progress", "note": "Next: run the parser tests" },
+        { "from": "in_progress", "to": "in_progress", "note": "session ses_a replaced by ses_c (clear)" }
+    ]));
+    assert_eq!(
+        latest_session_handoff_note(&auto_after_real).as_deref(),
+        Some("Next: run the parser tests")
+    );
 }

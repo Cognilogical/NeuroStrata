@@ -99,7 +99,7 @@ async fn compact_handoff_refreshes_session_file_handoff_note() {
     seed(&f.store, "t-note", ("ses-a", None), &f.root(), NOW).await;
     // The session file names this task/session but carries a stale handoff note.
     // Compact writes a lifecycle handoff note; refresh must rewrite the file so the
-    // stale note does not survive (latest non-automatic note is now none).
+    // new handoff text is present (not stale, not missing).
     let session_path = f.repo.path().join(".NeuroStrata/active_session.json");
     std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
     std::fs::write(
@@ -121,10 +121,21 @@ async fn compact_handoff_refreshes_session_file_handoff_note() {
 
     let file: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+    let handoff = file
+        .get("handoff_note")
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("session file missing handoff_note after compact: {file}"));
     assert_ne!(
-        file.get("handoff_note").and_then(|v| v.as_str()),
-        Some("stale note from before compact"),
+        handoff, "stale note from before compact",
         "session file stale handoff note was not refreshed after compact: {file}"
+    );
+    assert!(
+        handoff.contains("handoff (manual,"),
+        "compact handoff marker missing from session file handoff_note: {handoff}"
+    );
+    assert!(
+        handoff.contains("Wrote the parser"),
+        "compact handoff excerpt missing from session file handoff_note: {handoff}"
     );
     // The file was rewritten for this task (refresh ran), not left untouched.
     assert_eq!(file.get("task_id").and_then(|v| v.as_str()), Some("t-note"));

@@ -764,6 +764,29 @@ pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
         })
 }
 
+/// The latest note that should seed a session handoff. An agent's own note
+/// (the stricter `latest_task_note`) wins over lifecycle notes so a clear's
+/// end/replacement handoffs do not hide it. When history has no such note,
+/// fall back to the latest lifecycle handoff (`handoff (...)`), e.g. the
+/// compaction handoff, skipping bare replacement notes.
+pub(crate) fn latest_session_handoff_note(payload: &MemoryPayload) -> Option<String> {
+    let history = payload
+        .metadata
+        .get("task")
+        .and_then(|t| t.get("history"))
+        .and_then(Value::as_array)?;
+    latest_task_note(payload).or_else(|| {
+        history.iter().rev().find_map(|entry| {
+            entry
+                .get("note")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|note| !note.is_empty() && session_events::handoff_parts(note).is_some())
+                .map(str::to_string)
+        })
+    })
+}
+
 /// Pack Golden Rules into a byte budget, whole rules only, in list order.
 /// `render` shapes one line for the caller's surface and its bytes are what
 /// the budget charges. A rule is never cut: the walk stops at the first rule
@@ -3911,7 +3934,7 @@ fn persist_session_file_classified(
                 .and_then(Value::as_str)
                 .map(String::from)
         } else {
-            latest_task_note(payload)
+            latest_session_handoff_note(payload)
         };
         if !demotes_newer {
             active.insert("task_id".to_string(), json!(tid));

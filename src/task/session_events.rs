@@ -922,7 +922,7 @@ fn untimed_handoff(note: &str) -> Option<(&str, &str)> {
 }
 
 /// A handoff note split as `(reason, stamp, body)`.
-fn handoff_parts(note: &str) -> Option<(&str, &str, &str)> {
+pub(super) fn handoff_parts(note: &str) -> Option<(&str, &str, &str)> {
     let rest = note.strip_prefix("handoff (")?;
     let stamp_len = utc(0).len();
     rest.match_indices("): ").find_map(|(i, _)| {
