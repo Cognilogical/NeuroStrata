@@ -6,7 +6,7 @@ by the zstd crate, which tantivy and src/compression use) builds another.
 On Windows MSVC keeps the first definition of each duplicated ZSTD_ symbol
 (warning LNK4006) and takes the rest from zstd-sys, so two different zstd
 versions end up mixed in one binary. Keeping both at the same zstd release
-makes the duplicates identical code. This check fails when a lbug or zstd
+makes the duplicates the same zstd release (not the same build: see building.md). This check fails when a lbug or zstd
 bump breaks that, before a mixed binary ships. LBUG_VERSION picks the prebuilt
 engine archive the binary actually links, so it also checks the one pin every
 build uses: .cargo/config.toml's forced [env] LBUG_VERSION, which must name the
@@ -28,7 +28,10 @@ import subprocess
 import sys
 import tomllib
 
-DEFINE = re.compile(r"^\s*#\s*define\s+ZSTD_VERSION_(MAJOR|MINOR|RELEASE)\s+(\d+)", re.M)
+# A plain decimal, then only whitespace or a comment: `7+1` is not a version.
+DEFINE = re.compile(
+    r"^\s*#\s*define\s+ZSTD_VERSION_(MAJOR|MINOR|RELEASE)\s+(\d+)\s*(?:/[/*].*)?$", re.M
+)
 UNREADABLE = "unreadable"
 
 

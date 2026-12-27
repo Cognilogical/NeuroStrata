@@ -511,7 +511,11 @@ linked on Windows (it is the one the LNK4006 warnings name), so decompression
 runs entirely on lbug's copy, and neither build is multithreaded or uses
 assembly, so the compressor's layout matches. If a future link pulls in
 zstd-sys's decompression objects too, the two copies would disagree on that
-layout; check which objects the LNK4006 warnings name after a zstd or lbug bump.
+layout, and a legacy (pre-1.0) frame already fails to decode on Windows, since
+lbug's decoder has no legacy support. After a zstd or lbug bump, check which
+zstd-sys objects the linker takes, from a link map (`-C link-arg=/MAP`) or a
+library trace (`-C link-arg=/VERBOSE:LIB`), not only from the LNK4006 warnings:
+an object that adds only new symbols is linked without a warning.
 
 **A debug build does not link.** `cargo build` without `--release` compiles the
 vendored C++ with full debug info, and the resulting static `lbug.lib` passes the

@@ -127,6 +127,15 @@ class CheckZstdMatchTests(unittest.TestCase):
         self.zstd_sys(1, 5, 7)
         self.assertIn("its zstd.h says 1.6.0", self.run_check().stdout)
 
+    def test_a_version_expression_is_not_a_version(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        self.write(
+            self.zsys / "zstd/lib/zstd.h",
+            "#define ZSTD_VERSION_MAJOR 1\n#define ZSTD_VERSION_MINOR 5 /* minor */\n#define ZSTD_VERSION_RELEASE 7+1\n",
+        )
+        self.assertEqual(self.run_check().returncode, 1)
+
     def test_unparseable_present_header_fails(self):
         self.lbug_versions("1.5.7")
         self.write(self.lbug / "lbug-src/third_party/zstd/include/zstd.h", "/* no version defines */\n")
