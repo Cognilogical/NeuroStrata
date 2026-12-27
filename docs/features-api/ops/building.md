@@ -492,7 +492,9 @@ Because the config is the one place the engine is chosen, it also fails when a
 workflow, `scripts/build.sh` or `scripts/build.ps1` names `LBUG_VERSION` at all,
 or any of `LBUG_PRECOMPILED_RUN_ID`, `LBUG_LIBRARY_DIR`, `LBUG_SOURCE_DIR` and
 `LBUG_GITHUB_REPOSITORY`, which pick another archive or source tree (in any
-case, outside comments), and when the config sets one of those. A plain source
+case, outside comments), and when the config sets one of those. It also fails on
+`ZSTD_SYS_USE_PKG_CONFIG` or a zstd-sys `pkg-config` / `rust-backend` feature,
+which link a zstd other than the vendored copy it reads. A plain source
 build (`LBUG_BUILD_FROM_SOURCE`) compiles the same bundled zstd, so it is
 allowed. When a lbug or zstd bump trips
 it, pick the `zstd-sys` release `<v>+zstd.<lbug's zstd>`, a `zstd-safe` whose

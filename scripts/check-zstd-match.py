@@ -10,9 +10,10 @@ makes the duplicates identical code. This check fails when a lbug or zstd
 bump breaks that, before a mixed binary ships. LBUG_VERSION picks the prebuilt
 engine archive the binary actually links, so it also checks the one pin every
 build uses: .cargo/config.toml's forced [env] LBUG_VERSION, which must name the
-lbug in Cargo.lock. Workflows and build scripts may not name LBUG_VERSION or
-the lbug variables that pick another archive or source tree (OTHER_ARCHIVE
-below), and the config may not set those either.
+lbug in Cargo.lock. Workflows and build scripts may not name LBUG_VERSION, the
+lbug variables that pick another archive or source tree (OTHER_ARCHIVE below),
+or ZSTD_SYS_USE_PKG_CONFIG, and the config may not set those either; zstd-sys
+may not be built with a feature that skips its vendored zstd.
 
 Usage:
   check-zstd-match.py                      # resolve both crates via cargo metadata
@@ -76,15 +77,27 @@ OTHER_ARCHIVE = (
 # workflows and build scripts may not name them at all. A mention, not an
 # assignment form, is what counts: env names are case-insensitive on Windows
 # and Cargo, YAML, shell and PowerShell each have several ways to set one.
-MENTION = re.compile(r"\b(" + "|".join(("LBUG_VERSION",) + OTHER_ARCHIVE) + r")\b", re.IGNORECASE)
+# ZSTD_SYS_USE_PKG_CONFIG makes zstd-sys link a system zstd instead of the
+# vendored one this check reads.
+OTHER_ZSTD = ("ZSTD_SYS_USE_PKG_CONFIG",)
+MENTION = re.compile(
+    r"\b(" + "|".join(("LBUG_VERSION",) + OTHER_ARCHIVE + OTHER_ZSTD) + r")\b", re.IGNORECASE
+)
+# zstd-sys features that skip the vendored zstd.
+NON_VENDORED_FEATURES = {"pkg-config", "rust-backend"}
 
 
 def code_part(line: str) -> str:
     """The line without a trailing comment: `#` at the start or after
     whitespace, outside quotes (YAML, shell and PowerShell agree on that)."""
     quote = None
+    escaped = False
     for i, c in enumerate(line):
-        if quote:
+        if escaped:
+            escaped = False
+        elif c == "\\" and quote != "'":
+            escaped = True
+        elif quote:
             if c == quote:
                 quote = None
         elif c in "'\"":
@@ -111,7 +124,7 @@ def cargo_config_pin(root: pathlib.Path) -> tuple[str | None, str | None]:
     keys = {}
     for k in env:
         keys.setdefault(k.upper(), []).append(k)
-    for name in OTHER_ARCHIVE:
+    for name in OTHER_ARCHIVE + OTHER_ZSTD:
         if name in keys:
             return None, f".cargo/config.toml sets {keys[name][0]}, which links another engine archive"
     if keys.get("LBUG_VERSION", ["LBUG_VERSION"]) != ["LBUG_VERSION"]:
@@ -147,7 +160,7 @@ def zstd_sys_zstd(zstd_sys_dir: pathlib.Path) -> str | None:
     return header_version(zstd_sys_dir / "zstd" / "lib" / "zstd.h")
 
 
-def from_metadata(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+def from_metadata(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, set[str]]:
     out = subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked"],
         cwd=root,
@@ -155,14 +168,22 @@ def from_metadata(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
         capture_output=True,
         text=True,
     ).stdout
+    meta = json.loads(out)
+    ids = {}
     dirs: dict[str, list[pathlib.Path]] = {}
-    for pkg in json.loads(out)["packages"]:
+    for pkg in meta["packages"]:
+        if pkg["name"] == "zstd-sys":
+            ids[pkg["id"]] = pkg["name"]
         if pkg["name"] in ("lbug", "zstd-sys"):
             dirs.setdefault(pkg["name"], []).append(pathlib.Path(pkg["manifest_path"]).parent)
     for name in ("lbug", "zstd-sys"):
         if len(dirs.get(name, [])) != 1:
             sys.exit(f"FAIL: expected exactly one {name} in Cargo.lock, found {len(dirs.get(name, []))}")
-    return dirs["lbug"][0], dirs["zstd-sys"][0]
+    features = set()
+    for node in (meta.get("resolve") or {}).get("nodes", []):
+        if node["id"] in ids:
+            features.update(node.get("features", []))
+    return dirs["lbug"][0], dirs["zstd-sys"][0], features
 
 
 def main() -> int:
@@ -174,10 +195,15 @@ def main() -> int:
 
     if (args.lbug_dir is None) != (args.zstd_sys_dir is None):
         ap.error("--lbug-dir and --zstd-sys-dir go together")
+    features: set[str] = set()
     if args.lbug_dir is None:
-        lbug_dir, zstd_sys_dir = from_metadata(args.root)
+        lbug_dir, zstd_sys_dir, features = from_metadata(args.root)
     else:
         lbug_dir, zstd_sys_dir = args.lbug_dir, args.zstd_sys_dir
+    skipped = sorted(features & NON_VENDORED_FEATURES)
+    if skipped:
+        print(f"FAIL: zstd-sys is built with {', '.join(skipped)}, which skips the vendored zstd this check reads")
+        return 1
 
     bundled, problem = lbug_zstd(lbug_dir)
     built = zstd_sys_zstd(zstd_sys_dir)

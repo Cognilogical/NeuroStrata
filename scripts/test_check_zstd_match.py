@@ -42,12 +42,6 @@ class CheckZstdMatchTests(unittest.TestCase):
             f"lz4=1.10.0\nzstd={zstd}\nre2=2024\n",
         )
 
-    def workflow(self, name: str, version: str):
-        self.write(
-            self.repo / ".github/workflows" / name,
-            f"jobs:\n  build:\n    env:\n      # LBUG_VERSION pins the engine archive\n      LBUG_VERSION: '{version}'\n",
-        )
-
     def cargo_config(self, entry: str):
         self.write(self.repo / ".cargo/config.toml", f"[build]\njobs = 2\n\n[env]\nLBUG_VERSION = {entry}\n")
 
@@ -180,6 +174,24 @@ class CheckZstdMatchTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, text)
                 self.assertIn(pathlib.Path(rel).name, r.stdout)
                 (self.repo / rel).unlink()
+
+    def test_escaped_quotes_do_not_hide_an_override(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        self.write(self.repo / ".github/workflows/w.yml", '      - run: echo "a\\"#"; export LBUG_VERSION=0.25.0\n')
+        self.assertEqual(self.run_check().returncode, 1)
+
+    def test_a_system_zstd_is_rejected(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        self.write(self.repo / ".github/workflows/w.yml", "    env:\n      ZSTD_SYS_USE_PKG_CONFIG: '1'\n")
+        self.assertEqual(self.run_check().returncode, 1)
+        (self.repo / ".github/workflows/w.yml").unlink()
+        self.write(
+            self.repo / ".cargo/config.toml",
+            '[env]\nLBUG_VERSION = { value = "0.24.1", force = true }\nZSTD_SYS_USE_PKG_CONFIG = "1"\n',
+        )
+        self.assertEqual(self.run_check().returncode, 1)
 
     def test_a_lowercase_or_duplicate_config_key_fails(self):
         self.lbug_versions("1.5.7")
