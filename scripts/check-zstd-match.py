@@ -30,7 +30,7 @@ import tomllib
 
 # A plain decimal, then only whitespace or a comment: `7+1` is not a version.
 DEFINE = re.compile(
-    r"^\s*#\s*define\s+ZSTD_VERSION_(MAJOR|MINOR|RELEASE)\s+(\d+)\s*(?:/\*(?:(?!\*/).)*\*/\s*)*(?://.*)?$", re.M
+    r"^\s*#\s*define\s+ZSTD_VERSION_(MAJOR|MINOR|RELEASE)\s+(\d+)\s*$", re.M
 )
 UNREADABLE = "unreadable"
 
@@ -38,7 +38,15 @@ UNREADABLE = "unreadable"
 def header_version(header: pathlib.Path) -> str | None:
     if not header.is_file():
         return None
-    parts = dict(DEFINE.findall(header.read_text(encoding="utf-8", errors="replace")))
+    text = header.read_text(encoding="utf-8", errors="replace")
+    # Comments removed first, so a commented-out define is not read and a
+    # comment cannot hide the rest of a line.
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    found = DEFINE.findall(text)
+    parts = dict(found)
+    if len(found) != len(parts):
+        return UNREADABLE  # a define given twice
     if {"MAJOR", "MINOR", "RELEASE"} <= parts.keys():
         return f"{parts['MAJOR']}.{parts['MINOR']}.{parts['RELEASE']}"
     # Present but without the three defines: never treat it as absent.
