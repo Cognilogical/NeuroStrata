@@ -621,3 +621,54 @@ async fn task_reads_stay_inside_their_namespace() {
         "the re-read does not reach another namespace"
     );
 }
+
+#[tokio::test]
+async fn task_scope_distance_is_euclidean_and_zero_vectors_report_zero_norm() {
+    let store = retired_test_store().await;
+    put_task_row(&store, "t-orth", vec![0.0, 1.0, 0.0, 0.0], json!({})).await;
+    put_task_row(&store, "t-zero", vec![0.0, 0.0, 0.0, 0.0], json!({})).await;
+    let page = store
+        .nearest_page_by_raw_distance("probe", vec![1.0, 0.0, 0.0, 0.0], task_scope_query(20))
+        .await
+        .expect("task lookup answers");
+    let orth = page
+        .rows
+        .iter()
+        .find(|r| r.id == "t-orth")
+        .expect("orthogonal row");
+    assert!(
+        (orth.raw_distance - std::f32::consts::SQRT_2).abs() < 1e-4,
+        "L2, not squared: {}",
+        orth.raw_distance
+    );
+    let zero = page
+        .rows
+        .iter()
+        .find(|r| r.id == "t-zero")
+        .expect("zero-vector row is returned");
+    assert_eq!(zero.stored_norm, Some(0.0));
+}
+
+#[tokio::test]
+async fn task_scope_short_fetch_of_only_filtered_rows_is_exhausted() {
+    let store = retired_test_store().await;
+    let v = vec![1.0, 0.0, 0.0, 0.0];
+    for i in 0..3 {
+        put_task_row(
+            &store,
+            &format!("t-gone-{i}"),
+            v.clone(),
+            json!({"status": "open", "archived": true}),
+        )
+        .await;
+    }
+    let page = store
+        .nearest_page_by_raw_distance("probe", v, task_scope_query(20))
+        .await
+        .expect("task lookup answers");
+    assert!(page.rows.is_empty());
+    assert!(
+        page.exhausted,
+        "SQL came back short and every row was filtered: nothing further"
+    );
+}

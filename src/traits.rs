@@ -581,9 +581,13 @@ pub struct UpsertReport {
 #[derive(Debug, Clone)]
 pub struct RawDistanceCandidate {
     pub id: String,
+    /// Euclidean (L2, not squared) distance between the query and the stored
+    /// vector, as `array_distance` returns it.
     pub raw_distance: f32,
     pub payload: MemoryPayload,
-    /// The stored vector's length. Filled for `Task` scope only; `None` for
+    /// The stored vector's length. A row stored with an all-zero vector (a
+    /// metadata-only write) comes back with 0, so a caller that divides by it
+    /// must skip such rows. Filled for `Task` scope only; `None` for
     /// `Domain` and `Procedure`.
     // Read only by tests until a caller uses the Task scope.
     #[cfg_attr(not(test), allow(dead_code))]
