@@ -44,7 +44,7 @@ const REAL_RULES: [&str; 8] = [
 ];
 
 fn real_rule_id(i: usize) -> String {
-    if i % 2 == 0 {
+    if i.is_multiple_of(2) {
         format!("8f3c2a{i:02}-5b1e-4d7a-9c0f-1e2d3c4b5a6f")
     } else {
         format!("NeuroStrata:rule:golden-rules-arrive-whole-and-in-time-{i:02}")
