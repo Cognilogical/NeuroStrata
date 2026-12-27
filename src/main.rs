@@ -2747,23 +2747,21 @@ fn proxy_should_wait_for_daemon(db_path: Option<&str>) -> bool {
 /// What the lock-held background monitor should do on one poll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LockHeldRecoveryAction {
-    /// Daemon answered health; nothing to do.
+    /// Daemon answered health, or lock released; nothing to do.
     Stop,
     /// Lock still held and daemon not healthy yet; keep waiting.
     Wait,
-    /// Lock released while daemon is not healthy; safe to spawn a replacement.
-    SpawnReplacement,
 }
 
-/// Pure decision for the lock-held proxy monitor: preserves no-duplicate-daemon
-/// guarantee by only allowing spawn when the lock is no longer held.
+/// Pure decision for the lock-held proxy monitor. Never spawns a replacement:
+/// after intentional shutdown the lock is released while health is down, and
+/// spawning would fight shutdown/upgrade. The next proxy start sees no lock and
+/// spawns safely.
 fn lock_held_recovery_action(lock_held: bool, health_ok: bool) -> LockHeldRecoveryAction {
-    if health_ok {
+    if health_ok || !lock_held {
         LockHeldRecoveryAction::Stop
-    } else if lock_held {
-        LockHeldRecoveryAction::Wait
     } else {
-        LockHeldRecoveryAction::SpawnReplacement
+        LockHeldRecoveryAction::Wait
     }
 }
 
@@ -7223,9 +7221,11 @@ mod tests {
             super::lock_held_recovery_action(true, false),
             super::LockHeldRecoveryAction::Wait
         );
+        // Lock released while unhealthy: stop (no spawn) so we don't fight an
+        // intentional shutdown/upgrade; next proxy start spawns if needed.
         assert_eq!(
             super::lock_held_recovery_action(false, false),
-            super::LockHeldRecoveryAction::SpawnReplacement
+            super::LockHeldRecoveryAction::Stop
         );
         assert_eq!(
             super::lock_held_recovery_action(true, true),
@@ -13458,15 +13458,6 @@ async fn run() -> anyhow::Result<()> {
                         match lock_held_recovery_action(lock_held_now, health_ok) {
                             LockHeldRecoveryAction::Stop => return,
                             LockHeldRecoveryAction::Wait => {}
-                            LockHeldRecoveryAction::SpawnReplacement => {
-                                eprintln!(
-                                    "Held daemon lock released before health answered; spawning replacement daemon..."
-                                );
-                                if let Err(e) = spawn_detached_daemon(&monitor_addr) {
-                                    eprintln!("Failed to spawn replacement daemon: {e}");
-                                }
-                                return;
-                            }
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     }
