@@ -366,6 +366,36 @@ fn ruling_query_is_capped() {
     assert!(ruling_query(&note).chars().count() <= RULING_NOTE_MAX_CHARS);
 }
 
+/// A ruling followed by a list keeps the list.
+#[test]
+fn ruling_query_keeps_the_list_after_a_colon() {
+    let note = "Pool ok.\nOwner ruled:\n- keep release notes in one file\n- no changelog bullet\n\nGate 32.";
+    let query = ruling_query(note);
+    assert!(query.contains("keep release notes in one file"), "{query}");
+    assert!(query.contains("no changelog bullet"), "{query}");
+    assert!(!query.contains("Gate 32"), "{query}");
+}
+
+/// An abbreviation or a wrapped line does not cut the ruling short.
+#[test]
+fn ruling_query_reads_through_abbreviations_and_wrapped_lines() {
+    assert_eq!(
+        ruling_query("Owner said use e.g. one board file. Pool ok."),
+        "Owner said use e.g. one board file."
+    );
+    let query = ruling_query("Database migration completed. No need to\nrerun CI.");
+    assert!(query.contains("rerun CI"), "{query}");
+    assert!(!query.contains("Database migration"), "{query}");
+}
+
+/// A sentence longer than the cap is searched from its ruling marker.
+#[test]
+fn ruling_query_starts_an_overlong_sentence_at_its_marker() {
+    let note = format!("{} owner said keep the index", "x ".repeat(1100));
+    let query = ruling_query(&note);
+    assert!(query.starts_with("owner said keep the index"), "{query}");
+}
+
 /// A version or an id inside a sentence does not end it.
 #[test]
 fn note_sentences_do_not_split_inside_versions() {

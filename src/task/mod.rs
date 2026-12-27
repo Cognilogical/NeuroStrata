@@ -320,6 +320,16 @@ fn ruling_query(note: &str) -> String {
         query.push_str(sentence);
     }
     if query.is_empty() {
+        // The detector read a ruling across sentences that none of them
+        // holds alone: search its own excerpts, not the whole note.
+        for sig in crate::task::intent::detect_ruling_signals(note) {
+            if !query.is_empty() {
+                query.push('\n');
+            }
+            query.push_str(&sig.excerpt);
+        }
+    }
+    if query.is_empty() {
         return capped_ruling_note(note);
     }
     match query.char_indices().nth(RULING_NOTE_MAX_CHARS) {
@@ -328,37 +338,75 @@ fn ruling_query(note: &str) -> String {
     }
 }
 
-/// The note's sentences, trimmed and non-empty: a sentence ends at a line
-/// break, or at `.`, `!`, `?` or `;` followed by whitespace or the end, so an
-/// id such as `e642c2e0a.` mid-line or a version such as `0.24.1` does not
-/// split one.
+/// The note's sentences, trimmed and non-empty. Lines are joined first: a
+/// line that starts in lower case continues the one before unless that one
+/// ended a sentence, and the lines after one ending in `:` join it until a
+/// blank line, so "Owner ruled:" keeps the list under it. A sentence then
+/// ends at `.`, `!`, `?` or `;` followed by whitespace, except after a
+/// common abbreviation, so an id such as `e642c2e0a` or a version such as
+/// `0.24.1` mid-sentence does not split one.
 fn note_sentences(note: &str) -> Vec<&str> {
+    let mut units: Vec<(usize, usize)> = Vec::new();
+    let mut open_list = false;
+    let mut offset = 0;
+    for line in note.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let text = line.trim();
+        if text.is_empty() {
+            open_list = false;
+            continue;
+        }
+        let joins = units.last().is_some_and(|&(s, e)| {
+            let prev = note[s..e].trim_end();
+            open_list
+                || (text.starts_with(|c: char| c.is_lowercase())
+                    && !prev.ends_with(['.', '!', '?', ';']))
+        });
+        match units.last_mut() {
+            Some(unit) if joins => unit.1 = offset,
+            _ => units.push((start, offset)),
+        }
+        if text.ends_with(':') {
+            open_list = true;
+        }
+    }
     let mut out = Vec::new();
-    let mut start = 0;
-    let mut chars = note.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        let end = match c {
-            '\n' => Some(i),
-            '.' | '!' | '?' | ';' => match chars.peek() {
-                None => Some(i + c.len_utf8()),
-                Some((_, next)) if next.is_whitespace() => Some(i + c.len_utf8()),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(end) = end {
-            let sentence = note[start..end].trim();
+    for (start, end) in units {
+        let unit = &note[start..end];
+        let mut from = 0;
+        let mut chars = unit.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            if !matches!(c, '.' | '!' | '?' | ';') {
+                continue;
+            }
+            let at_break = chars.peek().is_none_or(|(_, next)| next.is_whitespace());
+            if !at_break || (c == '.' && ends_with_abbreviation(&unit[from..i])) {
+                continue;
+            }
+            let sentence = unit[from..i + c.len_utf8()].trim();
             if !sentence.is_empty() {
                 out.push(sentence);
             }
-            start = end;
+            from = i + c.len_utf8();
+        }
+        let rest = unit[from..].trim();
+        if !rest.is_empty() {
+            out.push(rest);
         }
     }
-    let rest = note[start..].trim();
-    if !rest.is_empty() {
-        out.push(rest);
-    }
     out
+}
+
+/// Whether `text` ends with an abbreviation whose full stop does not end a
+/// sentence ("e.g", "i.e", "vs", "etc", "cf").
+fn ends_with_abbreviation(text: &str) -> bool {
+    let word = text
+        .rsplit(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(word.as_str(), "e.g" | "i.e" | "vs" | "etc" | "cf")
 }
 
 /// Bounded note for ruling search/embed: keeps the 2000-char cap but ensures a
@@ -551,6 +599,7 @@ async fn rules_a_ruling_may_change(
             anyhow::bail!("embedding the note timed out")
         }
     };
+    let unit_query = (vector.iter().map(|x| x * x).sum::<f32>().sqrt() - 1.0).abs() < 1e-3;
     let mut fetch = RULING_SEARCH_FETCH;
     let mut previous_hits = 0usize;
     let mut found: Vec<RulingRelated> = Vec::new();
@@ -675,7 +724,10 @@ async fn rules_a_ruling_may_change(
         // search too: a wider page only adds rows further away. Without
         // meaning ranks (no hybrid search), a round whose nameable rows are
         // all beyond the floor ends it.
-        let nothing_closer = match &closest {
+        // Meaning rank orders rows by straight-line distance, which matches
+        // cosine order only for unit-length vectors; other embedders keep
+        // the plainer rule.
+        let nothing_closer = match closest.as_ref().filter(|_| unit_query) {
             Some(id) => !distances.get(id).is_some_and(|&x| x <= RULING_MAX_DISTANCE),
             None => nameable_in_round > 0 && eligible_in_round == 0,
         };

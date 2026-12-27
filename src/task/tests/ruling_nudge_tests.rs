@@ -1121,6 +1121,7 @@ struct HeldTurnSearchStore {
     search_calls: Arc<std::sync::atomic::AtomicUsize>,
     fail_on_search_call: Option<usize>,
     canned_search: Option<Vec<SearchResult>>,
+    canned_distances: Option<HashMap<String, f32>>,
 }
 
 impl HeldTurnSearchStore {
@@ -1135,6 +1136,7 @@ impl HeldTurnSearchStore {
             search_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fail_on_search_call: None,
             canned_search: None,
+            canned_distances: None,
         }
     }
 
@@ -1150,6 +1152,16 @@ impl HeldTurnSearchStore {
 
     fn with_canned_search(mut self, results: Vec<SearchResult>) -> Self {
         self.canned_search = Some(results);
+        self
+    }
+
+    fn with_canned_distances(mut self, distances: &[(&str, f32)]) -> Self {
+        self.canned_distances = Some(
+            distances
+                .iter()
+                .map(|(id, d)| (id.to_string(), *d))
+                .collect(),
+        );
         self
     }
 }
@@ -1307,6 +1319,13 @@ impl VectorStore for HeldTurnSearchStore {
         ids: &[String],
         vector: &[f32],
     ) -> anyhow::Result<Option<HashMap<String, f32>>> {
+        if let Some(distances) = &self.canned_distances {
+            return Ok(Some(
+                ids.iter()
+                    .filter_map(|id| distances.get(id).map(|d| (id.clone(), *d)))
+                    .collect(),
+            ));
+        }
         if let Some(canned) = &self.canned_search {
             return Ok(Some(
                 canned
@@ -1507,4 +1526,89 @@ async fn ruling_nudge_does_not_let_an_unreadable_row_take_a_surplus_slot() {
         rows.iter().all(|r| r.id == "readable"),
         "no unreadable row is named: {rows:?}"
     );
+}
+
+/// StubEmbedder scaled to unit length, as real embedding models return.
+struct UnitEmbedder;
+
+#[async_trait::async_trait]
+impl Embedder for UnitEmbedder {
+    async fn embed(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+        let v = StubEmbedder.embed(text).await?;
+        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        Ok(v.into_iter().map(|x| x / n).collect())
+    }
+    fn dimensions(&self) -> usize {
+        4
+    }
+}
+
+/// A search result the hybrid search ranked `rank` by meaning.
+fn ranked(id: &str, memory_type: &str, rank: usize) -> SearchResult {
+    let mut r = canned_ruling_result(id, memory_type, "Ship releases after review");
+    r.evidence = Some(vec![crate::traits::SearchEvidence {
+        kind: crate::traits::EvidenceKind::DirectMatch,
+        path: Vec::new(),
+        explanation: String::new(),
+        derivation: vec![format!("{}{rank}", crate::traits::MEANING_RANK_PREFIX)],
+    }]);
+    r
+}
+
+/// The first page holds only far rules and a close decision; the close rule
+/// comes in the wider round. The closest row by meaning is within the floor,
+/// so the search widens and names the rule (the rule "stop when every
+/// nameable row is far" would have stopped after one round).
+#[tokio::test]
+async fn ruling_nudge_widens_past_far_rules_while_a_close_row_exists() {
+    let inner = store_with_namespace("MyProj").await;
+    let mut canned = vec![ranked("near-decision", "decision", 1)];
+    let mut distances = vec![("near-decision", 0.05f32), ("close-rule", 0.06)];
+    let far: Vec<String> = (0..RULING_SEARCH_FETCH - 1)
+        .map(|i| format!("far-rule-{i}"))
+        .collect();
+    for (i, id) in far.iter().enumerate() {
+        canned.push(ranked(id, "rule", 10 + i));
+        distances.push((id.as_str(), 0.9));
+    }
+    canned.push(ranked("close-rule", "rule", 2));
+    let double = HeldTurnSearchStore::new(inner, false, false)
+        .with_canned_search(canned)
+        .with_canned_distances(&distances);
+    let calls = Arc::clone(&double.search_calls);
+    let store: Arc<dyn VectorStore> = Arc::new(double);
+    let emb: Arc<dyn Embedder> = Arc::new(UnitEmbedder);
+    let note = "Owner: no need to wait for fork CI; builds are slow";
+    let rows = ruling_candidates(&emb, &store, "MyProj", Some(note), None, ruling_deadline())
+        .await
+        .expect("a ruling note");
+    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["close-rule"], "{ids:?}");
+    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
+
+/// When the closest row by meaning is beyond the floor, nothing in the
+/// namespace is within it: the search ends after one round.
+#[tokio::test]
+async fn ruling_nudge_stops_after_one_round_when_the_closest_row_is_far() {
+    let inner = store_with_namespace("MyProj").await;
+    let mut canned = vec![ranked("far-decision", "decision", 1)];
+    let mut distances = vec![("far-decision", 0.6f32)];
+    let ids: Vec<String> = (0..30).map(|i| format!("far-rule-{i}")).collect();
+    for (i, id) in ids.iter().enumerate() {
+        canned.push(ranked(id, "rule", 2 + i));
+        distances.push((id.as_str(), 0.9));
+    }
+    let double = HeldTurnSearchStore::new(inner, false, false)
+        .with_canned_search(canned)
+        .with_canned_distances(&distances);
+    let calls = Arc::clone(&double.search_calls);
+    let store: Arc<dyn VectorStore> = Arc::new(double);
+    let emb: Arc<dyn Embedder> = Arc::new(UnitEmbedder);
+    let note = "Owner: no need to wait for fork CI; builds are slow";
+    let rows = ruling_candidates(&emb, &store, "MyProj", Some(note), None, ruling_deadline())
+        .await
+        .expect("a ruling note");
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
