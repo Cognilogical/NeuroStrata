@@ -20,9 +20,12 @@ mod receipt_renewal;
 pub use receipt_renewal::record_tool_receipt_renewing_in;
 pub mod resolve;
 pub mod routing;
+mod rule_reread;
 mod ruling_text;
 pub mod session_events;
 
+pub(crate) use rule_reread::GoldenRule;
+use rule_reread::{reread_public_golden_rules, RereadRules};
 use ruling_text::ruling_nudge;
 #[cfg(test)]
 use ruling_text::{ruling_preview, RULING_ID_MAX_CHARS};
@@ -1872,17 +1875,19 @@ pub async fn collect_golden_rules_public_noting_failure(
 ) -> (Vec<SearchResult>, Option<String>) {
     let (global_rows, proj_rows, note) =
         read_golden_rule_rows_noting_failure(store, namespace, local_memories).await;
-    (golden_rules_among_public(global_rows, proj_rows), note)
+    let rules = golden_rules_among_public(namespace, global_rows, proj_rows);
+    (rules.into_iter().map(|g| g.rule).collect(), note)
 }
 
-/// Fallible public-only Golden Rules read. `local_memories` lets a caller
-/// reuse a namespace listing it already holds; a failed `global` read is
-/// returned rather than mistaken for an empty rule set.
+/// Fallible public-only Golden Rules read, each rule with the namespace it
+/// was read from. `local_memories` lets a caller reuse a namespace listing it
+/// already holds; a failed `global` read is returned rather than mistaken for
+/// an empty rule set.
 pub(crate) async fn try_collect_golden_rules_public_with_local(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
-) -> anyhow::Result<Vec<SearchResult>> {
+) -> anyhow::Result<Vec<GoldenRule>> {
     let global_rows: Vec<SearchResult> = match local_memories {
         Some(slice) if namespace == "global" => slice.to_vec(),
         _ => store.list("global", None, None).await?,
@@ -1892,13 +1897,13 @@ pub(crate) async fn try_collect_golden_rules_public_with_local(
         Some(slice) => slice.to_vec(),
         None => store.list_pinned(namespace).await?,
     };
-    Ok(golden_rules_among_public(global_rows, proj_rows))
+    Ok(golden_rules_among_public(namespace, global_rows, proj_rows))
 }
 
 pub(crate) async fn try_collect_golden_rules_public(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
-) -> anyhow::Result<Vec<SearchResult>> {
+) -> anyhow::Result<Vec<GoldenRule>> {
     try_collect_golden_rules_public_with_local(store, namespace, None).await
 }
 
@@ -2079,12 +2084,15 @@ fn golden_rules_among(
     out
 }
 
-/// Public-only Golden Rules: unrestricted or wildcard ACL only.
+/// Public-only Golden Rules: unrestricted or wildcard ACL only. Each rule
+/// carries the namespace it was read from: `"global"` for `global_rows`,
+/// `namespace` for `proj_rows`.
 fn golden_rules_among_public(
+    namespace: &str,
     global_rows: Vec<SearchResult>,
     proj_rows: Vec<SearchResult>,
-) -> Vec<SearchResult> {
-    let mut out: Vec<SearchResult> = Vec::new();
+) -> Vec<GoldenRule> {
+    let mut out: Vec<GoldenRule> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     for r in global_rows {
@@ -2092,7 +2100,10 @@ fn golden_rules_among_public(
             continue;
         }
         if qualifies_as_golden_rule("global", &r.payload) && seen_ids.insert(r.id.clone()) {
-            out.push(r);
+            out.push(GoldenRule {
+                namespace: "global".to_string(),
+                rule: r,
+            });
         }
     }
 
@@ -2101,11 +2112,15 @@ fn golden_rules_among_public(
             continue;
         }
         if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
-            out.push(r);
+            out.push(GoldenRule {
+                namespace: namespace.to_string(),
+                rule: r,
+            });
         }
     }
 
     out.sort_by(|a, b| {
+        let (a, b) = (&a.rule, &b.rule);
         let a_pin = is_pinned_memory(&a.payload.metadata);
         let b_pin = is_pinned_memory(&b.payload.metadata);
         let a_not_guard = a.payload.memory_type != "guard_rule";
@@ -2116,7 +2131,7 @@ fn golden_rules_among_public(
             .then_with(|| natural_cmp_id(&a.id, &b.id))
     });
     let mut seen_content: HashSet<String> = HashSet::new();
-    out.retain(|r| seen_content.insert(r.payload.content.trim().to_string()));
+    out.retain(|g| seen_content.insert(g.rule.payload.content.trim().to_string()));
     out
 }
 
@@ -3637,7 +3652,7 @@ fn persist_session_file_dropping_stale(
     persist_session_file_classified(
         project_root,
         namespace,
-        &[],
+        &RereadRules::default(),
         active_task,
         &scan,
         stale_observed_at,
@@ -3648,7 +3663,7 @@ fn persist_session_file_dropping_stale(
 fn persist_session_file_classified(
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: &[SearchResult],
+    rules: &RereadRules,
     active_task: Option<(&str, &MemoryPayload)>,
     scan: &SessionClaimScan,
     stale_observed_at: Option<i64>,
@@ -3686,7 +3701,18 @@ fn persist_session_file_classified(
             return;
         }
     };
-    let mut active: Map<String, Value> = read_session_object(&session_path).unwrap_or_default();
+    let existing = read_session_object(&session_path);
+    // A rule whose re-read failed is kept only as the file already holds it;
+    // with no readable file to take it from, the file is left as it is.
+    let Some(golden_rules) = rules.resolve(existing.as_ref()) else {
+        tracing::warn!(
+            operation = "persist_active_session",
+            path = %session_path.display(),
+            "could not re-verify Golden Rules and the session file names none to keep; leaving it as it is"
+        );
+        return;
+    };
+    let mut active: Map<String, Value> = existing.unwrap_or_default();
 
     active.insert("namespace".to_string(), json!(namespace));
     let mut claims = take_session_claims(&mut active);
@@ -3966,7 +3992,8 @@ fn persist_session_file_classified(
 
     // Named sections within one byte budget: the handoff note first, then the
     // Golden Rules: whole rules while they fit, then the ids of the rest.
-    let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), golden_rules);
+    let plain_rules: Vec<SearchResult> = golden_rules.iter().map(|g| g.rule.clone()).collect();
+    let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), &plain_rules);
     match handoff_note {
         Some(note) => {
             active.insert("handoff_note".to_string(), json!(note));
@@ -3976,6 +4003,10 @@ fn persist_session_file_classified(
         }
     }
     active.insert("golden_rules".to_string(), json!(golden_strings));
+    active.insert(
+        rule_reread::GOLDEN_RULE_SOURCES_KEY.to_string(),
+        rule_reread::sources_value(&golden_rules),
+    );
 
     // Daemon-issued attestation: binds this session file to namespace/session/root
     // so a planted file cannot authorize End/Compact (#746). It carries an
@@ -5488,81 +5519,6 @@ async fn revalidated_refresh_write(
     inactive
 }
 
-/// Re-read the Golden Rule rows just before the shared session file is
-/// saved: a rule restricted, retired or no longer qualifying since it was
-/// collected must not be written into `.NeuroStrata/active_session.json`.
-async fn revalidate_public_golden_rules(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    golden_rules: &[SearchResult],
-) -> Vec<SearchResult> {
-    if golden_rules.is_empty() {
-        return Vec::new();
-    }
-    let ids: Vec<String> = golden_rules.iter().map(|r| r.id.clone()).collect();
-    let mut kept: std::collections::HashMap<String, MemoryPayload> =
-        std::collections::HashMap::new();
-    match store.get_many(&["global"], &ids).await {
-        Ok(rows) => {
-            for (id, payload) in rows {
-                let public_active = is_active_golden_payload(&payload)
-                    && !crate::rebac::is_restricted(&payload.metadata);
-                let qualifies = is_pinned_memory(&payload.metadata)
-                    || payload.memory_type == "rule"
-                    || payload.memory_type == "guard_rule"
-                    || is_rule_prefixed_content(&payload.content);
-                if public_active && qualifies {
-                    kept.insert(id, payload);
-                }
-            }
-        }
-        Err(err) => {
-            tracing::warn!(
-                namespace = %namespace,
-                error = %err,
-                "could not re-verify Golden Rules; writing the session file without them"
-            );
-            return Vec::new();
-        }
-    }
-    if namespace != "global" {
-        match store.get_many(&[namespace], &ids).await {
-            Ok(rows) => {
-                for (id, payload) in rows {
-                    let public_active = is_active_golden_payload(&payload)
-                        && !crate::rebac::is_restricted(&payload.metadata);
-                    if !kept.contains_key(&id)
-                        && public_active
-                        && is_pinned_memory(&payload.metadata)
-                    {
-                        kept.insert(id, payload);
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    namespace = %namespace,
-                    error = %err,
-                    "could not re-verify Golden Rules; writing the session file without them"
-                );
-                return Vec::new();
-            }
-        }
-    }
-    golden_rules
-        .iter()
-        .filter_map(|r| {
-            let payload = kept.get(&r.id)?;
-            Some(SearchResult {
-                id: r.id.clone(),
-                score: r.score,
-                payload: payload.clone(),
-                evidence: None,
-            })
-        })
-        .collect()
-}
-
 /// Run [`persist_session_file_dropping_stale`] on the blocking pool: the
 /// shared lock protocol may sleep through its bounded retry window, and an
 /// async caller must not block a runtime worker. The file lock itself is
@@ -5570,14 +5526,13 @@ async fn revalidate_public_golden_rules(
 async fn persist_active_session_file_async(
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: &[SearchResult],
+    rules: RereadRules,
     active_task: Option<(String, MemoryPayload)>,
     scan: SessionClaimScan,
     stale_observed_at: Option<i64>,
 ) {
     let root = project_root.to_path_buf();
     let namespace = namespace.to_string();
-    let rules = golden_rules.to_vec();
     if let Err(err) = tokio::task::spawn_blocking(move || {
         persist_session_file_classified(
             &root,
@@ -5613,14 +5568,15 @@ pub(crate) async fn refresh_active_session_file(
     store: &Arc<dyn VectorStore>,
     project_root: &std::path::Path,
     namespace: &str,
-    golden_rules: &[SearchResult],
+    golden_rules: &[GoldenRule],
     claimed: Option<(&str, &MemoryPayload)>,
     candidate: Option<&str>,
 ) {
     // Re-read the Golden Rule rows just before saving: a rule restricted,
     // retired or no longer qualifying since it was collected must not be
-    // written into the shared file.
-    let golden_rules = revalidate_public_golden_rules(store, namespace, golden_rules).await;
+    // written into the shared file. A namespace whose read fails keeps the
+    // rules the file already holds for it, resolved under the file lock.
+    let golden_rules = reread_public_golden_rules(store, namespace, golden_rules).await;
     // Read the registry root before taking the file lock: a slow store must
     // not extend the lock's hold, and the root is needed for the cross-checkout
     // guard below.
@@ -5697,7 +5653,7 @@ pub(crate) async fn refresh_active_session_file(
             persist_active_session_file_async(
                 project_root,
                 namespace,
-                &golden_rules,
+                golden_rules,
                 Some((claimed_id.to_string(), payload)),
                 scan.clone(),
                 stale_observed_at,
@@ -5788,7 +5744,7 @@ pub(crate) async fn refresh_active_session_file(
     persist_active_session_file_async(
         project_root,
         namespace,
-        &golden_rules,
+        golden_rules,
         fresh,
         scan,
         stale_observed_at,
@@ -18577,6 +18533,8 @@ mod tests {
     /// The pre-push hook's `--pushed` leg, run through Git's bash against a
     /// stub `neurostrata-mcp` that logs every call.
     mod pre_push_hook_pushed;
+    /// The Golden Rule re-read before the session file is saved.
+    mod rule_reread_tests;
 
     /// A store whose `namespace` already holds one rule, so the namespace
     /// exists for task_create's existence check.
@@ -31509,8 +31467,8 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            golden.iter().any(|r| r.id == "public-refresh")
-                && golden.iter().any(|r| r.id == "secret-refresh"),
+            golden.iter().any(|g| g.rule.id == "public-refresh")
+                && golden.iter().any(|g| g.rule.id == "secret-refresh"),
             "both rules must be collected before restriction: {golden:?}"
         );
 
@@ -35136,7 +35094,7 @@ mod tests {
         super::persist_session_file_classified(
             root.path(),
             "NeuroStrata",
-            &[],
+            &super::RereadRules::default(),
             None,
             &super::SessionClaimScan {
                 stale: Vec::new(),
@@ -46794,6 +46752,12 @@ mod tests {
         /// Fail the next `reconcile_contains_parents` call once, then forward.
         fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool,
         fail_get_id: Option<String>,
+        /// Fail every `get_many` that reads this namespace.
+        fail_get_many_namespace: Option<String>,
+        /// A `(namespace, id, payload)` row `get_many` returns for that
+        /// namespace when asked for that id, as a store holding the same id
+        /// in two namespaces would.
+        get_many_twin: Option<(String, String, MemoryPayload)>,
         fail_namespaces: bool,
         /// Fail every vector search.
         fail_search: bool,
@@ -46826,6 +46790,8 @@ mod tests {
                 fail_task_rows: false,
                 fail_reconcile_contains_parents_once: std::sync::atomic::AtomicBool::new(false),
                 fail_get_id: None,
+                fail_get_many_namespace: None,
+                get_many_twin: None,
                 fail_namespaces: false,
                 fail_search: false,
                 fail_doctor_state_upsert: false,
@@ -46990,6 +46956,31 @@ mod tests {
                 anyhow::bail!("injected get failure");
             }
             self.inner.get(namespace, id).await
+        }
+        /// The trait's default row-by-row read, so `fail_get_id` still
+        /// applies, plus the two `get_many` switches.
+        async fn get_many(
+            &self,
+            namespaces: &[&str],
+            ids: &[String],
+        ) -> anyhow::Result<Vec<(String, MemoryPayload)>> {
+            let mut out = Vec::new();
+            for namespace in namespaces {
+                if self.fail_get_many_namespace.as_deref() == Some(*namespace) {
+                    anyhow::bail!("injected get_many failure");
+                }
+                if let Some((ns, id, payload)) = &self.get_many_twin {
+                    if ns == namespace && ids.contains(id) {
+                        out.push((id.clone(), payload.clone()));
+                    }
+                }
+                for id in ids {
+                    if let Some((_, payload)) = self.get(namespace, id).await? {
+                        out.push((id.clone(), payload));
+                    }
+                }
+            }
+            Ok(out)
         }
         async fn relocate(
             &self,
