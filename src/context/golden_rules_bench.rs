@@ -165,7 +165,7 @@ async fn seed_synth(store: &Arc<dyn VectorStore>) {
 
 /// The trigger's metadata keys in rank order: what "held" means.
 async fn ranked_meta_keys(store: &Arc<dyn VectorStore>, ns: &str) -> Vec<String> {
-    crate::task::try_collect_golden_rules_public(store, ns)
+    crate::task::try_collect_golden_rules_shown(store, ns, crate::task::GoldenReader::Public)
         .await
         .expect("collect")
         .iter()
@@ -566,12 +566,16 @@ async fn golden_rules_latency_bench() {
         .await
         .expect("read template")
         .expect("template row");
-    let synth_entries: Vec<Value> = crate::task::try_collect_golden_rules_public(&store, SYNTH_NS)
-        .await
-        .expect("collect")
-        .iter()
-        .map(|r| golden_rule_entry(r, false))
-        .collect();
+    let synth_entries: Vec<Value> = crate::task::try_collect_golden_rules_shown(
+        &store,
+        SYNTH_NS,
+        crate::task::GoldenReader::Public,
+    )
+    .await
+    .expect("collect")
+    .iter()
+    .map(|r| golden_rule_entry(r, false))
+    .collect();
     let mut claim_ratio_max: f64 = 0.0;
     let mut ledger_peak: usize = 0;
     let n = synth_keys.len();

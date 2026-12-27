@@ -1,7 +1,5 @@
 use super::*;
 
-use super::*;
-
 fn rule(id: &str, content: &str) -> SearchResult {
     SearchResult {
         id: id.to_string(),

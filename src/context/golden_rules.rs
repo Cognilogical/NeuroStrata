@@ -720,7 +720,7 @@ mod plan_tests {
     }
 
     async fn rows(store: &Arc<dyn VectorStore>) -> Vec<SearchResult> {
-        crate::task::try_collect_golden_rules_public(store, NS)
+        crate::task::try_collect_golden_rules_shown(store, NS, crate::task::GoldenReader::Public)
             .await
             .expect("collect")
     }
