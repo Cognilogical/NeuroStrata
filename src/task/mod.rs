@@ -343,8 +343,9 @@ fn ruling_query(note: &str) -> String {
 /// The note's sentences, trimmed and non-empty, as the ruling search reads
 /// them. Lines are joined into logical lines first: a line continues the
 /// one before when it starts in lower case after a line that did not end a
-/// sentence, and neither line reads as a ruling on its own, or when the line
-/// before ends right
+/// sentence and the line so far is not a ruling, unless this line is itself
+/// a ruling and the line before does not end in a comma (so "X,\nthe owner
+/// said." keeps X), or when the line before ends right
 /// at a marker that needs an object ("Owner wants", "No need to"). A ruling
 /// wrapped mid-clause after its object began ("Owner wants to require" /
 /// "CI checks") keeps only its first line. Each logical line is split at `.`,
@@ -361,7 +362,9 @@ fn note_sentences(note: &str) -> Vec<&str> {
     // The previous physical line and whether it reads as a ruling: each line
     // is scanned once, so a long note costs time linear in its length.
     let mut prev_line = "";
-    let mut prev_is_ruling = false;
+    // Whether the logical line built so far reads as a ruling, carried
+    // across joins ("No need to" + "rerun CI" is one).
+    let mut logical_is_ruling = false;
     let mut offset = 0;
     for line in note.split_inclusive('\n') {
         let start = offset;
@@ -375,20 +378,25 @@ fn note_sentences(note: &str) -> Vec<&str> {
             continue;
         }
         let is_ruling = !crate::task::intent::detect_ruling_signals(text).is_empty();
+        let open_marker = ends_at_open_marker(prev_line);
         let joins = !blank_before
             && !lines.is_empty()
             && ((text.starts_with(|c: char| c.is_lowercase())
                 && !prev_line.ends_with(['.', '!', '?', ';', ':'])
-                && !prev_is_ruling
-                && !is_ruling)
-                || ends_at_open_marker(prev_line));
+                && !logical_is_ruling
+                && (!is_ruling || prev_line.ends_with(',')))
+                || open_marker);
         match lines.last_mut() {
             Some(last) if joins => last.1 = offset,
             _ => lines.push((start, offset, paragraph)),
         }
+        logical_is_ruling = if joins {
+            logical_is_ruling || is_ruling || open_marker
+        } else {
+            is_ruling
+        };
         blank_before = false;
         prev_line = text;
-        prev_is_ruling = is_ruling;
     }
     let mut out = Vec::new();
     let mut k = 0;
@@ -629,12 +637,9 @@ async fn ruling_distances(
 }
 
 /// The rows a ruling note may change: up to four times
-/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the ruling clauses
-/// ([`ruling_query`]), each within [`RULING_MAX_DISTANCE`] of them.
-/// F0453 contract: when hybrid search is unavailable, this falls back to a
-/// vector-only search, and as that backend cannot measure distance it names
-/// nothing ([`ruling_distances`]).
-/// that [`ruling_may_name`] accepts, in the search's own order, de-duplicated
+/// [`RULING_RELATED_LIMIT`] rows of the hybrid search on the ruling sentences
+/// ([`ruling_query`]) that [`ruling_may_name`] accepts and that lie within
+/// [`RULING_MAX_DISTANCE`] of them, in the search's own order, de-duplicated
 /// across widening rounds. The surplus lets the re-read backfill rows a
 /// candidate lost after the search. A row the caller may not read is dropped
 /// here, so it never uses up a surplus slot. The search widens until it holds
@@ -642,6 +647,9 @@ async fn ruling_distances(
 /// [`RULING_SEARCH_FETCH_MAX`]; a later round's hard error keeps earlier
 /// rounds' rows, and at `deadline` it likewise keeps what it found, but
 /// with nothing found at all an error or timeout is an error.
+/// F0453 contract: when hybrid search is unavailable, this falls back to a
+/// vector-only search; a store that cannot measure distance names nothing
+/// ([`ruling_distances`]).
 async fn rules_a_ruling_may_change(
     emb: &Arc<dyn Embedder>,
     store: &Arc<dyn VectorStore>,

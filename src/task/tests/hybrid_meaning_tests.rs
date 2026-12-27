@@ -480,6 +480,29 @@ fn ruling_query_keeps_a_lower_case_ruling_line_on_its_own() {
     );
 }
 
+/// A ruling joined across an open marker stays a ruling, so the status lines
+/// after it stay out.
+#[test]
+fn ruling_query_keeps_status_out_after_a_wrapped_ruling() {
+    assert_eq!(
+        ruling_query("No need to\nrerun CI\nrebased on main, database migration finished"),
+        "No need to\nrerun CI"
+    );
+    assert_eq!(
+        ruling_query("Owner wants\nsigned releases\nmigration completed"),
+        "Owner wants\nsigned releases"
+    );
+}
+
+/// A wrapped attribution after a comma keeps the subject.
+#[test]
+fn ruling_query_keeps_the_subject_of_a_wrapped_attribution() {
+    assert_eq!(
+        ruling_query("Require signed releases,\nthe owner said."),
+        "Require signed releases,\nthe owner said."
+    );
+}
+
 /// A long note of joined lower-case lines is read in linear time.
 #[test]
 fn note_sentences_reads_a_long_joined_note_quickly() {
