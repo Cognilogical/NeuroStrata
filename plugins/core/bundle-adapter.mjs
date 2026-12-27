@@ -13,8 +13,15 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  watch,
+  writeFileSync
+} from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -703,34 +710,201 @@ function identityLines(text, originalLineOffset = 0) {
   })
 }
 
+function localModuleSyntax(text, modulePath) {
+  const tokens = tokenize(text)
+  const removals = []
+  const requests = []
+  const importedNames = new Set()
+  const localPath = (specifier) => {
+    if (!specifier.startsWith('./') && !specifier.startsWith('../')) return null
+    const resolved = resolve(dirname(modulePath), specifier)
+    return existsSync(resolved) ? resolved : null
+  }
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]
+    if (token.depth !== 0 || token.value !== 'import') continue
+    if (tokens[index + 1]?.value === '(' || tokens[index + 1]?.value === '.')
+      continue
+    let cursor = index + 1
+    if (tokens[cursor]?.kind === 'string') {
+      const resolved = localPath(tokens[cursor].value)
+      if (resolved) {
+        removals.push({
+          start: token.start,
+          end: statementEnd(tokens, cursor)
+        })
+        requests.push(resolved)
+      }
+      continue
+    }
+    let fromIndex = -1
+    for (; cursor < tokens.length; cursor += 1) {
+      if (tokens[cursor].depth === 0 && tokens[cursor].value === ';') break
+      if (
+        tokens[cursor].value === 'from' &&
+        tokens[cursor + 1]?.kind === 'string'
+      ) {
+        fromIndex = cursor
+        break
+      }
+    }
+    if (fromIndex === -1) continue
+    const resolved = localPath(tokens[fromIndex + 1].value)
+    if (!resolved) continue
+    removals.push({
+      start: token.start,
+      end: statementEnd(tokens, fromIndex + 2)
+    })
+    requests.push(resolved)
+    let inBraces = false
+    for (let nameIndex = index + 1; nameIndex < fromIndex; nameIndex += 1) {
+      const nameToken = tokens[nameIndex]
+      if (nameToken.value === '{') inBraces = true
+      else if (nameToken.value === '}') inBraces = false
+      else if (
+        inBraces &&
+        nameToken.kind === 'identifier' &&
+        nameToken.value !== 'type' &&
+        nameToken.value !== 'as'
+      )
+        importedNames.add(nameToken.value)
+    }
+  }
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]
+    if (token.depth !== 0 || token.value !== 'export') continue
+    let cursor = index + 1
+    if (tokens[cursor]?.value === 'type') cursor += 1
+    if (tokens[cursor]?.value !== '{' && tokens[cursor]?.value !== '*') continue
+    let fromIndex = -1
+    for (let scan = cursor; scan < tokens.length; scan += 1) {
+      if (tokens[scan].depth === 0 && tokens[scan].value === ';') break
+      if (
+        tokens[scan].value === 'from' &&
+        tokens[scan + 1]?.kind === 'string'
+      ) {
+        fromIndex = scan
+        break
+      }
+    }
+    if (fromIndex !== -1) {
+      const resolved = localPath(tokens[fromIndex + 1].value)
+      if (!resolved) continue
+      removals.push({
+        start: token.start,
+        end: statementEnd(tokens, fromIndex + 2)
+      })
+      requests.push(resolved)
+      continue
+    }
+    if (tokens[cursor]?.value !== '{') continue
+    const names = []
+    let depth = 0
+    for (let nameIndex = cursor; nameIndex < tokens.length; nameIndex += 1) {
+      const nameToken = tokens[nameIndex]
+      if (nameToken.value === '{') {
+        depth += 1
+        continue
+      }
+      if (nameToken.value === '}') {
+        depth -= 1
+        if (depth === 0) break
+        continue
+      }
+      if (
+        depth === 1 &&
+        nameToken.kind === 'identifier' &&
+        nameToken.value !== 'type' &&
+        nameToken.value !== 'as'
+      )
+        names.push(nameToken.value)
+    }
+    if (names.some((name) => importedNames.has(name))) {
+      removals.push({
+        start: token.start,
+        end: statementEnd(tokens, cursor)
+      })
+    }
+  }
+  return { removals, requests }
+}
+
+function shiftLines(lines, sourceOffset, nameOffset) {
+  return lines.map((line) =>
+    line.map((segment) => {
+      const mapped = [...segment]
+      if (mapped.length >= 4) mapped[1] += sourceOffset
+      if (mapped.length === 5) mapped[4] += nameOffset
+      return mapped
+    })
+  )
+}
+
+function combineCoreFragments(fragments) {
+  let text = ''
+  const lines = []
+  const names = []
+  const sources = []
+  const sourcesContent = []
+  for (let index = 0; index < fragments.length; index += 1) {
+    const fragment = fragments[index]
+    let partText = fragment.text
+    let partLines = fragment.lines
+    if (!/[\r\n]$/.test(partText)) {
+      partText += '\n'
+      partLines = [...partLines, []]
+    }
+    if (index < fragments.length - 1) partLines = partLines.slice(0, -1)
+    const sourceOffset = sources.length
+    const nameOffset = names.length
+    lines.push(...shiftLines(partLines, sourceOffset, nameOffset))
+    names.push(...fragment.names)
+    sources.push(...fragment.sources)
+    sourcesContent.push(...fragment.sourcesContent)
+    text += partText
+  }
+  return { text, lines, names, sources, sourcesContent }
+}
+
+function collectCoreModule(filePath, visited) {
+  visited.add(filePath)
+  const map = readSourceMap(`${filePath}.map`)
+  const text = readFileSync(filePath, 'utf8')
+  const syntax = localModuleSyntax(text, filePath)
+  const parts = []
+  for (const request of syntax.requests) {
+    if (visited.has(request)) continue
+    parts.push(collectCoreModule(request, visited))
+  }
+  const root =
+    filePath === join(coreDir, 'dist/index.js') ||
+    filePath === join(coreDir, 'dist/index.d.ts')
+  const declarations = filePath.endsWith('.d.ts')
+  const rawLines = splitLines(text)
+  const stripped = removeRanges(text, map.lines, [
+    ...syntax.removals,
+    ...(root ? coreDefaultRanges(text, declarations) : []),
+    ...sourceMapCommentRanges(text, rawLines)
+  ])
+  const sourceName = root
+    ? 'index.ts'
+    : basename(filePath)
+        .replace(/\.d\.ts$/, '.ts')
+        .replace(/\.js$/, '.ts')
+  const fragment = {
+    text: stripped.text,
+    lines: stripped.lines,
+    names: map.names,
+    sources: [`../../core/${sourceName}`],
+    sourcesContent: [map.source]
+  }
+  return combineCoreFragments([...parts, fragment])
+}
+
 function prepareCore() {
-  const jsMap = readSourceMap(join(coreDir, 'dist/index.js.map'))
-  const dtsMap = readSourceMap(join(coreDir, 'dist/index.d.ts.map'))
-  const jsText = readFileSync(join(coreDir, 'dist/index.js'), 'utf8')
-  const dtsText = readFileSync(join(coreDir, 'dist/index.d.ts'), 'utf8')
-  const jsLines = splitLines(jsText)
-  const dtsLines = splitLines(dtsText)
-  const js = removeRanges(jsText, jsMap.lines, [
-    ...coreDefaultRanges(jsText, false),
-    ...sourceMapCommentRanges(jsText, jsLines)
-  ])
-  const dts = removeRanges(dtsText, dtsMap.lines, [
-    ...coreDefaultRanges(dtsText, true),
-    ...sourceMapCommentRanges(dtsText, dtsLines)
-  ])
   return {
-    js: {
-      text: js.text,
-      lines: remapLines(js.lines, 0, 0),
-      names: jsMap.names
-    },
-    dts: {
-      text: dts.text,
-      lines: remapLines(dts.lines, 0, 0),
-      names: dtsMap.names
-    },
-    jsSource: jsMap.source,
-    dtsSource: dtsMap.source
+    js: collectCoreModule(join(coreDir, 'dist/index.js'), new Set()),
+    dts: collectCoreModule(join(coreDir, 'dist/index.d.ts'), new Set())
   }
 }
 
@@ -799,7 +973,7 @@ function appendSourceMapComment(text, lines, file) {
   return { text: `${text}\n${comment}\n`, lines: [...lines, []] }
 }
 
-function compose(core, shim, file, coreSource, shimSource) {
+function compose(core, shim, file, shimSource) {
   const separator =
     core.text === '' || core.text.endsWith('\n') || core.text.endsWith('\r')
       ? ''
@@ -811,22 +985,25 @@ function compose(core, shim, file, coreSource, shimSource) {
         ? core.lines.slice(0, -1)
         : core.lines
   const text = `${core.text}${separator}${shim.text}`
-  const lines = [...coreLines, ...remapLines(shim.lines, 1, core.names.length)]
+  const lines = [
+    ...coreLines,
+    ...remapLines(shim.lines, core.sources.length, core.names.length)
+  ]
   const withComment = appendSourceMapComment(text, lines, `${file}.map`)
   return {
     text: withComment.text,
     map: JSON.stringify({
       version: 3,
       file,
-      sources: ['../../core/index.ts', '../index.ts'],
-      sourcesContent: [coreSource, shimSource],
+      sources: [...core.sources, '../index.ts'],
+      sourcesContent: [...core.sourcesContent, shimSource],
       names: [...core.names, ...shim.names],
       mappings: encodeMappings(withComment.lines)
     })
   }
 }
 
-function composeDeclarations(core, shim, coreSource, shimSource) {
+function composeDeclarations(core, shim, shimSource) {
   const separator =
     core.text === '' || core.text.endsWith('\n') || core.text.endsWith('\r')
       ? ''
@@ -838,15 +1015,18 @@ function composeDeclarations(core, shim, coreSource, shimSource) {
         ? core.lines.slice(0, -1)
         : core.lines
   const text = `${core.text}${separator}${shim.text}`
-  const lines = [...coreLines, ...remapLines(shim.lines, 1, core.names.length)]
+  const lines = [
+    ...coreLines,
+    ...remapLines(shim.lines, core.sources.length, core.names.length)
+  ]
   const withComment = appendSourceMapComment(text, lines, 'index.d.ts.map')
   return {
     text: withComment.text,
     map: JSON.stringify({
       version: 3,
       file: 'index.d.ts',
-      sources: ['../../core/index.ts', '../index.ts'],
-      sourcesContent: [coreSource, shimSource],
+      sources: [...core.sources, '../index.ts'],
+      sourcesContent: [...core.sourcesContent, shimSource],
       names: [...core.names, ...shim.names],
       mappings: encodeMappings(withComment.lines)
     })
@@ -874,13 +1054,8 @@ function buildArtifacts(adapterDir, compiledAdapter) {
     }
   }
 
-  const js = compose(core.js, shim.js, 'index.js', core.jsSource, shim.jsSource)
-  const dts = composeDeclarations(
-    core.dts,
-    shim.dts,
-    core.dtsSource,
-    shim.dtsSource
-  )
+  const js = compose(core.js, shim.js, 'index.js', shim.jsSource)
+  const dts = composeDeclarations(core.dts, shim.dts, shim.dtsSource)
   return {
     'index.js': js.text,
     'index.js.map': js.map,

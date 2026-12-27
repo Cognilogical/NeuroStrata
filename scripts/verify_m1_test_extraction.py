@@ -47,9 +47,7 @@ DEFAULT_BATCH = (
     "wal_zero_record",
     "wal_semantic_loss",
     "wal_preservation",
-    "store_migration",
     "store_identity",
-    "ontology_projection_tx_tests",
 )
 
 CHECKS = ("S1", "S2", "S3", "S4", "S6", "S7")

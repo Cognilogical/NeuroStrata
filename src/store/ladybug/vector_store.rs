@@ -1287,22 +1287,34 @@ impl VectorStore for LadybugStore {
         // identities so a caller reading by qualified id sees the row its
         // qualified upsert actually wrote.
         let mut lookup_ids = ids.to_vec();
-        // Keep the caller's qualified id as the identity of the result: a
-        // qualified request resolved onto a legacy bare row must still come
-        // back under the id the caller asked for, or task cleanup cannot
-        // correlate the row with its task-block entry.
-        let mut requested_for: HashMap<String, String> = HashMap::new();
+        // Keep the caller's ids as the identity of the result: a qualified
+        // request resolved onto a legacy bare row must still come back under
+        // the id the caller asked for, or task cleanup cannot correlate the
+        // row with its task-block entry. A row asked for under both spellings
+        // comes back under each, so a caller checking either finds it. A
+        // failed alias lookup fails the read: a missing row would read as no
+        // row at all, and callers keep text for ids that name no row.
+        let mut requested_for: HashMap<String, Vec<String>> = HashMap::new();
         for id in ids {
+            requested_for
+                .entry(id.clone())
+                .or_default()
+                .push(id.clone());
             for namespace in &namespaces {
-                match self.resolve_legacy_alias(namespace, id).await {
-                    Ok(Some(aliased)) if aliased != *id => {
-                        requested_for.insert(aliased.clone(), id.clone());
+                if let Some(aliased) = self.resolve_legacy_alias(namespace, id).await? {
+                    if aliased != *id {
+                        requested_for
+                            .entry(aliased.clone())
+                            .or_default()
+                            .push(id.clone());
                         lookup_ids.push(aliased);
                     }
-                    Ok(_) => {}
-                    Err(error) => tracing::warn!("legacy alias lookup failed in get_many: {error}"),
                 }
             }
+        }
+        for spellings in requested_for.values_mut() {
+            spellings.sort();
+            spellings.dedup();
         }
         let mut seen = HashSet::new();
         lookup_ids.retain(|id| seen.insert(id.clone()));
@@ -1318,19 +1330,22 @@ impl VectorStore for LadybugStore {
                 let metadata_str = format!("{}", row[7]);
                 let metadata = parse_metadata_or_warn(&metadata_str, "metadata");
                 let stored_id = format!("{}", row[0]);
-                let returned_id = requested_for.get(&stored_id).cloned().unwrap_or(stored_id);
-                out.push((
-                    returned_id,
-                    MemoryPayload {
-                        content: format!("{}", row[1]),
-                        user_id: format!("{}", row[2]),
-                        memory_type: format!("{}", row[3]),
-                        agent_name: Some(format!("{}", row[4])),
-                        location: format!("{}", row[5]),
-                        location_lines: format!("{}", row[6]),
-                        metadata,
-                    },
-                ));
+                let payload = MemoryPayload {
+                    content: format!("{}", row[1]),
+                    user_id: format!("{}", row[2]),
+                    memory_type: format!("{}", row[3]),
+                    agent_name: Some(format!("{}", row[4])),
+                    location: format!("{}", row[5]),
+                    location_lines: format!("{}", row[6]),
+                    metadata,
+                };
+                let returned_ids = requested_for
+                    .get(&stored_id)
+                    .cloned()
+                    .unwrap_or_else(|| vec![stored_id]);
+                for returned_id in returned_ids {
+                    out.push((returned_id, payload.clone()));
+                }
             }
             Ok(out)
         })
@@ -1418,4 +1433,128 @@ impl VectorStore for LadybugStore {
         })
         .await
     }
+}
+
+#[cfg(test)]
+mod link_origin_tests;
+
+use lbug::Connection;
+
+/// Recheck a legacy-shaped address inside the write turn. The owner check can
+/// go stale when another caller deletes the row first; without this a write
+/// could recreate a row whose shape new writes refuse. The check is scoped to
+/// the namespace that asked: a same-id row owned elsewhere is a collision, not
+/// permission to update it.
+pub(super) fn legacy_row_still_present(
+    conn: &Connection,
+    namespace: &str,
+    id: &str,
+) -> Result<bool> {
+    let query = format!(
+        "MATCH (m:Memory {{id: '{}', namespace: '{}'}}) RETURN m LIMIT 1",
+        escape_ladybug_string(id),
+        escape_ladybug_string(namespace)
+    );
+    let mut result = conn.query(&query)?;
+    Ok(result.next().map(|r| r.row_result()).transpose()?.is_some())
+}
+
+impl crate::traits::AsAny for LadybugStore {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A zero vector of `dimensions` floats, decimal-formatted for the engine's
+/// `ARRAY_DISTANCE` binder (R16) -- the shape structural nodes store.
+pub(super) fn zero_vector_str(dimensions: usize) -> String {
+    format!("[{}]", vec!["0.0"; dimensions].join(","))
+}
+
+/// Materialises a stub `file` node for a `GOVERNS` target that does not exist
+/// yet (spec §3.2). The stub carries the legacy two-segment qualified id
+/// (`namespace::path`), so `logical_path_of` still recovers the bare path a
+/// rule names, and a later ingest replaces it. `ON CREATE` only: an existing
+/// node is never overwritten.
+pub(super) fn materialize_stub_file_node(
+    conn: &Connection,
+    namespace: &str,
+    declared: &str,
+    zero_vec: &str,
+) -> Result<String> {
+    // A declaration that names a directory carries a trailing slash (the same
+    // convention `KnownIds::resolve` already honours); an unindexed ancestor
+    // directory must materialise as `directory` so the graph-read's
+    // `AncestorDirectory` match finds it.
+    let is_directory = declared.ends_with('/');
+    let node_path = crate::parser::ingest::normalize_node_path(declared);
+    if node_path.is_empty() {
+        anyhow::bail!("cannot materialise a stub node for an empty path");
+    }
+    let stub_id = crate::parser::ingest::qualified_id(namespace, &node_path);
+    let safe_id = escape_ladybug_string(&stub_id);
+    let safe_ns = escape_ladybug_string(namespace);
+    let safe_location = escape_ladybug_string(&node_path);
+    // `#7`: never adopt an id a quarantined row already holds. The MERGE is
+    // keyed by id alone, so it would otherwise silently keep a recovery-only
+    // row as a live edge endpoint (and `ON CREATE` would not even run).
+    let quarantine_probe = format!(
+        "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' RETURN m.id LIMIT 1",
+        safe_id,
+        escape_ladybug_string(QUARANTINE_NAMESPACE)
+    );
+    if conn
+        .query(&quarantine_probe)?
+        .next()
+        .map(|r| r.row_result())
+        .transpose()?
+        .is_some()
+    {
+        anyhow::bail!(
+            "refusing to materialise stub '{stub_id}': that id belongs to a quarantined row"
+        );
+    }
+    let memory_type = if is_directory { "directory" } else { "file" };
+    let metadata = serde_json::json!({ "stub": true, "absolute_path": node_path });
+    let safe_metadata = escape_ladybug_string(&serde_json::to_string(&metadata)?);
+    let query = format!(
+        "MERGE (m:Memory {{id: '{}'}}) ON CREATE SET m.namespace = '{}', m.content = '', m.user_id = 'auto-ingestor', m.memory_type = '{}', m.agent_name = 'neurostrata-stub', m.location = '{}', m.location_lines = '', m.metadata = '{}', m.embedding = {}",
+        safe_id, safe_ns, memory_type, safe_location, safe_metadata, zero_vec
+    );
+    conn.query(&query)?;
+    Ok(stub_id)
+}
+
+/// Deletes stub nodes (`agent_name = 'neurostrata-stub'`) whose logical path is
+/// now held by the published generation, so a placeholder never shadows the
+/// real ingested node that replaced it.
+pub(super) fn retire_replaced_stubs(
+    conn: &Connection,
+    namespace: &str,
+    active_paths: &std::collections::HashSet<String>,
+) -> Result<usize> {
+    let query = format!(
+        "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.agent_name = 'neurostrata-stub' RETURN m.id",
+        escape_ladybug_string(namespace)
+    );
+    let rows = conn.query(&query)?;
+    let mut stubs = Vec::new();
+    for row in rows {
+        let row = row.row_result()?;
+        let id = format!("{}", row[0]);
+        let path = crate::parser::ingest::logical_path_of(&id);
+        if active_paths.contains(path) {
+            stubs.push(id);
+        }
+    }
+    let mut removed = 0usize;
+    for id in stubs {
+        let del = format!(
+            "MATCH (m:Memory {{id: '{}'}}) DETACH DELETE m",
+            escape_ladybug_string(&id)
+        );
+        conn.query(&del)?;
+        removed += 1;
+    }
+    Ok(removed)
 }

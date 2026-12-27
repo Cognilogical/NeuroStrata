@@ -27,7 +27,7 @@ jobs:
       # LBUG_VERSION pins the engine archive the lbug build script
       # downloads; keep it equal to the lbug crate version in Cargo.toml
       # and move it whenever that version changes.
-      LBUG_VERSION: '0.23.1'
+      LBUG_VERSION: '0.24.1'
     strategy:
       fail-fast: false
       matrix:
@@ -155,7 +155,8 @@ jobs:
         capability-ledger,
         staged-production,
         remediation-evals,
-        scripts
+        scripts,
+        source-size-ratchet
       ]
     runs-on: ubuntu-latest
     steps:
@@ -170,6 +171,7 @@ jobs:
           STAGED_PRODUCTION: ${{ needs['staged-production'].result }}
           REMEDIATION_EVALS: ${{ needs['remediation-evals'].result }}
           SCRIPTS: ${{ needs.scripts.result }}
+          SOURCE_SIZE_RATCHET: ${{ needs['source-size-ratchet'].result }}
         run: |
           set -euo pipefail
           failed=0
@@ -179,7 +181,8 @@ jobs:
             "capability-ledger=$CAPABILITY_LEDGER" \
             "staged-production=$STAGED_PRODUCTION" \
             "remediation-evals=$REMEDIATION_EVALS" \
-            "scripts=$SCRIPTS"; do
+            "scripts=$SCRIPTS" \
+            "source-size-ratchet=$SOURCE_SIZE_RATCHET"; do
             job="${entry%%=*}"
             result="${entry#*=}"
             if [ "$result" != "success" ]; then
@@ -200,7 +203,7 @@ jobs:
       # LBUG_VERSION pins the engine archive the lbug build script
       # downloads; keep it equal to the lbug crate version in Cargo.toml
       # and move it whenever that version changes.
-      LBUG_VERSION: '0.23.1'
+      LBUG_VERSION: '0.24.1'
     strategy:
       matrix:
         shard: [1, 2, 3, 4]
@@ -322,7 +325,7 @@ jobs:
       # LBUG_VERSION pins the engine archive the lbug build script
       # downloads; keep it equal to the lbug crate version in Cargo.toml
       # and move it whenever that version changes.
-      LBUG_VERSION: '0.23.1'
+      LBUG_VERSION: '0.24.1'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -429,7 +432,7 @@ jobs:
       # LBUG_VERSION pins the engine archive the lbug build script
       # downloads; keep it equal to the lbug crate version in Cargo.toml
       # and move it whenever that version changes.
-      LBUG_VERSION: '0.23.1'
+      LBUG_VERSION: '0.24.1'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -494,7 +497,7 @@ jobs:
       # LBUG_VERSION pins the engine archive the lbug build script
       # downloads; keep it equal to the lbug crate version in Cargo.toml
       # and move it whenever that version changes.
-      LBUG_VERSION: '0.23.1'
+      LBUG_VERSION: '0.24.1'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -523,6 +526,7 @@ jobs:
         run: |
           set -euo pipefail
           base_sha="${{ github.event.pull_request.base.sha }}"
+          pr_sha="$(git rev-parse HEAD)"
           git fetch --no-tags --depth=1 origin "$base_sha"
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
@@ -540,21 +544,13 @@ jobs:
           }
           trap cleanup EXIT
           git worktree add --detach "$tmp/wt" "$base_sha"
-          while IFS= read -r -d '' file; do
-            [ -n "$file" ] || continue
-            [ -f "$file" ] || continue
-            mkdir -p "$tmp/wt/$(dirname "$file")"
-            cp -p "$file" "$tmp/wt/$file"
-          done < "$changed_file"
-          cp scripts/check-staged-quality.sh "$tmp/wt/scripts/check-staged-quality.sh"
-          cp scripts/clippy-staged-diagnostics.mjs "$tmp/wt/scripts/clippy-staged-diagnostics.mjs"
+          # Compile-time include_str!/include_bytes! assets (plugins/*/dist/*,
+          # build.rs inputs) and file deletions must match PR HEAD, while
+          # --production-only still restricts Clippy filtering to Rust/Cargo.
+          git -C "$tmp/wt" read-tree -m -u "$base_sha" "$pr_sha"
           cd "$tmp/wt"
-          while IFS= read -r -d '' file; do
-            [ -n "$file" ] || continue
-            [ -f "$file" ] && git add -- "$file"
-          done < "$changed_file"
           echo "production-only gate files:"
-          git diff --cached --name-only
+          git diff --cached --name-only -- '*.rs' 'Cargo.toml' '*/Cargo.toml' 'Cargo.lock' '*/Cargo.lock'
           bash scripts/check-staged-quality.sh --production-only
 
   # Remediation evals exercise the binary and the registered advisory suites.
@@ -565,7 +561,7 @@ jobs:
       # LBUG_VERSION pins the engine archive the lbug build script
       # downloads; keep it equal to the lbug crate version in Cargo.toml
       # and move it whenever that version changes.
-      LBUG_VERSION: '0.23.1'
+      LBUG_VERSION: '0.24.1'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -625,7 +621,7 @@ jobs:
     name: test (${{ matrix.os }}, report-only)
     runs-on: ${{ matrix.os }}
     env:
-      LBUG_VERSION: '0.23.1'
+      LBUG_VERSION: '0.24.1'
     strategy:
       fail-fast: false
       matrix:
@@ -793,18 +789,31 @@ jobs:
         shell: bash
         run: bash scripts/test-verify-store-split.sh
 
-      - name: Store split layout report
+      - name: Store split layout budget
         shell: bash
-        run: python3 scripts/verify-store-split.py layout --root . --enforce-cycles
+        run: python3 scripts/verify-store-split.py layout --root . --enforce --enforce-cycles --config docs/features-api/store-layout.json
 
       # The impl-span check bounds every top-level impl block in the store
-      # root (M5.0 prep, spec 4.7). It needs no build lane; the self-test
+      # root and its area files (M5.0 prep, spec 4.7). It needs no build lane; the self-test
       # rides in the same step.
       - name: Store impl span check
         shell: bash
         run: |
           python3 -I scripts/test_check_impl_spans.py
           python3 -I scripts/check-impl-spans.py
+
+      # The store test split (#885): the checkers' self-tests, the cfg(test)
+      # boundary rules, and the area index, which must match the tree.
+      - name: Store test split checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I scripts/test_verify_test_rename.py
+          python3 -I scripts/test_verify_suite_coverage.py
+          python3 -I scripts/test_verify_cfg_boundary.py
+          python3 -I scripts/test_verify_store_index.py
+          python3 -I scripts/verify-cfg-boundary.py --root .
+          python3 -I scripts/verify-store-index.py index --root . --areas docs/features-api/store-areas.json --check
 
       # Size budgets for the files milestone M4 created or grew. Every one is
       # required to exist.
@@ -819,15 +828,24 @@ jobs:
       # "no store slice in this change" and passes, unless it breaks one of the
       # standing rules: a `mod.rs` under src/store/ladybug/, a deleted marker or
       # edited sibling of a retained one, or a re-land of moved source under a
-      # retained marker. The gate is not pinned to a standing base, so each
+      # retained marker. A PR with more than one marker is verified commit by
+      # commit instead, so each slice is one commit and no merge commits. The gate is not pinned to a standing base, so each
       # slice supplies its own files. Because the marker is the only trigger for
       # the conservation check, reviewers must require it on a slice PR.
+      # The gate loads scripts/verify-store-move-names.py for its name rules, so
+      # every command below covers that file too: it is imported by path, and a
+      # missing or broken module fails this step rather than passing silently.
       - name: Store move conservation gate
         shell: bash
         run: |
           set -euo pipefail
           python3 -I scripts/test_move_store_items.py
+          python3 -I scripts/test_verify_store_split_suffix.py
           python3 -I scripts/test_verify_store_move.py
+          python3 -I scripts/test_verify_store_move_populated.py
+          python3 -I scripts/test_verify_store_move_scopes.py
+          python3 -I scripts/test_verify_store_move_read_positions.py
+          python3 -I scripts/test_verify_store_move_stacked.py
           # In a stacked PR `github.base_ref` is the stack's base, not the parent branch.
           python3 -I scripts/verify-store-move.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
 
@@ -845,22 +863,40 @@ jobs:
           python3 -I scripts/test_verify_store_extraction.py
           python3 -I scripts/verify-store-extraction.py ci --base-ref "origin/${{ github.event.pull_request.base.ref || 'main' }}"
 
-      # Source-file size ratchet (#1012). The self-test runs first so a drifting
-      # checker fails here; the check then ratchets every tracked source file
-      # against docs/features-api/source-size-baseline.tsv. This job checks out
-      # with fetch-depth: 0, so the merge base with the base ref always exists.
-      # The pull request that introduces the baseline has no baseline file at
-      # its merge base, which the checker reads as empty (spec section 4).
+  # Source-file size ratchet (#1012), promoted to a dedicated job for ~15s
+  # isolated feedback and an explicit ruleset check context. The self-test runs
+  # first so a drifting checker fails here; the check then ratchets every
+  # tracked source file against docs/features-api/source-size-baseline.tsv.
+  # This job checks out with fetch-depth: 0, so the merge base with the base
+  # ref always exists. The pull request that introduces the baseline has no
+  # baseline file at its merge base, which the checker reads as empty
+  # (spec section 4). Wired into test (ubuntu) needs: for zero-gap enforcement
+  # before the live ruleset cutover (M2, owner-gated).
+  source-size-ratchet:
+    name: source-size-ratchet
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
       - name: Source size ratchet self-test
         shell: bash
         run: python3 -I scripts/test_verify_source_size.py
+
+      - name: Source size ratchet classifier self-test
+        shell: bash
+        run: python3 -I scripts/classify-ratchet-prs.py --self-test
 
       # On a push the merge base is HEAD itself, so only a pull request has a
       # base to compare against.
       - name: Source size ratchet check
         if: github.event_name == 'pull_request'
         shell: bash
-        run: python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/${{ github.event.pull_request.base.ref }}"
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: python3 -I scripts/verify-source-size.py ci --root . --baseline docs/features-api/source-size-baseline.tsv --base-ref "origin/$BASE_REF"
 
       - name: Source size ratchet check (no base)
         if: github.event_name != 'pull_request'

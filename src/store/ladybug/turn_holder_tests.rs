@@ -986,17 +986,17 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "writing the session file",
         ),
         (
-            "src/store/ladybug.rs",
+            "src/store/ladybug/turn.rs",
             "match tokio::task::spawn_blocking(move || {",
             "acquiring the cross-process cap lock",
         ),
         (
-            "src/store/ladybug.rs",
+            "src/store/ladybug/turn.rs",
             "tokio::task::spawn_blocking(move || {",
             "an engine call under a turn the async caller already holds and names",
         ),
         (
-            "src/store/ladybug.rs",
+            "src/store/ladybug/turn.rs",
             "tokio::task::spawn_blocking(move || {",
             "an engine call under a turn the async caller already holds and names",
         ),
@@ -1019,6 +1019,16 @@ const SPAWNS_WITHOUT_STORE: &[(&str, &str, &str)] = &[
             "src/parser/ingest.rs",
             "let producer = tokio::task::spawn_blocking(move || {",
             "the blocking producer walks and parses files",
+        ),
+        (
+            "src/task/tests/ruling_nudge_tests.rs",
+            "std::thread::spawn(move || {",
+            "a test thread with its own runtime, to show hooks stay per runtime",
+        ),
+        (
+            "src/task/tests/ruling_nudge_tests.rs",
+            "tokio::spawn(async move {",
+            "a test double that clears its busy flag after a delay",
         ),
     ];
 

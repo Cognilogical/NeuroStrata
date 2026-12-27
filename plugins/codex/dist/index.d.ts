@@ -1,4 +1,340 @@
 /**
+ * Fail-closed recognition of a single read-only / verification shell segment.
+ * Only an explicit allowlist passes; anything else is treated as mutating.
+ */
+function asShellRecord(value) {
+    return typeof value === 'object' && value !== null
+        ? value
+        : {};
+}
+function stripMatchingQuotes(token) {
+    const t = trimShellBlanks(token);
+    if (t.length >= 2) {
+        const first = t[0];
+        const last = t[t.length - 1];
+        if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+            return t.slice(1, -1);
+        }
+    }
+    return t;
+}
+/** Delete and force tokens that keep a read-only command under the guard.
+ *  Mirrors `src/formal_kernel.rs::has_denied_shell_token`. */
+const DENIED_SHELL_TOKENS = [
+    'force',
+    '--delete',
+    '--dele',
+    '--no-verify',
+    '-X',
+    '-f',
+    '-F',
+    ':refs',
+    '-d'
+];
+function hasDeniedShellToken(segment) {
+    return DENIED_SHELL_TOKENS.some((token) => segment.includes(token));
+}
+/** The blanks bash splits words on. Unicode whitespace (U+00A0, U+0085,
+ *  U+FEFF) stays inside a word, so it never separates or ends one here.
+ *  Mirrors `src/formal_kernel.rs::is_shell_blank`. */
+function isShellBlank(ch) {
+    return ch === ' ' || ch === '\t' || ch === '\n';
+}
+/** Index scan from both ends: an end-anchored blank regex retries from every
+ *  position of a long internal blank run, which is quadratic. Mirrors
+ *  `str::trim_matches(is_shell_blank)` in `src/formal_kernel.rs`. */
+function trimShellBlanks(text) {
+    let start = 0;
+    let end = text.length;
+    while (start < end && isShellBlank(text[start]))
+        start++;
+    while (end > start && isShellBlank(text[end - 1]))
+        end--;
+    return text.slice(start, end);
+}
+const ODD_WHITESPACE = /[\v\f\r\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
+/** Whitespace that is not a shell blank: the union of Rust
+ *  `char::is_whitespace` and JavaScript `\s`, minus space, tab and LF. A
+ *  shell may split words on some of these (PowerShell does on U+00A0), so a
+ *  command holding one is never exempt. Mirrors
+ *  `src/formal_kernel.rs::is_odd_whitespace`. */
+function isOddWhitespace(ch) {
+    return ch.length === 1 && ODD_WHITESPACE.test(ch);
+}
+/** RFC 8259 insignificant whitespace: space, tab, LF, CR. Used only to find
+ *  a JSON envelope. Mirrors `src/formal_kernel.rs::is_json_whitespace`. */
+function isJsonWhitespace(ch) {
+    return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+function trimJsonWhitespace(text) {
+    let start = 0;
+    let end = text.length;
+    while (start < end && isJsonWhitespace(text[start]))
+        start++;
+    while (end > start && isJsonWhitespace(text[end - 1]))
+        end--;
+    return text.slice(start, end);
+}
+/** The only characters a read-only segment may hold besides the blanks that
+ *  separate its words; anything the shell could expand or reinterpret into a
+ *  hidden flag falls outside it. Mirrors
+ *  `src/formal_kernel.rs::is_plain_shell_char`. */
+function isPlainShellChar(ch) {
+    return /^[A-Za-z0-9._\-/=:,@+]$/.test(ch);
+}
+/** Every word of the segment (split on space and tab) is plain text.
+ *  Mirrors `src/formal_kernel.rs::is_plain_shell_segment`. */
+function isPlainShellSegment(segment) {
+    return Array.from(segment).every((ch) => ch === ' ' || ch === '\t' || isPlainShellChar(ch));
+}
+/** find's actions that run commands, delete, or write files. The `-f`
+ *  token denylist masks `-fls` and `-fprint*` today; they stay listed so a
+ *  change to that denylist cannot open them. Mirrors
+ *  `src/formal_kernel.rs::is_find_denied_arg`. */
+export function isFindDeniedArg(arg) {
+    return (['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fls'].includes(arg) ||
+        arg.startsWith('-fprint'));
+}
+/**
+ * Verdict for one segment of a shell command (no chain operators or
+ * redirects; `isZeroActionExemptShellPayload` refuses those first).
+ */
+function isZeroActionExemptShellSegment(segment) {
+    const s = trimShellBlanks(segment);
+    if (s.replace(/&&/g, '').includes('&'))
+        return false;
+    let tokens = s
+        .split(/[ \t\n]+/)
+        .filter(Boolean)
+        .map(stripMatchingQuotes);
+    // Counted, then sliced once, so a long prefix stays linear.
+    let envCount = 0;
+    while (envCount < tokens.length &&
+        /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[envCount]))
+        envCount++;
+    const envPrefixed = envCount > 0;
+    tokens = tokens.slice(envCount);
+    if (tokens.length === 0)
+        return false;
+    const bin = tokens[0].replace(/\\/g, '/').split('/').pop() ?? '';
+    const args = tokens.slice(1);
+    const hasFlag = (flags) => args.some((arg) => flags.some((flag) => arg === flag ||
+        (flag.startsWith('--')
+            ? arg.startsWith(`${flag}=`)
+            : arg.startsWith(flag))));
+    if (bin === 'git') {
+        // An index, not repeated slicing, so a long option run stays linear.
+        let start = 0;
+        while (start < args.length) {
+            const head = args[start];
+            if (head === '-C' || head === '--git-dir' || head === '--work-tree') {
+                start += 2;
+            }
+            else if (head === '--no-pager' ||
+                head === '-P' ||
+                head === '--no-optional-locks' ||
+                head.startsWith('--git-dir=') ||
+                head.startsWith('--work-tree=')) {
+                start += 1;
+            }
+            else {
+                break;
+            }
+        }
+        const rest = args.slice(start);
+        const sub = rest[0];
+        const subArgs = rest.slice(1);
+        // Fail closed on every way to force a push: bundled short flags (-vf,
+        // -uf), forced refspecs (+main), destructive remote operations, --dele*,
+        // --no-verify, and empty-source :refspec. Short bundle d|f is only
+        // checked before '=' and only for a real short cluster (not -oformat).
+        if (sub === 'push') {
+            const isMutatingPush = subArgs.some((a) => {
+                if (a.startsWith('+'))
+                    return true;
+                if (a.startsWith('--force'))
+                    return true;
+                if (a === '--mirror' || a === '--delete' || a === '--prune')
+                    return true;
+                if (a.startsWith('--dele'))
+                    return true;
+                if (a === '--no-verify')
+                    return true;
+                if (a.startsWith(':') && a.length > 1)
+                    return true;
+                if (a.startsWith('-') && !a.startsWith('--')) {
+                    const bundle = a.split('=')[0];
+                    const letters = bundle.slice(1);
+                    // Parse the short-option cluster left-to-right: `-o` (--push-option)
+                    // consumes the rest as its attached value, so only flags appearing
+                    // before it decide mutability (`-fometa` = `-f -o meta`).
+                    for (const ch of letters) {
+                        if (!/[A-Za-z]/.test(ch))
+                            break;
+                        if (ch === 'f' || ch === 'd')
+                            return true;
+                        if (ch === 'o')
+                            break;
+                    }
+                }
+                return false;
+            });
+            if (isMutatingPush)
+                return false;
+        }
+        if ([
+            'push',
+            'pull',
+            'fetch',
+            'status',
+            'log',
+            'diff',
+            'show',
+            'rev-parse'
+        ].includes(sub)) {
+            return !hasFlag([
+                '--output',
+                '-O',
+                '--ext-diff',
+                '--textconv',
+                '--exec',
+                '-x',
+                '--upload-pack',
+                '--receive-pack'
+            ]);
+        }
+        if (sub === 'stash')
+            return ((subArgs[0] === 'list' || subArgs[0] === 'show') &&
+                !hasFlag([
+                    '--output',
+                    '-O',
+                    '--ext-diff',
+                    '--textconv',
+                    '--exec',
+                    '-x',
+                    '--upload-pack',
+                    '--receive-pack'
+                ]));
+        if (sub === 'branch') {
+            return (subArgs.length > 0 &&
+                subArgs.every((arg) => ['--show-current', '-a', '-r', '--list', '-v', '-vv'].includes(arg)));
+        }
+        return false;
+    }
+    if (bin === 'neurostrata-mcp') {
+        if (args[0] === 'task' || args[0] === 'doc-gate')
+            return true;
+        return args[0] === 'synaptic-mesh' && args[1] === 'status';
+    }
+    if (bin === 'cargo') {
+        const rest = args[0]?.startsWith('+') ? args.slice(1) : args;
+        return [
+            'test',
+            'check',
+            'clippy',
+            'bench',
+            'metadata',
+            'tree',
+            'version',
+            '--version'
+        ].includes(rest[0]);
+    }
+    if (bin === 'gh') {
+        if (args[0] === 'pr')
+            return ['view', 'list', 'checks', 'status', 'diff'].includes(args[1]);
+        if (args[0] === 'issue')
+            return ['view', 'list', 'status'].includes(args[1]);
+        if (args[0] === 'run')
+            return ['view', 'list', 'watch'].includes(args[1]);
+        if (args[0] === 'api') {
+            return !hasFlag([
+                '-X',
+                '--method',
+                '-f',
+                '-F',
+                '--field',
+                '--raw-field',
+                '--input'
+            ]);
+        }
+        return false;
+    }
+    if (bin === 'node') {
+        return args.some((arg) => arg === '--test' || arg.endsWith('test.mjs'));
+    }
+    if (bin === 'gate-receipt.sh' || bin === 'check-include-str-targets.sh')
+        return true;
+    if (bin === 'bash') {
+        const next = args[0] ?? '';
+        return (next.endsWith('gate-receipt.sh') ||
+            next.endsWith('check-include-str-targets.sh'));
+    }
+    if (bin === 'rustc')
+        return args[0] === '--version' || args[0] === '-V';
+    // Plainly read-only commands: they print and never write a file. Only
+    // their plainest form is exempt: a bare head, no env-assignment prefix,
+    // only plain characters and no delete or force token. Anything else takes
+    // the guard.
+    const readOnly = ['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'find'];
+    if (readOnly.includes(bin) &&
+        (envPrefixed ||
+            tokens[0] !== bin ||
+            !isPlainShellSegment(s) ||
+            hasDeniedShellToken(s)))
+        return false;
+    if (['cd', 'ls', 'cat', 'head', 'tail', 'wc', 'grep'].includes(bin))
+        return true;
+    if (bin === 'find')
+        return !args.some(isFindDeniedArg);
+    return false;
+}
+/**
+ * True only for shell tools whose payload is provably read-only/verification.
+ * JSON payloads are unwrapped via `command`/`cmd`; substitutions, any
+ * redirect, and chains containing any mutating segment fail closed.
+ */
+export function isZeroActionExemptShellPayload(actionType, payloadOrCommand) {
+    if (!['bash', 'shell', 'command', 'exec'].includes(String(actionType).toLowerCase()))
+        return false;
+    let command = payloadOrCommand;
+    // Envelope detection skips JSON whitespace (CR included, so a CRLF before
+    // `{` still unwraps); the command text itself keeps the shell-blank rules.
+    const trimmed = trimJsonWhitespace(payloadOrCommand);
+    if (trimmed.startsWith('{')) {
+        let parsed;
+        try {
+            parsed = asShellRecord(JSON.parse(trimmed));
+        }
+        catch {
+            return false;
+        }
+        // Kept untrimmed: Unicode whitespace stays part of the command, as in
+        // the kernel.
+        const pick = (value) => typeof value === 'string' && trimShellBlanks(value) !== ''
+            ? value
+            : undefined;
+        command = pick(parsed.command) ?? pick(parsed.cmd) ?? '';
+    }
+    // Every arm splits words on shell blanks only, but PowerShell also splits
+    // on Unicode whitespace: `git -C x\u00a0-c\u00a0core.fsmonitor=calc status`
+    // is one word here and a `-c` flag there. Such a command is never exempt.
+    if (Array.from(command).some(isOddWhitespace))
+        return false;
+    if (command.includes('`') || command.includes('$('))
+        return false;
+    const cmd = trimShellBlanks(command);
+    if (!cmd || cmd.includes('>') || cmd.includes('<'))
+        return false;
+    // A lone '&' backgrounds the command; splitting on it would hide the operator.
+    if (cmd.replace(/&&/g, '').includes('&'))
+        return false;
+    const segments = cmd
+        .split(/[;\n|&]+/)
+        .map(trimShellBlanks)
+        .filter(Boolean);
+    return segments.length > 0 && segments.every(isZeroActionExemptShellSegment);
+}
+/**
  * @neurostrata/plugin-core — Shared ESM implementation for all NeuroStrata harness adapters.
  *
  * Zero `require()` calls and zero external npm runtime dependencies. Only Node built-ins
@@ -224,7 +560,7 @@ export declare function addSessionWorktree(toolName: string, args: Record<string
  * Stamp the harness's own session id on every task-scoped call and graph-first
  * lookup (#433 point 2). A claim records the id, an update carries it even when
  * the agent passed none (a holderless update becomes the caller's claim), a
- * completion attributes its receipt, and a lookup credits the caller's task.
+ * completion attributes its receipt; a lookup records its ledger row and its receipt can renew a claim.
  * A subagent's call also gets the harness's `agent_id` (the daemon's holder
  * check counts it as its session's); without one the call is the session's
  * own, so an agent_id the agent made up is dropped. An OpenCode subagent runs
@@ -322,17 +658,20 @@ export interface SessionEventBody {
     occurred_at?: string;
     /** Only the daemon's recall epoch starts over; nothing else is applied. */
     recall_only?: boolean;
+    /** The report's identity, the same on every send of it: once its
+     *  occurred_at is too old for the daemon to trust, an end resent after a
+     *  revival is still known as the end already applied, not a new one. */
+    event_id?: string;
 }
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export declare const SESSION_EVENT_TIMEOUT_MS = 1500;
 /** Reports kept for a retry, oldest dropped first. */
 export declare const SESSION_EVENT_PENDING_MAX = 10;
-/** A report older than this no longer describes the session; it is dropped. */
+/** End/compact TTL: below daemon OCCURRED_AT_SKEW_SECS (300s) minus 10s margin. */
 export declare const SESSION_EVENT_PENDING_TTL_MS: number;
-/** How far a queued report's stamp may lie ahead of the reader's clock and
- *  still be live (#672 PR #631 P3-18): two runners re-queueing out of
- *  order, or a small clock step, must not drop a live report — but a
- *  far-future stamp is not live, occupies no slot, and never pairs. */
+/** Start TTL: start is trusted longer and opens a recall epoch, so keep 10m. */
+export declare const SESSION_EVENT_START_PENDING_TTL_MS: number;
+/** Future skew allowed before a queued stamp is treated as not live. */
 export declare const SESSION_EVENT_FUTURE_SKEW_MS: number;
 /** A handoff note the daemon shows a starting session. */
 export interface SessionHandoff {
@@ -366,13 +705,11 @@ export declare class NeuroStrataMCPClient {
     private readonly token;
     private readonly timeoutMs;
     private requestId;
-    /** Project folder whose pending lifecycle reports go out before the next
-     *  call; set once a report could not be delivered. */
+    /** Project folder with pending lifecycle reports to flush before next call. */
     private pendingRoot;
-    /** Lifecycle reports that empty the context, sent but not answered yet. */
+    /** Lifecycle reports that empty context, sent but not answered yet. */
     private reportsInFlight;
-    /** The daemon's context epoch last seen per bounded session key. The
-     *  epoch is the daemon's generation counter, not this process's guess:
+    /** Daemon context epoch last seen per bounded session key.
      *  a clear or compaction in another process advances it, so a touch
      *  sends the stale known_epoch and the daemon re-sends what the caller
      *  may have lost (F0373). Empty after a restart: the first touch then
@@ -389,24 +726,12 @@ export declare class NeuroStrataMCPClient {
     });
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
-    /** Sends the reports still queued for the watched folder, if any.
-     *  False when one is still queued afterwards (the daemon is away). */
+    /** Flush queued reports for watched folder; false if any remain. */
     flushWatchedSessionEvents(): Promise<boolean>;
     callTool(name: string, args: unknown): Promise<string>;
-    /**
-     * Sends one lifecycle report as a `neurostrata_session_report` tool call
-     * to the MCP endpoint. Never throws: a daemon that is down or hung gives
-     * `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS (per request),
-     * and an older daemon that does not know the tool gives
-     * `{ok: false, status: 503}`, so the report stays queued.
-     */
+    /** Send one lifecycle report as MCP tool call; never throws. */
     postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
-    /**
-     * Whether the daemon may not know yet that the context was emptied: a
-     * report is still queued after a retry, or one is in flight. A file
-     * touch is then sent stateless, so nothing is held back on the strength
-     * of the old epoch.
-     */
+    /** True when a context-emptying report is queued/in flight, so epoch is unsure. */
     recallEpochUnsure(): Promise<boolean>;
     /** The daemon's context epoch this process last saw for a session, if
      *  any. Unknown after a restart: the touch then sends no known_epoch and
@@ -419,22 +744,7 @@ export declare class NeuroStrataMCPClient {
      *  through callTool, which flushes pending reports first. One abort
      *  covers the headers and the body. */
     private postSessionEventOnce;
-    /**
-     * Sends a lifecycle report after any earlier ones still pending for
-     * `projectRoot`, keeping order. The report is persisted before it is
-     * posted so a hook killed mid-request leaves it in `pending_events` for
-     * the next start to flush. Once the daemon answers, the exact queued
-     * entry is removed (including a non-retriable answer such as a 401, 403
-     * or 404, or a 2xx the plugin cannot read); only a retriable failure
-     * keeps it queued (no answer, a 5xx, a reply `error`, or an older daemon
-     * that does not know the tool). When the
-     * queue is at its cap, earlier reports go out first so persisting this
-     * one cannot evict a report the daemon can take now. A queue still full
-     * of reports bound to another endpoint or token lets this one sit over
-     * the cap rather than evicting them. When an earlier report
-     * finds the daemon still away, this one stays queued without a second
-     * request, so a hook waits for one timeout at most.
-     */
+    /** Send report after queued ones; persist before post, drop only on non-retriable answer. */
     sendSessionEvent(rawBody: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
     /**
      * Sends the reports pending for `projectRoot`, oldest first, removing each
@@ -579,6 +889,9 @@ export declare const WORKING_SET_SUMMARY_MAX_BYTES = 512;
  *  WORKING_SET_SUMMARY_MAX_BYTES but is a separate budget: changing the cap on
  *  a rule's text must not silently resize the id manifest (or the reverse). */
 export declare const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512;
+/** A Golden Rule node keeps its whole text (rule 7760cf16): this bound only
+ *  guards the state file; a rule over it is refused, never cut. */
+export declare const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES: number;
 export declare const WORKING_SET_FRAME_OPEN = "[NeuroStrata Active Context]";
 export declare const WORKING_SET_FRAME_CLOSE = "[NeuroStrata End Active Context]";
 /** What the frame limit leaves once 1,024 bytes are kept for the task header
@@ -685,8 +998,9 @@ export interface WorkingSetState {
     session_id: string;
     epoch: number;
     turn_seq: number;
-    /** Rotation cursor for the deferred Golden Rule window. It is separate from
-     *  the turn clock so tool calls rotate rules without aging the working set. */
+    /** Retired rotation counter, kept so older session files still load. The
+     *  deferred Golden Rule window now follows the delivered rules mark
+     *  (`golden_injected_fingerprint`); nothing reads or advances this. */
     rule_window_seq: number;
     active_turn_id: string | null;
     recent_event_ids: string[];
@@ -726,6 +1040,9 @@ export interface ActiveSessionState {
     [key: string]: unknown;
 }
 export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promise<WorkingSetNode | WorkingSetStub | null>;
+/** Test seam: how many working-set hashes have been taken so far, so a test
+ *  measures the cursor search in hashes rather than in wall-clock time. */
+export declare function wsShaCallsForTesting(): number;
 /** Internal seams for the working-set tests in `test.mjs`. */
 export declare const __workingSetTest: {
     projectId(projectRoot: string): string | null;
@@ -797,9 +1114,16 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
  * result itself always reaches the agent whole.
  */
 export declare function recordReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<void>;
-/** Render one bounded, marker-safe frame; state nodes are never demoted here. */
+/** Render one bounded, marker-safe frame; state nodes are never demoted here.
+ *
+ *  `rulesSent` is the Golden Rule mark the caller has verified as delivered
+ *  (its MAC checked, see `wsTrustedRulesMark`); it picks the next window of
+ *  rules that do not fit. Leave it out, or pass '' at a session start, and
+ *  the window starts at the list head.
+ */
 export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
     omitGoldenRules?: boolean;
+    rulesSent?: string;
 }): {
     text: string;
     usedBytes: number;
@@ -807,15 +1131,43 @@ export declare function renderWorkingSetFrame(state: WorkingSetState, activeSess
     goldenFingerprint: string;
     /** Which Golden Rule rendering arm produced the frame: a test-visible
      *  marker so a branch is asserted, never inferred from its output. */
-    goldenBranch: 'none' | 'full' | 'shortened' | 'manifest' | 'suppressed';
+    goldenBranch: 'none' | 'full' | 'partial';
 };
-/** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
+/** One Golden Rule as a frame sees it. `id` is the frame id; `key` is the
+ *  memory id the rule's text names (the session file writes a rule as
+ *  `[<type>] <memory id>: <text>`), which a Not Shown line lists and which
+ *  the session file's left-out ids name. */
+type WsGoldenRuleRef = {
+    id: string;
+    summary: string;
+    key?: string;
+};
+/** One window of Golden Rules: the text a frame carries for them and the
+ *  mark the injection gate records once it is delivered. */
+export interface WsRuleWindow {
+    body: string;
+    fingerprint: string;
+    branch: 'none' | 'full' | 'partial';
+    /** Index of the window's first rule. */
+    start: number;
+    /** How many rules it shows whole, from `start` on, wrapping. */
+    shown: number;
+}
+export declare function wsDecideRuleWindow(input: {
+    rules: WsGoldenRuleRef[];
+    unresolved: string[];
+    unnamed: number;
+    sent: string;
+    room: number;
+}): WsRuleWindow;
+/** Test seam: the window of rules a frame with `room` bytes for them gets. */
+export declare function renderRuleWindowForTesting(state: WorkingSetState, activeSession: Record<string, unknown>, room: number, sent?: string): WsRuleWindow;
+/** Tier 0: immortal Golden Rules only; whole, in list order, no byte cap (byte-identical prefix for prompt cache). */
 export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
     text: string;
     usedBytes: number;
     fingerprint: string;
     goldenFingerprint: string;
-    /** Some rules are only named, so the full set was not delivered. */
     rulesLeftOut: boolean;
 };
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
@@ -935,6 +1287,19 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: Worki
     subagent?: boolean;
 }): Promise<string>;
 /**
+ * Record that an adapter delivered a turn-boundary frame (Hermes, OpenClaw
+ * `onTurnEnd`): its Golden Rule mark is what moves the window of rules that
+ * do not fit, so without it every turn would show the same window.
+ *
+ * With `wrapAtRest` (hosts that report no compaction or clear, so a rule may
+ * leave the context unseen), the last window's mark is recorded as one that
+ * names no window, so the next frame starts again at the list head instead
+ * of resting on the last window for the rest of the session.
+ */
+export declare function recordWorkingSetFrameDelivered(scope: WorkingSetScope, goldenFingerprint: string | undefined, options?: {
+    wrapAtRest?: boolean;
+}): Promise<void>;
+/**
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
@@ -950,12 +1315,6 @@ export declare function isSubagentTool(name: string): boolean;
  */
 export declare function isSubagentEvent(event: any): boolean;
 export declare function isCodeExecTool(name: string): boolean;
-/**
- * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirection
- * and chains containing any mutating segment fail closed.
- */
-export declare function isZeroActionExemptShellPayload(actionType: string, payloadOrCommand: string): boolean;
 export interface CodeModeInspection {
     id?: string;
     completedId?: string;
@@ -1363,13 +1722,13 @@ export declare function writeSessionHandoff(event: Record<string, unknown>, env?
  * reply, whose `handoffs` the start frame shows. Never throws.
  */
 export declare function reportSessionStart(event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<SessionEventResult | undefined>;
-export declare function openCodeSessionReport(event: unknown, folder: string, notOurs: Set<string>): SessionEventBody | undefined;
+export declare function openCodeSessionReport(event: unknown, folder: string, notOurs: Set<string>, sessionDir?: string): SessionEventBody | undefined;
 /**
  * Reads OpenCode's event stream (`ctx.event.subscribe()` returns an async
  * iterable) for the life of the plugin and reports each mapped event. A
  * stream that ends or fails stops the reports, never the plugin.
  */
-export declare function watchOpenCodeSessions(stream: unknown, folder: string): Promise<void>;
+export declare function watchOpenCodeSessions(stream: unknown, folder: string, sessionDir?: string): Promise<void>;
 /**
  * A hook runner's lifecycle step, the same on every runner: SessionEnd and
  * PreCompact report the handoff; SessionStart reports the start and returns

@@ -38,7 +38,7 @@ M1_GUARD_DELTA_PATH = (
     / "docs/superpowers/plans/2026-12-22-ladybug-m1-guard-delta.json"
 )
 EXPECTED_M1_GUARD_DELTA_SHA256 = (
-    "7695615bb622610622c5b6823e57677d58ec0bf629b462d96648fc3e9e7d845e"
+    "f88f1d875a20de249b707093ab69b02c5562f97365951d9d4e11e1d0a3ca13ee"
 )
 EXPECTED_M0_UPSTREAM_ADDITIONS = 37
 EXPECTED_M0_UPSTREAM_CHANGES = 34
@@ -962,8 +962,8 @@ tokio::task_local! {
         found = set(item_keys)
         for expected in (
             "use:store::ladybug::import#1",
-            "trait:store::ladybug::RowResult",
-            "trait:store::ladybug::HygieneView",
+            "trait:store::ladybug::rows::RowResult",
+            "trait:store::ladybug::hygiene::HygieneView",
             "type:store::ladybug::turn::HolderSlot",
             "macro_call:store::ladybug::tokio::task_local!",
             "macro_call:store::ladybug::turn::tokio::task_local!",
@@ -9781,7 +9781,7 @@ class BaselineArtifactTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", scripts_job)
         self.assertIn("bash scripts/test-verify-store-split.sh", scripts_job)
         self.assertIn(
-            "python3 scripts/verify-store-split.py layout --root . --enforce-cycles\n",
+            "python3 scripts/verify-store-split.py layout --root . --enforce --enforce-cycles --config docs/features-api/store-layout.json\n",
             scripts_job,
         )
         self.assertIn(

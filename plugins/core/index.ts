@@ -48,6 +48,12 @@ import {
 } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import {
+  isFindDeniedArg,
+  isZeroActionExemptShellPayload
+} from './shell_exempt.js'
+
+export { isFindDeniedArg, isZeroActionExemptShellPayload }
 
 // ──────────────────────────────────────────────────────────────────────
 // Configuration
@@ -2067,7 +2073,7 @@ const SESSION_SCOPED_TOOLS = [
  * The NeuroStrata tools that carry the harness session id: every task-scoped
  * call (actions change task status too; scenarios take it for compatibility)
  * plus the graph-first
- * lookups that credit the caller's task. The id is
+ * lookups, whose receipt (and file-lookup ledger row) it records; receipt can renew a claim. The id is
  * the host's own, never a caller-supplied label (#517, #433 point 2).
  */
 const SESSION_STAMPED_TOOLS = [
@@ -2143,7 +2149,7 @@ export function addSessionWorktree(
  * Stamp the harness's own session id on every task-scoped call and graph-first
  * lookup (#433 point 2). A claim records the id, an update carries it even when
  * the agent passed none (a holderless update becomes the caller's claim), a
- * completion attributes its receipt, and a lookup credits the caller's task.
+ * completion attributes its receipt; a lookup records its ledger row and its receipt can renew a claim.
  * A subagent's call also gets the harness's `agent_id` (the daemon's holder
  * check counts it as its session's); without one the call is the session's
  * own, so an agent_id the agent made up is dropped. An OpenCode subagent runs
@@ -2625,18 +2631,21 @@ export interface SessionEventBody {
   occurred_at?: string
   /** Only the daemon's recall epoch starts over; nothing else is applied. */
   recall_only?: boolean
+  /** The report's identity, the same on every send of it: once its
+   *  occurred_at is too old for the daemon to trust, an end resent after a
+   *  revival is still known as the end already applied, not a new one. */
+  event_id?: string
 }
 
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export const SESSION_EVENT_TIMEOUT_MS = 1500
 /** Reports kept for a retry, oldest dropped first. */
 export const SESSION_EVENT_PENDING_MAX = 10
-/** A report older than this no longer describes the session; it is dropped. */
-export const SESSION_EVENT_PENDING_TTL_MS = 10 * 60 * 1000
-/** How far a queued report's stamp may lie ahead of the reader's clock and
- *  still be live (#672 PR #631 P3-18): two runners re-queueing out of
- *  order, or a small clock step, must not drop a live report — but a
- *  far-future stamp is not live, occupies no slot, and never pairs. */
+/** End/compact TTL: below daemon OCCURRED_AT_SKEW_SECS (300s) minus 10s margin. */
+export const SESSION_EVENT_PENDING_TTL_MS = 290 * 1000
+/** Start TTL: start is trusted longer and opens a recall epoch, so keep 10m. */
+export const SESSION_EVENT_START_PENDING_TTL_MS = 10 * 60 * 1000
+/** Future skew allowed before a queued stamp is treated as not live. */
 export const SESSION_EVENT_FUTURE_SKEW_MS = 60 * 1000
 
 /** The plugin-only MCP tool a lifecycle report is sent as; agents do not
@@ -2800,15 +2809,39 @@ function expendablePendingEvent(
   return !list.some((o) => o !== e && pendingPairPartner(e, o))
 }
 
-/** The pending reports still worth sending, oldest first: a report queued
- *  again after a failure must not go out after one queued meanwhile.
- *  Entries dated beyond the future skew are not live (P3-18). Past the cap
- *  the oldest expendable report the caller owns goes first; reports bound
- *  to another endpoint or token are never evicted and do not count toward
- *  the cap; when every owned report is one half of a pair, the oldest pair
- *  goes wholesale — never one half of a pair while the other stays (P2-4).
- *  `excludeId` removes one report before the cap is applied, so dropping an
- *  over-cap report cannot evict another. */
+/** Event time in epoch ms, matching daemon epoch_of semantics. */
+function eventTimeMs(raw: unknown): number {
+  if (typeof raw === 'number') {
+    if (!Number.isInteger(raw)) return Number.NaN
+    return Math.abs(raw) > 10_000_000_000 ? raw : raw * 1000
+  }
+  if (typeof raw !== 'string') return Number.NaN
+  const s = raw.trim()
+  if (/^[+-]?\d+$/.test(s)) return Number(s) * 1000
+  if (
+    !/^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/.test(
+      s
+    )
+  )
+    return Number.NaN
+  return Date.parse(s.replace(' ', 'T'))
+}
+
+/** Too old to send: age from older of queued-at and occurred_at, per kind TTL. */
+function pendingEventExpired(
+  e: { at: number; body: SessionEventBody },
+  now: number
+): boolean {
+  const happened = eventTimeMs(e.body.occurred_at)
+  const start = Number.isFinite(happened) ? Math.min(e.at, happened) : e.at
+  const ttl =
+    e.body.kind === 'start'
+      ? SESSION_EVENT_START_PENDING_TTL_MS
+      : SESSION_EVENT_PENDING_TTL_MS
+  return now - start > ttl
+}
+
+/** Live pending reports, oldest first; respects ownership/cap/pair/future-skew rules. */
 function livePendingEvents(
   raw: unknown,
   now: number,
@@ -2818,7 +2851,7 @@ function livePendingEvents(
   protectedId?: string
 ): PendingSessionEvent[] {
   if (!Array.isArray(raw)) return []
-  const live = raw
+  const valid = raw
     .filter(
       (e): e is PendingSessionEvent =>
         typeof e === 'object' &&
@@ -2830,21 +2863,16 @@ function livePendingEvents(
     .map((e, i) =>
       typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` }
     )
+  const live = valid
     .filter(
       (e) =>
-        e.id !== excludeId &&
+        !(e.id === excludeId && owned(e)) &&
         e.at - now <= SESSION_EVENT_FUTURE_SKEW_MS &&
-        now - e.at <= SESSION_EVENT_PENDING_TTL_MS
+        !pendingEventExpired(e, now)
     )
     .sort((a, b) => a.at - b.at)
   while (live.filter(owned).length > cap) {
-    // The newest entry is never the expendable one dropped here: a pair's
-    // first half is an orphan only until its second half is queued next,
-    // and dropping it now would lose the pair being built. The just-queued
-    // entry is protected by identity as well, so a future-dated entry that
-    // sorts after it cannot make it the eviction victim. The cap counts
-    // only reports the caller owns: reports bound to another endpoint or
-    // token are never evicted by it and never crowd out its own queue.
+    // Never drop newest/protected entry; evict only owned expendable entries/pairs.
     const protectedAt = (e: PendingSessionEvent, k: number): boolean =>
       k === live.length - 1 || e.id === protectedId
     const i = live.findIndex(
@@ -2881,12 +2909,7 @@ function sessionStatePath(projectRoot: string): string {
   return join(projectRoot, '.NeuroStrata', 'active_session.json')
 }
 
-/**
- * Keeps a report for a retry in `active_session.json` (#467's lock). Its
- * excerpt is not written: `transcriptPath` is, and the excerpt is read from
- * it again when the report goes out. Returns the queued entry, or null
- * when it could not be saved.
- */
+/** Queue report for retry in active_session.json; excerpt is reread from transcript. */
 function enqueuePendingSessionEvent(
   projectRoot: string,
   body: SessionEventBody,
@@ -2899,37 +2922,37 @@ function enqueuePendingSessionEvent(
   const owned = (e: PendingSessionEvent): boolean =>
     sessionEventOwned(e, auth, tokenless)
   const { excerpt: _notKept, ...stored } = body
-  // The event time is stamped at queueing (P2-5): a report flushed much
-  // later still carries when it happened, so the daemon's handover grace
-  // survives the delay. (Direct sends stamp it in sendSessionEvent.)
   if (!stored.occurred_at) stored.occurred_at = new Date(now).toISOString()
-  const entry: PendingSessionEvent = { id: randomUUID(), at: now, body: stored }
+  if (!stored.event_id) stored.event_id = randomUUID()
+  const entry: PendingSessionEvent = {
+    id: stored.event_id,
+    at: now,
+    body: stored
+  }
   if (transcriptPath) entry.transcript_path = transcriptPath
   if (auth) entry.auth = auth
+  let kept = false
   const saved = mutateSessionFileLocked(
     projectRoot,
     sessionStatePath(projectRoot),
     (current) => {
       const state = current ?? {}
-      return {
-        ...state,
-        pending_events: livePendingEvents(
-          [
-            ...(Array.isArray(state.pending_events)
-              ? state.pending_events
-              : []),
-            entry
-          ],
-          now,
-          cap,
-          undefined,
-          owned,
-          entry.id
-        )
-      }
+      const pending = livePendingEvents(
+        [
+          ...(Array.isArray(state.pending_events) ? state.pending_events : []),
+          entry
+        ],
+        now,
+        cap,
+        undefined,
+        owned,
+        entry.id
+      )
+      kept = pending.some((e) => e === entry)
+      return { ...state, pending_events: pending }
     }
   )
-  return saved ? entry : null
+  return saved && kept ? entry : null
 }
 
 /**
@@ -2958,8 +2981,6 @@ export function queuePendingSessionEvent(
   )
 }
 
-/** The live pending reports, oldest first; the file keeps them until the
- *  daemon takes each one, so a runner killed mid-send loses none. */
 function readPendingSessionEvents(
   projectRoot: string,
   now: number,
@@ -2984,9 +3005,6 @@ function readPendingSessionEvents(
   return pending
 }
 
-/** Removes the report the daemon took (or will never take) from the file.
- *  A drop never trims live reports over the cap, so it never evicts another
- *  report bound to the same or a different endpoint or token. */
 function dropPendingSessionEvent(
   projectRoot: string,
   id: string,
@@ -3012,9 +3030,6 @@ function dropPendingSessionEvent(
   )
 }
 
-/** The report as it is sent: its excerpt read again from the transcript,
- *  and (for entries queued before the stamp existed) its event time from
- *  when it was queued. */
 function pendingBody(e: PendingSessionEvent): SessionEventBody {
   const excerpt = lastAssistantExcerpt(e.transcript_path)
   const body = e.body.occurred_at
@@ -3023,16 +3038,7 @@ function pendingBody(e: PendingSessionEvent): SessionEventBody {
   return excerpt ? { ...body, excerpt } : body
 }
 
-/**
- * Reads the daemon's answer to one `neurostrata_session_report` call (HTTP
- * 2xx). In order: an envelope that is not a JSON-RPC 2.0 response with this
- * id, a JSON-RPC error or `isError` is unread (200, dropped); the exact
- * text of an older daemon without the tool, alone or with notices after a
- * blank line, is 503 (kept); a first text content that is not a JSON
- * object with a boolean `ok` is unread; `skipped: "folder not authorized"`
- * is 403; a reply `error` that is present and not null is 503. Only the
- * remaining case reads `ok`, and `handoffs` only when `ok` is true.
- */
+/** Decode one neurostrata_session_report reply (200=drop/unread, 403=auth, 503=retry). */
 function decodeSessionReportReply(
   envelope: unknown,
   id: number
@@ -3047,7 +3053,6 @@ function decodeSessionReportReply(
     return unread
   if ((result as McpToolResult).isError) return unread
   const content = (result as McpToolResult).content
-  // Only the first content block, and only as text: a notice may follow it.
   const first: unknown = Array.isArray(content) ? content[0] : undefined
   if (typeof first !== 'object' || first === null) return unread
   const block = first as { type?: unknown; text?: unknown }
@@ -3086,13 +3091,11 @@ export class NeuroStrataMCPClient {
   private readonly token: string | null
   private readonly timeoutMs: number
   private requestId = 0
-  /** Project folder whose pending lifecycle reports go out before the next
-   *  call; set once a report could not be delivered. */
+  /** Project folder with pending lifecycle reports to flush before next call. */
   private pendingRoot: string | null = null
-  /** Lifecycle reports that empty the context, sent but not answered yet. */
+  /** Lifecycle reports that empty context, sent but not answered yet. */
   private reportsInFlight = 0
-  /** The daemon's context epoch last seen per bounded session key. The
-   *  epoch is the daemon's generation counter, not this process's guess:
+  /** Daemon context epoch last seen per bounded session key.
    *  a clear or compaction in another process advances it, so a touch
    *  sends the stale known_epoch and the daemon re-sends what the caller
    *  may have lost (F0373). Empty after a restart: the first touch then
@@ -3120,8 +3123,7 @@ export class NeuroStrataMCPClient {
     return advisory
   }
 
-  /** Sends the reports still queued for the watched folder, if any.
-   *  False when one is still queued afterwards (the daemon is away). */
+  /** Flush queued reports for watched folder; false if any remain. */
   async flushWatchedSessionEvents(): Promise<boolean> {
     if (this.pendingRoot === null) return true
     return this.flushSessionEvents(this.pendingRoot)
@@ -3131,9 +3133,7 @@ export class NeuroStrataMCPClient {
     await this.flushWatchedSessionEvents()
     const id = ++this.requestId
     const response = await this.post(buildToolCallRequest(id, name, args))
-    // Compute the tool text once: it is the same payload the error path
-    // throws on, and the daemon's advisory marker lives on the error
-    // channel, so only that channel is scanned (never normal tool output).
+    // Compute tool text once; scan only error channel for advisory marker.
     const text =
       response.result === undefined || response.result === null
         ? ''
@@ -3164,15 +3164,8 @@ export class NeuroStrataMCPClient {
     return text
   }
 
-  /**
-   * Sends one lifecycle report as a `neurostrata_session_report` tool call
-   * to the MCP endpoint. Never throws: a daemon that is down or hung gives
-   * `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS (per request),
-   * and an older daemon that does not know the tool gives
-   * `{ok: false, status: 503}`, so the report stays queued.
-   */
+  /** Send one lifecycle report as MCP tool call; never throws. */
   async postSessionEvent(body: SessionEventBody): Promise<SessionEventResult> {
-    // Any report counts: which ones start a new epoch is the daemon's rule.
     this.reportsInFlight++
     try {
       return await this.postSessionEventOnce(body)
@@ -3181,12 +3174,7 @@ export class NeuroStrataMCPClient {
     }
   }
 
-  /**
-   * Whether the daemon may not know yet that the context was emptied: a
-   * report is still queued after a retry, or one is in flight. A file
-   * touch is then sent stateless, so nothing is held back on the strength
-   * of the old epoch.
-   */
+  /** True when a context-emptying report is queued/in flight, so epoch is unsure. */
   async recallEpochUnsure(): Promise<boolean> {
     await this.flushWatchedSessionEvents()
     return this.pendingRoot !== null || this.reportsInFlight > 0
@@ -3249,42 +3237,21 @@ export class NeuroStrataMCPClient {
     }
   }
 
-  /**
-   * Sends a lifecycle report after any earlier ones still pending for
-   * `projectRoot`, keeping order. The report is persisted before it is
-   * posted so a hook killed mid-request leaves it in `pending_events` for
-   * the next start to flush. Once the daemon answers, the exact queued
-   * entry is removed (including a non-retriable answer such as a 401, 403
-   * or 404, or a 2xx the plugin cannot read); only a retriable failure
-   * keeps it queued (no answer, a 5xx, a reply `error`, or an older daemon
-   * that does not know the tool). When the
-   * queue is at its cap, earlier reports go out first so persisting this
-   * one cannot evict a report the daemon can take now. A queue still full
-   * of reports bound to another endpoint or token lets this one sit over
-   * the cap rather than evicting them. When an earlier report
-   * finds the daemon still away, this one stays queued without a second
-   * request, so a hook waits for one timeout at most.
-   */
+  /** Send report after queued ones; persist before post, drop only on non-retriable answer. */
   async sendSessionEvent(
     rawBody: SessionEventBody,
     projectRoot: string,
     transcriptPath?: string
   ): Promise<SessionEventResult> {
-    // Every report carries its event time, direct or queued: the daemon
-    // tells a replay (stamped when the event happened) from a later real
-    // end (stamped after a revival) by it, and the grace runs from it.
-    const body = rawBody.occurred_at
-      ? rawBody
-      : { ...rawBody, occurred_at: new Date().toISOString() }
+    // Carry event time + stable identity for replay-vs-real-end detection.
+    const body = {
+      ...rawBody,
+      occurred_at: rawBody.occurred_at || new Date().toISOString(),
+      event_id: rawBody.event_id || randomUUID()
+    }
     const now = Date.now()
     const auth = sessionEventAuthBinding(this.endpoint, this.token)
-    // At the cap, deliver the older queued reports before persisting this
-    // one: enqueueing first would evict a report the daemon can now take.
-    // Reports bound to another endpoint or token are skipped by the flush
-    // and still fill the queue; when the cap is still full after the flush,
-    // this one report is persisted over the cap instead of evicting a
-    // live report the active token cannot send. It is still saved before
-    // posting, so a killed runner loses nothing.
+    // At cap, flush older reports first; if still full of foreign-bound reports, keep over cap.
     let entry: PendingSessionEvent | null = null
     const pendingAtCap =
       readPendingSessionEvents(projectRoot, now).length >=
@@ -3322,6 +3289,23 @@ export class NeuroStrataMCPClient {
     if (!(await this.flushSessionEvents(projectRoot, entry?.id))) {
       if (entry) this.pendingRoot = projectRoot
       return { ok: false, status: 0 }
+    }
+    // The flush above may have waited on slow answers: a report past the
+    // window is dropped, not sent for the daemon to stamp at receipt.
+    if (pendingEventExpired({ at: now, body }, Date.now())) {
+      console.warn(
+        '[NeuroStrata] Dropped expired session report (past daemon trust window)',
+        {
+          kind: body.kind,
+          session_id: body.session_id,
+          event_id: body.event_id
+        }
+      )
+      if (entry)
+        dropPendingSessionEvent(projectRoot, entry.id, Date.now(), (e) =>
+          sessionEventOwned(e, auth, !this.token)
+        )
+      return { ok: false, status: 410 }
     }
     const result = await this.postSessionEvent(body)
     if (entry) {
@@ -3386,7 +3370,25 @@ export class NeuroStrataMCPClient {
     for (const e of pending) {
       if (excludeId && e.id === excludeId) continue
       if (!sessionEventOwned(e, binding, !this.token)) continue
-      const result = await this.postSessionEvent(pendingBody(e))
+      // The body is built first (its excerpt is read from the transcript,
+      // which can stall), then the age is checked right before the send:
+      // slow answers or a slow read may have carried the report past the
+      // daemon's trust window.
+      const body = pendingBody(e)
+      const at = Date.now()
+      if (pendingEventExpired(e, at)) {
+        console.warn(
+          '[NeuroStrata] Dropped expired session report (past daemon trust window)',
+          {
+            kind: e.body?.kind,
+            session_id: e.body?.session_id,
+            event_id: e.body?.event_id
+          }
+        )
+        dropPendingSessionEvent(projectRoot, e.id, at, owned)
+        continue
+      }
+      const result = await this.postSessionEvent(body)
       if (!result.ok && sessionEventRetriable(result.status)) {
         this.pendingRoot = projectRoot
         return false
@@ -3871,6 +3873,9 @@ export const WORKING_SET_SUMMARY_MAX_BYTES = 512
  *  WORKING_SET_SUMMARY_MAX_BYTES but is a separate budget: changing the cap on
  *  a rule's text must not silently resize the id manifest (or the reverse). */
 export const GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES = 512
+/** A Golden Rule node keeps its whole text (rule 7760cf16): this bound only
+ *  guards the state file; a rule over it is refused, never cut. */
+export const WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES = 64 * 1024
 export const WORKING_SET_FRAME_OPEN = '[NeuroStrata Active Context]'
 export const WORKING_SET_FRAME_CLOSE = '[NeuroStrata End Active Context]'
 /** What the frame limit leaves once 1,024 bytes are kept for the task header
@@ -4014,8 +4019,9 @@ export interface WorkingSetState {
   session_id: string
   epoch: number
   turn_seq: number
-  /** Rotation cursor for the deferred Golden Rule window. It is separate from
-   *  the turn clock so tool calls rotate rules without aging the working set. */
+  /** Retired rotation counter, kept so older session files still load. The
+   *  deferred Golden Rule window now follows the delivered rules mark
+   *  (`golden_injected_fingerprint`); nothing reads or advances this. */
   rule_window_seq: number
   active_turn_id: string | null
   recent_event_ids: string[]
@@ -4240,8 +4246,15 @@ function wsTruncateUtf8(text: string, maxBytes: number): string {
   }
   return out
 }
+let wsShaCalls = 0
 function wsSha(text: string): string {
+  wsShaCalls++
   return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+/** Test seam: how many working-set hashes have been taken so far, so a test
+ *  measures the cursor search in hashes rather than in wall-clock time. */
+export function wsShaCallsForTesting(): number {
+  return wsShaCalls
 }
 function wsCanonicalProjectRoot(projectRoot: string): string | null {
   try {
@@ -4310,12 +4323,6 @@ function wsEmptyFingerprint(): string {
 /** The mark of a frame carrying no Golden Rules at all: an empty rule set. */
 function wsNoRulesFingerprint(): string {
   return wsSha('')
-}
-/** The mark of "rules exist but the frame could not carry them" (oversize
- *  fallback). It is deliberately not the empty-set mark, so a suppressed
- *  frame never reads as "there are no rules" (F0469/F0528/F0592). */
-function wsSuppressedFingerprint(): string {
-  return wsSha('working-set:golden-rules-suppressed')
 }
 
 const wsInjectionSecrets = new Map<string, string | null>()
@@ -4409,8 +4416,19 @@ function wsKeepDeliveredMark(
 }
 function wsMergeDeliveredMarks(
   next: WorkingSetState,
-  held: WorkingSetState
+  held: WorkingSetState,
+  options?: { keepHeldGolden?: boolean }
 ): WorkingSetState {
+  // The Golden Rule mark has one writer, persistInjectionMarks, on delivery.
+  // An ordinary state write carries the mark it loaded, which may be older
+  // than the one another hook delivered since: keep the file's mark and MAC,
+  // or the rule window rewinds.
+  if (options?.keepHeldGolden)
+    next = {
+      ...next,
+      golden_injected_fingerprint: held.golden_injected_fingerprint,
+      golden_injected_mac: held.golden_injected_mac
+    }
   const golden = wsKeepDeliveredMark(
     next.golden_injected_fingerprint,
     held.golden_injected_fingerprint
@@ -4613,7 +4631,13 @@ function wsValidateNode(
     return null
   if (
     !wsText(rec.label, 128, true) ||
-    !wsText(rec.summary, WORKING_SET_SUMMARY_MAX_BYTES, true)
+    !wsText(
+      rec.summary,
+      rec.kind === 'golden_rule'
+        ? WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES
+        : WORKING_SET_SUMMARY_MAX_BYTES,
+      true
+    )
   )
     return null
   const governing_ids = wsVisibleIds(rec.governing_ids)
@@ -4798,6 +4822,9 @@ function wsSameOrder<T>(
     if (compare(values[i], sorted[i]) !== 0) return false
   return true
 }
+/** `memory_type` of the Golden Rule copies an unreleased fork build fetched
+ *  and stored; `wsValidateState` drops them. */
+const WS_LEGACY_LEFT_OUT_RULE = 'left_out_golden_rule'
 function wsValidateState(
   value: unknown,
   scope: WorkingSetScope
@@ -4836,8 +4863,10 @@ function wsValidateState(
   if (
     !wsU32(rec.turn_seq) ||
     (Object.hasOwn(rec, 'rule_window_seq') && !wsU32(rec.rule_window_seq)) ||
-    !wsU32(rec.used_frame_bytes) ||
-    rec.used_frame_bytes > WORKING_SET_MAX_FRAME_BYTES
+    // The frame budget bounds the lines that are not rules; a whole Golden
+    // Rule may carry a frame past it (rule 7760cf16), and that frame's byte
+    // count must not make the state unsaveable.
+    !wsU32(rec.used_frame_bytes)
   )
     return null
   if (
@@ -4896,10 +4925,26 @@ function wsValidateState(
     digests.some((digest) => digest === null)
   )
     return null
-  const rootNodes = roots as WorkingSetNode[]
+  // A Golden Rule copy fetched by an unreleased build (memory_type
+  // `left_out_golden_rule`) is never a rule source: the plugin keeps no copy
+  // of a rule the daemon did not send (rule a11806d4), so loading drops it.
+  const legacyIds = new Set(
+    (roots as WorkingSetNode[])
+      .filter(
+        (node) =>
+          node.kind === 'golden_rule' &&
+          node.memory_type === WS_LEGACY_LEFT_OUT_RULE
+      )
+      .map((node) => node.id)
+  )
+  const rootNodes = (roots as WorkingSetNode[]).filter(
+    (node) => !legacyIds.has(node.id)
+  )
   const youngNodes = young as WorkingSetNode[]
   const stubNodes = stubs as WorkingSetStub[]
-  const edgeNodes = edges as WorkingSetEdge[]
+  const edgeNodes = (edges as WorkingSetEdge[]).filter(
+    (edge) => !legacyIds.has(edge.from) && !legacyIds.has(edge.to)
+  )
   const toolStubNodes = toolStubs as ToolOutputStub[]
   const digestNodes = digests as ToolOutputDigest[]
   const allIds = [...rootNodes, ...youngNodes, ...stubNodes].map(
@@ -5442,7 +5487,7 @@ export async function persistWorkingSet(
         )
         if (held === null) return undefined
         wsSetChildWorkingSet(parent, scope.sessionId, {
-          ...wsMergeDeliveredMarks(state, held),
+          ...wsMergeDeliveredMarks(state, held, { keepHeldGolden: true }),
           tool_output_stubs: held.tool_output_stubs,
           tool_output_digests: held.tool_output_digests
         })
@@ -5456,7 +5501,7 @@ export async function persistWorkingSet(
       const held = wsWritableWorkingSet(sessionPath, scope, parent.working_set)
       if (held === null) return undefined
       parent.working_set = {
-        ...wsMergeDeliveredMarks(state, held),
+        ...wsMergeDeliveredMarks(state, held, { keepHeldGolden: true }),
         tool_output_stubs: held.tool_output_stubs,
         tool_output_digests: held.tool_output_digests
       }
@@ -6433,25 +6478,25 @@ function wsTruncateEscapedToken(text: string, maxBytes: number): string {
 }
 
 /** The handoff note the session file carries, as the first context line. */
-function wsHandoffLine(
-  activeSession: Record<string, unknown>,
-  maxBytes = WORKING_SET_SUMMARY_MAX_BYTES
-): string {
-  const note = wsNormalizedText(
-    asString(activeSession.handoff_note) ?? ''
-  ).trim()
+// prettier-ignore
+function wsHandoffLine(activeSession: Record<string, unknown>, maxBytes = WORKING_SET_SUMMARY_MAX_BYTES): string {
+  const note = wsNormalizedText(asString(activeSession.handoff_note) ?? '').trim()
   if (note === '') return ''
-  // J-9: escape frame tokens like other frame lines, and cap the escaped
-  // form: escaping expands a token up to 3x, so truncating first would not
-  // bound the emitted line.
+  // J-9: escape frame tokens like other frame lines; cap escaped form (escaping expands up to 3x).
   return `[NeuroStrata Handoff] ${wsTruncateEscapedToken(wsEscapeFrameToken(note), maxBytes)}\n`
 }
 
-/** Render one bounded, marker-safe frame; state nodes are never demoted here. */
+/** Render one bounded, marker-safe frame; state nodes are never demoted here.
+ *
+ *  `rulesSent` is the Golden Rule mark the caller has verified as delivered
+ *  (its MAC checked, see `wsTrustedRulesMark`); it picks the next window of
+ *  rules that do not fit. Leave it out, or pass '' at a session start, and
+ *  the window starts at the list head.
+ */
 export function renderWorkingSetFrame(
   state: WorkingSetState,
   activeSession: Record<string, unknown>,
-  options?: { omitGoldenRules?: boolean }
+  options?: { omitGoldenRules?: boolean; rulesSent?: string }
 ): {
   text: string
   usedBytes: number
@@ -6459,7 +6504,7 @@ export function renderWorkingSetFrame(
   goldenFingerprint: string
   /** Which Golden Rule rendering arm produced the frame: a test-visible
    *  marker so a branch is asserted, never inferred from its output. */
-  goldenBranch: 'none' | 'full' | 'shortened' | 'manifest' | 'suppressed'
+  goldenBranch: 'none' | 'full' | 'partial'
 } {
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
   const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
@@ -6472,433 +6517,311 @@ export function renderWorkingSetFrame(
   const young = [...state.young_gen].sort((a, b) =>
     wsNodeCompare(a, b, 'YoungGen', 'YoungGen')
   )
-  const golden = roots.filter((node) => node.kind === 'golden_rule')
-  if (golden.length === 0 && Array.isArray(activeSession.golden_rules)) {
-    for (const value of activeSession.golden_rules) {
-      if (typeof value !== 'string' || value.trim() === '') continue
-      const summary = wsNormalizedText(value).trim()
-      const id = `rule:${wsSha(summary)}`
-      const node: WorkingSetNode = {
-        id,
-        kind: 'golden_rule',
-        label: id,
-        summary: wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
-        governing_ids: [],
-        byte_cost: 1,
-        last_touched_turn: state.turn_seq,
-        expand_tool: 'neurostrata_get_snapshot'
-      }
-      node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, 'roots'))
-      golden.push(node)
-    }
-  }
-  const immortal = [
-    ...golden.map((node) => ({
-      node,
-      line: wsGoldenProjection(node, node.summary)
-    })),
-    ...roots
-      .filter((node) => node.kind === 'task_header')
-      .map((node) => ({ node, line: wsRenderNodeLine(node, 'roots') }))
-  ]
+  const taskHeaders = roots
+    .filter((node) => node.kind === 'task_header')
+    .map((node) => wsRenderNodeLine(node, 'roots'))
+  const taskHeaderBytes = taskHeaders.reduce(
+    (sum, line) => sum + Buffer.byteLength(line),
+    0
+  )
   const baseBytes = Buffer.byteLength(
     header + handoff + goldenHeading + workingHeading + close
   )
-  const goldenLines: string[] = []
-  let goldenBranch: 'none' | 'full' | 'shortened' | 'manifest' | 'suppressed' =
-    'none'
-  // What the sent-mark fingerprint is taken over: the stable id plus the
-  // untruncated summary of each rule this call renders. A frame may shorten
-  // or rotate the text it shows, but an edit anywhere in a rule must still
-  // change the mark, or a changed tail is never resent (#703).
-  const goldenMarkLines: string[] = []
-  const workingLines: string[] = []
-  if (
-    immortal.every(
-      ({ line }) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES
-    ) &&
-    baseBytes +
-      immortal.reduce((sum, entry) => sum + Buffer.byteLength(entry.line), 0) <=
-      WORKING_SET_MAX_FRAME_BYTES
-  ) {
-    const shownGolden = immortal.filter(
-      (entry) => entry.node.kind === 'golden_rule'
-    )
-    goldenLines.push(...shownGolden.map((entry) => entry.line))
-    if (shownGolden.length > 0) goldenBranch = 'full'
-    goldenMarkLines.push(
-      ...shownGolden.map((entry) =>
-        wsGoldenProjection(entry.node, entry.node.summary)
-      )
-    )
-    workingLines.push(
-      ...immortal
-        .filter((entry) => entry.node.kind === 'task_header')
-        .map((entry) => entry.line)
-    )
-    const candidates: Array<{
-      line: string
-      node?: WorkingSetNode
-      collection?: 'roots' | 'young_gen'
-    }> = [
-      ...roots
-        .filter((node) => !IMMORTAL_KINDS.has(node.kind))
-        .map((node) => ({
-          line: wsRenderNodeLine(node, 'roots'),
-          node,
-          collection: 'roots' as const
-        })),
-      ...young.map((node) => ({
-        line: wsRenderNodeLine(node, 'young_gen'),
+  const window = wsDecideRuleWindow({
+    ...wsRuleSet(state, activeSession),
+    sent: options?.rulesSent ?? '',
+    room: WORKING_SET_MAX_FRAME_BYTES - baseBytes - taskHeaderBytes
+  })
+  const workingLines: string[] = [...taskHeaders]
+  const candidates: Array<{
+    line: string
+    node?: WorkingSetNode
+    collection?: 'roots' | 'young_gen'
+  }> = [
+    ...roots
+      .filter((node) => !IMMORTAL_KINDS.has(node.kind))
+      .map((node) => ({
+        line: wsRenderNodeLine(node, 'roots'),
         node,
-        collection: 'young_gen' as const
+        collection: 'roots' as const
       })),
-      ...[...state.evicted_stubs]
-        .sort(wsStubCompare)
-        .map((stub) => ({ line: `[Stub] ${stub.pointer}\n` })),
-      ...[...state.tool_output_stubs]
-        .sort(wsToolCompare)
-        .map((stub) => ({ line: `[ToolStub] ${stub.pointer}\n` }))
-    ]
-    let used =
-      baseBytes +
-      goldenLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0) +
-      workingLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
-    for (const candidate of candidates) {
-      // baseBytes already carries the frame close: charging it again per
-      // candidate would defer a line that exactly fits the budget.
-      const available = WORKING_SET_MAX_FRAME_BYTES - used
-      if (candidate.node && candidate.collection) {
-        const fitted = wsFitNodeLine(
-          candidate.node,
-          candidate.collection,
-          available
-        )
-        if (fitted) {
-          workingLines.push(fitted.line)
-          used += Buffer.byteLength(fitted.line)
-        }
-      } else if (Buffer.byteLength(candidate.line) <= available) {
-        workingLines.push(candidate.line)
-        used += Buffer.byteLength(candidate.line)
-      }
-    }
-  } else if (golden.length > 0) {
-    const availableBytes = WORKING_SET_MAX_FRAME_BYTES - baseBytes
-    const taskHeaders = immortal.filter(
-      (entry) => entry.node.kind === 'task_header'
-    )
-    const minimumGolden = golden.map((node) => wsGoldenProjection(node, ''))
-    const taskHeaderBytes = taskHeaders.reduce(
-      (sum, entry) => sum + Buffer.byteLength(entry.line),
-      0
-    )
-    const minimumBytes =
-      taskHeaderBytes +
-      minimumGolden.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
-    let shortenedGolden: string[] | null = null
-    if (
-      taskHeaders.every(
-        ({ line }) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES
-      ) &&
-      minimumGolden.every(
-        (line) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES
-      ) &&
-      minimumBytes <= availableBytes
-    ) {
-      let perRuleBudget = Math.floor(
-        (availableBytes - minimumBytes) / golden.length
+    ...young.map((node) => ({
+      line: wsRenderNodeLine(node, 'young_gen'),
+      node,
+      collection: 'young_gen' as const
+    })),
+    ...[...state.evicted_stubs]
+      .sort(wsStubCompare)
+      .map((stub) => ({ line: `[Stub] ${stub.pointer}\n` })),
+    ...[...state.tool_output_stubs]
+      .sort(wsToolCompare)
+      .map((stub) => ({ line: `[ToolStub] ${stub.pointer}\n` }))
+  ]
+  // A window of rules may take the whole frame, or more (a rule is never
+  // cut to fit): the working lines get only what is left. A frame that
+  // omits the rules charges only what it sends.
+  let used =
+    (options?.omitGoldenRules
+      ? baseBytes - Buffer.byteLength(goldenHeading)
+      : baseBytes + Buffer.byteLength(window.body)) + taskHeaderBytes
+  for (const candidate of candidates) {
+    // baseBytes already carries the frame close: charging it again per
+    // candidate would defer a line that exactly fits the budget.
+    const available = WORKING_SET_MAX_FRAME_BYTES - used
+    if (available <= 0) break
+    if (candidate.node && candidate.collection) {
+      const fitted = wsFitNodeLine(
+        candidate.node,
+        candidate.collection,
+        available
       )
-      while (perRuleBudget >= 0) {
-        const candidate = golden.map((node) =>
-          wsGoldenProjection(node, wsTruncateUtf8(node.summary, perRuleBudget))
-        )
-        const candidateBytes =
-          taskHeaderBytes +
-          candidate.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
-        if (
-          candidate.every(
-            (line) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES
-          ) &&
-          candidateBytes <= availableBytes
-        ) {
-          shortenedGolden = candidate
-          break
-        }
-        perRuleBudget--
+      if (fitted) {
+        workingLines.push(fitted.line)
+        used += Buffer.byteLength(fitted.line)
       }
-    }
-    if (shortenedGolden !== null) {
-      goldenBranch = 'shortened'
-      goldenLines.push(...shortenedGolden)
-      // The mark keeps each rule's full text: the frame shortened it, the
-      // change detection must not.
-      goldenMarkLines.push(
-        ...golden.map((node) => wsGoldenProjection(node, node.summary))
-      )
-      workingLines.push(...taskHeaders.map((entry) => entry.line))
-    } else {
-      goldenBranch = 'manifest'
-      const idsHash = wsSha(
-        golden
-          .map((node) => node.id)
-          .sort()
-          .join('\n')
-      )
-      const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
-      goldenLines.push(manifest)
-      // Rules the frame could not hold still arrive: each call renders the
-      // window after the last one. rule_window_seq advances once per tool
-      // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
-      // turn_seq alone would stall), keeping the renderer pure.
-      // workingLines is provably empty in this branch: only the two arms
-      // above push to it, and neither ran. Do not charge it here.
-      const availableBytes =
-        WORKING_SET_MAX_FRAME_BYTES - baseBytes - Buffer.byteLength(manifest)
-      const start =
-        golden.length > 0
-          ? (state.turn_seq + (state.rule_window_seq ?? 0)) % golden.length
-          : 0
-      // Mark ALL rules (not only the shown window) so an out-of-window edit
-      // changes the fingerprint and the frame is re-sent (F0459), and include
-      // the window start so rotation still advances one window per tool cycle
-      // (F0461) instead of latching the first window as sent forever.
-      goldenMarkLines.push(manifest)
-      goldenMarkLines.push(`[window] start=${start} count=${golden.length}\n`)
-      for (const node of golden) {
-        goldenMarkLines.push(wsGoldenProjection(node, node.summary))
-      }
-      const rotated = [...golden.slice(start), ...golden.slice(0, start)]
-      let deferredUsed = 0
-      for (const node of rotated) {
-        // J-11: try a shorter projection instead of breaking on first oversize.
-        let summaryBudget = WORKING_SET_SUMMARY_MAX_BYTES
-        let line = wsGoldenProjection(
-          node,
-          wsTruncateUtf8(node.summary, summaryBudget)
-        )
-        while (
-          deferredUsed + Buffer.byteLength(line) > availableBytes &&
-          summaryBudget > 0
-        ) {
-          summaryBudget = Math.floor(summaryBudget / 2)
-          line = wsGoldenProjection(
-            node,
-            wsTruncateUtf8(node.summary, summaryBudget)
-          )
-        }
-        if (deferredUsed + Buffer.byteLength(line) > availableBytes) {
-          // F0461: guarantee progress — always place at least one rule per
-          // window, even if it must be shrunk to the remaining bytes. Cut on
-          // an escape boundary so a truncated line never exposes a partial
-          // `%XX` token (F0227).
-          if (deferredUsed === 0 && availableBytes > 0) {
-            line = wsTruncateEscapedToken(line, availableBytes)
-            if (Buffer.byteLength(line) > 0) {
-              goldenLines.push(line)
-              deferredUsed += Buffer.byteLength(line)
-            }
-          }
-          continue
-        }
-        goldenLines.push(line)
-        deferredUsed += Buffer.byteLength(line)
-      }
+    } else if (Buffer.byteLength(candidate.line) <= available) {
+      workingLines.push(candidate.line)
+      used += Buffer.byteLength(candidate.line)
     }
   }
-  const assemble = (golden: string): string =>
-    header + handoff + golden + workingHeading + workingLines.join('') + close
   // A heading over an empty rule section would name rules that are not there
   // (F0599): the heading exists only when a rule line does.
-  const fullGolden =
-    goldenLines.length > 0 ? goldenHeading + goldenLines.join('') : ''
-  let fullText = assemble(fullGolden)
-  let goldenFingerprint =
-    goldenMarkLines.length > 0
-      ? wsSha(goldenMarkLines.join(''))
-      : wsNoRulesFingerprint()
-  let text = options?.omitGoldenRules ? assemble('') : fullText
-  if (Buffer.byteLength(fullText) > WORKING_SET_MAX_FRAME_BYTES) {
-    // Oversize fallback: the frame carries no rules at all. If rules exist
-    // they were suppressed, not absent: say so with a mark of its own.
-    const suppressed = golden.length > 0
-    const fallback = (golden: string): string =>
-      `${WORKING_SET_FRAME_OPEN}\n${handoff}${golden}${workingHeading}${close}`
-    fullText = fallback(suppressed ? goldenHeading : '')
-    goldenFingerprint = suppressed
-      ? wsSuppressedFingerprint()
-      : wsNoRulesFingerprint()
-    goldenBranch = suppressed ? 'suppressed' : 'none'
-    text = options?.omitGoldenRules ? fallback('') : fullText
-  }
+  const golden = window.body === '' ? '' : goldenHeading + window.body
+  let assemble = (rules: string): string =>
+    header + handoff + rules + workingHeading + workingLines.join('') + close
+  // Oversize fallback, for the parts that are not rules only: when the task
+  // headers alone overflow the frame they are dropped for this frame. The
+  // rules are never dropped or cut to make room (rule 7760cf16).
+  if (
+    Buffer.byteLength(header + handoff + workingHeading + close) +
+      taskHeaderBytes >
+    WORKING_SET_MAX_FRAME_BYTES
+  )
+    assemble = (rules: string): string =>
+      `${WORKING_SET_FRAME_OPEN}\n${handoff}${rules}${workingHeading}${close}`
+  const text = options?.omitGoldenRules ? assemble('') : assemble(golden)
   return {
     text,
     usedBytes: Buffer.byteLength(text),
-    fingerprint: wsSha(fullText),
-    goldenFingerprint,
-    goldenBranch
+    // A lean render keeps the full frame's fingerprint (#670): the frame's
+    // identity does not change because its delivered rules are left out.
+    // The lean frame's working lines may use the rules' room, so the full
+    // frame is rendered on its own rather than rebuilt from those lines.
+    // The injection gate records wsSha of the lean text it actually sends.
+    fingerprint: options?.omitGoldenRules
+      ? renderWorkingSetFrame(state, activeSession, {
+          rulesSent: options.rulesSent
+        }).fingerprint
+      : wsSha(text),
+    goldenFingerprint: window.fingerprint,
+    goldenBranch: window.branch
   }
 }
 
-function wsGoldenRules(
-  state: WorkingSetState,
-  activeSession: Record<string, unknown>
-): Array<{ id: string; summary: string }> {
-  const fromState = state.roots
-    .filter((node) => node.kind === 'golden_rule')
-    .map((node) => ({ id: node.id, summary: node.summary }))
-  if (fromState.length > 0 || !Array.isArray(activeSession.golden_rules))
-    return fromState
-  const rules: Array<{ id: string; summary: string }> = []
+/** One Golden Rule as a frame sees it. `id` is the frame id; `key` is the
+ *  memory id the rule's text names (the session file writes a rule as
+ *  `[<type>] <memory id>: <text>`), which a Not Shown line lists and which
+ *  the session file's left-out ids name. */
+type WsGoldenRuleRef = { id: string; summary: string; key?: string }
+
+// The daemon's notice for rules the session file left out:
+// `(+N more Golden Rules: ids a, b[, ...]; call neurostrata_get_snapshot)`,
+// or without `ids ...; ` when no id fits. A notice the daemon had to cut to
+// its budget still starts with the count.
+const WS_SESSION_MORE_NOTICE =
+  /^\(\+(\d{1,9}) more Golden Rules: (?:ids (.*?); )?call neurostrata_get_snapshot\)$/u
+const WS_SESSION_MORE_PREFIX = /^\(\+(\d{1,9}) more Golden Rules:/u
+// An older daemon's ids line, written beside the `(+N more ...)` pointer:
+// `(Golden Rules not shown: a, b[, ...])`. A file written by it may still be
+// on disk, so its ids are read as left-out ids, never as a rule.
+const WS_SESSION_LEGACY_IDS = /^\(Golden Rules not shown: (.*)\)$/u
+const WS_RULE_LINE_KEY = /^\[[a-z_]+\] (\S+?): /u
+
+function wsRuleLineKey(summary: string): string | undefined {
+  return WS_RULE_LINE_KEY.exec(summary)?.[1]
+}
+
+/** What the session file's `golden_rules` list says: whole rules packed, ids left out, and unnamed count. Notice line is never a rule. */
+// prettier-ignore
+function wsSessionRules(activeSession: Record<string, unknown>): {
+  present: boolean; packed: WsGoldenRuleRef[]; leftOutIds: string[]; unnamed: number
+} {
+  const packed: WsGoldenRuleRef[] = []
+  const leftOutIds: string[] = []
+  let present = false, more = 0, capped = false
+  const pushIds = (rawIds: string) => {
+    for (const raw of rawIds.split(', ')) {
+      const id = raw.trim()
+      if (id === '...') capped = true
+      else if (id !== '' && !leftOutIds.includes(id)) leftOutIds.push(id)
+    }
+  }
+  if (!Array.isArray(activeSession.golden_rules)) return { present, packed, leftOutIds, unnamed: 0 }
   for (const value of activeSession.golden_rules) {
     if (typeof value !== 'string' || value.trim() === '') continue
-    const summary = wsNormalizedText(value).trim()
-    rules.push({ id: `rule:${wsSha(summary)}`, summary })
+    present = true
+    const text = wsNormalizedText(value).trim()
+    const notice = WS_SESSION_MORE_NOTICE.exec(text)
+    if (notice) { more += Number(notice[1]); pushIds(notice[2] ?? ''); continue }
+    const legacy = WS_SESSION_LEGACY_IDS.exec(text)
+    if (legacy) { pushIds(legacy[1] ?? ''); continue }
+    const cut = WS_SESSION_MORE_PREFIX.exec(text)
+    if (cut) { more += Number(cut[1]); capped = true; continue }
+    const key = wsRuleLineKey(text)
+    packed.push({ id: `rule:${wsSha(text)}`, summary: text, ...(key ? { key } : {}) })
   }
-  return rules
+  return { present, packed, leftOutIds, unnamed: Math.max(more - leftOutIds.length, capped ? 1 : 0) }
 }
 
-/** One id in a Not Shown manifest: comma and pipe are the manifest's own
- *  delimiters, so they are escaped along with the frame tokens. */
+/** One list of Golden Rules every frame renders. Session file is source: whole rules in order; left-out rules become unresolved pointers (no daemon-unsent copy). */
+// prettier-ignore
+function wsRuleSet(state: WorkingSetState, activeSession: Record<string, unknown>): { rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number } {
+  const stored: WsGoldenRuleRef[] = state.roots.filter((node) => node.kind === 'golden_rule').map((node) => {
+    const key = wsRuleLineKey(node.summary); return { id: node.id, summary: node.summary, ...(key ? { key } : {}) }
+  })
+  const session = wsSessionRules(activeSession)
+  if (!session.present) return { rules: stored, unresolved: [], unnamed: 0 }
+  const rules = [...session.packed]
+  const seen = new Set(rules.map((rule) => rule.key ?? rule.id))
+  const texts = new Set(rules.map((rule) => rule.summary))
+  const unresolved: string[] = []
+  for (const id of session.leftOutIds) { if (seen.has(id)) continue; seen.add(id); unresolved.push(id) }
+  for (const rule of stored) if (!seen.has(rule.key ?? rule.id) && !texts.has(rule.summary)) { seen.add(rule.key ?? rule.id); rules.push(rule) }
+  return { rules, unresolved, unnamed: session.unnamed }
+}
+
+/** One id in a Not Shown manifest: comma and pipe are manifest delimiters, escaped with frame tokens. */
+// prettier-ignore
 function wsEscapeManifestId(value: string): string {
-  return value.replace(
-    /[%[\]\r\n,|]/gu,
-    (char) => `%${Buffer.from(char).toString('hex').toUpperCase()}`
-  )
+  return value.replace(/[%[\]\r\n,|]/gu, (char) => `%${Buffer.from(char).toString('hex').toUpperCase()}`)
 }
-
-/** Names the Golden Rules the OpenCode prefix has no room for.
- *
- *  The manifest is bounded by GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES, not by
- *  the per-summary cap. Each id says whether `neurostrata_get_memory` can
- *  fetch it (a memory id in the session text) or only
- *  `neurostrata_get_snapshot` can (an opaque rule id, or an id the cap left
- *  out), and the expand field names every tool that the manifest needs.
- */
-type WsGoldenRuleRef = { id: string; summary: string }
-
-/** The not-yet-decided rules in priority order, without copying the tail. */
-function* wsRuleView(
-  left: WsGoldenRuleRef[],
-  rules: WsGoldenRuleRef[],
-  start: number
-): Generator<WsGoldenRuleRef> {
-  for (const rule of left) yield rule
-  for (let i = start; i < rules.length; i++) yield rules[i]
-}
-
-function wsRulesNotShownLine(
-  rules: Iterable<WsGoldenRuleRef>,
-  count: number,
-  namespace: string
-): string {
+const WS_RULES_NOT_SHOWN_TAG = '[NeuroStrata Golden Rules Not Shown]'
+/** Left-out Golden Rule pointer: snapshot returns every rule whole (id alone doesn't identify namespace). */
+const WS_RULES_EXPAND_TOOL = 'neurostrata_get_snapshot'
+/** Names Golden Rules a frame does not show whole. count may exceed rules given; ids bounded by GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES. */
+// prettier-ignore
+function wsRulesNotShownLine(rules: Iterable<WsGoldenRuleRef>, count: number): string {
   const ids: string[] = []
-  let memoryIds = 0
-  let opaqueIds = 0
-  let capped = false
-  let i = 0
+  let capped = false, i = 0
   for (const rule of rules) {
     if (i >= count || capped) break
-    // The session file writes a rule as `[<type>] <memory id>: <text>`.
-    const memoryId = /^\[[a-z_]+\] ([0-9a-f-]{36}): /.exec(rule.summary)?.[1]
-    const token = wsEscapeManifestId(memoryId ?? rule.id)
-    // Reserve the truncation marker while more rules can still follow, so a
-    // capped manifest always says it is capped and still stays inside its cap.
-    const suffix = i < count - 1 ? ',...' : ''
-    if (
-      Buffer.byteLength([...ids, token].join(',') + suffix) >
-      GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES
-    ) {
-      capped = true
-      break
-    }
-    ids.push(token)
-    if (memoryId) memoryIds++
-    else opaqueIds++
-    i++
+    const token = wsEscapeManifestId((rule.key ?? wsRuleLineKey(rule.summary)) ?? rule.id)
+    const suffix = i < count - 1 ? ',...' : '' // reserve marker so capped manifest stays in cap
+    if (Buffer.byteLength([...ids, token].join(',') + suffix) > GOLDEN_RULES_NOT_SHOWN_IDS_MAX_BYTES) { capped = true; break }
+    ids.push(token); i++
   }
+  if (i < count) capped = true
   if (capped) ids.push('...')
-  const memoryTool = `neurostrata_get_memory (namespace ${wsHeaderValue(namespace, 128)}, else global)`
-  const snapshotNeeded = opaqueIds > 0 || capped
-  // A Golden Rule is in the project's namespace or in global. One rule without
-  // a memory id must not hide that the other ids are still fetchable, so a
-  // mixed manifest names both tools instead of falling back all at once.
-  const tool =
-    memoryIds > 0 && snapshotNeeded
-      ? `${memoryTool} for ${memoryIds}; neurostrata_get_snapshot for the rest`
-      : memoryIds > 0
-        ? memoryTool
-        : 'neurostrata_get_snapshot'
-  return `[NeuroStrata Golden Rules Not Shown] count=${count} | ids:${ids.join(',')} | expand:${tool}\n`
+  return `${WS_RULES_NOT_SHOWN_TAG} count=${count} | ids:${ids.join(',')} | expand:${WS_RULES_EXPAND_TOOL}\n`
 }
 
-/** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
-export function renderWorkingSetTier0Prefix(
-  state: WorkingSetState,
-  activeSession?: ActiveSessionState | null
-): {
-  text: string
-  usedBytes: number
+/** One window of Golden Rules: the text a frame carries for them and the
+ *  mark the injection gate records once it is delivered. */
+export interface WsRuleWindow {
+  body: string
   fingerprint: string
-  goldenFingerprint: string
-  /** Some rules are only named, so the full set was not delivered. */
-  rulesLeftOut: boolean
+  branch: 'none' | 'full' | 'partial'
+  /** Index of the window's first rule. */
+  start: number
+  /** How many rules it shows whole, from `start` on, wrapping. */
+  shown: number
+}
+
+/** Decide which Golden Rules a frame shows. Invariants: Whole (never cut), Named (not-shown line), Progress (lead whole rule; next window after delivered; rests at last; wrap when host has no compaction), Change (mark covers full text+missing ids), Cursor (verified sent or ''), Distinct (different lead rules => different text). */
+/** Rule lines of a window and digest every window mark hashes (whole rules => digest is hash of rule lines alone). */
+// prettier-ignore
+function wsRuleWindowLines(input: { rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number }): { lines: string[]; digest: string } {
+  const lines = input.rules.map((rule) => wsGoldenProjection({ id: rule.id } as WorkingSetNode, rule.summary))
+  const digest = wsSha(lines.join('') + (input.unresolved.length + input.unnamed > 0
+    ? `[unresolved] ${input.unresolved.map(wsEscapeManifestId).join(',')} unnamed=${input.unnamed}\n` : ''))
+  return { lines, digest }
+}
+/** Whether mark is the last-window mark of these rules (where windows rest). */
+// prettier-ignore
+function wsRuleMarkRests(input: { rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number }, mark: string): boolean {
+  const { digest } = wsRuleWindowLines(input)
+  for (let at = 0; at < input.rules.length; at++) if (wsSha(`[window] rest=${at}\n${digest}`) === mark) return true
+  return false
+}
+
+// prettier-ignore
+export function wsDecideRuleWindow(input: {
+  rules: WsGoldenRuleRef[]; unresolved: string[]; unnamed: number; sent: string; room: number
+}): WsRuleWindow {
+  const { rules, unnamed } = input
+  const missing: WsGoldenRuleRef[] = input.unresolved.map((id) => ({ id, summary: '', key: id }))
+  const n = rules.length
+  if (n === 0 && missing.length === 0 && unnamed === 0)
+    return { body: '', fingerprint: wsNoRulesFingerprint(), branch: 'none', start: 0, shown: 0 }
+  const { lines, digest } = wsRuleWindowLines(input)
+  const notice = (rest: WsGoldenRuleRef[]): string => rest.length + unnamed > 0 ? wsRulesNotShownLine(rest, rest.length + unnamed) : ''
+  const full = lines.join('') + notice(missing)
+  if (n === 0 || Buffer.byteLength(full) <= input.room)
+    return { body: full, fingerprint: digest, branch: 'full', start: 0, shown: n }
+  const lineBytes = lines.map((line) => Buffer.byteLength(line))
+  const noticeBytesAt = (at: number, k: number): number =>
+    Buffer.byteLength(notice([...Array.from({ length: n - k }, (_, j) => rules[(at + k + j) % n]), ...missing]))
+  const shownAt = (at: number): number => {
+    let used = lineBytes[at], k = 1
+    for (; k < n; k++) {
+      const i = (at + k) % n
+      if (used + lineBytes[i] + noticeBytesAt(at, k + 1) > input.room) break
+      used += lineBytes[i]
+    }
+    return k
+  }
+  const markOf = (at: number, next: number): string =>
+    wsSha(next >= n ? `[window] rest=${at}\n${digest}` : `[window] next=${next}\n${digest}`)
+  let start = 0
+  if (HEX64.test(input.sent))
+    for (let at = 0; at < n; at++) {
+      if ((at > 0 && markOf(0, at) === input.sent) || markOf(at, n) === input.sent) { start = at; break }
+    }
+  const shown = shownAt(start)
+  const order = Array.from({ length: n }, (_, k) => (start + k) % n)
+  const rest = order.slice(shown).map((i) => rules[i])
+  return {
+    body: order.slice(0, shown).map((i) => lines[i]).join('') + notice([...rest, ...missing]),
+    fingerprint: markOf(start, Math.min(start + shown, n)),
+    branch: 'partial', start, shown
+  }
+}
+
+/** Test seam: the window of rules a frame with `room` bytes for them gets. */
+// prettier-ignore
+export function renderRuleWindowForTesting(state: WorkingSetState, activeSession: Record<string, unknown>, room: number, sent = ''): WsRuleWindow {
+  return wsDecideRuleWindow({ ...wsRuleSet(state, activeSession), sent, room })
+}
+
+/** The delivered Golden Rule mark, when its MAC proves this project and
+ *  session wrote it; '' otherwise. Only a trusted mark may move the window
+ *  of rules, or a planted mark could skip windows never delivered. */
+function wsTrustedRulesMark(
+  scope: WorkingSetScope,
+  state: WorkingSetState
+): string {
+  return wsGoldenMarkHasProvenance(
+    scope,
+    state.golden_injected_fingerprint,
+    state.golden_injected_mac
+  )
+    ? state.golden_injected_fingerprint
+    : ''
+}
+
+/** Tier 0: immortal Golden Rules only; whole, in list order, no byte cap (byte-identical prefix for prompt cache). */
+// prettier-ignore
+export function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
+  text: string; usedBytes: number; fingerprint: string; goldenFingerprint: string; rulesLeftOut: boolean
 } {
   const parent = wsRecord(activeSession) ?? {}
-  const open = `${WORKING_SET_TIER0_OPEN}\n`
-  const close = `${WORKING_SET_TIER0_CLOSE}\n`
-  const rules = wsGoldenRules(state, parent)
-  const lines = rules.map((rule) =>
-    wsGoldenProjection({ id: rule.id } as WorkingSetNode, rule.summary)
-  )
-  const goldenFingerprint = wsSha(lines.join(''))
-  const fits = (body: string): boolean =>
-    Buffer.byteLength(open + body + close) <= WORKING_SET_TIER0_MAX_BYTES
-  let body = lines.join('')
-  const rulesLeftOut = !fits(body)
-  if (rulesLeftOut) {
-    // Whole rules, in list order, so the text is the same on every call and
-    // stays in the provider's prompt cache. The rest are named.
-    const namespace = asString(parent.namespace) ?? state.namespace
-    let shown = ''
-    const left: typeof rules = []
-    // Priority order, not maximum count. A rule is shown only when it fits
-    // together with the reserve for the line naming everything still unshown,
-    // so one that fits alone can still be deferred by that reserve. Once such
-    // a rule is deferred the walk stops: a later smaller rule never jumps the
-    // queue. Only a rule too large to fit alone is skipped and named, because
-    // waiting for it can never pay off.
-    let i = 0
-    for (; i < rules.length; i++) {
-      const restCount = left.length + rules.length - i - 1
-      const named =
-        restCount > 0
-          ? wsRulesNotShownLine(
-              wsRuleView(left, rules, i + 1),
-              restCount,
-              namespace
-            )
-          : ''
-      if (fits(shown + lines[i] + named)) {
-        shown += lines[i]
-        continue
-      }
-      if (fits(lines[i])) break
-      left.push(rules[i])
-    }
-    for (; i < rules.length; i++) left.push(rules[i])
-    // The reserve can leave nothing over: never print a `count=0` manifest.
-    body =
-      shown +
-      (left.length > 0 ? wsRulesNotShownLine(left, left.length, namespace) : '')
-  }
-  const text = open + body + close
+  const ruleSet = wsRuleSet(state, parent)
+  const window = wsDecideRuleWindow({ ...ruleSet, sent: '', room: Number.POSITIVE_INFINITY })
+  const text = `${WORKING_SET_TIER0_OPEN}\n` + window.body + `${WORKING_SET_TIER0_CLOSE}\n`
   return {
-    text,
-    usedBytes: Buffer.byteLength(text),
-    fingerprint: wsSha(text),
-    goldenFingerprint,
-    rulesLeftOut
+    text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text),
+    goldenFingerprint: window.branch === 'none' ? wsSha('') : window.fingerprint,
+    rulesLeftOut: ruleSet.unresolved.length + ruleSet.unnamed > 0
   }
 }
 
@@ -6914,7 +6837,13 @@ export function renderWorkingSetDeltaFrame(
   // The handoff goes here, not in tier 0: it has its own size limit, so it
   // takes room from the roots and stubs below, never from the Golden Rules.
   const handoff = wsHandoffLine(parent)
-  const tier0Bytes = renderWorkingSetTier0Prefix(state, activeSession).usedBytes
+  // Tier 0 has no cap for rules (they are never cut or left out): only its
+  // documented 3,072-byte share is charged here, so a long rule list never
+  // starves the task header and handoff of their 1,024 bytes.
+  const tier0Bytes = Math.min(
+    renderWorkingSetTier0Prefix(state, activeSession).usedBytes,
+    WORKING_SET_TIER0_MAX_BYTES
+  )
   const maxAllowed = Math.max(0, WORKING_SET_MAX_FRAME_BYTES - tier0Bytes)
   const budget = Math.min(
     wsU32(options?.maxBytes) ? (options!.maxBytes as number) : maxAllowed,
@@ -6922,18 +6851,19 @@ export function renderWorkingSetDeltaFrame(
   )
   const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
   const workingHeading = '[NeuroStrata Working Set]\n'
-  const goldenLines = options?.omitImmortalRules
-    ? []
-    : wsGoldenRules(state, parent).map((rule) =>
-        wsGoldenProjection(
-          { id: rule.id } as WorkingSetNode,
-          wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)
-        )
-      )
+  // Every rule whole, the ones without text named: a budget bounds the lines
+  // that are not rules, never the rules (rule 7760cf16).
+  const goldenBody = options?.omitImmortalRules
+    ? ''
+    : wsDecideRuleWindow({
+        ...wsRuleSet(state, parent),
+        sent: '',
+        room: Number.POSITIVE_INFINITY
+      }).body
+  const goldenText = goldenBody === '' ? '' : goldenHeading + goldenBody
+  const goldenBytes = Buffer.byteLength(goldenText)
   const baseBytes =
-    Buffer.byteLength(header + handoff + workingHeading + close) +
-    (options?.omitImmortalRules ? 0 : Buffer.byteLength(goldenHeading)) +
-    goldenLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
+    Buffer.byteLength(header + handoff + workingHeading + close) + goldenBytes
   const candidates: string[] = [
     ...state.roots
       .filter((node) => !IMMORTAL_KINDS.has(node.kind))
@@ -6957,22 +6887,22 @@ export function renderWorkingSetDeltaFrame(
   let used = baseBytes
   const workingLines: string[] = []
   for (const line of candidates) {
-    if (used + Buffer.byteLength(line) > budget) continue
+    if (used + Buffer.byteLength(line) > budget + goldenBytes) continue
     workingLines.push(line)
     used += Buffer.byteLength(line)
   }
   let text =
     header +
     handoff +
-    (options?.omitImmortalRules ? '' : goldenHeading) +
-    goldenLines.join('') +
+    goldenText +
     workingHeading +
     workingLines.join('') +
     close
-  if (Buffer.byteLength(text) > budget) {
-    // Oversize fallback: the rules and working lines are what get dropped.
-    // The task header and the handoff keep their documented share: keep as
-    // much of the handoff as the budget leaves instead of dropping it whole.
+  if (Buffer.byteLength(text) - goldenBytes > budget) {
+    // Oversize fallback: the working lines are what get dropped, never a
+    // rule. The task header and the handoff keep their documented share:
+    // keep as much of the handoff as the budget leaves instead of dropping
+    // it whole.
     const fixed = header + workingHeading + close
     const handoffPrefix = '[NeuroStrata Handoff] '
     // The handoff is one bounded line: even when an explicit maxBytes leaves
@@ -6983,34 +6913,32 @@ export function renderWorkingSetDeltaFrame(
       budget - Buffer.byteLength(fixed) - Buffer.byteLength(handoffPrefix) - 1
     )
     const keptHandoff = room > 0 ? wsHandoffLine(parent, room) : ''
-    text = header + keptHandoff + workingHeading + close
-    if (Buffer.byteLength(text) > budget) text = wsTruncateUtf8(fixed, budget)
+    text = header + keptHandoff + goldenText + workingHeading + close
+    if (Buffer.byteLength(text) - goldenBytes > budget)
+      text =
+        goldenText === ''
+          ? wsTruncateUtf8(fixed, budget)
+          : header + goldenText + workingHeading + close
   }
   return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
 }
 
 /** Deterministic compaction checkpoint; replaces a lossy host LLM summary. */
-export function renderWorkingSetCompactionSummary(
-  state: WorkingSetState,
-  activeSession?: ActiveSessionState | null
-): string {
+// prettier-ignore
+export function renderWorkingSetCompactionSummary(state: WorkingSetState, activeSession?: ActiveSessionState | null): string {
   const parent = wsRecord(activeSession) ?? {}
-  const rules = wsGoldenRules(state, parent)
+  const { rules, unresolved, unnamed } = wsRuleSet(state, parent)
+  // Rules stay whole (rule 7760cf16); only the rest is bounded. A rule known only by id is named.
+  const ruleLines = rules.map((rule) => `[Rules] ${rule.id} ${rule.summary}`)
+  if (unresolved.length + unnamed > 0)
+    ruleLines.push(`[Rules] ${wsRulesNotShownLine(unresolved.map((id) => ({ id, summary: '', key: id })), unresolved.length + unnamed).trimEnd()}`)
   const lines = [
-    '[NeuroStrata Compaction Summary]',
-    ...rules.map((rule) => `[Rules] ${rule.id} ${rule.summary}`),
     `[Task] ${asString(parent.task_id ?? parent.active_task_id) ?? '-'} ${asString(parent.status) ?? '-'}`,
-    `[Roots] ${state.roots
-      .filter((node) => !IMMORTAL_KINDS.has(node.kind))
-      .map((node) => node.id)
-      .join(',')}`,
-    `[Edges] ${state.edges
-      .map((edge) => `${edge.from} -${edge.kind}-> ${edge.to}`)
-      .join(',')}`,
-    `[Restore] stubs=${state.evicted_stubs.length + state.tool_output_stubs.length} heap=LadybugDB`,
-    WORKING_SET_FRAME_CLOSE
+    `[Roots] ${state.roots.filter((node) => !IMMORTAL_KINDS.has(node.kind)).map((node) => node.id).join(',')}`,
+    `[Edges] ${state.edges.map((edge) => `${edge.from} -${edge.kind}-> ${edge.to}`).join(',')}`,
+    `[Restore] stubs=${state.evicted_stubs.length + state.tool_output_stubs.length} heap=LadybugDB`
   ]
-  return wsTruncateUtf8(lines.join('\n'), WORKING_SET_SUMMARY_MAX_BYTES)
+  return ['[NeuroStrata Compaction Summary]', ...ruleLines, wsTruncateUtf8(lines.join('\n'), WORKING_SET_SUMMARY_MAX_BYTES), WORKING_SET_FRAME_CLOSE].join('\n')
 }
 
 function wsPartText(value: unknown): string {
@@ -7511,6 +7439,17 @@ async function wsExpansion(
     if (!id || !kind || !NODE_KINDS.has(kind) || kind === 'recall_text')
       return null
     const summary = asString(value.summary) ?? asString(value.content) ?? id
+    // A rule too big for the state file is refused, never cut, and the
+    // refusal is said out loud: no frame names a rule that never entered it.
+    if (
+      kind === 'golden_rule' &&
+      Buffer.byteLength(summary) > WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES
+    ) {
+      console.error(
+        `[NeuroStrata] warning: Golden Rule ${wsEscapeFrameToken(id).slice(0, 200)} is over ${WORKING_SET_GOLDEN_SUMMARY_MAX_BYTES} bytes and was left out of the working set; neurostrata_get_snapshot shows it whole.`
+      )
+      return null
+    }
     const collection =
       IMMORTAL_KINDS.has(kind) || PINNED_KINDS.has(kind) ? 'roots' : 'young_gen'
     const expand_tool =
@@ -7525,7 +7464,10 @@ async function wsExpansion(
       id,
       kind,
       label: wsTruncateUtf8(asString(value.label) ?? id, 128),
-      summary: wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
+      summary:
+        kind === 'golden_rule'
+          ? summary
+          : wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
       governing_ids:
         wsGoverningIds(
           Array.isArray(value.governing_ids)
@@ -7561,7 +7503,9 @@ function wsFinalize(
   wsSeedActive(state, parent)
   wsSyncBridges(state, parent)
   const swept = sweepWorkingSet(state)
-  const rendered = renderWorkingSetFrame(swept, parent)
+  const rendered = renderWorkingSetFrame(swept, parent, {
+    rulesSent: wsTrustedRulesMark(scope, swept)
+  })
   swept.used_frame_bytes = rendered.usedBytes
   swept.frame_fingerprint = rendered.fingerprint
   return { state: swept, frame: rendered.text, ...rendered }
@@ -7593,7 +7537,9 @@ export async function runWorkingSetTurnBoundary(
     ? undefined
     : eventId
   if (!wsRememberEvent(state, boundaryEventId)) {
-    const rendered = renderWorkingSetFrame(state, parent)
+    const rendered = renderWorkingSetFrame(state, parent, {
+      rulesSent: wsTrustedRulesMark(scope, state)
+    })
     return {
       frame: rendered.text,
       fingerprint: rendered.fingerprint,
@@ -7608,7 +7554,9 @@ export async function runWorkingSetTurnBoundary(
     if (boundaryEventId) {
       await persistWorkingSet(scope, state)
     }
-    const rendered = renderWorkingSetFrame(state, parent)
+    const rendered = renderWorkingSetFrame(state, parent, {
+      rulesSent: wsTrustedRulesMark(scope, state)
+    })
     return {
       frame: rendered.text,
       fingerprint: rendered.fingerprint,
@@ -7634,7 +7582,8 @@ export async function runWorkingSetTurnBoundary(
       before.last_injected_fingerprint !== wsEmptyFingerprint() &&
       renderWorkingSetFrame(
         { ...final.state, turn_seq: before.turn_seq },
-        parent
+        parent,
+        { rulesSent: wsTrustedRulesMark(scope, final.state) }
       ).fingerprint === before.last_injected_fingerprint
     ) {
       final.state.last_injected_fingerprint = final.fingerprint
@@ -8032,11 +7981,6 @@ export async function runWorkingSetToolCycle(input: {
   }
   const state = await loadWorkingSet(scope)
   const parent = wsActiveParent(scope)
-  // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone;
-  // the deferred-rule window still advances on every call.
-  if (!input.advanceTurn)
-    state.rule_window_seq =
-      state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1
   const final = wsFinalize(state, scope, parent)
   // The send decision is "this frame was never injected", nothing else: a
   // stale frame_fingerprint leg must not resend an already-injected frame
@@ -8126,10 +8070,16 @@ async function workingSetInjectionInner(
   if (subagent && !sessionStart && !cycle.changed) return ''
   const state = await loadWorkingSet(active)
   const parent = wsActiveParent(active)
-  const full = renderWorkingSetFrame(state, parent)
+  // A session start (startup, resume, /clear, compaction) restarts the rule
+  // windows at the list head: the frames that carried the earlier windows
+  // may be gone from the context, so every rule is sent whole again.
+  const rulesSent = sessionStart ? '' : wsTrustedRulesMark(active, state)
+  const full = renderWorkingSetFrame(state, parent, { rulesSent })
   // Send the cycle's own frame only when its fingerprint is the hash of that
   // very text: a caller-supplied HEX64 that does not name the frame is
-  // rejected and the fresh render is used instead (F0526/F0590).
+  // rejected and the fresh render is used instead (F0526/F0590). At a
+  // session start the cycle's frame is used only when it carries the rule
+  // window at the list head; a later window is rendered afresh.
   const useCycle =
     typeof cycle.frame === 'string' &&
     cycle.frame !== '' &&
@@ -8137,7 +8087,8 @@ async function workingSetInjectionInner(
     HEX64.test(cycle.fingerprint) &&
     cycle.fingerprint === wsSha(cycle.frame) &&
     typeof cycle.goldenFingerprint === 'string' &&
-    HEX64.test(cycle.goldenFingerprint)
+    HEX64.test(cycle.goldenFingerprint) &&
+    (!sessionStart || cycle.goldenFingerprint === full.goldenFingerprint)
   const fullText = useCycle ? cycle.frame! : full.text
   const fullFingerprint = useCycle ? cycle.fingerprint! : full.fingerprint
   const golden = useCycle ? cycle.goldenFingerprint! : full.goldenFingerprint
@@ -8169,7 +8120,8 @@ async function workingSetInjectionInner(
   if (subagent) return fullText
   if (!sessionStart && rulesAlreadySent) {
     const omitted = renderWorkingSetFrame(state, parent, {
-      omitGoldenRules: true
+      omitGoldenRules: true,
+      rulesSent
     })
     // The lean text is what is delivered, so record a mark for that exact
     // text: the rules mark describes only the rules it omits (F0524/F0591).
@@ -8189,6 +8141,37 @@ async function workingSetInjectionInner(
     state
   )
   return fullText
+}
+
+/**
+ * Record that an adapter delivered a turn-boundary frame (Hermes, OpenClaw
+ * `onTurnEnd`): its Golden Rule mark is what moves the window of rules that
+ * do not fit, so without it every turn would show the same window.
+ *
+ * With `wrapAtRest` (hosts that report no compaction or clear, so a rule may
+ * leave the context unseen), the last window's mark is recorded as one that
+ * names no window, so the next frame starts again at the list head instead
+ * of resting on the last window for the rest of the session.
+ */
+export async function recordWorkingSetFrameDelivered(
+  scope: WorkingSetScope,
+  goldenFingerprint: string | undefined,
+  options?: { wrapAtRest?: boolean }
+): Promise<void> {
+  const active = wsScope(scope)
+  if (
+    active === null ||
+    typeof goldenFingerprint !== 'string' ||
+    !HEX64.test(goldenFingerprint)
+  )
+    return
+  let mark = goldenFingerprint
+  if (options?.wrapAtRest) {
+    const state = await loadWorkingSet(active)
+    if (wsRuleMarkRests(wsRuleSet(state, wsActiveParent(active)), mark))
+      mark = wsSha(`[window] wrap\n${mark}`)
+  }
+  await persistInjectionMarks(active, mark, null, wsBlankState(active))
 }
 
 /**
@@ -8352,240 +8335,6 @@ export function isSubagentEvent(event: any): boolean {
 
 export function isCodeExecTool(name: string): boolean {
   return CODE_EXEC_TOOLS.has(name)
-}
-
-/**
- * Fail-closed recognition of a single read-only / verification shell segment.
- * Only an explicit allowlist passes; anything else is treated as mutating.
- */
-function stripMatchingQuotes(token: string): string {
-  const t = token.trim()
-  if (t.length >= 2) {
-    const first = t[0]
-    const last = t[t.length - 1]
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      return t.slice(1, -1)
-    }
-  }
-  return t
-}
-
-function isZeroActionExemptShellSegment(segment: string): boolean {
-  const s = segment.trim()
-  if (s.replace(/&&/g, '').includes('&')) return false
-  let tokens = s.split(/\s+/).filter(Boolean).map(stripMatchingQuotes)
-  while (tokens.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[0])) {
-    tokens = tokens.slice(1)
-  }
-  if (tokens.length === 0) return false
-  const bin = tokens[0].replace(/\\/g, '/').split('/').pop() ?? ''
-  const args = tokens.slice(1)
-  const hasFlag = (flags: string[]): boolean =>
-    args.some((arg) =>
-      flags.some(
-        (flag) =>
-          arg === flag ||
-          (flag.startsWith('--')
-            ? arg.startsWith(`${flag}=`)
-            : arg.startsWith(flag))
-      )
-    )
-
-  if (bin === 'git') {
-    let rest = args
-    while (rest.length > 0) {
-      const head = rest[0]
-      if (head === '-C' || head === '--git-dir' || head === '--work-tree') {
-        rest = rest.slice(2)
-      } else if (
-        head === '--no-pager' ||
-        head === '-P' ||
-        head === '--no-optional-locks' ||
-        head.startsWith('--git-dir=') ||
-        head.startsWith('--work-tree=')
-      ) {
-        rest = rest.slice(1)
-      } else {
-        break
-      }
-    }
-    const sub = rest[0]
-    const subArgs = rest.slice(1)
-    // Fail closed on every way to force a push: bundled short flags (-vf,
-    // -uf), forced refspecs (+main), destructive remote operations, --dele*,
-    // --no-verify, and empty-source :refspec. Short bundle d|f is only
-    // checked before '=' and only for a real short cluster (not -oformat).
-    if (sub === 'push') {
-      const isMutatingPush = subArgs.some((a) => {
-        if (a.startsWith('+')) return true
-        if (a.startsWith('--force')) return true
-        if (a === '--mirror' || a === '--delete' || a === '--prune') return true
-        if (a.startsWith('--dele')) return true
-        if (a === '--no-verify') return true
-        if (a.startsWith(':') && a.length > 1) return true
-        if (a.startsWith('-') && !a.startsWith('--')) {
-          const bundle = a.split('=')[0]
-          const letters = bundle.slice(1)
-          // Parse the short-option cluster left-to-right: `-o` (--push-option)
-          // consumes the rest as its attached value, so only flags appearing
-          // before it decide mutability (`-fometa` = `-f -o meta`).
-          for (const ch of letters) {
-            if (!/[A-Za-z]/.test(ch)) break
-            if (ch === 'f' || ch === 'd') return true
-            if (ch === 'o') break
-          }
-        }
-        return false
-      })
-      if (isMutatingPush) return false
-    }
-    if (
-      [
-        'push',
-        'pull',
-        'fetch',
-        'status',
-        'log',
-        'diff',
-        'show',
-        'rev-parse'
-      ].includes(sub)
-    ) {
-      return !hasFlag([
-        '--output',
-        '-O',
-        '--ext-diff',
-        '--textconv',
-        '--exec',
-        '-x',
-        '--upload-pack',
-        '--receive-pack'
-      ])
-    }
-    if (sub === 'stash')
-      return (
-        (subArgs[0] === 'list' || subArgs[0] === 'show') &&
-        !hasFlag([
-          '--output',
-          '-O',
-          '--ext-diff',
-          '--textconv',
-          '--exec',
-          '-x',
-          '--upload-pack',
-          '--receive-pack'
-        ])
-      )
-    if (sub === 'branch') {
-      return (
-        subArgs.length > 0 &&
-        subArgs.every((arg) =>
-          ['--show-current', '-a', '-r', '--list', '-v', '-vv'].includes(arg)
-        )
-      )
-    }
-    return false
-  }
-
-  if (bin === 'neurostrata-mcp') {
-    if (args[0] === 'task' || args[0] === 'doc-gate') return true
-    return args[0] === 'synaptic-mesh' && args[1] === 'status'
-  }
-
-  if (bin === 'cargo') {
-    const rest = args[0]?.startsWith('+') ? args.slice(1) : args
-    return [
-      'test',
-      'check',
-      'clippy',
-      'bench',
-      'metadata',
-      'tree',
-      'version',
-      '--version'
-    ].includes(rest[0])
-  }
-
-  if (bin === 'gh') {
-    if (args[0] === 'pr')
-      return ['view', 'list', 'checks', 'status', 'diff'].includes(args[1])
-    if (args[0] === 'issue') return ['view', 'list', 'status'].includes(args[1])
-    if (args[0] === 'run') return ['view', 'list', 'watch'].includes(args[1])
-    if (args[0] === 'api') {
-      return !hasFlag([
-        '-X',
-        '--method',
-        '-f',
-        '-F',
-        '--field',
-        '--raw-field',
-        '--input'
-      ])
-    }
-    return false
-  }
-
-  if (bin === 'node') {
-    return args.some((arg) => arg === '--test' || arg.endsWith('test.mjs'))
-  }
-
-  if (bin === 'gate-receipt.sh' || bin === 'check-include-str-targets.sh')
-    return true
-  if (bin === 'bash') {
-    const next = args[0] ?? ''
-    return (
-      next.endsWith('gate-receipt.sh') ||
-      next.endsWith('check-include-str-targets.sh')
-    )
-  }
-
-  if (bin === 'rustc') return args[0] === '--version' || args[0] === '-V'
-
-  return false
-}
-
-/**
- * True only for shell tools whose payload is provably read-only/verification.
- * JSON payloads are unwrapped via `command`/`cmd`; substitutions, redirection
- * and chains containing any mutating segment fail closed.
- */
-export function isZeroActionExemptShellPayload(
-  actionType: string,
-  payloadOrCommand: string
-): boolean {
-  if (
-    !['bash', 'shell', 'command', 'exec'].includes(
-      String(actionType).toLowerCase()
-    )
-  )
-    return false
-  let command = payloadOrCommand
-  const trimmed = payloadOrCommand.trim()
-  if (trimmed.startsWith('{')) {
-    let parsed: Record<string, unknown>
-    try {
-      parsed = asRecord(JSON.parse(trimmed))
-    } catch {
-      return false
-    }
-    command = asString(parsed.command) ?? asString(parsed.cmd) ?? ''
-  }
-  const cmd = command.trim()
-  if (
-    !cmd ||
-    cmd.includes('`') ||
-    cmd.includes('$(') ||
-    cmd.includes('>') ||
-    cmd.includes('<')
-  )
-    return false
-  // A lone '&' backgrounds the command; splitting on it would hide the operator.
-  if (cmd.replace(/&&/g, '').includes('&')) return false
-  const segments = cmd
-    .split(/[;\n|&]+/)
-    .map((segment) => segment.trim())
-    .filter(Boolean)
-  return segments.length > 0 && segments.every(isZeroActionExemptShellSegment)
 }
 
 export interface CodeModeInspection {
@@ -9582,11 +9331,11 @@ export async function prefetchMemoriesForFiles(
     ? mcpClient.knownContextEpoch(epochKey)
     : undefined
   // The caller's worktree, so the daemon reads that checkout's generation
-  // and credits its task, as task_claim's `worktree` does.
+  // and records the lookup in that checkout's session ledger.
   const projectRoot = opts?.projectRoot ?? effectiveProjectRoot(config)
-  // A stateless call still names the host session, so the lookup credits
-  // its claimed task; the daemon neither reads nor records its ledger.
-  const creditOnly =
+  // A stateless call still names the host session on the lookup's ledger
+  // row; the daemon neither reads nor records its delivered ledger.
+  const statelessSession =
     !sessionId && opts?.sessionId
       ? { session_id: opts.sessionId, stateless: true }
       : {}
@@ -9595,7 +9344,7 @@ export async function prefetchMemoriesForFiles(
     trigger: 'file_touch',
     project_root: projectRoot,
     ...session,
-    ...creditOnly
+    ...statelessSession
   }
   const requestId = randomUUID()
   const retryKey = giveBackKey(namespace, session)
@@ -10886,6 +10635,7 @@ export function resetClientForTesting(): void {
   mcpClient = undefined
   startHandoffsToShow.clear()
   openCodeSessionsHere.clear()
+  openCodeChildrenElsewhere.clear()
   pluginCtx = null
   resetState()
 }
@@ -11310,11 +11060,25 @@ export async function sessionContextHandler(
         // cycle fingerprint.
         deliveredFrameFingerprint = renderWorkingSetFrame(
           state,
-          deliveredParent
+          deliveredParent,
+          { rulesSent: wsTrustedRulesMark(scope, state) }
         ).fingerprint
       }
     } else {
-      if (!cycle.changed) return
+      // A window of rules the frame could not hold is owed until its mark is
+      // recorded, even when the frame text did not change: the gate follows
+      // the rules mark, not only the frame fingerprint.
+      if (
+        !cycle.changed &&
+        !(
+          typeof cycle.goldenFingerprint === 'string' &&
+          HEX64.test(cycle.goldenFingerprint) &&
+          cycle.goldenFingerprint !== wsNoRulesFingerprint() &&
+          cycle.goldenFingerprint !==
+            wsTrustedRulesMark(scope, await loadWorkingSet(scope))
+        )
+      )
+        return
       if (
         !Array.isArray(event.context) &&
         typeof event.content !== 'string' &&
@@ -11404,7 +11168,8 @@ export async function sessionCompactionHandler(
           namespace: config.namespace,
           session_id: sessionId,
           folder,
-          kind: 'compact'
+          kind: 'compact',
+          ...(sessionParents.has(sessionId) ? { recall_only: true } : {})
         },
         folder
       )
@@ -12511,7 +12276,8 @@ export async function initialize(ctx: any): Promise<void> {
       // hook reports compactions again.
       const stream = ctx.event.subscribe()
       openCodeSessionStream = true
-      void watchOpenCodeSessions(stream, projectRoot).finally(() => {
+      const dir = asString(ctx?.location?.directory) ?? projectRoot
+      void watchOpenCodeSessions(stream, projectRoot, dir).finally(() => {
         openCodeSessionStream = false
       })
     } catch {
@@ -13341,27 +13107,22 @@ export async function reportSessionStart(
 }
 
 /**
- * Maps one OpenCode event-stream event to a lifecycle report for `folder`,
- * or undefined. `session.created` in the folder reports a start that
- * replaces nothing (`/new` opens a new session beside the old one); a
- * subagent's child session (`parentID`) is not reported; its parent is
- * recorded, so its calls count as the parent's ([callerSession]). `session.compaction.ended` reports `compact`;
- * `session.deleted` reports `end`. Both count for any session but one seen
- * starting in another folder or as a child (`notOurs`), or whose event
- * names another folder: a session resumed after the plugin subscribed sends
- * no `session.created`. Plain exit sends no event, so those claims age out.
+ * Maps one OpenCode event-stream event in `sessionDir` to a lifecycle report
+ * for `folder`, or undefined. Child sessions (`parentID`) are recorded under
+ * their parent and not reported. A session resumed after subscription sends
+ * no `session.created`; plain exit sends no event, so claims age out.
  */
-/** Sessions this plugin instance has seen rooted in a folder it serves
- *  (a `session.created` here, or a located lifecycle event here): a
- *  location-less `compact`/`deleted` is only ours for one of these
- *  (#672 PR #631 P2-15) — never-seen sessions are reported under no
- *  folder at all. */
+/** Sessions seen rooted in this folder: location-less events are ours only
+ *  for these (#672 PR #631 P2-15). */
 const openCodeSessionsHere = new Set<string>()
+/** Subagent sessions starting in another folder: never reported here. */
+const openCodeChildrenElsewhere = new Set<string>()
 
 export function openCodeSessionReport(
   event: unknown,
   folder: string,
-  notOurs: Set<string>
+  notOurs: Set<string>,
+  sessionDir: string = folder
 ): SessionEventBody | undefined {
   const e = asRecord(event)
   const data = asRecord(e.data)
@@ -13370,23 +13131,25 @@ export function openCodeSessionReport(
   const where =
     asString(asRecord(data.location).directory) ??
     asString(asRecord(e.location).directory)
-  const elsewhere = where !== undefined && !sameFolder(where, folder)
+  const elsewhere = where !== undefined && !sameFolder(where, sessionDir)
   const base = { namespace: config.namespace, session_id: session, folder }
+  // Naming this folder clears notOurs, unless a child started elsewhere.
+  if (where && !elsewhere && !openCodeChildrenElsewhere.has(session))
+    notOurs.delete(session)
   switch (asString(e.type)) {
     case 'session.created': {
       const parent = asString(data.parentID)
-      // A session id the stream saw end may come back: a created event is the
-      // stream speaking about it again, so its earlier end no longer holds.
+      // A created event speaks about the session again: its end no longer holds.
       endedSessions.delete(session)
       resolvedSessionRoots.delete(session)
       unresolvedSessionLookups.delete(session)
-      // A child session in this folder is a subagent: its calls are sent
-      // as its top session's (see [callerSession]). The location can be
-      // missing from the event, but the parent is still the truth.
+      // A child in this folder is a subagent: its calls go as its top
+      // session's; the parent is the truth even without a location.
       if (parent && !elsewhere) {
         recordSessionParent(session, parent)
         keepSessionParent(folder, session, parent)
       }
+      if (parent && elsewhere) openCodeChildrenElsewhere.add(session)
       if (!where || elsewhere || parent) {
         notOurs.add(session)
         openCodeSessionsHere.delete(session)
@@ -13401,11 +13164,11 @@ export function openCodeSessionReport(
       const report: SessionEventBody = reason
         ? { ...base, kind: 'compact', reason }
         : { ...base, kind: 'compact' }
-      // Not ours (a child, another folder, or a location-less event for a
-      // session never seen here): only its recall epoch starts over, since
-      // its file touches were recorded under its own id.
+      // Not ours (child, other folder, or unseen location-less): only its recall
+      // epoch starts over; its file touches were recorded under its own id.
       if (
         elsewhere ||
+        sessionParents.has(session) ||
         notOurs.has(session) ||
         (!where && !openCodeSessionsHere.has(session))
       ) {
@@ -13416,19 +13179,19 @@ export function openCodeSessionReport(
       return report
     }
     case 'session.deleted':
+      openCodeChildrenElsewhere.delete(session)
+      const notReported = notOurs.delete(session) || sessionParents.has(session)
       endedSessions.add(session)
       boundSessionParentCache(endedSessions)
       resolvedSessionRoots.delete(session)
       unresolvedSessionLookups.delete(session)
       if (!elsewhere && sessionParents.delete(session))
         keepSessionParent(folder, session, null)
-      if (elsewhere || notOurs.delete(session)) {
+      if (elsewhere || notReported) {
         openCodeSessionsHere.delete(session)
         return undefined
       }
-      // Location-less and never seen here: not ours to end under this
-      // folder (P2-15). A located end, or one for a session seen here,
-      // still reports.
+      // Location-less and never seen here: not ours to end (P2-15).
       if (!where && !openCodeSessionsHere.has(session)) {
         notOurs.add(session)
         return undefined
@@ -13447,19 +13210,19 @@ export function openCodeSessionReport(
  */
 export async function watchOpenCodeSessions(
   stream: unknown,
-  folder: string
+  folder: string,
+  sessionDir: string = folder
 ): Promise<void> {
   const events = stream as AsyncIterable<unknown> | undefined
   if (!events || typeof events[Symbol.asyncIterator] !== 'function') return
   loadSessionParents(folder)
   const notOurs = new Set<string>()
-  // Reports go out in order, but the loop never waits on one: a subagent's
-  // session.created must be mapped before its first task call, also while
-  // the daemon is slow to take an earlier report.
+  // Reports go out in order; the loop never waits so a child's created is
+  // mapped before its first call, even with a slow earlier report.
   let sending: Promise<unknown> = Promise.resolve()
   try {
     for await (const event of events) {
-      const body = openCodeSessionReport(event, folder, notOurs)
+      const body = openCodeSessionReport(event, folder, notOurs, sessionDir)
       const client = mcpClient
       if (!body || !client) continue
       sending = sending
@@ -13476,7 +13239,7 @@ export async function watchOpenCodeSessions(
   } catch {
     // The stream is a convenience: without it OpenCode claims age out.
   }
-  // A caller that awaits the watcher sees every report answered.
+  openCodeSessionStream = false
   await sending
 }
 
