@@ -2706,6 +2706,17 @@ const startHandoffsToShow = new Map<string, string>()
  *  the start handoffs instead of polling. */
 const pendingStartReports = new Map<string, Promise<void>>()
 
+/** Sessions for which a start report was sent or is being sent, so the
+ *  watcher and the context fallback never send it twice. */
+const startReportsStarted = new Set<string>()
+
+function claimStartReport(sessionId: string | undefined): boolean {
+  if (!sessionId) return false
+  if (startReportsStarted.has(sessionId)) return false
+  startReportsStarted.add(sessionId)
+  return true
+}
+
 function trackPendingStartReport(sessionId: string, work: Promise<void>): void {
   const safe = work.catch(() => {})
   pendingStartReports.set(sessionId, safe)
@@ -10661,6 +10672,7 @@ export function resetState(): void {
   unresolvedSessionLookups.clear()
   sessionParentFolders.clear()
   endedSessions.clear()
+  startReportsStarted.clear()
   resetAllSessionEpochs()
 }
 
@@ -10668,6 +10680,7 @@ export function resetClientForTesting(): void {
   mcpClient = undefined
   startHandoffsToShow.clear()
   pendingStartReports.clear()
+  startReportsStarted.clear()
   openCodeSessionsHere.clear()
   openCodeChildrenElsewhere.clear()
   pluginCtx = null
@@ -11018,15 +11031,41 @@ export async function sessionContextHandler(
   config: ResolvedConfig
 ): Promise<void> {
   const sessionId = asString(event?.sessionID ?? event?.session_id)
-  if (sessionId && pendingStartReports.has(sessionId)) {
-    await awaitPendingStartReport(sessionId)
+  if (sessionId) {
+    const folder = effectiveProjectRoot(config)
+    if (sessionParentLookupNeeded(sessionId, folder))
+      await resolveSessionParent(sessionId, folder)
+    if (
+      !startReportsStarted.has(sessionId) &&
+      !pendingStartReports.has(sessionId) &&
+      !sessionParents.has(sessionId) &&
+      !endedSessions.has(sessionId) &&
+      !openCodeChildrenElsewhere.has(sessionId) &&
+      mcpClient &&
+      config.namespace
+    ) {
+      const body: SessionEventBody = {
+        namespace: config.namespace,
+        session_id: sessionId,
+        folder,
+        kind: 'start'
+      }
+      claimStartReport(sessionId)
+      const work = (async () => {
+        try {
+          const result = await mcpClient!.sendSessionEvent(body, folder)
+          rememberStartHandoffs(body, result)
+        } catch {
+          // fail-soft: start handoff delivery never blocks context
+        }
+      })()
+      trackPendingStartReport(sessionId, work)
+    }
+    if (pendingStartReports.has(sessionId)) {
+      await awaitPendingStartReport(sessionId)
+    }
   }
   injectStartHandoffs(event, sessionId)
-  if (
-    sessionId &&
-    sessionParentLookupNeeded(sessionId, effectiveProjectRoot(config))
-  )
-    await resolveSessionParent(sessionId, effectiveProjectRoot(config))
   const scope = workingSetHookScope(config, sessionId)
   if (!scope || !event || typeof event !== 'object') return
   const loaded = wsReadParent(scope)
@@ -13226,6 +13265,7 @@ export function openCodeSessionReport(
         keepSessionParent(folder, session, null)
       startHandoffsToShow.delete(session)
       pendingStartReports.delete(session)
+      startReportsStarted.delete(session)
       if (elsewhere || notReported) {
         openCodeSessionsHere.delete(session)
         return undefined
@@ -13264,6 +13304,7 @@ export async function watchOpenCodeSessions(
       const body = openCodeSessionReport(event, folder, notOurs, sessionDir)
       const client = mcpClient
       if (!body || !client) continue
+      if (body.kind === 'start' && !claimStartReport(body.session_id)) continue
       const run = async () => {
         const result = await client.sendSessionEvent(body, folder)
         // Non-start reports must not clear start handoffs that have not

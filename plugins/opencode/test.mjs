@@ -1603,7 +1603,10 @@ test('an opencode session sees the handoffs its start reply names', async () => 
                 ok: true,
                 did: [],
                 skipped: null,
-                handoffs: start ? [{ task_id: 'task-h', note }] : []
+                handoffs:
+                  start && call?.report?.session_id === 'ses_h'
+                    ? [{ task_id: 'task-h', note }]
+                    : []
               })
             )
           : JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } })
@@ -1648,6 +1651,119 @@ test('an opencode session sees the handoffs its start reply names', async () => 
     const other = { sessionID: 'ses_o', system: [], messages: [] }
     await sessionHooks.get('context')(other)
     assert.ok(!JSON.stringify(other.system).includes('task-h'))
+  } finally {
+    server.closeAllConnections?.()
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode context hook fetches start handoffs when session.created has not arrived', async () => {
+  const note = 'handoff (end, 2026-12-08T10:00:00Z): status in_progress.'
+  let markStartSeen
+  const startSeenGate = new Promise((resolve) => {
+    markStartSeen = resolve
+  })
+  let releaseStartReply
+  const startReplyGate = new Promise((resolve) => {
+    releaseStartReply = resolve
+  })
+  let releaseCreated
+  const createdGate = new Promise((resolve) => {
+    releaseCreated = resolve
+  })
+  let markCompactSeen
+  const compactSeenGate = new Promise((resolve) => {
+    markCompactSeen = resolve
+  })
+  const reports = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', async () => {
+      const call = sessionReportCall(body)
+      if (call) reports.push(call.report)
+      const start = call?.report?.kind === 'start'
+      const compact = call?.report?.kind === 'compact'
+      if (start) {
+        markStartSeen()
+        await startReplyGate
+      }
+      if (compact) markCompactSeen()
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        call
+          ? JSON.stringify(
+              sessionReportReply(call.id, {
+                ok: true,
+                did: [],
+                skipped: null,
+                handoffs: start ? [{ task_id: 'task-h', note }] : []
+              })
+            )
+          : JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } })
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+  const root = canonicalTempDir('ns-opencode-handoffs-fallback-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const here = { directory: root }
+    const sessionHooks = new Map()
+    await plugin.setup({
+      directory: root,
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: { endpoint, namespace: 'LifecycleNs', bearerToken: 't' },
+      event: {
+        subscribe: () => ({
+          async *[Symbol.asyncIterator]() {
+            await createdGate
+            yield {
+              type: 'session.created',
+              data: { sessionID: 'ses_h', location: here }
+            }
+            yield {
+              type: 'session.compaction.ended',
+              data: { sessionID: 'ses_h', location: here }
+            }
+          }
+        })
+      }
+    })
+    // No session.created delivered yet; the first context call must send the
+    // start report itself and await its reply.
+    const event = { sessionID: 'ses_h', system: [], messages: [] }
+    const contextCall = sessionHooks.get('context')(event)
+    await startSeenGate
+    assert.deepEqual(
+      reports.filter((r) => r.kind === 'start').map((r) => r.session_id),
+      ['ses_h']
+    )
+    releaseStartReply()
+    await contextCall
+    const system = JSON.stringify(event.system)
+    assert.match(system, /\[NeuroStrata Handoffs\]/)
+    assert.ok(system.includes('task-h') && system.includes(note), system)
+
+    // Second context call injects handoffs but must not send another start report.
+    const second = { sessionID: 'ses_h', system: [], messages: [] }
+    await sessionHooks.get('context')(second)
+    assert.match(JSON.stringify(second.system), /\[NeuroStrata Handoffs\]/)
+    assert.equal(reports.filter((r) => r.kind === 'start').length, 1)
+
+    // Delayed session.created after fallback must not send a duplicate start.
+    releaseCreated()
+    await compactSeenGate
+    assert.deepEqual(
+      reports.filter((r) => r.kind === 'start').map((r) => r.session_id),
+      ['ses_h']
+    )
+    assert.ok(reports.some((r) => r.kind === 'compact'))
   } finally {
     server.closeAllConnections?.()
     server.close()
