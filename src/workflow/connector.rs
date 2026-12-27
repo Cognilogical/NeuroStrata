@@ -51,22 +51,29 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// The ONE shared committed-diff baseline for changed-set consumers
 /// (Git connector `changed_paths`, doc gate `watched_added_lines`).
 ///
-/// Baseline, named deliberately: `@{u}..HEAD` when an upstream resolves,
-/// else `origin/main..HEAD` when `origin/main` resolves, else `None`.
+/// Baseline, named deliberately: the branch's own changes,
+/// `<merge-base of origin/main and HEAD>..HEAD`, when `origin/main`
+/// resolves; else `@{u}..HEAD` when an upstream resolves; else `None`.
+/// Not `@{u}..HEAD` first: after a merge of main that range holds main's own
+/// changes, and it drops the branch's commits from before its last push (a
+/// doc updated there no longer counts).
 /// There is deliberately NO silent `HEAD~1..HEAD` degradation: a one-commit
 /// range would make enforcement depend on checkout shape and under-report
 /// multi-commit work. `None` means "no committed range is knowable here";
 /// callers fall back to the uncommitted (porcelain) set only.
 pub(crate) fn committed_diff_range(root: &Path) -> Option<String> {
-    for candidate in ["@{u}", "origin/main"] {
-        let ok = run_git(root, &["rev-parse", "--verify", "--quiet", candidate])
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if ok {
-            return Some(format!("{candidate}..HEAD"));
-        }
+    let merge_base = run_git(root, &["merge-base", "origin/main", "HEAD"])
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(base) = merge_base {
+        return Some(format!("{base}..HEAD"));
     }
-    None
+    let upstream = run_git(root, &["rev-parse", "--verify", "--quiet", "@{u}"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    upstream.then(|| "@{u}..HEAD".to_string())
 }
 
 fn normalize_path(p: &str) -> String {

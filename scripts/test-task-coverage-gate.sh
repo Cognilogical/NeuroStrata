@@ -108,6 +108,53 @@ for branch in main master develop; do
     fi
 done
 
+# The range is the branch's own changes from its merge-base with origin/main,
+# not @{u}..HEAD. A branch already pushed (its upstream is set) that merges
+# main must not be flagged for main's own docs.
+tracked_branch() {
+    local repo="$1"
+    git -C "$repo" checkout -q -b feat
+    printf 'Work for neurostrata-abcd.\n' > "$repo/feat.md"
+    git -C "$repo" add feat.md
+    git -C "$repo" commit -q -m 'branch work'
+    git -C "$repo" update-ref refs/remotes/origin/feat HEAD
+    git -C "$repo" remote add origin "$repo"
+    git -C "$repo" branch -q --set-upstream-to=origin/feat
+}
+
+merged_repo="$TMP/merged-main"
+new_repo "$merged_repo"
+tracked_branch "$merged_repo"
+git -C "$merged_repo" checkout -q -b upstream-main origin/main
+printf 'TODO: a follow-up that main itself carries\n' > "$merged_repo/main-only.md"
+git -C "$merged_repo" add main-only.md
+git -C "$merged_repo" commit -q -m 'main moves on'
+git -C "$merged_repo" update-ref refs/remotes/origin/main HEAD
+git -C "$merged_repo" checkout -q feat
+git -C "$merged_repo" merge -q --no-edit origin/main
+if ! merged_output=$(cd "$merged_repo" && bash "$GATE" 2>&1); then
+    printf 'FAIL: docs merged in from origin/main must not be flagged\n%s\n' "$merged_output" >&2
+    exit 1
+fi
+
+# The other side: a work item the branch added before its last push is still
+# the branch's own change, so it is still refused.
+pushed_repo="$TMP/pushed-item"
+new_repo "$pushed_repo"
+tracked_branch "$pushed_repo"
+printf 'TODO: untracked and already pushed\n' >> "$pushed_repo/feat.md"
+git -C "$pushed_repo" commit -q -am 'pushed work item'
+git -C "$pushed_repo" update-ref refs/remotes/origin/feat HEAD
+git -C "$pushed_repo" commit -q --allow-empty -m 'next commit'
+set +e
+pushed_output=$(cd "$pushed_repo" && bash "$GATE" 2>&1)
+pushed_status=$?
+set -e
+if [ "$pushed_status" -eq 0 ] || ! grep -q 'feat.md.*TODO: untracked and already pushed' <<< "$pushed_output"; then
+    printf 'FAIL: a work item pushed earlier on the branch must still be refused\n%s\n' "$pushed_output" >&2
+    exit 1
+fi
+
 # The Lean gate opens on the shell classifier too. The pre-existing proof debt
 # sits below origin/main, so only src/formal_kernel_shell.rs is in the range:
 # without the classifier in the watch list the gate never looks and exits 0.

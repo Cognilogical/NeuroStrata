@@ -200,8 +200,8 @@ fn watched_added_lines(root: &Path, rel_path: &str) -> String {
         let mut added = Vec::new();
         let mut inspected = false;
         // Shared committed baseline (connector::committed_diff_range):
-        // @{u}..HEAD, else origin/main..HEAD, else no committed range —
-        // deliberately no silent HEAD~1..HEAD degradation.
+        // merge-base(origin/main, HEAD)..HEAD, else @{u}..HEAD, else no
+        // committed range — deliberately no silent HEAD~1..HEAD degradation.
         let range = crate::workflow::connector::committed_diff_range(root);
         let mut diff_paths = vec![rel_path.to_string()];
         if let Some(source) = range
@@ -882,12 +882,10 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn committed_surface_change_without_doc_update_blocks_on_production_path() {
-        // No changed_paths_override: the gate must see a real committed
-        // changed set (baseline pinned at refs/remotes/origin/main).
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
+    /// A repo whose rule `test-rule-1` requires `docs/vision/target_doc.md`
+    /// to change whenever `src/server.rs` does, committed once with
+    /// `refs/remotes/origin/main` at that baseline.
+    fn co_change_fixture(root: &Path) {
         let docs_dir = root.join("docs");
         std::fs::create_dir_all(docs_dir.join("vision")).unwrap();
         std::fs::create_dir_all(docs_dir.join("features-api")).unwrap();
@@ -922,29 +920,27 @@ mod tests {
             ]
         }"###;
         std::fs::write(docs_dir.join("manifest.json"), manifest).unwrap();
-        let run = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(args)
-                .output()
-                .expect("git available in test env");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        run(&["init", "-q"]);
-        run(&["config", "user.email", "worker@example.com"]);
-        run(&["config", "user.name", "worker"]);
-        run(&["add", "."]);
-        run(&["commit", "-q", "-m", "baseline"]);
-        run(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run_git(root, &["init", "-q"]);
+        run_git(root, &["config", "user.email", "worker@example.com"]);
+        run_git(root, &["config", "user.name", "worker"]);
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "baseline"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    }
+
+    #[test]
+    fn committed_surface_change_without_doc_update_blocks_on_production_path() {
+        // No changed_paths_override: the gate must see a real committed
+        // changed set (baseline pinned at refs/remotes/origin/main).
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
         std::fs::write(root.join("src").join("server.rs"), "fn v2() {}\n").unwrap();
-        run(&["add", "."]);
-        run(&["commit", "-q", "-m", "surface change without doc update"]);
+        run_git(root, &["add", "."]);
+        run_git(
+            root,
+            &["commit", "-q", "-m", "surface change without doc update"],
+        );
 
         let report = evaluate_doc_gate(root, None);
         assert!(
@@ -958,6 +954,85 @@ mod tests {
                 v.kind == "surface_changed_without_doc_update" && v.rule_id == "test-rule-1"
             }),
             "expected co-change violation, got {:?}",
+            report.violations
+        );
+    }
+
+    /// Commit the fixture's surface and doc change, then pin it as the
+    /// branch's last push (`refs/remotes/origin/feat`, set as `@{u}`).
+    fn pushed_surface_and_doc_change(root: &Path) {
+        run_git(root, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(root.join("src").join("server.rs"), "fn v2() {}\n").unwrap();
+        std::fs::write(
+            root.join("docs").join("vision").join("target_doc.md"),
+            "## Introduction\nThe target_doc surface, v2.",
+        )
+        .unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface and doc"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/feat", "HEAD"]);
+        run_git(root, &["remote", "add", "origin", &root.to_string_lossy()]);
+        run_git(root, &["branch", "-q", "--set-upstream-to=origin/feat"]);
+    }
+
+    #[test]
+    fn a_doc_updated_before_the_last_push_still_counts() {
+        // The range is the branch's own changes from its merge-base with
+        // origin/main, not @{u}..HEAD: a later commit that touches only the
+        // surface (a moved test) must not lose the doc update pushed earlier.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        pushed_surface_and_doc_change(root);
+        std::fs::write(root.join("src").join("server.rs"), "fn v3() {}\n").unwrap();
+        run_git(root, &["commit", "-q", "-am", "surface only"]);
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            report.passed,
+            "a doc updated earlier on the branch must satisfy the co-change rule: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a_surface_change_merged_in_from_main_is_not_the_branch_change() {
+        // main changes the surface without the doc; the branch merges main.
+        // Only the branch's own changes are judged, so main's change is not
+        // charged to it.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+        co_change_fixture(root);
+        pushed_surface_and_doc_change(root);
+        run_git(
+            root,
+            &["checkout", "-q", "-b", "upstream-main", "origin/main"],
+        );
+        std::fs::write(root.join("src").join("other.rs"), "fn other() {}\n").unwrap();
+        std::fs::write(
+            root.join("src").join("server.rs"),
+            "fn v1() {}\nfn main_only() {}\n",
+        )
+        .unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-q", "-m", "main changes the surface"]);
+        run_git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run_git(root, &["checkout", "-q", "feat"]);
+        // Take the branch's version of server.rs in the merge so the
+        // branch's net change stays its own surface-and-doc change.
+        run_git(
+            root,
+            &["merge", "-q", "--no-edit", "-X", "ours", "origin/main"],
+        );
+
+        let report = evaluate_doc_gate(root, None);
+        assert!(
+            !report.changed_paths.iter().any(|p| p == "src/other.rs"),
+            "main's own change must not be in the branch's changed set: {:?}",
+            report.changed_paths
+        );
+        assert!(
+            report.passed,
+            "unexpected violations: {:?}",
             report.violations
         );
     }

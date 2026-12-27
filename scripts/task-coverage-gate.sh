@@ -16,18 +16,27 @@ command -v git >/dev/null 2>&1 || { echo "task-coverage-gate: no git — skippin
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
 cd "$ROOT" || exit 0
 
-# Determine diff range: upstream if tracking branch exists, else the default
-# branch on origin (main, master or develop) ..HEAD, or HEAD~1..HEAD
-if git rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
-    RANGE="@{u}..HEAD"
-else
-    RANGE="HEAD~1..HEAD"
-    for branch in main master develop; do
-        if git rev-parse --verify --quiet "origin/$branch" >/dev/null 2>&1; then
-            RANGE="origin/$branch..HEAD"
+# Determine diff range: the branch's own changes, from its merge-base with the
+# default branch on origin (main, master or develop). Not @{u}..HEAD: after a
+# merge of main that range holds main's own docs, and it misses the branch's
+# earlier commits. Without such a branch, fall back to @{u}..HEAD, then
+# HEAD~1..HEAD.
+RANGE=""
+for branch in main master develop; do
+    if git rev-parse --verify --quiet "origin/$branch" >/dev/null 2>&1; then
+        base=$(git merge-base "origin/$branch" HEAD 2>/dev/null) || base=""
+        if [ -n "$base" ]; then
+            RANGE="$base..HEAD"
             break
         fi
-    done
+    fi
+done
+if [ -z "$RANGE" ]; then
+    if git rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
+        RANGE="@{u}..HEAD"
+    else
+        RANGE="HEAD~1..HEAD"
+    fi
 fi
 
 # Include renames so modified renames expose additions; R100 diffs have no added lines.
