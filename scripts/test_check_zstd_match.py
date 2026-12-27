@@ -97,6 +97,50 @@ class CheckZstdMatchTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("release.yml sets 0.25.0", r.stdout)
 
+    def test_flow_mapping_and_quoted_key_pins_are_checked(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        self.write(
+            self.repo / ".github/workflows/nightly.yml",
+            "jobs:\n  win:\n    steps:\n      - env: {LBUG_VERSION: '0.25.0'}\n      - env:\n          \"LBUG_VERSION\": \"0.26.0\"\n",
+        )
+        out = self.run_check().stdout
+        self.assertIn("nightly.yml sets 0.25.0", out)
+        self.assertIn("nightly.yml sets 0.26.0", out)
+
+    def test_a_precompiled_run_id_fails(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        self.write(self.repo / ".github/workflows/ci.yml", "env:\n  LBUG_VERSION: '0.24.1'\n  LBUG_PRECOMPILED_RUN_ID: '123'\n")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("LBUG_PRECOMPILED_RUN_ID", r.stdout)
+
+    def test_no_workflow_pin_fails(self):
+        self.lbug_versions("1.5.7")
+        self.zstd_sys(1, 5, 7)
+        self.write(self.repo / ".github/workflows/ci.yml", "env:\n  # LBUG_VERSION: '0.24.1'\n  OTHER: 1\n")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no workflow sets LBUG_VERSION", r.stdout)
+
+    def test_spaced_define_header_is_read(self):
+        self.lbug_versions("1.5.7")
+        self.write(
+            self.lbug / "lbug-src/third_party/zstd/include/zstd.h",
+            "#  define ZSTD_VERSION_MAJOR 1\n# define ZSTD_VERSION_MINOR 6\n#define ZSTD_VERSION_RELEASE 0\n",
+        )
+        self.zstd_sys(1, 5, 7)
+        self.assertIn("its zstd.h says 1.6.0", self.run_check().stdout)
+
+    def test_unparseable_present_header_fails(self):
+        self.lbug_versions("1.5.7")
+        self.write(self.lbug / "lbug-src/third_party/zstd/include/zstd.h", "/* no version defines */\n")
+        self.zstd_sys(1, 5, 7)
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no ZSTD_VERSION defines", r.stdout)
+
     def test_failure_names_the_full_repin_order(self):
         self.lbug_versions("1.5.7")
         self.zstd_sys(1, 6, 0)

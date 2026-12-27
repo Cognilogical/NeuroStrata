@@ -23,7 +23,8 @@ import re
 import subprocess
 import sys
 
-DEFINE = re.compile(r"^#define\s+ZSTD_VERSION_(MAJOR|MINOR|RELEASE)\s+(\d+)", re.M)
+DEFINE = re.compile(r"^\s*#\s*define\s+ZSTD_VERSION_(MAJOR|MINOR|RELEASE)\s+(\d+)", re.M)
+UNREADABLE = "unreadable"
 
 
 def header_version(header: pathlib.Path) -> str | None:
@@ -32,7 +33,8 @@ def header_version(header: pathlib.Path) -> str | None:
     parts = dict(DEFINE.findall(header.read_text(encoding="utf-8", errors="replace")))
     if {"MAJOR", "MINOR", "RELEASE"} <= parts.keys():
         return f"{parts['MAJOR']}.{parts['MINOR']}.{parts['RELEASE']}"
-    return None
+    # Present but without the three defines: never treat it as absent.
+    return UNREADABLE
 
 
 def lbug_zstd(lbug_dir: pathlib.Path) -> tuple[str | None, str | None]:
@@ -48,13 +50,17 @@ def lbug_zstd(lbug_dir: pathlib.Path) -> tuple[str | None, str | None]:
             if key.strip() == "zstd" and value.strip():
                 listed = value.strip()
     header = header_version(third_party / "zstd" / "include" / "zstd.h")
+    if header == UNREADABLE:
+        return None, "lbug's zstd.h has no ZSTD_VERSION defines this check can read"
     if listed and header and listed != header:
         return None, f"lbug's versions.txt says zstd {listed} but its zstd.h says {header}"
     return listed or header, None
 
 
 PACKAGE_VERSION = re.compile(r'^\[package\][^\[]*?^version\s*=\s*"([^"]+)"', re.M | re.S)
-WORKFLOW_PIN = re.compile(r"^\s*LBUG_VERSION:\s*['\"]?([^'\"\s#]+)", re.M)
+# Block (`LBUG_VERSION: x`), flow (`{LBUG_VERSION: x}`) and quoted-key forms.
+WORKFLOW_PIN = re.compile(r"""(?:^|[\s{,])['"]?LBUG_VERSION['"]?\s*:\s*['"]?([^'",}\s#]+)""")
+RUN_ID = re.compile(r"""(?:^|[\s{,])['"]?LBUG_PRECOMPILED_RUN_ID['"]?\s*:""")
 
 
 def crate_version(crate_dir: pathlib.Path) -> str | None:
@@ -72,8 +78,13 @@ def workflow_pins(root: pathlib.Path) -> list[tuple[str, str]]:
     the binary links, so it must name the lbug crate in Cargo.lock."""
     pins = []
     for wf in sorted((root / ".github" / "workflows").glob("*.y*ml")):
-        for v in WORKFLOW_PIN.findall(wf.read_text(encoding="utf-8")):
-            pins.append((wf.name, v))
+        for line in wf.read_text(encoding="utf-8").splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            for v in WORKFLOW_PIN.findall(line):
+                pins.append((wf.name, v))
+            if RUN_ID.search(line):
+                pins.append((wf.name, "LBUG_PRECOMPILED_RUN_ID"))
     return pins
 
 
@@ -115,6 +126,8 @@ def main() -> int:
 
     bundled, problem = lbug_zstd(lbug_dir)
     built = zstd_sys_zstd(zstd_sys_dir)
+    if built == UNREADABLE:
+        built = None
     if problem:
         print(f"FAIL: {problem}")
         return 1
@@ -138,7 +151,11 @@ def main() -> int:
     if lbug_version is None:
         print(f"FAIL: cannot read the lbug crate version under {lbug_dir}")
         return 1
-    stray = [f"{f} sets {v}" for f, v in workflow_pins(args.root) if v != lbug_version]
+    pins = workflow_pins(args.root)
+    if not pins:
+        print("FAIL: no workflow sets LBUG_VERSION; unset, lbug downloads the newest engine")
+        return 1
+    stray = [f"{f} sets {v}" for f, v in pins if v != lbug_version]
     if stray:
         print(
             f"FAIL: LBUG_VERSION picks the prebuilt engine, but Cargo.lock has lbug {lbug_version}: "
@@ -147,7 +164,7 @@ def main() -> int:
         return 1
     print(
         f"zstd-match: OK (lbug {lbug_version} and zstd-sys both use zstd {bundled}; "
-        f"{len(workflow_pins(args.root))} workflow LBUG_VERSION pins match)"
+        f"{len(pins)} workflow LBUG_VERSION pins match)"
     )
     return 0
 

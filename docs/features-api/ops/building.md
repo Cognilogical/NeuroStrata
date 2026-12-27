@@ -475,7 +475,9 @@ each duplicated `ZSTD_` symbol (`warning LNK4006`) and takes the rest from
 `zstd`, `zstd-safe` and `zstd-sys` to the releases that build lbug's zstd, and
 CI runs `scripts/check-zstd-match.py`, which fails when they drift apart, or
 when a workflow's `LBUG_VERSION` (which picks the prebuilt engine, and so its
-zstd) names a different lbug than `Cargo.lock`. When a lbug or zstd bump trips
+zstd) names a different lbug than `Cargo.lock`, sets `LBUG_PRECOMPILED_RUN_ID`, or
+when no workflow sets it at all. `scripts/build.sh` and `scripts/build.ps1` set
+`LBUG_VERSION` from `Cargo.lock` when the caller has not. When a lbug or zstd bump trips
 it, pick the `zstd-sys` release `<v>+zstd.<lbug's zstd>`, a `zstd-safe` whose
 `zstd-sys` requirement allows it, and a `zstd` whose `zstd-safe` requirement
 allows that, then pin all three from the top: `cargo update -p zstd --precise

@@ -288,6 +288,16 @@ printf '%s    A cold build compiles lbug'"'"'s C++ engine from source. Expect se
     "$c_dim" "$c_off"
 
 cd "$repo_root"
+# LBUG_VERSION picks the prebuilt engine archive lbug's build script
+# downloads; unset, it fetches the newest release, whose engine and bundled
+# zstd can differ from the locked lbug crate. Pin it to Cargo.lock unless the
+# caller set it.
+if [ -z "${LBUG_VERSION:-}" ]; then
+    LBUG_VERSION="$(awk '/^name = "lbug"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
+    [ -n "$LBUG_VERSION" ] || fail "could not read the lbug version from Cargo.lock."
+    export LBUG_VERSION
+fi
+printf '%s    engine  lbug %s (LBUG_VERSION)%s\n' "$c_dim" "$LBUG_VERSION" "$c_off"
 "$cargo_bin" "${cargo_args[@]}"
 
 binary="$repo_root/target/$profile/neurostrata-mcp"
