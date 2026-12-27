@@ -503,10 +503,15 @@ it, pick the `zstd-sys` release `<v>+zstd.<lbug's zstd>`, a `zstd-safe` whose
 allows that, then pin all three from the top: `cargo update -p zstd --precise
 <a>`, then `zstd-safe`, then `zstd-sys`. Pinning `zstd-sys` alone fails to
 resolve when the `zstd-safe` above it requires a newer one. The LNK4006 warnings
-remain; with matching releases the duplicates are the same zstd release. Build
-options can still differ: zstd-sys enables legacy (pre-1.0 format) decoding and
-lbug's copy does not, so a legacy frame could be refused if lbug's decoder is the
-one kept. NeuroStrata writes no legacy frames.
+remain; with matching releases the duplicates are the same zstd release, not the
+same build. zstd-sys enables legacy (pre-1.0 format) decoding, which tantivy's
+default zstd features turn on, and lbug's copy does not; that changes the layout
+of zstd's decompression state. Today only zstd-sys's `zstd_compress` object is
+linked on Windows (it is the one the LNK4006 warnings name), so decompression
+runs entirely on lbug's copy, and neither build is multithreaded or uses
+assembly, so the compressor's layout matches. If a future link pulls in
+zstd-sys's decompression objects too, the two copies would disagree on that
+layout; check which objects the LNK4006 warnings name after a zstd or lbug bump.
 
 **A debug build does not link.** `cargo build` without `--release` compiles the
 vendored C++ with full debug info, and the resulting static `lbug.lib` passes the
