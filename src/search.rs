@@ -342,14 +342,17 @@ pub fn append_search_contract_line(
 /// reached its bound before it held a full page of rows the caller may read
 /// and the request keeps, or a row it picked changed before the reply. A
 /// reply showing a full page (`shown` rows of a `page`-row page) holds every
-/// row it can show, so it never carries the line.
+/// row it can show, so it does not carry the line, unless the asked domain
+/// `fell_back` to other domains' rows: rows of the asked domain may lie past
+/// the bound.
 pub fn append_scan_incomplete_line(
     mut report: String,
     incomplete: bool,
     shown: usize,
     page: usize,
+    fell_back: bool,
 ) -> String {
-    if incomplete && shown < page {
+    if incomplete && (shown < page || fell_back) {
         report.push_str(
             "\n\nsearch_scan: incomplete — the scan reached its bound, or a row changed while the search ran, before a full page of rows you may read was found; narrow the query to see further matches",
         );
@@ -365,10 +368,23 @@ mod tests {
     #[test]
     fn a_full_page_never_carries_the_scan_line() {
         let line = "search_scan: incomplete";
-        let short = append_scan_incomplete_line(String::new(), true, 4, 5);
+        let short = append_scan_incomplete_line(String::new(), true, 4, 5, false);
         assert!(short.contains(line), "{short}");
-        assert_eq!(append_scan_incomplete_line(String::new(), true, 5, 5), "");
-        assert_eq!(append_scan_incomplete_line(String::new(), false, 0, 5), "");
+        assert_eq!(
+            append_scan_incomplete_line(String::new(), true, 5, 5, false),
+            ""
+        );
+        assert_eq!(
+            append_scan_incomplete_line(String::new(), false, 0, 5, false),
+            ""
+        );
+        // A full page that fell back from the asked domain still says so.
+        let fell_back = append_scan_incomplete_line(String::new(), true, 5, 5, true);
+        assert!(fell_back.contains(line), "{fell_back}");
+        assert_eq!(
+            append_scan_incomplete_line(String::new(), false, 5, 5, true),
+            ""
+        );
     }
 
     #[test]

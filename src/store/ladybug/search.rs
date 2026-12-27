@@ -895,9 +895,12 @@ pub(super) async fn search_inner_with_prefilter(
                 if result_count < window {
                     break (false, false, ranked);
                 }
-                // An asked-domain row counts toward `any_in_domain` even when
-                // the caller may not read it, so unreadable rows never let
-                // other domains' rows stand in for the asked domain.
+                // An asked-domain row the caller may not read keeps the scan
+                // widening for readable rows of that domain instead of letting
+                // other domains' rows fill the target. The page itself treats
+                // unreadable rows as absent: with no readable asked-domain row
+                // up to the bound, it falls back to other domains, and the
+                // reply says the scan was incomplete.
                 let (mut unreadable, mut any_in_domain) = (0usize, false);
                 let (mut kept_in_domain, mut kept_any) = (0usize, 0usize);
                 for page in ranked.chunks(primary_keep_cap.max(20)) {

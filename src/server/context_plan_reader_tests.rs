@@ -117,6 +117,48 @@ async fn context_plan_on_another_store_fills_its_page_with_rows_the_caller_may_r
     assert!(!plan.contains("ALICE_ONLY_SECRET"), "{plan}");
 }
 
+/// A store that hands back rows the caller may not read: the plan checks
+/// each hit itself, so bob's plan leaves the alice-only fact out and
+/// alice's keeps it.
+#[tokio::test]
+async fn context_plan_checks_reads_on_rows_a_store_hands_back_unchecked() {
+    let ns = "PlanReaderUncheckedNs";
+    let mock = Arc::new(crate::guard::testkit::MockStore::new());
+    mock.set_search_ignores_reader(true);
+    let store: Arc<dyn VectorStore> = mock;
+    let vector = StubEmbedder.embed("").await.unwrap();
+    for (id, payload) in [
+        (
+            "alice-only-fact",
+            fact(
+                "ALICE_ONLY_SECRET deploy window",
+                "kenton",
+                serde_json::json!({ "visible_to": ["alice"] }),
+            ),
+        ),
+        (
+            "public-plan-fact",
+            fact("public deploy window", "tester", serde_json::json!({})),
+        ),
+    ] {
+        store.upsert(ns, id, vector.clone(), payload).await.unwrap();
+    }
+    let args = serde_json::json!({ "namespace": ns, "query": "deploy window", "max_items": 10 });
+    for (principal, sees) in [("bob", false), ("alice", true)] {
+        let plan = with_authenticated_principal_for_test(
+            principal,
+            handle_context_plan(&args, Arc::new(StubEmbedder), store.clone()),
+        )
+        .await;
+        assert!(plan.contains("public-plan-fact"), "{principal}: {plan}");
+        assert_eq!(
+            plan.contains("ALICE_ONLY_SECRET"),
+            sees,
+            "{principal}: {plan}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_handle_context_plan_returns_budgeted_plan() {
     use crate::context::model::{ContextPlan, Degradation, CONTEXT_PLAN_SCHEMA_VERSION};

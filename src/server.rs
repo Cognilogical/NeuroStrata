@@ -1498,7 +1498,7 @@ async fn _with_watch_inner(call: McpCall) -> Value {
                                 "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
                                 "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
                                 "target_namespace": { "type": "string", "description": "Optional cross-scope target namespace when authorized." },
-                                "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the results. Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
+                                "principal": { "type": "string", "description": "Optional principal whose read access (row-level visible_to checks) filters the `query` search hits; rows found through `files` are not checked yet. Omitted, the caller's authenticated principal is used, or 'anonymous' when none is configured. Naming another principal takes effect only when the caller is authenticated as admin; for any other caller it is ignored." },
                                 "turn_used": { "type": "integer", "description": "Bytes already used in the current turn budget." },
                                 "session_used": { "type": "integer", "description": "Bytes already used in the current session budget." },
                                 "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
@@ -3153,6 +3153,11 @@ async fn handle_context_plan(
         .to_string_lossy()
         .to_string();
     for res in results {
+        // The store checks reads too; a custom store may not, so the plan
+        // checks each hit itself, as the search handler does.
+        if !crate::rebac::can_read_memory(&principal, &res.payload.user_id, &res.payload.metadata) {
+            continue;
+        }
         let freshness = context_item_freshness(
             &res.payload.metadata,
             !res.payload.location.is_empty(),
@@ -15300,6 +15305,7 @@ async fn handle_search_memory(
                 outcome.incomplete,
                 shown,
                 DEFAULT_LIMIT,
+                domain_requested && mode == crate::traits::DomainMatchMode::Vector,
             )
         };
         if results.is_empty() {
