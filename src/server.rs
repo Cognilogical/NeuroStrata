@@ -7067,6 +7067,10 @@ async fn handle_add_memory(
                         upsert.id, namespace, err
                     );
                 }
+                crate::task::refresh_session_file_after_memory_mutation(
+                    &store, namespace, &arguments,
+                )
+                .await;
                 let mut msg = format!("Successfully added memory for namespace: {}", namespace);
                 msg.push_str(&format!("\nMemory ID: {}", upsert.id));
                 if adopted_governs {
@@ -13556,6 +13560,7 @@ async fn handle_supersede_memory(
             id, new_id, namespace, err
         );
     }
+    crate::task::refresh_session_file_after_memory_mutation(&store, namespace, &arguments).await;
 
     // Looked up after both writes, so the store's own live-row filter already
     // drops the retired original; both ids are still excluded by name. A task

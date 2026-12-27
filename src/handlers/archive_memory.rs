@@ -250,6 +250,7 @@ pub async fn archive_memory(
             effective_id, err
         ));
     }
+    crate::task::refresh_session_file_after_memory_mutation(&store, &namespace, &arguments).await;
 
     ArchiveOutcome::Archived {
         namespace,

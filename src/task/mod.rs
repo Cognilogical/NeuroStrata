@@ -5853,6 +5853,90 @@ async fn refresh_handoff_after_note(
     }
 }
 
+/// Refresh `.NeuroStrata/active_session.json` after a durable memory mutation
+/// (add/supersede/archive). Resolves candidate roots like task_update:
+/// explicit root arg plus the namespace registry root, deduped, then applies
+/// the same denied/authorized guards before writing.
+pub(crate) async fn refresh_session_file_after_memory_mutation(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    arguments: &Value,
+) {
+    let explicit_root = explicit_root_arg(arguments).map(std::path::PathBuf::from);
+    let registry_root = match registry_project_root(store, namespace).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                namespace = %namespace,
+                error = %e,
+                "refusing session-file refresh after memory mutation: registry root ambiguous/unreadable"
+            );
+            return;
+        }
+    };
+
+    let mut seen = HashSet::new();
+    let mut candidates: Vec<(std::path::PathBuf, bool)> = Vec::new();
+    if let Some(root) = explicit_root {
+        if seen.insert(root.join(".NeuroStrata")) {
+            candidates.push((root, true));
+        }
+    }
+    if let Some(root) = registry_root.clone() {
+        if seen.insert(root.join(".NeuroStrata")) {
+            candidates.push((root, false));
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let homes = session_home_dirs();
+    let mut targets: Vec<std::path::PathBuf> = Vec::new();
+    for (root, explicit) in candidates {
+        if let Some(reason) =
+            session_root_denied(&root, namespace, registry_root.as_deref(), &homes)
+        {
+            tracing::warn!(
+                operation = "refresh_session_file_after_memory_mutation",
+                path = %root.display(),
+                reason = %reason,
+                "refusing to refresh the session file after memory mutation: root does not belong to this namespace"
+            );
+            continue;
+        }
+        if !session_root_authorized(&root, namespace, registry_root.as_deref(), explicit) {
+            tracing::warn!(
+                operation = "refresh_session_file_after_memory_mutation",
+                path = %root.display(),
+                "refusing to refresh the session file after memory mutation: root not positively authorized"
+            );
+            continue;
+        }
+        targets.push(root);
+    }
+    if targets.is_empty() {
+        return;
+    }
+
+    let golden = match try_collect_golden_rules_public(store, namespace).await {
+        Ok(g) => g,
+        Err(err) => {
+            tracing::warn!(
+                operation = "refresh_session_file_after_memory_mutation",
+                namespace = %namespace,
+                error = %err,
+                "could not read Golden Rules; leaving session file unchanged after memory mutation"
+            );
+            return;
+        }
+    };
+
+    for root in targets {
+        refresh_active_session_file(store, &root, namespace, &golden, None, None).await;
+    }
+}
+
 /// Classification of per-session claim entries against the store.
 #[derive(Default, Clone)]
 struct SessionClaimScan {
@@ -31503,6 +31587,67 @@ mod tests {
         assert!(rules.contains("public-refresh"), "{file}");
         assert!(!rules.contains("secret-refresh"), "{file}");
         assert!(!rules.contains("secret refresh rule"), "{file}");
+    }
+
+    #[tokio::test]
+    // The process-global test lock must stay held across the whole async test;
+    // dropping it at an await would let parallel tests race the environment.
+    #[allow(clippy::await_holding_lock)]
+    async fn memory_mutation_refreshes_session_file_for_authorized_root_and_skips_denied() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        store
+            .upsert(
+                "MyProj",
+                "golden-rule",
+                StubEmbedder.embed("ALWAYS: golden").await.unwrap(),
+                MemoryPayload {
+                    content: "ALWAYS: golden".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "pinned": true }),
+                },
+            )
+            .await
+            .unwrap();
+
+        refresh_session_file_after_memory_mutation(
+            &store,
+            "MyProj",
+            &json!({ "project_root": root.path().to_string_lossy() }),
+        )
+        .await;
+        let file = stored_session(root.path());
+        assert!(
+            file["golden_rules"].to_string().contains("ALWAYS: golden"),
+            "{file}"
+        );
+
+        // A foreign root (marker for another namespace) must not be written.
+        let foreign = git_checkout();
+        std::fs::create_dir_all(foreign.path().join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            foreign.path().join(".NeuroStrata/config.json"),
+            r#"{"version":1,"namespace":"OtherProj"}"#,
+        )
+        .unwrap();
+        refresh_session_file_after_memory_mutation(
+            &store,
+            "MyProj",
+            &json!({ "project_root": foreign.path().to_string_lossy() }),
+        )
+        .await;
+        assert!(
+            !foreign
+                .path()
+                .join(".NeuroStrata/active_session.json")
+                .exists(),
+            "foreign root must not receive session file"
+        );
     }
 
     /// A failing row read while refreshing the session file drops every
